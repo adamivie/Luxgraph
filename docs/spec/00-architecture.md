@@ -243,7 +243,21 @@ Crate dependency direction: `core ← ic ← color ← output`; `core ← model 
 * Graph edit → visible within 2 frames; no dropped frames during an edit.
 * Zero heap allocations per frame in render/output steady state (enforced by a test allocator in CI).
 
-## 16. Subsystem spec index
+## 16. Visual design language (hard requirement)
+
+The Studio must look and feel like a premium instrument. These are **acceptance criteria, not polish**: a UI milestone is not done until it meets them.
+
+* **Dark only by default.** A near-black base (`#07080B`–`#0E1016`) with layered **black-glass panels**: translucent dark surfaces with backdrop blur, a subtle 1px inner highlight on top edges, a faint outer shadow, and noise/grain to avoid banding.
+* **Depth.** At least three elevation levels (canvas → panel → floating/popover), expressed through blur strength, shadow, border luminance and slight parallax/perspective on hover. Controls (pads, clip slots, knobs, faders, buttons) read as **physical 3D objects**: bevelled glass, specular top highlight, inset wells for faders and knob tracks, and press states that sink.
+* **Glowing accent colour chips.** Colour carries meaning: track colours, clip colours, port types, state. It is rendered as luminous chips with soft outer glow (bloom) whose intensity tracks live state. Playing clips pulse with the actual output colour/brightness; armed/queued states have distinct animated glows. Glow is driven by real engine data wherever possible (meters, clip output colour, port activity).
+* **Light as content.** Previews (stage 3D, node thumbnails, clip thumbnails) use HDR-ish rendering with bloom, so LEDs look like light, not flat dots.
+* **Typography & density.** A compact, legible sans for UI plus a monospace for values. High information density in Build/Arrange modes; large touch targets in Show mode.
+* **Motion.** 120–200 ms eased transitions; no motion on the real-time critical path; respects reduced-motion.
+* **Performance.** All effects are GPU-composited (CSS backdrop-filter / WebGPU) and must hold 60 fps UI on a mid-range laptop. A "low-FX" fallback keeps the same look with cheaper glass.
+* **Design tokens** (colour, elevation, glow, radius, blur, motion) are defined once in `apps/studio/src/design/tokens.ts` and documented in a living design-system page. No ad-hoc colours.
+* **Accessibility:** WCAG AA contrast for text on glass; state is never communicated by colour/glow alone (also shape/icon/label).
+
+## 17. Subsystem spec index
 
 | File | Subsystem |
 |---|---|
