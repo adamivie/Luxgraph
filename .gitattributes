@@ -1,0 +1,18 @@
+# Normalise line endings: text files are stored and checked out with LF on
+# every platform. Golden files (JSON schemas, packet fixtures, snapshots) are
+# compared byte for byte, so a CRLF checkout on Windows must never happen.
+* text=auto eol=lf
+
+# Binary assets
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.webp binary
+*.pcap binary
+*.fseq binary
+*.wasm binary
+*.ttf  binary
+*.otf  binary
+*.woff binary
+*.woff2 binary
