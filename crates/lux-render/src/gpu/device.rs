@@ -169,6 +169,23 @@ fn looks_software(device_type: wgpu::DeviceType, name: &str, driver: &str) -> bo
         .any(|s| name.contains(s) || driver.contains(s))
 }
 
+fn looks_virtual(device_type: wgpu::DeviceType, name: &str) -> bool {
+    if device_type == wgpu::DeviceType::VirtualGpu {
+        return true;
+    }
+    let name = name.to_ascii_lowercase();
+    [
+        "paravirtual",
+        "virgl",
+        "virtio",
+        "svga",
+        "vmware",
+        "parallels",
+    ]
+    .iter()
+    .any(|s| name.contains(s))
+}
+
 /// Builds the compiler's view of an adapter's limits.
 fn caps_of(adapter: &wgpu::Adapter, limits: &wgpu::Limits, features: wgpu::Features) -> GpuCaps {
     let info = adapter.get_info();
@@ -406,6 +423,16 @@ impl GpuContext {
         looks_software(self.info.device_type, &self.info.name, &self.info.driver)
     }
 
+    /// `true` for a virtualised adapter shared with a host (a VM's paravirtual GPU, e.g. the
+    /// "Apple Paravirtual device" of macOS CI runners, virgl, VMware SVGA): its queue competes
+    /// with the host and other guests, so driver-call latency is not under the engine's
+    /// control. Real-time timing guarantees, like [`is_software`](Self::is_software), only
+    /// hold for dedicated hardware.
+    #[must_use]
+    pub fn is_virtual(&self) -> bool {
+        looks_virtual(self.info.device_type, &self.info.name)
+    }
+
     /// One-line description for logs and `lux-engine doctor`.
     #[must_use]
     pub fn describe(&self) -> String {
@@ -442,6 +469,9 @@ mod tests {
         assert!(looks_software(T::Other, "llvmpipe (LLVM 20)", ""));
         assert!(looks_software(T::IntegratedGpu, "x", "lavapipe"));
         assert!(!looks_software(T::DiscreteGpu, "rtx", "nvidia"));
+        assert!(looks_virtual(T::IntegratedGpu, "Apple Paravirtual device"));
+        assert!(looks_virtual(T::VirtualGpu, "anything"));
+        assert!(!looks_virtual(T::IntegratedGpu, "Apple M2"));
     }
 
     #[test]

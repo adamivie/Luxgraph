@@ -248,9 +248,8 @@ pub fn drop_tomb(mut tomb: Tomb) {
 /// Retires the GPU half a tomb carries (applied or not) with `GpuContext::retire`: waits for
 /// the frames in flight, then drops it here. Blocking; never on Render.
 pub fn retire_gpu(tomb: &mut Tomb) {
-    let swap = match tomb {
-        Tomb::Swap(swap) | Tomb::Render(Retired::Swap { swap, .. }) => swap,
-        _ => return,
+    let (Tomb::Swap(swap) | Tomb::Render(Retired::Swap { swap, .. })) = tomb else {
+        return;
     };
     if let Some(gpu) = swap.gpu.take() {
         let ctx = Arc::clone(gpu.context());

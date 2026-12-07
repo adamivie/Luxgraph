@@ -309,8 +309,18 @@ fn frame_upload_download_roundtrip() {
     let f = GpuFrame::new(&gpu.device, n as u32);
     f.upload(&gpu.queue, &src);
     let back = download(&gpu, &f);
-    let d = max_abs_diff(&src, &back);
-    assert!(d <= f16_tol(64.0), "max abs diff {d}");
+    // CPU-side conversion (both ways) is correctly rounded: ≤ ½ f16 ULP per value; we allow
+    // the full ULP the WGSL table allows a GPU-side conversion.
+    let mut tol = Frame::new(n);
+    {
+        let (s, mut t) = (src.view(), tol.view_mut());
+        for i in 0..n {
+            t.set(i, [s.r[i], s.g[i], s.b[i], s.w[i], s.a[i]].map(f16_ulp));
+        }
+    }
+    if let Err(e) = check_within(&src, &back, &tol) {
+        panic!("{e}");
+    }
     // Empty frames are legal.
     let e = GpuFrame::new(&gpu.device, 0);
     e.upload(&gpu.queue, &Frame::new(0));
@@ -455,21 +465,22 @@ fn executor_kernels_sanitize_and_readback_match_cpu() {
         uniforms(&mut rt, p0, [0.0; 4]);
         run_frame(&gpu, &mut rt, t);
         let out = download(&gpu, arena.exported(0).expect("exported"));
-        // CPU reference: plasma → gain → sanitize (clamp to [0, 64], α to [0, 1]).
-        let mut want = Frame::new(n as usize);
-        {
-            let mut m = want.view_mut();
-            for (i, p) in positions(n).iter().enumerate() {
-                let c = plasma_ref(p[0], p0, t);
-                let s = |v: f32| (v * gain_k).clamp(0.0, lux_graph::params::FRAME_MAX);
-                m.set(
-                    i,
-                    [s(c[0]), s(c[1]), s(c[2]), s(c[3]), c[4].clamp(0.0, 1.0)],
-                );
-            }
+        // CPU reference: plasma → gain → sanitize (clamp to [0, 64], α to [0, 1]), with the
+        // per-element bound derived from the WGSL accuracy table (gpu_support::chain_tol).
+        let (want, tol) = plasma_gain_ref(n, p0, gain_k, t);
+        if let Err(e) = check_within(&want, &out, &tol) {
+            panic!("gain {gain_k}: {e}");
         }
-        let d = max_abs_diff(&want, &out);
-        assert!(d <= f16_tol(64.0), "gain {gain_k}: max abs diff {d}");
+        // Amplification really saturates: the sanitize clamp is exercised, not just scaling.
+        if gain_k > 1.0 {
+            let v = out.view();
+            let max = lux_graph::params::FRAME_MAX;
+            assert!(v.r.contains(&max), "bright plasma clamps");
+            assert!(
+                v.r.iter().any(|&r| r > 1.0 && r < max),
+                "mid plasma amplified"
+            );
+        }
     }
     // The readback of the exported frame arrives on a later tick, never blocking this one.
     gpu.device
@@ -477,6 +488,9 @@ fn executor_kernels_sanitize_and_readback_match_cpu() {
         .expect("poll");
     let ring = rt.rings().next().expect("ring");
     assert!(ring.stats().issued >= 2);
+    // The per-frame uniforms went through the upload belt, not per-call staging buffers.
+    let up = rt.upload_stats();
+    assert!(up.staged > 0 && up.fallback == 0, "{up:?}");
 }
 
 #[test]

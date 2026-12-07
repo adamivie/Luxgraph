@@ -51,7 +51,7 @@ One cold-start run on the GPU logged a single 84 ms `render stalled` at the firs
 | E2 | fused == unfused property | **PASS** | `lux-render/tests/fusion_equiv.rs`: proptest, 96 random chains, on the CPU reference. On the GPU, the catalogue test above compares fused and unfused against the CPU |
 | E3 | install swap tests | **PASS** | `lux-render/tests/gpu_rt.rs::install_swap_is_bounded_and_allocation_free`: 1000 swaps, 0 render allocations, p99 < 200 µs. `lux-engine/tests/compile_swap.rs` (7). Output package swap: see the fix in §5 and the new `lux-output/tests/hot_swap.rs::swaps_never_skip_device_frames` |
 | E4 | WGSL reflection tests | **PASS** | `lux-render/tests/gpu_backend.rs`: `reflection_derives_layouts_from_wgsl`, `reflection_rejects_abi_mismatch`, `reflection_reports_wgsl_errors_with_position_and_node`. `lux-graph/tests/wgsl.rs`: every catalogue kernel, fused and unfused, validates with naga; snapshot of a fused kernel |
-| E5 | edit-storm test on GPU | **PASS** | `gpu_rt.rs::edit_storm_never_misses_a_frame` (50 edits/s for 30 s, 60 Hz, 0 missed frames in our code; on software adapters, driver stalls are reported separately). `lux-engine/tests/zero_alloc.rs::edit_storm_structural_and_value_edits_are_allocation_free` (serving engine, `GpuMode::Auto` → lavapipe). It now also asserts 0 leaked output retirements. Live run over WS: §2 |
+| E5 | edit-storm test on GPU | **PASS** | `gpu_rt.rs::edit_storm_never_misses_a_frame` (50 edits/s for 30 s, 60 Hz, paced like Render; every deadline accounted for; 0 missed frames in our code; driver stalls: 0 on hardware, ≤ 2 % on virtualised adapters, reported on software adapters; §5 item 6). `lux-engine/tests/zero_alloc.rs::edit_storm_structural_and_value_edits_are_allocation_free` (serving engine, `GpuMode::Auto` → lavapipe). It now also asserts 0 leaked output retirements. Live run over WS: §2 |
 | E6 | solo matrix | **PASS** | `lux-mixer/tests/solo_matrix.rs` (4 tests, 46-case matrix: solo-in-place, `solo_safe`, buses, groups) |
 | E7 | mixer-vs-reference property | **PASS** | `lux-mixer/tests/reference.rs`: 256 proptest cases against an independent reference mixer |
 | E8 | GPU/CPU parity goldens for every blend mode | **PASS** | `lux-mixer/tests/gpu_parity.rs::golden_blends_match_on_the_gpu` checks all 17 `GOLDEN_CASES` (05 §5.5 values, plus SoftLight/HardLight/Exclusion/Mask/InverseMask/AlphaMask/HTP/LTP) on `MixerGpu` against `MixerRt`, plus a routed show (groups, pre/post sends, Max bus, scope, solo, flash, fade to black). The CPU goldens are in `lux-render::blend::tests::golden_values_all_modes` |
@@ -122,6 +122,117 @@ One cold-start run on the GPU logged a single 84 ms `render stalled` at the firs
    (fused and unfused); the golden-project parity test now asserts that the GPU backend and GPU
    kernels are really used (it could otherwise have passed through an unreported CPU fallback).
 
+5. **macOS: `lux.topo.chase_strand` parity failure** (`frame 11 pixel 75 plane 0: cpu 1 gpu 0`).
+   *Root cause.* The node computed `u = x / len` and drew a hard step `fract(u·count − ph) <
+   width`. On the first-light roofline (300 px, 40 Hz, defaults), frame 11 has `ph = 0.15`, and
+   pixel 75 has `u = 0.25`. So the CPU value `0.099999994` sits 1 ULP below the `0.1` edge. WGSL
+   only bounds `x / y` to 2.5 ULP, and Metal compiles with fast-math division (wgpu-hal does not
+   turn it off). A quotient of `0.25000003` puts that pixel on the other side of the step. A
+   second latent case: the WGSL `lx_mod` (`a − b·floor(a/b)`) was wrong by `b` whenever an
+   inexact quotient straddled an integer. That breaks `test_pattern` `color_bars` and noise
+   lattice wrapping.
+   *Fix (root).* There are two rules, documented on `ir::Op::Div` / `Op::Mod`:
+   (a) `Mod` is exact on both backends for integer operands. CPU `math::modulo` and WGSL
+   `lx_mod` correct `r = a − b·floor(q)` into the canonical range, so a quotient that is off by
+   ULPs no longer matters.
+   (b) No quotient may feed a discontinuity, and hard edges are anti-aliased over at least one
+   pixel (`nodes::common::aa_pulse`). A pulse whose edges are already whole pixels renders
+   exactly as before (crisp), and is continuous everywhere else.
+   `chase_strand` now has no `Div` or `Fma` at all (`pos = x·count − phase·len`,
+   `m = Mod(pos, len)`). `gen.chase` with softness 0 uses `aa_pulse` too.
+   *Audit of the other nodes:*
+   * `test_pattern`: `walk` and `rgbw` are exact; `color_bars` is fixed by (a).
+   * `sparkle`: compares a bit-identical hash with a parameter. Safe.
+   * `gradient` `repeat`: exact ops on identical inputs. The remaining risk is FMA contraction.
+   * `noise`: `lx_wrap` now uses `lx_mod`.
+   * `brightness`: its `Step` is on parameters only.
+   *Tests:*
+   * WGSL `prelude::set_division_perturbation_ulps` is a hidden test hook. It makes every GPU
+     quotient deviate by ±2 ULP, inside the WGSL accuracy budget.
+   * `lux-engine/tests/gpu_division_conformance.rs` runs the whole catalogue plus edge presets
+     under +2 and −2 ULP. With the old node it reproduces the macOS failure *exactly* on
+     lavapipe. With the old `lx_mod` it fails `color_bars`.
+   * `lux-render/tests/nodes.rs::strand_chase_is_continuous_at_a_head_on_a_pixel` and
+     `hard_edged_chase_is_continuous_at_an_edge_on_a_pixel` check the boundary case on the CPU
+     by perturbing the phase / dt by 1–8 ULP. Both fail on the old code.
+   * `ir::modulo_is_exact_under_an_inexact_quotient`.
+6. **macOS: `edit_storm_never_misses_a_frame` (`driver stalls 2`, worst 108 ms, `missed 0`).**
+   *What Render did inside wgpu.* There is no pipeline creation, no `poll(Wait)` and no mapping
+   wait on Render. But two things we caused did run there:
+   (i) `Queue::submit` runs `Device::maintain`. That destroys every resource whose last handle
+   was dropped since the last maintain, under the device's life-tracker lock. So programs
+   retired on the compiler thread were freed *inside Render's submit*.
+   (ii) Every `queue.write_buffer` creates and later frees a staging buffer. That is a driver
+   allocation per uniform block per frame.
+   *Fixes:*
+   (i) `GpuContext::retire` waits for the GPU (bounded, `RETIRE_WAIT` = 2 s) on the dropping
+   thread, so the resources are destroyed there. The graveyard / `bury_now` use it for every
+   retired GPU program, and so does the storm test's compiler thread.
+   (ii) `gpu::UploadBelt` is a ring of 4 persistently mapped staging buffers. They are re-mapped
+   with `map_buffer_on_submit` and never waited on. The executor (params, frame, derived,
+   control blocks) and the mixer uniforms use it. If no slot is mapped it falls back to
+   `write_buffer`, and that fallback is counted (`UploadStats`).
+   *The `missed 0` inconsistency.* `missed` counted only ticks where our own time exceeded the
+   period, and ticks slow in the driver counted as "stalls". The test also paced itself with
+   `thread::sleep` and resynced with `next = now`, with no RT setup. On the macOS VM the sleeps
+   overshot (318 edits in 30 s instead of 1500; 720 render ticks for 1800 deadlines), and the
+   ~1080 lost deadlines were never counted anywhere.
+   The test now paces like the engine: `process_rt_setup`, an RT-promoted thread, `GridPacer`
+   on `SystemClock` with the hybrid sleep. It accounts for *every* deadline as ticked or skipped,
+   and classifies each missed frame by cause: **own** (our code > period), **driver** (wgpu
+   calls > period, with encoder/record/submit phase times) or **wake** (OS woke late).
+   *Assertion policy:*
+   * own misses = 0 and allocations = 0 on every adapter;
+   * dedicated hardware: driver misses = 0;
+   * virtualised adapters (`GpuContext::is_virtual`: `VirtualGpu` type, or a
+     paravirtual/virgl/virtio/vmware/parallels name): at most 2 % of ticks;
+   * software adapters: reported only. lavapipe executes the command buffers *inside*
+     `vkQueueSubmit` on the calling thread, so submit time is the frame's GPU time on the CPU,
+     competing with LLVM pipeline JIT. Measured on 4 cores over 30 s: 0, 36 and 89 stalled ticks
+     in three runs, and 1 with `MESA_VK_ENABLE_SUBMIT_THREAD=1`. Our own code was ≤ 0.2 ms
+     throughout.
+   * Late wake-ups and resync skips are reported (host scheduler).
+7. **Windows WARP: `executor_kernels_sanitize_and_readback_match_cpu` (`gain 100: max abs diff
+   0.0742` vs `f16_tol(64)` = 0.064).**
+   The fixture kernel used `sin` on arguments up to 7.5, outside `[-π, π]`, the only range where
+   WGSL bounds it (abs error ≤ 2^-11). Its f16-stored output was then amplified ×100.
+   `f16_tol(64)` modelled neither the `sin` error nor the intermediate f16 quantisation × gain.
+   *Fix.*
+   * The fixture range-reduces the argument by a multiply (`a − 2π·floor(a/2π + ½)`), and the
+     CPU reference does the same.
+   * The parity bound is derived per element (`gpu_support::chain_tol`), propagated through
+     `pre (± kernel error) → f16 store (≤ 1 ULP: WGSL lets the conversion round either way) →
+     · gain → clamp (non-expansive) → f16 store (≤ 1 ULP at the output)`.
+   * At gain 100 this is ≈ 0.105 in `[32, 64)`. The test also asserts that the clamp really
+     saturates. `gpu_rt::check_output` and `frame_upload_download_roundtrip` use the same
+     machinery.
+   *Other parity tests:*
+   * `lux-engine/tests/gpu_parity` (e2e and conformance) uses a documented budget of three f16
+     materialisations plus a relative term, so gains carry relative error.
+   * `lux-mixer/tests/gpu_parity` is relative (`4e-3·(1+|c|)` ≈ 8 f16 ULP). Its kernels use no
+     transcendental under amplification and no discontinuity fed by a quotient (the `x/max(a, ε)`
+     unpremultiply is continuous).
+   * `executor_fill_feedback_and_state_follow_cpu_semantics` works on values ≤ 1 with gain ≤ 1.
+   None of these has the gap.
+
+### Precision contract of the GPU backend (summary)
+
+Results must agree with the CPU reference within the WGSL accuracy table (§17.7). That means
+correctly rounded `+ − *`, `x/y` within 2.5 ULP, `sin`/`cos` with abs error ≤ 2^-11 on
+`[-π, π]`, an f32→f16 store within 1 ULP, and FMA contraction allowed. So a node may not let
+a few ULP change a result by more than a pixel's anti-aliasing step:
+
+* quotients never feed a discontinuity;
+* `Mod` on integer operands is exact;
+* hard edges are anti-aliased over ≥ 1 pixel.
+
+Parity bounds in tests are derived from that table, never fitted to an observed difference.
+**Not verifiable here:** Metal and WARP. Confidence for Metal comes from the conformance test
+perturbing every quotient by the WGSL bound. It covers anything Metal's fast division can do,
+assuming fast division stays within 2.5 ULP (the Metal Shading Language fast-math accuracy table gives `x / y` 2.5 ULP for |y| in [2^-126, 2^126]).
+FMA contraction is not perturbed. It can only move intended sawtooth wraps (`gradient` repeat)
+by ULPs at the pixel where the wrap lands.
+
 ## 6. RT-safety and GPU resource lifetime review
 
 * **Render steady state.** `GpuShow::render` does no allocation in our code. Per-instance control
@@ -144,10 +255,16 @@ One cold-start run on the GPU logged a single 84 ms `render stalled` at the firs
 * **Output thread.** It previously leaked under swap storms and dropped frames at swaps. Both are
   fixed (§5). Retired packages still never drop on Output.
 * **Residual risks.**
-  * On software adapters, a queue submit can wait while another thread compiles a shader. The
-    `gpu_rt` storm measured driver stalls of up to about 200 ms on lavapipe; Render's own code
-    stayed under about 4 ms. On a real GPU this needs hardware validation, which has not been
-    done (only lavapipe here).
+  * On software adapters the queue submit executes the frame on the CPU (lavapipe, inline in
+    `vkQueueSubmit`), so it competes with shader compilation for cores. The `gpu_rt` storm
+    measured submit stalls of up to about 50 ms on lavapipe, while Render's own code stayed
+    under 0.2 ms (§5 item 6). Real GPUs need hardware validation, which has not been done
+    (only lavapipe here). The macOS adapter name is matched as "paravirtual"
+    (`GpuContext::looks_virtual`); that is unverified, and if wrong the Mac VM is held to the
+    hardware rule (zero driver stalls).
+  * CPU-fallback instance frames (`GpuFrame::upload`) and `Fill` steps still use
+    `Queue::write_buffer` (one driver staging buffer per call). The interpreted pure-GPU path
+    does not.
   * A cold-start stall of 84 ms was seen once at the first GPU frames.
   * The engine API (`engine.status`) does not report which backend is active; only `doctor` and
     the log do.

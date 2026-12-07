@@ -1225,6 +1225,12 @@ impl GpuGraphRuntime {
         }
     }
 
+    /// Counters of the per-frame uniform uploads.
+    #[must_use]
+    pub fn upload_stats(&self) -> super::upload::UploadStats {
+        self.belt.stats()
+    }
+
     /// Readback rings (stats).
     pub fn rings(&self) -> impl Iterator<Item = &ReadbackRing> {
         self.rings.iter().flatten()

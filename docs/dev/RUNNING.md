@@ -439,3 +439,15 @@ LUX_REQUIRE_GPU=1 cargo test -p lux-engine --test gpu_e2e
 
 GPU tests print a loud `GPU TEST SKIPPED` banner and pass when no adapter exists (macOS and
 Windows CI); `LUX_REQUIRE_GPU=1` turns that into a failure.
+
+The GPU backend agrees with the CPU within the WGSL accuracy table, not bit for bit (see
+M1d-VERIFICATION §5, "Precision contract"). Chase edges (`lux.topo.chase_strand`, `gen.chase`
+with softness 0) are anti-aliased over one pixel: a pulse whose edges fall on whole pixels is
+as crisp as before, and otherwise the edge pixel is fractional. This keeps both backends
+continuous at an edge.
+
+`gpu_rt::edit_storm_never_misses_a_frame` prints one summary line: the adapter, the ticks and
+skipped deadlines, the missed frames by cause (own / driver / late wake-up), and the worst tick
+split into encoder/record/submit. `LUX_EDIT_STORM_SECS` shortens it. On lavapipe, driver stalls
+are expected and only reported, because lavapipe runs the GPU work inside the submit.
+`MESA_VK_ENABLE_SUBMIT_THREAD=1` gives it a hardware-like asynchronous queue.

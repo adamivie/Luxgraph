@@ -187,7 +187,8 @@ impl UploadBelt {
         let generation = self.next_generation;
         self.next_generation += 1;
         let slot = &self.slots[i];
-        slot.state.store(tag(generation, PENDING), Ordering::Release);
+        slot.state
+            .store(tag(generation, PENDING), Ordering::Release);
         let state = Arc::clone(&slot.state);
         let pending = &self.pending;
         driver(|| {

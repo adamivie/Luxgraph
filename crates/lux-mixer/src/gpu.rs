@@ -31,7 +31,9 @@ use std::sync::Arc;
 use lux_core::rt::SlotState;
 use lux_render::blend_gpu::wgsl_library;
 use lux_render::gpu::scope::capture;
-use lux_render::gpu::{FrameEncoder, GpuFrame, GpuRecorder, GpuValidationError, rt::driver};
+use lux_render::gpu::{
+    FrameEncoder, GpuFrame, GpuRecorder, GpuValidationError, UploadBelt, rt::driver,
+};
 
 use crate::exec::MixerRt;
 use crate::program::{FrameSlot, MixOp, MixerProgram, Src};
@@ -228,6 +230,8 @@ pub struct MixerGpu {
     mask: wgpu::ComputePipeline,
     epilogue: wgpu::ComputePipeline,
     uniforms: wgpu::Buffer,
+    /// Per-tick upload of `staging` into `uniforms` (no `write_buffer` allocation per tick).
+    belt: UploadBelt,
     staging: Box<[u8]>,
     ops: Box<[GpuOp]>,
     draws: Box<[Draw]>,
@@ -579,6 +583,7 @@ impl MixerGpu {
             mask,
             epilogue,
             staging: vec![0u8; usize::try_from(uniforms.size()).unwrap_or(0)].into_boxed_slice(),
+            belt: UploadBelt::new(device, UploadBelt::footprint(uniforms.size()), 1),
             uniforms,
             ops: Box::new([]),
             draws: Box::new([]),
@@ -653,9 +658,9 @@ impl MixerGpu {
     }
 
     /// Writes this tick's uniforms from the control state of `rt` (after
-    /// [`MixerRt::update`] with the same `slots`). `rt` must run the same program. One
-    /// `write_buffer` into wgpu staging memory; no allocation in our code. RT-safe apart from
-    /// the wgpu call (driver scope).
+    /// [`MixerRt::update`] with the same `slots`). `rt` must run the same program. Staged in a
+    /// preallocated [`UploadBelt`] slot and copied at the start of `record` (call it in the same
+    /// tick); no allocation in our code. RT-safe apart from the wgpu calls (driver scope).
     pub fn prepare(&mut self, queue: &wgpu::Queue, rt: &MixerRt, slots: &[SlotState]) {
         let program = Arc::clone(&self.program);
         let program = &*program;
@@ -783,8 +788,10 @@ impl MixerGpu {
             }
         }
         let used = (self.draws.len() + 1) * UNIFORM_STRIDE as usize;
+        self.belt.begin();
         if let Some(bytes) = self.staging.get(..used) {
-            driver(|| queue.write_buffer(&self.uniforms, 0, bytes));
+            // Copied into `uniforms` at the start of `record` (same tick).
+            self.belt.stage(queue, &self.uniforms, bytes);
         }
     }
 
@@ -833,6 +840,8 @@ impl MixerGpu {
 
 impl GpuRecorder for MixerGpu {
     fn record(&mut self, enc: &mut FrameEncoder<'_>) {
+        // This tick's uniforms (staged by `prepare`) land before any mixer dispatch.
+        self.belt.end(&mut enc.encoder);
         let pixels = self.pixels;
         self.empty.fill(true);
         // Whether the current live source exists (`EvalTrack { out: Live }` succeeded).

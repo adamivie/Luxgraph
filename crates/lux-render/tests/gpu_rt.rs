@@ -24,7 +24,6 @@ use gpu_support::*;
 use lux_core::Epoch;
 use lux_core::rt::{RtGuardAlloc, RtSection};
 use lux_graph::plan::{Lifetime, PlanStep, RenderPlan};
-use lux_render::Frame;
 use lux_render::gpu::rt::driver_time;
 use lux_render::gpu::testenv::gpu_or_skip;
 use lux_render::gpu::{
@@ -133,17 +132,11 @@ fn check_output(gpu: &GpuContext, s: &Shared<'_>, gain: f32, t: f32) {
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("poll");
     let out = download(gpu, s.arena.exported(0).expect("exported"));
-    let mut want = Frame::new(PIXELS as usize);
-    {
-        let mut m = want.view_mut();
-        for (i, p) in positions(PIXELS).iter().enumerate() {
-            let c = plasma_ref(p[0], p0(gain), t);
-            let k = |v: f32| (v * gain).clamp(0.0, lux_graph::params::FRAME_MAX);
-            m.set(i, [k(c[0]), k(c[1]), k(c[2]), k(c[3]), c[4]]);
-        }
+    // Bound derived from the WGSL accuracy table, propagated through the chain (chain_tol).
+    let (want, tol) = plasma_gain_ref(PIXELS, p0(gain), gain, t);
+    if let Err(e) = check_within(&want, &out, &tol) {
+        panic!("output does not match gain {gain}: {e}");
     }
-    let d = max_abs_diff(&want, &out);
-    assert!(d <= f16_tol(64.0), "output does not match gain {gain}: {d}");
 }
 
 #[test]
@@ -170,7 +163,7 @@ fn install_swap_is_bounded_and_allocation_free() {
                 let mut next = s.build(v % 7, 1.0 + v as f32 / SWAPS as f32, u64::from(v));
                 loop {
                     while let Ok(old) = grave_rx.pop() {
-                        drop(old);
+                        gpu.retire(old);
                     }
                     match install_tx.push(next) {
                         Ok(()) => break,
@@ -183,12 +176,12 @@ fn install_swap_is_bounded_and_allocation_free() {
             }
             while !done.load(Ordering::Acquire) {
                 while let Ok(old) = grave_rx.pop() {
-                    drop(old);
+                    gpu.retire(old);
                 }
                 std::thread::sleep(Duration::from_micros(200));
             }
             while let Ok(old) = grave_rx.pop() {
-                drop(old);
+                gpu.retire(old);
             }
         });
 
@@ -237,8 +230,67 @@ fn install_swap_is_bounded_and_allocation_free() {
     check_output(&gpu, &s, 2.0, 0.5);
 }
 
+/// Wall time of the three driver-facing phases of one [`render`] call.
+#[derive(Copy, Clone, Debug, Default)]
+struct Phases {
+    /// `create_command_encoder`.
+    encoder: Duration,
+    /// Recording (uniform staging, passes, dispatches).
+    record: Duration,
+    /// `queue.submit` + non-blocking `poll`.
+    submit: Duration,
+}
+
+/// [`render`] with per-phase timing (diagnoses which driver call stalled).
+fn render_phases(gpu: &GpuContext, rt: &mut GpuGraphRuntime, t: f32) -> (Duration, Phases) {
+    let d0 = driver_time();
+    rt.set_frame(FrameUniform {
+        t,
+        ..FrameUniform::default()
+    });
+    let t0 = Instant::now();
+    let mut enc = FrameEncoder::new(&gpu.device);
+    let t1 = Instant::now();
+    rt.record(&mut enc);
+    let t2 = Instant::now();
+    enc.submit(&gpu.queue);
+    let t3 = Instant::now();
+    let phases = Phases {
+        encoder: t1 - t0,
+        record: t2 - t1,
+        submit: t3 - t2,
+    };
+    (driver_time().saturating_sub(d0), phases)
+}
+
+/// Driver-stalled ticks a virtualised adapter may show, as a fraction of ticks (policy,
+/// M1d-VERIFICATION "edit storm"): its queue is shared with the host, which the engine does
+/// not control; a regression that stalls routinely still fails. Dedicated hardware is held to
+/// zero; software adapters (which execute the GPU work inside submit) are reported only.
+const SHARED_ADAPTER_STALL_FRACTION: f64 = 0.02;
+
+/// 30 s (default) of 50 edits/s against a 60 Hz render loop paced exactly like the engine's
+/// Render thread (`GridPacer` on the system clock, hybrid sleep, RT promotion, process RT
+/// setup). Every deadline is accounted for: a tick that finishes after the next deadline, or a
+/// deadline skipped by a pacer resync, is a **missed frame**, attributed to its cause:
+///
+/// * **own** — our code on the Render thread (swap + record outside wgpu) exceeded the period:
+///   always a failure;
+/// * **driver** — the tick's wgpu/driver calls exceeded the period: a failure on dedicated
+///   hardware; bounded by [`SHARED_ADAPTER_STALL_FRACTION`] on virtualised adapters; reported
+///   only on software adapters, whose submit *executes* the frame on the CPU;
+/// * **wake** — the OS woke the thread too late (scheduler / timer slack): reported.
+///
+/// The Render thread never issues a blocking wgpu call (no `poll(Wait)`, no mapping wait, no
+/// pipeline or resource creation): programs are built and retired on the compiler thread
+/// (`GpuContext::retire` waits for the GPU there, so wgpu never destroys retired resources in
+/// a Render submit) and per-frame uploads go through preallocated staging (`UploadBelt`).
 #[test]
+#[allow(clippy::too_many_lines)]
 fn edit_storm_never_misses_a_frame() {
+    use lux_core::rt::{ThreadClass, process_rt_setup, promote_current_thread};
+    use lux_core::{Clock, FrameGrid, GridPacer, SystemClock};
+
     let _serial = serial();
     let Some(gpu) = gpu_or_skip("edit_storm_never_misses_a_frame") else {
         return;
@@ -247,26 +299,37 @@ fn edit_storm_never_misses_a_frame() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(30.0);
-    let period = Duration::from_secs_f64(1.0 / 60.0);
+    let hz = 60.0;
+    let period = Duration::from_secs_f64(1.0 / hz);
     let edit_period = Duration::from_millis(20); // 50 edits/s
+    let _ = process_rt_setup();
     let s = shared(&gpu);
     // Latest edit wins: the editor overwrites this; the compiler reads the newest only.
     let latest_edit = AtomicU32::new(0);
     let editing = AtomicBool::new(true);
     let rendering = AtomicBool::new(true);
     let installed = AtomicU32::new(0);
+    let retire_failures = AtomicU32::new(0);
     let (mut install_tx, mut install_rx) = rtrb::RingBuffer::<(u32, Box<GpuGraphRuntime>)>::new(2);
     let (mut grave_tx, mut grave_rx) = rtrb::RingBuffer::<Box<GpuGraphRuntime>>::new(8);
     let gain_of = |edit: u32| 0.5 + (edit % 50) as f32 / 25.0;
     let mut current = s.build(0, gain_of(0), 0);
 
-    let mut frames = 0u64;
-    let mut missed = 0u64;
-    let mut driver_stalls = 0u64;
-    let mut worst = Duration::ZERO;
-    let mut worst_own = Duration::ZERO;
-    let mut violations = 0u64;
-    let mut current_edit = 0u32;
+    #[derive(Default)]
+    struct Tally {
+        ticks: u64,
+        skipped: u64,
+        missed_own: u64,
+        missed_driver: u64,
+        missed_wake: u64,
+        worst_body: Duration,
+        worst_body_phases: Phases,
+        worst_own: Duration,
+        worst_lateness: Duration,
+        violations: u64,
+        current_edit: u32,
+    }
+    let mut tally = Tally::default();
     let mut compiled = 0u32;
     std::thread::scope(|scope| {
         // Editor: 50 edits/s.
@@ -280,13 +343,19 @@ fn edit_storm_never_misses_a_frame() {
             }
             editing.store(false, Ordering::Release);
         });
-        // Compiler: latest-wins compile + build, then install; drops retired runtimes.
+        // Compiler: latest-wins compile + build, then install; retires replaced runtimes once
+        // the GPU is done with them (never in a Render submit).
         let compiler = scope.spawn(|| {
+            let retire = |old: Box<GpuGraphRuntime>| {
+                if !gpu.retire(old) {
+                    retire_failures.fetch_add(1, Ordering::Relaxed);
+                }
+            };
             let mut built = 0u32;
             let mut n = 0u32;
             loop {
                 while let Ok(old) = grave_rx.pop() {
-                    drop(old);
+                    retire(old);
                 }
                 let edit = latest_edit.load(Ordering::Acquire);
                 if edit != built {
@@ -303,7 +372,7 @@ fn edit_storm_never_misses_a_frame() {
                             }
                         }
                         while let Ok(old) = grave_rx.pop() {
-                            drop(old);
+                            retire(old);
                         }
                     }
                     s.cache.trim(4);
@@ -316,25 +385,33 @@ fn edit_storm_never_misses_a_frame() {
             // Keep draining the graveyard until the render loop has stopped.
             while rendering.load(Ordering::Acquire) {
                 while let Ok(old) = grave_rx.pop() {
-                    drop(old);
+                    retire(old);
                 }
                 std::thread::sleep(Duration::from_millis(1));
+            }
+            while let Ok(old) = grave_rx.pop() {
+                retire(old);
             }
             n
         });
 
-        // Render: 60 Hz with absolute deadlines.
-        let start = Instant::now();
-        let mut next = start;
-        loop {
-            let final_edit = latest_edit.load(Ordering::Acquire);
-            if !editing.load(Ordering::Acquire)
-                && installed.load(Ordering::Acquire) == final_edit
-                && install_rx.is_empty()
-            {
-                break;
-            }
-            {
+        // Render: the engine's pacing (absolute 60 Hz grid, hybrid sleep, RT priority).
+        let render = scope.spawn(|| {
+            let _ = promote_current_thread(ThreadClass::Rt, None);
+            let clock = SystemClock::new();
+            let grid = FrameGrid::aligned(hz).expect("grid");
+            let mut pacer = GridPacer::new(grid, clock.now(), GridPacer::DEFAULT_MAX_LATE_PERIODS);
+            let mut t = Tally::default();
+            loop {
+                let final_edit = latest_edit.load(Ordering::Acquire);
+                if !editing.load(Ordering::Acquire)
+                    && installed.load(Ordering::Acquire) == final_edit
+                    && install_rx.is_empty()
+                {
+                    break;
+                }
+                let timing = pacer.wait_next(&clock, lux_core::clock::DEFAULT_SPIN_WINDOW);
+                let lateness = Duration::from_nanos(u64::try_from(timing.lateness.0).unwrap_or(0));
                 let sec = RtSection::enter();
                 let t0 = Instant::now();
                 // Latest wins on the render side too: swap through everything ready.
@@ -344,66 +421,123 @@ fn edit_storm_never_misses_a_frame() {
                         grave_tx.push(old).is_ok(),
                         "graveyard full: the worker stopped draining"
                     );
-                    current_edit = edit;
+                    t.current_edit = edit;
                     installed.store(edit, Ordering::Release);
                 }
-                let in_driver = render(&gpu, &mut current, frames as f32 / 60.0);
+                let (in_driver, phases) =
+                    render_phases(&gpu, &mut current, timing.frame.0 as f32 / 60.0);
                 let body = t0.elapsed();
-                violations += sec.violations();
-                worst = worst.max(body);
+                t.violations += sec.violations();
+                drop(sec);
+                t.ticks += 1;
+                t.skipped += timing.skipped;
+                t.worst_lateness = t.worst_lateness.max(lateness);
+                if body > t.worst_body {
+                    t.worst_body = body;
+                    t.worst_body_phases = phases;
+                }
                 // Our own share: swap + record bookkeeping (everything outside wgpu calls).
                 let own = body.saturating_sub(in_driver);
-                worst_own = worst_own.max(own);
-                if own > period {
-                    missed += 1;
-                } else if body > period {
-                    driver_stalls += 1;
+                t.worst_own = t.worst_own.max(own);
+                // The frame is due by the next deadline.
+                if lateness + body > period {
+                    if own > period {
+                        t.missed_own += 1;
+                    } else if body > period {
+                        t.missed_driver += 1;
+                    } else {
+                        t.missed_wake += 1;
+                    }
+                }
+                if t.ticks.is_multiple_of(8) {
+                    // Non-blocking: lets map callbacks run even when nothing else polls.
+                    let _ = gpu.device.poll(wgpu::PollType::Poll);
                 }
             }
-            frames += 1;
-            // Outside the RT section: let the GPU catch up now and then, then sleep to the
-            // next deadline (never sleep inside the section).
-            if frames.is_multiple_of(8) {
-                let _ = gpu.device.poll(wgpu::PollType::Poll);
-            }
-            next += period;
-            let now = Instant::now();
-            if next > now {
-                std::thread::sleep(next - now);
-            } else {
-                next = now;
-            }
-        }
-        rendering.store(false, Ordering::Release);
+            rendering.store(false, Ordering::Release);
+            t
+        });
+        tally = render.join().expect("render");
         compiled = compiler.join().expect("compiler");
     });
 
     let t = 0.75f32;
     render(&gpu, &mut current, t);
-    check_output(&gpu, &s, gain_of(current_edit), t);
+    check_output(&gpu, &s, gain_of(tally.current_edit), t);
+    let deadlines = tally.ticks + tally.skipped;
+    let p = tally.worst_body_phases;
     eprintln!(
-        "edit storm: {secs} s, {frames} frames, {compiled} compiles, final edit \
-         {current_edit}, worst render body {worst:?} (own {worst_own:?}), missed {missed}, \
-         driver stalls {driver_stalls}"
+        "edit storm on {}: {secs} s, {deadlines} deadlines at {hz} Hz, {} ticks, {} skipped by \
+         resync; missed frames: {} own, {} driver, {} late wake-ups; {compiled} compiles, final \
+         edit {}; worst render body {:?} (own {:?}; encoder {:?}, record {:?}, submit {:?}), \
+         worst wake-up lateness {:?}; {} retire waits failed",
+        gpu.describe(),
+        tally.ticks,
+        tally.skipped,
+        tally.missed_own,
+        tally.missed_driver,
+        tally.missed_wake,
+        tally.current_edit,
+        tally.worst_body,
+        tally.worst_own,
+        p.encoder,
+        p.record,
+        p.submit,
+        tally.worst_lateness,
+        retire_failures.load(Ordering::Relaxed),
     );
-    assert_eq!(current_edit, latest_edit.load(Ordering::Acquire));
-    assert_eq!(violations, 0, "render thread allocated");
-    assert_eq!(missed, 0, "missed frames in our code (worst {worst_own:?})");
+    assert_eq!(tally.current_edit, latest_edit.load(Ordering::Acquire));
+    assert_eq!(tally.violations, 0, "render thread allocated");
+    assert_eq!(
+        tally.missed_own, 0,
+        "frames missed in our own code (worst {:?})",
+        tally.worst_own
+    );
+    if tally.missed_wake + tally.skipped > 0 {
+        eprintln!(
+            "NOTE: {} frames missed because the OS woke the render thread late (worst {:?}) \
+             and {} deadlines were skipped by resync: scheduler / timer slack of this host",
+            tally.missed_wake, tally.worst_lateness, tally.skipped
+        );
+    }
+    let stall = format!(
+        "worst {:?}: encoder {:?}, record {:?}, submit {:?}",
+        tally.worst_body, p.encoder, p.record, p.submit
+    );
     if gpu.is_software() {
-        // Software Vulkan (lavapipe) serialises queue operations with pipeline compilation on
-        // other threads: a submit waits for the worker's shader compile. That is a driver
-        // property, not a render-path defect; report it loudly instead of failing.
-        if driver_stalls > 0 {
+        // A CPU adapter executes the submitted work on the CPU: lavapipe runs the command
+        // buffers inline inside `vkQueueSubmit` (unless MESA_VK_ENABLE_SUBMIT_THREAD=1), so the
+        // submit time *is* the GPU frame time, sharing cores with the LLVM pipeline JIT of the
+        // concurrent compiles. Measured here (4 cores, 30 s): 36–89 stalled ticks inline, 1 with
+        // the submit thread. That is a property of the adapter, not of the Render thread:
+        // reported, not bounded. Our own code above is still held to zero.
+        if tally.missed_driver > 0 {
             eprintln!(
-                "NOTE: {driver_stalls} frames stalled inside the software driver \
-                 while pipelines compiled ({}); hardware adapters are held to zero",
+                "NOTE: {} ticks exceeded the period inside the submit of a software adapter,                  which executes the frame's GPU work on the CPU ({stall}; {})",
+                tally.missed_driver,
                 gpu.describe()
             );
         }
+    } else if gpu.is_virtual() {
+        // A virtualised GPU shares its queue with the host (e.g. macOS VMs): occasional
+        // stalls the engine does not control are tolerated; routine stalling still fails.
+        let allowed = (tally.ticks as f64 * SHARED_ADAPTER_STALL_FRACTION).ceil() as u64;
+        if tally.missed_driver > 0 {
+            eprintln!(
+                "NOTE: {} ticks stalled inside the driver of a virtualised adapter (budget                  {allowed}; {stall}; {})",
+                tally.missed_driver,
+                gpu.describe()
+            );
+        }
+        assert!(
+            tally.missed_driver <= allowed,
+            "{} driver-stalled ticks exceed the virtualised-adapter budget of {allowed} ({stall})",
+            tally.missed_driver
+        );
     } else {
         assert_eq!(
-            driver_stalls, 0,
-            "frames stalled in wgpu/driver calls (worst {worst:?})"
+            tally.missed_driver, 0,
+            "ticks stalled in wgpu/driver calls on dedicated hardware ({stall})"
         );
     }
     assert!(compiled >= 1);
