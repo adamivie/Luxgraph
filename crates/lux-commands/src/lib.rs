@@ -46,13 +46,16 @@ pub use envelope::{
     ApplyResult, ClientId, CommandEnvelope, GestureId, GroupRef, Origin, TxnId, UndoEntryId,
     UndoPolicy,
 };
-pub use gesture::{GestureBegin, GestureEnd, GestureTable};
+pub use gesture::{GestureBegin, GestureBeginResult, GestureEnd, GestureFinish, GestureTable};
 pub use handler::{
     Applied, ApplyCx, Change, CmdError, CommandHandler, DocLimits, NodeCatalog, ValidationReason,
 };
-pub use live::LiveOp;
+pub use live::{LiveOp, OutputOp, SlotResolver, TransportOp};
 pub use patch::{DocPatch, PatchError, PatchOp, PatchOrigin};
 pub use path::{DocPath, DocPathError, Seg};
 pub use processor::{BatchOutcome, CommandProcessor, ProcessorConfig};
-pub use txn::{TxnAbortReport, TxnTable};
-pub use undo::{CoalesceKey, CoalesceKind, UndoConfig, UndoEntry, UndoLog, UndoScope};
+pub use txn::{OpenTxn, TxnAbortReport, TxnTable};
+pub use undo::{
+    CoalesceKey, CoalesceKind, CoalesceState, HistoryItem, RecordBatch, UndoConfig, UndoEntry,
+    UndoLog, UndoScope,
+};

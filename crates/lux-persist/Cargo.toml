@@ -1,0 +1,29 @@
+[package]
+name = "lux-persist"
+description = "LuxGraph persistence (06 §16–§19): canonical JSON, migrations, ProjectStore open/save, AssetStore, autosave journal, recovery, project lock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lux-core.workspace = true
+lux-model.workspace = true
+lux-commands.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+crc32c.workspace = true
+ulid = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true
