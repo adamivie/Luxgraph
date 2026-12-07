@@ -328,7 +328,7 @@ const CHASE_PARAMS: &[ParamDescriptor] = &[
         1000.0,
         1.0,
         Unit::None,
-        "Edge ramp length in pixels.",
+        "Edge ramp length in pixels (edges are anti-aliased over at least one pixel).",
     ),
     float(
         "speed",
@@ -412,7 +412,13 @@ pub(crate) fn directed(
     }
 }
 
-/// Soft pulse `[0, width)` with `softness`-pixel ramps at both ends.
+/// Soft pulse `[0, width)` with `softness`-pixel ramps at both ends (at most half the width,
+/// at least one pixel).
+///
+/// The one-pixel floor anti-aliases hard edges (`softness = 0`): the pulse is continuous in
+/// `m`, including across the period wrap (0 at `m = 0` and as `m → period`), so a last-bit
+/// difference between backends in `m` cannot switch a pixel fully on or off (conditioning
+/// rule, see [`Op::Div`]). Pulses narrower than two pixels peak below 1 (their coverage).
 fn pulse(
     b: &mut IrBuilder,
     p: &ParamRefs,
@@ -423,6 +429,8 @@ fn pulse(
     let half = b.konst(0.5);
     let hw = b.mul(width, half);
     let soft = b.min(soft, hw);
+    let one_px = b.konst(1.0);
+    let soft = b.max(soft, one_px);
     let zero = b.konst(0.0);
     let rise = b.smoothstep(zero, soft, m);
     let e0 = b.sub(width, soft);
