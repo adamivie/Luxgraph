@@ -38,7 +38,10 @@ impl StateStore {
     /// Allocation-free: `new_states` was pre-sized by the Compiler.
     ///
     /// Carry pairs whose indices are out of range are ignored (the slot keeps whatever
-    /// `new_states` holds there). M0 has no migrations (02 §21).
+    /// `new_states` holds there). Migrations (`plan.migrate`, 02 §8.5) then move what survives
+    /// a signature change from the old object into the fresh one with
+    /// [`migrate_state`](lux_graph::state::migrate_state); the old object stays in the returned
+    /// array for retirement.
     pub fn install(
         &mut self,
         plan: &StatePlan,
@@ -65,6 +68,14 @@ impl StateStore {
                 }
             }
         }
+        for &(old, new) in &plan.migrate {
+            if let (Some(Some(o)), Some(Some(f))) = (
+                self.objs.get_mut(old as usize),
+                new_states.get_mut(new as usize),
+            ) {
+                lux_graph::state::migrate_state(o, f);
+            }
+        }
         std::mem::swap(&mut self.objs, &mut new_states);
         new_states
     }
@@ -80,6 +91,39 @@ impl StateStore {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod migrate_tests {
+    use lux_core::id::Id;
+    use lux_graph::instance::GraphInstanceId;
+    use lux_graph::state::{StateInit, StateKey, plan_states};
+
+    use super::*;
+
+    #[test]
+    fn a_resized_buffer_keeps_its_prefix() {
+        let key = |sig| StateKey {
+            instance: GraphInstanceId(1),
+            node: Id::from_u128(1),
+            slot: 1,
+            signature: sig,
+        };
+        let a = plan_states(&[], &[(key(1), StateInit::PixelBuf { len: 3 })]);
+        let mut store = StateStore::new();
+        let _ = store.install(&a.plan, a.new_states);
+        if let Some(StateObj::CpuBuf(b)) = store.get_mut(0) {
+            b.copy_from_slice(&[1.0, 2.0, 3.0]);
+        }
+        let b = plan_states(&a.plan.keys, &[(key(2), StateInit::PixelBuf { len: 4 })]);
+        assert_eq!(&*b.plan.migrate, &[(0, 0)]);
+        let retired = store.install(&b.plan, b.new_states);
+        assert!(retired[0].is_some(), "the old object is retired, not dropped");
+        let Some(StateObj::CpuBuf(buf)) = store.get_mut(0) else {
+            panic!("migrated buffer")
+        };
+        assert_eq!(&**buf, &[1.0, 2.0, 3.0, 0.0]);
     }
 }
 

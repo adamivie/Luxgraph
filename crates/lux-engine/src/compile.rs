@@ -18,7 +18,7 @@ use lux_core::time::Epoch;
 use lux_graph::caps::BackendKind;
 use lux_graph::compile::{CompileCx, CompiledInstance, GraphCompiler};
 use lux_graph::fusion::FusionMode;
-use lux_graph::state::{StateInit, StateKey, plan_states};
+use lux_graph::state::{StateInit, StateKey, plan_states_with};
 use lux_graph::{GraphOwner, GraphProgram, NodeRegistry, StateObj};
 use lux_ic::IcDb;
 use lux_mixer::{
@@ -99,6 +99,8 @@ pub struct ShowCompiler {
     graveyard: Option<Graveyard>,
     prev: Option<Arc<CompiledShow>>,
     prev_state_keys: Box<[StateKey]>,
+    /// Nodes whose state the next compile rebuilds fresh (02 §8.6 panic recovery).
+    force_fresh: std::collections::HashSet<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>,
     /// Epoch below which no new epoch is assigned (survives [`Self::reset`]).
     epoch_floor: Epoch,
     /// `(arena bytes, devices)` of the frame-bus buffers currently in circulation.
@@ -137,6 +139,7 @@ impl ShowCompiler {
             graveyard: None,
             prev: None,
             prev_state_keys: Box::default(),
+            force_fresh: std::collections::HashSet::new(),
             epoch_floor: Epoch::BOOT,
             encoded_capacity: None,
             gpu: None,
@@ -327,6 +330,12 @@ impl ShowCompiler {
 
     /// Forgets every incremental cache and the published-epoch mirror (Render lost its state,
     /// e.g. after a restart): the next compile carries nothing.
+    /// Rebuilds the state of `node` in `instance` fresh at the next compile instead of
+    /// carrying or migrating it (02 §8.6: the node panicked, its state may be corrupt).
+    pub fn force_fresh(&mut self, instance: lux_graph::GraphInstanceId, node: lux_core::id::NodeId) {
+        self.force_fresh.insert((instance, node));
+    }
+
     pub fn reset(&mut self) {
         self.output.clear();
         self.prev_state_keys = Box::default();
@@ -627,7 +636,11 @@ impl ShowCompiler {
             .map_or_else(Box::default, |p| params.carry_from(&p.params));
 
         // State plan against the previous published epoch (keep/fresh, 02 §8.5 / 01 §7.6).
-        let mut planned = plan_states(&self.prev_state_keys, &state_entries);
+        // Fresh-state panic recovery (02 §8.6): keys of nodes that panicked are rebuilt.
+        let forced = std::mem::take(&mut self.force_fresh);
+        let mut planned = plan_states_with(&self.prev_state_keys, &state_entries, |k| {
+            forced.contains(&(k.instance, k.node))
+        });
         // Grace-pool revive (01 §7.6, C38): a state rebuilt fresh whose key was parked by the
         // Graveyard (undo of a node removal within the grace period) gets its old object back.
         if let Some(graveyard) = &self.graveyard {
@@ -708,7 +721,7 @@ impl ShowCompiler {
             show,
             state_plan: planned.plan,
             new_states: planned.new_states,
-            migrations: Box::default(),
+            migrations: planned.plan.migrate.clone(),
             new_slots,
             slot_carry,
             runtimes,
