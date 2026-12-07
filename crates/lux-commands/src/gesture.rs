@@ -155,7 +155,10 @@ impl GestureTable {
             }
             self.owner.remove(&d.live);
             if req.commit
-                && let Some(v) = req.final_values.get(&d.live).and_then(|v| d.conv.convert(v))
+                && let Some(v) = req
+                    .final_values
+                    .get(&d.live)
+                    .and_then(|v| d.conv.convert(v))
                 && v != d.begin
             {
                 finish.commands.push(Command::Set(SetProperty {

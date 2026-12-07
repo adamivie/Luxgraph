@@ -10,20 +10,22 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lux_core::Diagnostic;
 use lux_core::id::TrackId;
 use lux_core::time::Epoch;
 use lux_graph::compile::{CompileCx, CompiledInstance, GraphCompiler};
 use lux_graph::state::{StateInit, StateKey, plan_states};
-use lux_graph::{GraphOwner, GraphProgram, NodeRegistry};
+use lux_graph::{GraphOwner, GraphProgram, NodeRegistry, StateObj};
 use lux_ic::IcDb;
 use lux_mixer::{MixerRt, compile_mixer};
 use lux_model::{Document, ParamPath, ParamTableBuilder};
-use lux_output::{EncodedBuffers, PlanCx, compile_output_plan, resolve_layout};
+use lux_output::{EncodedBuffers, OutputPlanner, PlanCx, PlannerStats, resolve_layout};
 use lux_render::GraphRuntime;
 use lux_stage::{StageCompiler, export_layout};
 
+use crate::compiler::graveyard::Graveyard;
 use crate::show::{CompiledShow, ProgramInstance, ShowSwap};
 
 /// Diagnostic codes raised by the engine's compile orchestration (01 §21 namespace).
@@ -51,6 +53,9 @@ pub enum CompileError {
     /// A subsystem compiler panicked; the message is the panic payload if it was a string.
     #[error("internal error: the show compiler panicked: {0}")]
     Panicked(String),
+    /// The job observed its cooperative cancel flag (superseded or over `cancel_after`).
+    #[error("compile cancelled")]
+    Cancelled,
 }
 
 /// Compile inputs and the mirror of the last published epoch that outlive one compile.
@@ -63,8 +68,14 @@ pub struct ShowCompiler {
     registry: NodeRegistry,
     ics: IcDb,
     stage: StageCompiler,
+    /// Per-device incremental output planner (04 §10.7): unchanged controllers are reused.
+    output: OutputPlanner,
+    /// Grace pool for revives (01 §7.6); `None` in offline renders and tests.
+    graveyard: Option<Graveyard>,
     prev: Option<Arc<CompiledShow>>,
     prev_state_keys: Box<[StateKey]>,
+    /// Epoch below which no new epoch is assigned (survives [`Self::reset`]).
+    epoch_floor: Epoch,
     /// `(arena bytes, devices)` of the frame-bus buffers currently in circulation.
     encoded_capacity: Option<(usize, usize)>,
 }
@@ -77,8 +88,11 @@ impl ShowCompiler {
             registry,
             ics,
             stage: StageCompiler::new(),
+            output: OutputPlanner::new(),
+            graveyard: None,
             prev: None,
             prev_state_keys: Box::default(),
+            epoch_floor: Epoch::BOOT,
             encoded_capacity: None,
         }
     }
@@ -103,18 +117,81 @@ impl ShowCompiler {
     /// [`CompileError::Panicked`] if a subsystem compiler panicked. The compiler's mirror of
     /// the published epoch is left unchanged in that case.
     pub fn compile(&mut self, doc: &Document, render_hz: f32) -> Result<ShowSwap, CompileError> {
-        // RT-AUDIT: not an RT path; the catch_unwind scope is the 01 §19.4 compile-job guard.
-        let r = catch_unwind(AssertUnwindSafe(|| self.compile_inner(doc, render_hz)));
-        r.map_err(|payload| CompileError::Panicked(panic_message(payload.as_ref())))
+        self.compile_with(doc, render_hz, None, &AtomicBool::new(false))
     }
 
-    fn compile_inner(&mut self, doc: &Document, render_hz: f32) -> ShowSwap {
-        let epoch = self.prev.as_ref().map_or(Epoch::BOOT, |p| p.epoch).next();
+    /// Compiles `doc` for the Compiler thread (01 §7.5): `epoch` is the epoch the scheduler
+    /// assigned (raised to the successor of the previous epoch if it is not newer), and
+    /// `cancel` is polled between phases.
+    ///
+    /// # Errors
+    /// [`CompileError::Panicked`] as for [`Self::compile`]; [`CompileError::Cancelled`] if
+    /// `cancel` was observed. In both cases the mirror of the published epoch is unchanged.
+    pub fn compile_with(
+        &mut self,
+        doc: &Document,
+        render_hz: f32,
+        epoch: Option<Epoch>,
+        cancel: &AtomicBool,
+    ) -> Result<ShowSwap, CompileError> {
+        // RT-AUDIT: not an RT path; the catch_unwind scope is the 01 §19.4 compile-job guard.
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            self.compile_inner(doc, render_hz, epoch, cancel)
+        }));
+        match r {
+            Ok(Some(swap)) => Ok(swap),
+            Ok(None) => Err(CompileError::Cancelled),
+            Err(payload) => {
+                // A panic may have left the incremental output cache half-updated.
+                self.output.clear();
+                Err(CompileError::Panicked(panic_message(payload.as_ref())))
+            }
+        }
+    }
+
+    /// Connects the grace pool: fresh states whose key the Graveyard parked are revived.
+    pub fn set_graveyard(&mut self, graveyard: Graveyard) {
+        self.graveyard = Some(graveyard);
+    }
+
+    /// Reuse statistics of the last output-plan compile (04 §10.7).
+    #[must_use]
+    pub fn output_stats(&self) -> PlannerStats {
+        self.output.last_stats()
+    }
+
+    /// Forgets every incremental cache and the published-epoch mirror (Render lost its state,
+    /// e.g. after a restart): the next compile carries nothing.
+    pub fn reset(&mut self) {
+        self.output.clear();
+        self.prev_state_keys = Box::default();
+        if let Some(prev) = self.prev.take() {
+            // Keep epochs monotone across the reset.
+            self.epoch_floor = prev.epoch;
+        }
+    }
+
+    fn compile_inner(
+        &mut self,
+        doc: &Document,
+        render_hz: f32,
+        requested: Option<Epoch>,
+        cancel: &AtomicBool,
+    ) -> Option<ShowSwap> {
+        let floor = self.prev.as_ref().map_or(self.epoch_floor, |p| p.epoch);
+        let epoch = match requested {
+            Some(e) if e > floor => e,
+            _ => floor.next(),
+        };
+        let cancelled = || cancel.load(Ordering::Relaxed);
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let render_hz = sanitize_hz(render_hz, &mut diagnostics);
 
         // Stage (03).
         let stage = self.stage.compile(&doc.stage);
+        if cancelled() {
+            return None;
+        }
         diagnostics.extend(stage.diagnostics.iter().cloned());
         let pixels = stage.table().len as usize;
 
@@ -211,6 +288,10 @@ impl ShowCompiler {
             impls_per_instance.push(impls);
         }
 
+        if cancelled() {
+            return None;
+        }
+
         // Mixer (05).
         let mixer_out = compile_mixer(&doc.mixer, &mut params, &|t| instance_of.get(&t).copied());
         diagnostics.extend(
@@ -226,7 +307,10 @@ impl ShowCompiler {
             sacn_cid: Some(sacn_cid_for_project(doc.project.id.to_u128())),
             ..PlanCx::new(&self.ics, render_hz, epoch)
         };
-        let plan = compile_output_plan(
+        if cancelled() {
+            return None;
+        }
+        let plan = self.output.compile(
             &doc.stage,
             &stage.patch,
             stage.table(),
@@ -249,7 +333,25 @@ impl ShowCompiler {
             .map_or_else(Box::default, |p| params.carry_from(&p.params));
 
         // State plan against the previous published epoch (keep/fresh, 02 §8.5 / 01 §7.6).
-        let planned = plan_states(&self.prev_state_keys, &state_entries);
+        let mut planned = plan_states(&self.prev_state_keys, &state_entries);
+        // Grace-pool revive (01 §7.6, C38): a state rebuilt fresh whose key was parked by the
+        // Graveyard (undo of a node removal within the grace period) gets its old object back.
+        if let Some(graveyard) = &self.graveyard {
+            for &i in &*planned.plan.reset {
+                let i = i as usize;
+                let (Some(key), Some(slot)) =
+                    (planned.plan.keys.get(i), planned.new_states.get_mut(i))
+                else {
+                    continue;
+                };
+                if let Some(obj) = graveyard.revive(key)
+                    && compatible(slot.as_ref(), &obj)
+                {
+                    // The fresh object is dropped here, on the Compiler thread.
+                    *slot = Some(obj);
+                }
+            }
+        }
 
         // Runtimes (preallocated here; Render only moves them in).
         let runtimes: Box<[GraphRuntime]> = programs
@@ -296,9 +398,12 @@ impl ShowCompiler {
             diagnostics: diagnostics.into(),
         });
         self.prev = Some(Arc::clone(&show));
-        self.prev_state_keys = planned.plan.keys.clone();
+        let prev_state_keys: Arc<[StateKey]> = Arc::from(std::mem::replace(
+            &mut self.prev_state_keys,
+            planned.plan.keys.clone(),
+        ));
 
-        ShowSwap {
+        Some(ShowSwap {
             show,
             state_plan: planned.plan,
             new_states: planned.new_states,
@@ -308,7 +413,18 @@ impl ShowCompiler {
             runtimes,
             mixer: Some(mixer),
             encoded,
-        }
+            prev_state_keys,
+            applied: false,
+        })
+    }
+}
+
+/// A revived object may replace a fresh one only if it has the same shape.
+fn compatible(fresh: Option<&StateObj>, revived: &StateObj) -> bool {
+    match (fresh, revived) {
+        (Some(StateObj::CpuBuf(a)), StateObj::CpuBuf(b)) => a.len() == b.len(),
+        (Some(StateObj::Custom(_)), StateObj::Custom(_)) => true,
+        _ => false,
     }
 }
 

@@ -149,7 +149,10 @@ mod tests {
 
     #[test]
     fn subsumption() {
-        assert!(subsumes(&json!({"a": 0.1}), &json!({"a": f64::from(0.1f32), "b": 1})));
+        assert!(subsumes(
+            &json!({"a": 0.1}),
+            &json!({"a": f64::from(0.1f32), "b": 1})
+        ));
         assert!(!subsumes(&json!({"a": 1, "zz": 2}), &json!({"a": 1})));
         assert!(!subsumes(&json!([1, 2]), &json!([1, 2, 3])));
         assert!(subsumes(&json!(null), &json!(null)));

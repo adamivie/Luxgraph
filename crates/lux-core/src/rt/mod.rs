@@ -28,7 +28,7 @@ pub mod thread;
 pub use alloc::{RtGuardAlloc, RtSection, RtUnchecked};
 pub use event::{ClientKind, ControlEvent, RtEvent, SourceTag, TransportEvent, TransportOpTag};
 pub use heartbeat::Heartbeat;
-pub use overrides::{FrameFlags, OutputOverrides};
+pub use overrides::{FrameFlags, OutputOverrides, StallPolicyRt};
 pub use ring::FixedRing;
 pub use slot::{SlotId, SlotState, SlotTable, Smoothing};
 pub use stats::{FrameStats, NodeTiming};

@@ -15,8 +15,7 @@ use smallvec::SmallVec;
 
 use crate::command::Command;
 use crate::envelope::{
-    AnyId, ApplyResult, ClientId, CommandEnvelope, GroupRef, Origin, TxnId, UndoEntryId,
-    UndoPolicy,
+    AnyId, ApplyResult, ClientId, CommandEnvelope, GroupRef, Origin, TxnId, UndoEntryId, UndoPolicy,
 };
 use crate::gesture::{GestureBegin, GestureBeginResult, GestureEnd, GestureTable};
 use crate::handler::{ApplyCx, CmdError, DocLimits, NodeCatalog, ValidationReason};
@@ -136,6 +135,9 @@ impl CommandProcessor {
 
     /// Apply one envelope atomically (01 §6.3 batch algorithm, after authorization).
     ///
+    /// Envelopes with `seq == 0` and those of [`ClientId::SYSTEM`] are never deduplicated
+    /// (engine-generated batches and journal replays of undo / redo carry no client `seq`).
+    ///
     /// Order: dedupe → `base_rev` → group → payload limits (L4) → per-command validate +
     /// apply (L2/L3, patch ops read right after each command) → document invariants (D1/D2,
     /// differential) → `dry_run` rollback or rev bump → undo record → patch / journal.
@@ -150,7 +152,8 @@ impl CommandProcessor {
         strict: bool,
         now: Instant,
     ) -> Result<BatchOutcome, CmdError> {
-        if !env.dry_run
+        let dedupe = !env.dry_run && env.seq != 0 && env.client != ClientId::SYSTEM;
+        if dedupe
             && let Some(cached) = self
                 .dedupe
                 .get(&env.client)
@@ -163,7 +166,7 @@ impl CommandProcessor {
             });
         }
         let outcome = self.apply_batch(env, origin, catalog, strict, now)?;
-        if let Some(j) = &outcome.journal {
+        if dedupe && let Some(j) = &outcome.journal {
             let q = self.dedupe.entry(j.client).or_default();
             q.push_back((j.seq, outcome.result.clone()));
             while q.len() > self.config.dedupe_window.max(1) {
@@ -529,12 +532,10 @@ impl CommandProcessor {
                 },
             ));
         }
-        let origin = self
-            .undo_origin(open.entry)
-            .unwrap_or_else(|| Origin {
-                client,
-                ..Origin::system()
-            });
+        let origin = self.undo_origin(open.entry).unwrap_or_else(|| Origin {
+            client,
+            ..Origin::system()
+        });
         let label = format!("Abort {}", open.label);
         match self.replay(&open.inverse, &origin, label.clone(), catalog) {
             Ok((_, outcome)) => {
@@ -593,14 +594,21 @@ impl CommandProcessor {
     }
 
     /// Restore a whole-document snapshot as a new revision (root `replace` patch, all dirt).
-    fn restore_snapshot(&mut self, snapshot: Document, origin: &Origin, label: String) -> BatchOutcome {
+    fn restore_snapshot(
+        &mut self,
+        snapshot: Document,
+        origin: &Origin,
+        label: String,
+    ) -> BatchOutcome {
         let base_rev = self.doc.rev;
         let mut dirty = DirtySet::new();
         dirty.classes = DirtyClass::all() - DirtyClass::VALUE_ONLY;
         for d in [&self.doc, &snapshot] {
             dirty.graphs.extend(d.graphs.keys().copied());
             dirty.props.extend(d.stage.props.keys().copied());
-            dirty.controllers.extend(d.stage.controllers.keys().copied());
+            dirty
+                .controllers
+                .extend(d.stage.controllers.keys().copied());
         }
         self.doc = snapshot;
         self.doc.rev = base_rev.next();

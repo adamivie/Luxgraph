@@ -346,8 +346,12 @@ pub(crate) fn classify(doc: &Document, anchor: Anchor, rest: &[Seg]) -> Class {
                             Some(LiveTarget::Direct(live(LiveMixerField::Intensity))),
                             Some((0.0, 4.0)),
                         ),
-                        Some("mute") => (Some(LiveTarget::Direct(live(LiveMixerField::Mute))), None),
-                        Some("blend") => (Some(LiveTarget::Blend(live(LiveMixerField::Blend))), None),
+                        Some("mute") => {
+                            (Some(LiveTarget::Direct(live(LiveMixerField::Mute))), None)
+                        }
+                        Some("blend") => {
+                            (Some(LiveTarget::Blend(live(LiveMixerField::Blend))), None)
+                        }
                         _ => (None, None),
                     };
                     match target {

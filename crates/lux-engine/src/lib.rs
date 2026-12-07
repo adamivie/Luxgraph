@@ -28,6 +28,8 @@ pub mod supervisor;
 pub mod telemetry;
 pub mod watchdog;
 
-pub use engine::{Engine, EngineError, EngineOptions, Prepared, RunReport, prepare};
+pub use engine::{
+    Engine, EngineError, EngineOptions, Prepared, RestartRequest, RunReport, prepare,
+};
 pub use offline::Offline;
 pub use show::{CompiledShow, ProgramInstance, ShowSwap};

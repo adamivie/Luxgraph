@@ -365,10 +365,7 @@ impl UndoLog {
         if scope == UndoScope::Mine {
             self.drop_redo();
         }
-        let mut e = self
-            .entries
-            .remove(i)
-            .ok_or(CmdError::NothingTo("undo"))?;
+        let mut e = self.entries.remove(i).ok_or(CmdError::NothingTo("undo"))?;
         self.bytes = self.bytes.saturating_sub(e.approx_bytes as usize);
         e.coalesce = None;
         Ok(e)

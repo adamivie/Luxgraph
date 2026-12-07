@@ -17,10 +17,22 @@
 
 pub mod auth;
 pub mod control;
+pub mod curve;
+pub mod discovery;
+pub mod dispatch;
 pub mod error;
+pub mod hub;
+pub mod lxpg;
+pub mod metrics;
+pub mod outbox;
 pub mod proto;
+pub mod rest;
+pub mod rpc;
+pub mod schema;
+pub mod session;
 pub mod server;
 pub mod stream;
+pub mod wire;
 
 pub use auth::{Permission, Role, RoleGrant};
 pub use control::{

@@ -5,6 +5,24 @@
 //! [`Engine`] is the library form of `lux-engine run`; tests drive it directly (with a
 //! loopback receiver instead of real controllers and without signals).
 //!
+//! **Supervision (01 §16, M1).** The Supervisor thread watches the Render, Output and Control
+//! heartbeats ([`crate::watchdog::WatchdogCore`]). A Render stall makes Output execute the
+//! stall policy on its own. Restarts are executed here, on Control (which owns the channels
+//! and may allocate):
+//!
+//! * **Render panic** outside node isolation: the Render thread returns its renderer; Control
+//!   drops the broken state, starts a fresh renderer on the same channels and pool, recompiles
+//!   the current document from scratch (fresh node state, new epoch) and replays the live
+//!   values. At most 3 restarts per 60 s ([`RestartBudget`]); then a process restart into safe
+//!   mode is requested ([`Engine::restart_request`]).
+//! * **Render hang** (> `render_restart_after`, 2 s): the hung thread is abandoned (it may keep
+//!   its show alive; that leak is accepted, 01 §16.4); Control creates new rings, a new render
+//!   pool and a new frame bus, hands the bus reader to Output (`OutputCmd::ReplaceBus`), and
+//!   republishes as above. A second hang requests safe mode.
+//!
+//! Output, its sockets and the API stay up throughout; Output holds (or fades / blacks, per
+//! policy) the last frame until the new Render publishes.
+//!
 //! ```text
 //!  Control ──C1 swap ring (Box<ShowSwap>)──▶ Render ──C7 frame bus──▶ Output ──UDP──▶
 //!     ▲  ◀──C2 retired ring (old epoch)────────┘│                       │
@@ -20,6 +38,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
+use lux_api::SafeModeReason;
 use lux_core::rt::{
     ControlEvent, FrameStats, Heartbeat, OutputOverrides, RtEvent, SourceTag, TransportEvent,
     TransportOpTag,
@@ -30,7 +49,9 @@ use lux_graph::NodeRegistry;
 use lux_ic::IcDb;
 use lux_model::Document;
 use lux_output::scheduler::{OutputCounters, OutputCountersSnapshot};
-use lux_output::{FrameOut, OutputRtPackage, OutputScheduler, frame_bus};
+use lux_output::{
+    FrameOut, OutputCmd, OutputCmdReturn, OutputRtPackage, OutputScheduler, frame_bus,
+};
 use lux_render::pool::build_render_pool;
 
 use crate::cli::SetArg;
@@ -39,8 +60,12 @@ use crate::output_thread::{OutputIo, output_main};
 use crate::params::{SetError, resolve_set, set_event};
 use crate::render::{RenderIo, RenderThreadCfg, Renderer, Retired, RtState, render_main};
 use crate::show::{CompiledShow, ShowSwap};
-use crate::supervisor::{OUTPUT_STALL_NS, Watched, render_stall_ns, supervisor_main};
+use crate::supervisor::{OUTPUT_STALL_NS, SupervisorHandle, render_stall_ns};
 use crate::telemetry::{SUMMARY_INTERVAL, Telemetry, Totals};
+use crate::watchdog::{
+    HealthFlags, RestartBudget, SupervisorEvent, ThreadRole, WatchdogConfig, WatchdogCore,
+    WatchedThread,
+};
 
 /// Capacity of the swap ring (C1).
 pub const SWAP_RING: usize = 4;
@@ -54,6 +79,8 @@ pub const RT_EVENT_RING: usize = 1024;
 pub const STATS_RING: usize = 4096;
 /// Capacity of the output-package rings.
 pub const OUTPUT_PKG_RING: usize = 4;
+/// Capacity of the other Control → Output command ring (and its return ring).
+pub const OUTPUT_CMD_RING: usize = 64;
 /// How long [`Engine::publish`] waits for Output to take a new package before sending the
 /// swap anyway.
 pub const PACKAGE_HANDOVER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -113,9 +140,80 @@ pub enum EngineError {
     /// A thread panicked and could not be joined cleanly.
     #[error("the {0} thread panicked")]
     ThreadPanicked(&'static str),
+    /// The engine stopped itself and asks to be restarted (into safe mode when given).
+    #[error("the engine requests a restart: {0}")]
+    RestartRequested(RestartRequest),
+    /// The API server could not be started (bind failures exit with code 3, 01 §2.4).
+    #[error(transparent)]
+    Serve(#[from] lux_api::server::ServerError),
+    /// The project is live in another engine (exit code 4; `--force-unlock` overrides).
+    #[error("the project is locked by {holder}; use --force-unlock to take it over")]
+    ProjectLocked {
+        /// The holder, as `id (pid N) on host`.
+        holder: String,
+    },
+    /// A project tool (`check`, `project check|fmt`) failed.
+    #[error(transparent)]
+    Tool(#[from] lux_persist::tools::ToolError),
+    /// Invalid command-line usage not caught by the parser (exit code 2).
+    #[error("{0}")]
+    Usage(String),
+}
+
+/// Process exit codes (01 §18.3).
+pub mod exit {
+    /// Success.
+    pub const OK: u8 = 0;
+    /// Generic error.
+    pub const ERROR: u8 = 1;
+    /// Usage error.
+    pub const USAGE: u8 = 2;
+    /// The API port could not be bound.
+    pub const BIND_FAILED: u8 = 3;
+    /// The project is locked by another engine.
+    pub const PROJECT_LOCKED: u8 = 4;
+    /// The project could not be loaded.
+    pub const LOAD_FAILED: u8 = 5;
+    /// Internal error / unclean stop (a thread died, a restart was requested).
+    pub const INTERNAL: u8 = 70;
+}
+
+/// Why the engine asks for a process restart (01 §16.4/§16.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestartRequest {
+    /// Restart into safe mode with this reason (`None` = normal restart).
+    pub safe_mode: Option<SafeModeReason>,
+    /// Human-readable cause.
+    pub reason: String,
+}
+
+impl std::fmt::Display for RestartRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.safe_mode {
+            Some(r) => write!(f, "{} (safe mode: {r:?})", self.reason),
+            None => f.write_str(&self.reason),
+        }
+    }
 }
 
 impl EngineError {
+    /// The process exit code for this error (01 §18.3).
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Load(_) | Self::IcDb(_) | Self::Tool(lux_persist::tools::ToolError::Load(_)) => {
+                exit::LOAD_FAILED
+            }
+            Self::Serve(lux_api::server::ServerError::Bind { .. }) => exit::BIND_FAILED,
+            Self::ProjectLocked { .. } => exit::PROJECT_LOCKED,
+            Self::Usage(_) => exit::USAGE,
+            Self::RenderFailed | Self::ThreadPanicked(_) | Self::RestartRequested(_) => {
+                exit::INTERNAL
+            }
+            _ => exit::ERROR,
+        }
+    }
+
     /// Wraps an I/O error with context.
     #[must_use]
     pub fn io(context: impl Into<String>, source: std::io::Error) -> Self {
@@ -146,6 +244,13 @@ pub struct EngineOptions {
     pub threads: usize,
     /// Telemetry summary interval.
     pub summary_interval: Duration,
+    /// Watchdog thresholds and the Render stall policy (`[watchdog]`).
+    pub watchdog: WatchdogConfig,
+    /// Safe mode for this boot (01 §16.5): outputs start disarmed unless
+    /// [`Self::safe_mode_arm_outputs`].
+    pub safe_mode: Option<SafeModeReason>,
+    /// `safe_mode.arm_outputs` (installs keep the show visible in safe mode).
+    pub safe_mode_arm_outputs: bool,
 }
 
 impl EngineOptions {
@@ -162,7 +267,16 @@ impl EngineOptions {
             sets: Vec::new(),
             threads: 0,
             summary_interval: SUMMARY_INTERVAL,
+            watchdog: WatchdogConfig::default(),
+            safe_mode: None,
+            safe_mode_arm_outputs: false,
         }
+    }
+
+    /// Whether outputs are armed at boot: `arm`, unless safe mode disarms them.
+    #[must_use]
+    pub fn arm_at_boot(&self) -> bool {
+        self.arm && (self.safe_mode.is_none() || self.safe_mode_arm_outputs)
     }
 }
 
@@ -300,6 +414,81 @@ pub struct RunReport {
     pub epoch: Epoch,
 }
 
+/// One incarnation of the Render thread (a restart creates a new one, 01 §16.4).
+struct RenderThread {
+    /// Stop flag of this incarnation (render_main also sets it after a panic).
+    stop: Arc<AtomicBool>,
+    /// Set by render_main when the loop died from a panic outside node isolation.
+    failed: Arc<AtomicBool>,
+    handle: Option<JoinHandle<(Option<Renderer>, rayon::ThreadPool)>>,
+}
+
+impl RenderThread {
+    /// Spawns the Render thread running `renderer` inside `pool` at `hz`.
+    fn spawn(renderer: Renderer, pool: rayon::ThreadPool, hz: f32) -> Result<Self, EngineError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let cfg = RenderThreadCfg {
+            hz,
+            stop: Arc::clone(&stop),
+            failed: Arc::clone(&failed),
+        };
+        let handle = std::thread::Builder::new()
+            .name("lux-render-main".into())
+            .spawn(move || {
+                let r = render_main(renderer, &pool, &cfg);
+                (r, pool)
+            })
+            .map_err(|e| EngineError::io("spawning the render thread", e))?;
+        Ok(Self {
+            stop,
+            failed,
+            handle: Some(handle),
+        })
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+}
+
+/// Why Render is being restarted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartCause {
+    /// The loop died from a panic outside node isolation; its channels came back intact.
+    Panic,
+    /// The heartbeat stopped for longer than the restart threshold; the thread is abandoned.
+    Hang,
+}
+
+/// Live state replayed into a restarted Render (01 §16.4 "live values … restored"): the
+/// latest value per `--set`/[`Engine::set`] path and whether the transport was playing.
+#[derive(Clone, Debug, Default)]
+struct LiveRestore {
+    sets: Vec<SetArg>,
+    playing: bool,
+}
+
+impl LiveRestore {
+    fn record_set(&mut self, set: &SetArg) {
+        if let Some(s) = self.sets.iter_mut().find(|s| s.path == set.path) {
+            s.value = set.value.clone();
+        } else {
+            self.sets.push(set.clone());
+        }
+    }
+
+    fn record_event(&mut self, ev: &ControlEvent) {
+        if let ControlEvent::Transport(t) = ev {
+            match t.op {
+                TransportOpTag::Play | TransportOpTag::Continue => self.playing = true,
+                TransportOpTag::Stop => self.playing = false,
+                _ => {}
+            }
+        }
+    }
+}
+
 /// A running engine. Owns the Control side of every channel; dropping it without
 /// [`Engine::shutdown`] still stops and joins the threads.
 pub struct Engine {
@@ -313,21 +502,35 @@ pub struct Engine {
     stats: rtrb::Consumer<FrameStats>,
     out_packages: rtrb::Producer<Box<OutputRtPackage>>,
     out_retired: rtrb::Consumer<Box<OutputRtPackage>>,
+    out_cmds: rtrb::Producer<OutputCmd>,
+    out_returns: rtrb::Consumer<OutputCmdReturn>,
     epoch_ack: Arc<AtomicU64>,
     overrides: Arc<OutputOverrides>,
     counters: Arc<OutputCounters>,
     render_hb: Arc<Heartbeat>,
+    control_hb: Arc<Heartbeat>,
+    control_loops: u64,
     render_violations: Arc<AtomicU64>,
     output_violations: Arc<AtomicU64>,
     /// Stop request (signals, `--duration`, tests). Observed by [`Engine::run_until_stopped`].
     stop: Arc<AtomicBool>,
-    render_stop: Arc<AtomicBool>,
-    render_failed: Arc<AtomicBool>,
+    render: RenderThread,
+    /// Hung Render threads given up on (never joined; they exit if they ever wake).
+    abandoned: Vec<RenderThread>,
     output_stop: Arc<AtomicBool>,
-    supervisor_stop: Arc<AtomicBool>,
-    render_thread: Option<JoinHandle<(Option<Renderer>, rayon::ThreadPool)>>,
     output_thread: Option<JoinHandle<(OutputScheduler, OutputIo)>>,
-    supervisor_thread: Option<JoinHandle<()>>,
+    supervisor: SupervisorHandle,
+    health: Arc<HealthFlags>,
+    restart_budget: RestartBudget,
+    render_restarts: u32,
+    restart_request: Option<RestartRequest>,
+    safe_mode: Option<SafeModeReason>,
+    /// The published document (recompiled from scratch after a Render restart).
+    document: Document,
+    render_hz: f32,
+    bpm: f64,
+    threads: usize,
+    live: LiveRestore,
     graveyard: Vec<Grave>,
     /// Blackout state last reported (SIGUSR1 toggles it from a signal handler).
     blackout_seen: bool,
@@ -356,6 +559,7 @@ impl Engine {
     ) -> Result<Self, EngineError> {
         lux_core::rt::log::init(RT_LOG_CAPACITY);
         let Prepared {
+            document,
             compiler,
             swap,
             render_hz,
@@ -364,6 +568,24 @@ impl Engine {
             ..
         } = prepared;
         let show = Arc::clone(&swap.show);
+        let mut live = LiveRestore {
+            sets: Vec::new(),
+            playing: false,
+        };
+        for set in &opts.sets {
+            live.record_set(set);
+        }
+        for ev in &boot_events {
+            live.record_event(ev);
+        }
+        if let Some(reason) = &opts.safe_mode {
+            tracing::warn!(
+                ?reason,
+                arm_outputs = opts.safe_mode_arm_outputs,
+                "SAFE MODE: outputs start disarmed unless safe_mode.arm_outputs; exit with a \
+                 normal restart"
+            );
+        }
 
         // Channels.
         let (mut swap_tx, swap_rx) = rtrb::RingBuffer::<Box<ShowSwap>>::new(SWAP_RING);
@@ -374,20 +596,48 @@ impl Engine {
         let (pkg_tx, pkg_rx) = rtrb::RingBuffer::<Box<OutputRtPackage>>::new(OUTPUT_PKG_RING);
         let (pkg_ret_tx, pkg_ret_rx) =
             rtrb::RingBuffer::<Box<OutputRtPackage>>::new(OUTPUT_PKG_RING);
+        let (cmd_tx, cmd_rx) = rtrb::RingBuffer::<OutputCmd>::new(OUTPUT_CMD_RING);
+        let (cmd_ret_tx, cmd_ret_rx) = rtrb::RingBuffer::<OutputCmdReturn>::new(OUTPUT_CMD_RING);
 
         // Shared handles.
         let epoch_ack = Arc::new(AtomicU64::new(Epoch::BOOT.0));
-        let overrides = Arc::new(OutputOverrides::new(opts.arm));
+        let overrides = Arc::new(OutputOverrides::new(opts.arm_at_boot()));
         let counters = Arc::new(OutputCounters::default());
         let render_hb = Arc::new(Heartbeat::new());
         let output_hb = Arc::new(Heartbeat::new());
+        let control_hb = Arc::new(Heartbeat::new());
         let render_violations = Arc::new(AtomicU64::new(0));
         let output_violations = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let render_stop = Arc::new(AtomicBool::new(false));
-        let render_failed = Arc::new(AtomicBool::new(false));
         let output_stop = Arc::new(AtomicBool::new(false));
-        let supervisor_stop = Arc::new(AtomicBool::new(false));
+        let health = Arc::new(HealthFlags::default());
+
+        // Supervisor first (01 §3.4): it installs the stall policy Output executes.
+        let watched = vec![
+            WatchedThread {
+                role: ThreadRole::Render,
+                heartbeat: Arc::clone(&render_hb),
+                stall_ns: render_stall_ns(render_hz),
+            },
+            WatchedThread {
+                role: ThreadRole::Output,
+                heartbeat: Arc::clone(&output_hb),
+                stall_ns: OUTPUT_STALL_NS.max(u64::from(opts.watchdog.output_stall_ms) * 1_000_000),
+            },
+            WatchedThread {
+                role: ThreadRole::Control,
+                heartbeat: Arc::clone(&control_hb),
+                stall_ns: u64::from(opts.watchdog.control_stall_ms) * 1_000_000,
+            },
+        ];
+        let core = WatchdogCore::new(
+            opts.watchdog.clone(),
+            watched,
+            Arc::clone(&overrides),
+            Arc::clone(&health),
+        );
+        let supervisor = crate::supervisor::spawn(core, Arc::clone(&clock))
+            .map_err(|e| EngineError::io("spawning the supervisor thread", e))?;
 
         // Frame bus sized for the first plan (later growth travels in ShowSwap.encoded).
         let (arena, devices) = compiler.frame_bus_capacity().unwrap_or((0, 0));
@@ -427,18 +677,7 @@ impl Engine {
             rt_violations: Arc::clone(&render_violations),
         };
         let renderer = Renderer::new(RtState::new(bpm), io, Arc::clone(&clock), render_hz);
-        let cfg = RenderThreadCfg {
-            hz: render_hz,
-            stop: Arc::clone(&render_stop),
-            failed: Arc::clone(&render_failed),
-        };
-        let render_thread = std::thread::Builder::new()
-            .name("lux-render-main".into())
-            .spawn(move || {
-                let r = render_main(renderer, &pool, &cfg);
-                (r, pool)
-            })
-            .map_err(|e| EngineError::io("spawning the render thread", e))?;
+        let render = RenderThread::spawn(renderer, pool, render_hz)?;
 
         // Output.
         let out_io = OutputIo {
@@ -447,32 +686,14 @@ impl Engine {
             heartbeat: Arc::clone(&output_hb),
             stop: Arc::clone(&output_stop),
             rt_violations: Arc::clone(&output_violations),
+            cmds: cmd_rx,
+            cmd_returns: cmd_ret_tx,
         };
         let out_clock = Arc::clone(&clock);
         let output_thread = std::thread::Builder::new()
             .name("lux-output".into())
             .spawn(move || output_main(scheduler, &*out_clock, out_io))
             .map_err(|e| EngineError::io("spawning the output thread", e))?;
-
-        // Supervisor (heartbeat logging only in M0).
-        let watched = vec![
-            Watched {
-                name: "render",
-                heartbeat: Arc::clone(&render_hb),
-                stall_ns: render_stall_ns(render_hz),
-            },
-            Watched {
-                name: "output",
-                heartbeat: Arc::clone(&output_hb),
-                stall_ns: OUTPUT_STALL_NS,
-            },
-        ];
-        let sup_clock = Arc::clone(&clock);
-        let sup_stop = Arc::clone(&supervisor_stop);
-        let supervisor_thread = std::thread::Builder::new()
-            .name("lux-supervisor".into())
-            .spawn(move || supervisor_main(&watched, &*sup_clock, &sup_stop))
-            .map_err(|e| EngineError::io("spawning the supervisor thread", e))?;
 
         Ok(Self {
             clock,
@@ -485,20 +706,32 @@ impl Engine {
             stats: stats_rx,
             out_packages: pkg_tx,
             out_retired: pkg_ret_rx,
+            out_cmds: cmd_tx,
+            out_returns: cmd_ret_rx,
             epoch_ack,
             overrides,
             counters,
             render_hb,
+            control_hb,
+            control_loops: 0,
             render_violations,
             output_violations,
             stop,
-            render_stop,
-            render_failed,
+            render,
+            abandoned: Vec::new(),
             output_stop,
-            supervisor_stop,
-            render_thread: Some(render_thread),
             output_thread: Some(output_thread),
-            supervisor_thread: Some(supervisor_thread),
+            supervisor,
+            health,
+            restart_budget: RestartBudget::spec_default(),
+            render_restarts: 0,
+            restart_request: None,
+            safe_mode: opts.safe_mode.clone(),
+            document,
+            render_hz,
+            bpm,
+            threads: opts.threads,
+            live,
             graveyard: Vec::new(),
             blackout_seen: false,
             telemetry: Telemetry::new(opts.summary_interval),
@@ -543,11 +776,53 @@ impl Engine {
         self.render_hb.sample().tick
     }
 
+    /// Health flags maintained by the Supervisor (stalled threads).
+    #[must_use]
+    pub fn health(&self) -> &Arc<HealthFlags> {
+        &self.health
+    }
+
+    /// Safe mode of this boot, if any.
+    #[must_use]
+    pub fn safe_mode(&self) -> Option<&SafeModeReason> {
+        self.safe_mode.as_ref()
+    }
+
+    /// Set when the engine stopped itself and wants a process restart (into safe mode when
+    /// [`RestartRequest::safe_mode`] is set). [`Engine::run_until_stopped`] returns then.
+    #[must_use]
+    pub fn restart_request(&self) -> Option<&RestartRequest> {
+        self.restart_request.as_ref()
+    }
+
+    /// Render restarts performed so far (panics and hangs).
+    #[must_use]
+    pub fn render_restarts(&self) -> u32 {
+        self.render_restarts
+    }
+
+    /// Supervisor events dropped because Control fell behind.
+    #[must_use]
+    pub fn dropped_supervisor_events(&self) -> u64 {
+        self.supervisor.dropped_events()
+    }
+
+    /// Sends a command to Output (identify, …; 01 §9 C14).
+    ///
+    /// # Errors
+    /// [`EngineError::RingFull`] if Output is not draining its command ring.
+    pub fn output_cmd(&mut self, cmd: OutputCmd) -> Result<(), EngineError> {
+        self.out_cmds
+            .push(cmd)
+            .map_err(|_| EngineError::RingFull("output command"))
+    }
+
     /// Sends a control event to Render (C3).
     ///
     /// # Errors
     /// [`EngineError::RingFull`] if Render is not draining the ring.
     pub fn send(&mut self, ev: ControlEvent) -> Result<(), EngineError> {
+        self.live.record_event(&ev);
         self.events
             .push(ev)
             .map_err(|_| EngineError::RingFull("control event"))
@@ -566,7 +841,9 @@ impl Engine {
             path: set.path.clone(),
             source,
         })?;
-        self.send(set_event(&show, slot, value))
+        self.send(set_event(&show, slot, value))?;
+        self.live.record_set(set);
+        Ok(())
     }
 
     /// Recompiles `doc` (full compile) and publishes the new epoch: the output package goes
@@ -583,6 +860,13 @@ impl Engine {
             return Err(EngineError::RingFull("swap"));
         }
         let swap = self.compiler.compile(doc, render_hz)?;
+        self.document = doc.clone();
+        self.render_hz = swap.show.render_hz;
+        self.install(swap)
+    }
+
+    /// Ships `swap`: the output package to Output first, then the swap to Render.
+    fn install(&mut self, swap: ShowSwap) -> Result<Arc<CompiledShow>, EngineError> {
         let show = Arc::clone(&swap.show);
         log_diagnostics(show.diagnostics.iter());
         let pkg = Box::new(OutputRtPackage::build(Arc::clone(&show.output_plan)));
@@ -626,9 +910,17 @@ impl Engine {
         }
     }
 
-    /// One iteration of the Control loop: drops retired parts, drains stats and RT events,
-    /// sweeps the graveyard and logs the periodic summary. Non-RT; call every few ms.
+    /// One iteration of the Control loop: handles Supervisor events and Render restarts,
+    /// drops retired parts, drains stats and RT events, sweeps the graveyard and logs the
+    /// periodic summary. Non-RT; call every few ms.
     pub fn poll(&mut self) {
+        self.control_loops += 1;
+        self.control_hb.beat(self.control_loops, self.clock.now());
+        self.supervise();
+        while let Ok(ret) = self.out_returns.pop() {
+            // Replaced frame-bus readers are dropped here, off the Output thread.
+            drop(ret);
+        }
         while let Ok(item) = self.retired.pop() {
             match item {
                 Retired::Swap { swap, old_show } => {
@@ -663,9 +955,6 @@ impl Engine {
             self.blackout_seen = blackout;
             tracing::info!(blackout, "output blackout changed");
         }
-        if self.render_failed.load(Ordering::Acquire) {
-            self.stop.store(true, Ordering::Release);
-        }
         let counters = Arc::clone(&self.counters);
         let violations = self.render_violations.load(Ordering::Relaxed)
             + self.output_violations.load(Ordering::Relaxed);
@@ -689,8 +978,226 @@ impl Engine {
         });
     }
 
+    /// Handles Supervisor events and a Render thread that died from a panic.
+    fn supervise(&mut self) {
+        while let Some(ev) = self.supervisor.pop() {
+            match ev {
+                SupervisorEvent::Stalled { role, since } => {
+                    let ms = self.clock.now().saturating_since(since).as_millis();
+                    match role {
+                        ThreadRole::Render => tracing::warn!(
+                            stalled_ms = ms,
+                            policy = ?self.overrides.stall_policy(),
+                            "render stalled; output applies the stall policy"
+                        ),
+                        ThreadRole::Output => tracing::error!(
+                            stalled_ms = ms,
+                            "output stalled; nothing else can send packets (health critical)"
+                        ),
+                        other => {
+                            tracing::warn!(thread = other.name(), stalled_ms = ms, "thread stalled")
+                        }
+                    }
+                }
+                SupervisorEvent::Recovered { role, stalled_for } => tracing::info!(
+                    thread = role.name(),
+                    stalled_ms = stalled_for.as_millis(),
+                    "thread recovered"
+                ),
+                // While stopping, stalls are expected (threads are being joined): no restarts.
+                SupervisorEvent::RenderRestart { .. }
+                | SupervisorEvent::OutputHung { .. }
+                | SupervisorEvent::RequestSafeMode(_)
+                    if self.stop.load(Ordering::Acquire) => {}
+                SupervisorEvent::RenderRestart { count } => {
+                    tracing::error!(hangs = count, "render hung; starting a new render thread");
+                    self.restart_render(RestartCause::Hang);
+                }
+                SupervisorEvent::OutputHung { .. } => {
+                    // The hung Output thread owns the sockets and the frame-bus reader; a clean
+                    // replacement needs the whole process (the service manager / sidecar
+                    // monitor restarts it; crash-loop accounting applies).
+                    self.request_restart(None, "the output thread is hung".to_owned());
+                }
+                SupervisorEvent::RequestSafeMode(reason) => {
+                    self.request_restart(Some(reason), "render hung twice".to_owned());
+                }
+            }
+        }
+        if self.render.failed()
+            && self.restart_request.is_none()
+            && !self.stop.load(Ordering::Acquire)
+        {
+            self.restart_render(RestartCause::Panic);
+        }
+    }
+
+    fn request_restart(&mut self, safe_mode: Option<SafeModeReason>, reason: String) {
+        if self.restart_request.is_some() {
+            return;
+        }
+        tracing::error!(%reason, ?safe_mode, "requesting a process restart");
+        self.restart_request = Some(RestartRequest { safe_mode, reason });
+        self.stop.store(true, Ordering::Release);
+    }
+
+    /// Restarts Render after a panic (same channels and pool) or a hang (new channels, pool
+    /// and frame bus), then republishes the current document from scratch (01 §16.4).
+    fn restart_render(&mut self, cause: RestartCause) {
+        let now = self.clock.now();
+        if !self.restart_budget.record(now) {
+            self.request_restart(
+                Some(SafeModeReason::RenderUnstable),
+                format!(
+                    "render restarted {} times within 60 s",
+                    self.restart_budget.count()
+                ),
+            );
+            // A dead (panicked) thread is still joined and disposed of here.
+            if cause == RestartCause::Panic {
+                let _ = self.join_render();
+            }
+            return;
+        }
+        let result = match cause {
+            RestartCause::Panic => self.respawn_after_panic(),
+            RestartCause::Hang => self.respawn_after_hang(),
+        }
+        .and_then(|()| self.republish_fresh());
+        match result {
+            Ok(epoch) => {
+                self.render_restarts += 1;
+                let _ = self.supervisor.reset(ThreadRole::Render);
+                tracing::warn!(
+                    cause = ?cause,
+                    restarts = self.render_restarts,
+                    epoch = epoch.0,
+                    "render restarted; node state was reset, live values restored"
+                );
+            }
+            Err(e) => self.request_restart(
+                Some(SafeModeReason::RenderUnstable),
+                format!("render restart failed: {e}"),
+            ),
+        }
+    }
+
+    /// Joins the current (finished) Render thread and returns its renderer and pool.
+    fn join_render(&mut self) -> Option<(Option<Renderer>, rayon::ThreadPool)> {
+        let h = self.render.handle.take()?;
+        h.join().ok()
+    }
+
+    fn respawn_after_panic(&mut self) -> Result<(), EngineError> {
+        match self.join_render() {
+            Some((Some(renderer), pool)) => {
+                let (state, mut io) = renderer.into_parts();
+                // The broken state (runtimes, mixer, node state) is dropped here, on Control.
+                drop(state);
+                // Swaps queued for the dead renderer were compiled against its state.
+                while let Ok(stale) = io.swaps.pop() {
+                    drop(stale);
+                }
+                let renderer = Renderer::new(
+                    RtState::new(self.bpm),
+                    io,
+                    Arc::clone(&self.clock),
+                    self.render_hz,
+                );
+                self.render = RenderThread::spawn(renderer, pool, self.render_hz)?;
+                Ok(())
+            }
+            // The thread died outside render_main's guard: its channels are gone with it.
+            _ => self.respawn_after_hang(),
+        }
+    }
+
+    fn respawn_after_hang(&mut self) -> Result<(), EngineError> {
+        // Abandon the hung incarnation: if it ever wakes it sees its stop flag and exits.
+        self.render.stop.store(true, Ordering::Release);
+        let old = std::mem::replace(
+            &mut self.render,
+            RenderThread {
+                stop: Arc::new(AtomicBool::new(true)),
+                failed: Arc::new(AtomicBool::new(false)),
+                handle: None,
+            },
+        );
+        if old.handle.is_some() {
+            self.abandoned.push(old);
+        }
+
+        // Fresh channels; the old Control ends are dropped (their buffers stay alive while
+        // the abandoned thread holds the other ends).
+        let (swap_tx, swap_rx) = rtrb::RingBuffer::<Box<ShowSwap>>::new(SWAP_RING);
+        let (retired_tx, retired_rx) = rtrb::RingBuffer::<Retired>::new(RETIRED_RING);
+        let (ev_tx, ev_rx) = rtrb::RingBuffer::<ControlEvent>::new(EVENT_RING);
+        let (rt_ev_tx, rt_ev_rx) = rtrb::RingBuffer::<RtEvent>::new(RT_EVENT_RING);
+        let (stats_tx, stats_rx) = rtrb::RingBuffer::<FrameStats>::new(STATS_RING);
+        self.swaps = swap_tx;
+        self.retired = retired_rx;
+        self.events = ev_tx;
+        self.rt_events = rt_ev_rx;
+        self.stats = stats_rx;
+
+        // A new frame bus; Output switches to it before the new Render publishes.
+        let (arena, devices) = self.compiler.frame_bus_capacity().unwrap_or((0, 0));
+        let (bus_w, bus_r) = frame_bus(&FrameOut::empty(arena, devices));
+        self.out_cmds
+            .push(OutputCmd::ReplaceBus(Box::new(bus_r)))
+            .map_err(|_| EngineError::RingFull("output command"))?;
+
+        let pool = build_render_pool(self.threads)?;
+        let io = RenderIo {
+            swaps: swap_rx,
+            retired: retired_tx,
+            events: ev_rx,
+            rt_events: rt_ev_tx,
+            stats: stats_tx,
+            frame_bus: bus_w,
+            epoch_ack: Arc::clone(&self.epoch_ack),
+            heartbeat: Arc::clone(&self.render_hb),
+            rt_violations: Arc::clone(&self.render_violations),
+        };
+        let renderer = Renderer::new(
+            RtState::new(self.bpm),
+            io,
+            Arc::clone(&self.clock),
+            self.render_hz,
+        );
+        self.render = RenderThread::spawn(renderer, pool, self.render_hz)?;
+        Ok(())
+    }
+
+    /// Compiles the current document from scratch for a fresh Render (new epoch, fresh node
+    /// state), ships it and replays the live values. Returns the new epoch.
+    fn republish_fresh(&mut self) -> Result<Epoch, EngineError> {
+        self.compiler.reset();
+        let swap = self.compiler.compile(&self.document, self.render_hz)?;
+        let show = self.install(swap)?;
+        let restore = self.live.clone();
+        for set in &restore.sets {
+            match resolve_set(&show, set) {
+                Ok((slot, value)) => {
+                    let ev = set_event(&show, slot, value);
+                    let _ = self.events.push(ev);
+                }
+                Err(e) => tracing::warn!(path = %set.path, error = %e, "live value not restored"),
+            }
+        }
+        if restore.playing {
+            let _ = self
+                .events
+                .push(ControlEvent::Transport(TransportEvent::simple(
+                    TransportOpTag::Play,
+                    SourceTag::Script,
+                )));
+        }
+        Ok(show.epoch)
+    }
+
     /// Runs the Control loop until the stop flag is set (or `duration` elapses, if given),
-    /// polling every 10 ms.
+    /// polling every 10 ms. Returns early when the engine requests a restart.
     pub fn run_until_stopped(&mut self, duration: Option<Duration>) {
         let started = self.clock.now();
         while !self.stop.load(Ordering::Acquire) {
@@ -709,8 +1216,9 @@ impl Engine {
     /// threads and drops everything on this thread.
     ///
     /// # Errors
-    /// [`EngineError::RenderFailed`] if Render had died, [`EngineError::ThreadPanicked`] if a
-    /// thread could not be joined.
+    /// [`EngineError::RestartRequested`] if the engine asked for a process restart (safe mode
+    /// or an unrecoverable thread), [`EngineError::RenderFailed`] if Render died and was not
+    /// restarted, [`EngineError::ThreadPanicked`] if a thread could not be joined.
     pub fn shutdown(mut self) -> Result<RunReport, EngineError> {
         self.stop.store(true, Ordering::Release);
         let result = self.join_all();
@@ -724,8 +1232,11 @@ impl Engine {
             output_rt_violations: self.output_violations.load(Ordering::Relaxed),
             epoch: self.acked_epoch(),
         };
+        if let Some(req) = self.restart_request.take() {
+            return Err(EngineError::RestartRequested(req));
+        }
         result?;
-        if self.render_failed.load(Ordering::Acquire) {
+        if self.render.failed() {
             return Err(EngineError::RenderFailed);
         }
         Ok(report)
@@ -733,8 +1244,11 @@ impl Engine {
 
     fn join_all(&mut self) -> Result<(), EngineError> {
         let mut result = Ok(());
-        self.render_stop.store(true, Ordering::Release);
-        if let Some(h) = self.render_thread.take() {
+        self.render.stop.store(true, Ordering::Release);
+        for old in &self.abandoned {
+            old.stop.store(true, Ordering::Release);
+        }
+        if let Some(h) = self.render.handle.take() {
             match h.join() {
                 // Renderer (runtimes, mixer, slots) and the pool are dropped here, on Control.
                 Ok((renderer, pool)) => {
@@ -758,13 +1272,11 @@ impl Engine {
                 }
             }
         }
-        self.supervisor_stop.store(true, Ordering::Release);
-        if let Some(h) = self.supervisor_thread.take()
-            && h.join().is_err()
-            && result.is_ok()
-        {
+        if !self.supervisor.stop() && result.is_ok() {
             result = Err(EngineError::ThreadPanicked("supervisor"));
         }
+        // Abandoned (hung) Render incarnations are not joined: their handles are dropped,
+        // detaching them; they exit at their next stop-flag check, if ever.
         result
     }
 }

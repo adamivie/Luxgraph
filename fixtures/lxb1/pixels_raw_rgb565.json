@@ -1,0 +1,4 @@
+{
+  "frames": 12,
+  "description": "pixels rgb565 (little-endian u16, 5-6-5), raw, 64 px"
+}

@@ -78,7 +78,9 @@ fn apply_mixer(
             }
             if let Some(fc) = &t.fixed_clip {
                 if !doc.graphs.contains_key(&fc.graph) {
-                    return Err(ValidationReason::DanglingId { id: fc.graph.cast() });
+                    return Err(ValidationReason::DanglingId {
+                        id: fc.graph.cast(),
+                    });
                 }
                 if id_occurrences(doc, fc.clip.cast()) > 0 || fc.clip.to_u128() == id.to_u128() {
                     return Err(ValidationReason::DuplicateId { id: fc.clip.cast() });

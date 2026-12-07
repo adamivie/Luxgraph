@@ -160,7 +160,10 @@ pub(crate) fn violations(doc: &Document, scope: &Scope) -> BTreeSet<String> {
             let mut seen = HashSet::new();
             for p in &c.ports {
                 if !seen.insert(p.index) {
-                    out.insert(format!("controller {cid} has two ports numbered {}", p.index));
+                    out.insert(format!(
+                        "controller {cid} has two ports numbered {}",
+                        p.index
+                    ));
                 }
                 for r in &p.runs {
                     if let PortRun::String { emitter, .. } = r
@@ -213,7 +216,10 @@ pub(crate) fn violations(doc: &Document, scope: &Scope) -> BTreeSet<String> {
             }
             for end in [&e.from, &e.to] {
                 if !g.nodes.contains_key(&end.node) {
-                    out.insert(format!("graph {gid}: edge {eid} references missing node {}", end.node));
+                    out.insert(format!(
+                        "graph {gid}: edge {eid} references missing node {}",
+                        end.node
+                    ));
                 }
             }
             if !inputs.insert(&e.to) {

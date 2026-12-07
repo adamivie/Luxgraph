@@ -1,0 +1,967 @@
+//! The notification hub (01 §10.4, §10.7, §10.9): connected clients and their subscriptions,
+//! fan-out of [`Outbound`] messages, the patch history ring for resume, and the cache of
+//! state-like topics delivered on `sub.add`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use lux_commands::{ClientId, DocPatch, DocPath};
+use lux_core::rt::event::ClientKind;
+use lux_commands::AnyId as Ulid;
+use lux_core::DocRev;
+use serde::Serialize;
+
+use crate::auth::RoleGrant;
+use crate::control::{Outbound, ReadbackSnapshot, ShowInfo, StreamSpec};
+use crate::error::LuxError;
+use crate::metrics::Metrics;
+use crate::outbox::{Outbox, Pushed};
+use crate::proto::{
+    ClientErrorMsg, CtlSlotsMsg, Delivery, DiagMsg, DocResetMsg, EngineStatus, Health,
+    HealthStatus, HistoryChangedMsg, LiveStateMsg, LuxErrorData, SubAddParams, Topic,
+    TransportSnap,
+};
+use crate::rpc::notification_text;
+
+/// First connection id handed to WebSocket clients (1 is the REST pseudo-client).
+pub const FIRST_CLIENT_ID: u32 = 2;
+/// The pseudo-client REST requests are issued as.
+pub const REST_CLIENT: ClientId = ClientId(1);
+
+/// Hub limits.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HubConfig {
+    /// Patch ring: max patches kept for resume.
+    pub ring_patches: usize,
+    /// Patch ring: max serialized bytes kept for resume.
+    pub ring_bytes: usize,
+    /// How long a disconnected session can be resumed.
+    pub session_keep: Duration,
+    /// Max subscriptions per client.
+    pub max_subs: u32,
+    /// Minimum interval between patch fan-outs (coalescing, ≤ 60/s).
+    pub patch_interval: Duration,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            ring_patches: 2000,
+            ring_bytes: 16 << 20,
+            session_keep: Duration::from_secs(60),
+            max_subs: 64,
+            patch_interval: Duration::from_millis(16),
+        }
+    }
+}
+
+/// One subscription.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sub {
+    /// Id (per client).
+    pub id: u32,
+    /// Topic.
+    pub topic: Topic,
+    /// Path prefixes (`doc.patch` only); empty = everything.
+    pub prefixes: Vec<DocPath>,
+    /// Requested rate (latest-wins topics).
+    pub rate_hz: Option<f32>,
+}
+
+/// An open stream, kept so a resumed session can reopen it with the same id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenStream {
+    /// Id.
+    pub stream_id: u16,
+    /// Spec as requested.
+    pub spec: StreamSpec,
+}
+
+#[derive(Debug, Default)]
+struct ClientState {
+    subs: Vec<Sub>,
+    next_sub: u32,
+    streams: Vec<OpenStream>,
+    last_client_error: HashMap<String, Instant>,
+}
+
+/// A connected client.
+#[derive(Debug)]
+pub struct ClientEntry {
+    /// Connection id.
+    pub id: ClientId,
+    /// Kind.
+    pub kind: ClientKind,
+    /// Session id (for resume).
+    pub session: Ulid,
+    /// Permissions.
+    pub grant: Arc<RoleGrant>,
+    /// Send queues.
+    pub outbox: Arc<Outbox>,
+    state: Mutex<ClientState>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Every critical section here is a plain container update; a panic inside one cannot
+    // leave a broken invariant, so poisoning is ignored.
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl ClientEntry {
+    /// Subscriptions (copy).
+    #[must_use]
+    pub fn subs(&self) -> Vec<Sub> {
+        lock(&self.state).subs.clone()
+    }
+
+    /// Open streams (copy).
+    #[must_use]
+    pub fn streams(&self) -> Vec<OpenStream> {
+        lock(&self.state).streams.clone()
+    }
+
+    /// Remember an opened stream.
+    pub fn add_stream(&self, s: OpenStream) {
+        let mut st = lock(&self.state);
+        st.streams.retain(|o| o.stream_id != s.stream_id);
+        st.streams.push(s);
+    }
+
+    /// Forget a stream.
+    pub fn remove_stream(&self, stream_id: u16) -> Option<OpenStream> {
+        let mut st = lock(&self.state);
+        let i = st.streams.iter().position(|o| o.stream_id == stream_id)?;
+        Some(st.streams.remove(i))
+    }
+
+    /// Update a stream's params (for resume).
+    pub fn update_stream(&self, stream_id: u16, rate_hz: Option<f32>, params: Option<serde_json::Value>) {
+        let mut st = lock(&self.state);
+        if let Some(s) = st.streams.iter_mut().find(|o| o.stream_id == stream_id) {
+            if let Some(r) = rate_hz {
+                s.spec.rate_hz = r;
+            }
+            if let Some(p) = params {
+                s.spec.params = p;
+            }
+        }
+    }
+
+    fn subscribed(&self, topic: Topic) -> bool {
+        topic.always_delivered() || lock(&self.state).subs.iter().any(|s| s.topic == topic)
+    }
+
+    /// `None` if not subscribed to patches; `Some(empty)` for everything; else the prefixes.
+    fn patch_prefixes(&self) -> Option<Vec<DocPath>> {
+        let st = lock(&self.state);
+        let mut any = false;
+        let mut out = Vec::new();
+        for s in st.subs.iter().filter(|s| s.topic == Topic::DocPatch) {
+            if s.prefixes.is_empty() {
+                return Some(Vec::new());
+            }
+            any = true;
+            out.extend(s.prefixes.iter().cloned());
+        }
+        any.then_some(out)
+    }
+}
+
+#[derive(Debug)]
+struct Detached {
+    id: ClientId,
+    kind: ClientKind,
+    state: ClientState,
+    expires: Instant,
+}
+
+#[derive(Debug, Default)]
+struct PatchRing {
+    patches: VecDeque<(Arc<DocPatch>, usize)>,
+    bytes: usize,
+    /// Rev after the newest patch (or the rev of the last reset).
+    head: DocRev,
+}
+
+impl PatchRing {
+    fn push(&mut self, p: Arc<DocPatch>, size: usize, cfg: &HubConfig) {
+        self.head = p.rev;
+        self.bytes += size;
+        self.patches.push_back((p, size));
+        while self.patches.len() > cfg.ring_patches || self.bytes > cfg.ring_bytes {
+            if let Some((_, s)) = self.patches.pop_front() {
+                self.bytes -= s;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn reset(&mut self, rev: DocRev) {
+        self.patches.clear();
+        self.bytes = 0;
+        self.head = rev;
+    }
+
+    /// Patches after `rev`, or `None` if the ring does not reach back that far.
+    fn since(&self, rev: DocRev) -> Option<Vec<Arc<DocPatch>>> {
+        if rev == self.head {
+            return Some(Vec::new());
+        }
+        if rev > self.head {
+            return None;
+        }
+        let first = self.patches.iter().position(|(p, _)| p.base_rev == rev)?;
+        Some(self.patches.iter().skip(first).map(|(p, _)| p.clone()).collect())
+    }
+}
+
+#[derive(Debug, Default)]
+struct Cache {
+    status: Option<Arc<EngineStatus>>,
+    show: Option<Arc<ShowInfo>>,
+    diag: Option<String>,
+    history: Option<String>,
+    live_state: Option<LiveStateMsg>,
+}
+
+#[derive(Debug, Default)]
+struct HubState {
+    clients: HashMap<ClientId, Arc<ClientEntry>>,
+    detached: HashMap<Ulid, Detached>,
+    ring: PatchRing,
+    cache: Cache,
+}
+
+/// Result of [`Hub::attach`].
+#[derive(Debug)]
+pub struct Attached {
+    /// The entry.
+    pub client: Arc<ClientEntry>,
+    /// `Some(true)` resumed, `Some(false)` resume requested but impossible, `None` fresh.
+    pub resumed: Option<bool>,
+    /// Streams to reopen (resume only).
+    pub streams: Vec<OpenStream>,
+}
+
+/// The hub.
+#[derive(Debug)]
+pub struct Hub {
+    state: Mutex<HubState>,
+    next_client: AtomicU32,
+    /// Mirror of the ring head, readable without the state lock.
+    head: AtomicU64,
+    config: HubConfig,
+    metrics: Arc<Metrics>,
+    started: Instant,
+}
+
+fn note<T: Serialize>(topic: Topic, payload: &T) -> String {
+    notification_text(topic.method(), payload)
+}
+
+fn reset_text(rev: DocRev, reason: &str) -> String {
+    note(
+        Topic::DocReset,
+        &DocResetMsg {
+            rev: rev.0,
+            reason: reason.to_owned(),
+        },
+    )
+}
+
+fn strip_seq(p: &DocPatch) -> DocPatch {
+    let mut q = p.clone();
+    q.origin.seq = None;
+    q
+}
+
+impl Hub {
+    /// A new hub.
+    #[must_use]
+    pub fn new(config: HubConfig, metrics: Arc<Metrics>) -> Self {
+        Self {
+            state: Mutex::new(HubState::default()),
+            next_client: AtomicU32::new(FIRST_CLIENT_ID),
+            head: AtomicU64::new(0),
+            config,
+            metrics,
+            started: Instant::now(),
+        }
+    }
+
+    /// Configuration.
+    #[must_use]
+    pub const fn config(&self) -> &HubConfig {
+        &self.config
+    }
+
+    /// Set the rev the patch ring starts from (server start).
+    pub fn set_initial_rev(&self, rev: DocRev) {
+        lock(&self.state).ring.reset(rev);
+        self.head.store(rev.0, Ordering::Relaxed);
+    }
+
+    /// Register a connection after a successful hello, resuming `resume` if possible.
+    pub fn attach(
+        &self,
+        kind: ClientKind,
+        grant: Arc<RoleGrant>,
+        outbox: Arc<Outbox>,
+        resume: Option<(Ulid, DocRev)>,
+    ) -> Attached {
+        let mut st = lock(&self.state);
+        let now = Instant::now();
+        st.detached.retain(|_, d| d.expires > now);
+        if let Some((session, rev)) = resume {
+            let replay = st.ring.since(rev);
+            if let (Some(replay), Some(d)) = (
+                replay,
+                st.detached
+                    .remove(&session)
+                    .filter(|d| d.kind == kind && !st.clients.contains_key(&d.id)),
+            ) {
+                let streams = d.state.streams.clone();
+                let entry = Arc::new(ClientEntry {
+                    id: d.id,
+                    kind,
+                    session,
+                    grant,
+                    outbox,
+                    state: Mutex::new(d.state),
+                });
+                for p in replay {
+                    self.deliver_patch(&entry, &p, None);
+                }
+                st.clients.insert(entry.id, entry.clone());
+                self.metrics.clients.store(st.clients.len() as u64, Ordering::Relaxed);
+                return Attached {
+                    client: entry,
+                    resumed: Some(true),
+                    streams,
+                };
+            }
+        }
+        let id = ClientId(self.next_client.fetch_add(1, Ordering::Relaxed));
+        let entry = Arc::new(ClientEntry {
+            id,
+            kind,
+            session: new_session_id(),
+            grant,
+            outbox,
+            state: Mutex::new(ClientState::default()),
+        });
+        st.clients.insert(id, entry.clone());
+        self.metrics.clients.store(st.clients.len() as u64, Ordering::Relaxed);
+        Attached {
+            client: entry,
+            resumed: resume.map(|_| false),
+            streams: Vec::new(),
+        }
+    }
+
+    /// Connection closed: keep the session for resume.
+    pub fn detach(&self, id: ClientId) {
+        let mut st = lock(&self.state);
+        if let Some(c) = st.clients.remove(&id) {
+            let state = std::mem::take(&mut *lock(&c.state));
+            st.detached.insert(
+                c.session,
+                Detached {
+                    id,
+                    kind: c.kind,
+                    state,
+                    expires: Instant::now() + self.config.session_keep,
+                },
+            );
+        }
+        self.metrics.clients.store(st.clients.len() as u64, Ordering::Relaxed);
+    }
+
+    /// Connected clients.
+    #[must_use]
+    pub fn client_count(&self) -> usize {
+        lock(&self.state).clients.len()
+    }
+
+    /// Every connected client (for shutdown).
+    #[must_use]
+    pub fn clients(&self) -> Vec<Arc<ClientEntry>> {
+        lock(&self.state).clients.values().cloned().collect()
+    }
+
+    /// `sub.add`.
+    ///
+    /// # Errors
+    /// `InvalidParams` for bad prefixes or too many subscriptions.
+    pub fn subscribe(&self, client: &ClientEntry, p: SubAddParams) -> Result<u32, LuxError> {
+        let prefixes = p
+            .filter
+            .map(|f| {
+                f.prefixes
+                    .iter()
+                    .map(|s| DocPath::parse(s).map_err(LuxError::invalid_params))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let id = {
+            let mut st = lock(&client.state);
+            if st.subs.len() >= self.config.max_subs as usize {
+                return Err(LuxError::InvalidParams {
+                    message: format!("at most {} subscriptions", self.config.max_subs),
+                    path: None,
+                });
+            }
+            st.next_sub += 1;
+            let id = st.next_sub;
+            st.subs.push(Sub {
+                id,
+                topic: p.topic,
+                prefixes,
+                rate_hz: p.rate_hz,
+            });
+            id
+        };
+        self.send_current(client, p.topic);
+        Ok(id)
+    }
+
+    /// `sub.remove`.
+    ///
+    /// # Errors
+    /// `NotFound`.
+    pub fn unsubscribe(&self, client: &ClientEntry, sub: u32) -> Result<(), LuxError> {
+        let mut st = lock(&client.state);
+        let n = st.subs.len();
+        st.subs.retain(|s| s.id != sub);
+        if st.subs.len() == n {
+            return Err(LuxError::NotFound {
+                what: "subscription".to_owned(),
+                id: sub.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Deliver the cached value of a state-like topic to one client (after `sub.add`).
+    fn send_current(&self, client: &ClientEntry, topic: Topic) {
+        let st = lock(&self.state);
+        let c = &st.cache;
+        let text = match topic {
+            Topic::Diag => c.diag.clone(),
+            Topic::HistoryChanged => c.history.clone(),
+            Topic::EngineStatus => c.status.as_ref().map(|s| note(topic, s.as_ref())),
+            Topic::Health => c.status.as_ref().map(|s| note(topic, &self.health(s))),
+            Topic::LiveState => c.live_state.as_ref().map(|s| note(topic, s)),
+            Topic::CtlSlots | Topic::StageLayout | Topic::TelemetryLayout => {
+                c.show.as_ref().and_then(|s| show_text(topic, s))
+            }
+            _ => None,
+        };
+        drop(st);
+        if let Some(t) = text {
+            self.push(client, topic, t);
+        }
+    }
+
+    /// Current cached status.
+    #[must_use]
+    pub fn status(&self) -> Option<Arc<EngineStatus>> {
+        lock(&self.state).cache.status.clone()
+    }
+
+    /// Health derived from the cached status.
+    #[must_use]
+    pub fn current_health(&self) -> Health {
+        let st = lock(&self.state);
+        st.cache.status.as_ref().map_or(
+            Health {
+                status: HealthStatus::Ok,
+                uptime_s: self.started.elapsed().as_secs(),
+            },
+            |s| self.health(s),
+        )
+    }
+
+    fn health(&self, s: &EngineStatus) -> Health {
+        let status = if s.safe_mode.is_some() {
+            HealthStatus::SafeMode
+        } else if s.render_stalled {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Ok
+        };
+        Health {
+            status,
+            uptime_s: self.started.elapsed().as_secs(),
+        }
+    }
+
+    /// Latest cached diag notification payload (JSON text).
+    #[must_use]
+    pub fn diag_text(&self) -> Option<String> {
+        lock(&self.state).cache.diag.clone()
+    }
+
+    fn push(&self, c: &ClientEntry, topic: Topic, text: String) {
+        match topic.delivery() {
+            Delivery::Reliable => {
+                let rev = DocRev(self.head.load(Ordering::Relaxed));
+                if c.outbox.push_reliable(text, || reset_text(rev, "lag")) == Pushed::Lagging {
+                    self.metrics.lag_resets.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Delivery::LatestWins => c.outbox.push_latest(topic, text),
+            Delivery::Lossy => c.outbox.push_lossy(text),
+        }
+    }
+
+    fn broadcast(&self, topic: Topic, text: &str) {
+        for c in self.clients() {
+            if c.subscribed(topic) {
+                self.push(&c, topic, text.to_owned());
+            }
+        }
+    }
+
+    /// Deliver one patch to one client. `pre` carries the pre-serialized unfiltered texts
+    /// (with seq, without seq).
+    fn deliver_patch(&self, c: &ClientEntry, p: &DocPatch, pre: Option<(&str, &str)>) {
+        let Some(prefixes) = c.patch_prefixes() else {
+            return;
+        };
+        if c.outbox.is_lagging() {
+            return;
+        }
+        let own = p.origin.client == c.id;
+        let text = if prefixes.is_empty() {
+            match (pre, own) {
+                (Some((with, _)), true) => with.to_owned(),
+                (Some((_, without)), false) => without.to_owned(),
+                (None, true) => note(Topic::DocPatch, p),
+                (None, false) => note(Topic::DocPatch, &strip_seq(p)),
+            }
+        } else {
+            let mut f = p.filtered(&prefixes);
+            if f.ops.is_empty() && !own {
+                return;
+            }
+            if !own {
+                f.origin.seq = None;
+            }
+            note(Topic::DocPatch, &f)
+        };
+        self.push(c, Topic::DocPatch, text);
+    }
+
+    /// Record patches in the resume ring, coalesce them (≤ 60/s, 01 §10.4) and fan them out.
+    pub fn publish_patches(&self, originals: &[Arc<DocPatch>]) {
+        let sizes: Vec<usize> = originals
+            .iter()
+            .map(|p| serde_json::to_vec(p.as_ref()).map_or(0, |v| v.len()))
+            .collect();
+        {
+            let mut st = lock(&self.state);
+            for (p, size) in originals.iter().zip(&sizes) {
+                st.ring.push(p.clone(), *size, &self.config);
+            }
+            self.head.store(st.ring.head.0, Ordering::Relaxed);
+        }
+        let clients = self.clients();
+        for p in coalesce(originals, &sizes) {
+            let with = note(Topic::DocPatch, &p);
+            let without = note(Topic::DocPatch, &strip_seq(&p));
+            for c in &clients {
+                self.deliver_patch(c, &p, Some((&with, &without)));
+            }
+            self.metrics.patches.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Handle one non-patch [`Outbound`] message.
+    pub fn publish(&self, msg: Outbound) {
+        match msg {
+            Outbound::Patch(p) => self.publish_patches(&[p]),
+            Outbound::DocReset { rev, reason } => {
+                lock(&self.state).ring.reset(rev);
+                self.head.store(rev.0, Ordering::Relaxed);
+                let text = reset_text(rev, reason);
+                for c in self.clients() {
+                    if c.subscribed(Topic::DocPatch) || c.subscribed(Topic::DocReset) {
+                        c.outbox.push_control(text.clone());
+                    }
+                }
+            }
+            Outbound::HistoryChanged {
+                can_undo,
+                can_redo,
+                top_label,
+                top_origin,
+            } => {
+                let msg = HistoryChangedMsg {
+                    can_undo,
+                    can_redo,
+                    top_label,
+                    top_origin: top_origin.and_then(|o| {
+                        serde_json::to_value(o)
+                            .ok()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                    }),
+                };
+                let text = note(Topic::HistoryChanged, &msg);
+                lock(&self.state).cache.history = Some(text.clone());
+                self.broadcast(Topic::HistoryChanged, &text);
+            }
+            Outbound::Diag {
+                epoch,
+                rev,
+                diagnostics,
+            } => {
+                let msg = DiagMsg {
+                    epoch: epoch.0,
+                    rev: rev.0,
+                    diagnostics: diagnostics
+                        .iter()
+                        .filter_map(|d| {
+                            serde_json::to_value(d)
+                                .ok()
+                                .and_then(|v| serde_json::from_value(v).ok())
+                        })
+                        .collect(),
+                };
+                let text = note(Topic::Diag, &msg);
+                lock(&self.state).cache.diag = Some(text.clone());
+                self.broadcast(Topic::Diag, &text);
+            }
+            Outbound::ShowInstalled(info) => {
+                lock(&self.state).cache.show = Some(info.clone());
+                for topic in [Topic::CtlSlots, Topic::StageLayout, Topic::TelemetryLayout] {
+                    if let Some(t) = show_text(topic, &info) {
+                        self.broadcast(topic, &t);
+                    }
+                }
+            }
+            Outbound::Status(s) => {
+                let health = note(Topic::Health, &self.health(&s));
+                let text = note(Topic::EngineStatus, s.as_ref());
+                lock(&self.state).cache.status = Some(s);
+                self.broadcast(Topic::EngineStatus, &text);
+                self.broadcast(Topic::Health, &health);
+            }
+            Outbound::Saved(report) => {
+                let v = serde_json::to_value(&report).unwrap_or_default();
+                self.broadcast(Topic::ProjectSaved, &note(Topic::ProjectSaved, &v));
+            }
+            Outbound::ClientError {
+                client,
+                method,
+                path,
+                error,
+            } => {
+                let Some(c) = lock(&self.state).clients.get(&client).cloned() else {
+                    return;
+                };
+                let key = path.clone().unwrap_or_default();
+                let now = Instant::now();
+                {
+                    let mut st = lock(&c.state);
+                    if st
+                        .last_client_error
+                        .get(&key)
+                        .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(1))
+                    {
+                        return;
+                    }
+                    st.last_client_error.insert(key, now);
+                }
+                let data = error.to_rpc().data.unwrap_or(LuxErrorData(serde_json::Value::Null));
+                c.outbox.push_control(notification_text(
+                    "client.error",
+                    &ClientErrorMsg {
+                        method: method.to_owned(),
+                        path,
+                        error: data,
+                    },
+                ));
+            }
+            Outbound::GesturePreempted { client, msg } => {
+                let c = lock(&self.state).clients.get(&client).cloned();
+                if let Some(c) = c {
+                    c.outbox
+                        .push_control(notification_text("gesture.preempted", &msg));
+                }
+            }
+        }
+    }
+
+    /// Publish `live.state` from a readback view if it changed (called at ≤ 30 Hz).
+    pub fn publish_live_state(&self, rb: &ReadbackSnapshot) {
+        let live_slots: Vec<u32> = rb
+            .live_mask
+            .iter()
+            .enumerate()
+            .flat_map(|(w, bits)| {
+                (0..64u32)
+                    .filter(move |b| bits & (1u64 << b) != 0)
+                    .map(move |b| u32::try_from(w).unwrap_or(u32::MAX).saturating_mul(64) + b)
+            })
+            .collect();
+        let msg = LiveStateMsg {
+            epoch: rb.epoch.0,
+            transport: TransportSnap {
+                playing: rb.transport.playing,
+                bpm: rb.transport.bpm,
+                beat: rb.transport.beat,
+                at_ns: rb.transport.at_ns,
+            },
+            live_slots,
+        };
+        {
+            let mut st = lock(&self.state);
+            if st.cache.live_state.as_ref() == Some(&msg) {
+                return;
+            }
+            st.cache.live_state = Some(msg.clone());
+        }
+        self.broadcast(Topic::LiveState, &note(Topic::LiveState, &msg));
+    }
+
+    /// Drop expired detached sessions.
+    pub fn expire_sessions(&self) {
+        let now = Instant::now();
+        lock(&self.state).detached.retain(|_, d| d.expires > now);
+    }
+}
+
+/// The notification text of a show-derived topic.
+#[must_use]
+pub fn show_text(topic: Topic, s: &ShowInfo) -> Option<String> {
+    match topic {
+        Topic::CtlSlots => Some(note(
+            topic,
+            &CtlSlotsMsg {
+                epoch: s.epoch.0,
+                slots: s.slots.clone(),
+            },
+        )),
+        Topic::StageLayout => Some(note(topic, &s.stage)),
+        Topic::TelemetryLayout => Some(note(topic, &s.telemetry)),
+        _ => None,
+    }
+}
+
+/// A fresh random session id.
+#[must_use]
+pub fn new_session_id() -> Ulid {
+    let mut b = [0u8; 16];
+    // Session ids are unguessable bearer-like handles for resume; fall back to the id
+    // generator (time + counter) if the OS RNG is unavailable, which only weakens
+    // unguessability, and resume still requires a valid token.
+    if getrandom::fill(&mut b).is_ok() {
+        Ulid::from_u128(u128::from_le_bytes(b))
+    } else {
+        lux_core::IdGen::new().next()
+    }
+}
+
+/// Coalescing never grows a patch past this many ops.
+pub const MAX_MERGED_OPS: usize = 256;
+/// Coalescing never grows a patch past roughly this many serialized bytes.
+pub const MAX_MERGED_BYTES: usize = 256 << 10;
+
+/// Coalesce consecutive patches (01 §10.4: ≤ 60/s): contiguous revs from the same origin
+/// client are merged, up to [`MAX_MERGED_OPS`] ops / [`MAX_MERGED_BYTES`]; a patch from
+/// another client is never merged across. `sizes[i]` is the serialized size of `patches[i]`.
+#[must_use]
+pub fn coalesce(patches: &[Arc<DocPatch>], sizes: &[usize]) -> Vec<DocPatch> {
+    let mut out: Vec<(DocPatch, usize)> = Vec::new();
+    for (i, p) in patches.iter().enumerate() {
+        let size = sizes.get(i).copied().unwrap_or(MAX_MERGED_BYTES);
+        match out.last_mut() {
+            Some((last, bytes))
+                if last.origin.client == p.origin.client
+                    && last.origin.kind == p.origin.kind
+                    && p.base_rev == last.rev
+                    && !last.filtered
+                    && !p.filtered
+                    && last.ops.len() + p.ops.len() <= MAX_MERGED_OPS
+                    && *bytes + size <= MAX_MERGED_BYTES =>
+            {
+                let prev = std::mem::replace(last, (**p).clone());
+                *last = prev.merge((**p).clone());
+                *bytes += size;
+            }
+            _ => out.push(((**p).clone(), size)),
+        }
+    }
+    out.into_iter().map(|(p, _)| p).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use lux_commands::{PatchOp, PatchOrigin};
+    use serde_json::json;
+
+    use super::*;
+    use crate::auth::Role;
+    use crate::outbox::{OutMsg, OutboxLimits};
+    use crate::proto::SubFilter;
+
+    fn patch(base: u64, client: u32, seq: Option<u64>, path: &str) -> Arc<DocPatch> {
+        Arc::new(DocPatch {
+            rev: DocRev(base + 1),
+            base_rev: DocRev(base),
+            origin: PatchOrigin {
+                client: ClientId(client),
+                kind: ClientKind::Studio,
+                label: None,
+                seq,
+            },
+            ops: vec![serde_json::from_value::<PatchOp>(json!({
+                "op": "replace", "path": path, "value": base
+            }))
+            .unwrap()],
+            filtered: false,
+        })
+    }
+
+    fn attach(hub: &Hub) -> Arc<ClientEntry> {
+        hub.attach(
+            ClientKind::Studio,
+            Arc::new(RoleGrant::builtin(Role::Editor, ClientKind::Studio)),
+            Arc::new(Outbox::new(OutboxLimits::default())),
+            None,
+        )
+        .client
+    }
+
+    fn texts(c: &ClientEntry) -> Vec<serde_json::Value> {
+        std::iter::from_fn(|| c.outbox.try_next())
+            .map(|m| match m {
+                OutMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn hub() -> Hub {
+        Hub::new(HubConfig::default(), Arc::new(Metrics::default()))
+    }
+
+    #[test]
+    fn seq_only_for_originator_and_prefix_filter() {
+        let hub = hub();
+        let a = attach(&hub);
+        let b = attach(&hub);
+        let c = attach(&hub);
+        for x in [&a, &b] {
+            hub.subscribe(
+                x,
+                SubAddParams {
+                    topic: Topic::DocPatch,
+                    filter: None,
+                    rate_hz: None,
+                },
+            )
+            .unwrap();
+        }
+        hub.subscribe(
+            &c,
+            SubAddParams {
+                topic: Topic::DocPatch,
+                filter: Some(SubFilter {
+                    prefixes: vec!["/stage".into()],
+                }),
+                rate_hz: None,
+            },
+        )
+        .unwrap();
+        let p = patch(0, a.id.0, Some(9), "/project/name");
+        hub.publish_patches(&[p]);
+        let ta = texts(&a);
+        assert_eq!(ta[0]["params"]["origin"]["seq"], json!(9));
+        let tb = texts(&b);
+        assert_eq!(tb[0]["method"], "doc.patch");
+        assert!(tb[0]["params"]["origin"].get("seq").is_none_or(serde_json::Value::is_null));
+        assert!(texts(&c).is_empty());
+    }
+
+    #[test]
+    fn resume_replays_and_keeps_client_id() {
+        let hub = hub();
+        let a = attach(&hub);
+        hub.subscribe(
+            &a,
+            SubAddParams {
+                topic: Topic::DocPatch,
+                filter: None,
+                rate_hz: None,
+            },
+        )
+        .unwrap();
+        let (id, session) = (a.id, a.session);
+        hub.detach(id);
+        for base in 0..3 {
+            let p = patch(base, 99, None, "/project/name");
+            hub.publish_patches(&[p]);
+        }
+        let r = hub.attach(
+            ClientKind::Studio,
+            Arc::new(RoleGrant::builtin(Role::Editor, ClientKind::Studio)),
+            Arc::new(Outbox::new(OutboxLimits::default())),
+            Some((session, DocRev(1))),
+        );
+        assert_eq!(r.resumed, Some(true));
+        assert_eq!(r.client.id, id);
+        let revs: Vec<u64> = texts(&r.client)
+            .iter()
+            .map(|t| t["params"]["rev"].as_u64().unwrap())
+            .collect();
+        assert_eq!(revs, [2, 3]);
+        // Unknown rev: resync required, new id.
+        hub.detach(id);
+        let r = hub.attach(
+            ClientKind::Studio,
+            Arc::new(RoleGrant::builtin(Role::Editor, ClientKind::Studio)),
+            Arc::new(Outbox::new(OutboxLimits::default())),
+            Some((session, DocRev(77))),
+        );
+        assert_eq!(r.resumed, Some(false));
+        assert_ne!(r.client.id, id);
+    }
+
+    #[test]
+    fn coalesce_never_merges_across_clients() {
+        let ps = [
+            patch(0, 2, Some(1), "/a"),
+            patch(1, 2, Some(2), "/b"),
+            patch(2, 3, None, "/c"),
+            patch(3, 2, Some(3), "/d"),
+        ];
+        let m = coalesce(&ps, &[10; 4]);
+        assert_eq!(m.len(), 3);
+        assert_eq!((m[0].base_rev, m[0].rev), (DocRev(0), DocRev(2)));
+        assert_eq!(m[0].origin.seq, Some(2));
+        assert_eq!(m[0].ops.len(), 2);
+    }
+
+    #[test]
+    fn status_is_always_delivered_and_cached() {
+        let hub = hub();
+        let a = attach(&hub);
+        hub.publish(Outbound::Status(Arc::new(EngineStatus {
+            armed: true,
+            ..EngineStatus::default()
+        })));
+        let t = texts(&a);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0]["method"], "engine.status");
+        assert!(hub.status().unwrap().armed);
+        assert_eq!(hub.current_health().status, HealthStatus::Ok);
+    }
+}

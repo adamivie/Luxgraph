@@ -125,7 +125,11 @@ fn validate_anchor(
         Anchor::Project => super::project::validate_settings(&doc.project.settings)?,
         Anchor::Track(id) => {
             // A track's fixed clip id must stay globally unique (D2).
-            if let Some(fc) = doc.mixer.tracks.get(&id).and_then(|t| t.fixed_clip.as_ref())
+            if let Some(fc) = doc
+                .mixer
+                .tracks
+                .get(&id)
+                .and_then(|t| t.fixed_clip.as_ref())
                 && super::util::id_occurrences(doc, fc.clip.cast()) > 1
             {
                 return Err(ValidationReason::DuplicateId { id: fc.clip.cast() });
@@ -137,7 +141,10 @@ fn validate_anchor(
 }
 
 fn controller_path(id: ControllerId) -> DocPath {
-    DocPath::root().key("stage").key("controllers").key(id.to_string())
+    DocPath::root()
+        .key("stage")
+        .key("controllers")
+        .key(id.to_string())
 }
 
 /// Prop rules of 03 §4.1 / §16.4: unique (case-insensitive) name of at most 128 characters,
@@ -147,7 +154,10 @@ pub(crate) fn validate_prop(
     p: &Prop,
     cx: &ApplyCx<'_>,
 ) -> Result<(), ValidationReason> {
-    let path = DocPath::root().key("stage").key("props").key(p.id.to_string());
+    let path = DocPath::root()
+        .key("stage")
+        .key("props")
+        .key(p.id.to_string());
     let mismatch = |field: &str, message: &str| ValidationReason::TypeMismatch {
         path: path.clone().key(field),
         message: message.to_owned(),
@@ -163,10 +173,16 @@ pub(crate) fn validate_prop(
         return Err(mismatch("transform", "transform components must be finite"));
     }
     if t.scale.iter().any(|s| s.abs() < 1e-6) {
-        return Err(mismatch("transform", "scale components must satisfy |s| >= 1e-6"));
+        return Err(mismatch(
+            "transform",
+            "scale components must satisfy |s| >= 1e-6",
+        ));
     }
     if p.lights_per_node == 0 {
-        return Err(mismatch("lights_per_node", "lights_per_node must be at least 1"));
+        return Err(mismatch(
+            "lights_per_node",
+            "lights_per_node must be at least 1",
+        ));
     }
     if cx.replay {
         return Ok(());

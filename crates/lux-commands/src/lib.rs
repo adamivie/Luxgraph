@@ -1,4 +1,3 @@
-#![allow(clippy::unimplemented)] // M1a skeleton: owner bodies are `unimplemented!("owner: …")`.
 //! # lux-commands
 //!
 //! The document command layer of 01 §6 / §10.5 (M1a, owner key **commands**).
@@ -40,6 +39,8 @@ pub mod txn;
 pub mod undo;
 pub mod view;
 
+#[cfg(test)]
+mod tests;
 #[cfg(test)]
 mod testutil;
 

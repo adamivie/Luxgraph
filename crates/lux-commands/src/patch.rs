@@ -156,8 +156,13 @@ pub enum PatchError {
 /// # Errors
 /// [`PatchError::NoSuchPath`] if an `Upsert`/`Add`/`ListInsert` path does not resolve in
 /// `doc` (a handler bug).
-pub fn append_ops(doc: &Document, changes: &[Change], ops: &mut Vec<PatchOp>) -> Result<(), PatchError> {
-    let value = |p: &DocPath| view::get(doc, p, None).map_err(|_| PatchError::NoSuchPath(p.clone()));
+pub fn append_ops(
+    doc: &Document,
+    changes: &[Change],
+    ops: &mut Vec<PatchOp>,
+) -> Result<(), PatchError> {
+    let value =
+        |p: &DocPath| view::get(doc, p, None).map_err(|_| PatchError::NoSuchPath(p.clone()));
     for c in changes {
         ops.push(match c {
             Change::Upsert { path } => {
@@ -329,7 +334,10 @@ impl DocPatch {
     /// its `seq`); a hub must not merge across a patch whose `seq` a client still has to see.
     #[must_use]
     pub fn merge(self, next: Self) -> Self {
-        debug_assert_eq!(next.base_rev, self.rev, "merged patches must be consecutive");
+        debug_assert_eq!(
+            next.base_rev, self.rev,
+            "merged patches must be consecutive"
+        );
         let mut ops = self.ops;
         for op in next.ops {
             if let PatchOp::Replace { path, .. } = &op {

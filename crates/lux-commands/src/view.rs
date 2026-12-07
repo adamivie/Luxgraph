@@ -23,12 +23,12 @@ use std::sync::Arc;
 use lux_core::id::{
     AssetId, ColorProfileId, ControllerId, EdgeId, GraphId, NodeId, PropId, SelectionId, TrackId,
 };
+use lux_model::Document;
 use lux_model::doc::asset::AssetRef;
 use lux_model::doc::graph::{Edge, Graph, GraphInterface, GraphKind, GraphSettings, NodeInstance};
 use lux_model::doc::mixer::{Master, Track};
 use lux_model::doc::output::{ColorProfile, PowerModel};
 use lux_model::doc::stage::{Controller, EmitterId, NamedSelection, Prop, StageSettings};
-use lux_model::Document;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -354,8 +354,14 @@ pub(crate) fn read_anchor(
                 GraphField::Ui => Ok(gr.ui.clone()),
             }
         }
-        Anchor::Node(g, n) => to_json(graph(doc, g, path)?.nodes.get(&n).ok_or_else(missing)?, path),
-        Anchor::Edge(g, e) => to_json(graph(doc, g, path)?.edges.get(&e).ok_or_else(missing)?, path),
+        Anchor::Node(g, n) => to_json(
+            graph(doc, g, path)?.nodes.get(&n).ok_or_else(missing)?,
+            path,
+        ),
+        Anchor::Edge(g, e) => to_json(
+            graph(doc, g, path)?.edges.get(&e).ok_or_else(missing)?,
+            path,
+        ),
         Anchor::Mixer(MixerField::Schema) => to_json(&doc.mixer.schema, path),
         Anchor::Mixer(MixerField::TrackOrder) => to_json(&doc.mixer.track_order, path),
         Anchor::Mixer(MixerField::Master) => to_json(&doc.mixer.master, path),
@@ -629,7 +635,11 @@ pub(crate) fn is_read_only(anchor: Anchor, rest: &[Seg]) -> bool {
     }
 }
 
-fn section_value(doc: &Document, section: Section, path: &DocPath) -> Result<Value, ValidationReason> {
+fn section_value(
+    doc: &Document,
+    section: Section,
+    path: &DocPath,
+) -> Result<Value, ValidationReason> {
     match section {
         Section::Root => Ok(snapshot(doc)),
         Section::Stage => to_json(&doc.stage, path),
@@ -688,7 +698,11 @@ fn truncate(v: Value, depth: u32) -> Value {
             if depth == 0 {
                 serde_json::json!({ "$truncated": m.len() })
             } else {
-                Value::Object(m.into_iter().map(|(k, x)| (k, truncate(x, depth - 1))).collect())
+                Value::Object(
+                    m.into_iter()
+                        .map(|(k, x)| (k, truncate(x, depth - 1)))
+                        .collect(),
+                )
             }
         }
         Value::Array(a) => {
@@ -715,7 +729,9 @@ pub fn get(doc: &Document, path: &DocPath, depth: Option<u32>) -> Result<Value, 
             if r.rest.is_empty() {
                 whole
             } else {
-                json::get(&whole, r.rest).cloned().ok_or_else(|| no_such(path))?
+                json::get(&whole, r.rest)
+                    .cloned()
+                    .ok_or_else(|| no_such(path))?
             }
         }
     };
@@ -770,10 +786,11 @@ pub(crate) fn write_at(
         }
     };
     let stored_whole = write_anchor_checked(doc, anchor, whole, path, |stored| {
-        json::get(stored, rest)
-            .is_some_and(|s| json::subsumes(&value, s))
+        json::get(stored, rest).is_some_and(|s| json::subsumes(&value, s))
     })?;
-    let stored = json::get(&stored_whole, rest).cloned().ok_or_else(|| no_such(path))?;
+    let stored = json::get(&stored_whole, rest)
+        .cloned()
+        .ok_or_else(|| no_such(path))?;
     Ok((old, stored))
 }
 
@@ -864,11 +881,17 @@ mod tests {
 
         // Wrong type.
         let err = set(&mut doc, &name, json!(5)).unwrap_err();
-        assert!(matches!(err, ValidationReason::TypeMismatch { .. }), "{err:?}");
+        assert!(
+            matches!(err, ValidationReason::TypeMismatch { .. }),
+            "{err:?}"
+        );
         // Unknown member in an object value.
         let tr = p(&format!("/stage/props/{pid}/transform"));
         let err = set(&mut doc, &tr, json!({"bogus": 1})).unwrap_err();
-        assert!(matches!(err, ValidationReason::TypeMismatch { .. }), "{err:?}");
+        assert!(
+            matches!(err, ValidationReason::TypeMismatch { .. }),
+            "{err:?}"
+        );
         // Read-only and missing.
         let id = p(&format!("/stage/props/{pid}/id"));
         assert!(matches!(
@@ -881,7 +904,11 @@ mod tests {
         ));
         let missing: PropId = Id::from_u128(7);
         assert!(matches!(
-            set(&mut doc, &p(&format!("/stage/props/{missing}/name")), json!("x")),
+            set(
+                &mut doc,
+                &p(&format!("/stage/props/{missing}/name")),
+                json!("x")
+            ),
             Err(ValidationReason::NoSuchPath { .. })
         ));
         assert!(matches!(

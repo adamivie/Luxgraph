@@ -465,6 +465,7 @@ impl Renderer {
         // Node state: carry per plan; the old store's leftovers go back in the box.
         let fresh = mem::take(&mut sw.new_states);
         sw.new_states = self.state.store.install(&sw.state_plan, fresh);
+        sw.applied = true;
 
         // Slots: carry live values by path hash.
         let mut new_slots = mem::take(&mut sw.new_slots);

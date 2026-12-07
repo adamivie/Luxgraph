@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use lux_color::{ColorProgram, compile_color_program};
 use lux_core::Diagnostic;
-use lux_core::id::ControllerId;
+use lux_core::id::{ColorProfileId, ControllerId};
 use lux_core::rt::SlotId;
 use lux_core::time::Epoch;
 use lux_ic::{BitDepth, ChannelLayout, Emitter, IcDb, IcSpec};
@@ -350,18 +350,6 @@ pub const ARENA_ALIGN: u32 = 64;
 
 const ARTNET_MAX_UNIVERSE: u32 = artnet::PortAddress::MAX as u32;
 
-/// Diagnostics collector with the epoch applied.
-struct Diags {
-    epoch: Epoch,
-    out: Vec<Diagnostic>,
-}
-
-impl Diags {
-    fn push(&mut self, d: Diagnostic) {
-        self.out.push(d.with_epoch(self.epoch));
-    }
-}
-
 fn controller_target(c: ControllerId) -> String {
     format!("/stage/controllers/{c}")
 }
@@ -373,6 +361,8 @@ fn port_target(c: ControllerId, port: u16) -> String {
 /// Compiles the output plan (04 §4.1, consuming 03's `PatchTable` per errata E4). Registers
 /// the brightness params in `params`. Never fails: devices with errors are dropped from the plan
 /// and reported in `OutputPlan.diagnostics` (spine principle 3).
+///
+/// One-shot form of [`OutputPlanner::compile`] (no cache carried between calls).
 pub fn compile_output_plan(
     stage: &Stage,
     patch: &PatchTable,
@@ -380,41 +370,254 @@ pub fn compile_output_plan(
     params: &mut ParamTableBuilder,
     cx: &PlanCx<'_>,
 ) -> OutputPlan {
-    let mut b = PlanBuilder {
-        cx,
-        stage,
-        pixels,
-        params,
-        diags: Diags {
-            epoch: cx.epoch,
-            out: Vec::new(),
-        },
-        devices: Vec::new(),
-        programs: Vec::new(),
-        program_keys: HashMap::new(),
-        layouts: Vec::new(),
-        brightness: Vec::new(),
-        segments: Vec::new(),
-        arena: 0,
-        stats: PlanStats::default(),
-        covered: vec![false; pixels.len as usize],
-        slots: Vec::new(),
-    };
-    for pc in &patch.controllers {
-        b.compile_device(pc);
-    }
-    b.finish()
+    OutputPlanner::new().compile(stage, patch, pixels, params, cx)
 }
 
-struct PlanBuilder<'a, 'c> {
+/// Dedupe key of a colour program: canonical profile JSON × channel layout.
+type ProgramKey = (String, ChannelLayout);
+
+/// Brightness inputs of one port before slot allocation: `(path, document value)` of the
+/// output and port brightness params (04 §6, errata E8).
+#[derive(Clone, Debug, PartialEq)]
+struct LocalBright {
+    controller: (ParamPath, f32),
+    port: (ParamPath, f32),
+}
+
+/// One device compiled in isolation (04 §4.1 per `PatchController`): everything needed to place
+/// it into a plan. Indices in `segments` (`layout`, `color`, `bright`) are local to the unit;
+/// `dst` is relative to the device's arena region; `plan.payload` starts at 0.
+#[derive(Debug)]
+struct DeviceUnit {
+    plan: DevicePlan,
+    programs: Vec<(ProgramKey, Arc<ColorProgram>)>,
+    layouts: Vec<ChannelLayout>,
+    brightness: Vec<LocalBright>,
+    segments: Vec<Segment>,
+    stats: PlanStats,
+}
+
+/// Inputs that fully determine a [`DeviceUnit`] (compared exactly; no hashing shortcuts).
+#[derive(Debug)]
+struct UnitInputs {
+    controller: Option<Controller>,
+    patch: PatchController,
+    pixels: u32,
+    render_hz: u32,
+    sacn_cid: Option<uuid::Uuid>,
+    ics: usize,
+}
+
+impl UnitInputs {
+    fn new(stage: &Stage, pc: &PatchController, pixels: &PixelTable, cx: &PlanCx<'_>) -> Self {
+        Self {
+            controller: stage.controllers.get(&pc.id).cloned(),
+            patch: pc.clone(),
+            pixels: pixels.len,
+            render_hz: cx.render_hz.to_bits(),
+            sacn_cid: cx.sacn_cid,
+            ics: std::ptr::from_ref(cx.ics) as usize,
+        }
+    }
+
+    fn matches(
+        &self,
+        stage: &Stage,
+        pc: &PatchController,
+        pixels: &PixelTable,
+        cx: &PlanCx<'_>,
+    ) -> bool {
+        self.pixels == pixels.len
+            && self.render_hz == cx.render_hz.to_bits()
+            && self.sacn_cid == cx.sacn_cid
+            && self.ics == std::ptr::from_ref(cx.ics) as usize
+            && self.patch == *pc
+            && self.controller.as_ref() == stage.controllers.get(&pc.id)
+    }
+}
+
+/// A compiled unit with its inputs and diagnostics (without epoch).
+#[derive(Debug)]
+struct CachedUnit {
+    inputs: UnitInputs,
+    unit: Option<Arc<DeviceUnit>>,
+    diagnostics: Arc<[Diagnostic]>,
+    /// Colour profiles the unit resolved by id (a profile edit invalidates it).
+    profiles: Vec<(ColorProfileId, Option<ColorProfile>)>,
+    /// `(arena base, placed plan)` of the last assembly, reused when the base is unchanged so
+    /// the `Arc<DevicePlan>` identity survives (04 §10.7 "unaffected devices").
+    placed: Option<(u32, Arc<DevicePlan>)>,
+}
+
+/// Device-level counters of the last [`OutputPlanner::compile`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlannerStats {
+    /// Controllers compiled from scratch.
+    pub compiled: u32,
+    /// Controllers taken from the cache (inputs unchanged).
+    pub reused: u32,
+    /// Placed `DevicePlan`s whose `Arc` was reused (same unit, same arena base).
+    pub plans_shared: u32,
+}
+
+/// Incremental output-plan compiler (04 §10.7, M1 "incremental per-device compile"): every
+/// `PatchController` is compiled into a self-contained unit that is cached against its exact
+/// inputs (controller document, patch entries, pixel count, render rate, engine CID, IC
+/// database, referenced colour profiles). A recompile only rebuilds the units whose inputs
+/// changed; assembly (arena placement, global dedupe of colour programs / layouts / brightness,
+/// brightness slot allocation) is a cheap linear pass. Runs on the Compiler thread.
+#[derive(Debug, Default)]
+pub struct OutputPlanner {
+    units: HashMap<ControllerId, CachedUnit>,
+    programs: HashMap<ProgramKey, Arc<ColorProgram>>,
+    stats: PlannerStats,
+}
+
+impl OutputPlanner {
+    /// Empty planner.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drops every cached unit (the next compile rebuilds every device).
+    pub fn clear(&mut self) {
+        self.units.clear();
+        self.programs.clear();
+    }
+
+    /// Counters of the last compile.
+    #[must_use]
+    pub fn last_stats(&self) -> PlannerStats {
+        self.stats
+    }
+
+    /// Compiles the plan of epoch `cx.epoch`, reusing cached units whose inputs are unchanged.
+    /// Registers the brightness params in `params`. Same output as a from-scratch compile.
+    pub fn compile(
+        &mut self,
+        stage: &Stage,
+        patch: &PatchTable,
+        pixels: &PixelTable,
+        params: &mut ParamTableBuilder,
+        cx: &PlanCx<'_>,
+    ) -> OutputPlan {
+        let mut stats = PlannerStats::default();
+        let mut seen: Vec<ControllerId> = Vec::with_capacity(patch.controllers.len());
+        for pc in &patch.controllers {
+            seen.push(pc.id);
+            let fresh = self.units.get(&pc.id).is_some_and(|c| {
+                c.inputs.matches(stage, pc, pixels, cx)
+                    && c.profiles
+                        .iter()
+                        .all(|(id, p)| stage.color_profiles.get(id) == p.as_ref())
+            });
+            if fresh {
+                stats.reused += 1;
+                continue;
+            }
+            stats.compiled += 1;
+            let mut b = UnitBuilder {
+                cx,
+                stage,
+                pixels,
+                diags: Vec::new(),
+                program_cache: &mut self.programs,
+                programs: Vec::new(),
+                layouts: Vec::new(),
+                brightness: Vec::new(),
+                profiles: Vec::new(),
+            };
+            let unit = b.compile_device(pc).map(Arc::new);
+            let UnitBuilder {
+                diags, profiles, ..
+            } = b;
+            self.units.insert(
+                pc.id,
+                CachedUnit {
+                    inputs: UnitInputs::new(stage, pc, pixels, cx),
+                    unit,
+                    diagnostics: diags.into(),
+                    profiles,
+                    placed: None,
+                },
+            );
+        }
+        self.units.retain(|id, _| seen.contains(id));
+        // Colour programs no unit references any more.
+        let used: std::collections::HashSet<&ProgramKey> = self
+            .units
+            .values()
+            .filter_map(|c| c.unit.as_ref())
+            .flat_map(|u| u.programs.iter().map(|(k, _)| k))
+            .collect();
+        let keep: Vec<ProgramKey> = self
+            .programs
+            .keys()
+            .filter(|k| used.contains(k))
+            .cloned()
+            .collect();
+        self.programs.retain(|k, _| keep.contains(k));
+
+        let mut asm = Assembler {
+            cx,
+            params,
+            diags: Vec::new(),
+            devices: Vec::new(),
+            programs: Vec::new(),
+            program_index: HashMap::new(),
+            layouts: Vec::new(),
+            brightness: Vec::new(),
+            segments: Vec::new(),
+            arena: 0,
+            stats: PlanStats::default(),
+            covered: vec![false; pixels.len as usize],
+            slots: Vec::new(),
+        };
+        for pc in &patch.controllers {
+            let Some(cached) = self.units.get_mut(&pc.id) else {
+                continue;
+            };
+            asm.diags.extend(
+                cached
+                    .diagnostics
+                    .iter()
+                    .map(|d| d.clone().with_epoch(cx.epoch)),
+            );
+            let Some(unit) = cached.unit.clone() else {
+                cached.placed = None;
+                continue;
+            };
+            if asm.place(&unit, &mut cached.placed) {
+                stats.plans_shared += 1;
+            }
+        }
+        self.stats = stats;
+        asm.finish()
+    }
+}
+
+/// Per-device compile state.
+struct UnitBuilder<'a, 'c> {
     cx: &'a PlanCx<'c>,
     stage: &'a Stage,
     pixels: &'a PixelTable,
+    diags: Vec<Diagnostic>,
+    program_cache: &'a mut HashMap<ProgramKey, Arc<ColorProgram>>,
+    programs: Vec<(ProgramKey, Arc<ColorProgram>)>,
+    layouts: Vec<ChannelLayout>,
+    brightness: Vec<LocalBright>,
+    profiles: Vec<(ColorProfileId, Option<ColorProfile>)>,
+}
+
+/// Plan assembly state (arena placement and global tables).
+struct Assembler<'a, 'c> {
+    cx: &'a PlanCx<'c>,
     params: &'a mut ParamTableBuilder,
-    diags: Diags,
+    diags: Vec<Diagnostic>,
     devices: Vec<Arc<DevicePlan>>,
     programs: Vec<Arc<ColorProgram>>,
-    program_keys: HashMap<(String, ChannelLayout), u16>,
+    program_index: HashMap<ProgramKey, u16>,
     layouts: Vec<ChannelLayout>,
     brightness: Vec<BrightnessRt>,
     segments: Vec<Segment>,
@@ -545,7 +748,7 @@ struct Proto {
     ddp_type: DdpTypeSel,
 }
 
-impl PlanBuilder<'_, '_> {
+impl UnitBuilder<'_, '_> {
     fn error(&mut self, code: &'static str, msg: String, target: String) {
         self.diags
             .push(Diagnostic::error(code, msg).with_target(target));
@@ -554,10 +757,6 @@ impl PlanBuilder<'_, '_> {
     fn warn(&mut self, code: &'static str, msg: String, target: String) {
         self.diags
             .push(Diagnostic::warning(code, msg).with_target(target));
-    }
-
-    fn existing_slot(&self, path: &ParamPath) -> Option<SlotId> {
-        self.slots.iter().find(|(p, _)| p == path).map(|(_, s)| *s)
     }
 
     fn proto(&mut self, c: &Controller) -> Option<Proto> {
@@ -778,8 +977,12 @@ impl PlanBuilder<'_, '_> {
             ColorProfileRef::Default => ColorProfile::default(),
             ColorProfileRef::Inline(p) => *p,
             ColorProfileRef::Id(id) => {
-                if let Some(p) = self.stage.color_profiles.get(&id) {
-                    p.clone()
+                let found = self.stage.color_profiles.get(&id).cloned();
+                if !self.profiles.iter().any(|(k, _)| *k == id) {
+                    self.profiles.push((id, found.clone()));
+                }
+                if let Some(p) = found {
+                    p
                 } else {
                     self.warn(
                         "W0425",
@@ -879,43 +1082,52 @@ impl PlanBuilder<'_, '_> {
             serde_json::to_string(&profile).unwrap_or_default(),
             layout.clone(),
         );
-        let color = if let Some(&i) = self.program_keys.get(&key) {
+        let color = if let Some(i) = self.programs.iter().position(|(k, _)| *k == key) {
             i
         } else {
-            let prog = match compile_color_program(&profile, &ic, &layout) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.warn(
-                        "W0425",
-                        format!(
-                            "controller {:?} port {}: {e}; the default colour profile is used",
-                            c.name, pp.index
-                        ),
-                        target.clone(),
-                    );
-                    match compile_color_program(&ColorProfile::default(), &ic, &layout) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            self.error(
-                                "E0410",
-                                format!(
-                                    "controller {:?} port {}: IC layout cannot be encoded: {e}; the port is not output",
-                                    c.name, pp.index
-                                ),
-                                target,
-                            );
-                            return None;
+            let cached = self.program_cache.get(&key).cloned();
+            let prog = if let Some(p) = cached {
+                p
+            } else {
+                match compile_color_program(&profile, &ic, &layout) {
+                    Ok(p) => {
+                        let p = Arc::new(p);
+                        self.program_cache.insert(key.clone(), Arc::clone(&p));
+                        p
+                    }
+                    Err(e) => {
+                        self.warn(
+                            "W0425",
+                            format!(
+                                "controller {:?} port {}: {e}; the default colour profile is used",
+                                c.name, pp.index
+                            ),
+                            target.clone(),
+                        );
+                        match compile_color_program(&ColorProfile::default(), &ic, &layout) {
+                            // Not cached: the fallback must re-warn whenever it is used.
+                            Ok(p) => Arc::new(p),
+                            Err(e) => {
+                                self.error(
+                                    "E0410",
+                                    format!(
+                                        "controller {:?} port {}: IC layout cannot be encoded: {e}; the port is not output",
+                                        c.name, pp.index
+                                    ),
+                                    target,
+                                );
+                                return None;
+                            }
                         }
                     }
                 }
             };
-            let Ok(i) = u16::try_from(self.programs.len()) else {
-                self.error("E0400", "too many colour programs".into(), target);
-                return None;
-            };
-            self.programs.push(Arc::new(prog));
-            self.program_keys.insert(key, i);
-            i
+            self.programs.push((key, prog));
+            self.programs.len() - 1
+        };
+        let Ok(color) = u16::try_from(color) else {
+            self.error("E0400", "too many colour programs".into(), target);
+            return None;
         };
         let layout_idx = if let Some(i) = self.layouts.iter().position(|l| *l == layout) {
             i
@@ -927,27 +1139,18 @@ impl PlanBuilder<'_, '_> {
             self.error("E0400", "too many channel layouts".into(), target);
             return None;
         };
-        // Brightness: output · port (stage 1, errata E8).
-        let mut fixed = 1.0f32;
-        let controller = self.brightness_slot(
-            ParamPath::output_brightness(c.id),
-            c.output.brightness,
-            &mut fixed,
-        );
-        let port = self.brightness_slot(
-            ParamPath::port_brightness(c.id, pp.index),
-            pp.params.output.brightness,
-            &mut fixed,
-        );
-        let rt = BrightnessRt {
-            controller,
-            port,
-            fixed,
+        // Brightness: output · port (stage 1, errata E8); slots are allocated at assembly.
+        let lb = LocalBright {
+            controller: (ParamPath::output_brightness(c.id), c.output.brightness),
+            port: (
+                ParamPath::port_brightness(c.id, pp.index),
+                pp.params.output.brightness,
+            ),
         };
-        let bright = if let Some(i) = self.brightness.iter().position(|b| *b == rt) {
+        let bright = if let Some(i) = self.brightness.iter().position(|b| *b == lb) {
             i
         } else {
-            self.brightness.push(rt);
+            self.brightness.push(lb);
             self.brightness.len() - 1
         };
         let Ok(bright) = u16::try_from(bright) else {
@@ -962,29 +1165,175 @@ impl PlanBuilder<'_, '_> {
             ic,
         })
     }
+}
+
+impl Assembler<'_, '_> {
+    fn existing_slot(&self, path: &ParamPath) -> Option<SlotId> {
+        self.slots.iter().find(|(p, _)| p == path).map(|(_, s)| *s)
+    }
 
     /// Slot of a brightness param (allocated once per path); on failure the document value is
     /// folded into `fixed`.
-    fn brightness_slot(&mut self, path: ParamPath, doc: f32, fixed: &mut f32) -> Option<SlotId> {
+    fn brightness_slot(&mut self, path: &ParamPath, doc: f32, fixed: &mut f32) -> Option<SlotId> {
         let meta = ParamMetaRt::scalar(0.0, 1.0, 0.0);
         // The same controller path is requested by every port of the controller.
-        if let Some(slot) = self.existing_slot(&path) {
+        if let Some(slot) = self.existing_slot(path) {
             return Some(slot);
         }
         match self.params.insert(path.clone(), meta, [doc, 0.0, 0.0, 0.0]) {
             Ok(slot) => {
-                self.slots.push((path, slot));
+                self.slots.push((path.clone(), slot));
                 Some(slot)
             }
             Err(e) => {
-                self.warn(
-                    "W0425",
-                    format!("brightness parameter {path} is not live: {e}"),
-                    path.as_str().to_owned(),
+                self.diags.push(
+                    Diagnostic::warning(
+                        "W0425",
+                        format!("brightness parameter {path} is not live: {e}"),
+                    )
+                    .with_target(path.as_str().to_owned())
+                    .with_epoch(self.cx.epoch),
                 );
                 *fixed *= meta.clamp([doc; 4])[0];
                 None
             }
+        }
+    }
+
+    /// Places `unit` at the end of the arena, mapping its local tables to the plan's. Reuses
+    /// `placed` when the arena base is unchanged (returns true then).
+    fn place(&mut self, unit: &DeviceUnit, placed: &mut Option<(u32, Arc<DevicePlan>)>) -> bool {
+        let target = controller_target(unit.plan.id);
+        let len = unit.plan.payload.end - unit.plan.payload.start;
+        let base = self.arena.div_ceil(ARENA_ALIGN) * ARENA_ALIGN;
+        let Some(end) = base.checked_add(len) else {
+            self.diags.push(
+                Diagnostic::error("E0400", "encoded arena exceeds 4 GiB".to_owned())
+                    .with_target(target)
+                    .with_epoch(self.cx.epoch),
+            );
+            return false;
+        };
+        let Ok(dev_idx) = u16::try_from(self.devices.len()) else {
+            self.diags.push(
+                Diagnostic::error("E0400", "too many devices".to_owned())
+                    .with_target(target)
+                    .with_epoch(self.cx.epoch),
+            );
+            return false;
+        };
+        // Local → plan indices.
+        let mut color_map: Vec<u16> = Vec::with_capacity(unit.programs.len());
+        for (key, prog) in &unit.programs {
+            let i = if let Some(&i) = self.program_index.get(key) {
+                i
+            } else {
+                let i = u16::try_from(self.programs.len()).unwrap_or(u16::MAX);
+                self.programs.push(Arc::clone(prog));
+                self.program_index.insert(key.clone(), i);
+                i
+            };
+            color_map.push(i);
+        }
+        let layout_map: Vec<u16> = unit
+            .layouts
+            .iter()
+            .map(|l| {
+                let i = if let Some(i) = self.layouts.iter().position(|x| x == l) {
+                    i
+                } else {
+                    self.layouts.push(l.clone());
+                    self.layouts.len() - 1
+                };
+                u16::try_from(i).unwrap_or(u16::MAX)
+            })
+            .collect();
+        let mut bright_map: Vec<u16> = Vec::with_capacity(unit.brightness.len());
+        for lb in &unit.brightness {
+            let mut fixed = 1.0f32;
+            let controller = self.brightness_slot(&lb.controller.0, lb.controller.1, &mut fixed);
+            let port = self.brightness_slot(&lb.port.0, lb.port.1, &mut fixed);
+            let rt = BrightnessRt {
+                controller,
+                port,
+                fixed,
+            };
+            let i = if let Some(i) = self.brightness.iter().position(|b| *b == rt) {
+                i
+            } else {
+                self.brightness.push(rt);
+                self.brightness.len() - 1
+            };
+            bright_map.push(u16::try_from(i).unwrap_or(u16::MAX));
+        }
+        for seg in &unit.segments {
+            let map = |m: &[u16], i: u16| m.get(usize::from(i)).copied().unwrap_or(u16::MAX);
+            self.segments.push(Segment {
+                dst: base + seg.dst,
+                layout: map(&layout_map, seg.layout),
+                color: map(&color_map, seg.color),
+                bright: map(&bright_map, seg.bright),
+                device: dev_idx,
+                ..*seg
+            });
+            for k in 0..seg.count {
+                let px = i64::from(seg.pix_start) + i64::from(seg.pix_step) * i64::from(k);
+                if let Some(c) = usize::try_from(px)
+                    .ok()
+                    .and_then(|i| self.covered.get_mut(i))
+                {
+                    *c = true;
+                }
+            }
+        }
+        self.arena = end;
+        self.stats.universes += unit.stats.universes;
+        self.stats.packets_per_frame += unit.stats.packets_per_frame;
+        self.stats.bytes_per_frame += unit.stats.bytes_per_frame;
+
+        match placed {
+            Some((b, plan)) if *b == base => {
+                self.devices.push(Arc::clone(plan));
+                true
+            }
+            _ => {
+                let plan = Arc::new(DevicePlan {
+                    payload: base..end,
+                    ..unit.plan.clone()
+                });
+                *placed = Some((base, Arc::clone(&plan)));
+                self.devices.push(plan);
+                false
+            }
+        }
+    }
+
+    fn finish(mut self) -> OutputPlan {
+        let uncovered = self.covered.iter().filter(|c| !**c).count();
+        if uncovered > 0 {
+            self.diags.push(
+                Diagnostic::info(
+                    "I0440",
+                    format!(
+                        "{uncovered} of {} pixel(s) are not sent by any output",
+                        self.covered.len()
+                    ),
+                )
+                .with_epoch(self.cx.epoch),
+            );
+        }
+        self.segments.sort_by_key(|s| (s.device, s.dst));
+        OutputPlan {
+            epoch: self.cx.epoch,
+            render_hz: self.cx.render_hz,
+            devices: self.devices.into(),
+            color_programs: self.programs.into(),
+            layouts: self.layouts.into(),
+            brightness: self.brightness.into(),
+            segments: self.segments.into(),
+            arena_bytes: self.arena.div_ceil(ARENA_ALIGN) * ARENA_ALIGN,
+            diagnostics: self.diags.into(),
+            stats: self.stats,
         }
     }
 }
@@ -1004,9 +1353,9 @@ impl UniverseUse {
     }
 }
 
-impl PlanBuilder<'_, '_> {
+impl UnitBuilder<'_, '_> {
     #[allow(clippy::too_many_lines)] // one linear pass over the device; split would obscure it
-    fn compile_device(&mut self, pc: &PatchController) {
+    fn compile_device(&mut self, pc: &PatchController) -> Option<DeviceUnit> {
         let target = controller_target(pc.id);
         let Some(c) = self.stage.controllers.get(&pc.id) else {
             self.error(
@@ -1014,10 +1363,10 @@ impl PlanBuilder<'_, '_> {
                 format!("patch refers to controller {} which does not exist", pc.id),
                 target,
             );
-            return;
+            return None;
         };
         if !c.enabled {
-            return;
+            return None;
         }
         let (ip, port_override) = match c.transport {
             Transport::Udp { ip, port } => (ip, port),
@@ -1029,7 +1378,7 @@ impl PlanBuilder<'_, '_> {
                     )
                     .with_target(target),
                 );
-                return;
+                return None;
             }
             #[allow(unreachable_patterns)] // Transport is #[non_exhaustive]
             _ => {
@@ -1041,15 +1390,11 @@ impl PlanBuilder<'_, '_> {
                     ),
                     target,
                 );
-                return;
+                return None;
             }
         };
-        let Some(mut proto) = self.proto(c) else {
-            return;
-        };
-        let Some((timing, rate_hz)) = self.timing(c) else {
-            return;
-        };
+        let mut proto = self.proto(c)?;
+        let (timing, rate_hz) = self.timing(c)?;
         let local = self.local(c);
         let pacing = match c.output.pacing {
             Pacing::Burst => Pacing::Burst,
@@ -1074,7 +1419,7 @@ impl PlanBuilder<'_, '_> {
                 ),
                 target,
             );
-            return;
+            return None;
         }
 
         let mut pieces: Vec<Piece> = Vec::new();
@@ -1414,7 +1759,7 @@ impl PlanBuilder<'_, '_> {
                 )
                 .with_target(target),
             );
-            return;
+            return None;
         }
 
         // Header templates.
@@ -1437,7 +1782,7 @@ impl PlanBuilder<'_, '_> {
                     ),
                     target,
                 );
-                return;
+                return None;
             }
         }
 
@@ -1463,49 +1808,32 @@ impl PlanBuilder<'_, '_> {
             _ => dest,
         });
 
-        // Arena region.
-        let base = self.arena.div_ceil(ARENA_ALIGN) * ARENA_ALIGN;
-        let Some(end) = base.checked_add(payload_len) else {
-            self.error("E0400", "encoded arena exceeds 4 GiB".into(), target);
-            return;
-        };
-        let Ok(dev_idx) = u16::try_from(self.devices.len()) else {
-            self.error("E0400", "too many devices".into(), target);
-            return;
-        };
+        // Segments relative to the device region (placed by the assembler).
+        let mut segments = Vec::with_capacity(pieces.len());
         for p in &pieces {
             let region = region_of.get(&p.universe).copied().unwrap_or(0);
-            self.segments.push(Segment {
+            segments.push(Segment {
                 pix_start: p.pix_start,
                 pix_step: p.pix_step,
                 count: p.count,
-                dst: base + region + p.off,
+                dst: region + p.off,
                 dst_stride: p.stride,
                 layout: p.layout,
                 color: p.color,
                 bright: p.bright,
-                device: dev_idx,
+                device: 0,
             });
-            for k in 0..p.count {
-                let px = i64::from(p.pix_start) + i64::from(p.pix_step) * i64::from(k);
-                if let Some(c) = usize::try_from(px)
-                    .ok()
-                    .and_then(|i| self.covered.get_mut(i))
-                {
-                    *c = true;
-                }
-            }
         }
-        self.arena = end;
 
         // Stats.
+        let mut stats = PlanStats::default();
         if matches!(proto.space, Space::Universes { .. }) {
-            self.stats.universes += u32::try_from(packets.len()).unwrap_or(u32::MAX);
+            stats.universes = u32::try_from(packets.len()).unwrap_or(u32::MAX);
         }
         let sync_len = sync_template.as_ref().map_or(0, |t| t.len());
         let n_packets = packets.len() + usize::from(sync_template.is_some());
-        self.stats.packets_per_frame += u32::try_from(n_packets).unwrap_or(u32::MAX);
-        self.stats.bytes_per_frame +=
+        stats.packets_per_frame = u32::try_from(n_packets).unwrap_or(u32::MAX);
+        stats.bytes_per_frame =
             payload_len + u32::try_from(headers.len() + sync_len).unwrap_or(u32::MAX);
 
         let mut key = fnv1a(&pc.id.to_u128().to_le_bytes(), 0xcbf2_9ce4_8422_2325);
@@ -1519,7 +1847,7 @@ impl PlanBuilder<'_, '_> {
             .map(|p| p.seq_slot)
             .max()
             .map_or(1, |m| m.saturating_add(1));
-        self.devices.push(Arc::new(DevicePlan {
+        let plan = DevicePlan {
             id: c.id,
             name: c.name.clone(),
             key,
@@ -1529,7 +1857,7 @@ impl PlanBuilder<'_, '_> {
             local,
             timing,
             pacing,
-            payload: base..end,
+            payload: 0..payload_len,
             packets: packets.into(),
             seq_slots,
             header_templates: headers.into(),
@@ -1538,33 +1866,15 @@ impl PlanBuilder<'_, '_> {
             sync_dest,
             max_hz,
             ports: port_plans.into(),
-        }));
-    }
-
-    fn finish(mut self) -> OutputPlan {
-        let uncovered = self.covered.iter().filter(|c| !**c).count();
-        if uncovered > 0 {
-            self.diags.push(Diagnostic::info(
-                "I0440",
-                format!(
-                    "{uncovered} of {} pixel(s) are not sent by any output",
-                    self.covered.len()
-                ),
-            ));
-        }
-        self.segments.sort_by_key(|s| (s.device, s.dst));
-        OutputPlan {
-            epoch: self.cx.epoch,
-            render_hz: self.cx.render_hz,
-            devices: self.devices.into(),
-            color_programs: self.programs.into(),
-            layouts: self.layouts.into(),
-            brightness: self.brightness.into(),
-            segments: self.segments.into(),
-            arena_bytes: self.arena.div_ceil(ARENA_ALIGN) * ARENA_ALIGN,
-            diagnostics: self.diags.out.into(),
-            stats: self.stats,
-        }
+        };
+        Some(DeviceUnit {
+            plan,
+            programs: std::mem::take(&mut self.programs),
+            layouts: std::mem::take(&mut self.layouts),
+            brightness: std::mem::take(&mut self.brightness),
+            segments,
+            stats,
+        })
     }
 }
 

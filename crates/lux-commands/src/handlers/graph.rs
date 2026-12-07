@@ -61,7 +61,10 @@ fn dangling<T>(id: lux_core::Id<T>) -> ValidationReason {
 }
 
 fn graph_ref(doc: &Document, g: GraphId) -> Result<&Graph, ValidationReason> {
-    doc.graphs.get(&g).map(AsRef::as_ref).ok_or_else(|| dangling(g))
+    doc.graphs
+        .get(&g)
+        .map(AsRef::as_ref)
+        .ok_or_else(|| dangling(g))
 }
 
 fn graph_mut(doc: &mut Document, g: GraphId) -> Result<&mut Graph, ValidationReason> {
@@ -92,14 +95,17 @@ fn decode_entity<T: serde::Serialize + serde::de::DeserializeOwned>(
 
 fn valid_param_key(k: &str) -> bool {
     !k.is_empty()
-        && k
-            .bytes()
+        && k.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// Validate (and clamp, L3) the params of a new node against the catalog; returns the node
 /// with stored values normalized. Skipped in replay.
-fn check_node(node: &mut NodeInstance, path: &DocPath, cx: &mut ApplyCx<'_>) -> Result<(), ValidationReason> {
+fn check_node(
+    node: &mut NodeInstance,
+    path: &DocPath,
+    cx: &mut ApplyCx<'_>,
+) -> Result<(), ValidationReason> {
     if cx.replay {
         return Ok(());
     }
@@ -272,7 +278,11 @@ pub(crate) fn set_param(
 
 /// D2 for the node and edge ids of a graph payload: new ids must not exist anywhere else.
 /// `allowed` are ids the replaced graph already held.
-fn check_graph_ids(doc: &Document, g: &Graph, allowed: &BTreeSet<u128>) -> Result<(), ValidationReason> {
+fn check_graph_ids(
+    doc: &Document,
+    g: &Graph,
+    allowed: &BTreeSet<u128>,
+) -> Result<(), ValidationReason> {
     let ids = g
         .nodes
         .keys()
@@ -492,7 +502,11 @@ fn apply_graph(
             }];
             a.dirty = structural(id);
         }
-        GraphCommand::AddNode { graph: g, node, index } => {
+        GraphCommand::AddNode {
+            graph: g,
+            node,
+            index,
+        } => {
             let len = graph_ref(doc, *g)?.nodes.len();
             if !cx.replay && len >= uidx(cx.limits.max_nodes_per_graph) {
                 return Err(ValidationReason::LimitExceeded {
@@ -522,7 +536,10 @@ fn apply_graph(
                     index: *index,
                 }));
             }
-            a.inverse = smallvec![Command::Graph(GraphCommand::RemoveNode { graph: *g, node: id })];
+            a.inverse = smallvec![Command::Graph(GraphCommand::RemoveNode {
+                graph: *g,
+                node: id
+            })];
             a.changes = smallvec![Change::Add { path }];
             a.dirty = structural(*g);
             a.touched.push(any(id));
@@ -546,7 +563,11 @@ fn apply_graph(
             a.inverse = inverse;
             a.dirty = structural(*g);
         }
-        GraphCommand::Connect { graph: g, edge, index } => {
+        GraphCommand::Connect {
+            graph: g,
+            edge,
+            index,
+        } => {
             graph_ref(doc, *g)?;
             let mut v = edge.clone();
             let base = graph_path(*g).key("edges");
@@ -570,7 +591,10 @@ fn apply_graph(
                 .find(|(_, (_, x))| x.to == e.to)
                 .map(|(i, (eid, x))| (i, *eid, view::to_json(x, &edge_path(*g, *eid))));
             let mut inverse: SmallVec<[Command; 1]> =
-                smallvec![Command::Graph(GraphCommand::Disconnect { graph: *g, edge: id })];
+                smallvec![Command::Graph(GraphCommand::Disconnect {
+                    graph: *g,
+                    edge: id
+                })];
             if let Some((i, old_id, old_json)) = replaced {
                 let old_json = old_json?;
                 graph_mut(doc, *g)?.edges.shift_remove(&old_id);
@@ -590,7 +614,8 @@ fn apply_graph(
                 Some(i) => uidx(*i),
                 None => len,
             };
-            a.touched.extend([any(id), any(e.from.node), any(e.to.node)]);
+            a.touched
+                .extend([any(id), any(e.from.node), any(e.to.node)]);
             graph_mut(doc, *g)?.edges.shift_insert(at, id, e);
             if generated {
                 a.created.push(any(id));

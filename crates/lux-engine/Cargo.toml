@@ -45,6 +45,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 lux-recv.workspace = true
 proptest.workspace = true
 

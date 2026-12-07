@@ -5,9 +5,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use lux_core::id::{ControllerId, PropId};
-use lux_model::doc::stage::{
-    Controller, EmitterId, Port, PortRun, Prop, PropModel, SelectionExpr,
-};
+use lux_model::doc::stage::{Controller, EmitterId, Port, PortRun, Prop, PropModel, SelectionExpr};
 use lux_model::{DirtySet, Document};
 use serde_json::Value;
 use smallvec::{SmallVec, smallvec};
@@ -187,7 +185,12 @@ fn reinsert_extra(list: &DocPath, pos: &[usize], item: &Value) -> SmallVec<[Comm
         .collect()
 }
 
-fn remove_positions<T: Clone>(v: &mut imbl::Vector<T>, pos: &[usize], list: &DocPath, changes: &mut SmallVec<[Change; 4]>) {
+fn remove_positions<T: Clone>(
+    v: &mut imbl::Vector<T>,
+    pos: &[usize],
+    list: &DocPath,
+    changes: &mut SmallVec<[Change; 4]>,
+) {
     for p in pos.iter().rev() {
         v.remove(*p);
         changes.push(Change::ListRemove {
@@ -212,9 +215,7 @@ fn apply_stage(
             let (id, generated): (PropId, bool) = take_id(obj, cx, &base)?;
             let path = prop_path(id);
             ensure_new(doc, id)?;
-            if !cx.replay
-                && doc.stage.props.len() >= uidx(cx.limits.max_props)
-            {
+            if !cx.replay && doc.stage.props.len() >= uidx(cx.limits.max_props) {
                 return Err(ValidationReason::LimitExceeded {
                     limit: "max_props".into(),
                 });
@@ -230,7 +231,9 @@ fn apply_stage(
             doc.stage.props.insert(id, p);
             a.changes.push(Change::Add { path });
             if let Some(i) = index {
-                doc.stage.emitter_order.insert(uidx(*i), EmitterId::Prop(id));
+                doc.stage
+                    .emitter_order
+                    .insert(uidx(*i), EmitterId::Prop(id));
                 a.changes.push(Change::ListInsert {
                     list: emitter_order(),
                     index: *i,
@@ -298,14 +301,20 @@ fn apply_stage(
                     a.touched.push(any(sid));
                 }
             }
-            remove_positions(&mut doc.stage.emitter_order, &pos, &emitter_order(), &mut changes);
+            remove_positions(
+                &mut doc.stage.emitter_order,
+                &pos,
+                &emitter_order(),
+                &mut changes,
+            );
             doc.stage.props.remove(id);
             changes.push(Change::Remove { path });
             let item = view::to_json(&emitter, &emitter_order())?;
-            let mut inverse: SmallVec<[Command; 1]> = smallvec![Command::Stage(StageCommand::AddProp {
-                prop: old_json,
-                index: pos.first().map(|p| idx(*p)),
-            })];
+            let mut inverse: SmallVec<[Command; 1]> =
+                smallvec![Command::Stage(StageCommand::AddProp {
+                    prop: old_json,
+                    index: pos.first().map(|p| idx(*p)),
+                })];
             inverse.extend(reinsert_extra(&emitter_order(), &pos, &item));
             inverse.extend(port_restores);
             inverse.extend(sel_restores);
@@ -336,16 +345,18 @@ fn apply_stage(
             if props.len() != transforms.len() {
                 return Err(ValidationReason::TypeMismatch {
                     path: stage().key("props"),
-                    message: format!(
-                        "{} props but {} transforms",
-                        props.len(),
-                        transforms.len()
-                    ),
+                    message: format!("{} props but {} transforms", props.len(), transforms.len()),
                 });
             }
             let mut old = Vec::with_capacity(props.len());
             for id in props {
-                old.push(doc.stage.props.get(id).ok_or_else(|| dangling(*id))?.transform);
+                old.push(
+                    doc.stage
+                        .props
+                        .get(id)
+                        .ok_or_else(|| dangling(*id))?
+                        .transform,
+                );
             }
             let mut dirty = DirtySet::default();
             for (id, t) in props.iter().zip(transforms) {
@@ -384,7 +395,12 @@ fn apply_stage(
                     validate_run(
                         doc,
                         run,
-                        &path.clone().key("ports").index(idx(pi)).key("runs").index(idx(ri)),
+                        &path
+                            .clone()
+                            .key("ports")
+                            .index(idx(pi))
+                            .key("runs")
+                            .index(idx(ri)),
                     )?;
                 }
             }
@@ -421,7 +437,12 @@ fn apply_stage(
             let old_json = view::to_json(old, &path)?;
             let pos = positions(&doc.stage.controller_order, id);
             let mut changes = SmallVec::new();
-            remove_positions(&mut doc.stage.controller_order, &pos, &controller_order(), &mut changes);
+            remove_positions(
+                &mut doc.stage.controller_order,
+                &pos,
+                &controller_order(),
+                &mut changes,
+            );
             doc.stage.controllers.remove(id);
             changes.push(Change::Remove { path });
             let item = view::to_json(id, &controller_order())?;
@@ -436,7 +457,10 @@ fn apply_stage(
             a.dirty = schema::controller_dirt(*id);
             a.touched.push(any(*id));
         }
-        StageCommand::SetPorts { controller: id, ports } => {
+        StageCommand::SetPorts {
+            controller: id,
+            ports,
+        } => {
             let path = controller_path(*id).key("ports");
             let c = doc.stage.controllers.get(id).ok_or_else(|| dangling(*id))?;
             let old = view::to_json(&c.ports, &path)?;
@@ -445,7 +469,11 @@ fn apply_stage(
             validate_ports(&new, &controller_path(*id))?;
             for (pi, port) in new.iter().enumerate() {
                 for (ri, run) in port.runs.iter().enumerate() {
-                    validate_run(doc, run, &path.clone().index(idx(pi)).key("runs").index(idx(ri)))?;
+                    validate_run(
+                        doc,
+                        run,
+                        &path.clone().index(idx(pi)).key("runs").index(idx(ri)),
+                    )?;
                 }
             }
             if let Some(c) = doc.stage.controllers.get_mut(id) {
@@ -473,7 +501,10 @@ fn apply_stage(
                 .ok_or_else(|| ValidationReason::NoSuchPath {
                     path: controller_path(*id).key("ports").key(port.to_string()),
                 })?;
-            let runs = controller_path(*id).key("ports").index(idx(pos)).key("runs");
+            let runs = controller_path(*id)
+                .key("ports")
+                .index(idx(pos))
+                .key("runs");
             let len = c.ports.get(pos).map_or(0, |p| p.runs.len());
             if uidx(*index) > len {
                 return Err(out_of_range(*index, len));
@@ -514,7 +545,10 @@ fn apply_stage(
                 .ok_or_else(|| ValidationReason::NoSuchPath {
                     path: controller_path(*id).key("ports").key(port.to_string()),
                 })?;
-            let runs = controller_path(*id).key("ports").index(idx(pos)).key("runs");
+            let runs = controller_path(*id)
+                .key("ports")
+                .index(idx(pos))
+                .key("runs");
             let len = c.ports.get(pos).map_or(0, |p| p.runs.len());
             let old = c
                 .ports

@@ -151,15 +151,20 @@ entries only. The M1a-interfaces pass has already added `tokio`, `axum`, `specta
 
 | File | Types / functions | Spec |
 |---|---|---|
-| `canon.rs` | `to_canonical_bytes<T: Serialize>` (rules C-1..C-8); `file_digest` (implemented); `Digest = Sha256`; `CanonError` | 06 §16.6 |
-| `migrate.rs` | `FileMigration` (`kind`, `from`, `to`, `migrate`), `ProjectMigration` (`id`, `applies`, `migrate`, `after`); `MigrationRegistry` (`builtin()` is empty in M1: every kind is at 1.0; `migrate_project`); `ProjectTree`, `FileEntry`, `MigrateCx`, `MigrationReport`, `MigrateError` | 06 §17 |
-| `layout.rs` | path constants, `blob_path`, `snapshot_dir`, `journal_file` (implemented) | 06 §16.1, §19 |
-| `store.rs` | `ProjectStore::{new, open, create, save, save_as, write_snapshot, read_snapshot, recovery_candidates}`; `ProjectLocation { Dir, Zip }`; `OpenOpts`, `SaveOpts`; `LoadedProject { doc, location, report, digest, recovery, read_only }`; `LoadReport`, `SaveReport`, `ProjectDigest`; `LoadError` (06 §18.4 codes), `SaveError` | 06 §18 |
-| `asset.rs` | `AssetStore` trait (`import`, `import_external`, `open`, `local_path`, `verify`, `relink`, `gc`); `FsAssetStore`; `VerifyMode`, `GcPolicy`, `GcReport`, `AssetError` | 06 §16.7 |
-| `journal.rs` | `JournalHeader`, `JournalLine { rev, at, origin, undo, label, commands, crc }`, `JournalUndoTag`, `JournalWriter` (fsync every `journal_fsync_ms`), `read_journal`, `crc_hex` (CRC-32C, implemented, with a known-answer test) | 06 §19.2 |
-| `recovery.rs` | `RecoveryCandidate`, `RecoveryChoice` | 06 §19.4 |
-| `lock.rs` | `ProjectLock::{acquire, heartbeat, release}`, `LockHolder`, `LockOutcome` | 06 §18.5 |
-| `worker.rs` | `PersistWorker::{spawn, submit, events, shutdown}`; `PersistJob { Open, Save, Snapshot, Journal, Shutdown }`; `PersistEvent { Opened, Saved, Snapshotted, Warning }`. Saves are latest-wins with at most one queued. | 01 §16.6, 06 §18.3 |
+| `canon.rs` | `to_canonical_bytes<T: Serialize>` (rules C-1..C-8), `to_canonical_line` (compact, journal), `file_digest`, `project_digest` (C-9), `MAX_INLINE_WIDTH`; `Digest = Sha256`; `CanonError` | 06 §16.6 |
+| `migrate.rs` | `FileMigration` (`kind`, `from`, `to`, `migrate`), `ProjectMigration` (`id`, `applies`, `migrate`, `after`); `MigrationRegistry` (`builtin()` is empty in M1: every kind is at 1.0; `validate`, `migrate_project`); `derive_id`; `ProjectTree`, `FileEntry`, `MigrateCx`, `MigrationReport`, `MigrateError` | 06 §17 |
+| `layout.rs` | path constants, `autosave` names, `blob_path`, `snapshot_dir`, `journal_file`, `graph_file`; `KINDS` (current version per kind), `tag`/`tag_text`; `classify` → `PathClass`; `.gitignore` / `.gitattributes` content | 06 §16.1, §16.9, §19 |
+| `codec.rs` | `encode_document` (Document → canonical `FileSet`), `decode_document` (ProjectTree → Document + repairs/diagnostics/quarantine) | 06 §16, §18.2 |
+| `container.rs` | zip: `is_zip`, `read_project_json`, `extract` (zip-slip/bomb/symlink checks), `pack` (deterministic, atomic), `pack_to_vec` | 06 §16.10 |
+| `store.rs` | `ProjectStore::{new, with_config, config, asset_store, open, create, save, save_as, close, encode, canonical_digest, write_snapshot, read_snapshot, recovery_candidates, load_recovery, new_untitled_autosave_dir, fallback_autosave_dir, untitled_candidates}`; `StoreConfig`, `LoadLimits`; `ProjectLocation { Dir, Zip }` (`root`, `user_path`, `lock_root`, `autosave_dir`); `OpenOpts`, `SaveOpts { gc, vcs_files, force_all, format }`, `SaveFormat`; `LoadedProject { doc, location, report, digest, recovery, read_only, lock, autosave_dir }` (not `Clone`: owns the lock); `LoadReport`, `SaveReport`, `ProjectDigest { project, files, quarantine, migrated_from }`; `LoadError` (06 §18.4 codes, `+ Migration`), `SaveError` (`+ Superseded, TargetExists`); `SavingMarker` | 06 §18 |
+| `asset.rs` | `AssetStore` trait (`import`, `import_external`, `open`, `local_path`, `verify`, `relink`, `gc`); `FsAssetStore` (per project root); `VerifyMode`, `GcPolicy`, `GcReport`, `AssetError` (`code()`: W0810/W0811/W0812) | 06 §16.7 |
+| `journal.rs` | `JournalHeader`, `JournalLine { rev, at, origin, undo, label, commands, crc }`, `JournalUndoTag`, `JournalWriter` (fsync every `journal_fsync_ms`), `read_journal`, `crc_hex` (CRC-32C) | 06 §19.2 |
+| `recovery.rs` | `RecoveryCandidate`, `RecoveryChoice`, `RecoveryPlan::{replay, undo_tail}`, `ReplayReport`; autosave sessions (`session.json`: `begin_session`, `record_save`, `read_session`), clean marker, `snapshot.json` (`SnapshotInfo`), `candidates`, `prune_snapshots` | 06 §19.3–§19.4 |
+| `lock.rs` | `ProjectLock::{acquire, heartbeat, release}`, `LockHolder`, `LockOutcome`, `read_holder`, `engine_instance_id` | 06 §18.5 |
+| `template.rs` | `blank`, `instantiate` (built-in `Blank`) | 06 §16.11 |
+| `tools.rs` | `check_project` → `CheckReport`, `fmt_project` → `FmtReport` (library side of `luxgraph project check/fmt`) | 06 §16.6 |
+| `dirs.rs` | `data_dir`, `cache_dir` (`LUXGRAPH_DATA_DIR` / `LUXGRAPH_CACHE_DIR` override) | 06 §19.3 |
+| `worker.rs` | `PersistWorker::{spawn, submit, events, shutdown}`; `PersistJob { Open, Save, SaveAs, BeginAutosave, Snapshot, Journal, Close, Shutdown }`; `PersistEvent { Opened, Saved, SavedAs, Snapshotted, Closed, Warning }`. Saves are latest-wins (older queued saves answer `Superseded`); the worker owns the open project's lock (heartbeat) and the journal. | 01 §16.6, 06 §18.3 |
 
 ### 3.4 `lux-api` (`crates/lux-api/src`)
 
@@ -346,3 +351,9 @@ synchronous, so Control never awaits. The API serializes `ControlResponse` as th
 | 06 §17.2 | `MigrateCx.node_registry` | omitted in M1a (no node-type migrations exist yet); added with the first one | YAGNI, keeps `lux-persist` free of `lux-graph` |
 | 01 §9 C5 | API side awaits `send` | `try_send` → `Busy` | §5 |
 | 01 §5.4 | `LiveOp::Transport(TransportOp)` defined by 06 | M1a subset in `lux_commands::live::TransportOp` (mirrors `TransportOpTag`), `#[non_exhaustive]` | 06 wave owns the full enum later |
+| 06 §18.1 | `ProjectStore { registry, assets: Arc<dyn AssetStore> }` | no `assets` field; `ProjectStore::asset_store(&location)` returns a per-project `FsAssetStore` | blobs live inside each project; one store serves many projects |
+| 06 §18.1 | `save_as(doc, path)` | `save_as(doc, from: Option<&ProjectLocation>, path, opts) -> (SaveReport, ProjectLocation)` | embedded blobs must be copied from the old location; zip vs directory chosen by `SaveOpts::format` |
+| 06 §18.5 | lock conflicts surface as `LoadError::Locked` | open falls back to read-only with `W0831`; `force` takeover reports `W0832`; worker autosave/journal failures report `W0833` (new codes) | open never fails for a lock; Studio shows the banner |
+| 06 §19.1 | `snapshot.json` fields | adds `session` and per-file `files` digests; `.autosave/session.json` (`luxgraph/autosave-session@1.0.0`) records the last save per session | revs restart at 0 every open: "newer than saved" needs a session id, and hard-linking/verification needs per-file digests |
+| 06 §16.10 | zip lock | `<cache_dir>/projects/<project_id>/.autosave/lock.json` | a zip cannot hold a lock; machine-local only |
+| 06 §17.2 | unknown fields of newer-minor files are preserved | not preserved (W0821 says so) | model types have no `extra` maps in M1 |

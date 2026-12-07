@@ -138,7 +138,10 @@ impl NodeCatalog for RegistryCatalog {
         let decoded = p.kind.decode(value).map_err(ParamCheckError::Invalid)?;
         let stored = canonical_param_json(&p.kind, &decoded, Some(value));
         let clamped = numbers_f32(value) != numbers_f32(&stored)
-            && matches!(stored, Value::Number(_) | Value::Array(_) | Value::Object(_));
+            && matches!(
+                stored,
+                Value::Number(_) | Value::Array(_) | Value::Object(_)
+            );
         let live = match (&decoded, p.modulatable && p.kind.slot_meta().is_some()) {
             (ParamVal::Num(v), true) => Some(slot_json(&p.kind, *v)),
             _ => None,
@@ -191,7 +194,9 @@ fn canonical_param_json(kind: &ParamKind, v: &ParamVal, request: Option<&Value>)
             Some(Value::Object(_)) => serde_json::json!({
                 "r": f64::from(v[0]), "g": f64::from(v[1]), "b": f64::from(v[2]), "w": f64::from(v[3])
             }),
-            Some(Value::Array(a)) if a.len() == 3 => Value::Array(v[..3].iter().map(|x| num(*x)).collect()),
+            Some(Value::Array(a)) if a.len() == 3 => {
+                Value::Array(v[..3].iter().map(|x| num(*x)).collect())
+            }
             _ => Value::Array(v.iter().map(|x| num(*x)).collect()),
         },
         ParamKind::Vec { .. } => {
@@ -244,5 +249,119 @@ impl ControlService {
     pub fn run(self) {
         let _ = (&self.requests, &self.outbound, &self.link);
         unimplemented!("owner: api agent")
+    }
+}
+
+#[cfg(test)]
+mod registry_catalog_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn catalog() -> RegistryCatalog {
+        RegistryCatalog(Arc::new(NodeRegistry::builtin()))
+    }
+
+    #[test]
+    fn types_and_defaults() {
+        let c = catalog();
+        assert!(c.has_type("lux.gen.rainbow@1"));
+        assert!(!c.has_type("lux.gen.nope@1"));
+        assert_eq!(
+            c.param_default("lux.gen.rainbow@1", "mode"),
+            Some(json!("x"))
+        );
+        assert_eq!(
+            c.param_default("lux.gen.solid@1", "intensity"),
+            Some(json!(1.0))
+        );
+        assert_eq!(
+            c.param_default("lux.gen.solid@1", "color"),
+            Some(json!([1.0, 1.0, 1.0, 0.0]))
+        );
+        assert_eq!(c.param_default("lux.gen.solid@1", "nope"), None);
+    }
+
+    #[test]
+    fn check_param_clamps_canonicalizes_and_classifies() {
+        let c = catalog();
+        let r = c
+            .check_param("lux.gen.solid@1", "intensity", &json!(9.0))
+            .unwrap();
+        assert!(r.clamped);
+        assert_eq!(r.stored, json!(4.0));
+        assert_eq!(r.live, Some(json!(4.0)));
+
+        let r = c
+            .check_param("lux.gen.solid@1", "intensity", &json!(0.1))
+            .unwrap();
+        assert!(!r.clamped, "f32 widening is not a clamp");
+
+        // Non-modulatable enum: canonical key, compile-rate (no live value).
+        let r = c
+            .check_param("lux.gen.rainbow@1", "mode", &json!(3))
+            .unwrap();
+        assert_eq!(r.stored, json!("strand"));
+        assert!(!r.clamped);
+        assert_eq!(r.live, None);
+
+        let r = c
+            .check_param("lux.gen.solid@1", "color", &json!([0.5, 0.25, 1.0]))
+            .unwrap();
+        assert_eq!(r.stored, json!([0.5, 0.25, 1.0]));
+        assert_eq!(r.live.unwrap().as_array().unwrap().len(), 4);
+
+        assert_eq!(
+            c.check_param("lux.gen.nope@1", "x", &json!(1)),
+            Err(ParamCheckError::UnknownType)
+        );
+        assert_eq!(
+            c.check_param("lux.gen.solid@1", "nope", &json!(1)),
+            Err(ParamCheckError::UnknownParam)
+        );
+        assert!(matches!(
+            c.check_param("lux.gen.rainbow@1", "mode", &json!("sideways")),
+            Err(ParamCheckError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn processor_takes_the_value_only_path_for_live_node_params() {
+        use lux_commands::{ClientId, CommandEnvelope, CommandProcessor, Origin, ProcessorConfig};
+
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/first-light");
+        let doc = lux_model::load_project(&root).unwrap().document;
+        let mut p = CommandProcessor::new(
+            doc,
+            ProcessorConfig::default(),
+            lux_core::IdGen::deterministic(1, 0),
+        );
+        let mut env: CommandEnvelope = serde_json::from_value(json!({
+            "seq": 1,
+            "commands": [{"kind": "graph", "args": {"op": "set_param",
+                "graph": "01JFG000000000000000GR0001", "node": "01JFG000000000000000ND0001",
+                "param": "speed", "value": 0.25}}]
+        }))
+        .unwrap();
+        env.client = ClientId(1);
+        let out = p
+            .apply(
+                env,
+                &Origin::system(),
+                &catalog(),
+                false,
+                std::time::Instant::now(),
+            )
+            .unwrap();
+        assert!(!out.dirty.needs_compile());
+        let (path, value) = &out.dirty.value_updates[0];
+        assert_eq!(
+            path.as_str(),
+            "/tracks/01JFG000000000000000TR0001/clips/01JFG000000000000000CP0001/graph/nodes/01JFG000000000000000ND0001/params/speed"
+        );
+        assert_eq!(value, &json!(0.25));
     }
 }

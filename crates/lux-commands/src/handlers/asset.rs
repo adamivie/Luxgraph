@@ -60,8 +60,7 @@ fn referenced_by(doc: &Document, a: &AssetRef) -> Option<String> {
     let needles = [id.as_str(), hash.as_str()];
     for (gid, g) in &doc.graphs {
         for (nid, n) in &g.nodes {
-            if n.ty.0.contains(hash.as_str())
-                || n.params.values().any(|p| mentions(&p.0, &needles))
+            if n.ty.0.contains(hash.as_str()) || n.params.values().any(|p| mentions(&p.0, &needles))
             {
                 return Some(format!("node {nid} of graph {gid}"));
             }

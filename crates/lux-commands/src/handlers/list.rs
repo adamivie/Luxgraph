@@ -83,9 +83,13 @@ fn store(
         Some(Value::Array(a)) => edit(a)?,
         _ => return Err(not_a_list(list)),
     }
-    view::write_anchor_checked(doc, resolved.anchor, whole, list, |stored| {
-        matches!(json::get(stored, resolved.rest), Some(Value::Array(a)) if check(a))
-    })?;
+    view::write_anchor_checked(
+        doc,
+        resolved.anchor,
+        whole,
+        list,
+        |stored| matches!(json::get(stored, resolved.rest), Some(Value::Array(a)) if check(a)),
+    )?;
     Ok(())
 }
 

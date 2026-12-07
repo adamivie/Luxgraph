@@ -12,7 +12,8 @@
 //!   Render readback triple buffer at ≤ 30 Hz; the API reads it lock-free via
 //!   [`EngineHandle::readback`].
 //! * **Streams**: binary frames ([`StreamFrame`]) are produced by the engine's Preview thread
-//!   directly into the per-connection sink passed in [`RequestBody::StreamOpen`].
+//!   directly into the per-connection sink passed in [`RequestBody::StreamOpen`]. Stream ids
+//!   are allocated by the API per connection; a stream is identified by `(client, stream_id)`.
 
 use std::sync::Arc;
 
@@ -27,7 +28,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::RoleGrant;
 use crate::error::LuxError;
-use crate::proto::EngineStatus;
+use crate::proto::{
+    EngineStatus, GesturePreemptedMsg, GraphTypesParams, PixelGeometryParams, Query, SlotInfo,
+    StageLayout, TelemetryLayout,
+};
 use crate::stream::StreamKind;
 
 /// C5 bound (01 §9).
@@ -149,6 +153,8 @@ pub enum RequestBody {
     },
     /// `cmd.apply`.
     Apply(CommandEnvelope),
+    /// `doc.query`.
+    Query(Query),
     /// `cmd.validate`.
     Validate {
         /// Commands.
@@ -194,6 +200,8 @@ pub enum RequestBody {
     GestureEnd(GestureEnd),
     /// `live.*`, `transport.*`, `output.*`, `panic`.
     Live(LiveOp),
+    /// Several live ops at once (`live.set {items}`), applied in order.
+    LiveMany(Vec<LiveOp>),
     /// `doc.snapshot`.
     Snapshot {
         /// Optional subset of paths.
@@ -215,10 +223,30 @@ pub enum RequestBody {
     },
     /// `sys.status`.
     Status,
+    /// `graph.types` (07 R8).
+    GraphTypes(GraphTypesParams),
+    /// `stage.pixel_geometry` / `GET /api/v1/stage/pixel-geometry` (07 R2): an LXPG blob.
+    PixelGeometry(PixelGeometryParams),
+    /// `asset.upload.end` / `POST /api/v1/assets`: import a fully received, hash-verified file
+    /// into the open project's asset store. The API owns `staged` and deletes it afterwards.
+    AssetImport {
+        /// The received bytes on disk.
+        staged: std::path::PathBuf,
+        /// Original file name.
+        name: String,
+        /// Verified sha256.
+        sha256: lux_model::doc::asset::Sha256,
+        /// MIME type, if given.
+        mime: Option<String>,
+    },
     /// `project.*`.
     Project(ProjectRequest),
-    /// `stream.open`: the engine allocates a stream id and feeds `sink`.
+    /// `stream.open` (`pixels`, `node_tap`, …; `values` streams are served by the API):
+    /// the API allocates `stream_id` (unique per connection, stable across a resume) and the
+    /// engine's Preview thread feeds encoded frames for it into `sink`.
     StreamOpen {
+        /// Stream id chosen by the API.
+        stream_id: u16,
         /// Spec.
         spec: StreamSpec,
         /// Sink.
@@ -230,6 +258,8 @@ pub enum RequestBody {
         stream_id: u16,
         /// Force a keyframe.
         force_keyframe: bool,
+        /// New rate, if any.
+        rate_hz: Option<f32>,
         /// New params, if any.
         params: Option<serde_json::Value>,
     },
@@ -276,6 +306,8 @@ pub enum ControlResponse {
     },
     /// Anything else already shaped as JSON (`params.list`, `cmd.validate`, …).
     Json(serde_json::Value),
+    /// Binary result (`stage.pixel_geometry`: an LXPG blob).
+    Bytes(Vec<u8>),
 }
 
 /// Control → API messages.
@@ -321,8 +353,19 @@ pub enum Outbound {
     ClientError {
         /// Target client.
         client: ClientId,
+        /// Method.
+        method: &'static str,
+        /// Path the error is about.
+        path: Option<String>,
         /// Error.
         error: LuxError,
+    },
+    /// `gesture.preempted` for the previous owner of a path (01 §14.2).
+    GesturePreempted {
+        /// The preempted client.
+        client: ClientId,
+        /// Payload.
+        msg: GesturePreemptedMsg,
     },
 }
 
@@ -333,14 +376,36 @@ pub struct ShowInfo {
     pub epoch: Epoch,
     /// Doc rev it was compiled from.
     pub rev: DocRev,
-    /// Slot table for `ctl.slots`: `(slot index, param path)`.
-    pub slots: Vec<(u32, String)>,
+    /// Slot table for `ctl.slots` and the `values` stream, ordered by slot index.
+    pub slots: Vec<SlotInfo>,
+    /// `stage.layout` (07 R2): pixel count and stage versions.
+    pub stage: StageLayout,
+    /// `telemetry.layout` (07 R9).
+    pub telemetry: TelemetryLayout,
+}
+
+impl ShowInfo {
     /// Pixel count (`stage.layout.len`).
-    pub pixel_count: u32,
-    /// Stage topology version.
-    pub topo_version: u64,
-    /// Stage geometry version.
-    pub geom_version: u64,
+    #[must_use]
+    pub const fn pixel_count(&self) -> u32 {
+        self.stage.len
+    }
+
+    /// Component count per slot index (0 for unknown slots), for the `values` encoder.
+    #[must_use]
+    pub fn slot_widths(&self) -> Vec<u8> {
+        let n = self
+            .slots
+            .iter()
+            .map(|s| s.slot as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut w = vec![0u8; n];
+        for s in &self.slots {
+            w[s.slot as usize] = s.len.clamp(1, 4);
+        }
+        w
+    }
 }
 
 /// Transport fields of the readback (06 §7.2 subset used by `live.state`).

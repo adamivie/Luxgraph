@@ -105,10 +105,7 @@ pub(crate) fn take_id<T>(
 
 /// L2 string-length limit over every string value of a payload (skipped when replaying
 /// recorded commands, which only restore content the document already held).
-pub(crate) fn check_strings(
-    v: &Value,
-    cx: &ApplyCx<'_>,
-) -> Result<(), ValidationReason> {
+pub(crate) fn check_strings(v: &Value, cx: &ApplyCx<'_>) -> Result<(), ValidationReason> {
     if cx.replay {
         return Ok(());
     }

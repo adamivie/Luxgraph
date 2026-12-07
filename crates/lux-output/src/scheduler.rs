@@ -13,9 +13,17 @@
 //! * [`OutputScheduler::run_once`] is the steady state: no allocation, no locks, no blocking
 //!   syscalls besides the hybrid sleep and non-blocking `sendmmsg`/`send_to`.
 //!
-//! If a frame arrives for an epoch without an installed package, the scheduler builds the
-//! package itself once (an audited, logged exception to the RT rules, since it opens sockets);
-//! engines should install packages ahead of time.
+//! Hot-swap (04 §10.7, M1): packages are built on the Compiler thread with
+//! [`OutputRtPackage::build_with`] against the previous package's [`PackageMirror`] (sockets are
+//! shared, devices know their predecessor). At activation the new package takes over sequence
+//! numbers (per universe), latches and schedule phase of every device with the same carry key,
+//! and the old package terminates sACN universes that disappeared. Replaced packages are parked
+//! in fixed retirement slots and handed back through C30 (`output_retired_ring`) for the
+//! Graveyard to drop; Output never drops a package or a socket.
+//!
+//! If a frame arrives for an epoch without an installed package, the previous package keeps
+//! running (its frame jobs hold their latch for frames of another epoch) and the event is
+//! counted in [`OutputCounters::missing_packages`]; Output never builds packages itself.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::ops::Range;
@@ -34,6 +42,10 @@ use crate::encode::{EncoderKind, SendCtx, SeqState, artnet};
 use crate::frame::{FrameBusReader, FrameOut};
 use crate::net::{BATCH_MAX, Datagram, SocketConfig, UdpSender};
 use crate::plan::{DevicePlan, DeviceTimingRt, OutputPlan};
+use crate::overlay::DimClasses;
+
+#[path = "scheduler_fx.rs"]
+mod fx;
 
 /// Default spin window of the hybrid sleep (01 §4.4).
 pub const DEFAULT_SPIN_WINDOW: Duration = Duration::from_micros(300);
@@ -69,6 +81,14 @@ pub struct OutputCounters {
     pub max_lateness_ns: AtomicU64,
     /// Epoch of the active output package (`output_epoch_ack`, 04 §10.7; 0 = none).
     pub active_epoch: AtomicU64,
+    /// Retired packages leaked because the scheduler's retirement slots were full (C30
+    /// overflow policy, 01 §7.6: a bounded leak instead of an RT-thread drop).
+    pub leaked_retirements: AtomicU64,
+    /// Frames seen for an epoch whose package was not installed (the previous package keeps
+    /// running; counted once per epoch).
+    pub missing_packages: AtomicU64,
+    /// Package activations (hot-swaps) performed.
+    pub activations: AtomicU64,
 }
 
 /// A copy of [`OutputCounters`].
@@ -302,6 +322,12 @@ struct DeviceRt {
     sync_group: Option<usize>,
     /// Render frame latched last (stale detection).
     latched_frame: Option<FrameIndex>,
+    /// Index of the device with the same carry key in the package this one was built
+    /// against (a hint; verified at activation).
+    carry_hint: Option<u32>,
+    /// Runtime state (phase, latch, sequence numbers) was taken over at activation: keep the
+    /// schedule phase instead of restarting the grid.
+    carried: bool,
 }
 
 /// One sync group: devices that share a sync packet (04 §10.4).
@@ -325,13 +351,41 @@ pub struct OutputRtPackage {
     epoch: Epoch,
     plan: Arc<OutputPlan>,
     devices: Box<[DeviceRt]>,
-    sockets: Box<[UdpSender]>,
+    sockets: Box<[Arc<UdpSender>]>,
+    socket_keys: Box<[SocketKey]>,
     syncs: Box<[SyncRt]>,
     queue: TimerQueue,
     /// Render grid for FrameLocked devices (aligned grid at `plan.render_hz`).
     grid: Option<FrameGrid>,
     health: Arc<[DeviceHealth]>,
     diagnostics: Vec<Diagnostic>,
+    /// Encode-curve class per device for the emergency dim LUT (04 §10.5).
+    dim_classes: DimClasses,
+}
+
+/// What a later package build needs from the previous package (built on the Compiler, which
+/// cannot keep the package itself once it has been handed to Output): its sockets, so they
+/// are shared instead of re-opened (an Art-Net source keeps port 6454 across hot-swaps), and
+/// its device keys, so carry-over hints can be precomputed (04 §10.7).
+#[derive(Clone, Debug, Default)]
+pub struct PackageMirror {
+    sockets: Vec<(SocketKey, Arc<UdpSender>)>,
+    device_keys: Vec<u64>,
+    epoch: Epoch,
+}
+
+impl PackageMirror {
+    /// Epoch of the mirrored package.
+    #[must_use]
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// Number of devices of the mirrored package.
+    #[must_use]
+    pub fn devices(&self) -> usize {
+        self.device_keys.len()
+    }
 }
 
 /// Which socket a device uses.
@@ -348,8 +402,17 @@ impl OutputRtPackage {
     /// socket cannot be opened are disabled and reported in [`Self::diagnostics`] (E0450).
     #[must_use]
     pub fn build(plan: Arc<OutputPlan>) -> Self {
+        Self::build_with(plan, None)
+    }
+
+    /// Like [`Self::build`], against the previous package's [`PackageMirror`]: sockets with
+    /// the same local binding are shared instead of re-opened, and every device records the
+    /// index of its predecessor (same carry key) so that activation can take over sequence
+    /// numbers, latch and schedule phase (04 §10.7). Runs on the Compiler thread.
+    #[must_use]
+    pub fn build_with(plan: Arc<OutputPlan>, prev: Option<&PackageMirror>) -> Self {
         let mut keys: Vec<SocketKey> = Vec::new();
-        let mut sockets: Vec<UdpSender> = Vec::new();
+        let mut sockets: Vec<Arc<UdpSender>> = Vec::new();
         let mut failed: Vec<SocketKey> = Vec::new();
         let mut diagnostics = Vec::new();
         let mut devices = Vec::with_capacity(plan.devices.len());
@@ -362,8 +425,18 @@ impl OutputRtPackage {
                 EncoderKind::ArtNet(_) => SocketKey::ArtNet(dp.local, v6),
                 _ => SocketKey::Udp(dp.local, v6),
             };
+            let shared = prev.and_then(|m| {
+                m.sockets
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, s)| Arc::clone(s))
+            });
             let socket = if let Some(i) = keys.iter().position(|k| *k == key) {
                 Some(i)
+            } else if let Some(s) = shared {
+                keys.push(key);
+                sockets.push(s);
+                Some(sockets.len() - 1)
             } else if failed.contains(&key) {
                 None
             } else {
@@ -377,7 +450,7 @@ impl OutputRtPackage {
                 match UdpSender::open(&cfg) {
                     Ok(s) => {
                         keys.push(key);
-                        sockets.push(s);
+                        sockets.push(Arc::new(s));
                         Some(sockets.len() - 1)
                     }
                     Err(e) => {
@@ -443,6 +516,12 @@ impl OutputRtPackage {
                 latch: dp.black.clone(),
                 hdrs: dp.header_templates.clone(),
                 seq: SeqState::new(usize::from(dp.seq_slots.max(1))),
+                carry_hint: prev.and_then(|m| {
+                    m.device_keys
+                        .iter()
+                        .position(|k| *k == dp.key)
+                        .and_then(|i| u32::try_from(i).ok())
+                }),
                 plan: dp.clone(),
                 socket,
                 free_grid,
@@ -450,6 +529,7 @@ impl OutputRtPackage {
                 period_ns,
                 sync_group,
                 latched_frame: None,
+                carried: false,
             });
         }
         let health: Arc<[DeviceHealth]> = (0..devices.len())
@@ -459,17 +539,21 @@ impl OutputRtPackage {
         let grid = FrameGrid::aligned(f64::from(plan.render_hz))
             .or_else(|_| FrameGrid::aligned(FALLBACK_RENDER_HZ))
             .ok();
-        Self {
+        let mut pkg = Self {
             grid,
             epoch: plan.epoch,
+            dim_classes: DimClasses::for_plan(&plan),
             plan,
             devices: devices.into(),
             sockets: sockets.into(),
+            socket_keys: keys.into(),
             syncs: syncs.into(),
             queue,
             health,
             diagnostics,
-        }
+        };
+        pkg.check_send_buffers();
+        pkg
     }
 
     /// Epoch of the plan.
@@ -496,6 +580,112 @@ impl OutputRtPackage {
         &self.diagnostics
     }
 
+    /// The mirror a later [`Self::build_with`] needs (clones the socket `Arc`s).
+    #[must_use]
+    pub fn mirror(&self) -> PackageMirror {
+        PackageMirror {
+            sockets: self
+                .socket_keys
+                .iter()
+                .cloned()
+                .zip(self.sockets.iter().cloned())
+                .collect(),
+            device_keys: self.devices.iter().map(|d| d.plan.key).collect(),
+            epoch: self.epoch,
+        }
+    }
+
+    /// Takes over the runtime state of `old`, the package this one replaces, at activation
+    /// (04 §10.7, Output thread, allocation-free):
+    ///
+    /// * devices with the same carry key keep their sequence numbers (matched per universe,
+    ///   so receivers see no sequence discontinuity), their latch (if the payload length is
+    ///   unchanged) and, with unchanged timing, their schedule phase;
+    /// * sync groups with the same destination and template keep their sequence number;
+    /// * when armed, sACN universes that disappear get one black frame and
+    ///   [`SACN_TERMINATE_COUNT`] stream-terminated packets from the old package; removed
+    ///   non-sACN devices get one black frame (`on_remove = black`, the 04 default).
+    fn take_over(
+        &mut self,
+        old: &mut OutputRtPackage,
+        now: MonoNs,
+        armed: bool,
+        counters: &OutputCounters,
+    ) {
+        for (n, d) in self.devices.iter_mut().enumerate() {
+            let hinted = d
+                .carry_hint
+                .map(|h| h as usize)
+                .filter(|&h| old.devices.get(h).is_some_and(|o| o.plan.key == d.plan.key));
+            let Some(o) =
+                hinted.or_else(|| old.devices.iter().position(|o| o.plan.key == d.plan.key))
+            else {
+                continue;
+            };
+            let Some(od) = old.devices.get(o) else {
+                continue;
+            };
+            carry_seq(&od.plan, &od.seq, &d.plan, &mut d.seq);
+            if od.latch.len() == d.latch.len() {
+                d.latch.copy_from_slice(&od.latch);
+                d.latched_frame = od.latched_frame;
+            }
+            if od.plan.timing == d.plan.timing {
+                d.k = od.k;
+                d.free_grid = od.free_grid;
+                d.carried = true;
+            }
+            if let (Some(nh), Some(oh)) = (self.health.get(n), old.health.get(o)) {
+                carry_health(oh, nh);
+            }
+        }
+        for s in &mut self.syncs {
+            if let Some(os) = old
+                .syncs
+                .iter()
+                .find(|os| os.dest == s.dest && os.template == s.template)
+            {
+                s.seq = os.seq;
+            }
+        }
+        if !armed {
+            return;
+        }
+        let OutputRtPackage {
+            devices: old_devices,
+            sockets: old_sockets,
+            health: old_health,
+            ..
+        } = old;
+        for (o, od) in old_devices.iter_mut().enumerate() {
+            let Some(sock) = od.socket.and_then(|s| old_sockets.get(s)) else {
+                continue;
+            };
+            let h = old_health.get(o);
+            let successor = self.devices.iter().find(|d| d.plan.key == od.plan.key);
+            let frame = od.latched_frame.unwrap_or_default();
+            if successor.is_none() && !od.plan.is_sacn() {
+                send_device(od, sock, true, frame, now, false, counters, h);
+                continue;
+            }
+            if !od.plan.is_sacn() {
+                continue;
+            }
+            for i in 0..od.plan.packets.len() {
+                let universe = od.plan.packets[i].universe;
+                let kept = successor
+                    .is_some_and(|nd| nd.plan.packets.iter().any(|p| p.universe == universe));
+                if kept {
+                    continue;
+                }
+                send_packet(od, sock, i, true, frame, now, false, counters, h);
+                for _ in 0..SACN_TERMINATE_COUNT {
+                    send_packet(od, sock, i, true, frame, now, true, counters, h);
+                }
+            }
+        }
+    }
+
     /// Local addresses of the opened sockets (diagnostics, tests).
     #[must_use]
     pub fn socket_addrs(&self) -> Vec<SocketAddr> {
@@ -516,11 +706,16 @@ impl OutputRtPackage {
             if d.socket.is_none() {
                 continue;
             }
-            if let (DeviceTimingRt::FreeRun { period_ns }, Some(_)) = (d.plan.timing, d.free_grid) {
-                let hz = 1.0e9 / period_ns.max(1) as f64;
-                d.free_grid = FrameGrid::new(now, hz).ok();
+            if !d.carried {
+                if let (DeviceTimingRt::FreeRun { period_ns }, Some(_)) =
+                    (d.plan.timing, d.free_grid)
+                {
+                    let hz = 1.0e9 / period_ns.max(1) as f64;
+                    d.free_grid = FrameGrid::new(now, hz).ok();
+                }
+                d.k = 0;
             }
-            d.k = 0;
+            d.carried = false;
             let at = next_frame_time(d, grid, now);
             let _ = self.queue.push(
                 at,
@@ -568,6 +763,10 @@ pub struct OutputScheduler {
     stop: Option<Arc<AtomicBool>>,
     was_armed: bool,
     shut_down: bool,
+    /// Last epoch reported in `missing_packages`.
+    missing_epoch: Epoch,
+    /// Send-time overlays: stall fader, emergency dim, identify (04 §10.5, §10.8).
+    fx: fx::FxState,
 }
 
 impl OutputScheduler {
@@ -590,6 +789,8 @@ impl OutputScheduler {
             stop: None,
             was_armed: false,
             shut_down: false,
+            missing_epoch: Epoch::BOOT,
+            fx: fx::FxState::new(),
         }
     }
 
@@ -620,7 +821,7 @@ impl OutputScheduler {
     /// Call before the plan's first `FrameOut` is published (M0: before starting Render).
     pub fn install(&mut self, pkg: Box<OutputRtPackage>) {
         if let Some(old) = self.pending.replace(pkg) {
-            retire(&mut self.retired, old);
+            retire(&mut self.retired, old, &self.counters);
         }
     }
 
@@ -687,14 +888,11 @@ impl OutputScheduler {
             clock.wait_until(wake, self.spin);
         }
         let now = clock.now();
-        let ovr = self.overrides.load();
+        let mut ovr = self.overrides.load();
 
         // Frame read and package activation (04 §10.7: exactly on the first frame of its epoch).
-        let (fo_epoch, fo_plan_epoch) = {
-            let fo = self.bus.latest();
-            (fo.epoch, fo.plan.as_ref().map(|p| p.epoch))
-        };
-        self.maybe_activate(fo_epoch, fo_plan_epoch, now);
+        let fo_epoch = self.bus.latest().epoch;
+        self.maybe_activate(fo_epoch, now, ovr.armed);
 
         // Disarm transition: sACN terminate ×3, others one black frame (04 §10.5).
         if self.was_armed && !ovr.armed {
@@ -707,11 +905,15 @@ impl OutputScheduler {
             counters,
             pkg,
             grid,
+            fx,
+            overrides,
             ..
         } = self;
         let Some(pkg) = pkg.as_mut() else {
             return true;
         };
+        // Render stall policy and emergency dim (01 §16.1, 04 §10.5).
+        fx.begin_wake(overrides, &mut ovr, now, &pkg.dim_classes);
         let fo: Option<&FrameOut> = if ovr.freeze { None } else { Some(bus.latest()) };
         let grid = grid.or(pkg.grid);
         let limit = now.add_ns(COALESCE_NS);
@@ -727,6 +929,7 @@ impl OutputScheduler {
                         now,
                         grid.as_ref(),
                         counters,
+                        fx,
                     );
                 }
                 Job::Sync { group } => sync_job(pkg, group as usize, now, counters),
@@ -735,38 +938,44 @@ impl OutputScheduler {
         true
     }
 
-    fn maybe_activate(&mut self, fo_epoch: Epoch, fo_plan_epoch: Option<Epoch>, now: MonoNs) {
+    fn maybe_activate(&mut self, fo_epoch: Epoch, now: MonoNs, armed: bool) {
         if self.pkg.as_ref().is_some_and(|p| p.epoch == fo_epoch) {
             return;
         }
         if self.pending.as_ref().is_some_and(|p| p.epoch == fo_epoch) {
             if let Some(mut new) = self.pending.take() {
+                if let Some(old) = self.pkg.as_mut() {
+                    new.take_over(old, now, armed, &self.counters);
+                }
                 let grid = self.grid.or(new.grid);
                 new.schedule_all(now, grid.as_ref());
                 self.counters
                     .active_epoch
                     .store(new.epoch.0, Ordering::Release);
+                self.counters.activations.fetch_add(1, Ordering::Relaxed);
                 if let Some(old) = self.pkg.replace(new) {
-                    retire(&mut self.retired, old);
+                    retire(&mut self.retired, old, &self.counters);
                 }
             }
             return;
         }
-        // No package for this epoch: build one from the frame's plan (audited fallback).
-        if fo_plan_epoch == Some(fo_epoch) && fo_epoch != Epoch::BOOT {
-            let plan = self.bus.latest().plan.clone();
-            if let Some(plan) = plan {
-                rt_log!(
-                    Warn,
-                    "output: no package installed for epoch {}; building it on the Output thread",
-                    fo_epoch.0
-                );
-                // RT-AUDIT: one-off package build (sockets, buffers) when the engine did not
-                // install the package ahead of the plan's first frame; never in steady state.
-                let built = lux_core::rt_unchecked!({ Box::new(OutputRtPackage::build(plan)) });
-                self.pending = Some(built);
-                self.maybe_activate(fo_epoch, fo_plan_epoch, now);
-            }
+        // A frame of an epoch without an installed package: the Compiler always ships the
+        // package before the swap (04 §10.7), so this is a transient race (the package is
+        // still in the ring) or an engine bug. Keep the current package: its frame jobs hold
+        // their latch for frames of another epoch, so layouts never mismatch (01 S2).
+        if fo_epoch != Epoch::BOOT
+            && self.pkg.as_ref().is_none_or(|p| p.epoch < fo_epoch)
+            && self.missing_epoch != fo_epoch
+        {
+            self.missing_epoch = fo_epoch;
+            self.counters
+                .missing_packages
+                .fetch_add(1, Ordering::Relaxed);
+            rt_log!(
+                Warn,
+                "output: no package installed yet for epoch {}; holding the previous one",
+                fo_epoch.0
+            );
         }
     }
 
@@ -817,14 +1026,52 @@ impl OutputScheduler {
     }
 }
 
-fn retire(slots: &mut [Option<Box<OutputRtPackage>>; 4], pkg: Box<OutputRtPackage>) {
+fn retire(
+    slots: &mut [Option<Box<OutputRtPackage>>; 4],
+    pkg: Box<OutputRtPackage>,
+    counters: &OutputCounters,
+) {
     if let Some(slot) = slots.iter_mut().find(|s| s.is_none()) {
         *slot = Some(pkg);
     } else {
-        // RT-AUDIT: more than four retirements without `take_retired` (never in M0, which
-        // installs one package); dropping closes sockets and frees buffers.
-        lux_core::rt_unchecked!({ drop(pkg) });
+        // More retirements than slots without a drain (the C30 ring and the Graveyard are
+        // stalled): a bounded leak instead of dropping sockets and buffers on the Output thread
+        // (01 §7.6 overflow policy).
+        counters.leaked_retirements.fetch_add(1, Ordering::Relaxed);
+        rt_log!(Error, "output: retirement slots full; leaking one package");
+        #[allow(clippy::mem_forget)] // documented 01 §7.6 policy
+        std::mem::forget(pkg);
     }
+}
+
+/// Copies sequence counters from `old` to `new` per universe (sACN, Art-Net) or per stream
+/// (DDP: one counter), so a receiver sees continuous sequences across a hot-swap.
+fn carry_seq(old: &DevicePlan, old_seq: &SeqState, new: &DevicePlan, new_seq: &mut SeqState) {
+    for p in &*new.packets {
+        let Some(q) = old.packets.iter().find(|q| q.universe == p.universe) else {
+            continue;
+        };
+        if let (Some(&v), Some(dst)) = (
+            old_seq.per_slot.get(usize::from(q.seq_slot)),
+            new_seq.per_slot.get_mut(usize::from(p.seq_slot)),
+        ) {
+            *dst = v;
+        }
+    }
+}
+
+/// Copies the cumulative health counters of a carried device.
+fn carry_health(old: &DeviceHealth, new: &DeviceHealth) {
+    let copy = |a: &AtomicU64, b: &AtomicU64| b.store(a.load(Ordering::Relaxed), Ordering::Relaxed);
+    copy(&old.packets, &new.packets);
+    copy(&old.bytes, &new.bytes);
+    copy(&old.frames, &new.frames);
+    copy(&old.errors, &new.errors);
+    copy(&old.eagain, &new.eagain);
+    copy(&old.late, &new.late);
+    copy(&old.last_send_ns, &new.last_send_ns);
+    new.last_errno
+        .store(old.last_errno.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -837,6 +1084,7 @@ fn frame_job(
     now: MonoNs,
     grid: Option<&FrameGrid>,
     counters: &OutputCounters,
+    fx: &mut fx::FxState,
 ) {
     let epoch = pkg.epoch;
     let OutputRtPackage {
@@ -845,6 +1093,7 @@ fn frame_job(
         syncs,
         queue,
         health,
+        dim_classes,
         ..
     } = pkg;
     let Some(d) = devices.get_mut(dev) else {
@@ -876,11 +1125,13 @@ fn frame_job(
         return;
     };
 
-    // Latch (04 §7.2).
-    let mut black = ovr.blackout;
+    // Latch (04 §7.2). Blackout and a zero emergency dim send the black template; a black
+    // content frame (no show yet) still carries identify overlays.
+    let black = ovr.blackout || fx.scale() <= 0.0;
+    let mut content_black = false;
     if let Some(fo) = fo {
         if fo.flags.contains(FrameFlags::BLACK) {
-            black = true;
+            content_black = true;
         } else if fo.epoch == epoch && fo.encoded.plan_epoch == epoch {
             let r: Range<usize> = d.plan.payload.start as usize..d.plan.payload.end as usize;
             if let Some(src) = fo.encoded.arena.get(r) {
@@ -896,7 +1147,12 @@ fn frame_job(
         // Frames of another epoch: hold the previous latch.
     }
     let frame = d.latched_frame.unwrap_or_default();
-    send_device(d, sock, black, frame, now, false, counters, h);
+    match (black, fx.device(dim_classes, dev, d, now)) {
+        (false, Some(dfx)) => {
+            fx::send_device_fx(d, sock, frame, now, content_black, counters, h, dfx);
+        }
+        _ => send_device(d, sock, black || content_black, frame, now, false, counters, h),
+    }
     counters.device_frames.fetch_add(1, Ordering::Relaxed);
     if let Some(h) = h {
         h.frames.fetch_add(1, Ordering::Relaxed);
@@ -993,6 +1249,48 @@ fn send_device(
     if let Some(h) = health {
         h.last_send_ns.store(now.0, Ordering::Relaxed);
     }
+}
+
+/// Patches and sends packet `i` of a device frame alone (hot-swap termination of a removed
+/// universe).
+#[allow(clippy::too_many_arguments)]
+fn send_packet(
+    d: &mut DeviceRt,
+    sock: &UdpSender,
+    i: usize,
+    black: bool,
+    frame: FrameIndex,
+    now: MonoNs,
+    terminating: bool,
+    counters: &OutputCounters,
+    health: Option<&DeviceHealth>,
+) {
+    let cx = SendCtx {
+        frame,
+        now,
+        terminating,
+    };
+    let plan = &*d.plan;
+    let Some(p) = plan.packets.get(i) else {
+        return;
+    };
+    let payload: &[u8] = if black { &plan.black } else { &d.latch };
+    let hdr = p.hdr.start as usize..p.hdr.end as usize;
+    if let Some(h) = d.hdrs.get_mut(hdr.clone()) {
+        plan.protocol.patch(h, p, &mut d.seq, &cx);
+    }
+    let (Some(header), Some(body)) = (
+        d.hdrs.get(hdr),
+        payload.get(p.payload.start as usize..p.payload.end as usize),
+    ) else {
+        return;
+    };
+    let dg = [Datagram {
+        dest: plan.packet_dest(i),
+        header,
+        payload: body,
+    }];
+    send_all(sock, &dg, counters, health);
 }
 
 /// Sends `dg` completely: hard errors skip one datagram, would-block drops the rest.

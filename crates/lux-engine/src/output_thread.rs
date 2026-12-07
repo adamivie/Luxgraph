@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use lux_core::rt::{Heartbeat, RtSection, ThreadClass, promote_current_thread};
 use lux_core::{Clock, rt_log};
-use lux_output::{OutputRtPackage, OutputScheduler};
+use lux_output::{OutputCmd, OutputCmdReturn, OutputRtPackage, OutputScheduler};
 
 /// Loops run outside an [`RtSection`] at thread start.
 pub const WARMUP_LOOPS: u64 = 16;
@@ -33,6 +33,10 @@ pub struct OutputIo {
     pub stop: Arc<AtomicBool>,
     /// Allocation-guard violations counted inside the Output loop's RT sections.
     pub rt_violations: Arc<AtomicU64>,
+    /// Other Control → Output commands (identify, frame-bus replacement; 01 §9 C14).
+    pub cmds: rtrb::Consumer<OutputCmd>,
+    /// Items those commands hand back for dropping on Control.
+    pub cmd_returns: rtrb::Producer<OutputCmdReturn>,
 }
 
 /// Output thread entry point. Returns the scheduler (and channels) so Control drops them.
@@ -51,6 +55,13 @@ pub fn output_main(
         while let Ok(pkg) = io.packages.pop() {
             scheduler.install(pkg);
         }
+        if !io.cmds.is_empty() {
+            let now = clock.now();
+            while let Ok(cmd) = io.cmds.pop() {
+                scheduler.apply_cmd(cmd, now);
+            }
+            hand_back_returns(&mut scheduler, &mut io);
+        }
         let more = scheduler.run_once(clock);
         io.heartbeat.beat(loops, clock.now());
         if let Some(s) = section {
@@ -65,10 +76,21 @@ pub fn output_main(
         loops += 1;
         if loops.is_multiple_of(RETIRE_POLL_LOOPS) {
             hand_back_retired(&mut scheduler, &mut io);
+            hand_back_returns(&mut scheduler, &mut io);
         }
     }
     hand_back_retired(&mut scheduler, &mut io);
+    hand_back_returns(&mut scheduler, &mut io);
     (scheduler, io)
+}
+
+/// Moves command returns (replaced frame-bus readers) to Control without allocating; an item
+/// that does not fit stays parked in the scheduler.
+fn hand_back_returns(scheduler: &mut OutputScheduler, io: &mut OutputIo) {
+    scheduler.drain_returns(|r| match io.cmd_returns.push(r) {
+        Ok(()) => Ok(()),
+        Err(rtrb::PushError::Full(r)) => Err(r),
+    });
 }
 
 /// Moves retired packages to Control without allocating. A package that does not fit in the

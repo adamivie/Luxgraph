@@ -16,7 +16,26 @@
 //!
 //! Large frames split into ≤ 1 MiB chunks. Upload chunks (01 §10.10) use kind `0x80` with the
 //! upload id in `stream_id`.
+//!
+//! | Submodule | Contents |
+//! |---|---|
+//! | [`frame`] | splitting an encoded frame into LXB1 messages, and the [`frame::Reassembler`] |
+//! | [`pixels`] | the `pixels` payload: sub-header, pixel formats, raw / lz4 / delta_lz4 encoder and decoder |
+//! | [`values`] | the `values` payload: changed-slot encoder with periodic keyframes, decoder |
+//!
+//! Wire contract (shared with the Studio decoder, `apps/studio/tests/fixtures/lxb1/README.md`):
+//! the 12-byte `pixels` sub-header is never compressed; with `lz4` the rest is one LZ4 block
+//! (`lz4_flex::block`, no size prefix) whose decompressed size is `count × bytes_per_pixel`;
+//! with `delta` the decompressed bytes are XORed with the last keyframe's pixel bytes of the
+//! same stream; compression and delta apply to the whole frame, which is then chunked. All
+//! chunks of a frame carry the same `seq`, `epoch`, `frame_time_ns` and frame flags; the last
+//! one also carries `LAST_CHUNK`.
 
+pub mod frame;
+pub mod pixels;
+pub mod values;
+
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Header size in bytes.
@@ -25,9 +44,14 @@ pub const HEADER_LEN: usize = 32;
 pub const MAGIC: [u8; 4] = *b"LXB1";
 /// Maximum payload bytes per chunk.
 pub const MAX_CHUNK: usize = 1 << 20;
+/// Maximum chunks per frame (32 MiB server → client message limit / 1 MiB, with headroom; the
+/// Studio reassembler rejects more than 64).
+pub const MAX_CHUNKS: usize = 64;
 
 /// Stream kind byte.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum StreamKind {
@@ -66,6 +90,12 @@ impl StreamKind {
             _ => return None,
         })
     }
+
+    /// The kind byte.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
 }
 
 /// Header flag bits.
@@ -88,6 +118,12 @@ impl FrameFlags {
     #[must_use]
     pub const fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
+    }
+
+    /// `self` with `bit` set.
+    #[must_use]
+    pub const fn with(self, bit: u8) -> Self {
+        Self(self.0 | bit)
     }
 }
 
@@ -116,6 +152,7 @@ pub struct Lxb1Header {
 
 /// Header decode failure.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum Lxb1Error {
     /// Fewer than 32 bytes.
     #[error("LXB1 frame shorter than the 32-byte header")]
@@ -129,6 +166,18 @@ pub enum Lxb1Error {
     /// `payload_len` does not match the message length.
     #[error("LXB1 payload length mismatch")]
     LengthMismatch,
+    /// `chunk_count` is 0, larger than [`MAX_CHUNKS`], or `chunk_index >= chunk_count`.
+    #[error("LXB1 chunk index/count out of range")]
+    BadChunk,
+    /// A chunk carries more than [`MAX_CHUNK`] payload bytes.
+    #[error("LXB1 chunk larger than 1 MiB")]
+    ChunkTooLarge,
+    /// A frame needs more than [`MAX_CHUNKS`] chunks.
+    #[error("LXB1 frame needs more than {MAX_CHUNKS} chunks")]
+    FrameTooLarge,
+    /// A payload is shorter than its kind's fixed layout, or inconsistent with it.
+    #[error("LXB1 payload malformed: {0}")]
+    Payload(&'static str),
 }
 
 impl Lxb1Header {

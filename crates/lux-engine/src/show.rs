@@ -15,6 +15,7 @@ use lux_core::Diagnostic;
 use lux_core::id::TrackId;
 use lux_core::rt::SlotState;
 use lux_core::time::Epoch;
+use lux_graph::state::StateKey;
 use lux_graph::{GraphInstanceId, GraphOwner, GraphProgram, StateObj, StatePlan};
 use lux_mixer::{MixerProgram, MixerRt};
 use lux_model::ParamTable;
@@ -104,4 +105,10 @@ pub struct ShowSwap {
     pub mixer: Option<MixerRt>,
     /// Replacement encoded buffers when the plan grew (three, for the triple buffer, 01 §8.2).
     pub encoded: Option<Box<[EncodedBuffers; 3]>>,
+    /// State keys of the epoch this swap replaces (old index → key). After the swap they
+    /// name the leftovers in `new_states`, which the Graveyard parks in its grace pool.
+    pub prev_state_keys: Arc<[StateKey]>,
+    /// Set by Render when it applied the package (its fields then hold the previous epoch's
+    /// parts).
+    pub applied: bool,
 }

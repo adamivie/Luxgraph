@@ -112,6 +112,13 @@ base64 = "0.23.1"
 subtle = "2.6.1"
 tempfile = "3"
 ryu = "1.0.23"
+# ---- M1a: API (api owner) ----
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+specta-typescript = "0.0.15"
+specta-serde = "0.0.15"
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
 
 # ---- testing ----
 proptest = "1.12.0"

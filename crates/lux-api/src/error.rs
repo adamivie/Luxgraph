@@ -4,23 +4,31 @@
 use lux_commands::AnyId as Ulid;
 use lux_commands::{CmdError, ValidationReason};
 use lux_core::Diagnostic;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use specta_typescript::{Number, Unknown};
+
+use crate::proto::{LuxErrorData, RpcErrorObject};
+use crate::wire;
 
 /// Conflict detail (01 §14.2).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ConflictDetail {
     /// `base_rev` precondition failed.
     Rev {
         /// Envelope base.
+        #[specta(type = Number)]
         base: u64,
         /// Current.
+        #[specta(type = Number)]
         current: u64,
     },
     /// Scoped undo / txn abort blocked.
     Undo {
         /// Blocking undo entries.
+        #[specta(type = Vec<Number>)]
         blocking: Vec<u64>,
     },
     /// Gesture preempted / path owned by another client.
@@ -31,7 +39,9 @@ pub enum ConflictDetail {
 }
 
 /// API error (01 §21).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[derive(
+    Clone, Debug, PartialEq, Serialize, Deserialize, thiserror::Error, specta::Type, JsonSchema,
+)]
 #[serde(tag = "code")]
 #[non_exhaustive]
 pub enum LuxError {
@@ -68,6 +78,8 @@ pub enum LuxError {
         /// Detail.
         message: String,
         /// Incident id (logged with full context).
+        #[specta(type = String)]
+        #[schemars(with = "String")]
         incident: Ulid,
     },
     /// -32001 / 401.
@@ -98,7 +110,9 @@ pub enum LuxError {
     ValidationFailed {
         /// Command index.
         index: u32,
-        /// Reason.
+        /// Reason (`{reason: "no_such_path", …}`).
+        #[specta(type = Unknown)]
+        #[schemars(with = "serde_json::Value")]
         reason: ValidationReason,
     },
     /// -32011 / 503. Also returned when C5 is full.
@@ -128,6 +142,8 @@ pub enum LuxError {
     #[error("approval required")]
     ApprovalRequired {
         /// Request id.
+        #[specta(type = String)]
+        #[schemars(with = "String")]
         request: Ulid,
     },
     /// -32016 / 403.
@@ -145,6 +161,8 @@ pub enum LuxError {
         /// Detail.
         message: String,
         /// Diagnostics.
+        #[specta(type = Vec<wire::Diagnostic>)]
+        #[schemars(with = "Vec<wire::Diagnostic>")]
         diagnostics: Vec<Diagnostic>,
     },
     /// -32029 / 429.
@@ -206,6 +224,45 @@ impl LuxError {
             Self::RateLimited { .. } => 429,
         }
     }
+}
+
+impl LuxError {
+    /// An internal error with a fresh incident id; the full context is logged with the id
+    /// (01 §21: clients only see the id).
+    #[must_use]
+    pub fn internal(context: impl std::fmt::Display) -> Self {
+        let incident = new_incident_id();
+        tracing::error!(%incident, "internal API error: {context}");
+        Self::Internal {
+            message: "internal error".to_owned(),
+            incident,
+        }
+    }
+
+    /// `InvalidParams` from a deserialization error.
+    #[must_use]
+    pub fn invalid_params(e: impl std::fmt::Display) -> Self {
+        Self::InvalidParams {
+            message: e.to_string(),
+            path: None,
+        }
+    }
+
+    /// The JSON-RPC error object (`{code, message, data}`).
+    #[must_use]
+    pub fn to_rpc(&self) -> RpcErrorObject {
+        RpcErrorObject {
+            code: self.rpc_code(),
+            message: self.to_string(),
+            data: serde_json::to_value(self).ok().map(LuxErrorData),
+        }
+    }
+}
+
+/// A fresh ULID for incidents (time-ordered, random low bits).
+fn new_incident_id() -> Ulid {
+    let mut ids = lux_core::IdGen::new();
+    ids.next()
 }
 
 impl From<CmdError> for LuxError {
