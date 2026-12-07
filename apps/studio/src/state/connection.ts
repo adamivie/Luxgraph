@@ -54,9 +54,7 @@ export function defaultEngineUrl(loc: Pick<Location, 'protocol' | 'host'> = loca
 export function createEngineConnection(opts: EngineConnectionOptions = {}): EngineConnection {
   const url = opts.url ?? defaultEngineUrl();
   const authMode = opts.authMode ?? 'pairing';
-  const tokens =
-    opts.tokens ??
-    (authMode === 'pairing' ? indexedDbTokenStore(new URL(url).host) : memoryTokenStore());
+  const tokens = opts.tokens ?? (authMode === 'pairing' ? indexedDbTokenStore(new URL(url).host) : memoryTokenStore());
   const store = opts.store ?? studioStore;
   const scheduler = createFrameScheduler(opts.raf ?? browserRaf);
   const transport = (opts.spawnNet ?? spawnNetWorker)();

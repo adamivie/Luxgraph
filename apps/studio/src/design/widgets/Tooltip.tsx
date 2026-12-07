@@ -1,37 +1,17 @@
-import {
-  cloneElement,
-  type FocusEvent as ReactFocusEvent,
-  type PointerEvent as ReactPointerEvent,
-  type ReactElement,
-  type ReactNode,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from 'react';
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import { placeFloating, type Side } from '../glass/position';
 import { tokens } from '../tokens';
 import * as css from './tooltip.css';
 
-/** Props the trigger element must accept (any DOM element or forwarding component). */
-interface TriggerProps {
-  readonly 'aria-describedby'?: string | undefined;
-  readonly onPointerEnter?: ((e: ReactPointerEvent<HTMLElement>) => void) | undefined;
-  readonly onPointerLeave?: ((e: ReactPointerEvent<HTMLElement>) => void) | undefined;
-  readonly onFocus?: ((e: ReactFocusEvent<HTMLElement>) => void) | undefined;
-  readonly onBlur?: ((e: ReactFocusEvent<HTMLElement>) => void) | undefined;
-}
-
 export interface TooltipProps {
   readonly content: ReactNode;
   /** Shortcut shown after the text, mono (07 §6.4 actions show their keys). */
   readonly shortcut?: string;
   readonly side?: Side;
-  /** The trigger; it receives `aria-describedby` and the hover/focus handlers. */
-  readonly children: ReactElement<TriggerProps>;
+  /** The trigger: a single focusable element; it gets `aria-describedby` while the tooltip shows. */
+  readonly children: ReactNode;
   /** Show immediately and keep shown (design page, visual goldens). */
   readonly forceOpen?: boolean;
   /** Hover delay; default `timing.tooltipDelayMs`. Keyboard focus shows it at once. */
@@ -42,46 +22,48 @@ export interface TooltipProps {
 const LEAVE_GRACE_MS = 120;
 
 /**
- * Tooltip (role `tooltip`, `aria-describedby`): appears after a hover delay or
- * at once on keyboard focus, stays while the pointer is over trigger or
- * tooltip, Escape dismisses (WCAG 1.4.13). Floating solid glass, no backdrop
- * blur of its own (blur budget, 07 §7.2).
+ * Tooltip (role `tooltip`, `aria-describedby` on the trigger): appears after a
+ * hover delay or at once on keyboard focus, stays while the pointer is over
+ * trigger or tooltip, Escape dismisses (WCAG 1.4.13). Floating solid glass with
+ * no backdrop blur of its own (blur budget, 07 §7.2).
+ *
+ * The trigger is wrapped in a `display: contents` span, so layout is
+ * unaffected; events bubble to it and the description is linked to the
+ * trigger element imperatively.
  */
 export function Tooltip({ content, shortcut, side = 'top', children, forceOpen = false, delayMs }: TooltipProps) {
   const id = useId();
   const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
-  const anchor = useRef<HTMLElement | null>(null);
+  const wrapper = useRef<HTMLSpanElement>(null);
   const tip = useRef<HTMLDivElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const shown = open || forceOpen;
+  const delay = delayMs ?? tokens.timing.tooltipDelayMs;
 
   const clear = (): void => {
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = null;
   };
-  const show = (delay: number): void => {
+  const schedule = (next: boolean, ms: number): void => {
     clear();
-    if (delay <= 0) setOpen(true);
+    if (ms <= 0) setOpen(next);
     else
       timer.current = setTimeout(() => {
-        setOpen(true);
-      }, delay);
+        setOpen(next);
+      }, ms);
   };
-  const hide = (delay = 0): void => {
-    clear();
-    if (delay <= 0) setOpen(false);
-    else
-      timer.current = setTimeout(() => {
-        setOpen(false);
-      }, delay);
-  };
-  useEffect(() => clear, []);
+  useEffect(
+    () => () => {
+      if (timer.current !== null) clearTimeout(timer.current);
+    },
+    [],
+  );
 
+  // Escape dismisses while shown.
   useEffect(() => {
     if (!shown) return undefined;
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') hide();
+      if (e.key === 'Escape') setOpen(false);
     };
     document.addEventListener('keydown', onKey);
     return () => {
@@ -89,51 +71,61 @@ export function Tooltip({ content, shortcut, side = 'top', children, forceOpen =
     };
   }, [shown]);
 
+  // Link the description to the trigger and place the tooltip (DOM writes only).
   useLayoutEffect(() => {
-    if (!shown) {
-      setPos(null);
-      return;
-    }
-    // A forced tooltip may never have seen a pointer/focus event: find its trigger by the describedby link.
-    const a =
-      anchor.current ?? document.querySelector<HTMLElement>(`[aria-describedby~="${CSS.escape(id)}"]`);
+    const trigger = wrapper.current?.firstElementChild;
     const t = tip.current;
-    if (a === null || t === null) return;
-    const r = a.getBoundingClientRect();
-    const p = placeFloating(
-      { left: r.left, top: r.top, width: r.width, height: r.height },
-      { width: t.offsetWidth, height: t.offsetHeight },
-      { width: window.innerWidth, height: window.innerHeight },
-      { side, align: 'center', offset: 8, margin: 8 },
-    );
-    setPos({ left: p.left, top: p.top });
-  }, [shown, side, content]);
-
-  const trigger = cloneElement(children, {
-    'aria-describedby': [children.props['aria-describedby'], shown ? id : undefined].filter(Boolean).join(' ') || undefined,
-    onPointerEnter: (e: ReactPointerEvent<HTMLElement>) => {
-      children.props.onPointerEnter?.(e);
-      anchor.current = e.currentTarget;
-      show(delayMs ?? tokens.timing.tooltipDelayMs);
-    },
-    onPointerLeave: (e: ReactPointerEvent<HTMLElement>) => {
-      children.props.onPointerLeave?.(e);
-      hide(LEAVE_GRACE_MS);
-    },
-    onFocus: (e: ReactFocusEvent<HTMLElement>) => {
-      children.props.onFocus?.(e);
-      anchor.current = e.currentTarget;
-      if (e.currentTarget.matches(':focus-visible')) show(0);
-    },
-    onBlur: (e: ReactFocusEvent<HTMLElement>) => {
-      children.props.onBlur?.(e);
-      hide();
-    },
-  } as Partial<TriggerProps>);
+    if (!shown || !(trigger instanceof HTMLElement) || t === null) return undefined;
+    const before = trigger.getAttribute('aria-describedby');
+    trigger.setAttribute('aria-describedby', before === null ? id : `${before} ${id}`);
+    const place = (): void => {
+      const r = trigger.getBoundingClientRect();
+      if (r.bottom < 0 || r.top > window.innerHeight) {
+        t.style.visibility = 'hidden'; // trigger scrolled away: do not pin the tooltip to the edge
+        return;
+      }
+      const p = placeFloating(
+        { left: r.left, top: r.top, width: r.width, height: r.height },
+        { width: t.offsetWidth, height: t.offsetHeight },
+        { width: window.innerWidth, height: window.innerHeight },
+        { side, align: 'center', offset: 8, margin: 8 },
+      );
+      t.style.left = `${String(p.left)}px`;
+      t.style.top = `${String(p.top)}px`;
+      t.style.visibility = 'visible';
+    };
+    place();
+    // The tooltip is fixed-position: follow the trigger when anything scrolls or the window resizes.
+    window.addEventListener('scroll', place, true);
+    window.addEventListener('resize', place);
+    return () => {
+      window.removeEventListener('scroll', place, true);
+      window.removeEventListener('resize', place);
+      if (before === null) trigger.removeAttribute('aria-describedby');
+      else trigger.setAttribute('aria-describedby', before);
+    };
+  }, [shown, side, content, id]);
 
   return (
     <>
-      {trigger}
+      <span
+        ref={wrapper}
+        style={{ display: 'contents' }}
+        onPointerEnter={() => {
+          schedule(true, delay);
+        }}
+        onPointerLeave={() => {
+          schedule(false, LEAVE_GRACE_MS);
+        }}
+        onFocus={(e) => {
+          if (e.target instanceof Element && e.target.matches(':focus-visible')) schedule(true, 0);
+        }}
+        onBlur={() => {
+          schedule(false, 0);
+        }}
+      >
+        {children}
+      </span>
       {shown &&
         createPortal(
           <div
@@ -141,10 +133,10 @@ export function Tooltip({ content, shortcut, side = 'top', children, forceOpen =
             id={id}
             role="tooltip"
             className={css.tooltip}
-            style={pos === null ? { visibility: 'hidden', left: 0, top: 0 } : { left: pos.left, top: pos.top }}
+            style={{ visibility: 'hidden', left: 0, top: 0 }}
             onPointerEnter={clear}
             onPointerLeave={() => {
-              hide(LEAVE_GRACE_MS);
+              schedule(false, LEAVE_GRACE_MS);
             }}
           >
             {content}

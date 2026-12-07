@@ -73,15 +73,27 @@ function subscribeVisualSettings(onChange: () => void): () => void {
 }
 
 export function useReducedMotion(): boolean {
-  return useSyncExternalStore(subscribeVisualSettings, () => isReducedMotion(), () => false);
+  return useSyncExternalStore(
+    subscribeVisualSettings,
+    () => isReducedMotion(),
+    () => false,
+  );
 }
 
 export function useFxMode(): FxMode {
-  return useSyncExternalStore(subscribeVisualSettings, () => getFxMode(), () => 'normal');
+  return useSyncExternalStore(
+    subscribeVisualSettings,
+    () => getFxMode(),
+    () => 'normal',
+  );
 }
 
 export function usePalette(): Palette {
-  return useSyncExternalStore(subscribeVisualSettings, () => getPalette(), () => 'default');
+  return useSyncExternalStore(
+    subscribeVisualSettings,
+    () => getPalette(),
+    () => 'default',
+  );
 }
 
 /**

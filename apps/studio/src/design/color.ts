@@ -53,7 +53,10 @@ export function parseColor(input: string): Rgba {
       const alpha = a === undefined ? 1 : a.endsWith('%') ? Number(a.slice(0, -1)) / 100 : Number(a);
       const values = [channel(r), channel(g), channel(b), alpha];
       if (values.every((v) => Number.isFinite(v))) {
-        return { rgb: [clamp01(values[0] ?? 0), clamp01(values[1] ?? 0), clamp01(values[2] ?? 0)], alpha: clamp01(alpha) };
+        return {
+          rgb: [clamp01(values[0] ?? 0), clamp01(values[1] ?? 0), clamp01(values[2] ?? 0)],
+          alpha: clamp01(alpha),
+        };
       }
     }
   }
@@ -191,7 +194,7 @@ export function rgbToLab(rgb: Rgb): Vec3 {
   const x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
   const y = 0.2126729 * r + 0.7151522 * g + 0.072175 * b;
   const z = (0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883;
-  const f = (t: number): number => (t > 216 / 24389 ? Math.cbrt(t) : (24389 / 27 * t + 16) / 116);
+  const f = (t: number): number => (t > 216 / 24389 ? Math.cbrt(t) : ((24389 / 27) * t + 16) / 116);
   const fx = f(x);
   const fy = f(y);
   const fz = f(z);
@@ -211,7 +214,7 @@ export function deltaE2000(c1: Rgb, c2: Rgb): number {
   const a2p = (1 + G) * a2;
   const C1p = Math.hypot(a1p, b1);
   const C2p = Math.hypot(a2p, b2);
-  const hp = (a: number, b: number): number => (a === 0 && b === 0 ? 0 : ((Math.atan2(b, a) / rad) + 360) % 360);
+  const hp = (a: number, b: number): number => (a === 0 && b === 0 ? 0 : (Math.atan2(b, a) / rad + 360) % 360);
   const h1p = hp(a1p, b1);
   const h2p = hp(a2p, b2);
   const dLp = L2 - L1;

@@ -60,4 +60,7 @@ globalStyle('*, *::before, *::after', {
   '@media': { [reducedMotionQuery]: stillness },
 });
 
-globalStyle(':root[data-motion="reduced"] *, :root[data-motion="reduced"] *::before, :root[data-motion="reduced"] *::after', stillness);
+globalStyle(
+  ':root[data-motion="reduced"] *, :root[data-motion="reduced"] *::before, :root[data-motion="reduced"] *::after',
+  stillness,
+);

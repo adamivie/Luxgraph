@@ -49,8 +49,7 @@ export const glowCore = createVar('glow-core');
 export const glowColor = createVar('glow-color');
 
 const glowRgb = `${glowR} ${glowG} ${glowB}`;
-const layer = (radius: string, alpha: string): string =>
-  `0 0 ${radius} rgb(${glowRgb} / calc(${alpha} * ${glowI}))`;
+const layer = (radius: string, alpha: string): string => `0 0 ${radius} rgb(${glowRgb} / calc(${alpha} * ${glowI}))`;
 
 /**
  * Declares the glow custom properties on the element that owns the glow
@@ -154,7 +153,6 @@ export const glassPanel = style({
   backgroundColor: vars.color.glass.fill,
   backgroundImage: vars.texture.glassSheen,
   backdropFilter: panelBackdrop,
-  WebkitBackdropFilter: panelBackdrop,
   border: '1px solid transparent',
   borderRadius: vars.radius.lg,
   boxShadow: `${vars.shadow.edgePanel}, ${vars.shadow.panel}`,
@@ -164,7 +162,6 @@ export const glassPanel = style({
     [lowFx]: {
       backgroundColor: vars.color.glass.lowFx,
       backdropFilter: 'none',
-      WebkitBackdropFilter: 'none',
       boxShadow: `${vars.shadow.edgePanel}, ${vars.shadow.lowFxPanel}`,
     },
     [`${lowFx}::before`]: { display: 'none' },
@@ -179,11 +176,14 @@ export const glassHeaderSheen = style({
 /**
  * Glass panel over the 3D viewport: the backdrop is the pre-blurred viewport
  * copy drawn by `ViewportBackdrop` (07 §7.2, SC-07-5), so no `backdrop-filter`.
+ * The fill moves to a layer above the copy (`viewportFill` in `glass.css.ts`),
+ * because a stacking context paints its own background below its children.
  * Low-FX draws no copy and uses the solid fill.
  */
 export const glassOverViewport = style({
+  backgroundColor: 'transparent',
+  backgroundImage: 'none',
   backdropFilter: 'none',
-  WebkitBackdropFilter: 'none',
 });
 
 /** Nested panel inside glass: solid `fillStrong`, no own blur (07 §7.2 blur budget). */
@@ -235,7 +235,6 @@ export const glassFloating = style({
   backgroundColor: vars.color.glass.fillFloating,
   backgroundImage: vars.texture.glassSheen,
   backdropFilter: popoverBackdrop,
-  WebkitBackdropFilter: popoverBackdrop,
   border: '1px solid transparent',
   borderRadius: vars.radius.xl,
   boxShadow: `${vars.shadow.edgeFloating}, ${vars.shadow.floating}`,
@@ -250,7 +249,6 @@ export const glassFloating = style({
     [lowFx]: {
       backgroundColor: vars.color.glass.lowFxFloating,
       backdropFilter: 'none',
-      WebkitBackdropFilter: 'none',
       boxShadow: `${vars.shadow.edgeFloating}, ${vars.shadow.lowFxFloating}`,
     },
     [`${lowFx}::before`]: { display: 'none' },
@@ -311,3 +309,16 @@ export const focusRing = {
   outline: `${vars.focus.ring} solid ${vars.focus.color}`,
   outlineOffset: vars.focus.offset,
 } as const;
+
+/** Visually hidden but announced (state labels next to glyphs, 07 §22.1). */
+export const visuallyHidden = style({
+  position: 'absolute',
+  width: '1px',
+  height: '1px',
+  margin: '-1px',
+  padding: 0,
+  overflow: 'hidden',
+  clipPath: 'inset(50%)',
+  whiteSpace: 'nowrap',
+  border: 0,
+});

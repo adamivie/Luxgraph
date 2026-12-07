@@ -38,7 +38,8 @@ export function placeFloating(
   const below = anchor.top + anchor.height + offset;
   const fitsAbove = above >= margin;
   const fitsBelow = below + floating.height <= viewport.height - margin;
-  const chosen: Side = side === 'top' ? (fitsAbove || !fitsBelow ? 'top' : 'bottom') : fitsBelow || !fitsAbove ? 'bottom' : 'top';
+  const chosen: Side =
+    side === 'top' ? (fitsAbove || !fitsBelow ? 'top' : 'bottom') : fitsBelow || !fitsAbove ? 'bottom' : 'top';
   const top = chosen === 'top' ? above : below;
 
   let left: number;

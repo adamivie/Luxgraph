@@ -319,6 +319,8 @@ export class GestureController {
     this.setTimer(() => {
       const s = this.states.get(key);
       if (s?.kind === 'preempted' && s.id === g.id) {
+        // Drop the preempted display first, or publish() would keep it.
+        this.states.delete(key);
         if (this.active.get(key) === g) this.publish(g);
         else this.setState(key, { kind: 'idle' });
       }

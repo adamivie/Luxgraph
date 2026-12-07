@@ -61,10 +61,21 @@ export const button = style([
 
 /** Heights: Build ≥ 24 px, default 32 px, touch 44 px, Show 64 px (07 §7.3, §22.1). */
 export const size = styleVariants({
-  compact: { height: vars.touch.buildTarget, padding: '0 10px', fontSize: vars.type.ui.size.sm, borderRadius: vars.radius.sm },
+  compact: {
+    height: vars.touch.buildTarget,
+    padding: '0 10px',
+    fontSize: vars.type.ui.size.sm,
+    borderRadius: vars.radius.sm,
+  },
   default: { height: '32px', padding: '0 14px' },
   touch: { height: vars.touch.minTarget, padding: '0 16px' },
-  show: { height: vars.touch.showTarget, minWidth: '120px', padding: '0 20px', fontSize: vars.type.ui.size.lg, borderRadius: vars.radius.lg },
+  show: {
+    height: vars.touch.showTarget,
+    minWidth: '120px',
+    padding: '0 20px',
+    fontSize: vars.type.ui.size.lg,
+    borderRadius: vars.radius.lg,
+  },
 });
 
 /** Icon-only buttons are square. */

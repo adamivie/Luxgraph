@@ -58,7 +58,12 @@ export interface HelloLimits {
 export interface HelloResult {
   readonly session: string;
   readonly client_id: ClientId;
-  readonly server?: { readonly name?: string; readonly version?: string; readonly build?: string; readonly os?: string };
+  readonly server?: {
+    readonly name?: string;
+    readonly version?: string;
+    readonly build?: string;
+    readonly os?: string;
+  };
   readonly protocol: ProtocolVersion;
   readonly role: string;
   readonly permissions: readonly string[];
@@ -321,7 +326,5 @@ export function isEngineStatus(v: unknown): v is EngineStatus {
 }
 
 export function isTransportSnap(v: unknown): v is TransportSnap {
-  return (
-    isRecord(v) && typeof v['playing'] === 'boolean' && isNum(v['beat']) && isNum(v['bpm']) && isNum(v['at_ns'])
-  );
+  return isRecord(v) && typeof v['playing'] === 'boolean' && isNum(v['beat']) && isNum(v['bpm']) && isNum(v['at_ns']);
 }

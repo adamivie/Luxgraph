@@ -127,8 +127,13 @@ interface SealedToken {
   readonly data: ArrayBuffer;
 }
 
+/** Tag check rather than `instanceof`: structured-cloned values may come from another realm. */
+function hasTag(v: unknown, tag: string): boolean {
+  return Object.prototype.toString.call(v) === `[object ${tag}]`;
+}
+
 function isSealed(v: unknown): v is SealedToken {
-  return isRecord(v) && v['iv'] instanceof Uint8Array && v['data'] instanceof ArrayBuffer;
+  return isRecord(v) && hasTag(v['iv'], 'Uint8Array') && hasTag(v['data'], 'ArrayBuffer');
 }
 
 /** Structural check: `instanceof CryptoKey` fails across realms (workers, test environments). */

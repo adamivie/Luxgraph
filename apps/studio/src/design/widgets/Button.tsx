@@ -2,6 +2,8 @@ import {
   type ButtonHTMLAttributes,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  type Ref,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -36,6 +38,7 @@ export interface ButtonProps extends NativeButtonProps {
    */
   readonly disabled?: boolean;
   readonly demoState?: DemoState;
+  readonly ref?: Ref<HTMLButtonElement> | undefined;
 }
 
 /**
@@ -53,9 +56,18 @@ export function Button({
   demoState,
   className,
   onClick,
+  ref: forwarded,
   ...rest
 }: ButtonProps) {
   const ref = useRef<HTMLButtonElement>(null);
+  const setRef = useCallback(
+    (el: HTMLButtonElement | null) => {
+      ref.current = el;
+      if (typeof forwarded === 'function') forwarded(el);
+      else if (forwarded) forwarded.current = el;
+    },
+    [forwarded],
+  );
   const engaged = rest['aria-pressed'] === true || rest['aria-pressed'] === 'true';
   usePulseGlow(ref, armed ? 'armed' : null, tokens.color.state.armed);
   const glow = useMemo(
@@ -67,7 +79,7 @@ export function Button({
   );
   return (
     <button
-      ref={ref}
+      ref={setRef}
       type="button"
       {...rest}
       className={cx(

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { createNetCore, type SocketLike } from './core';
-import { LUXGRAPH_SUBPROTOCOL, type NetToMain } from './messages';
+import { LUXGRAPH_SUBPROTOCOL, type NetToMain, type StreamFrameMsg } from './messages';
+import { encodeChunked, encodeMessage, FLAG, KIND } from '../../tests/mock-engine/lxb1Encoder';
 
 class FakeSocket implements SocketLike {
   binaryType: BinaryType = 'blob';
@@ -68,16 +69,102 @@ describe('net core', () => {
     expect(msgs()).toEqual([{ t: 'open', protocol: LUXGRAPH_SUBPROTOCOL }]);
   });
 
-  it('passes text through as strings and transfers binary buffers', () => {
+  it('passes text through as strings', () => {
     const { core, sockets, posted } = setup();
     core.handle({ t: 'connect', url: 'ws://x/ws' });
     sockets[0]?.open();
     sockets[0]?.receive('{"jsonrpc":"2.0"}');
-    const buf = new ArrayBuffer(32);
-    sockets[0]?.receive(buf);
     expect(posted[1]).toEqual({ msg: { t: 'text', data: '{"jsonrpc":"2.0"}' }, transfer: [] });
-    expect(posted[2]?.msg).toEqual({ t: 'binary', data: buf });
-    expect(posted[2]?.transfer).toEqual([buf]);
+  });
+
+  it('forwards a single-chunk LXB1 frame zero-copy (offset 32) to main', () => {
+    const { core, sockets, posted } = setup();
+    core.handle({ t: 'connect', url: 'ws://x/ws' });
+    sockets[0]?.open();
+    const payload = Uint8Array.from([1, 2, 3, 4, 5]);
+    const msg = encodeMessage(
+      {
+        kind: KIND.values,
+        flags: FLAG.lastChunk,
+        streamId: 9,
+        seq: 41,
+        epochLo: 3,
+        frameTimeNs: 5n,
+        chunkIndex: 0,
+        chunkCount: 1,
+      },
+      payload,
+    );
+    const buf = msg.buffer as ArrayBuffer;
+    sockets[0]?.receive(buf);
+    const last = posted.at(-1);
+    expect(last?.msg).toMatchObject({
+      t: 'frame',
+      kind: KIND.values,
+      streamId: 9,
+      seq: 41,
+      epochLo: 3,
+      offset: 32,
+      length: 5,
+    });
+    expect(last?.transfer).toEqual([buf]);
+    if (last?.msg.t !== 'frame') throw new Error('expected frame');
+    expect([...new Uint8Array(last.msg.buffer, last.msg.offset, last.msg.length)]).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('reassembles chunked frames, routing pixels to the decoder port and others to main', () => {
+    const { core, sockets, posted } = setup();
+    const toDecoder: StreamFrameMsg[] = [];
+    core.attachDecoder({ postMessage: (m) => toDecoder.push(m), close: () => undefined });
+    core.handle({ t: 'connect', url: 'ws://x/ws' });
+    sockets[0]?.open();
+    const payload = new Uint8Array(1000).map((_, i) => i & 0xff);
+    const chunks = encodeChunked(
+      { kind: KIND.pixels, flags: FLAG.keyframe, streamId: 2, seq: 7, epochLo: 1, frameTimeNs: 0n },
+      payload,
+      300,
+    );
+    expect(chunks).toHaveLength(4);
+    // Out of order arrival is fine.
+    for (const c of [chunks[1], chunks[0], chunks[3], chunks[2]]) if (c) sockets[0]?.receive(c.slice().buffer);
+    expect(toDecoder).toHaveLength(1);
+    const f = toDecoder[0];
+    expect(f).toMatchObject({ kind: KIND.pixels, seq: 7, length: 1000 });
+    if (f) expect(new Uint8Array(f.buffer, f.offset, f.length)).toEqual(payload);
+    expect(posted.filter((p) => p.msg.t === 'frame')).toHaveLength(0);
+
+    core.handle({ t: 'get_stats' });
+    expect(posted.at(-1)?.msg).toEqual({
+      t: 'stats',
+      streams: [{ streamId: 2, completed: 1, discardedPartials: 0, rejectedChunks: 0, droppedFrames: 0 }],
+    });
+  });
+
+  it('reports malformed binary messages', () => {
+    const { core, sockets, msgs } = setup();
+    core.handle({ t: 'connect', url: 'ws://x/ws' });
+    sockets[0]?.open();
+    sockets[0]?.receive(new ArrayBuffer(32));
+    sockets[0]?.receive(new ArrayBuffer(4));
+    expect(msgs().slice(1)).toEqual([
+      { t: 'binary_error', error: 'bad_magic' },
+      { t: 'binary_error', error: 'short' },
+    ]);
+  });
+
+  it('reset_stream drops a partial frame', () => {
+    const { core, sockets, posted } = setup();
+    core.handle({ t: 'connect', url: 'ws://x/ws' });
+    sockets[0]?.open();
+    const chunks = encodeChunked(
+      { kind: KIND.values, flags: 0, streamId: 4, seq: 1, epochLo: 1, frameTimeNs: 0n },
+      new Uint8Array(20),
+      10,
+    );
+    if (chunks[0]) sockets[0]?.receive(chunks[0].slice().buffer);
+    core.handle({ t: 'reset_stream', streamId: 4 });
+    if (chunks[1]) sockets[0]?.receive(chunks[1].slice().buffer);
+    expect(posted.filter((p) => p.msg.t === 'frame')).toHaveLength(0);
   });
 
   it('reports unexpected message payloads as errors', () => {

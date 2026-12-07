@@ -13,6 +13,7 @@ import { GlowChip } from '../glow/GlowChip';
 import { type GlowSource } from '../glow/GlowDriver';
 import { glowInlineStyle, useGlow } from '../glow/useGlow';
 import { usePulseGlow } from '../glow/usePulse';
+import { visuallyHidden } from '../recipes.css';
 import { tokens } from '../tokens';
 import * as css from './clipSlot.css';
 import { cx, type DemoState, flag, inlineVars, varName } from './types';
@@ -109,10 +110,8 @@ export function ClipSlot({
   const [pressing, setPressing] = useState(false);
   const reduced = useReducedMotion();
   const playing = state === 'playing';
-  const pulse =
-    state === 'queued' || state === 'stopping' ? 'queued' : state === 'recording' ? 'recording' : null;
-  const pulseColor =
-    state === 'recording' ? tokens.color.state.recording : tokens.color.state.queued;
+  const pulse = state === 'queued' || state === 'stopping' ? 'queued' : state === 'recording' ? 'recording' : null;
+  const pulseColor = state === 'recording' ? tokens.color.state.recording : tokens.color.state.queued;
   usePulseGlow(ref, disabled ? null : pulse, pulseColor, {
     beatNow,
     gridBeats: state === 'stopping' ? gridBeats / 2 : gridBeats,
@@ -121,11 +120,7 @@ export function ClipSlot({
   useGlow(ref, liveSource);
 
   const staticGlow = useMemo(
-    () =>
-      glowFromCss(
-        color,
-        playing && !disabled ? playingIntensity(0.5) : tokens.glow.level.off,
-      ),
+    () => glowFromCss(color, playing && !disabled ? playingIntensity(0.5) : tokens.glow.level.off),
     [color, playing, disabled],
   );
   const dynamic = pulse !== null || (liveSource !== null && liveSource !== undefined);
@@ -142,12 +137,9 @@ export function ClipSlot({
   const glyph = state === 'queued' && reduced ? 'Q' : CLIP_GLYPHS[state];
   const stateText =
     state === 'queued' && countdown !== undefined ? `${STATE_LABELS[state]} · ${countdown}` : STATE_LABELS[state];
-  const ariaLabel =
-    state === 'empty'
-      ? hasStop
-        ? 'Empty slot, stop track'
-        : 'Empty slot'
-      : `${name}, ${stateText.toLowerCase()}${error ? ', graph failed' : ''}`;
+  // Empty slots have no visible text and are labelled; other pads are named by their
+  // visible text (name, meta, state), so the accessible name contains what is on screen.
+  const emptyLabel = hasStop ? 'Empty slot, stop track' : 'Empty slot';
 
   const onPointerDown = (e: ReactPointerEvent<HTMLButtonElement>): void => {
     if (e.button !== 0 || disabled || !interactive) return;
@@ -188,7 +180,7 @@ export function ClipSlot({
       data-pressing={flag(pressing)}
       data-disabled={flag(disabled)}
       data-demo-state={demoState}
-      aria-label={ariaLabel}
+      {...(state === 'empty' ? { 'aria-label': emptyLabel } : {})}
       aria-disabled={disabled || !interactive || undefined}
       tabIndex={interactive ? 0 : -1}
       onPointerDown={onPointerDown}
@@ -220,19 +212,24 @@ export function ClipSlot({
           <span className={css.head}>
             <span className={css.name}>{name}</span>
             {meta !== undefined && (
-              <span className={css.meta} aria-hidden="true">
-                {meta}
-              </span>
+              <>
+                <span className={visuallyHidden}>, </span>
+                <span className={css.meta}>{meta}</span>
+              </>
             )}
           </span>
-          <span className={css.status} aria-hidden="true">
-            {glyph} {stateText}
+          <span className={visuallyHidden}>, </span>
+          <span className={css.status}>
+            <span aria-hidden="true">{glyph}</span> {stateText}
           </span>
           {playing && <span className={css.progressLine} aria-hidden="true" />}
           {error && (
-            <span className={css.errorCorner} aria-hidden="true">
-              ✕
-            </span>
+            <>
+              <span className={visuallyHidden}>, graph failed</span>
+              <span className={css.errorCorner} aria-hidden="true">
+                ✕
+              </span>
+            </>
           )}
         </>
       )}

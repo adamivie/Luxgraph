@@ -213,7 +213,8 @@ export function dismissError(s: DocState, seq: number): DocState {
 /** Pending structural ops to draw as ghosts. */
 export function ghostsOf(s: DocState): readonly (GhostSpec & { readonly seq: number; readonly overdue: boolean })[] {
   const out: (GhostSpec & { readonly seq: number; readonly overdue: boolean })[] = [];
-  for (const p of s.pending) if (p.ghost !== undefined) out.push({ ...p.ghost, seq: p.seq, overdue: p.status === 'overdue' });
+  for (const p of s.pending)
+    if (p.ghost !== undefined) out.push({ ...p.ghost, seq: p.seq, overdue: p.status === 'overdue' });
   return out;
 }
 

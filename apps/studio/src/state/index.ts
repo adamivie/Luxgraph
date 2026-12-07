@@ -5,7 +5,12 @@
  * EngineClient. May depend on `@/net` and `@/preview`; never on views or styling.
  * Owner: engine agent (docs/dev/M1b-frontend.md).
  */
-export { createEngineConnection, defaultEngineUrl, type EngineConnection, type EngineConnectionOptions } from './connection';
+export {
+  createEngineConnection,
+  defaultEngineUrl,
+  type EngineConnection,
+  type EngineConnectionOptions,
+} from './connection';
 export {
   type CanonicalDoc,
   type DocState,
@@ -16,14 +21,15 @@ export {
   type PendingOp,
 } from './doc';
 export { type ConnSlice, type DiagSlice, type DocSlice, type HistorySlice, type StatusSlice } from './engineSlices';
-export { browserRaf, createFrameScheduler, type FramePhase, type FrameScheduler, manualRaf, type RafLike } from './frameScheduler';
 export {
-  GestureController,
-  type GestureState,
-  LiveSender,
-  newGestureId,
-  type SessionMode,
-} from './gestures';
+  browserRaf,
+  createFrameScheduler,
+  type FramePhase,
+  type FrameScheduler,
+  manualRaf,
+  type RafLike,
+} from './frameScheduler';
+export { GestureController, type GestureState, LiveSender, newGestureId, type SessionMode } from './gestures';
 export { useConnState, useDocValue, useSlotValue } from './hooks';
 export { LiveBus, type LocalOverride } from './liveBus';
 export { applyPatch, parsePointer, PatchError, toPointer } from './patch';

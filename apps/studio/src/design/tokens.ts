@@ -206,7 +206,13 @@ export const tokens = {
     queuedStripes: 'repeating-linear-gradient(135deg, rgba(124,243,255,0.30) 0 3px, rgba(124,243,255,0) 3px 8px)', // reduced motion (§7.5)
     maskSolid: 'linear-gradient(#000 0 0)', // mask layer for gradient borders
   },
-  press: { sinkPx: { pad: 2, button: 1, knob: 1, fader: 1 }, liftPx: 1, tiltMaxDeg: 2, perspectivePx: 600, faderScale: 0.98 },
+  press: {
+    sinkPx: { pad: 2, button: 1, knob: 1, fader: 1 },
+    liftPx: 1,
+    tiltMaxDeg: 2,
+    perspectivePx: 600,
+    faderScale: 0.98,
+  },
   motion: {
     duration: { press: 120, fast: 120, base: 160, slow: 200, shake: 120 }, // spine: 120–200 ms
     easing: {

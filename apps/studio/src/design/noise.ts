@@ -37,14 +37,14 @@ export function grainPixels(size: number, seed: number, amplitude = 110): Uint8A
   for (let i = 0; i < white.length; i += 1) white[i] = rand();
 
   const radius = 2;
-  const at = (x: number, y: number): number =>
-    white[((y + size) % size) * size + ((x + size) % size)] ?? 0;
+  const at = (x: number, y: number): number => white[((y + size) % size) * size + ((x + size) % size)] ?? 0;
   const high = new Float64Array(size * size);
   let maxAbs = 0;
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
       let sum = 0;
-      for (let dy = -radius; dy <= radius; dy += 1) for (let dx = -radius; dx <= radius; dx += 1) sum += at(x + dx, y + dy);
+      for (let dy = -radius; dy <= radius; dy += 1)
+        for (let dx = -radius; dx <= radius; dx += 1) sum += at(x + dx, y + dy);
       const v = at(x, y) - sum / ((2 * radius + 1) * (2 * radius + 1));
       high[y * size + x] = v;
       maxAbs = Math.max(maxAbs, Math.abs(v));

@@ -10,5 +10,5 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src", "tests/unit", "tests/setup"]
+  "include": ["src", "tests/unit", "tests/setup", "tests/mock-engine"]
 }

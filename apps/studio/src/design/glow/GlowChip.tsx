@@ -14,7 +14,7 @@ export interface GlowChipProps {
   /** Static intensity g ∈ [0, 1] (a `tokens.glow.level`). Ignored when `source` is given. */
   readonly intensity?: number;
   /** Live engine data (LiveBus `values`/`meters`): colour and intensity per frame (07 §7.4). */
-  readonly source?: GlowSource | null;
+  readonly source?: GlowSource | null | undefined;
   /** `square` 12–16 px, `dot` LED, or a full-height `bar`. Default `square`. */
   readonly shape?: ChipShape;
   /** Square/dot edge length in px (12–16 per 07 §7.3). Default 14. Ignored for `bar`. */
