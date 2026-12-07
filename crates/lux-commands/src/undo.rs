@@ -103,7 +103,11 @@ pub struct UndoConfig {
 
 impl Default for UndoConfig {
     fn default() -> Self {
-        Self { max_entries: 2000, max_bytes: 256 << 20, coalesce_window: Duration::from_millis(800) }
+        Self {
+            max_entries: 2000,
+            max_bytes: 256 << 20,
+            coalesce_window: Duration::from_millis(800),
+        }
     }
 }
 
@@ -173,12 +177,26 @@ impl UndoLog {
     /// Empty history.
     #[must_use]
     pub fn new(config: UndoConfig) -> Self {
-        Self { entries: VecDeque::new(), redo: Vec::new(), config, next_id: 1, bytes: 0 }
+        Self {
+            entries: VecDeque::new(),
+            redo: Vec::new(),
+            config,
+            next_id: 1,
+            bytes: 0,
+        }
     }
 
     /// Record a batch, merging per the coalescing rules of 01 §6.6; clears redo.
     pub fn record(&mut self, batch: RecordBatch, now: Instant) -> UndoEntryId {
-        let _ = (batch, now, &mut self.entries, &mut self.redo, &self.config, self.next_id, self.bytes);
+        let _ = (
+            batch,
+            now,
+            &mut self.entries,
+            &mut self.redo,
+            &self.config,
+            self.next_id,
+            self.bytes,
+        );
         unimplemented!("owner: commands agent")
     }
 

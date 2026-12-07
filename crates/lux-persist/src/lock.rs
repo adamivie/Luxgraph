@@ -22,7 +22,11 @@ pub struct LockHolder {
 
 impl fmt::Display for LockHolder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} (pid {}) on {}", self.engine_instance_id, self.pid, self.host)
+        write!(
+            f,
+            "{} (pid {}) on {}",
+            self.engine_instance_id, self.pid, self.host
+        )
     }
 }
 

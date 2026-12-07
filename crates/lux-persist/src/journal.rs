@@ -129,7 +129,11 @@ impl JournalWriter {
     ///
     /// # Errors
     /// [`JournalError::Io`].
-    pub fn create(path: &Path, header: &JournalHeader, fsync_every_ms: u32) -> Result<Self, JournalError> {
+    pub fn create(
+        path: &Path,
+        header: &JournalHeader,
+        fsync_every_ms: u32,
+    ) -> Result<Self, JournalError> {
         let _ = (path, header, fsync_every_ms);
         unimplemented!("owner: persistence agent")
     }
@@ -139,7 +143,13 @@ impl JournalWriter {
     /// # Errors
     /// [`JournalError::Io`].
     pub fn append(&mut self, line: &JournalLine, now: Instant) -> Result<(), JournalError> {
-        let _ = (line, now, &mut self.out, self.last_sync, self.fsync_every_ms);
+        let _ = (
+            line,
+            now,
+            &mut self.out,
+            self.last_sync,
+            self.fsync_every_ms,
+        );
         unimplemented!("owner: persistence agent")
     }
 

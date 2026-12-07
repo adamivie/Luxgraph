@@ -13,7 +13,10 @@ use lux_core::DocRev;
 use lux_model::Document;
 
 use crate::journal::JournalLine;
-use crate::store::{LoadError, LoadedProject, OpenOpts, ProjectDigest, ProjectLocation, ProjectStore, SaveError, SaveOpts, SaveReport};
+use crate::store::{
+    LoadError, LoadedProject, OpenOpts, ProjectDigest, ProjectLocation, ProjectStore, SaveError,
+    SaveOpts, SaveReport,
+};
 
 /// Work for the persistence thread.
 #[derive(Debug)]
@@ -31,7 +34,7 @@ pub enum PersistJob {
     /// Save an O(1) snapshot of the document.
     Save {
         /// Snapshot.
-        doc: Document,
+        doc: Box<Document>,
         /// Target.
         target: ProjectLocation,
         /// Digests from open / last save.
@@ -44,7 +47,7 @@ pub enum PersistJob {
     /// Write an autosave snapshot and rotate the journal.
     Snapshot {
         /// Snapshot.
-        doc: Document,
+        doc: Box<Document>,
         /// Autosave directory.
         dir: PathBuf,
     },
@@ -103,8 +106,10 @@ impl PersistWorker {
     ///
     /// # Errors
     /// Gives the job back if the queue is full or the thread is gone.
-    pub fn submit(&self, job: PersistJob) -> Result<(), PersistJob> {
-        self.jobs.try_send(job).map_err(crossbeam_channel::TrySendError::into_inner)
+    pub fn submit(&self, job: PersistJob) -> Result<(), Box<PersistJob>> {
+        self.jobs
+            .try_send(job)
+            .map_err(|e| Box::new(e.into_inner()))
     }
 
     /// Event receiver (Control `select!`s it).

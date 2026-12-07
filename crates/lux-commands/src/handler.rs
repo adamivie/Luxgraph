@@ -1,10 +1,10 @@
 //! Handler framework and validation errors (01 §6.2, §6.4).
 
+use crate::envelope::AnyId;
 use lux_core::IdGen;
-use lux_model::{Document, DirtySet, ParamPath};
+use lux_model::{DirtySet, Document, ParamPath};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use crate::envelope::AnyId;
 
 use crate::command::Command;
 use crate::envelope::Origin;
@@ -137,8 +137,12 @@ pub trait CommandHandler {
     ///
     /// # Errors
     /// [`CmdError`] (validation layers L2–L4).
-    fn apply(&self, doc: &mut Document, cmd: &Self::Cmd, cx: &mut ApplyCx<'_>)
-    -> Result<Applied, CmdError>;
+    fn apply(
+        &self,
+        doc: &mut Document,
+        cmd: &Self::Cmd,
+        cx: &mut ApplyCx<'_>,
+    ) -> Result<Applied, CmdError>;
 }
 
 /// Structural / policy / limit validation failure reasons (01 §6.4 L2–L4).
@@ -234,7 +238,7 @@ pub enum CmdError {
     #[error("forbidden: {0}")]
     Forbidden(String),
     /// `base_rev` precondition failed (01 §14.2).
-    #[error("conflict: document is at rev {current}, envelope based on {base}")]
+    #[error("conflict: document is at rev {}, envelope based on {}", current.0, base.0)]
     RevConflict {
         /// Envelope's base.
         base: lux_core::DocRev,

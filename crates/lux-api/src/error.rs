@@ -1,10 +1,10 @@
 //! The API error model (01 §21). JSON-RPC error object:
 //! `{ code: <int>, message: <human>, data: <LuxError JSON> }`.
 
+use lux_commands::AnyId as Ulid;
 use lux_commands::{CmdError, ValidationReason};
 use lux_core::Diagnostic;
 use serde::{Deserialize, Serialize};
-use lux_commands::AnyId as Ulid;
 
 /// Conflict detail (01 §14.2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -211,21 +211,32 @@ impl LuxError {
 impl From<CmdError> for LuxError {
     fn from(e: CmdError) -> Self {
         match e {
-            CmdError::ValidationFailed { index, reason } => Self::ValidationFailed { index, reason },
+            CmdError::ValidationFailed { index, reason } => {
+                Self::ValidationFailed { index, reason }
+            }
             CmdError::Forbidden(permission) => Self::Forbidden { permission },
-            CmdError::RevConflict { base, current } => {
-                Self::Conflict { detail: ConflictDetail::Rev { base: base.0, current: current.0 } }
-            }
-            CmdError::UndoConflict { blocking } => Self::Conflict {
-                detail: ConflictDetail::Undo { blocking: blocking.iter().map(|b| b.0).collect() },
+            CmdError::RevConflict { base, current } => Self::Conflict {
+                detail: ConflictDetail::Rev {
+                    base: base.0,
+                    current: current.0,
+                },
             },
-            CmdError::UnknownGroup => {
-                Self::NotFound { what: "group".to_owned(), id: String::new() }
-            }
-            CmdError::NotLive(p) => {
-                Self::NotFound { what: "live parameter".to_owned(), id: p.to_string() }
-            }
-            other => Self::InvalidRequest { message: other.to_string() },
+            CmdError::UndoConflict { blocking } => Self::Conflict {
+                detail: ConflictDetail::Undo {
+                    blocking: blocking.iter().map(|b| b.0).collect(),
+                },
+            },
+            CmdError::UnknownGroup => Self::NotFound {
+                what: "group".to_owned(),
+                id: String::new(),
+            },
+            CmdError::NotLive(p) => Self::NotFound {
+                what: "live parameter".to_owned(),
+                id: p.to_string(),
+            },
+            other => Self::InvalidRequest {
+                message: other.to_string(),
+            },
         }
     }
 }

@@ -74,21 +74,50 @@ impl Role {
         use Permission as P;
         let names: &[&'static str] = match self {
             Self::Admin => &[
-                P::READ, P::DOC_EDIT, P::LIVE_SET, P::LIVE_TRANSPORT, P::LIVE_LAUNCH,
-                P::LIVE_OUTPUT, P::OUTPUT_BLACKOUT, P::OUTPUTS_CONFIG, P::SAFETY_CONFIG,
-                P::SCAN_RUN, P::PROJECT_OPEN, P::PROJECT_SAVE, P::SYS_ADMIN, P::SHOW_LOCK,
+                P::READ,
+                P::DOC_EDIT,
+                P::LIVE_SET,
+                P::LIVE_TRANSPORT,
+                P::LIVE_LAUNCH,
+                P::LIVE_OUTPUT,
+                P::OUTPUT_BLACKOUT,
+                P::OUTPUTS_CONFIG,
+                P::SAFETY_CONFIG,
+                P::SCAN_RUN,
+                P::PROJECT_OPEN,
+                P::PROJECT_SAVE,
+                P::SYS_ADMIN,
+                P::SHOW_LOCK,
             ],
             Self::Editor => &[
-                P::READ, P::DOC_EDIT, P::LIVE_SET, P::LIVE_TRANSPORT, P::LIVE_LAUNCH,
-                P::LIVE_OUTPUT, P::OUTPUT_BLACKOUT, P::OUTPUTS_CONFIG, P::SAFETY_CONFIG,
-                P::SCAN_RUN, P::PROJECT_SAVE,
+                P::READ,
+                P::DOC_EDIT,
+                P::LIVE_SET,
+                P::LIVE_TRANSPORT,
+                P::LIVE_LAUNCH,
+                P::LIVE_OUTPUT,
+                P::OUTPUT_BLACKOUT,
+                P::OUTPUTS_CONFIG,
+                P::SAFETY_CONFIG,
+                P::SCAN_RUN,
+                P::PROJECT_SAVE,
             ],
             Self::Operator => &[
-                P::READ, P::LIVE_SET, P::LIVE_TRANSPORT, P::LIVE_LAUNCH, P::LIVE_OUTPUT,
+                P::READ,
+                P::LIVE_SET,
+                P::LIVE_TRANSPORT,
+                P::LIVE_LAUNCH,
+                P::LIVE_OUTPUT,
                 P::OUTPUT_BLACKOUT,
             ],
             Self::Viewer => &[P::READ],
-            Self::Agent => &[P::READ, P::DOC_EDIT, P::LIVE_SET, P::LIVE_TRANSPORT, P::LIVE_LAUNCH],
+            Self::Agent => &[
+                P::READ,
+                P::DOC_EDIT,
+                P::LIVE_SET,
+                P::LIVE_TRANSPORT,
+                P::LIVE_LAUNCH,
+            ],
             Self::Copilot => &[P::READ, P::LIVE_LAUNCH, P::LIVE_SET],
         };
         names.iter().map(|n| Permission::new_static(n)).collect()
@@ -110,11 +139,19 @@ impl RoleGrant {
     /// Build a grant; strips `safety.config` for `Agent` / `CoPilot` clients regardless of the
     /// role (01 §15.2).
     #[must_use]
-    pub fn new(role: CompactString, kind: ClientKind, mut permissions: BTreeSet<Permission>) -> Self {
+    pub fn new(
+        role: CompactString,
+        kind: ClientKind,
+        mut permissions: BTreeSet<Permission>,
+    ) -> Self {
         if matches!(kind, ClientKind::Agent | ClientKind::CoPilot) {
             permissions.remove(&Permission::new_static(Permission::SAFETY_CONFIG));
         }
-        Self { role, kind, permissions }
+        Self {
+            role,
+            kind,
+            permissions,
+        }
     }
 
     /// `true` if `perm` is granted.
@@ -144,10 +181,18 @@ mod tests {
 
     #[test]
     fn safety_config_never_reaches_agents() {
-        let g = RoleGrant::new("admin".into(), ClientKind::Agent, Role::Admin.default_permissions());
+        let g = RoleGrant::new(
+            "admin".into(),
+            ClientKind::Agent,
+            Role::Admin.default_permissions(),
+        );
         assert!(!g.allows(Permission::SAFETY_CONFIG));
         assert!(g.allows(Permission::DOC_EDIT));
-        let g = RoleGrant::new("admin".into(), ClientKind::Studio, Role::Admin.default_permissions());
+        let g = RoleGrant::new(
+            "admin".into(),
+            ClientKind::Studio,
+            Role::Admin.default_permissions(),
+        );
         assert!(g.allows(Permission::SAFETY_CONFIG));
     }
 }

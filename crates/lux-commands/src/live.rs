@@ -5,8 +5,8 @@
 //! supports. Clip / scene / perf / cue ops (05) and test patterns / scan mode (04) are added by
 //! later waves; the enums are `#[non_exhaustive]`.
 
-use lux_core::rt::event::{ControlEvent, SourceTag};
 use lux_core::Epoch;
+use lux_core::rt::event::{ControlEvent, SourceTag};
 use lux_model::ParamPath;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

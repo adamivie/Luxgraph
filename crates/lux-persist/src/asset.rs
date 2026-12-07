@@ -31,7 +31,11 @@ pub struct GcPolicy {
 
 impl Default for GcPolicy {
     fn default() -> Self {
-        Self { min_age_days: 7, use_trash: true, dry_run: false }
+        Self {
+            min_age_days: 7,
+            use_trash: true,
+            dry_run: false,
+        }
     }
 }
 
@@ -79,7 +83,12 @@ pub trait AssetStore: Send + Sync {
     ///
     /// # Errors
     /// [`AssetError::Io`].
-    fn import(&self, src: &mut dyn Read, name: &str, kind: AssetKind) -> Result<AssetRef, AssetError>;
+    fn import(
+        &self,
+        src: &mut dyn Read,
+        name: &str,
+        kind: AssetKind,
+    ) -> Result<AssetRef, AssetError>;
     /// Reference a large external file in place (06 §16.9).
     ///
     /// # Errors
@@ -119,7 +128,9 @@ impl FsAssetStore {
     /// Store for the project at `project_root`.
     #[must_use]
     pub fn new(project_root: impl Into<PathBuf>) -> Self {
-        Self { root: project_root.into() }
+        Self {
+            root: project_root.into(),
+        }
     }
 
     /// Project root.
@@ -130,7 +141,12 @@ impl FsAssetStore {
 }
 
 impl AssetStore for FsAssetStore {
-    fn import(&self, src: &mut dyn Read, name: &str, kind: AssetKind) -> Result<AssetRef, AssetError> {
+    fn import(
+        &self,
+        src: &mut dyn Read,
+        name: &str,
+        kind: AssetKind,
+    ) -> Result<AssetRef, AssetError> {
         let _ = (src, name, kind);
         unimplemented!("owner: persistence agent")
     }

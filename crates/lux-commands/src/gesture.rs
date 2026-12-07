@@ -73,7 +73,11 @@ impl GestureTable {
     /// Empty table (spec disconnect grace: 2 s).
     #[must_use]
     pub fn new(disconnect_grace: Duration) -> Self {
-        Self { open: HashMap::new(), owner: HashMap::new(), disconnect_grace }
+        Self {
+            open: HashMap::new(),
+            owner: HashMap::new(),
+            disconnect_grace,
+        }
     }
 
     /// Begin: record doc values of `paths` and take ownership (latest gesture wins).
@@ -119,6 +123,9 @@ impl GestureTable {
     #[must_use]
     pub fn owned_by_other(&self, path: &ParamPath, client: ClientId) -> bool {
         self.owner.get(path).is_some_and(|(c, _)| *c != client)
-            && self.open.values().any(|g| g.client != client && !g.begin_values.is_empty())
+            && self
+                .open
+                .values()
+                .any(|g| g.client != client && !g.begin_values.is_empty())
     }
 }

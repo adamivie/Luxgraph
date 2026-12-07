@@ -103,7 +103,11 @@ pub trait FileMigration: Sync {
     ///
     /// # Errors
     /// [`MigrateError::Malformed`].
-    fn migrate(&self, v: &mut serde_json::Value, cx: &mut MigrateCx<'_>) -> Result<(), MigrateError>;
+    fn migrate(
+        &self,
+        v: &mut serde_json::Value,
+        cx: &mut MigrateCx<'_>,
+    ) -> Result<(), MigrateError>;
 }
 
 /// A cross-file restructuring.
@@ -141,7 +145,10 @@ impl MigrationRegistry {
     /// Empty registry.
     #[must_use]
     pub const fn new() -> Self {
-        Self { file: Vec::new(), project: Vec::new() }
+        Self {
+            file: Vec::new(),
+            project: Vec::new(),
+        }
     }
 
     /// The built-in registry of this app version (empty in M1: every kind is at 1.0).

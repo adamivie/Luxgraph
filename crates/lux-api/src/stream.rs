@@ -211,7 +211,10 @@ mod tests {
         msg.extend_from_slice(&[9, 9, 9]);
         assert_eq!(Lxb1Header::decode(&msg), Ok(h));
         assert_eq!(Lxb1Header::decode(&msg[..31]), Err(Lxb1Error::Short));
-        assert_eq!(Lxb1Header::decode(&msg[..34]), Err(Lxb1Error::LengthMismatch));
+        assert_eq!(
+            Lxb1Header::decode(&msg[..34]),
+            Err(Lxb1Error::LengthMismatch)
+        );
         msg[4] = 0x42;
         assert_eq!(Lxb1Header::decode(&msg), Err(Lxb1Error::UnknownKind(0x42)));
         msg[0] = b'X';

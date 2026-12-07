@@ -46,4 +46,4 @@ pub use store::{
     LoadError, LoadReport, LoadedProject, OpenOpts, ProjectDigest, ProjectLocation, ProjectStore,
     SaveError, SaveOpts, SaveReport,
 };
-pub use worker::{PersistJob, PersistEvent, PersistWorker};
+pub use worker::{PersistEvent, PersistJob, PersistWorker};

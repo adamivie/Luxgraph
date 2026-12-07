@@ -110,9 +110,12 @@ impl CommandProcessor {
     pub fn replace_document(&mut self, doc: Document) {
         self.doc = doc;
         self.undo.clear();
-        self.txns = TxnTable::new(Duration::from_secs(u64::from(self.config.txn_idle_timeout_s)));
-        self.gestures =
-            GestureTable::new(Duration::from_millis(u64::from(self.config.gesture_grace_ms)));
+        self.txns = TxnTable::new(Duration::from_secs(u64::from(
+            self.config.txn_idle_timeout_s,
+        )));
+        self.gestures = GestureTable::new(Duration::from_millis(u64::from(
+            self.config.gesture_grace_ms,
+        )));
         self.dedupe.clear();
     }
 
@@ -128,7 +131,15 @@ impl CommandProcessor {
         strict: bool,
         now: Instant,
     ) -> Result<BatchOutcome, CmdError> {
-        let _ = (env, origin, catalog, strict, now, &mut self.id_gen, &mut self.dedupe);
+        let _ = (
+            env,
+            origin,
+            catalog,
+            strict,
+            now,
+            &mut self.id_gen,
+            &mut self.dedupe,
+        );
         unimplemented!("owner: commands agent")
     }
 

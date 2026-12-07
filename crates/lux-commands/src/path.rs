@@ -108,7 +108,11 @@ impl DocPath {
     #[must_use]
     pub fn starts_with(&self, prefix: &Self) -> bool {
         self.0.len() >= prefix.0.len()
-            && self.0.iter().zip(prefix.0.iter()).all(|(a, b)| a.as_key() == b.as_key())
+            && self
+                .0
+                .iter()
+                .zip(prefix.0.iter())
+                .all(|(a, b)| a.as_key() == b.as_key())
     }
 
     /// Parse JSON Pointer text (RFC 6901).
@@ -218,7 +222,10 @@ mod tests {
         assert_eq!(p.to_string(), "/stage/props/a~1b~0c/3/-");
         assert!(DocPath::parse("stage").is_err());
         assert!(DocPath::parse("/a~2").is_err());
-        assert_eq!(DocPath::parse("/01").unwrap().segs(), &[Seg::Key("01".into())]);
+        assert_eq!(
+            DocPath::parse("/01").unwrap().segs(),
+            &[Seg::Key("01".into())]
+        );
     }
 
     #[test]

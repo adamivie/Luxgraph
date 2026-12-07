@@ -24,8 +24,8 @@ pub mod stream;
 
 pub use auth::{Permission, Role, RoleGrant};
 pub use control::{
-    C5_CAPACITY, ControlRequest, ControlResponse, ControlTx, EngineHandle, Outbound, ReadbackSnapshot,
-    RequestBody, ShowInfo, StreamFrame,
+    C5_CAPACITY, ControlRequest, ControlResponse, ControlTx, EngineHandle, Outbound,
+    ReadbackSnapshot, RequestBody, ShowInfo, StreamFrame,
 };
 pub use error::LuxError;
 pub use proto::{EngineStatus, SafeModeReason};

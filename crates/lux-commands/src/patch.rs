@@ -165,6 +165,12 @@ impl DocPatch {
             .cloned()
             .collect();
         let filtered = self.filtered || ops.len() != self.ops.len();
-        Self { rev: self.rev, base_rev: self.base_rev, origin: self.origin.clone(), ops, filtered }
+        Self {
+            rev: self.rev,
+            base_rev: self.base_rev,
+            origin: self.origin.clone(),
+            ops,
+            filtered,
+        }
     }
 }

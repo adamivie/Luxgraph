@@ -53,6 +53,9 @@ mod tests {
     fn paths() {
         assert_eq!(blob_path("abcd", "png"), "assets/blobs/sha256/ab/abcd.png");
         assert_eq!(snapshot_dir(42), ".autosave/snap-00000000000000000042");
-        assert_eq!(journal_file(7), ".autosave/journal-00000000000000000007.ndjson");
+        assert_eq!(
+            journal_file(7),
+            ".autosave/journal-00000000000000000007.ndjson"
+        );
     }
 }

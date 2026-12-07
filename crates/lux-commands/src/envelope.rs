@@ -1,10 +1,10 @@
 //! Envelopes, origins and result types (01 §6.3, §6.5).
 
 use compact_str::CompactString;
+use lux_core::Id;
 use lux_core::rt::event::ClientKind;
 use lux_core::{Diagnostic, DocRev};
 use serde::{Deserialize, Serialize};
-use lux_core::Id;
 
 use crate::command::Command;
 
@@ -57,7 +57,12 @@ impl Origin {
     /// The engine itself (load repairs, recovery replay, system ops).
     #[must_use]
     pub fn system() -> Self {
-        Self { client: ClientId::SYSTEM, kind: ClientKind::Script, user: None, session: None }
+        Self {
+            client: ClientId::SYSTEM,
+            kind: ClientKind::Script,
+            user: None,
+            session: None,
+        }
     }
 }
 

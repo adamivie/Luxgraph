@@ -235,7 +235,9 @@ pub struct ProjectStore {
 
 impl std::fmt::Debug for ProjectStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProjectStore").field("registry", self.registry).finish_non_exhaustive()
+        f.debug_struct("ProjectStore")
+            .field("registry", self.registry)
+            .finish_non_exhaustive()
     }
 }
 
@@ -289,7 +291,12 @@ impl ProjectStore {
     ///
     /// # Errors
     /// [`SaveError`].
-    pub fn save_as(&self, doc: &Document, path: &Path, opts: &SaveOpts) -> Result<SaveReport, SaveError> {
+    pub fn save_as(
+        &self,
+        doc: &Document,
+        path: &Path,
+        opts: &SaveOpts,
+    ) -> Result<SaveReport, SaveError> {
         let _ = (doc, path, opts);
         unimplemented!("owner: persistence agent")
     }
@@ -298,7 +305,11 @@ impl ProjectStore {
     ///
     /// # Errors
     /// [`SaveError`].
-    pub fn write_snapshot(&self, doc: &Document, autosave_dir: &Path) -> Result<PathBuf, SaveError> {
+    pub fn write_snapshot(
+        &self,
+        doc: &Document,
+        autosave_dir: &Path,
+    ) -> Result<PathBuf, SaveError> {
         let _ = (doc, autosave_dir);
         unimplemented!("owner: persistence agent")
     }

@@ -52,11 +52,21 @@ impl TxnTable {
     /// Empty table with the given idle timeout (spec default 120 s).
     #[must_use]
     pub fn new(idle_timeout: Duration) -> Self {
-        Self { open: HashMap::new(), next: 1, idle_timeout }
+        Self {
+            open: HashMap::new(),
+            next: 1,
+            idle_timeout,
+        }
     }
 
     /// Open a transaction.
-    pub fn begin(&mut self, client: ClientId, label: String, doc: &Document, now: Instant) -> TxnId {
+    pub fn begin(
+        &mut self,
+        client: ClientId,
+        label: String,
+        doc: &Document,
+        now: Instant,
+    ) -> TxnId {
         let _ = (client, label, doc, now, &mut self.open, self.next);
         unimplemented!("owner: commands agent")
     }
@@ -74,7 +84,11 @@ impl TxnTable {
 
     /// Remove a txn (commit or abort); the processor seals its undo entry or reverts it.
     pub fn close(&mut self, id: TxnId, client: ClientId) -> Option<OpenTxn> {
-        if self.get(id, client).is_some() { self.open.remove(&id) } else { None }
+        if self.get(id, client).is_some() {
+            self.open.remove(&id)
+        } else {
+            None
+        }
     }
 
     /// Txns idle longer than the timeout, or owned by `disconnected` (to auto-commit).

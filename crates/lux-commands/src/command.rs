@@ -10,9 +10,7 @@
 //! Values are carried as `serde_json::Value` in the canonical JSON encoding of the target
 //! (typed by the property schema at apply time, 01 §6.2).
 
-use lux_core::id::{
-    AssetId, ControllerId, EdgeId, GraphId, NodeId, PropId, TrackId,
-};
+use lux_core::id::{AssetId, ControllerId, EdgeId, GraphId, NodeId, PropId, TrackId};
 use lux_model::doc::asset::AssetRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -241,7 +239,7 @@ pub enum AssetCommand {
     /// Register a stored asset.
     Register {
         /// The asset record.
-        asset: AssetRef,
+        asset: Box<AssetRef>,
     },
     /// Unregister an asset (bytes stay until GC on save).
     Remove {
@@ -253,7 +251,7 @@ pub enum AssetCommand {
         /// Asset.
         asset: AssetId,
         /// Replacement record (same id).
-        to: AssetRef,
+        to: Box<AssetRef>,
     },
 }
 
