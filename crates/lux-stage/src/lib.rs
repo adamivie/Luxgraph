@@ -11,19 +11,36 @@
 //!
 //! **Owner:** stage agent. Skeleton by Foundation.
 
+pub mod buffer;
+pub mod canvas;
+pub mod canvas_wgsl;
 pub mod compile;
 pub mod export;
 pub mod geometry;
+pub mod gpu;
 mod hash;
+pub mod incremental;
+pub mod knn;
+pub mod mesh;
+pub mod models;
+mod nn2d;
+pub mod org;
 pub mod patch;
 pub mod pixel_table;
+pub mod points;
+pub mod remap;
 pub mod selection;
+pub mod selection_cache;
 #[cfg(test)]
 mod test_util;
+pub mod transform;
 
 /// 03 stage document types (defined in `lux_model::doc::stage`).
 pub mod doc {
+    pub use lux_model::doc::canvas::*;
+    pub use lux_model::doc::patch::*;
     pub use lux_model::doc::stage::*;
+    pub use lux_model::doc::stage_org::*;
 }
 
 /// 04 data-only output document types (defined in `lux_model::doc::output`; errata E3).
@@ -34,9 +51,10 @@ pub mod output_doc {
 pub use compile::{CompiledStage, StageCompiler, StageRt};
 pub use export::{LayoutJson, export_layout};
 pub use geometry::{ModelError, PropGeometry, prop_geometry};
-pub use patch::{PatchController, PatchPort, PatchSegment, PatchTable, compile_patch};
+pub use patch::{PatchController, PatchPort, PatchRun, PatchSegment, PatchTable, compile_patch};
 pub use pixel_table::{
     EmitterRange, PixelTable, StrandRange, WireLayout, WireRun, compile_pixel_table,
-    effective_emitter_order,
+    effective_emitter_order, norm_coord, unit_coord,
 };
+pub use remap::{NO_SOURCE, PixelRemap, build_remap, gather_rows};
 pub use selection::{PixelSet, Range32, parse_selection, render_selection, resolve};

@@ -177,6 +177,29 @@ pub struct UniverseLayout {
     /// Pad every universe to 512 channels.
     #[serde(default)]
     pub always_full_universe: bool,
+    /// Where the next port's auto-addressed data starts (09 C.2). Default: a new universe.
+    #[serde(default, skip_serializing_if = "PortAlignment::is_new_universe")]
+    pub port_alignment: PortAlignment,
+}
+
+/// Auto-address packing between consecutive ports of a controller (09 C.2).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortAlignment {
+    /// Each port starts on a fresh universe (most controllers; M0 behaviour).
+    #[default]
+    NewUniverse,
+    /// The next port continues in the same universe right after the previous port's last
+    /// channel (controllers with "continue universe" packing).
+    Continue,
+}
+
+impl PortAlignment {
+    /// True for [`PortAlignment::NewUniverse`] (serde helper: default keeps M0 bytes).
+    #[must_use]
+    pub fn is_new_universe(&self) -> bool {
+        matches!(self, Self::NewUniverse)
+    }
 }
 
 fn default_channels() -> u16 {
@@ -191,6 +214,7 @@ impl Default for UniverseLayout {
             rgb_pixels_per_universe: None,
             rgbw_pixels_per_universe: None,
             always_full_universe: false,
+            port_alignment: PortAlignment::NewUniverse,
         }
     }
 }
@@ -537,6 +561,9 @@ pub enum DitherSel {
     },
 }
 
+/// Default of [`SafetyCaps::identify_max`]: full brightness (100 %).
+pub const DEFAULT_IDENTIFY_MAX: f32 = 1.0;
+
 /// Safety caps (stage 7).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SafetyCaps {
@@ -546,8 +573,11 @@ pub struct SafetyCaps {
     /// Max Σ duty per pixel.
     #[serde(default)]
     pub max_pixel_sum: Option<f32>,
-    /// Identify/test pattern brightness.
-    #[serde(default = "quarter")]
+    /// Identify/test pattern brightness in `[0, 1]` (default [`DEFAULT_IDENTIFY_MAX`] = 1.0,
+    /// full brightness: the user does not want brightness caps; the value stays adjustable).
+    /// Always serialized, so a project that saved another value (e.g. the old default 0.25)
+    /// keeps it.
+    #[serde(default = "default_identify_max")]
     pub identify_max: f32,
 }
 
@@ -556,7 +586,7 @@ impl Default for SafetyCaps {
         Self {
             max_duty: [1.0; 7],
             max_pixel_sum: None,
-            identify_max: 0.25,
+            identify_max: DEFAULT_IDENTIFY_MAX,
         }
     }
 }
@@ -694,8 +724,8 @@ fn yes() -> bool {
 fn ones7() -> [f32; 7] {
     [1.0; 7]
 }
-fn quarter() -> f32 {
-    0.25
+fn default_identify_max() -> f32 {
+    DEFAULT_IDENTIFY_MAX
 }
 fn default_release() -> f32 {
     500.0
@@ -704,6 +734,26 @@ fn default_release() -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identify_max_defaults_to_full_and_keeps_saved_values() {
+        let bits = |v: f32| v.to_bits();
+        assert_eq!(bits(DEFAULT_IDENTIFY_MAX), bits(1.0));
+        assert_eq!(
+            bits(SafetyCaps::default().identify_max),
+            bits(DEFAULT_IDENTIFY_MAX)
+        );
+        let missing: SafetyCaps = serde_json::from_str("{}").unwrap();
+        assert_eq!(bits(missing.identify_max), bits(DEFAULT_IDENTIFY_MAX));
+        // A project saved with the old default keeps it.
+        let saved: SafetyCaps = serde_json::from_str(r#"{"identify_max":0.25}"#).unwrap();
+        assert_eq!(bits(saved.identify_max), bits(0.25));
+        let round = serde_json::to_string(&saved).unwrap();
+        assert!(round.contains("\"identify_max\":0.25"), "{round}");
+        // The default is always written too (no skip-if-default).
+        let written = serde_json::to_string(&SafetyCaps::default()).unwrap();
+        assert!(written.contains("\"identify_max\":1.0"), "{written}");
+    }
 
     #[test]
     fn minimal_json_defaults() {

@@ -35,6 +35,7 @@ pub mod patch;
 pub mod path;
 pub mod processor;
 mod schema;
+pub mod stage_ops;
 pub mod txn;
 pub mod undo;
 pub mod view;

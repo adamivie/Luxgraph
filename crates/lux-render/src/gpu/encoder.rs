@@ -80,6 +80,31 @@ impl<'a> FrameEncoder<'a> {
         self.dispatches += 1;
     }
 
+    /// Dispatch a built-in pipeline with one bind group (group 0) over `groups` workgroups
+    /// (`[x, y]`). Nothing is recorded for an empty dispatch.
+    pub fn dispatch_system(
+        &mut self,
+        pipeline: &wgpu::ComputePipeline,
+        group: &wgpu::BindGroup,
+        groups: [u32; 2],
+    ) {
+        if groups[0] == 0 || groups[1] == 0 {
+            return;
+        }
+        driver(|| {
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(groups[0], groups[1], 1);
+        });
+        self.dispatches += 1;
+    }
+
     /// Clears a whole buffer to zero (`PlanStep::Clear`, transparent black for frames).
     pub fn clear_buffer(&mut self, buffer: &wgpu::Buffer) {
         driver(|| self.encoder.clear_buffer(buffer, 0, None));

@@ -451,3 +451,69 @@ skipped deadlines, the missed frames by cause (own / driver / late wake-up), and
 split into encoder/record/submit. `LUX_EDIT_STORM_SECS` shortens it. On lavapipe, driver stalls
 are expected and only reported, because lavapipe runs the GPU work inside the submit.
 `MESA_VK_ENABLE_SUBMIT_THREAD=1` gives it a hardware-like asynchronous queue.
+
+## 10. Stage edits, patching, identify and test patterns (M1e)
+
+Stage edits go through `cmd.apply` like every other command (`{"kind":"stage","args":{"op":…}}`).
+How each one reaches the running show:
+
+| Edit | Example ops | What the engine does |
+|---|---|---|
+| Geometry only | `nudge_transform`, `set_transform`, `align`, `mirror`, `set_pixel_positions` (same count) | **Geometry fast path**: the compiler rebuilds only the stage (positions, canvases, kNN) and ships a *geometry swap* with the **same epoch**. Render replaces the show `Arc` and keeps every node state, live value and runtime. Output keeps its package (no output-plan rebuild). `stage.layout.geom_version` changes, `epoch` does not |
+| Topology | `set_hidden_nodes`, `reorder_emitters`, `add_prop`, `set_model` (count change) | Incremental rebuild, new epoch. Per-pixel node state follows its pixels through `PixelRemap` (keyed by emitter and wire node) |
+| Patch | `set_start_address`, `move_run`, `patch_run`, `set_ports` | Output plan rebuilt for the affected controllers, new epoch. The new package is in place before the first frame of the epoch, so the wire moves in one step |
+
+Patch queries (R18, `09 C.3`) answer from the installed plan:
+
+```sh
+lux-engine ctl patch.lookup '{"pixel":0}'                  # pixel → controller, port, node, universe/channel parts, bytes
+lux-engine ctl patch.find '{"universe":7,"channel":4}'     # address → pixel and colour component (R/G/B/W)
+lux-engine ctl patch.find '{"controller":"<id>","byte":12}' # DDP / byte-addressed devices
+lux-engine ctl patch.summary                               # per controller: universes, pixels, channels, per-port first/last
+lux-engine ctl patch.guardrails                            # S0806–S0809 with their one-click fixes (as commands)
+lux-engine ctl patch.fix '{"code":"S0806","target":"<diagnostic target>","fix":0,"seq":42}'
+```
+
+`patch.fix` applies a fix's commands as **one** undoable batch ("S0806: Set all to Auto").
+It needs the `doc.edit` permission.
+
+Pin a run's start address or move its channel:
+
+```sh
+lux-engine ctl cmd.apply '{"seq":1,"commands":[{"kind":"stage","args":{"op":"set_start_address",
+  "run":{"controller":"<id>","port":0,"index":0},"start":{"kind":"pin","universe":9,"channel":4}}}]}'
+```
+
+Identify and test patterns (need `live.output`):
+
+```sh
+lux-engine ctl output.test_pattern '{"pattern":{"kind":"chase","speed_hz":2}}'           # every port
+lux-engine ctl output.test_pattern '{"controller":"<id>","port":0,"pattern":{"kind":"solid_r"}}'
+lux-engine ctl output.test_pattern '{"pattern":{"kind":"full_white"},"confirm":"yes"}'  # full white needs a confirm
+lux-engine ctl output.test_pattern '{"on":false}'
+lux-engine ctl output.identify '{"controller":"<id>","port":0}'   # Output-thread blink, works while Render is stalled
+lux-engine ctl output.identify '{"target":{"prop":"<prop id>"}}'  # white on the prop's pixels (Render)
+lux-engine ctl output.identify '{"on":false}'                     # every identify off
+```
+
+* Test patterns and prop identify are applied on Render after the mixer. Controller and
+  port identify runs on Output.
+* Identify switches itself off after `duration_s` (default 10 s).
+* `panic` and `output.blackout` clear every overlay and identify. They do not come back when
+  the blackout is released.
+* Active overlays are listed in `engine.status.overlays`.
+* The overlay `level` is a plain user multiplier (default 1). No limiter is applied.
+
+Live colour profile:
+
+* An inline controller colour profile with Greedy W extraction exposes
+  `/outputs/<controller>/white_amount` as a live value (`live.set`, 0..1). It is applied in
+  the colour pass without a recompile.
+* The FrameLocked send offset adapts on Output: `p99(render) + 1 ms`, slewed and clamped.
+
+E2E coverage:
+
+* `crates/lux-engine/tests/m1e_api.rs` drives all of the above over the real WebSocket API,
+  with loopback sACN, Art-Net and DDP receivers.
+* `crates/lux-engine/tests/zero_alloc.rs::serving_engine_stage_edit_storm_is_allocation_free`
+  checks that Render and Output stay allocation-free under a stage edit storm.

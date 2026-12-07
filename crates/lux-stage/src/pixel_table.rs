@@ -17,6 +17,7 @@ use smallvec::SmallVec;
 
 use crate::geometry::{PropGeometry, StringSpan};
 use crate::hash::{StableHasher, emitter_hash, mix64};
+use crate::transform::{Affine3, resolve_assemblies};
 
 /// Topology version: changes when N, order or identity of pixels changes.
 pub type TopologyVersion = u64;
@@ -210,9 +211,64 @@ pub struct PixelTable {
     pub by_emitter: HashMap<EmitterId, u32>,
     /// Per-pixel identity (non-RT).
     pub identity: Box<[PixelIdentity]>,
+    /// Per-pixel native buffer cell `(x, y)` of its emitter (non-RT, `len` long; buffer
+    /// tables, 03 §9).
+    pub native_xy: Box<[[u32; 2]]>,
+}
+
+/// `i / max(len − 1, 1)`: the unit coordinate of index `i` along `len` items (pixel u, prop u,
+/// strand u). A quotient: the GPU backend never recomputes it (precision contract, M1d §5),
+/// it reads the values the CPU computed with this function.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn unit_coord(i: u32, len: u32) -> f32 {
+    i as f32 / len.saturating_sub(1).max(1) as f32
+}
+
+/// Normalised coordinate of `p` under `span = (min, 1/extent)` from
+/// [`PixelTable::norm_span`]: `(p − min) · inv`, or `0.5` on a degenerate axis (`inv == 0`).
+/// Only a subtraction and a multiplication (correctly rounded on both backends), so the
+/// GPU evaluates it per pixel from the StageGpu header bit for bit (`lx_norm` in the WGSL
+/// prelude).
+#[must_use]
+pub fn norm_coord(p: f32, span: (f32, f32)) -> f32 {
+    let (min, inv) = span;
+    if inv == 0.0 { 0.5 } else { (p - min) * inv }
 }
 
 impl PixelTable {
+    /// Normalisation `(min, 1/extent)` of axis `k` (0 = x, 1 = y, 2 = z) for the `PosNorm*`
+    /// pixel attributes; `(min, 0)` when the extent is at most 1 µm (degenerate axis). The
+    /// single source of these constants for the CPU VM and the StageGpu header.
+    #[must_use]
+    pub fn norm_span(&self, k: usize) -> (f32, f32) {
+        let (Some(&min), Some(&max)) = (self.bounds.min.get(k), self.bounds.max.get(k)) else {
+            return (0.0, 0.0);
+        };
+        let ext = max - min;
+        if ext > 1.0e-6 {
+            (min, 1.0 / ext)
+        } else {
+            (min, 0.0)
+        }
+    }
+
+    /// Topology-derived per-pixel lengths of pixel `p`: `[prop len, prop u, strand len,
+    /// strand u]` (lengths default to 1 for an index outside the tables).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn lens(&self, p: usize) -> [f32; 4] {
+        let topo = self.topo.get(p).copied().unwrap_or([0; 4]);
+        let plen = self.emitters.get(topo[0] as usize).map_or(1, |e| e.len);
+        let slen = self.strands.get(topo[2] as usize).map_or(1, |s| s.len);
+        [
+            plen as f32,
+            unit_coord(topo[1], plen),
+            slen as f32,
+            unit_coord(topo[3], slen),
+        ]
+    }
+
     /// A table without pixels or emitters (03 L12: valid, Frame size 0).
     #[must_use]
     pub fn empty() -> Self {
@@ -235,6 +291,7 @@ impl PixelTable {
             emitter_ids: Box::new([]),
             by_emitter: HashMap::new(),
             identity: Box::new([]),
+            native_xy: Box::new([]),
         }
     }
 
@@ -333,6 +390,36 @@ impl WorldTransform {
         })
     }
 
+    /// Maps a local point to world coordinates through an assembly chain (double precision
+    /// throughout, one rounding to `f32` at the end).
+    pub(crate) fn apply_chained(&self, chain: Option<&Affine3>, p: [f32; 3]) -> [f32; 3] {
+        match chain {
+            None => self.apply(p),
+            Some(c) => c.apply(self.apply64(p)).map(|v| v as f32),
+        }
+    }
+
+    /// Maps a local point to the prop's parent space in double precision.
+    pub(crate) fn apply64(&self, p: [f32; 3]) -> [f64; 3] {
+        let v = [
+            f64::from(p[0]) * self.s[0],
+            f64::from(p[1]) * self.s[1],
+            f64::from(p[2]) * self.s[2],
+        ];
+        let [qx, qy, qz, qw] = self.q;
+        let u = [qx, qy, qz];
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let t = cross(u, v).map(|c| 2.0 * c);
+        let ut = cross(u, t);
+        [0, 1, 2].map(|k| v[k] + qw * t[k] + ut[k] + self.t[k])
+    }
+
     /// Maps a local point to world coordinates.
     pub(crate) fn apply(&self, p: [f32; 3]) -> [f32; 3] {
         let v = [
@@ -401,6 +488,14 @@ pub fn compile_pixel_table(
         prop: &'a Prop,
         geom: Option<&'a PropGeometry>,
         xf: Option<WorldTransform>,
+        chain: Option<Affine3>,
+    }
+    let assemblies = resolve_assemblies(&stage.assemblies);
+    for e in &assemblies.errors {
+        diags.push(
+            Diagnostic::error(e.code(), format!("{e}; its props use their own transforms"))
+                .with_target(format!("/stage/assemblies/{}", e.assembly())),
+        );
     }
     let mut builds = Vec::with_capacity(order.len());
     let mut total: u64 = 0;
@@ -423,22 +518,36 @@ pub fn compile_pixel_table(
                 None
             }
         };
-        if prop.parent.is_some() {
-            diags.push(
-                Diagnostic::warning(
-                    "S0112",
-                    format!(
-                        "prop {:?}: assemblies are not supported yet; its parent is ignored",
-                        prop.name
-                    ),
-                )
-                .with_target(format!("{}/parent", prop_target(&id))),
-            );
-        }
+        let chain = match prop.parent {
+            None => None,
+            Some(a) => match assemblies.world.get(&a) {
+                Some(m) => Some(*m),
+                None => {
+                    diags.push(
+                        Diagnostic::warning(
+                            "S0131",
+                            format!(
+                                "prop {:?}: parent assembly {a} is missing or invalid; \
+                                 the prop is placed by its own transform",
+                                prop.name
+                            ),
+                        )
+                        .with_target(format!("{}/parent", prop_target(&id))),
+                    );
+                    None
+                }
+            },
+        };
         if let (Some(g), Some(_)) = (geom, xf) {
             total += u64::from(g.visible_count());
         }
-        builds.push(Build { id, prop, geom, xf });
+        builds.push(Build {
+            id,
+            prop,
+            geom,
+            xf,
+            chain,
+        });
     }
 
     let soft = u64::from(stage.settings.max_pixels.max(1));
@@ -470,6 +579,7 @@ pub fn compile_pixel_table(
     let mut pos: Vec<[f32; 4]> = Vec::with_capacity(cap);
     let mut topo: Vec<[u32; 4]> = Vec::with_capacity(cap);
     let mut identity: Vec<PixelIdentity> = Vec::with_capacity(cap);
+    let mut native_xy: Vec<[u32; 2]> = Vec::with_capacity(cap);
     let mut emitters = Vec::with_capacity(builds.len());
     let mut emitter_ids = Vec::with_capacity(builds.len());
     let mut by_emitter = HashMap::with_capacity(builds.len());
@@ -510,7 +620,7 @@ pub fn compile_pixel_table(
                 if local.iter().any(|c| c.is_nan()) {
                     continue;
                 }
-                let p = xf.apply(local);
+                let p = xf.apply_chained(b.chain.as_ref(), local);
                 if !p.iter().all(|c| c.is_finite()) {
                     non_finite += 1;
                     continue;
@@ -523,6 +633,7 @@ pub fn compile_pixel_table(
                     emitter: e_idx,
                     wire: w,
                 });
+                native_xy.push(g.native.xy.get(w as usize).copied().unwrap_or([0, 0]));
                 Aabb::grow(&mut ebounds, p);
                 Aabb::grow(&mut bounds, p);
                 for k in 0..3 {
@@ -660,6 +771,7 @@ pub fn compile_pixel_table(
         emitter_ids: emitter_ids.into(),
         by_emitter,
         identity: identity.into(),
+        native_xy: native_xy.into(),
     };
     (table, diags)
 }

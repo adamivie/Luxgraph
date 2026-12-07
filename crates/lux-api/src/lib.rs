@@ -22,6 +22,7 @@
 //! | [`lxpg`] | LXPG pixel-geometry blob codec |
 //! | [`discovery`] | runtime discovery file and sidecar announcement |
 //! | [`pairing`] | pairing codes and local browser sessions (01 §15.3) |
+//! | [`patch`] | patch-mode wire types: test patterns / identify (07 R10), address queries (09 R18), guardrails and fixes (09 C.5) |
 //! | [`studio`] | the Studio web build served at `/` (07 §2.3) |
 //! | [`wire`] | wire mirrors of command / document types for schema generation |
 //!
@@ -39,6 +40,7 @@ pub mod lxpg;
 pub mod metrics;
 pub mod outbox;
 pub mod pairing;
+pub mod patch;
 pub mod proto;
 pub mod rest;
 pub mod rpc;

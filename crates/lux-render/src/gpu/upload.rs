@@ -136,6 +136,13 @@ impl UploadBelt {
             .position(|s| s.state.load(Ordering::Acquire) & STATE_MASK == MAPPED);
     }
 
+    /// `true` when [`begin`](Self::begin) found a mapped slot, so [`stage`](Self::stage) goes
+    /// through staging (until the slot is full) instead of `write_buffer`.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.active.is_some()
+    }
+
     /// Uploads `bytes` to the start of `dst` this frame: into the active slot (the copy is
     /// recorded at [`end`](Self::end)), else with `queue.write_buffer`. The length is
     /// truncated to a multiple of 4 and to `dst`.

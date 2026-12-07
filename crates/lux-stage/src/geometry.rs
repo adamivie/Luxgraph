@@ -10,10 +10,16 @@
 //! *wire* order: index `w` is the `w`-th node on the wire, strings are listed in wire order and
 //! strands keep their visual direction (their `step` becomes −1).
 
+use std::sync::Arc;
+
+use lux_core::id::AssetId;
 use lux_model::doc::stage::{
-    Corner, LineParams, MatrixParams, Orientation, Prop, PropModel, Spacing,
+    Corner, LineParams, MatrixParams, Orientation, PointCloudParams, PointData, Prop, PropModel,
+    Spacing,
 };
 use smallvec::SmallVec;
+
+use crate::models;
 
 /// Per-prop node limit (03 §5.18).
 pub const MAX_NODES_PER_PROP: u32 = 1_048_576;
@@ -176,21 +182,21 @@ impl ModelError {
     }
 }
 
-fn invalid(message: String) -> ModelError {
+pub(crate) fn invalid(message: String) -> ModelError {
     ModelError::Invalid {
         code: "S0103",
         message,
     }
 }
 
-fn check_count(what: &str, v: u32, max: u32) -> Result<(), ModelError> {
+pub(crate) fn check_count(what: &str, v: u32, max: u32) -> Result<(), ModelError> {
     if v == 0 || v > max {
         return Err(invalid(format!("{what} = {v} is out of range 1..={max}")));
     }
     Ok(())
 }
 
-fn check_dim(what: &str, v: f32) -> Result<(), ModelError> {
+pub(crate) fn check_dim(what: &str, v: f32) -> Result<(), ModelError> {
     if !(v.is_finite() && v > 0.0 && v <= MAX_DIMENSION_M) {
         return Err(invalid(format!(
             "{what} = {v} must be finite, > 0 and ≤ {MAX_DIMENSION_M} m"
@@ -199,15 +205,111 @@ fn check_dim(what: &str, v: f32) -> Result<(), ModelError> {
     Ok(())
 }
 
-/// Generates the geometry of `model` in model node order (pure, deterministic).
+/// Read access to asset bytes for asset-backed models (`PointCloud` with
+/// [`PointData::Asset`](lux_model::doc::stage::PointData::Asset), `Mesh`). The engine
+/// implements it over its asset store; generators never perform I/O themselves.
+pub trait AssetSource: Send + Sync {
+    /// The bytes of asset `id`, if available.
+    fn asset_bytes(&self, id: AssetId) -> Option<Arc<[u8]>>;
+}
+
+/// An [`AssetSource`] without assets: asset-backed models report `S0113`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NoAssets;
+
+impl AssetSource for NoAssets {
+    fn asset_bytes(&self, _id: AssetId) -> Option<Arc<[u8]>> {
+        None
+    }
+}
+
+/// Diagnostic code of an asset-backed model whose asset is missing or unreadable.
+pub const ASSET_UNAVAILABLE: &str = "S0113";
+
+/// True if the model reads an asset (its geometry depends on more than its parameters).
+#[must_use]
+pub fn uses_asset(model: &PropModel) -> bool {
+    matches!(
+        model,
+        PropModel::Mesh(_)
+            | PropModel::PointCloud(PointCloudParams {
+                points: PointData::Asset(_),
+                ..
+            })
+    )
+}
+
+/// Generates the geometry of `model` in model node order (pure, deterministic). Asset-backed
+/// models fail with `S0113`; use [`generate_with`].
 ///
 /// # Errors
-/// [`ModelError`] for invalid parameters or model types outside M0.
+/// [`ModelError`] for invalid parameters.
 pub fn generate(model: &PropModel) -> Result<PropGeometry, ModelError> {
+    generate_with(model, &NoAssets)
+}
+
+/// [`generate`] with asset access for `PointCloud` assets and `Mesh` props.
+///
+/// # Errors
+/// [`ModelError`] for invalid parameters, missing or malformed assets (`S0113`).
+pub fn generate_with(
+    model: &PropModel,
+    assets: &dyn AssetSource,
+) -> Result<PropGeometry, ModelError> {
     match model {
         PropModel::Line(p) => line(p),
-        PropModel::Matrix(p) => matrix(p),
+        PropModel::Matrix(p) => match &p.panels {
+            Some(t) => models::panel_matrix(p, t),
+            None => matrix(p),
+        },
+        PropModel::Arches(p) => models::arches(p),
+        PropModel::Circle(p) | PropModel::Wreath(p) => models::circle(p),
+        PropModel::Tree(p) => models::tree(p),
+        PropModel::Star(p) => models::star(p),
+        PropModel::Spinner(p) => models::spinner(p),
+        PropModel::Icicles(p) => models::icicles(p),
+        PropModel::WindowFrame(p) => models::window_frame(p),
+        PropModel::CandyCane(p) => models::candy_cane(p),
+        PropModel::Polyline(p) => models::polyline(p),
+        PropModel::CustomGrid(p) => models::custom_grid(p),
+        PropModel::Cube(p) => models::cube(p),
+        PropModel::Sphere(p) => models::sphere(p),
+        PropModel::PointCloud(p) => match &p.points {
+            PointData::Inline(_) => models::point_cloud(p),
+            PointData::Asset(id) => {
+                let bytes = assets.asset_bytes(*id).ok_or_else(|| asset_missing(*id))?;
+                let points =
+                    crate::points::decode_lxpts(&bytes).map_err(|e| ModelError::Invalid {
+                        code: ASSET_UNAVAILABLE,
+                        message: format!("point asset {id}: {e}"),
+                    })?;
+                let inline = PointCloudParams {
+                    points: PointData::Inline(points),
+                    ..p.clone()
+                };
+                models::point_cloud(&inline)
+            }
+        },
+        PropModel::Mesh(p) => {
+            let bytes = assets
+                .asset_bytes(p.asset)
+                .ok_or_else(|| asset_missing(p.asset))?;
+            let vertices = crate::mesh::load_vertices(&bytes, p.mesh_index).map_err(|e| {
+                ModelError::Invalid {
+                    code: ASSET_UNAVAILABLE,
+                    message: format!("mesh asset {}: {e}", p.asset),
+                }
+            })?;
+            models::mesh(p, &vertices)
+        }
         _ => Err(ModelError::Unsupported),
+    }
+}
+
+fn asset_missing(id: AssetId) -> ModelError {
+    ModelError::Invalid {
+        code: ASSET_UNAVAILABLE,
+        message: format!("asset {id} is not available"),
     }
 }
 
@@ -217,7 +319,18 @@ pub fn generate(model: &PropModel) -> Result<PropGeometry, ModelError> {
 /// # Errors
 /// As [`generate`].
 pub fn prop_geometry(prop: &Prop) -> Result<PropGeometry, ModelError> {
-    let mut g = generate(&prop.model)?;
+    prop_geometry_with(prop, &NoAssets)
+}
+
+/// [`prop_geometry`] with asset access.
+///
+/// # Errors
+/// As [`generate_with`].
+pub fn prop_geometry_with(
+    prop: &Prop,
+    assets: &dyn AssetSource,
+) -> Result<PropGeometry, ModelError> {
+    let mut g = generate_with(&prop.model, assets)?;
     if !prop.hidden_nodes.is_empty() {
         for r in &prop.hidden_nodes.0 {
             let end = r.end.min(g.node_count);
@@ -421,17 +534,13 @@ impl MatrixGrid {
     }
 }
 
-/// Matrix (03 §5.6).
-fn matrix(p: &MatrixParams) -> Result<PropGeometry, ModelError> {
-    let grid = MatrixGrid::new(p)?;
+/// Physical size of a `w × h` matrix from `pitch_m` / `size_m` (03 §5.6).
+pub(crate) fn matrix_size(p: &MatrixParams, w: u32, h: u32) -> Result<[f64; 2], ModelError> {
     let size = match (p.pitch_m, p.size_m) {
         (Some([px, py]), _) => {
             check_dim("pitch_m.x", px)?;
             check_dim("pitch_m.y", py)?;
-            [
-                f64::from(px) * f64::from(grid.w),
-                f64::from(py) * f64::from(grid.h),
-            ]
+            [f64::from(px) * f64::from(w), f64::from(py) * f64::from(h)]
         }
         (None, Some([sx, sy])) => {
             check_dim("size_m.x", sx)?;
@@ -439,8 +548,8 @@ fn matrix(p: &MatrixParams) -> Result<PropGeometry, ModelError> {
             [f64::from(sx), f64::from(sy)]
         }
         (None, None) => [
-            f64::from(DEFAULT_PITCH_M) * f64::from(grid.w),
-            f64::from(DEFAULT_PITCH_M) * f64::from(grid.h),
+            f64::from(DEFAULT_PITCH_M) * f64::from(w),
+            f64::from(DEFAULT_PITCH_M) * f64::from(h),
         ],
     };
     if !(size[0] <= f64::from(MAX_DIMENSION_M) && size[1] <= f64::from(MAX_DIMENSION_M)) {
@@ -449,6 +558,13 @@ fn matrix(p: &MatrixParams) -> Result<PropGeometry, ModelError> {
             size[0], size[1]
         )));
     }
+    Ok(size)
+}
+
+/// Matrix (03 §5.6).
+fn matrix(p: &MatrixParams) -> Result<PropGeometry, ModelError> {
+    let grid = MatrixGrid::new(p)?;
+    let size = matrix_size(p, grid.w, grid.h)?;
     let l = p.layout;
     let n = l.strings * l.nodes_per_string;
     let (w, h) = (f64::from(grid.w), f64::from(grid.h));
@@ -517,6 +633,7 @@ mod tests {
             zigzag,
             size_m: None,
             pitch_m: None,
+            panels: None,
         }
     }
 
@@ -663,6 +780,8 @@ mod tests {
             tags: smallvec![],
             enabled: true,
             notes: String::new(),
+            locked: false,
+            buffer_style: None,
         }
     }
 

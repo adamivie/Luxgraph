@@ -1,7 +1,7 @@
 //! Colour pass orchestration (Render thread, 04 §5.11): runs `lux-color` kernels over every
 //! plan segment into the frame's encoded arena. RT-safe: no allocation, no locks, no panics.
 
-use lux_color::{LinearPlanes, encode_segment};
+use lux_color::{LinearPlanes, SegmentLive, encode_segment_live};
 use lux_core::rt::SlotState;
 
 use crate::frame::EncodedBuffers;
@@ -22,6 +22,19 @@ pub fn resolve_brightness(b: &BrightnessRt, slots: &[SlotState]) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Live extraction amount of a segment (`/outputs/{controllerId}/white_amount`), if the plan
+/// attached one; non-finite values read as 0, the result is clamped to `[0, 1]`.
+#[inline]
+#[must_use]
+pub fn resolve_white(b: &BrightnessRt, slots: &[SlotState]) -> Option<f32> {
+    let v = slots.get(b.white?.index())?.resolved[0];
+    Some(if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    })
 }
 
 /// Encodes the master frame into `out` for `plan`. Brightness per segment is
@@ -45,10 +58,13 @@ pub fn run_color_pass(
         let Some(prog) = plan.color_programs.get(usize::from(seg.color)) else {
             continue;
         };
-        let brightness = plan
-            .brightness
-            .get(usize::from(seg.bright))
-            .map_or(1.0, |b| resolve_brightness(b, slots));
+        let live = plan.brightness.get(usize::from(seg.bright)).map_or(
+            SegmentLive::brightness(1.0),
+            |b| SegmentLive {
+                brightness: resolve_brightness(b, slots),
+                white_amount: resolve_white(b, slots),
+            },
+        );
         let stride = usize::from(seg.dst_stride);
         let start = seg.dst as usize;
         let len = (seg.count as usize)
@@ -61,13 +77,13 @@ pub fn run_color_pass(
         else {
             continue;
         };
-        encode_segment(
+        encode_segment_live(
             prog,
             planes,
             seg.pix_start,
             seg.pix_step,
             seg.count,
-            brightness,
+            live,
             dst,
             stride,
         );

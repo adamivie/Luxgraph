@@ -11,6 +11,8 @@
 //! | [`arena`] | [`TransientArena`] (show-level pooled resources from `RenderPlan::transient`) |
 //! | [`encoder`] | [`FrameEncoder`]: the one `CommandEncoder` per tick shared by graphs and mixer |
 //! | [`executor`] | [`GpuGraphRuntime`]: runs a `lux_graph::RenderPlan` on the GPU |
+//! | [`stage`] | [`StageGpu`]: M1e stage buffers (bind group 1) resident on the device, full / geometry-only uploads through the belt |
+//! | [`remap`] | [`StateGather`]: swap-time gather of GPU per-pixel state through the M1e `PixelRemap` |
 //! | [`rt`] | [`rt::DriverScope`]: RT accounting of calls into wgpu (allocation measurement) |
 //! | [`testenv`] | [`testenv::gpu_or_skip`]: adapter for tests or a LOUD skip |
 //!
@@ -24,8 +26,10 @@ pub mod executor;
 pub mod frame;
 pub mod pipeline;
 pub mod readback;
+pub mod remap;
 pub mod rt;
 pub mod scope;
+pub mod stage;
 pub mod testenv;
 pub mod upload;
 
@@ -39,5 +43,7 @@ pub use executor::{
 pub use frame::GpuFrame;
 pub use pipeline::{CompiledKernel, PipelineCache, PipelineKey};
 pub use readback::ReadbackRing;
+pub use remap::StateGather;
 pub use scope::GpuValidationError;
+pub use stage::{StageBuffers, StageGpu, StageGpuStats};
 pub use upload::{UploadBelt, UploadStats};

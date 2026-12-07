@@ -9,9 +9,12 @@ pub mod graph;
 pub(crate) mod invariants;
 pub mod list;
 pub mod mixer;
+mod patch_m1e;
 pub mod project;
 pub mod set;
 pub mod stage;
+mod stage_m1e;
+mod stage_org;
 pub(crate) mod util;
 
 use lux_model::Document;

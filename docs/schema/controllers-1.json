@@ -66,6 +66,17 @@
         "transport": {
           "description": "Endpoint.",
           "$ref": "#/$defs/Transport"
+        },
+        "vendor": {
+          "description": "Controller model (09 C.4, M1e) for the capability guardrails S0808/S0809.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControllerModelRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -73,6 +84,24 @@
         "name",
         "transport",
         "output"
+      ]
+    },
+    "ControllerModelRef": {
+      "description": "Reference into the controller-model database (`lux_output::controller_db`, 09 C.4).\n\nUnknown vendor/model pairs resolve to the generic capabilities (no split-pixel reassembly,\nno port limit), so an old or hand-edited file never blocks a compile.",
+      "type": "object",
+      "properties": {
+        "model": {
+          "description": "Model slug (`f16v4`, `k32a-b`, …).",
+          "type": "string"
+        },
+        "vendor": {
+          "description": "Vendor slug (`falcon`, `kulp`, `hinkspix`, `wled`, …).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "vendor",
+        "model"
       ]
     },
     "ControllerOutput": {
@@ -317,6 +346,10 @@
                   ],
                   "default": null
                 },
+                "start": {
+                  "description": "Start address (09 C.2, M1e). `Auto` keeps the M0 byte form.",
+                  "$ref": "#/$defs/StartAddress"
+                },
                 "string": {
                   "description": "String index in *wire* order (after the prop's `reverse`; string 0 is where the\ndata enters the prop).",
                   "type": "integer",
@@ -379,6 +412,53 @@
       "required": [
         "start",
         "end"
+      ]
+    },
+    "StartAddress": {
+      "description": "Where a port run's first channel lands (09 C.2).\n\n`Auto` runs are packed after the previous run on the port (honouring the controller's\n[`PortAlignment`](super::output::PortAlignment)) and never overlap a pinned run: the resolver\nskips any universe range claimed by a `Pin` (property-tested \"auto never overlaps\").",
+      "oneOf": [
+        {
+          "description": "Resolved by the output-plan compiler.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "auto"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Pinned by the user.",
+          "type": "object",
+          "properties": {
+            "channel": {
+              "description": "1-based channel (1..=512).",
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "pin"
+            },
+            "universe": {
+              "description": "Universe (protocol numbering: Art-Net 0-based 15-bit, sACN 1..=63999).",
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "universe",
+            "channel"
+          ]
+        }
       ]
     },
     "Tag": {

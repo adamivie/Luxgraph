@@ -10,7 +10,9 @@
 //! | `stage/stage.json` | settings, `emitter_order`, `controller_order` | always |
 //! | `stage/props.json` | props in emitter order, then remaining props by id | always |
 //! | `stage/controllers.json` | controllers in `controller_order`, then the rest by id | always |
-//! | `stage/groups.json` | saved selections by id | when non-empty |
+//! | `stage/groups.json` | saved selections, groups, subprops, assemblies by id | when non-empty |
+//! | `stage/canvases.json` | `canvas_order`, canvases by id (M1e) | when non-empty |
+//! | `stage/scenery.json` | scenery objects and named views by id (M1e) | when non-empty |
 //! | `stage/color_profiles.json` | colour profiles by id | when non-empty |
 //! | `stage/power.json` | power model | when not the default |
 //! | `content/graphs/<id>.json` | one graph per file | per graph |
@@ -35,13 +37,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use lux_core::Diagnostic;
+use lux_core::id::CanvasId;
 use lux_core::id::{AssetId, ColorProfileId, ControllerId, GraphId, Id, IdMap, PropId};
 use lux_core::time::DocRev;
 use lux_model::doc::asset::AssetRef;
+use lux_model::doc::canvas::Canvas;
 use lux_model::doc::graph::Graph;
 use lux_model::doc::mixer::MixerDoc;
 use lux_model::doc::output::{ColorProfile, PowerModel};
 use lux_model::doc::stage::{Controller, EmitterId, NamedSelection, Prop, Stage};
+use lux_model::doc::stage_org::{Assembly, Group, Scenery, SubProp, View};
 use lux_model::files::{ControllersFile, PropsFile, StageFile};
 use lux_model::{Document, ProjectMeta, SchemaTag};
 use serde::de::DeserializeOwned;
@@ -52,7 +57,7 @@ use crate::layout::{self, kind};
 use crate::migrate::{ProjectTree, derive_id};
 use crate::store::LoadError;
 
-/// `stage/groups.json` (03 §19): saved selections. Groups, subprops and tags join in M1e.
+/// `stage/groups.json` (03 §19): saved selections; groups, subprops and assemblies (M1e).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GroupsFile {
     /// `"luxgraph/groups@1.0.0"`.
@@ -60,6 +65,41 @@ pub struct GroupsFile {
     /// Saved selections, by id.
     #[serde(default)]
     pub selections: Vec<NamedSelection>,
+    /// Groups, by id (M1e).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
+    /// Subprops, by id (M1e).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subprops: Vec<SubProp>,
+    /// Assemblies, by id (M1e).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assemblies: Vec<Assembly>,
+}
+
+/// `stage/canvases.json` (03 §10, §19; M1e).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CanvasesFile {
+    /// `"luxgraph/canvases@1.0.0"`.
+    pub schema: SchemaTag,
+    /// Slot order (GPU texture-array slot = position).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canvas_order: Vec<CanvasId>,
+    /// Canvases, by id.
+    #[serde(default)]
+    pub canvases: Vec<Canvas>,
+}
+
+/// `stage/scenery.json` (03 §6.5, §6.6; M1e): preview-only scenery and named views.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SceneryFile {
+    /// `"luxgraph/scenery@1.0.0"`.
+    pub schema: SchemaTag,
+    /// Scenery objects, by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenery: Vec<Scenery>,
+    /// Named views, by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<View>,
 }
 
 /// `stage/color_profiles.json` (04 schema).
@@ -174,10 +214,45 @@ pub fn encode_document(doc: &Document, app_version: &str) -> Result<FileSet, Enc
         to_canonical_bytes(&controllers_file),
     )?;
 
-    if !stage.selections.is_empty() {
+    if !stage.canvases.is_empty() || !stage.canvas_order.is_empty() {
+        let f = CanvasesFile {
+            schema: layout::tag(kind::CANVASES),
+            canvas_order: stage.canvas_order.iter().copied().collect(),
+            canvases: stage.canvases.values().cloned().collect(),
+        };
+        put(
+            &mut files,
+            &mut kinds,
+            layout::CANVASES_JSON.into(),
+            &f.schema,
+            to_canonical_bytes(&f),
+        )?;
+    }
+    if !stage.scenery.is_empty() || !stage.views.is_empty() {
+        let f = SceneryFile {
+            schema: layout::tag(kind::SCENERY),
+            scenery: stage.scenery.values().cloned().collect(),
+            views: stage.views.values().cloned().collect(),
+        };
+        put(
+            &mut files,
+            &mut kinds,
+            layout::SCENERY_JSON.into(),
+            &f.schema,
+            to_canonical_bytes(&f),
+        )?;
+    }
+    if !stage.selections.is_empty()
+        || !stage.groups.is_empty()
+        || !stage.subprops.is_empty()
+        || !stage.assemblies.is_empty()
+    {
         let f = GroupsFile {
             schema: layout::tag(kind::GROUPS),
             selections: stage.selections.values().cloned().collect(),
+            groups: stage.groups.values().cloned().collect(),
+            subprops: stage.subprops.values().cloned().collect(),
+            assemblies: stage.assemblies.values().cloned().collect(),
         };
         put(
             &mut files,
@@ -395,6 +470,9 @@ pub fn decode_document(tree: &ProjectTree) -> Result<Decoded, LoadError> {
     let controllers_file: Option<ControllersFile> =
         cx.essential(layout::CONTROLLERS_JSON, kind::CONTROLLERS)?;
     let groups_file: Option<GroupsFile> = cx.essential(layout::GROUPS_JSON, kind::GROUPS)?;
+    let canvases_file: Option<CanvasesFile> =
+        cx.essential(layout::CANVASES_JSON, kind::CANVASES)?;
+    let scenery_file: Option<SceneryFile> = cx.essential(layout::SCENERY_JSON, kind::SCENERY)?;
     let profiles_file: Option<ColorProfilesFile> =
         cx.essential(layout::COLOR_PROFILES_JSON, kind::COLOR_PROFILES)?;
     let power_file: Option<PowerFile> = cx.essential(layout::POWER_JSON, kind::POWER)?;
@@ -404,12 +482,78 @@ pub fn decode_document(tree: &ProjectTree) -> Result<Decoded, LoadError> {
     let index: Option<AssetIndexFile> = cx.essential(layout::ASSET_INDEX, kind::ASSETS)?;
 
     let mut stage = cx.assemble_stage(stage_file, props_file, controllers_file);
+    let (selections, groups, subprops, assemblies) = groups_file
+        .map(|f| (f.selections, f.groups, f.subprops, f.assemblies))
+        .unwrap_or_default();
     stage.selections = cx.collect_by_id(
-        groups_file.map(|f| f.selections).unwrap_or_default(),
+        selections,
         |s: &NamedSelection| s.id,
         |s, id| s.id = id,
         layout::GROUPS_JSON,
         "selection",
+    );
+    stage.groups = cx.collect_by_id(
+        groups,
+        |g: &Group| g.id,
+        |g, id| g.id = id,
+        layout::GROUPS_JSON,
+        "group",
+    );
+    stage.subprops = cx.collect_by_id(
+        subprops,
+        |s: &SubProp| s.id,
+        |s, id| s.id = id,
+        layout::GROUPS_JSON,
+        "subprop",
+    );
+    stage.assemblies = cx.collect_by_id(
+        assemblies,
+        |a: &Assembly| a.id,
+        |a, id| a.id = id,
+        layout::GROUPS_JSON,
+        "assembly",
+    );
+    let (canvas_order, canvases) = canvases_file
+        .map(|f| (f.canvas_order, f.canvases))
+        .unwrap_or_default();
+    stage.canvases = cx.collect_by_id(
+        canvases,
+        |c: &Canvas| c.id,
+        |c, id| c.id = id,
+        layout::CANVASES_JSON,
+        "canvas",
+    );
+    // Dangling slot-order entries are dropped (E0806), duplicates keep the first.
+    let mut seen = HashSet::new();
+    for c in canvas_order {
+        if stage.canvases.contains_key(&c) && seen.insert(c) {
+            stage.canvas_order.push_back(c);
+        } else {
+            cx.diags.push(
+                Diagnostic::warning(
+                    "E0806",
+                    format!("canvas_order names missing or repeated canvas {c}; dropped"),
+                )
+                .with_target(layout::CANVASES_JSON),
+            );
+        }
+    }
+    let (scenery, views) = scenery_file
+        .map(|f| (f.scenery, f.views))
+        .unwrap_or_default();
+    stage.scenery = cx.collect_by_id(
+        scenery,
+        |s: &Scenery| s.id,
+        |s, id| s.id = id,
+        layout::SCENERY_JSON,
+        "scenery",
+    );
+    stage.views = cx.collect_by_id(
+        views,
+        |v: &View| v.id,
+        |v, id| v.id = id,
+        layout::SCENERY_JSON,
+        "view",
     );
     stage.color_profiles =
         cx.collect_profiles(profiles_file.map(|f| f.profiles).unwrap_or_default());

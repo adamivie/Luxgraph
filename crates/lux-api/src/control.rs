@@ -243,6 +243,14 @@ pub enum RequestBody {
     },
     /// `project.*`.
     Project(ProjectRequest),
+    /// `output.test_pattern` (07 R10): Render overlay on the covered pixels.
+    TestPattern(crate::patch::TestPatternParams),
+    /// `output.identify` (07 R10): emergency identify (Output) or prop identify (Render).
+    Identify(crate::patch::IdentifyParams),
+    /// `patch.lookup` / `patch.find` / `patch.summary` / `patch.guardrails` (09 C.3, R18).
+    Patch(crate::patch::PatchRequest),
+    /// `patch.fix` (09 C.5): apply a guardrail's one-click fix as one undoable batch.
+    PatchFix(crate::patch::PatchFixParams),
     /// `stream.open` (`pixels`, `node_tap`, …; `values` streams are served by the API):
     /// the API allocates `stream_id` (unique per connection, stable across a resume) and the
     /// engine's Preview thread feeds encoded frames for it into `sink`.

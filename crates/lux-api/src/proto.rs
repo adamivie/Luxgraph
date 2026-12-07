@@ -264,6 +264,9 @@ pub struct EngineStatus {
     pub compiling: bool,
     /// Render rate, Hz.
     pub render_hz: f32,
+    /// Active test-pattern / identify overlays (04 §10.8.1; absent when none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<crate::patch::ActiveOverlay>,
 }
 
 /// `GET /api/v1/health` (01 §11).

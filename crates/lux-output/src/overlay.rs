@@ -34,8 +34,10 @@ pub const MAX_IDENTIFY: usize = 16;
 /// payload). Longer bodies are sent as black while an overlay is active (safe side).
 pub const FX_SCRATCH_BYTES: usize = 1472;
 
-/// Default brightness of identify patterns (`SafetyCaps.identify_max`, 04 §6).
-pub const DEFAULT_IDENTIFY_MAX: f32 = 0.25;
+/// Default brightness of identify patterns (`SafetyCaps.identify_max`, 04 §6): 1.0, full
+/// brightness (the user does not want brightness caps; the setting stays adjustable in
+/// `[0, 1]`). Same constant as the document default.
+pub const DEFAULT_IDENTIFY_MAX: f32 = lux_model::doc::output::DEFAULT_IDENTIFY_MAX;
 
 /// Identify blink rate (on/off cycles per second).
 pub const IDENTIFY_BLINK_HZ: u64 = 2;
@@ -374,8 +376,9 @@ impl IdentifyTable {
     }
 }
 
-/// Byte range (relative to the device payload) covered by physical port `port` of `d`: from
-/// its node 0 to the next port's node 0 (or the end of the payload). `None` if the port is
+/// Byte range (relative to the device payload) covered by physical port `port` of `d`: the
+/// compiled hull `PortPlan::bytes` when the port has bytes, else from its node 0 to the next
+/// port's node 0 (or the end of the payload). `None` if the port is
 /// unknown or its origin cannot be placed in the payload.
 #[must_use]
 pub fn port_byte_range(d: &DevicePlan, port: u16) -> Option<Range<u32>> {
@@ -391,6 +394,10 @@ pub fn port_byte_range(d: &DevicePlan, port: u16) -> Option<Range<u32>> {
     };
     let len = d.payload.end.saturating_sub(d.payload.start);
     let pp = d.ports.iter().find(|p| p.index == port)?;
+    if pp.bytes.start < pp.bytes.end {
+        // The compiled hull follows pins and split (09 C.2).
+        return Some(pp.bytes.start.min(len)..pp.bytes.end.min(len));
+    }
     let start = start_of(&pp.origin)?.min(len);
     let end = d
         .ports

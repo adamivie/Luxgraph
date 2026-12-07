@@ -14,7 +14,7 @@
 use std::collections::BTreeSet;
 
 use bitflags::bitflags;
-use lux_core::id::{ControllerId, GraphId, PropId, TrackId};
+use lux_core::id::{CanvasId, ControllerId, GraphId, PropId, TrackId};
 
 use crate::doc::stage::EmitterId;
 use crate::path::ParamPath;
@@ -72,19 +72,22 @@ pub struct StageDirtyDetail {
     pub topology: bool,
     /// Group/tag/selection membership changed.
     pub membership: bool,
+    /// Canvases whose definition changed (M1e; 03 §10). Geometry edits re-project every
+    /// canvas without listing it here.
+    pub canvases: BTreeSet<CanvasId>,
 }
 
 impl StageDirtyDetail {
     /// True if nothing stage-related is dirty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.geometry.is_empty() && !self.topology && !self.membership
+        self.geometry.is_empty() && !self.topology && !self.membership && self.canvases.is_empty()
     }
 
     /// True if only positions changed (the geometry fast path applies).
     #[must_use]
     pub fn is_geometry_only(&self) -> bool {
-        !self.geometry.is_empty() && !self.topology && !self.membership
+        !self.geometry.is_empty() && !self.topology && !self.membership && self.canvases.is_empty()
     }
 
     /// Union with `other`.
@@ -92,6 +95,7 @@ impl StageDirtyDetail {
         self.geometry.extend(other.geometry.iter().copied());
         self.topology |= other.topology;
         self.membership |= other.membership;
+        self.canvases.extend(other.canvases.iter().copied());
     }
 }
 

@@ -40,23 +40,23 @@ impl CommandHandler for StageHandler {
     }
 }
 
-fn stage() -> DocPath {
+pub(super) fn stage() -> DocPath {
     DocPath::root().key("stage")
 }
-fn prop_path(id: PropId) -> DocPath {
+pub(super) fn prop_path(id: PropId) -> DocPath {
     stage().key("props").key(id.to_string())
 }
 fn controller_path(id: ControllerId) -> DocPath {
     stage().key("controllers").key(id.to_string())
 }
-fn emitter_order() -> DocPath {
+pub(super) fn emitter_order() -> DocPath {
     stage().key("emitter_order")
 }
 fn controller_order() -> DocPath {
     stage().key("controller_order")
 }
 
-fn dangling<T>(id: lux_core::Id<T>) -> ValidationReason {
+pub(super) fn dangling<T>(id: lux_core::Id<T>) -> ValidationReason {
     ValidationReason::DanglingId { id: id.cast() }
 }
 
@@ -134,28 +134,20 @@ fn validate_run(doc: &Document, run: &PortRun, path: &DocPath) -> Result<(), Val
     }
 }
 
-/// Replace every reference to `prop` in a selection expression by `None`; returns whether
-/// anything changed.
+/// Replace every reference to `prop` in a selection expression (the emitter, its strands,
+/// slices and subprops) by `None`; returns whether anything changed.
 fn strip_prop(e: &mut SelectionExpr, prop: PropId) -> bool {
-    match e {
-        SelectionExpr::Emitter(EmitterId::Prop(p)) if *p == prop => {
-            *e = SelectionExpr::None;
-            true
-        }
-        SelectionExpr::Not(x) => strip_prop(x, prop),
-        SelectionExpr::And(v) | SelectionExpr::Or(v) => {
-            let mut any = false;
-            for x in v {
-                any |= strip_prop(x, prop);
-            }
-            any
-        }
+    let me = EmitterId::Prop(prop);
+    super::stage_org::strip_atoms(e, &|x| match x {
+        SelectionExpr::Emitter(id) | SelectionExpr::Strand(id, _) => *id == me,
+        SelectionExpr::Slice(s) => s.emitter == me,
+        SelectionExpr::SubProp(p, _) => *p == prop,
         _ => false,
-    }
+    })
 }
 
 /// Decode an entity payload with the "requested ⊆ stored" check.
-fn decode_entity<T: serde::Serialize + serde::de::DeserializeOwned>(
+pub(super) fn decode_entity<T: serde::Serialize + serde::de::DeserializeOwned>(
     v: Value,
     path: &DocPath,
 ) -> Result<(T, Value), ValidationReason> {
@@ -172,7 +164,11 @@ fn decode_entity<T: serde::Serialize + serde::de::DeserializeOwned>(
 
 /// Inverse commands that restore extra occurrences of an id in an order list (the first
 /// occurrence is restored by the entity's `Add*` command).
-fn reinsert_extra(list: &DocPath, pos: &[usize], item: &Value) -> SmallVec<[Command; 1]> {
+pub(super) fn reinsert_extra(
+    list: &DocPath,
+    pos: &[usize],
+    item: &Value,
+) -> SmallVec<[Command; 1]> {
     pos.iter()
         .skip(1)
         .map(|p| {
@@ -185,7 +181,7 @@ fn reinsert_extra(list: &DocPath, pos: &[usize], item: &Value) -> SmallVec<[Comm
         .collect()
 }
 
-fn remove_positions<T: Clone>(
+pub(super) fn remove_positions<T: Clone>(
     v: &mut imbl::Vector<T>,
     pos: &[usize],
     list: &DocPath,
@@ -201,7 +197,7 @@ fn remove_positions<T: Clone>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn apply_stage(
+pub(super) fn apply_stage(
     doc: &mut Document,
     cmd: &StageCommand,
     cx: &mut ApplyCx<'_>,
@@ -309,6 +305,12 @@ fn apply_stage(
             );
             doc.stage.props.remove(id);
             changes.push(Change::Remove { path });
+            // M1e: subprops of the prop, group members and canvas members naming it.
+            let org = super::stage_org::detach_prop(doc, *id, &mut changes)?;
+            if org.touched_membership {
+                dirty.stage.membership = true;
+            }
+            dirty.stage.canvases.extend(org.canvases.iter().copied());
             let item = view::to_json(&emitter, &emitter_order())?;
             let mut inverse: SmallVec<[Command; 1]> =
                 smallvec![Command::Stage(StageCommand::AddProp {
@@ -316,8 +318,10 @@ fn apply_stage(
                     index: pos.first().map(|p| idx(*p)),
                 })];
             inverse.extend(reinsert_extra(&emitter_order(), &pos, &item));
+            inverse.extend(org.readd);
             inverse.extend(port_restores);
             inverse.extend(sel_restores);
+            inverse.extend(org.restores);
             a.inverse = inverse;
             a.changes = changes;
             a.dirty = dirty;
@@ -577,6 +581,7 @@ fn apply_stage(
             a.dirty = schema::controller_dirt(*id);
             a.touched.push(any(*id));
         }
+        other => return super::stage_m1e::apply(doc, other, cx),
     }
     Ok(a)
 }

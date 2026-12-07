@@ -8,17 +8,35 @@
 //! | 0 | 2 | `domain_idx: array<u32>` (selection → pixel index) |
 //! | 0 | 3 | `derived: array<f32>` (derived uniforms written by `prepare`) |
 //! | 0 | 4 | `ctl: array<vec4<f32>>` (control inputs by kernel port) |
-//! | 1 | 0 | `px_pos: array<vec4<f32>>` (x, y, z, rand) |
-//! | 1 | 1 | `px_norm: array<vec4<f32>>` (normalised x, y, z, pixel u) |
+//! | 0 | 5 | `canvas_params: array<CanvasParams, N>` uniform (only kernels that project through a canvas, [`super::canvas`]) |
+//! | 1 | 0 | `stage: StageHeader` uniform (counts, versions, bounds, `inv_extent`) |
+//! | 1 | 1 | `px_pos: array<vec4<f32>>` (x, y, z, rand) |
 //! | 1 | 2 | `px_topo: array<vec4<u32>>` (prop, prop-local index, strand, strand index) |
-//! | 1 | 3 | `px_lens: array<vec4<f32>>` (prop len, prop u, strand len, strand u) |
+//! | 1 | 3–5 | `stage_emitters`, `stage_strands`, `stage_strand_list` |
+//! | 1 | 6 | `px_lens: array<vec4<f32>>` (prop len, prop u, strand len, strand u) |
+//! | 1 | 7 | `px_u: array<f32>` (pixel u) |
 //! | 2 | 0.. | per-kernel I/O ([`IoBinding`], each frame = 2 bindings rgbw + α) |
+//!
+//! Group 1 is the M1e StageGpu bind group (`lux_stage::gpu`, layout version
+//! [`STAGE_LAYOUT_VERSION`]); its binding numbers are [`StageBufferKind::binding`]. A kernel
+//! declares only the group-1 bindings its pixel attributes read, and the normalised position
+//! is computed in the kernel (`lx_norm(px_pos, stage.bounds_min, stage.inv_extent)`), so a
+//! geometry-only stage edit (header, positions, emitter ranges) reaches every kernel without
+//! a recompile.
 //!
 //! Deviation (M1d V12): `Params` is a read-only storage `array<f32>` rather than a uniform
 //! struct, so the instance param block binds without re-layout to 16-byte strides.
 //!
 //! Frames are stored as `rgbw: array<vec2<u32>>` (two `pack2x16float` words per pixel) plus
 //! `alpha: array<f32>`.
+
+pub use lux_stage::gpu::StageBufferKind;
+
+/// StageGpu layout version the generated kernels are written against (emitted as the WGSL
+/// constant `STAGE_LAYOUT_VERSION`).
+pub const STAGE_LAYOUT_VERSION: u32 = lux_stage::gpu::STAGE_GPU_LAYOUT_VERSION;
+/// Group 0 binding of the canvas parameter array (uniform).
+pub const CANVAS_PARAMS_BINDING: u32 = 5;
 
 /// Group of the uniforms.
 pub const GROUP_UNIFORMS: u32 = 0;
