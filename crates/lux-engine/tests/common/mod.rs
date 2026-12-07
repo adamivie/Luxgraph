@@ -110,6 +110,8 @@ pub(crate) fn demo_project(dir: &Path, ports: Ports) -> PathBuf {
     p
 }
 
+pub(crate) mod ws;
+
 /// Ids of the golden project.
 pub(crate) mod ids {
     /// Line prop.

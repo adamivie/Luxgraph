@@ -189,3 +189,54 @@ fn guard_counts_allocations_in_sections() {
     drop(v);
     assert!(n > 0, "the allocation guard did not see an allocation");
 }
+
+/// The serving engine at steady state with the API thread connected: a client holds a
+/// `pixels` stream open (Render writes the preview bus every frame) and drives live values
+/// (`live.set` → C3), the readback is republished, autosave and the journal run. Render and
+/// Output must still not allocate.
+#[test]
+fn serving_engine_with_api_client_and_pixels_stream_is_allocation_free() {
+    use common::ws::{Client, Served, backend_options};
+    let cap = Capture::start();
+    let home = TempDir::new("za-serve");
+    let project = golden_project(home.path(), cap.ports, true);
+    let mut opts = backend_options(&project, home.path());
+    opts.engine.arm = true;
+    opts.engine.play = true;
+    opts.engine.threads = 2;
+    let served = Served::start(opts);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut c = Client::connect(served.addr, &served.token).await;
+        c.ok("sub.add", serde_json::json!({"topic": "doc.patch"}))
+            .await;
+        c.ok(
+            "stream.open",
+            serde_json::json!({"kind": "pixels", "rate_hz": 60, "params": {"format": "rgb8"}}),
+        )
+        .await;
+        let first = c.pixels().await;
+        assert_eq!(first.rgb.len(), 18);
+        for i in 0..60 {
+            let v = f64::from(i % 10) / 10.0;
+            c.ok(
+                "live.set",
+                serde_json::json!({"path": "/master/intensity", "value": v}),
+            )
+            .await;
+            let p = c.pixels().await;
+            assert_eq!(p.epoch, first.epoch, "steady state: no recompile");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let report = served.stop();
+    drop(cap);
+    assert!(report.totals.frames > 20, "{report:?}");
+    assert!(report.output.packets > 0, "{report:?}");
+    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
+    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+}

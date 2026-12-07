@@ -75,7 +75,8 @@ pub trait ControlHost: Send {
         req: ProjectRequest,
         processor: &mut CommandProcessor,
     ) -> Result<ProjectStart, LuxError> {
-        self.project(req, processor).map(ProjectStart::Done)
+        self.project(req, processor)
+            .map(|done| ProjectStart::Done(Box::new(done)))
     }
 
     /// Finished deferred `project.*` requests, by the token [`ControlHost::project_start`]
@@ -161,7 +162,7 @@ pub struct ProjectDone {
 #[derive(Debug)]
 pub enum ProjectStart {
     /// Finished now.
-    Done(ProjectDone),
+    Done(Box<ProjectDone>),
     /// Running elsewhere; [`ControlHost::project_poll`] reports this token when finished.
     Pending(u64),
 }
@@ -591,7 +592,7 @@ impl ControlService {
                 .map(ControlResponse::Json),
             RequestBody::Project(p) => {
                 match self.host.project_start(p.clone(), &mut self.processor) {
-                    Ok(ProjectStart::Done(done)) => Ok(self.project_done(done)),
+                    Ok(ProjectStart::Done(done)) => Ok(self.project_done(*done)),
                     Ok(ProjectStart::Pending(token)) => {
                         self.pending_projects.insert(token, req.reply);
                         return;

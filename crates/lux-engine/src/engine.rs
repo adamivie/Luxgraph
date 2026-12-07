@@ -50,8 +50,7 @@ use lux_ic::IcDb;
 use lux_model::Document;
 use lux_output::scheduler::{OutputCounters, OutputCountersSnapshot, PackageMirror};
 use lux_output::{
-    FrameOut, OutputCmd, OutputCmdReturn, OutputRtPackage, OutputScheduler,
-    frame_bus,
+    FrameOut, OutputCmd, OutputCmdReturn, OutputRtPackage, OutputScheduler, frame_bus,
 };
 use lux_render::pool::build_render_pool;
 
@@ -1472,9 +1471,9 @@ impl Engine {
     fn replay_live(&mut self, show: &Arc<CompiledShow>) {
         let restore = self.live.clone();
         for set in &restore.sets {
-            match resolve_set(&show, set) {
+            match resolve_set(show, set) {
                 Ok((slot, value)) => {
-                    let ev = set_event(&show, slot, value);
+                    let ev = set_event(show, slot, value);
                     let _ = self.events.push(ev);
                 }
                 Err(e) => tracing::warn!(path = %set.path, error = %e, "live value not restored"),

@@ -65,7 +65,10 @@ pub struct Served {
     server: Option<ApiServer>,
     link: Arc<EngineLink>,
     /// C5 receiver and outbound sender until the Control service takes them.
-    control: Option<(Receiver<ControlRequest>, tokio::sync::mpsc::Sender<Outbound>)>,
+    control: Option<(
+        Receiver<ControlRequest>,
+        tokio::sync::mpsc::Sender<Outbound>,
+    )>,
     runtime_dir: PathBuf,
     runtime_file: Option<PathBuf>,
     addr: SocketAddr,
@@ -173,7 +176,10 @@ impl Served {
     /// [`Served::poll`] does nothing.
     pub fn take_control(
         &mut self,
-    ) -> Option<(Receiver<ControlRequest>, tokio::sync::mpsc::Sender<Outbound>)> {
+    ) -> Option<(
+        Receiver<ControlRequest>,
+        tokio::sync::mpsc::Sender<Outbound>,
+    )> {
         self.control.take()
     }
 

@@ -4,7 +4,7 @@ A real-time LED, pixel-mapping and lighting workstation. It combines node-graph 
 
 Start with the spec: [`docs/spec/00-architecture.md`](docs/spec/00-architecture.md).
 
-## Quick start (M0)
+## Quick start
 
 ```sh
 cargo build --release -p lux-engine -p lux-recv
@@ -23,6 +23,20 @@ target/release/lux-engine run --project examples/first-light --arm --play
 target/release/lux-engine render-frames --project examples/first-light \
     --frames 100 --play --out /tmp/first-light-frames
 ```
+
+Serve the API (M1a): edit the show live from any WebSocket client or `ctl`.
+
+```sh
+# Serve on loopback; the owner token is in $XDG_RUNTIME_DIR/luxgraph/engine-7700.json
+target/release/lux-engine run --project examples/first-light --port 7700 --arm --play
+
+# In another terminal (ctl finds the engine and its token through the runtime file)
+target/release/lux-engine ctl sys.status
+target/release/lux-engine ctl live.set '{"path":"/master/intensity","value":0.5}'
+target/release/lux-engine ctl project.save
+```
+
+Edits are journaled; after a crash the next `run` recovers them.
 
 See [`docs/dev/RUNNING.md`](docs/dev/RUNNING.md) for every flag, the demo's contents, signals
 and telemetry, and [`docs/dev/M0-interfaces.md`](docs/dev/M0-interfaces.md) for the code layout.

@@ -1,7 +1,8 @@
 //! The Control thread entry points of the CLI: `run`, `render-frames`, `validate`, `check`,
 //! `ctl`, `doctor`, `token` and `project {check|fmt}`.
 //!
-//! `run` takes the project lock, consults the boot journal (crash loop → safe mode, 01 §16.5),
+//! `run` takes the project lock (through the project service when serving, see
+//! [`crate::backend`]), consults the boot journal (crash loop → safe mode, 01 §16.5),
 //! loads the project, runs the synchronous full compile, publishes the first epoch, resolves
 //! `--set` values to `ControlEvent::SetSlot { source: SourceTag::Script }`, optionally serves
 //! the API (runtime discovery file, `--sidecar`), drops retired parts after the epoch ack and
@@ -17,6 +18,7 @@ use lux_api::SafeModeReason;
 use lux_core::SystemClock;
 use lux_persist::{LockOutcome, ProjectLock};
 
+use crate::backend::{Backend, BackendOptions};
 use crate::cli::{
     CheckArgs, CommonArgs, CtlArgs, DoctorArgs, ProjectAction, ProjectArgs, RenderFramesArgs,
     RunArgs, StallPolicyArg, TokenAction, TokenArgs, ValidateArgs,
@@ -25,7 +27,7 @@ use crate::engine::{Engine, EngineOptions, Prepared, log_diagnostics, prepare, w
 use crate::offline::Offline;
 use crate::params::list_params;
 use crate::preview;
-use crate::serve::{ServeOptions, Served};
+use crate::serve::ServeOptions;
 use crate::tokens::{TokenStore, default_tokens_path};
 use crate::watchdog::{
     BootGuard, CRASH_SIGNATURE, StallPolicy, boot_journal_path, state_dir, unix_ms_now,
@@ -79,14 +81,24 @@ fn summarize(prepared: &Prepared) {
 /// [`EngineError`] on fatal startup problems ([`EngineError::exit_code`] maps them to the
 /// documented exit codes), or when the engine keeps failing.
 pub fn run(args: &RunArgs) -> Result<(), EngineError> {
-    let mut lock = acquire_lock(&args.common.project, args.force_unlock)?;
+    // The serving engine takes the lock through the persistence layer (it also owns
+    // autosave and recovery); the plain run path locks here.
+    let mut lock = if args.serves() {
+        None
+    } else {
+        acquire_lock(&args.common.project, args.force_unlock)?
+    };
     let journal = boot_journal_path(&state_dir());
     let warn = |m: String| tracing::warn!("{m}");
     let mut guard = BootGuard::begin(journal.clone(), unix_ms_now(), args.safe_mode, warn);
     let mut restarts = 0;
     loop {
         let safe_mode = guard.safe_mode.clone();
-        let result = run_once(args, safe_mode, &mut lock);
+        let result = if args.serves() {
+            run_served(args, safe_mode)
+        } else {
+            run_once(args, safe_mode, &mut lock)
+        };
         match result {
             Ok(()) => {
                 if let Err(e) = guard.finish(true, None) {
@@ -181,16 +193,72 @@ fn serve_options(args: &RunArgs) -> Option<ServeOptions> {
     Some(opts)
 }
 
-/// One engine lifetime.
+fn engine_options(args: &RunArgs, safe_mode: Option<SafeModeReason>) -> EngineOptions {
+    let mut opts = options(&args.common);
+    opts.arm = args.arm;
+    opts.safe_mode = safe_mode;
+    opts.watchdog.render_stall = stall_policy(args);
+    opts
+}
+
+/// One lifetime of the serving engine ([`Backend`]): project service (lock, autosave,
+/// journal, recovery), Compiler / Graveyard / Preview threads and the API.
+fn run_served(args: &RunArgs, safe_mode: Option<SafeModeReason>) -> Result<(), EngineError> {
+    let opts = engine_options(args, safe_mode);
+    let serve = serve_options(args).unwrap_or_else(|| ServeOptions::loopback(0));
+    let mut bopts = BackendOptions::new(opts, serve);
+    bopts.force_unlock = args.force_unlock;
+    let drainer = lux_core::rt::log::spawn_drainer(Duration::from_millis(20))
+        .map_err(|e| EngineError::io("spawning the rt-log drainer", e))?;
+    let mut backend = match Backend::start(&bopts) {
+        Ok(b) => b,
+        Err(e) => {
+            drainer.stop();
+            return Err(e);
+        }
+    };
+    if let (Some(path), Some(show)) = (&args.export_layout, backend.show()) {
+        write_layout(&show, path)?;
+        tracing::info!(path = %path.display(), "layout_json written");
+    }
+    let _signals = crate::signals::install(backend.stop_flag(), backend.overrides())
+        .map_err(|e| EngineError::io("installing signal handlers", e))?;
+    tracing::info!(
+        addr = ?backend.addr(),
+        "running; SIGINT/SIGTERM stops gracefully{}",
+        if cfg!(unix) {
+            ", SIGUSR1 toggles blackout"
+        } else {
+            ""
+        }
+    );
+    let duration = (args.duration > 0.0 && args.duration.is_finite())
+        .then(|| Duration::from_secs_f64(args.duration));
+    backend.run(duration);
+    tracing::info!("stopping");
+    let report = backend.shutdown();
+    lux_core::rt::log::drain_to_tracing();
+    drainer.stop();
+    let report = report?;
+    tracing::info!(
+        frames = report.totals.frames,
+        late = report.totals.late,
+        node_faults = report.totals.node_faults,
+        packets = report.output.packets,
+        errors = report.output.errors,
+        rt_violations = report.render_rt_violations + report.output_rt_violations,
+        "stopped"
+    );
+    Ok(())
+}
+
+/// One lifetime of the plain (non-serving) engine.
 fn run_once(
     args: &RunArgs,
     safe_mode: Option<SafeModeReason>,
     lock: &mut Option<ProjectLock>,
 ) -> Result<(), EngineError> {
-    let mut opts = options(&args.common);
-    opts.arm = args.arm;
-    opts.safe_mode = safe_mode;
-    opts.watchdog.render_stall = stall_policy(args);
+    let opts = engine_options(args, safe_mode);
     let prepared = prepare(&opts)?;
     log_diagnostics(prepared.diagnostics());
     summarize(&prepared);
@@ -206,17 +274,6 @@ fn run_once(
     let mut engine = Engine::start(prepared, &opts, clock)?;
     let _signals = crate::signals::install(engine.stop_flag(), Arc::clone(engine.overrides()))
         .map_err(|e| EngineError::io("installing signal handlers", e))?;
-    let mut served = match serve_options(args) {
-        Some(o) => match Served::start(&o, Arc::clone(engine.overrides())) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                let _ = engine.shutdown();
-                drainer.stop();
-                return Err(e);
-            }
-        },
-        None => None,
-    };
     if engine.wait_for_epoch(epoch, FIRST_EPOCH_TIMEOUT) {
         tracing::info!(
             armed = engine.overrides().armed(),
@@ -235,9 +292,6 @@ fn run_once(
         .then(|| Duration::from_secs_f64(args.duration));
     let mut last_beat = std::time::Instant::now();
     engine.run_until_stopped_with(duration, |_| {
-        if let Some(s) = served.as_mut() {
-            s.poll();
-        }
         if last_beat.elapsed() >= LOCK_HEARTBEAT {
             last_beat = std::time::Instant::now();
             if let Some(l) = lock.as_mut()
@@ -248,9 +302,6 @@ fn run_once(
         }
     });
     tracing::info!("stopping");
-    if let Some(s) = served.take() {
-        s.stop();
-    }
     let report = engine.shutdown();
     lux_core::rt::log::drain_to_tracing();
     drainer.stop();
