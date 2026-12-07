@@ -12,6 +12,7 @@
 //! | [`mem`] | `AlignedBuf<T>` (64-byte aligned, fixed-size heap buffers for SoA columns and arenas) | 03 §8.1 |
 //! | [`color`] | `LinColor` (linear RGBW + alpha) | 02 §3.1 |
 //! | [`diag`] | `Diagnostic`, `Severity` | 01 §21 |
+//! | [`process`] | process liveness by pid, host name (discovery files, project locks) | 01 §2.4, §11 |
 //!
 //! ## Real-time rules
 //! Types in [`rt`] are allocation-free after construction. Anything reachable from the Render or
@@ -23,6 +24,7 @@ pub mod color;
 pub mod diag;
 pub mod id;
 pub mod mem;
+pub mod process;
 pub mod rt;
 pub mod time;
 

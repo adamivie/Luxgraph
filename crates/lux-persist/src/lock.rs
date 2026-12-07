@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(read_holder(dir.path()).unwrap().pid, 1);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(unix, windows))]
     #[test]
     fn dead_pid_on_this_host_is_stale() {
         let now = fsutil::unix_ms(SystemTime::now());
