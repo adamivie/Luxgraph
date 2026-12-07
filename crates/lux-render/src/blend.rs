@@ -86,19 +86,35 @@ impl Frame {
 pub const PAR_BLEND_MIN: usize = 32_768;
 
 /// Composites `src` onto `dst` in place: `dst = blend(mode, dst, src · gain · opacity)`, with
-/// `gain` scaling colour (intensity) and `opacity` scaling colour and α (02 §5.5 formulas, golden
-/// values in its tests). Both views must have equal length (extra pixels of the longer view are
-/// left untouched). RT-safe, no allocation; splits work across the current rayon pool for large
-/// frames when called from one of its threads.
+/// `gain` scaling colour (intensity) and `opacity` scaling colour and α (05 §5.2). Both views
+/// must have equal length (extra pixels of the longer view are left untouched). RT-safe, no
+/// allocation; splits work across the current rayon pool for large frames when called from one
+/// of its threads.
 ///
-/// All modes are the W3C compositing separable forms in premultiplied linear light, with W
-/// treated as a fourth colour channel and α = `sa + da·(1 − sa)`:
-/// * Normal `C = s + d·(1 − sa)`;
-/// * Add `C = d + s`;
-/// * Multiply `C = s·d + s·(1 − da) + d·(1 − sa)`;
-/// * Screen `C = sa·da·B(S, D) + s·(1 − da) + d·(1 − sa)` on straight colours `S`, `D` with the
-///   HDR-safe split `B = S₁ + D₁ − S₁·D₁ + max(S − S₁, D − D₁)`, `X₁ = min(X, 1)`;
-/// * Max `C = max(s·da, d·sa) + s·(1 − da) + d·(1 − sa)`.
+/// Notation (05 §5.3): `s' = s·o·g` (colour), `s'a = sa·o` (α); `d`, `da` the destination;
+/// straight colours `S = s'/s'a`, `D = d/da` (0/0 := 0). W is a fourth colour channel. Unless
+/// stated otherwise α = `s'a + da·(1 − s'a)` and separable modes use the W3C premultiplied form
+/// `C = s'a·da·B(S, D) + s'·(1 − da) + d·(1 − s'a)`:
+///
+/// | Mode | Formula |
+/// |---|---|
+/// | Normal | `C = s' + d·(1 − s'a)` |
+/// | Add | `C = d + s'` |
+/// | Multiply | `B = S·D` |
+/// | Screen | `B = S + D − S·D` (HDR split) |
+/// | Max / Min | `B = max(S, D)` / `min(S, D)` |
+/// | Subtract | `C = max(d − s', 0)`, `A = da` |
+/// | Difference | `B = abs(S − D)` |
+/// | Overlay | `B = D ≤ ½ ? 2SD : 1 − 2(1 − S)(1 − D)` (HDR split) |
+/// | SoftLight | W3C soft light (HDR split) |
+/// | HardLight | Overlay with S and D swapped (HDR split) |
+/// | Exclusion | `B = S + D − 2SD` (HDR split) |
+/// | Mask / InverseMask / AlphaMask | `k = 1 − o + o·m`; `C = d·k`, `A = da·k` with `m = clamp(luma(s), 0, 1)`, `1 − m` or `sa` of the **pre-gain** source |
+/// | Htp | `C = max(d, s')`, `A = max(da, s'a)` |
+/// | Ltp | Normal where `s'a > 0`, else `d` unchanged |
+///
+/// HDR split (05 §5.4): `X₁ = min(X, 1)`, `B = B(S₁, D₁) + max(S − S₁, D − D₁)`. Straight
+/// colours use `x / max(a, 1e-6)` (05 §5.7). `luma = 0.2126 R + 0.7152 G + 0.0722 B + W`.
 pub fn blend(mode: BlendMode, dst: &mut FrameMut<'_>, src: FrameRef<'_>, opacity: f32, gain: f32) {
     let o = if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
@@ -200,44 +216,199 @@ fn blend_split(mode: BlendMode, d: Planes<'_>, s: FrameRef<'_>, o: f32, g: f32, 
     }
 }
 
+/// Luma weights `(R, G, B, W)` of [`luma`] (05 §5.3, `k_w = 1`).
+pub const LUMA: [f32; 4] = [0.2126, 0.7152, 0.0722, 1.0];
+
+/// Relative luminance of a premultiplied RGBW colour (05 §5.3; W counts as calibrated white).
+#[inline(always)]
+#[must_use]
+pub fn luma(r: f32, g: f32, b: f32, w: f32) -> f32 {
+    LUMA[0] * r + LUMA[1] * g + LUMA[2] * b + LUMA[3] * w
+}
+
 #[inline(always)]
 fn straight(c: f32, a: f32) -> f32 {
     c / a.max(1.0e-6)
 }
 
+/// `B(S₁, D₁) + max(S − S₁, D − D₁)` (05 §5.4).
 #[inline(always)]
-fn screen_b(s: f32, d: f32) -> f32 {
+fn hdr_split(s: f32, d: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
     let (s1, d1) = (s.min(1.0), d.min(1.0));
-    s1 + d1 - s1 * d1 + (s - s1).max(d - d1)
+    f(s1, d1) + (s - s1).max(d - d1)
 }
 
-/// Per-channel kernel of one mode: `(s, d, sa, da) → C`.
 #[inline(always)]
-fn mode_fn(mode: BlendMode) -> fn(f32, f32, f32, f32) -> f32 {
+fn b_screen(s: f32, d: f32) -> f32 {
+    s + d - s * d
+}
+
+#[inline(always)]
+fn b_hard_light(s: f32, d: f32) -> f32 {
+    if s <= 0.5 {
+        2.0 * s * d
+    } else {
+        1.0 - 2.0 * (1.0 - s) * (1.0 - d)
+    }
+}
+
+#[inline(always)]
+fn b_soft_light(s: f32, d: f32) -> f32 {
+    if s <= 0.5 {
+        d - (1.0 - 2.0 * s) * d * (1.0 - d)
+    } else {
+        let e = if d <= 0.25 {
+            ((16.0 * d - 12.0) * d + 4.0) * d
+        } else {
+            d.sqrt()
+        };
+        d + (2.0 * s - 1.0) * (e - d)
+    }
+}
+
+/// `B(S, D)` of a separable mode on straight colours (`None` for the modes with a direct
+/// premultiplied formula).
+#[inline(always)]
+fn separable(mode: BlendMode) -> Option<fn(f32, f32) -> f32> {
+    Some(match mode {
+        BlendMode::Multiply => |s, d| s * d,
+        BlendMode::Screen => |s, d| hdr_split(s, d, b_screen),
+        BlendMode::Max => f32::max,
+        BlendMode::Min => f32::min,
+        BlendMode::Difference => |s, d| (s - d).abs(),
+        BlendMode::Overlay => |s, d| hdr_split(s, d, |s, d| b_hard_light(d, s)),
+        BlendMode::SoftLight => |s, d| hdr_split(s, d, b_soft_light),
+        BlendMode::HardLight => |s, d| hdr_split(s, d, b_hard_light),
+        BlendMode::Exclusion => |s, d| hdr_split(s, d, |s, d| s + d - 2.0 * s * d),
+        _ => return None,
+    })
+}
+
+/// Blends one premultiplied RGBW + α pixel (the scalar reference of [`blend`], 05 §5.3).
+///
+/// `d` is the destination, `s` the **pre-gain** source; `o` and `g` are opacity and colour
+/// gain (already sanitized: `o ∈ [0, 1]`, `g ≥ 0`). Returns the new destination pixel.
+#[inline]
+#[must_use]
+pub fn blend_pixel(mode: BlendMode, d: [f32; 5], s: [f32; 5], o: f32, g: f32) -> [f32; 5] {
+    let k = o * g;
+    let sa = s[4] * o;
+    let da = d[4];
+    let sc = [s[0] * k, s[1] * k, s[2] * k, s[3] * k];
+    let union = sa + da * (1.0 - sa);
+    let mut out = [0.0; 5];
     match mode {
-        BlendMode::Add => |s, d, _, _| d + s,
-        BlendMode::Multiply => |s, d, sa, da| s * d + s * (1.0 - da) + d * (1.0 - sa),
-        BlendMode::Screen => |s, d, sa, da| {
-            sa * da * screen_b(straight(s, sa), straight(d, da)) + s * (1.0 - da) + d * (1.0 - sa)
+        BlendMode::Add => {
+            for c in 0..4 {
+                out[c] = d[c] + sc[c];
+            }
+            out[4] = union;
+        }
+        BlendMode::Subtract => {
+            for c in 0..4 {
+                out[c] = (d[c] - sc[c]).max(0.0);
+            }
+            out[4] = da;
+        }
+        BlendMode::Htp => {
+            for c in 0..4 {
+                out[c] = d[c].max(sc[c]);
+            }
+            out[4] = da.max(sa);
+        }
+        BlendMode::Ltp => {
+            if sa > 0.0 {
+                for c in 0..4 {
+                    out[c] = sc[c] + d[c] * (1.0 - sa);
+                }
+                out[4] = union;
+            } else {
+                out = d;
+            }
+        }
+        BlendMode::Mask | BlendMode::InverseMask | BlendMode::AlphaMask => {
+            let m = mask_value(mode, s);
+            let f = 1.0 - o + o * m;
+            for c in 0..5 {
+                out[c] = d[c] * f;
+            }
+        }
+        _ => match separable(mode) {
+            Some(b) => {
+                for c in 0..4 {
+                    let bv = b(straight(sc[c], sa), straight(d[c], da));
+                    out[c] = sa * da * bv + sc[c] * (1.0 - da) + d[c] * (1.0 - sa);
+                }
+                out[4] = union;
+            }
+            // Normal.
+            None => {
+                for c in 0..4 {
+                    out[c] = sc[c] + d[c] * (1.0 - sa);
+                }
+                out[4] = union;
+            }
         },
-        BlendMode::Max => |s, d, sa, da| (s * da).max(d * sa) + s * (1.0 - da) + d * (1.0 - sa),
-        // Normal and any later mode not implemented in M0.
-        _ => |s, d, sa, _| s + d * (1.0 - sa),
+    }
+    out
+}
+
+/// The mask value `m` of the mask modes from the pre-gain source pixel.
+#[inline(always)]
+fn mask_value(mode: BlendMode, s: [f32; 5]) -> f32 {
+    let lm = || luma(s[0], s[1], s[2], s[3]).clamp(0.0, 1.0);
+    match mode {
+        BlendMode::InverseMask => 1.0 - lm(),
+        BlendMode::AlphaMask => s[4].clamp(0.0, 1.0),
+        _ => lm(),
     }
 }
 
 fn blend_range(mode: BlendMode, d: Planes<'_>, s: FrameRef<'_>, o: f32, g: f32) {
-    let f = mode_fn(mode);
-    let k = o * g;
     let n = d.r.len();
-    for i in 0..n {
-        let sa = s.a[i] * o;
-        let da = d.a[i];
-        d.r[i] = f(s.r[i] * k, d.r[i], sa, da);
-        d.g[i] = f(s.g[i] * k, d.g[i], sa, da);
-        d.b[i] = f(s.b[i] * k, d.b[i], sa, da);
-        d.w[i] = f(s.w[i] * k, d.w[i], sa, da);
-        d.a[i] = sa + da * (1.0 - sa);
+    // The common modes get dedicated loops (auto-vectorized); the rest share the scalar
+    // reference, with the mode match hoisted out of the per-channel work by inlining.
+    match mode {
+        BlendMode::Add => {
+            let k = o * g;
+            for i in 0..n {
+                let sa = s.a[i] * o;
+                let da = d.a[i];
+                d.r[i] += s.r[i] * k;
+                d.g[i] += s.g[i] * k;
+                d.b[i] += s.b[i] * k;
+                d.w[i] += s.w[i] * k;
+                d.a[i] = sa + da * (1.0 - sa);
+            }
+        }
+        BlendMode::Normal => {
+            let k = o * g;
+            for i in 0..n {
+                let sa = s.a[i] * o;
+                let inv = 1.0 - sa;
+                d.r[i] = s.r[i] * k + d.r[i] * inv;
+                d.g[i] = s.g[i] * k + d.g[i] * inv;
+                d.b[i] = s.b[i] * k + d.b[i] * inv;
+                d.w[i] = s.w[i] * k + d.w[i] * inv;
+                d.a[i] = sa + d.a[i] * inv;
+            }
+        }
+        _ => {
+            for i in 0..n {
+                let px = blend_pixel(
+                    mode,
+                    [d.r[i], d.g[i], d.b[i], d.w[i], d.a[i]],
+                    [s.r[i], s.g[i], s.b[i], s.w[i], s.a[i]],
+                    o,
+                    g,
+                );
+                d.r[i] = px[0];
+                d.g[i] = px[1];
+                d.b[i] = px[2];
+                d.w[i] = px[3];
+                d.a[i] = px[4];
+            }
+        }
     }
 }
 
@@ -263,6 +434,49 @@ pub fn scale(dst: &mut FrameMut<'_>, k: f32) {
         }
     }
 }
+
+/// 05 §5.5 golden destination `(R, G, B, W, α)` (opaque).
+pub const GOLDEN_DST: [f32; 5] = [0.2, 0.4, 0.6, 0.0, 1.0];
+/// 05 §5.5 golden source (pre-gain, opaque).
+pub const GOLDEN_SRC: [f32; 5] = [1.0, 0.0, 0.5, 0.0, 1.0];
+/// 05 §5.5 golden opacity (intensity is 1).
+pub const GOLDEN_OPACITY: f32 = 0.5;
+
+const fn mask_golden(k: f32) -> [f32; 5] {
+    [0.2 * k, 0.4 * k, 0.6 * k, 0.0, k]
+}
+
+/// 05 §5.5 golden results of [`GOLDEN_SRC`] blended onto [`GOLDEN_DST`] at [`GOLDEN_OPACITY`],
+/// one row per mode in slot order (CPU tolerance 1e-5, GPU f16 2e-3; 05 §19.1).
+///
+/// Derivations beyond the 05 table (`s' = (0.5, 0, 0.25)`, `s'a = 0.5`, `C = 0.5·B + 0.5·D`):
+/// * Overlay: `B = (2·1·0.2, 2·0·0.4, 1 − 2·0.5·0.4) = (0.4, 0, 0.6)` → (0.30, 0.20, 0.60);
+/// * SoftLight: R: `S = 1`, `D = 0.2 ≤ ¼`: `E = ((16·0.2 − 12)·0.2 + 4)·0.2 = 0.448`,
+///   `B = 0.448`; G: `B = 0.4 − 0.4·0.6 = 0.16`; B: `B = 0.6` → (0.324, 0.28, 0.60);
+/// * HardLight: `B = (1, 0, 2·0.5·0.6) = (1, 0, 0.6)` → (0.60, 0.20, 0.60);
+/// * Exclusion: `B = (0.8, 0.4, 0.5)` → (0.50, 0.40, 0.55);
+/// * Mask: `m = 0.2126 + 0.0722·0.5 = 0.2487`, `k = 0.5 + 0.5·m = 0.62435`, `C = d·k`, `A = k`;
+/// * InverseMask: `k = 0.5 + 0.5·(1 − m) = 0.87565`; AlphaMask: `m = 1`, `k = 1`;
+/// * Ltp: `s'a > 0`, equal to Normal.
+pub const GOLDEN_CASES: [(BlendMode, [f32; 5]); 17] = [
+    (BlendMode::Normal, [0.60, 0.20, 0.55, 0.0, 1.0]),
+    (BlendMode::Add, [0.70, 0.40, 0.85, 0.0, 1.0]),
+    (BlendMode::Multiply, [0.20, 0.20, 0.45, 0.0, 1.0]),
+    (BlendMode::Screen, [0.60, 0.40, 0.70, 0.0, 1.0]),
+    (BlendMode::Max, [0.60, 0.40, 0.60, 0.0, 1.0]),
+    (BlendMode::Min, [0.20, 0.20, 0.55, 0.0, 1.0]),
+    (BlendMode::Subtract, [0.00, 0.40, 0.35, 0.0, 1.0]),
+    (BlendMode::Difference, [0.50, 0.40, 0.35, 0.0, 1.0]),
+    (BlendMode::Overlay, [0.30, 0.20, 0.60, 0.0, 1.0]),
+    (BlendMode::SoftLight, [0.324, 0.28, 0.60, 0.0, 1.0]),
+    (BlendMode::HardLight, [0.60, 0.20, 0.60, 0.0, 1.0]),
+    (BlendMode::Exclusion, [0.50, 0.40, 0.55, 0.0, 1.0]),
+    (BlendMode::Mask, mask_golden(0.62435)),
+    (BlendMode::InverseMask, mask_golden(0.87565)),
+    (BlendMode::AlphaMask, mask_golden(1.0)),
+    (BlendMode::Htp, [0.50, 0.40, 0.60, 0.0, 1.0]),
+    (BlendMode::Ltp, [0.60, 0.20, 0.55, 0.0, 1.0]),
+];
 
 #[cfg(test)]
 mod tests {
@@ -319,6 +533,38 @@ mod tests {
                 "{mode:?}: {:?} != {want:?}",
                 get(&dst)
             );
+        }
+    }
+
+    /// 05 §5.5 golden values for every mode ([`GOLDEN_CASES`]).
+    #[test]
+    fn golden_values_all_modes() {
+        let (d, s) = (GOLDEN_DST, GOLDEN_SRC);
+        for (mode, want) in GOLDEN_CASES {
+            let mut dst = px(d);
+            blend(mode, &mut dst.view_mut(), px(s).view(), GOLDEN_OPACITY, 1.0);
+            assert!(
+                close(get(&dst), want),
+                "{mode:?}: {:?} != {want:?}",
+                get(&dst)
+            );
+            assert!(
+                close(blend_pixel(mode, d, s, GOLDEN_OPACITY, 1.0), want),
+                "{mode:?} scalar"
+            );
+        }
+        for (i, (mode, _)) in GOLDEN_CASES.iter().enumerate() {
+            assert_eq!(BlendMode::ALL[i], *mode, "golden rows are in slot order");
+        }
+    }
+
+    #[test]
+    fn opacity_zero_is_identity_for_every_mode() {
+        let d = [0.2, 0.4, 0.6, 0.1, 0.8];
+        let s = [0.9, 0.3, 0.1, 0.2, 0.9];
+        for mode in BlendMode::ALL {
+            let got = blend_pixel(mode, d, s, 0.0, 1.0);
+            assert!(close(got, d), "{mode:?}: {got:?}");
         }
     }
 
@@ -406,5 +652,26 @@ mod tests {
         pool.install(|| blend(BlendMode::Screen, &mut par.view_mut(), src.view(), 0.7, 1.3));
         assert_eq!(seq.view().r, par.view().r);
         assert_eq!(seq.view().a, par.view().a);
+    }
+
+    #[test]
+    fn hdr_values_stay_finite_and_non_negative() {
+        let vals = [0.0f32, 1.0e-7, 0.5, 1.0, 4.0, 64.0];
+        for mode in BlendMode::ALL {
+            for &a in &vals {
+                for &b in &vals {
+                    for &al in &[0.0f32, 1.0e-7, 0.5, 1.0] {
+                        let d = [a, b, a, b, al];
+                        let s = [b * al, a * al, b * al, a * al, al];
+                        let out = blend_pixel(mode, d, s, 0.7, 4.0);
+                        assert!(
+                            out.iter().all(|x| x.is_finite() && *x >= 0.0),
+                            "{mode:?} {d:?} {s:?} → {out:?}"
+                        );
+                        assert!(out[4] <= 1.0 + 1e-6, "{mode:?} α {out:?}");
+                    }
+                }
+            }
+        }
     }
 }

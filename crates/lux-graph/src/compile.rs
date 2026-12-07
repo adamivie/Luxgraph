@@ -22,6 +22,7 @@ use lux_stage::doc::Stage;
 use lux_stage::{CompiledStage, PixelSet};
 use smallvec::SmallVec;
 
+use crate::fusion::{FusionConfig, FusionMode, FusionVertex, MaterializeReason, plan_fusion};
 use crate::instance::GraphOwner;
 use crate::ir::{InputBinding, IrBuilder, VmProgram};
 use crate::node::{ControlNode, CpuNode, KernelNode};
@@ -51,6 +52,8 @@ pub struct CompileCx<'a> {
     pub doc_stage: &'a Stage,
     /// Render rate.
     pub render_hz: f32,
+    /// Kernel fusion (02 §6.11); `FusionMode::Off` emits one kernel per node.
+    pub fusion: FusionMode,
 }
 
 /// Node implementations built for one instance, index = node slot (moved to Render in the
@@ -85,6 +88,133 @@ pub struct CompiledInstance {
     pub program: GraphProgram,
     /// Built node implementations (index = node slot).
     pub impls: Box<[NodeImpl]>,
+    /// Live params in registration order (replayed by [`relink_params`] on a cache hit).
+    pub live: Box<[LiveParam]>,
+    /// How to rebuild `impls` without recompiling (per node slot; `None` = structural).
+    pub recipes: Arc<[Option<ImplRecipe>]>,
+}
+
+/// One live param registration of a compiled program (per-graph compile reuse, 02 §6.15).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveParam {
+    /// Index into `program.params.slot_ids`.
+    pub index: u32,
+    /// Document node (derived id inside subgraphs).
+    pub node: NodeId,
+    /// Param key.
+    pub key: smol_str::SmolStr,
+    /// Full param path.
+    pub path: ParamPath,
+    /// Slot metadata.
+    pub meta: lux_model::ParamMetaRt,
+    /// Kind (decodes the document value).
+    pub kind: crate::registry::ParamKind,
+}
+
+/// Owned inputs of one `NodeType::build` call, kept so a cached program can get fresh node
+/// implementations (Render owns and mutates the previous ones).
+#[derive(Clone)]
+pub struct ImplRecipe {
+    ty: Arc<dyn NodeType>,
+    instance: NodeInstance,
+    inputs: Vec<Option<PortType>>,
+    outputs: Vec<PortType>,
+    params: ParamRefs,
+    selections: Vec<Option<PixelSet>>,
+    seed: u64,
+}
+
+impl std::fmt::Debug for ImplRecipe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImplRecipe")
+            .field("ty", &self.instance.ty)
+            .field("node", &self.instance.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompiledInstance {
+    /// Fresh node implementations for this program (cache hit). Nodes whose build fails now
+    /// (it succeeded at compile time, so only a non-deterministic type can fail) become
+    /// structural and output black.
+    #[must_use]
+    pub fn rebuild_impls(&self, stage: &CompiledStage, doc_stage: &Stage) -> Box<[NodeImpl]> {
+        rebuild_impls(&self.recipes, stage, doc_stage)
+    }
+}
+
+/// Fresh node implementations from impl recipes (see [`CompiledInstance::rebuild_impls`]).
+#[must_use]
+pub fn rebuild_impls(
+    recipes: &[Option<ImplRecipe>],
+    stage: &CompiledStage,
+    doc_stage: &Stage,
+) -> Box<[NodeImpl]> {
+    {
+        recipes
+            .iter()
+            .map(|r| {
+                let Some(r) = r else {
+                    return NodeImpl::Structural;
+                };
+                let sels: Vec<Option<&PixelSet>> =
+                    r.selections.iter().map(Option::as_ref).collect();
+                let req = BuildRequest {
+                    instance: &r.instance,
+                    inputs: &r.inputs,
+                    outputs: &r.outputs,
+                    params: &r.params,
+                    selections: &sels,
+                    stage,
+                    doc_stage,
+                    seed: r.seed,
+                };
+                match r.ty.build(&req) {
+                    Ok(BuiltNode::Kernel(k)) => NodeImpl::Kernel(k),
+                    Ok(BuiltNode::Cpu(c)) => NodeImpl::Cpu(c),
+                    Ok(BuiltNode::Control(c)) => NodeImpl::Control(c),
+                    _ => NodeImpl::Structural,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Re-registers the live params of a (cached) program in `params`, in compile order, with the
+/// current document values of `graph`, and returns the program rebound to the new slot ids.
+/// Registration failures leave the param non-live and are reported as `W0106`.
+pub fn relink_params(
+    program: &GraphProgram,
+    live: &[LiveParam],
+    graph: &Graph,
+    params: &mut ParamTableBuilder,
+) -> (GraphProgram, Vec<Diagnostic>) {
+    let mut ids: Vec<Option<SlotId>> = vec![None; program.params.slot_ids.len()];
+    let mut diags = Vec::new();
+    for lp in live {
+        let doc = graph
+            .nodes
+            .get(&lp.node)
+            .and_then(|n| n.params.get(&ParamKey(lp.key.clone())))
+            .and_then(|v| lp.kind.decode(&v.0).ok())
+            .unwrap_or_else(|| lp.kind.default_value());
+        let doc = match doc {
+            ParamVal::Num(n) => lp.kind.clamp(n),
+            ParamVal::Text(_) => [0.0; 4],
+        };
+        match params.insert(lp.path.clone(), lp.meta, doc) {
+            Ok(id) => {
+                if let Some(slot) = ids.get_mut(lp.index as usize) {
+                    *slot = Some(id);
+                }
+            }
+            Err(e) => diags.push(
+                Diagnostic::warning("W0106", format!("param {:?} is not live: {e}", lp.key))
+                    .with_target(format!("/graphs/{}/nodes/{}", graph.id, lp.node)),
+            ),
+        }
+    }
+    (program.with_slot_ids(ids.into_boxed_slice()), diags)
 }
 
 /// The graph compiler (stateless in M0; incremental caches arrive in M1).
@@ -104,6 +234,39 @@ impl GraphCompiler {
         params: &mut ParamTableBuilder,
         cx: &CompileCx<'_>,
     ) -> CompiledInstance {
+        self.compile_with_taps(graph, owner, param_prefix, params, cx, &[])
+    }
+
+    /// [`GraphCompiler::compile`] with `node_tap` preview taps (01-10): every tapped output is
+    /// materialized (fusion rule M1) and stays readable after `eval`; the program lists them
+    /// in [`GraphProgram::taps`]. Taps on unknown nodes/ports or non-value ports are ignored.
+    #[must_use]
+    pub fn compile_with_taps(
+        &self,
+        graph: &Graph,
+        owner: GraphOwner,
+        param_prefix: &ParamPath,
+        params: &mut ParamTableBuilder,
+        cx: &CompileCx<'_>,
+        taps: &[(NodeId, smol_str::SmolStr)],
+    ) -> CompiledInstance {
+        let split;
+        let has_fb = graph
+            .nodes
+            .values()
+            .any(|n| n.ty.0 == crate::feedback::FEEDBACK);
+        let has_bypass = graph.nodes.values().any(|n| n.bypass);
+        let graph = if has_fb || has_bypass {
+            let mut g = graph.clone();
+            if has_bypass {
+                crate::fold::fold_bypass(&mut g, cx.registry);
+            }
+            crate::feedback::split_feedback(&mut g);
+            split = g;
+            &split
+        } else {
+            graph
+        };
         let mut a = Analysis::run(graph, cx);
         let pixels = cx.stage.table().len;
         if a.fatal {
@@ -111,7 +274,23 @@ impl GraphCompiler {
         }
         let mut b = Builder::new(&a, owner, param_prefix, pixels, cx);
         b.build(&mut a, params);
-        b.finish(a.diags)
+        for (node, port) in taps {
+            let Some(v) = a.nodes.iter().position(|n| n.id == *node) else {
+                continue;
+            };
+            let Some(idx) = a.nodes[v].desc().and_then(|d| d.output(port)) else {
+                continue;
+            };
+            let r = match b.values.get(&(v, idx)) {
+                Some(Value::Frame(f)) => VRef::Frame(*f),
+                Some(Value::Control(c)) => VRef::Ctl(ValueRef::Control(*c)),
+                _ => continue,
+            };
+            b.taps.push((*node, port.clone(), r));
+        }
+        let mut ci = b.finish(a.diags);
+        ci.program.types = Arc::new(crate::infer::infer_types(graph, cx.registry));
+        ci
     }
 
     /// Validation only (no build, no param allocation), for diagnostics.
@@ -135,7 +314,12 @@ fn black_instance(
             pixels,
             steps: Box::new([]),
             nodes: Box::new([]),
-            kernels: Box::new([]),
+            kernels: Arc::from(Vec::new()),
+            textures: Box::new([]),
+            inputs: Box::new([]),
+            taps: Box::new([]),
+            plan: Arc::default(),
+            types: Arc::default(),
             params: ParamLayout::default(),
             derived_len: 0,
             frame_regs: 0,
@@ -145,6 +329,8 @@ fn black_instance(
             diagnostics: diags.into(),
         },
         impls: Box::new([]),
+        live: Box::new([]),
+        recipes: Arc::from(Vec::new()),
     }
 }
 
@@ -842,16 +1028,35 @@ impl<'g, 'c> Analysis<'g, 'c> {
     }
 
     /// Phase 8: keep nodes reachable (backwards) from the output.
+    /// Feedback writes whose read half is live are roots too (fixpoint).
     fn dce(&mut self) {
         let Some(root) = self.output else { return };
         let mut stack = vec![root];
-        while let Some(v) = stack.pop() {
-            if self.nodes[v].live {
-                continue;
+        loop {
+            while let Some(v) = stack.pop() {
+                if self.nodes[v].live {
+                    continue;
+                }
+                self.nodes[v].live = true;
+                let preds: SmallVec<[usize; 8]> = self.preds(v).collect();
+                stack.extend(preds);
             }
-            self.nodes[v].live = true;
-            let preds: SmallVec<[usize; 8]> = self.preds(v).collect();
-            stack.extend(preds);
+            let live_reads: Vec<NodeId> = self
+                .nodes
+                .iter()
+                .filter(|n| n.live && n.inst.ty.0 == crate::feedback::FEEDBACK_READ)
+                .filter_map(|n| crate::feedback::feedback_of(n.inst))
+                .collect();
+            stack.extend(self.nodes.iter().enumerate().filter_map(|(i, n)| {
+                (!n.live
+                    && n.inst.ty.0 == crate::feedback::FEEDBACK_WRITE
+                    && crate::feedback::feedback_of(n.inst)
+                        .is_some_and(|f| live_reads.contains(&f)))
+                .then_some(i)
+            }));
+            if stack.is_empty() {
+                break;
+            }
         }
     }
 }
@@ -1008,10 +1213,49 @@ enum VStep {
     Clear {
         frame: u32,
     },
+    FbRead {
+        state: u32,
+        dst: u32,
+    },
+    FbWrite {
+        state: u32,
+        src: Option<u32>,
+    },
+    Fused {
+        kernel: u16,
+        members: SmallVec<[u16; 8]>,
+        prepare: SmallVec<[u16; 8]>,
+        inputs: SmallVec<[Option<VRef>; 4]>,
+        output: u32,
+        state_node: Option<u16>,
+    },
+}
+
+/// Single-node binding of an input reference at kernel port `port`.
+fn binding_of(r: Option<VRef>, port: u16) -> InputBinding {
+    match r {
+        None => InputBinding::None,
+        Some(VRef::Frame(_)) => InputBinding::Frame(port),
+        Some(VRef::Ctl(ValueRef::ControlGray(_))) => InputBinding::ControlGray(port),
+        Some(VRef::Ctl(ValueRef::Texture(_))) => InputBinding::Texture(port),
+        Some(VRef::Ctl(_)) => InputBinding::Control(port),
+    }
+}
+
+/// What the fusion pass needs to re-lower a kernel node inside a fused kernel.
+#[derive(Clone, Debug)]
+struct KernelRecipe {
+    inputs: SmallVec<[Option<VRef>; 4]>,
+    params: (u32, u32),
+    derived: (u32, u32),
+    refs: ParamRefs,
+    cost: u32,
+    neighbour: u32,
+    stateful: bool,
 }
 
 /// Input reference over virtual frame values.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum VRef {
     Frame(u32),
     Ctl(ValueRef),
@@ -1035,6 +1279,14 @@ struct Builder<'a> {
     nodes: Vec<NodeSpec>,
     impls: Vec<NodeImpl>,
     kernels: Vec<VmProgram>,
+    recipes: HashMap<u16, KernelRecipe>,
+    fusion: FusionMode,
+    feedback: HashMap<NodeId, u32>,
+    feedback_writes: Vec<VStep>,
+    taps: Vec<(NodeId, smol_str::SmolStr, VRef)>,
+    live: Vec<LiveParam>,
+    impl_recipes: Vec<Option<ImplRecipe>>,
+    pending_recipe: Option<ImplRecipe>,
     param_slots: Vec<ParamSlotInfo>,
     slot_ids: Vec<Option<SlotId>>,
     defaults: Vec<f32>,
@@ -1070,6 +1322,14 @@ impl<'a> Builder<'a> {
             nodes: Vec::new(),
             impls: Vec::new(),
             kernels: Vec::new(),
+            recipes: HashMap::new(),
+            fusion: cx.fusion,
+            feedback: HashMap::new(),
+            feedback_writes: Vec::new(),
+            taps: Vec::new(),
+            live: Vec::new(),
+            impl_recipes: Vec::new(),
+            pending_recipe: None,
             param_slots: Vec::new(),
             slot_ids: Vec::new(),
             defaults: Vec::new(),
@@ -1082,6 +1342,23 @@ impl<'a> Builder<'a> {
 
     fn node_diag(&self, node: NodeId, d: Diagnostic) -> Diagnostic {
         d.with_target(format!("/graphs/{}/nodes/{node}", self.graph_id))
+    }
+
+    /// Program-local state index of feedback node `of`'s buffer (declared once per pair).
+    fn feedback_state(&mut self, of: NodeId) -> Option<u32> {
+        if let Some(&i) = self.feedback.get(&of) {
+            return Some(i);
+        }
+        let len = u32::try_from(u64::from(self.pixels) * 5).ok()?;
+        let i = self.state.len() as u32;
+        self.state.push(StateDecl {
+            node: of,
+            slot: crate::feedback::SLOT_FEEDBACK,
+            signature: crate::feedback::feedback_signature(self.pixels),
+            init: StateInit::PixelBuf { len },
+        });
+        self.feedback.insert(of, i);
+        Some(i)
     }
 
     fn new_frame(&mut self) -> Option<u32> {
@@ -1216,8 +1493,18 @@ impl<'a> Builder<'a> {
                         .and_then(|p| p.join("params"))
                         .and_then(|p| p.join(pd.key));
                     match path {
-                        Ok(path) => match params.insert(path, meta, doc) {
-                            Ok(id) => sid = Some(id),
+                        Ok(path) => match params.insert(path.clone(), meta, doc) {
+                            Ok(id) => {
+                                sid = Some(id);
+                                self.live.push(LiveParam {
+                                    index: self.slot_ids.len() as u32,
+                                    node: node_id,
+                                    key: pd.key.into(),
+                                    path,
+                                    meta,
+                                    kind: pd.kind.clone(),
+                                });
+                            }
                             Err(msg) => {
                                 let d = self.node_diag(
                                     node_id,
@@ -1280,6 +1567,16 @@ impl<'a> Builder<'a> {
                 doc_stage: self.cx.doc_stage,
                 seed: node_seed,
             };
+            let recipe = ImplRecipe {
+                ty: ty.clone(),
+                instance: a.nodes[v].inst.clone(),
+                inputs: in_types.clone(),
+                outputs: out_types.clone(),
+                params: refs.clone(),
+                selections: sels.iter().map(|s| s.cloned()).collect(),
+                seed: node_seed,
+            };
+            self.pending_recipe = Some(recipe);
             match ty.build(&req) {
                 Ok(b) => Some(b),
                 Err(d) => {
@@ -1349,6 +1646,30 @@ impl<'a> Builder<'a> {
                     self.values.insert((v, port), Value::Selection(idx));
                 }
             }
+            Some(BuiltNode::Structural)
+                if desc.ty == crate::feedback::FEEDBACK_READ
+                    || desc.ty == crate::feedback::FEEDBACK_WRITE =>
+            {
+                let of = crate::feedback::feedback_of(a.nodes[v].inst).unwrap_or(node_id);
+                let state = self.feedback_state(of);
+                if desc.ty == crate::feedback::FEEDBACK_READ {
+                    if let Some(f) = self.new_frame() {
+                        match state {
+                            Some(state) => {
+                                self.render_steps.push(VStep::FbRead { state, dst: f });
+                            }
+                            None => self.render_steps.push(VStep::Clear { frame: f }),
+                        }
+                        self.values.insert((v, 0), Value::Frame(f));
+                    }
+                } else if let Some(state) = state {
+                    let src = match input_vref(self, 0, true) {
+                        Some(VRef::Frame(f)) => Some(f),
+                        _ => None,
+                    };
+                    self.feedback_writes.push(VStep::FbWrite { state, src });
+                }
+            }
             Some(BuiltNode::Structural) => {
                 if desc.ty == GRAPH_INPUT {
                     // M0 content graphs have nothing feeding interface inputs: black / zero.
@@ -1393,12 +1714,7 @@ impl<'a> Builder<'a> {
                 let mut bindings: SmallVec<[InputBinding; 4]> = SmallVec::new();
                 for i in 0..desc.inputs.len() {
                     let r = input_vref(self, i, false);
-                    bindings.push(match r {
-                        None => InputBinding::None,
-                        Some(VRef::Frame(_)) => InputBinding::Frame,
-                        Some(VRef::Ctl(ValueRef::ControlGray(_))) => InputBinding::ControlGray,
-                        Some(VRef::Ctl(_)) => InputBinding::Control,
-                    });
+                    bindings.push(binding_of(r, i as u16));
                     inputs.push(r);
                 }
                 let mut b = IrBuilder::new(
@@ -1409,6 +1725,18 @@ impl<'a> Builder<'a> {
                 let lowered = k.lower(&mut b, &refs).and_then(|()| b.finish());
                 match (lowered, u16::try_from(self.kernels.len()), self.new_frame()) {
                     (Ok(prog), Ok(kernel), Some(out)) => {
+                        self.recipes.insert(
+                            slot,
+                            KernelRecipe {
+                                inputs: inputs.clone(),
+                                params: (block_start, block_end - block_start),
+                                derived: (d_start, derived),
+                                refs: refs.clone(),
+                                cost: u32::try_from(prog.varying.len()).unwrap_or(u32::MAX),
+                                neighbour: prog.usage.neighbour_ports,
+                                stateful: prog.usage.state_elems > 0,
+                            },
+                        );
                         self.derived_len += derived;
                         spec.derived = (d_start, d_start + derived);
                         spec.kind = NodeKind::Kernel;
@@ -1516,8 +1844,267 @@ impl<'a> Builder<'a> {
         if disabled {
             spec.kind = NodeKind::Structural;
         }
+        let recipe = self.pending_recipe.take();
+        self.impl_recipes
+            .push(recipe.filter(|_| !matches!(imp, NodeImpl::Structural)));
         self.nodes.push(spec);
         self.impls.push(imp);
+    }
+
+    /// Fusion post-pass (02 §6.11): plans fusion over the kernel steps, re-lowers every group
+    /// with inlined members into one fused kernel, and forces members of groups whose fused
+    /// lowering fails to materialize (rule M4) before replanning.
+    #[allow(clippy::too_many_lines)]
+    fn fuse(&mut self, vsteps: Vec<VStep>) -> Vec<VStep> {
+        // Kernel steps in schedule (topological) order.
+        let kernel_steps: Vec<usize> = vsteps
+            .iter()
+            .enumerate()
+            .filter(
+                |(_, s)| matches!(s, VStep::Kernel { node, .. } if self.recipes.contains_key(node)),
+            )
+            .map(|(i, _)| i)
+            .collect();
+        if kernel_steps.len() < 2 {
+            return vsteps;
+        }
+        let mut producer_of: HashMap<u32, usize> = HashMap::new();
+        for (v, &si) in kernel_steps.iter().enumerate() {
+            if let VStep::Kernel { output, .. } = &vsteps[si] {
+                producer_of.insert(*output, v);
+            }
+        }
+        // Frames read by non-kernel steps (rule M2) and the program output (rule M1).
+        let mut external: HashMap<u32, MaterializeReason> = HashMap::new();
+        if let Some(o) = self.output {
+            external.insert(o, MaterializeReason::Output);
+        }
+        for (_, _, r) in &self.taps {
+            if let VRef::Frame(f) = r {
+                external.insert(*f, MaterializeReason::Output);
+            }
+        }
+        for s in &vsteps {
+            let mut ext = |f: u32| {
+                external
+                    .entry(f)
+                    .or_insert(MaterializeReason::NonKernelConsumer);
+            };
+            match s {
+                VStep::Cpu { inputs, .. } => {
+                    for i in inputs.iter().flatten() {
+                        if let VRef::Frame(f) = i {
+                            ext(*f);
+                        }
+                    }
+                }
+                VStep::Builtin { inputs, .. } => inputs.iter().flatten().for_each(|f| ext(*f)),
+                VStep::Rasterize { src, .. } => ext(*src),
+                VStep::FbWrite { src: Some(f), .. } => {
+                    external.insert(*f, MaterializeReason::Output);
+                }
+                _ => {}
+            }
+        }
+        let mut vertices: Vec<FusionVertex> = kernel_steps
+            .iter()
+            .map(|&si| {
+                let VStep::Kernel {
+                    node,
+                    inputs,
+                    output,
+                    ..
+                } = &vsteps[si]
+                else {
+                    return FusionVertex::default();
+                };
+                let r = &self.recipes[node];
+                FusionVertex {
+                    node: u32::from(*node),
+                    inputs: inputs
+                        .iter()
+                        .map(|i| match i {
+                            Some(VRef::Frame(f)) => producer_of.get(f).map(|&p| p as u32),
+                            _ => None,
+                        })
+                        .collect(),
+                    neighbour_inputs: r.neighbour,
+                    cost: r.cost,
+                    stateful: r.stateful,
+                    domain: Some(crate::fusion::Domain::Pixels),
+                    sink: external.get(output).copied(),
+                    forced: None,
+                }
+            })
+            .collect();
+        let cfg = FusionConfig::with_mode(self.fusion);
+        let vertex_of = |node: u32, vs: &[FusionVertex]| vs.iter().position(|v| v.node == node);
+        // Plan, re-lower, replan on failure (at most once per vertex).
+        let mut fused: HashMap<u32, VStep> = HashMap::new();
+        let mut removed: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut mat_nodes: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for _attempt in 0..=vertices.len() {
+            let plan = plan_fusion(&vertices, &cfg);
+            fused.clear();
+            removed.clear();
+            let mut new_kernels: Vec<VmProgram> = Vec::new();
+            let mut prepared: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            let mut failed: Option<Box<[u32]>> = None;
+            // Execution order (prepare runs in the first executed group containing a node).
+            let mut groups: Vec<&crate::fusion::FusionGroup> = plan.groups.iter().collect();
+            groups.sort_by_key(|g| g.nodes.last().and_then(|r| vertex_of(*r, &vertices)));
+            for g in groups {
+                let Some(&root) = g.nodes.last() else {
+                    continue;
+                };
+                if g.nodes.len() < 2 {
+                    prepared.insert(root);
+                    continue;
+                }
+                match self.lower_group(&g.nodes, &vertices, &vertex_of) {
+                    Ok((prog, ext_inputs)) => {
+                        let Some(rv) = vertex_of(root, &vertices) else {
+                            continue;
+                        };
+                        let VStep::Kernel { output, .. } = &vsteps[kernel_steps[rv]] else {
+                            continue;
+                        };
+                        let kernel = self.kernels.len() + new_kernels.len();
+                        let Ok(kernel) = u16::try_from(kernel) else {
+                            failed = Some(g.nodes.clone());
+                            break;
+                        };
+                        new_kernels.push(prog);
+                        let prepare: SmallVec<[u16; 8]> = g
+                            .nodes
+                            .iter()
+                            .filter(|n| prepared.insert(**n))
+                            .map(|n| *n as u16)
+                            .collect();
+                        for n in &g.nodes {
+                            if *n != root {
+                                removed.insert(*n);
+                            }
+                        }
+                        fused.insert(
+                            root,
+                            VStep::Fused {
+                                kernel,
+                                members: g.nodes.iter().map(|n| *n as u16).collect(),
+                                prepare,
+                                inputs: ext_inputs,
+                                output: *output,
+                                state_node: vertices[rv].stateful.then_some(root as u16),
+                            },
+                        );
+                    }
+                    Err(_) => {
+                        failed = Some(g.nodes.clone());
+                        break;
+                    }
+                }
+            }
+            match failed {
+                Some(nodes) => {
+                    for n in &nodes {
+                        if let Some(v) = vertex_of(*n, &vertices) {
+                            vertices[v].forced = Some(MaterializeReason::WarpDuplication);
+                        }
+                    }
+                }
+                None => {
+                    self.kernels.extend(new_kernels);
+                    mat_nodes = plan.materialized.iter().map(|m| m.node).collect();
+                    break;
+                }
+            }
+        }
+        if fused.is_empty() {
+            return vsteps;
+        }
+        // Nodes inlined everywhere keep no step; materialized nodes are roots of their own
+        // group and keep theirs.
+        let mut out = Vec::with_capacity(vsteps.len());
+        for s in vsteps {
+            if let VStep::Kernel { node, .. } = &s {
+                let n = u32::from(*node);
+                if let Some(f) = fused.remove(&n) {
+                    out.push(f);
+                    continue;
+                }
+                if removed.contains(&n) && !mat_nodes.contains(&n) {
+                    continue;
+                }
+            }
+            out.push(s);
+        }
+        out
+    }
+
+    /// Lowers the members of one fusion group (topological, root last) into one program.
+    /// Returns the program and the kernel input ports (external values).
+    fn lower_group(
+        &self,
+        nodes: &[u32],
+        vertices: &[FusionVertex],
+        vertex_of: &dyn Fn(u32, &[FusionVertex]) -> Option<usize>,
+    ) -> Result<(VmProgram, SmallVec<[Option<VRef>; 4]>), Diagnostic> {
+        let mut b = IrBuilder::fused();
+        let mut ext: SmallVec<[Option<VRef>; 4]> = SmallVec::new();
+        let mut vals: HashMap<u32, [crate::ir::Val; 5]> = HashMap::new();
+        let mut last = None;
+        for &n in nodes {
+            let slot = n as u16;
+            let recipe = self
+                .recipes
+                .get(&slot)
+                .ok_or_else(|| Diagnostic::error("E0403", "fused member without kernel recipe"))?;
+            let Some(NodeImpl::Kernel(k)) = self.impls.get(usize::from(slot)) else {
+                return Err(Diagnostic::error(
+                    "E0403",
+                    "fused member is not a kernel node",
+                ));
+            };
+            let v = vertex_of(n, vertices)
+                .ok_or_else(|| Diagnostic::error("E0403", "fused member has no vertex"))?;
+            let mut bindings: SmallVec<[InputBinding; 4]> = SmallVec::new();
+            for (i, r) in recipe.inputs.iter().enumerate() {
+                let inline = vertices[v]
+                    .inputs
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map(|p| vertices[p as usize].node)
+                    .filter(|p| nodes.contains(p))
+                    .and_then(|p| vals.get(&p).copied());
+                bindings.push(match (inline, r) {
+                    (Some(x), _) => InputBinding::Inline(x),
+                    (None, None) => InputBinding::None,
+                    (None, Some(r)) => {
+                        let port = match ext.iter().position(|e| *e == Some(*r)) {
+                            Some(p) => p,
+                            None => {
+                                ext.push(Some(*r));
+                                ext.len() - 1
+                            }
+                        };
+                        let port = u16::try_from(port)
+                            .map_err(|_| Diagnostic::error("E0403", "too many kernel inputs"))?;
+                        binding_of(Some(*r), port)
+                    }
+                });
+            }
+            b.begin_node(&bindings, recipe.params, recipe.derived);
+            k.lower(&mut b, &recipe.refs)?;
+            let out = b
+                .take_output()
+                .ok_or_else(|| Diagnostic::error("E0403", "fused member set no output"))?;
+            vals.insert(n, out);
+            last = Some(out);
+        }
+        let out = last.ok_or_else(|| Diagnostic::error("E0403", "empty fusion group"))?;
+        b.output(out);
+        Ok((b.finish()?, ext))
     }
 
     fn finish(mut self, diags_extra: Vec<Diagnostic>) -> CompiledInstance {
@@ -1525,6 +2112,8 @@ impl<'a> Builder<'a> {
         // right before their consumer).
         let mut vsteps = std::mem::take(&mut self.control_steps);
         vsteps.append(&mut self.render_steps);
+        vsteps.append(&mut self.feedback_writes);
+        let vsteps = self.fuse(vsteps);
         let n = vsteps.len();
         const END: usize = usize::MAX;
         // Live intervals of virtual frames: [def, last use].
@@ -1546,6 +2135,7 @@ impl<'a> Builder<'a> {
             match st {
                 VStep::Control { .. } => {}
                 VStep::Kernel { inputs, output, .. }
+                | VStep::Fused { inputs, output, .. }
                 | VStep::Cpu {
                     inputs,
                     frame_out: Some(output),
@@ -1581,12 +2171,25 @@ impl<'a> Builder<'a> {
                 }
                 VStep::Fill { dst, .. } => touch(*dst, s, true, &mut def, &mut last),
                 VStep::Clear { frame } => touch(*frame, s, true, &mut def, &mut last),
+                VStep::FbRead { dst, .. } => touch(*dst, s, true, &mut def, &mut last),
+                VStep::FbWrite { src, .. } => {
+                    if let Some(f) = src {
+                        touch(*f, s, false, &mut def, &mut last);
+                    }
+                }
             }
         }
         if let Some(o) = self.output
             && (o as usize) < nf
         {
             last[o as usize] = END;
+        }
+        for (_, _, r) in &self.taps {
+            if let VRef::Frame(f) = r
+                && (*f as usize) < nf
+            {
+                last[*f as usize] = END;
+            }
         }
         // Linear scan (02 §6.13): values sorted by definition; a register is reused only when
         // the previous value's last use is strictly before the new definition (no in-place
@@ -1660,6 +2263,21 @@ impl<'a> Builder<'a> {
                         inputs: inputs.into_iter().map(|i| i.map(vref)).collect(),
                         output: fr(output),
                     },
+                    VStep::Fused {
+                        kernel,
+                        members,
+                        prepare,
+                        inputs,
+                        output,
+                        state_node,
+                    } => Step::FusedKernel {
+                        kernel,
+                        members,
+                        prepare,
+                        inputs: inputs.into_iter().map(|i| i.map(vref)).collect(),
+                        output: fr(output),
+                        state_node,
+                    },
                     VStep::Cpu {
                         node,
                         inputs,
@@ -1688,6 +2306,14 @@ impl<'a> Builder<'a> {
                     },
                     VStep::Fill { src, dst } => Step::Fill { src, dst: fr(dst) },
                     VStep::Clear { frame } => Step::Clear { frame: fr(frame) },
+                    VStep::FbRead { state, dst } => Step::FeedbackRead {
+                        state,
+                        dst: fr(dst),
+                    },
+                    VStep::FbWrite { state, src } => Step::FeedbackWrite {
+                        state,
+                        src: src.map(fr),
+                    },
                 });
             }
         }
@@ -1695,6 +2321,44 @@ impl<'a> Builder<'a> {
         if let Some(o) = output {
             steps.push(Step::Sanitize { frame: o });
         }
+        let taps: Box<[crate::program::ProgramTap]> = if overflow {
+            Box::new([])
+        } else {
+            self.taps
+                .iter()
+                .map(|(node, port, r)| crate::program::ProgramTap {
+                    node: *node,
+                    port: port.clone(),
+                    value: vref(*r),
+                })
+                .collect()
+        };
+        let pinned: Vec<u16> = taps
+            .iter()
+            .filter_map(|t| match t.value {
+                ValueRef::Frame(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        let kernels = compact_kernels(&mut steps, self.kernels);
+        let frame_regs = if overflow { 0 } else { n_regs as u16 };
+        let state_keys: Vec<crate::state::StateKey> = self
+            .state
+            .iter()
+            .map(|d| d.key(self.owner.instance_id()))
+            .collect();
+        let plan = crate::plan::RenderPlan::build(
+            &crate::plan::PlanInput {
+                steps: &steps,
+                frame_regs,
+                textures: &[],
+                output,
+                pinned: &pinned,
+                state_keys: &state_keys,
+            },
+            crate::fusion::FusionPlan::default(),
+            crate::caps::BackendKind::Cpu,
+        );
         let program = GraphProgram {
             graph: self.graph_id,
             instance: self.owner.instance_id(),
@@ -1702,7 +2366,12 @@ impl<'a> Builder<'a> {
             pixels: self.pixels,
             steps: steps.into_boxed_slice(),
             nodes: self.nodes.into_boxed_slice(),
-            kernels: self.kernels.into_boxed_slice(),
+            kernels: kernels.into(),
+            textures: Box::new([]),
+            inputs: Box::new([]),
+            taps,
+            plan: Arc::new(plan),
+            types: Arc::new(crate::infer::ResolvedTypes::default()),
             params: ParamLayout {
                 block_len: self.defaults.len() as u32,
                 slots: self.param_slots.into_boxed_slice(),
@@ -1710,7 +2379,7 @@ impl<'a> Builder<'a> {
                 defaults: self.defaults.into_boxed_slice(),
             },
             derived_len: self.derived_len,
-            frame_regs: if overflow { 0 } else { n_regs as u16 },
+            frame_regs,
             control_regs: self.n_controls as u16,
             state: self.state.into_boxed_slice(),
             output,
@@ -1719,8 +2388,42 @@ impl<'a> Builder<'a> {
         CompiledInstance {
             program,
             impls: self.impls.into_boxed_slice(),
+            live: self.live.into_boxed_slice(),
+            recipes: self.impl_recipes.into(),
         }
     }
+}
+
+/// Drops kernels no step references (single-node programs replaced by fused ones) and
+/// renumbers the steps' kernel indices.
+fn compact_kernels(steps: &mut [Step], kernels: Vec<VmProgram>) -> Vec<VmProgram> {
+    let mut map = vec![u16::MAX; kernels.len()];
+    let mut used = vec![false; kernels.len()];
+    for s in steps.iter() {
+        if let Step::Kernel { kernel, .. }
+        | Step::FusedKernel { kernel, .. }
+        | Step::TexelKernel { kernel, .. } = s
+            && let Some(u) = used.get_mut(usize::from(*kernel))
+        {
+            *u = true;
+        }
+    }
+    let mut out = Vec::with_capacity(kernels.len());
+    for (i, k) in kernels.into_iter().enumerate() {
+        if used[i] {
+            map[i] = out.len() as u16;
+            out.push(k);
+        }
+    }
+    for s in steps.iter_mut() {
+        if let Step::Kernel { kernel, .. }
+        | Step::FusedKernel { kernel, .. }
+        | Step::TexelKernel { kernel, .. } = s
+        {
+            *kernel = map.get(usize::from(*kernel)).copied().unwrap_or(u16::MAX);
+        }
+    }
+    out
 }
 
 /// SplitMix64-style mixer.

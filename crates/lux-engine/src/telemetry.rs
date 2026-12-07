@@ -215,6 +215,7 @@ fn delta(a: OutputCountersSnapshot, b: OutputCountersSnapshot) -> OutputCounters
         eagain: a.eagain.saturating_sub(b.eagain),
         stale_frames: a.stale_frames.saturating_sub(b.stale_frames),
         active_epoch: a.active_epoch,
+        leaked_retirements: a.leaked_retirements.saturating_sub(b.leaked_retirements),
     }
 }
 

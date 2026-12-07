@@ -73,19 +73,16 @@ pub fn resolve_value(
     if path.as_str().ends_with("/mixer/blend")
         && let serde_json::Value::String(name) = value
     {
-        let mode = BlendMode::M0
-            .iter()
-            .find(|m| format!("{m:?}").eq_ignore_ascii_case(name))
-            .ok_or_else(|| {
-                SetError::BadValue(format!(
-                    "unknown blend mode {name:?} (expected one of {})",
-                    BlendMode::M0
-                        .iter()
-                        .map(|m| format!("{m:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            })?;
+        let mode = BlendMode::from_name(name).ok_or_else(|| {
+            SetError::BadValue(format!(
+                "unknown blend mode {name:?} (expected one of {})",
+                BlendMode::ALL
+                    .iter()
+                    .map(|m| m.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })?;
         return Ok((slot, meta.clamp([f32::from(mode.index()), 0.0, 0.0, 0.0])));
     }
 

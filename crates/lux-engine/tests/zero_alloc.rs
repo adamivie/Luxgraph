@@ -240,3 +240,87 @@ fn serving_engine_with_api_client_and_pixels_stream_is_allocation_free() {
     assert_eq!(report.render_rt_violations, 0, "render thread allocated");
     assert_eq!(report.output_rt_violations, 0, "output thread allocated");
 }
+
+/// M1d edit storm: while the API serves a `pixels` stream, a client interleaves **structural**
+/// graph edits (`graph.set_bypass`, which recompiles the graph and installs a new epoch) with
+/// **value** edits (`graph.set_param` on a live colour, the slot fast path, and `live.set`).
+/// Every edit is acknowledged, the epoch advances, and Render / Output still count zero
+/// allocations across all the swaps. Runs on the GPU backend when an adapter exists (driver
+/// calls are excluded by `DriverScope`; our code around them is measured).
+#[test]
+fn edit_storm_structural_and_value_edits_are_allocation_free() {
+    use common::ws::{Client, Served, backend_options};
+    const G1: &str = "01JGD0000000000000000GR001";
+    const G2: &str = "01JGD0000000000000000GR002";
+    const SOLID: &str = "01JGD0000000000000000ND001";
+    const MASK: &str = "01JGD0000000000000000ND013";
+    let cap = Capture::start();
+    let home = TempDir::new("za-storm");
+    let project = golden_project(home.path(), cap.ports, true);
+    let mut opts = backend_options(&project, home.path());
+    // The GPU backend when an adapter exists (lavapipe in CI), else the CPU: both must hold.
+    opts.engine.gpu = lux_engine::GpuMode::Auto;
+    opts.engine.arm = true;
+    opts.engine.play = true;
+    opts.engine.threads = 2;
+    let served = Served::start(opts);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (first_epoch, last_epoch) = rt.block_on(async {
+        let mut c = Client::connect(served.addr, &served.token).await;
+        c.ok(
+            "stream.open",
+            serde_json::json!({"kind": "pixels", "rate_hz": 60, "params": {"format": "rgb8"}}),
+        )
+        .await;
+        let first = c.pixels().await;
+        let mut seq = 0u64;
+        for i in 0..40u32 {
+            seq += 1;
+            let cmd = if i % 2 == 0 {
+                serde_json::json!({"kind": "graph", "args": {
+                    "op": "set_bypass", "graph": G2, "node": MASK, "bypass": i % 4 == 0
+                }})
+            } else {
+                let v = f64::from(i % 10) / 10.0;
+                serde_json::json!({"kind": "graph", "args": {
+                    "op": "set_param", "graph": G1, "node": SOLID, "param": "color",
+                    "value": [v, 0.2, 0.0]
+                }})
+            };
+            c.ok("cmd.apply", serde_json::json!({"seq": seq, "commands": [cmd]}))
+                .await;
+            c.ok(
+                "live.set",
+                serde_json::json!({"path": "/master/intensity", "value": 0.5 + f64::from(i % 5) / 10.0}),
+            )
+            .await;
+            let _ = c.pixels().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        // Let the last compile land and the stream follow it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut last = c.pixels().await;
+        for _ in 0..5 {
+            last = c.pixels().await;
+        }
+        (first.epoch, last.epoch)
+    });
+    let report = served.stop();
+    drop(cap);
+    assert!(
+        last_epoch > first_epoch,
+        "structural edits installed new epochs"
+    );
+    assert!(report.totals.frames > 20, "{report:?}");
+    assert!(report.output.packets > 0, "{report:?}");
+    assert_eq!(
+        report.output.leaked_retirements, 0,
+        "retired output packages must reach the Graveyard, never leak: {report:?}"
+    );
+    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
+    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+}

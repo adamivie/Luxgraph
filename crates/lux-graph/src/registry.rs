@@ -362,3 +362,111 @@ impl NodeRegistry {
         self.types.values().map(|t| t.descriptor())
     }
 }
+
+/// JSON form of one param kind (descriptor export, 02-20).
+fn kind_json(k: &ParamKind) -> serde_json::Value {
+    use serde_json::json;
+    match k {
+        ParamKind::Float {
+            min,
+            max,
+            default,
+            unit,
+        } => {
+            json!({"kind": "float", "min": min, "max": max, "default": default, "unit": format!("{unit:?}")})
+        }
+        ParamKind::Int { min, max, default } => {
+            json!({"kind": "int", "min": min, "max": max, "default": default})
+        }
+        ParamKind::Bool { default } => json!({"kind": "bool", "default": default}),
+        ParamKind::Enum { options, default } => json!({
+            "kind": "enum",
+            "options": options.iter().map(|(k, l)| json!({"key": k, "label": l})).collect::<Vec<_>>(),
+            "default": default,
+        }),
+        ParamKind::Color { default } => {
+            json!({"kind": "color", "default": default.to_rgbw(), "alpha": default.a})
+        }
+        ParamKind::Vec { n, default, unit } => {
+            json!({"kind": "vec", "n": n, "default": default, "unit": format!("{unit:?}")})
+        }
+        ParamKind::Seed => json!({"kind": "seed"}),
+        ParamKind::Selection => json!({"kind": "selection"}),
+        ParamKind::Text { default } => json!({"kind": "text", "default": default}),
+    }
+}
+
+fn port_json(p: &PortDescriptor) -> serde_json::Value {
+    serde_json::json!({
+        "key": p.key,
+        "label": p.label,
+        "type": serde_json::to_value(p.ty).unwrap_or(serde_json::Value::Null),
+        "required": p.required,
+    })
+}
+
+/// Every descriptor of `registry` as JSON, sorted by type ref (02-20): the source of the
+/// editor's node palette, param inspectors (ranges, units, docs) and the generated TS types.
+#[must_use]
+pub fn export_descriptors(registry: &NodeRegistry) -> serde_json::Value {
+    let mut ds: Vec<&NodeDescriptor> = registry.descriptors().collect();
+    ds.sort_by_key(|d| d.ty);
+    serde_json::Value::Array(
+        ds.into_iter()
+            .map(|d| {
+                serde_json::json!({
+                    "ty": d.ty,
+                    "category": format!("{:?}", d.category),
+                    "label": d.label,
+                    "doc": d.doc,
+                    "deterministic": d.deterministic,
+                    "inputs": d.inputs.iter().map(port_json).collect::<Vec<_>>(),
+                    "outputs": d.outputs.iter().map(port_json).collect::<Vec<_>>(),
+                    "params": d.params.iter().map(|p| serde_json::json!({
+                        "key": p.key,
+                        "label": p.label,
+                        "modulatable": p.modulatable,
+                        "doc": p.doc,
+                        "spec": kind_json(&p.kind),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_export_is_complete_and_sorted() {
+        let reg = NodeRegistry::builtin();
+        let v = export_descriptors(&reg);
+        let arr = v.as_array().map(Vec::as_slice).unwrap_or_default();
+        assert_eq!(arr.len(), reg.len());
+        let tys: Vec<&str> = arr.iter().filter_map(|d| d["ty"].as_str()).collect();
+        let mut sorted = tys.clone();
+        sorted.sort_unstable();
+        assert_eq!(tys, sorted);
+        let solid = arr.iter().find(|d| d["ty"] == "lux.gen.solid@1");
+        assert!(solid.is_some_and(
+            |d| d["outputs"][0]["type"].is_object() || d["outputs"][0]["type"].is_string()
+        ));
+        // Every float param exports a range.
+        for d in arr {
+            for p in d["params"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                if p["spec"]["kind"] == "float" {
+                    assert!(
+                        p["spec"]["min"].is_number() && p["spec"]["max"].is_number(),
+                        "{p}"
+                    );
+                }
+            }
+        }
+    }
+}

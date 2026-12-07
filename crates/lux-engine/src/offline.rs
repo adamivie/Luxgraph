@@ -18,6 +18,7 @@ use lux_output::{FrameBusReader, FrameOut, frame_bus};
 use lux_render::pool::build_render_pool;
 
 use crate::engine::{EVENT_RING, EngineError, Prepared, RETIRED_RING, RT_EVENT_RING, SWAP_RING};
+use crate::gpu_show::Latency;
 use crate::render::{RenderCounters, RenderIo, Renderer, Retired, RtState};
 use crate::show::{CompiledShow, ShowSwap};
 
@@ -66,12 +67,16 @@ impl Offline {
         lux_core::rt::log::init(crate::engine::RT_LOG_CAPACITY);
         let Prepared {
             compiler,
-            swap,
+            mut swap,
             render_hz,
             bpm,
             boot_events,
             ..
         } = prepared;
+        // Offline renders are frame-exact: each tick waits for its own GPU download.
+        if let Some(g) = swap.gpu.as_mut() {
+            g.set_latency(Latency::Synchronous);
+        }
         let show = Arc::clone(&swap.show);
         let grid = FrameGrid::new(clock.now(), f64::from(render_hz))
             .map_err(|e| EngineError::io("render rate", std::io::Error::other(e.to_string())))?;
@@ -197,7 +202,10 @@ impl Offline {
     ///
     /// # Errors
     /// [`EngineError::RingFull`].
-    pub fn send_swap(&mut self, swap: ShowSwap) -> Result<(), EngineError> {
+    pub fn send_swap(&mut self, mut swap: ShowSwap) -> Result<(), EngineError> {
+        if let Some(g) = swap.gpu.as_mut() {
+            g.set_latency(Latency::Synchronous);
+        }
         self.swaps
             .push(Box::new(swap))
             .map_err(|_| EngineError::RingFull("swap"))
@@ -227,6 +235,12 @@ impl Offline {
                 self.node_faults += 1;
             }
         }
+    }
+
+    /// Counters of the GPU path of the current epoch (`None`: the epoch renders on the CPU).
+    #[must_use]
+    pub fn gpu_stats(&self) -> Option<crate::gpu_show::GpuTickStats> {
+        self.renderer.state().gpu.as_ref().map(|g| g.stats())
     }
 
     /// [`Offline::tick`] then [`Offline::housekeeping`].

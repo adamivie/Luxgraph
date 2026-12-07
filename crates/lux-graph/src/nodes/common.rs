@@ -8,7 +8,7 @@ use lux_model::doc::graph::{PortType, PortTypeSpec, TypeClass, VarId};
 use lux_core::Diagnostic;
 
 use crate::context::EvalCtx;
-use crate::ir::{IrBuilder, PixelAttr, Val};
+use crate::ir::{IrBuilder, Op, PixelAttr, Val};
 use crate::node::{KernelNode, NodeError};
 use crate::params::ParamRefs;
 use crate::registry::{
@@ -377,6 +377,52 @@ pub(crate) fn emit_opaque(b: &mut IrBuilder, p: &ParamRefs, rgbw: [Val; 4]) {
 /// Mixes two colours.
 pub(crate) fn mix4(b: &mut IrBuilder, a: [Val; 4], c: [Val; 4], t: Val) -> [Val; 4] {
     [0, 1, 2, 3].map(|k| b.mix(a[k], c[k], t))
+}
+
+/// Anti-aliased periodic pulse, the shared profile of the chase nodes.
+///
+/// `m ∈ [0, period)` is the position behind the start of the current pulse and `px` the size of
+/// one pixel, both in the same unit. The pulse occupies `[0, width)`; its rising edge ramps up
+/// over `rise` and its falling edge down over `fall` (smoothstep), and **every edge ramps over
+/// at least one pixel**: the rising ramp spans `[min(0, rise − px), rise]`, the falling ramp
+/// `[min(width − fall, width − px), width]`. With ramps of a pixel or more this is exactly the
+/// former soft profile; a hard edge (ramp 0) becomes the one-pixel box-filter coverage of the
+/// edge (a pixel `[m, m + 1)` fully inside is 1, one fully outside 0), so a pulse aligned to
+/// whole pixels still renders crisply while a moving pulse moves smoothly. The next pulse's
+/// rising edge, which reaches back over the wrap by up to one pixel, is added, so the result
+/// is continuous in `m` everywhere, wrap included (for `width ≤ period`).
+///
+/// This is the conditioning rule of `Op::Div`: the pulse changes by at most ~1.5 per pixel of
+/// `m`, so a last-bit difference in `m` between the CPU and a GPU moves the output by
+/// ~1e-6 instead of switching a pixel fully on or off. A zero (or negative) width renders 0.
+pub(crate) fn aa_pulse(
+    b: &mut IrBuilder,
+    m: Val,
+    period: Val,
+    width: Val,
+    rise: Val,
+    fall: Val,
+    px: Val,
+) -> Val {
+    let zero = b.konst(0.0);
+    let one = b.konst(1.0);
+    let r_lo = b.sub(rise, px);
+    let r_lo = b.min(r_lo, zero);
+    let f_soft = b.sub(width, fall);
+    let f_px = b.sub(width, px);
+    let f_lo = b.min(f_soft, f_px);
+    let shape = |b: &mut IrBuilder, y: Val| {
+        let up = b.smoothstep(r_lo, rise, y);
+        let down = b.smoothstep(f_lo, width, y);
+        let keep = b.sub(one, down);
+        b.mul(up, keep)
+    };
+    let here = shape(b, m);
+    let ahead = b.sub(m, period);
+    let next = shape(b, ahead);
+    let k = b.add(here, next);
+    let has = b.bin(Op::Lt, zero, width);
+    b.mul(k, has)
 }
 
 /// Scales a colour.

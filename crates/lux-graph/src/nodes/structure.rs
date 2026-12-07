@@ -46,6 +46,66 @@ static GRAPH_OUTPUT_DESC: NodeDescriptor = NodeDescriptor {
     deterministic: true,
 };
 
+static FEEDBACK_DESC: NodeDescriptor = NodeDescriptor {
+    ty: crate::feedback::FEEDBACK,
+    category: Category::Structure,
+    label: "Feedback",
+    doc: "Outputs its input from the previous tick (one-tick delay). The only node that may \
+          close a cycle; a field input is rasterized first. Starts transparent black.",
+    inputs: Cow::Borrowed(&[port("in", "In", PortType::Frame, true)]),
+    outputs: Cow::Borrowed(&[port("out", "Out", PortType::Frame, false)]),
+    params: Cow::Borrowed(&[]),
+    default_on_error: ErrorPolicy::Black,
+    deterministic: true,
+};
+
+static FEEDBACK_READ_DESC: NodeDescriptor = NodeDescriptor {
+    ty: crate::feedback::FEEDBACK_READ,
+    category: Category::Structure,
+    label: "Feedback (read)",
+    doc: "Compiler-inserted read half of a feedback node: last tick's buffer.",
+    inputs: Cow::Borrowed(&[]),
+    outputs: Cow::Borrowed(&[port("out", "Out", PortType::Frame, false)]),
+    params: Cow::Borrowed(&[text(
+        "of",
+        "Feedback node",
+        "",
+        "Original feedback node id.",
+    )]),
+    default_on_error: ErrorPolicy::Black,
+    deterministic: true,
+};
+
+static FEEDBACK_WRITE_DESC: NodeDescriptor = NodeDescriptor {
+    ty: crate::feedback::FEEDBACK_WRITE,
+    category: Category::Structure,
+    label: "Feedback (write)",
+    doc: "Compiler-inserted write half of a feedback node: stores this tick's value.",
+    inputs: Cow::Borrowed(&[port("in", "In", PortType::Frame, true)]),
+    outputs: Cow::Borrowed(&[]),
+    params: Cow::Borrowed(&[text(
+        "of",
+        "Feedback node",
+        "",
+        "Original feedback node id.",
+    )]),
+    default_on_error: ErrorPolicy::Black,
+    deterministic: true,
+};
+
+static SUBGRAPH_DESC: NodeDescriptor = NodeDescriptor {
+    ty: crate::subgraph::SUBGRAPH,
+    category: Category::Structure,
+    label: "Subgraph",
+    doc: "Inlines the graph named by `graph`; its ports are that graph's interface and its \
+          `{node}__{param}` params override inner params (exposed params).",
+    inputs: Cow::Borrowed(&[]),
+    outputs: Cow::Borrowed(&[]),
+    params: Cow::Borrowed(&[text("graph", "Graph", "", "Inner graph id.")]),
+    default_on_error: ErrorPolicy::Black,
+    deterministic: true,
+};
+
 static CONSTANT_SCALAR_DESC: NodeDescriptor = NodeDescriptor {
     ty: CONSTANT_SCALAR,
     category: Category::Structure,
@@ -116,6 +176,42 @@ pub(crate) fn register(r: &mut NodeRegistry) {
         Def {
             desc: &GRAPH_OUTPUT_DESC,
             build: |_| Ok(BuiltNode::Structural),
+            state: None,
+        }
+    );
+    for desc in [&FEEDBACK_READ_DESC, &FEEDBACK_WRITE_DESC] {
+        crate::register_node!(
+            r,
+            Def {
+                desc,
+                build: |_| Ok(BuiltNode::Structural),
+                state: None,
+            }
+        );
+    }
+    crate::register_node!(
+        r,
+        Def {
+            desc: &FEEDBACK_DESC,
+            build: |_| {
+                Err(lux_core::Diagnostic::error(
+                    "E0207",
+                    "feedback node was not split by the compiler",
+                ))
+            },
+            state: None,
+        }
+    );
+    crate::register_node!(
+        r,
+        Def {
+            desc: &SUBGRAPH_DESC,
+            build: |_| {
+                Err(lux_core::Diagnostic::error(
+                    "E0206",
+                    "subgraph was not expanded (no graph resolver for this compile)",
+                ))
+            },
             state: None,
         }
     );

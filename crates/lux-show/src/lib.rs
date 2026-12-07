@@ -23,8 +23,11 @@
 //! assert!(time.playing && time.discontinuity);
 //! ```
 //!
+//! M1d skeleton: [`tap_tempo`] (mixer agent).
+//!
 //! **Owner:** show agent.
 
+pub mod tap_tempo;
 pub mod transport;
 
 pub use transport::{

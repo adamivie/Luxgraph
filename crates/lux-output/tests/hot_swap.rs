@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lux_color::LinearPlanes;
-use lux_core::clock::VirtualClock;
+use lux_core::clock::{Clock, VirtualClock};
 use lux_core::id::{ControllerId, Id, PropId};
 use lux_core::rt::SlotId;
 use lux_core::rt::overrides::{FrameFlags, OutputOverrides};
@@ -583,4 +583,102 @@ fn removed_device_gets_black_and_termination() {
     );
     sched.shutdown(&clock);
     drop(rx_a);
+}
+
+/// Runs one scheduler for `span` of virtual time with 2 sACN devices, publishing a render frame
+/// every 4 wakes and (if `swap_every > 0`) installing a package for a new epoch with the same
+/// stage every `swap_every` wakes. Every wake is 200 µs late, as on a real clock. Returns
+/// `(device frames sent, swaps activated)`.
+fn run_with_swaps(swap_every: u32, span: Duration) -> (u64, u64) {
+    let rx_a = receiver();
+    let rx_b = receiver();
+    let ics = IcDb::builtin().unwrap();
+    let props = [line(1, 10), line(2, 10)];
+    let ctls = vec![
+        sacn_controller(1, 1, 1, rx_a.local_addr().unwrap().port()),
+        sacn_controller(2, 2, 2, rx_b.local_addr().unwrap().port()),
+    ];
+    let s = stage(&props, &ctls);
+    let inp = inputs(&s);
+    let n_px = inp.pixels.len as usize;
+    let mut planner = OutputPlanner::new();
+    let mut epoch = 1u64;
+    let compile = |planner: &mut OutputPlanner, e: u64| {
+        let mut params = ParamTableBuilder::new();
+        Arc::new(planner.compile(
+            &s,
+            &inp.patch,
+            &inp.pixels,
+            &mut params,
+            &PlanCx::new(&ics, 40.0, Epoch(e)),
+        ))
+    };
+    let mut plan = compile(&mut planner, epoch);
+    let pkg = OutputRtPackage::build_with(Arc::clone(&plan), None);
+    let mut mirror = pkg.mirror();
+    let (mut bus, reader) = frame_bus(&FrameOut::empty(
+        plan.arena_bytes as usize * 2,
+        plan.devices.len() * 2,
+    ));
+    publish(&mut bus, &plan, n_px, 1, 0.5);
+    let overrides = Arc::new(OutputOverrides::new(true));
+    let counters = Arc::new(OutputCounters::default());
+    let mut sched = OutputScheduler::new(reader, overrides, Arc::clone(&counters))
+        .with_spin_window(Duration::ZERO);
+    sched.install(Box::new(pkg));
+    let start = MonoNs(1_000_000_000);
+    let clock = VirtualClock::auto_advancing(start);
+    let end = start.add_ns(u64::try_from(span.as_nanos()).unwrap());
+    let mut frame = 1u64;
+    let mut wakes = 0u32;
+    // Warm-up: let the first package activate and settle.
+    for _ in 0..8 {
+        assert!(sched.run_once(&clock));
+    }
+    let base = counters.device_frames.load(Ordering::Relaxed);
+    let t0 = clock.now();
+    while clock.now() < end {
+        clock.advance(Duration::from_micros(200));
+        assert!(sched.run_once(&clock));
+        wakes += 1;
+        if swap_every > 0 && wakes.is_multiple_of(swap_every) {
+            epoch += 1;
+            plan = compile(&mut planner, epoch);
+            let pkg = OutputRtPackage::build_with(Arc::clone(&plan), Some(&mirror));
+            mirror = pkg.mirror();
+            sched.install(Box::new(pkg));
+            drop(sched.take_retired());
+        }
+        if wakes.is_multiple_of(4) || swap_every > 0 && wakes.is_multiple_of(swap_every) {
+            frame += 1;
+            publish(&mut bus, &plan, n_px, frame, 0.5);
+        }
+    }
+    let sent = counters.device_frames.load(Ordering::Relaxed) - base;
+    let elapsed = clock.now().0 - t0.0;
+    sched.shutdown(&clock);
+    drop((rx_a, rx_b));
+    // Normalise to the same elapsed time (the runs end on slightly different wakes).
+    let per_s = sent as f64 * 1.0e9 / elapsed as f64;
+    (
+        per_s.round() as u64,
+        counters.activations.load(Ordering::Relaxed),
+    )
+}
+
+/// M1d edit storm regression: a package swap must never skip a device frame. Every device
+/// keeps sending at its full rate however often packages are swapped (before the fix, each
+/// activation discarded the old package's queued frame and resumed one grid index later).
+#[test]
+fn swaps_never_skip_device_frames() {
+    let span = Duration::from_secs(4);
+    let (steady, one) = run_with_swaps(0, span);
+    let (stormy, swaps) = run_with_swaps(10, span);
+    assert_eq!(one, 1);
+    assert!(swaps > 20, "{swaps} activations");
+    // 2 devices at 40 Hz; allow one frame per device of rounding.
+    assert!(
+        steady.abs_diff(stormy) <= 2,
+        "device frames/s: {steady} steady vs {stormy} with {swaps} swaps"
+    );
 }

@@ -8,6 +8,13 @@
 //!
 //! Before a node's step runs, the runtime composes that node's params into the instance's
 //! param block (02 §3.7: `slots[id].smoothed` → in-graph wire → clamp).
+//!
+//! M1d additions: fused kernels ([`Step::FusedKernel`], one VM program for several kernel
+//! nodes, 02 §6.11), Texels-domain kernels writing textures ([`Step::TexelKernel`]), texture
+//! registers ([`GraphProgram::textures`]), feedback pairs ([`Step::FeedbackRead`] /
+//! [`Step::FeedbackWrite`], 02 §6.7), Effect-graph inputs ([`Step::InputFrame`]), preview taps
+//! ([`GraphProgram::taps`]) and the backend-neutral [`RenderPlan`] / [`ResolvedTypes`] kept
+//! with the program for the GPU executor and `graph.types`.
 
 use std::sync::Arc;
 
@@ -17,8 +24,10 @@ use lux_core::rt::SlotId;
 use lux_model::doc::graph::{ErrorPolicy, NodeTypeRef};
 use smallvec::SmallVec;
 
+use crate::infer::ResolvedTypes;
 use crate::instance::GraphInstanceId;
 use crate::ir::VmProgram;
+use crate::plan::RenderPlan;
 use crate::registry::{BuiltinOp, ParamKind};
 use crate::state::{StateDecl, StateInit, StateKey};
 
@@ -31,6 +40,8 @@ pub enum ValueRef {
     Control(u16),
     /// Control register holding a Scalar, read as a grey colour (`[v, v, v, 0]`).
     ControlGray(u16),
+    /// Texture register ([`GraphProgram::textures`]).
+    Texture(u16),
 }
 
 /// One scheduled step (02 §6.12, M0 subset).
@@ -105,6 +116,63 @@ pub enum Step {
         /// Register.
         frame: u16,
     },
+    /// Fused kernel (02 §6.11): several kernel nodes lowered into one VM program. Every
+    /// member's params are composed, the `prepare` list runs each node's control part (a node
+    /// inlined into several kernels prepares exactly once, in its first kernel), then the VM
+    /// runs over all pixels.
+    FusedKernel {
+        /// Index into [`GraphProgram::kernels`].
+        kernel: u16,
+        /// Member node slots in topological order (fault isolation: any faulted member
+        /// blacks out the kernel's output).
+        members: SmallVec<[u16; 8]>,
+        /// Members whose `prepare` runs in this step.
+        prepare: SmallVec<[u16; 8]>,
+        /// Kernel input ports (frames, controls, textures).
+        inputs: SmallVec<[Option<ValueRef>; 4]>,
+        /// Output frame register.
+        output: u16,
+        /// Member whose per-pixel state the kernel reads/writes (at most one per kernel).
+        state_node: Option<u16>,
+    },
+    /// Texels-domain kernel (02 §7.1): evaluates a fused field over the texel grid of a
+    /// texture register (`FieldToTex`), then refreshes its mip chain.
+    TexelKernel {
+        /// Index into [`GraphProgram::kernels`].
+        kernel: u16,
+        /// Member node slots (see [`Step::FusedKernel`]).
+        members: SmallVec<[u16; 8]>,
+        /// Members whose `prepare` runs in this step.
+        prepare: SmallVec<[u16; 8]>,
+        /// Kernel input ports (controls and textures; frames are not texel-evaluable).
+        inputs: SmallVec<[Option<ValueRef>; 4]>,
+        /// Destination texture register.
+        texture: u16,
+    },
+    /// Feedback read half (02 §6.7): copy last frame's value from the pair's persistent state
+    /// (5 planes) into a frame register. Runs before anything reads it.
+    FeedbackRead {
+        /// Program-local state index of the pair's buffer.
+        state: u32,
+        /// Destination frame register.
+        dst: u16,
+    },
+    /// Feedback write half: store a frame into the pair's state for the next frame. Always at
+    /// the end of the program (after every read).
+    FeedbackWrite {
+        /// Program-local state index of the pair's buffer.
+        state: u32,
+        /// Source frame register (`None` = unconnected: writes black).
+        src: Option<u16>,
+    },
+    /// Effect-graph input (02 §4.1 `GraphKind::Effect`): copy external input `index` (e.g. the
+    /// insert's dry signal) into a frame register; black when the caller passes none.
+    InputFrame {
+        /// External input index ([`GraphProgram::inputs`]).
+        index: u16,
+        /// Destination frame register.
+        dst: u16,
+    },
 }
 
 /// Runtime kind of a node slot.
@@ -178,8 +246,32 @@ pub struct ParamLayout {
     pub defaults: Box<[f32]>,
 }
 
-/// The compiled program of one graph instance.
-#[derive(Debug)]
+/// A texture register of a program (02 §6.13 `ResourceDesc::Texture`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TextureDesc {
+    /// Width in texels.
+    pub w: u32,
+    /// Height in texels.
+    pub h: u32,
+    /// Keeps a mip chain (sampled with LOD by `Project`).
+    pub mips: bool,
+}
+
+/// A preview tap compiled into the program (`node_tap`, 01-10): the tapped output stays
+/// materialized and live until the end of the program (fusion rule M1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramTap {
+    /// Document node (derived id for nodes inside subgraphs).
+    pub node: NodeId,
+    /// Output port key.
+    pub port: smol_str::SmolStr,
+    /// Where the value lives after `eval`.
+    pub value: ValueRef,
+}
+
+/// The compiled program of one graph instance. Cloning is cheap (VM programs, plan and types
+/// are shared), which per-graph compile reuse uses to rebind param slots.
+#[derive(Clone, Debug)]
 pub struct GraphProgram {
     /// Source graph.
     pub graph: GraphId,
@@ -194,7 +286,7 @@ pub struct GraphProgram {
     /// Node slots.
     pub nodes: Box<[NodeSpec]>,
     /// VM programs of kernel steps.
-    pub kernels: Box<[VmProgram]>,
+    pub kernels: Arc<[VmProgram]>,
     /// Param layout.
     pub params: ParamLayout,
     /// Derived uniform count.
@@ -207,6 +299,16 @@ pub struct GraphProgram {
     pub state: Box<[StateDecl]>,
     /// Register holding the `out` Frame (`None` → black).
     pub output: Option<u16>,
+    /// Texture registers.
+    pub textures: Box<[TextureDesc]>,
+    /// External inputs of an Effect graph, by interface key ([`Step::InputFrame`]).
+    pub inputs: Box<[smol_str::SmolStr]>,
+    /// Compiled preview taps.
+    pub taps: Box<[ProgramTap]>,
+    /// Backend-neutral schedule + resources (CPU and GPU executors, 02 §6.12–6.13).
+    pub plan: Arc<RenderPlan>,
+    /// Inferred port types (retained for `graph.types`).
+    pub types: Arc<ResolvedTypes>,
     /// Diagnostics.
     pub diagnostics: Arc<[Diagnostic]>,
 }
@@ -222,5 +324,21 @@ impl GraphProgram {
     #[must_use]
     pub fn has_errors(&self) -> bool {
         lux_core::diag::has_errors(&self.diagnostics)
+    }
+
+    /// The tap of `(node, port)`, if compiled in.
+    #[must_use]
+    pub fn tap(&self, node: NodeId, port: &str) -> Option<&ProgramTap> {
+        self.taps.iter().find(|t| t.node == node && t.port == port)
+    }
+
+    /// A copy of this program whose live params are fed by `slot_ids` (per-graph compile
+    /// reuse after the show's param table was rebuilt, 02 §6.15). Cheap: kernels, plan and
+    /// types are shared.
+    #[must_use]
+    pub fn with_slot_ids(&self, slot_ids: Box<[Option<SlotId>]>) -> Self {
+        let mut p = self.clone();
+        p.params.slot_ids = slot_ids;
+        p
     }
 }

@@ -116,32 +116,86 @@ pub enum PortTypeSpec {
     },
 }
 
-/// Blend mode of a layer / channel strip (02 §5.5 `lux-render::blend`). M0 implements the five
-/// listed variants; later modes are added by the render/graph owner.
+/// Blend mode of a layer / channel strip (05 §5.3, 02 §15.5; kernels in `lux-render::blend`,
+/// WGSL twins in `lux-render::blend_gpu`).
+///
+/// The slot index ([`BlendMode::index`]) is the value of the live enum slot `/…/mixer/blend`
+/// and of `comp.blend`'s `mode` param, so variants are **append-only**: the M0 indices 0–4 are
+/// fixed and every later mode gets the next free index. [`BlendMode::from_index`] is total
+/// over [`BlendMode::ALL`]. `Lighten`, `Darken` and `Over` are accepted as JSON aliases of
+/// `Max`, `Min` and `Normal`. Owner: mixer agent (M1d-interfaces D8).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum BlendMode {
-    /// Porter-Duff over.
+    /// Porter-Duff over (`C = s + d·(1 − sa)`).
+    #[serde(alias = "Over")]
     Normal,
     /// Additive (05 strip default).
     #[default]
     Add,
-    /// Multiply.
+    /// Multiply (`B = S·D`).
     Multiply,
-    /// Screen.
+    /// Screen (`B = S + D − S·D`, HDR-split).
     Screen,
-    /// Per-channel max (HTP-like).
+    /// Per-channel max of straight colours (`B = max(S, D)`, "Lighten").
+    #[serde(alias = "Lighten")]
     Max,
+    /// Per-channel min of straight colours (`B = min(S, D)`, "Darken").
+    #[serde(alias = "Darken")]
+    Min,
+    /// `C = max(d − s, 0)`, `A = da`.
+    Subtract,
+    /// `B = |S − D|`.
+    Difference,
+    /// Overlay (HDR-split).
+    Overlay,
+    /// W3C soft light (HDR-split).
+    SoftLight,
+    /// Hard light (overlay with the layers swapped; HDR-split).
+    HardLight,
+    /// Exclusion `B = S + D − 2·S·D` (HDR-split).
+    Exclusion,
+    /// Luma mask: the layer is invisible, its luma reveals the layers below.
+    Mask,
+    /// Inverted luma mask.
+    InverseMask,
+    /// Alpha mask: the layer's α reveals the layers below.
+    AlphaMask,
+    /// Highest takes precedence: per-channel max of premultiplied values, α max.
+    Htp,
+    /// Latest takes precedence: Normal, except fully transparent source pixels never overwrite.
+    Ltp,
 }
 
 impl BlendMode {
-    /// All M0 modes in slot-index order (the enum slot value of `/…/mixer/blend`).
+    /// All M0 modes in slot-index order.
     pub const M0: [Self; 5] = [
         Self::Normal,
         Self::Add,
         Self::Multiply,
         Self::Screen,
         Self::Max,
+    ];
+
+    /// Every mode in slot-index order (`ALL[i].index() == i`).
+    pub const ALL: [Self; 17] = [
+        Self::Normal,
+        Self::Add,
+        Self::Multiply,
+        Self::Screen,
+        Self::Max,
+        Self::Min,
+        Self::Subtract,
+        Self::Difference,
+        Self::Overlay,
+        Self::SoftLight,
+        Self::HardLight,
+        Self::Exclusion,
+        Self::Mask,
+        Self::InverseMask,
+        Self::AlphaMask,
+        Self::Htp,
+        Self::Ltp,
     ];
 
     /// Slot index.
@@ -153,20 +207,73 @@ impl BlendMode {
             Self::Multiply => 2,
             Self::Screen => 3,
             Self::Max => 4,
+            Self::Min => 5,
+            Self::Subtract => 6,
+            Self::Difference => 7,
+            Self::Overlay => 8,
+            Self::SoftLight => 9,
+            Self::HardLight => 10,
+            Self::Exclusion => 11,
+            Self::Mask => 12,
+            Self::InverseMask => 13,
+            Self::AlphaMask => 14,
+            Self::Htp => 15,
+            Self::Ltp => 16,
         }
     }
 
     /// Mode from a slot index (out of range → `None`).
     #[must_use]
     pub const fn from_index(i: u16) -> Option<Self> {
-        match i {
-            0 => Some(Self::Normal),
-            1 => Some(Self::Add),
-            2 => Some(Self::Multiply),
-            3 => Some(Self::Screen),
-            4 => Some(Self::Max),
-            _ => None,
+        if (i as usize) < Self::ALL.len() {
+            Some(Self::ALL[i as usize])
+        } else {
+            None
         }
+    }
+
+    /// Canonical name (the serde form, e.g. `"SoftLight"`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Add => "Add",
+            Self::Multiply => "Multiply",
+            Self::Screen => "Screen",
+            Self::Max => "Max",
+            Self::Min => "Min",
+            Self::Subtract => "Subtract",
+            Self::Difference => "Difference",
+            Self::Overlay => "Overlay",
+            Self::SoftLight => "SoftLight",
+            Self::HardLight => "HardLight",
+            Self::Exclusion => "Exclusion",
+            Self::Mask => "Mask",
+            Self::InverseMask => "InverseMask",
+            Self::AlphaMask => "AlphaMask",
+            Self::Htp => "Htp",
+            Self::Ltp => "Ltp",
+        }
+    }
+
+    /// Mode by name, case-insensitive, including the aliases `Lighten`, `Darken` and `Over`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let alias = [
+            ("lighten", Self::Max),
+            ("darken", Self::Min),
+            ("over", Self::Normal),
+        ];
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|m| m.name().eq_ignore_ascii_case(name))
+            .or_else(|| {
+                alias
+                    .iter()
+                    .find(|(a, _)| a.eq_ignore_ascii_case(name))
+                    .map(|(_, m)| *m)
+            })
     }
 }
 
@@ -355,10 +462,27 @@ mod tests {
 
     #[test]
     fn blend_index_roundtrip() {
-        for m in BlendMode::M0 {
-            assert_eq!(BlendMode::from_index(m.index()), Some(m));
+        for (i, m) in BlendMode::ALL.iter().enumerate() {
+            assert_eq!(usize::from(m.index()), i);
+            assert_eq!(BlendMode::from_index(m.index()), Some(*m));
+            assert_eq!(BlendMode::from_name(m.name()), Some(*m));
+            let j = serde_json::to_value(m).unwrap();
+            assert_eq!(j, serde_json::Value::from(m.name()));
+            assert_eq!(serde_json::from_value::<BlendMode>(j).unwrap(), *m);
         }
-        assert_eq!(BlendMode::from_index(5), None);
+        assert_eq!(&BlendMode::ALL[..5], &BlendMode::M0);
+        assert_eq!(BlendMode::from_index(17), None);
+        assert_eq!(BlendMode::from_name("lighten"), Some(BlendMode::Max));
+        for (alias, m) in [
+            ("Lighten", BlendMode::Max),
+            ("Darken", BlendMode::Min),
+            ("Over", BlendMode::Normal),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<BlendMode>(alias.into()).unwrap(),
+                m
+            );
+        }
         assert_eq!(PortType::Field(Elem::Color).to_string(), "Field<Color>");
     }
 

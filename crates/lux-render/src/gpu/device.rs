@@ -1,0 +1,488 @@
+//! Device ownership (01 §25 `GpuContext`, §8.4 device loss).
+//!
+//! [`GpuContext::new`] enumerates adapters, ranks them (discrete → integrated → virtual →
+//! other → software; native backends before GL), creates the device with the adapter's own
+//! limits and installs two callbacks:
+//!
+//! * **device lost**: sets the lost flag (a relaxed atomic Render polls with
+//!   [`GpuContext::is_lost`]) and stores a [`DeviceLostEvent`] for Control
+//!   ([`GpuContext::take_lost_event`]). Control then recompiles the show for the CPU backend
+//!   (`lux_engine::gpu_backend`); Render holds the last good frame until that swap lands;
+//! * **uncaptured error**: counts and keeps the last message instead of wgpu's default
+//!   handler, which panics (a panic on Render is never acceptable).
+//!
+//! Everything here is blocking and runs on Control or Worker threads; Render only reads the
+//! atomics.
+
+// The two `Mutex`es below are written by wgpu's device-lost / uncaptured-error callbacks
+// (with `try_lock`, never blocking there) and read by Control. Render only reads the
+// `lost` atomic (M1d-interfaces D10), so no lock is ever taken on an RT thread.
+#![allow(
+    clippy::disallowed_types,
+    reason = "callback-to-Control mailboxes; never touched on Render (D10)"
+)]
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use lux_core::Epoch;
+use lux_graph::caps::{BackendKind, EngineCaps, GpuCaps};
+use thiserror::Error;
+
+use super::executor::SystemKernels;
+use super::scope::GpuValidationError;
+
+/// Upper bound of the GPU wait in [`GpuContext::retire`].
+pub const RETIRE_WAIT: Duration = Duration::from_secs(2);
+
+/// Environment variable that disables the GPU (`0`, `off`, `false`, `cpu`).
+pub const GPU_ENV: &str = "LUX_GPU";
+/// Environment variable selecting the backends to try (`vulkan,gl,metal,dx12`).
+pub const GPU_BACKENDS_ENV: &str = "LUX_GPU_BACKENDS";
+
+/// How to pick an adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuOptions {
+    /// Backends to try (`LUX_GPU_BACKENDS` overrides: `vulkan,gl,metal,dx12`).
+    pub backends: wgpu::Backends,
+    /// Accept software adapters (lavapipe, llvmpipe, WARP). On by default so CI runs GPU tests.
+    pub allow_software: bool,
+    /// Disable the GPU entirely (`--cpu` / `LUX_GPU=0`).
+    pub disabled: bool,
+}
+
+impl Default for GpuOptions {
+    fn default() -> Self {
+        Self {
+            backends: wgpu::Backends::all(),
+            allow_software: true,
+            disabled: false,
+        }
+    }
+}
+
+impl GpuOptions {
+    /// Applies `LUX_GPU` and `LUX_GPU_BACKENDS` from the environment on top of `self`.
+    #[must_use]
+    pub fn with_env(mut self) -> Self {
+        if let Some(v) = std::env::var_os(GPU_ENV) {
+            let v = v.to_string_lossy().trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "0" | "off" | "false" | "cpu" | "no") {
+                self.disabled = true;
+            }
+        }
+        if let Some(v) = std::env::var_os(GPU_BACKENDS_ENV) {
+            let parsed = wgpu::Backends::from_comma_list(&v.to_string_lossy());
+            if !parsed.is_empty() {
+                self.backends = parsed;
+            }
+        }
+        self
+    }
+}
+
+/// Why no device was created. The engine logs it and stays on the CPU backend.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum GpuInitError {
+    /// Disabled by options.
+    #[error("GPU disabled by configuration")]
+    Disabled,
+    /// No adapter matched.
+    #[error("no suitable GPU adapter: {0}")]
+    NoAdapter(String),
+    /// `request_device` failed.
+    #[error("request_device failed: {0}")]
+    Device(String),
+}
+
+/// Posted by the device-lost callback; Control recompiles the show for the CPU backend
+/// (01 §8.4). Render never blocks on it: it reads [`GpuContext::is_lost`] each tick and falls
+/// back to the CPU program of the *current* epoch only after the recompile swaps in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceLostEvent {
+    /// Epoch running when the loss was observed.
+    pub epoch: Epoch,
+    /// wgpu's reason text.
+    pub reason: String,
+}
+
+/// State shared with the wgpu callbacks.
+#[derive(Debug, Default)]
+struct Shared {
+    lost: AtomicBool,
+    epoch: AtomicU64,
+    lost_event: Mutex<Option<DeviceLostEvent>>,
+    uncaptured: AtomicU64,
+    last_uncaptured: Mutex<Option<String>>,
+}
+
+/// Shared device handles (Render submits, Compiler Workers create pipelines).
+#[derive(Debug)]
+pub struct GpuContext {
+    /// Adapter (kept for info/limits).
+    pub adapter: wgpu::Adapter,
+    /// Device (`Send + Sync`).
+    pub device: wgpu::Device,
+    /// Queue.
+    pub queue: wgpu::Queue,
+    /// Adapter description for logs/diagnostics.
+    pub info: wgpu::AdapterInfo,
+    /// Capabilities as the compiler sees them.
+    pub caps: GpuCaps,
+    shared: Arc<Shared>,
+    system: OnceLock<Result<Arc<SystemKernels>, GpuValidationError>>,
+}
+
+/// Rank of an adapter: lower is better. `None` = unusable.
+fn adapter_rank(
+    device_type: wgpu::DeviceType,
+    backend: wgpu::Backend,
+    allow_software: bool,
+) -> Option<(u8, u8)> {
+    let ty = match device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Other => 3,
+        wgpu::DeviceType::Cpu if allow_software => 4,
+        wgpu::DeviceType::Cpu => return None,
+    };
+    let backend = match backend {
+        wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
+        wgpu::Backend::Gl => 1,
+        _ => 2,
+    };
+    Some((ty, backend))
+}
+
+/// `true` for software rasterisers that some drivers report as `Other` rather than `Cpu`.
+fn looks_software(device_type: wgpu::DeviceType, name: &str, driver: &str) -> bool {
+    if device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let name = name.to_ascii_lowercase();
+    let driver = driver.to_ascii_lowercase();
+    ["llvmpipe", "lavapipe", "softpipe", "swiftshader", "warp"]
+        .iter()
+        .any(|s| name.contains(s) || driver.contains(s))
+}
+
+fn looks_virtual(device_type: wgpu::DeviceType, name: &str) -> bool {
+    if device_type == wgpu::DeviceType::VirtualGpu {
+        return true;
+    }
+    let name = name.to_ascii_lowercase();
+    [
+        "paravirtual",
+        "virgl",
+        "virtio",
+        "svga",
+        "vmware",
+        "parallels",
+    ]
+    .iter()
+    .any(|s| name.contains(s))
+}
+
+/// Builds the compiler's view of an adapter's limits.
+fn caps_of(adapter: &wgpu::Adapter, limits: &wgpu::Limits, features: wgpu::Features) -> GpuCaps {
+    let info = adapter.get_info();
+    let rgba16_storage = adapter
+        .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
+        .allowed_usages
+        .contains(wgpu::TextureUsages::STORAGE_BINDING);
+    GpuCaps {
+        max_storage_buffers_per_stage: limits.max_storage_buffers_per_shader_stage,
+        max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+        max_workgroup_size_x: limits.max_compute_workgroup_size_x,
+        max_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
+        max_texture_dimension_2d: limits.max_texture_dimension_2d,
+        storage_rgba16f: rgba16_storage,
+        shader_f16: features.contains(wgpu::Features::SHADER_F16),
+        software: looks_software(info.device_type, &info.name, &info.driver),
+    }
+}
+
+impl GpuContext {
+    /// Create a context (blocking; Control/startup only, never on Render).
+    ///
+    /// # Errors
+    /// [`GpuInitError`].
+    pub fn new(opts: &GpuOptions) -> Result<Arc<Self>, GpuInitError> {
+        if opts.disabled {
+            return Err(GpuInitError::Disabled);
+        }
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = opts.backends;
+        let instance = wgpu::Instance::new(desc);
+        let adapters = pollster::block_on(instance.enumerate_adapters(opts.backends));
+
+        let mut rejected = Vec::new();
+        let mut best: Option<((u8, u8), wgpu::Adapter)> = None;
+        for adapter in adapters {
+            let info = adapter.get_info();
+            let label = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
+            if !adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+            {
+                rejected.push(format!("{label}: no compute shaders"));
+                continue;
+            }
+            let software = looks_software(info.device_type, &info.name, &info.driver);
+            let Some(mut rank) = adapter_rank(info.device_type, info.backend, opts.allow_software)
+            else {
+                rejected.push(format!("{label}: software adapter not allowed"));
+                continue;
+            };
+            if software {
+                if !opts.allow_software {
+                    rejected.push(format!("{label}: software adapter not allowed"));
+                    continue;
+                }
+                rank.0 = 4;
+            }
+            if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                best = Some((rank, adapter));
+            }
+        }
+        let Some((_, adapter)) = best else {
+            let detail = if rejected.is_empty() {
+                format!("no adapters found for backends {:?}", opts.backends)
+            } else {
+                rejected.join("; ")
+            };
+            return Err(GpuInitError::NoAdapter(detail));
+        };
+
+        let info = adapter.get_info();
+        let limits = adapter.limits();
+        let features = adapter.features() & wgpu::Features::SHADER_F16;
+        let device_desc = wgpu::DeviceDescriptor {
+            label: Some("lux"),
+            required_features: features,
+            required_limits: limits.clone(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            ..Default::default()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&device_desc))
+            .map_err(|e| GpuInitError::Device(e.to_string()))?;
+        let caps = caps_of(&adapter, &device.limits(), device.features());
+
+        let shared = Arc::new(Shared::default());
+        {
+            let shared = Arc::clone(&shared);
+            device.set_device_lost_callback(move |reason, message| {
+                shared.lost.store(true, Ordering::Release);
+                let ev = DeviceLostEvent {
+                    epoch: Epoch(shared.epoch.load(Ordering::Relaxed)),
+                    reason: format!("{reason:?}: {message}"),
+                };
+                // `try_lock`: the callback may run on Render (inside `poll`); never block there.
+                // Losing the text is acceptable, the flag above is authoritative.
+                if let Ok(mut slot) = shared.lost_event.try_lock() {
+                    slot.get_or_insert(ev);
+                }
+            });
+        }
+        {
+            let shared = Arc::clone(&shared);
+            device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
+                shared.uncaptured.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut slot) = shared.last_uncaptured.try_lock() {
+                    *slot = Some(err.to_string());
+                }
+            }));
+        }
+
+        Ok(Arc::new(Self {
+            adapter,
+            device,
+            queue,
+            info,
+            caps,
+            shared,
+            system: OnceLock::new(),
+        }))
+    }
+
+    /// Drops `value` — GPU resources the Render thread has retired (a replaced program, the
+    /// GPU half of an old epoch) — on the calling thread, after the GPU has finished every
+    /// submission made so far. Blocking (at most [`RETIRE_WAIT`]); Graveyard / Compiler /
+    /// Control only, never Render.
+    ///
+    /// wgpu keeps each resource a submission uses alive until `maintain` triages that
+    /// submission, and `maintain` runs inside `Queue::submit` and `Device::poll` on whichever
+    /// thread calls them (wgpu-core 31, `Queue::submit` → `Device::maintain` →
+    /// `LifetimeTracker::triage_submissions`). Dropping the last user handle while a frame that
+    /// used the resource is still in flight therefore moves its destruction — driver calls
+    /// that free buffers, bind groups and pipelines — into the Render thread's next submit,
+    /// under wgpu's life-tracker lock. Waiting first triages those submissions *here*, while
+    /// `value` still holds its own handles; the drop that follows then destroys the resources
+    /// on this thread with no wgpu lock held. Returns `false` if the wait failed (timeout or
+    /// lost device; `value` is dropped anyway).
+    pub fn retire<T>(&self, value: T) -> bool {
+        debug_assert!(
+            !lux_core::rt::alloc::in_rt_section(),
+            "GpuContext::retire blocks; never call it on an RT thread"
+        );
+        let waited = self
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(RETIRE_WAIT),
+            })
+            .is_ok();
+        drop(value);
+        waited
+    }
+
+    /// `true` once the device-lost callback fired (Relaxed load, RT-safe).
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.shared.lost.load(Ordering::Relaxed)
+    }
+
+    /// Takes the pending [`DeviceLostEvent`] (Control). Returns a generic event if the flag is
+    /// set but the callback could not record its text.
+    #[must_use]
+    pub fn take_lost_event(&self) -> Option<DeviceLostEvent> {
+        if !self.shared.lost.load(Ordering::Acquire) {
+            return None;
+        }
+        let taken = self
+            .shared
+            .lost_event
+            .lock()
+            .map_or(None, |mut slot| slot.take());
+        Some(taken.unwrap_or_else(|| DeviceLostEvent {
+            epoch: Epoch(self.shared.epoch.load(Ordering::Relaxed)),
+            reason: "device lost".to_owned(),
+        }))
+    }
+
+    /// Records the epoch Render is executing, so a loss reports it (Relaxed store, RT-safe).
+    pub fn note_epoch(&self, epoch: Epoch) {
+        self.shared.epoch.store(epoch.0, Ordering::Relaxed);
+    }
+
+    /// Errors wgpu reported outside any error scope since creation.
+    #[must_use]
+    pub fn uncaptured_errors(&self) -> u64 {
+        self.shared.uncaptured.load(Ordering::Relaxed)
+    }
+
+    /// Text of the last uncaptured error (diagnostics).
+    #[must_use]
+    pub fn last_uncaptured_error(&self) -> Option<String> {
+        self.shared
+            .last_uncaptured
+            .lock()
+            .map_or(None, |slot| slot.clone())
+    }
+
+    /// Destroys the device as a loss simulation (tests, `doctor --simulate-gpu-loss`). The
+    /// lost callback fires; every later GPU call is a no-op.
+    pub fn simulate_loss(&self) {
+        self.device.destroy();
+        // Destroy reports the loss on the next maintenance; poll once so it is observed now.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    /// Built-in kernels of this device (sanitize), created on first use (Control / Worker;
+    /// blocking the first time).
+    ///
+    /// # Errors
+    /// [`GpuValidationError`] if the built-in pipelines failed to compile (then every GPU compile
+    /// fails and the engine stays on the CPU backend).
+    pub fn system_kernels(&self) -> Result<Arc<SystemKernels>, GpuValidationError> {
+        self.system
+            .get_or_init(|| SystemKernels::new(&self.device).map(Arc::new))
+            .clone()
+    }
+
+    /// Capabilities for a GPU-backend compile.
+    #[must_use]
+    pub fn engine_caps(&self, cpu_threads: u16, mem_budget: u64) -> EngineCaps {
+        EngineCaps {
+            backend: BackendKind::Gpu,
+            gpu: Some(self.caps),
+            cpu_threads,
+            mem_budget,
+        }
+    }
+
+    /// `true` for software rasterisers (lavapipe, llvmpipe, SwiftShader, WARP). Their queue
+    /// submission serialises with shader compilation on other threads, so render-thread
+    /// timing guarantees only hold for hardware adapters.
+    #[must_use]
+    pub fn is_software(&self) -> bool {
+        looks_software(self.info.device_type, &self.info.name, &self.info.driver)
+    }
+
+    /// `true` for a virtualised adapter shared with a host (a VM's paravirtual GPU, e.g. the
+    /// "Apple Paravirtual device" of macOS CI runners, virgl, VMware SVGA): its queue competes
+    /// with the host and other guests, so driver-call latency is not under the engine's
+    /// control. Real-time timing guarantees, like [`is_software`](Self::is_software), only
+    /// hold for dedicated hardware.
+    #[must_use]
+    pub fn is_virtual(&self) -> bool {
+        looks_virtual(self.info.device_type, &self.info.name)
+    }
+
+    /// One-line description for logs and `lux-engine doctor`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "{} ({:?}, {:?}, driver {} {}){}",
+            self.info.name,
+            self.info.backend,
+            self.info.device_type,
+            self.info.driver,
+            self.info.driver_info,
+            if self.caps.software {
+                " [software]"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranking_prefers_hardware_and_native_backends() {
+        use wgpu::{Backend as B, DeviceType as T};
+        let d = adapter_rank(T::DiscreteGpu, B::Vulkan, true);
+        let i = adapter_rank(T::IntegratedGpu, B::Vulkan, true);
+        let g = adapter_rank(T::IntegratedGpu, B::Gl, true);
+        let c = adapter_rank(T::Cpu, B::Vulkan, true);
+        assert!(d < i && i < g && g < c);
+        assert_eq!(adapter_rank(T::Cpu, B::Vulkan, false), None);
+        assert!(looks_software(T::Cpu, "anything", ""));
+        assert!(looks_software(T::Other, "llvmpipe (LLVM 20)", ""));
+        assert!(looks_software(T::IntegratedGpu, "x", "lavapipe"));
+        assert!(!looks_software(T::DiscreteGpu, "rtx", "nvidia"));
+        assert!(looks_virtual(T::IntegratedGpu, "Apple Paravirtual device"));
+        assert!(looks_virtual(T::VirtualGpu, "anything"));
+        assert!(!looks_virtual(T::IntegratedGpu, "Apple M2"));
+    }
+
+    #[test]
+    fn disabled_options_never_touch_wgpu() {
+        let opts = GpuOptions {
+            disabled: true,
+            ..GpuOptions::default()
+        };
+        assert!(matches!(
+            GpuContext::new(&opts),
+            Err(GpuInitError::Disabled)
+        ));
+    }
+}

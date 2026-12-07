@@ -10,8 +10,11 @@
 //! Values are carried as `serde_json::Value` in the canonical JSON encoding of the target
 //! (typed by the property schema at apply time, 01 §6.2).
 
-use lux_core::id::{AssetId, ControllerId, EdgeId, GraphId, NodeId, PropId, TrackId};
+use lux_core::id::{
+    AssetId, BusId, ControllerId, EdgeId, GraphId, InsertId, NodeId, PropId, TrackId,
+};
 use lux_model::doc::asset::{AssetRef, AssetStorage};
+use lux_model::doc::mixer::{InsertOwner, Send, SendOwner};
 use lux_model::doc::stage::Transform3;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -131,6 +134,13 @@ impl Command {
                 MixerCommand::AddTrack { .. } => ("Add", "track"),
                 MixerCommand::RemoveTrack { .. } => ("Remove", "track"),
                 MixerCommand::MoveTrack { .. } => ("Move", "track"),
+                MixerCommand::GroupTracks { .. } => ("Group", "tracks"),
+                MixerCommand::Ungroup { .. } => ("Ungroup", "tracks"),
+                MixerCommand::AddBus { .. } => ("Add", "bus"),
+                MixerCommand::RemoveBus { .. } => ("Remove", "bus"),
+                MixerCommand::SetSend { .. } => ("Set", "send"),
+                MixerCommand::AddInsert { .. } => ("Add", "insert"),
+                MixerCommand::RemoveInsert { .. } => ("Remove", "insert"),
             },
             Self::Asset(c) => match c {
                 AssetCommand::Register { .. } => ("Import", "asset"),
@@ -414,8 +424,9 @@ pub struct NodeMove {
     pub pos: [f32; 2],
 }
 
-/// Mixer commands (05 §3.7, M1a subset). Scalar strip properties (opacity, intensity, blend,
-/// mute, solo, name, colour) use the generic [`Command::Set`].
+/// Mixer commands (05 §3.7). Scalar strip properties (opacity, intensity, blend, mute, solo,
+/// name, colour), scopes, clip slots and insert fields use the generic [`Command::Set`] /
+/// [`Command::ListOp`]; structure (tracks, groups, buses, sends, inserts) uses these.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -439,6 +450,63 @@ pub enum MixerCommand {
         track: TrackId,
         /// Destination.
         to: u32,
+    },
+    /// Wrap sibling tracks (all top-level, or all children of one group) in a new group track
+    /// (`Track` JSON, `id` optional; its `kind` becomes `Group` with `tracks` as children in
+    /// the given order). The group takes the position of the first listed track.
+    GroupTracks {
+        /// Group track JSON.
+        group: Value,
+        /// Tracks to wrap.
+        tracks: Vec<TrackId>,
+    },
+    /// Dissolve a group: its children take its place in its parent, in order.
+    Ungroup {
+        /// Group track.
+        group: TrackId,
+    },
+    /// Add a return bus (`Bus` JSON, `id` optional) at `index` of `master.bus_order` (append if
+    /// `None`).
+    AddBus {
+        /// Bus JSON.
+        bus: Value,
+        /// Position in bus order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Remove a bus together with every send that targets it (captured for undo).
+    RemoveBus {
+        /// Bus.
+        bus: BusId,
+    },
+    /// Create, replace or (with `send: None`) remove the send of `owner` to `bus`. A bus may
+    /// send only to buses after it in `master.bus_order` (05 invariant M6).
+    SetSend {
+        /// Sending track or bus.
+        owner: SendOwner,
+        /// Target bus.
+        bus: BusId,
+        /// The send, or `None` to remove it.
+        #[serde(default)]
+        send: Option<Send>,
+    },
+    /// Add an insert (`Insert` JSON, `id` optional) to `owner`'s chain at `index` (append if
+    /// `None`).
+    AddInsert {
+        /// Chain owner.
+        owner: InsertOwner,
+        /// Insert JSON.
+        insert: Value,
+        /// Position in the chain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Remove an insert from `owner`'s chain.
+    RemoveInsert {
+        /// Chain owner.
+        owner: InsertOwner,
+        /// Insert.
+        insert: InsertId,
     },
 }
 

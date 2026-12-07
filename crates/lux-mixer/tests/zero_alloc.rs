@@ -1,13 +1,15 @@
 //! Steady-state zero-allocation check of the mixer (05 §19.5, 01 §19) with `RtGuardAlloc`
 //! installed as the global allocator.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::sync::Arc;
 
-use lux_core::id::{ClipId, GraphId, Id, TrackId};
+use lux_core::id::{BusId, ClipId, GraphId, Id, TrackId};
 use lux_core::rt::alloc::guard_is_installed;
 use lux_core::rt::{RtGuardAlloc, RtSection};
 use lux_graph::FrameRef;
-use lux_mixer::model::{ChannelStrip, FixedClip, MixerDoc, Track, TrackKind};
+use lux_mixer::model::{Bus, FixedClip, MixerDoc, Send, SendTap, Track};
 use lux_mixer::{MixerRt, TrackSource, compile_mixer};
 use lux_model::path::MixerField;
 use lux_model::{ParamPath, ParamTableBuilder};
@@ -41,22 +43,28 @@ fn mixer_steady_state_does_not_allocate() {
 
     // Compile side (allocates).
     let mut doc = MixerDoc::default();
+    let bus: BusId = Id::from_u128(99);
+    doc.buses.insert(bus, Bus::new(bus, "fx"));
+    doc.master.bus_order.push_back(bus);
     let ids: [TrackId; 2] = [Id::from_u128(1), Id::from_u128(2)];
     for (n, id) in ids.iter().enumerate() {
-        doc.tracks.insert(
-            *id,
-            Track {
-                id: *id,
-                name: "t".into(),
-                color: [0; 3],
-                kind: TrackKind::Content,
-                mixer: ChannelStrip::default(),
-                fixed_clip: Some(FixedClip {
-                    clip: ClipId::from_u128(10 + n as u128),
-                    graph: GraphId::from_u128(20 + n as u128),
-                }),
-            },
-        );
+        let mut t = Track::content(*id, "t");
+        t.fixed_clip = Some(FixedClip {
+            clip: ClipId::from_u128(10 + n as u128),
+            graph: GraphId::from_u128(20 + n as u128),
+        });
+        // Track 0 feeds a return bus (post-fader) so sends and bus compositing are exercised.
+        if n == 0 {
+            t.sends.insert(
+                bus,
+                Send {
+                    amount: 0.5,
+                    tap: SendTap::Post,
+                    enabled: true,
+                },
+            );
+        }
+        doc.tracks.insert(*id, t);
         doc.track_order.push_back(*id);
     }
     let mut params = ParamTableBuilder::new();
@@ -83,7 +91,7 @@ fn mixer_steady_state_does_not_allocate() {
     let mut checksum = 0.0f32;
     for frame in 0..1_000u32 {
         // Live changes every frame: cycle modes, fade, mute, master.
-        slots[blend1].resolved[0] = f32::from(BlendMode::M0[(frame % 5) as usize].index());
+        slots[blend1].resolved[0] = f32::from(BlendMode::ALL[(frame % 17) as usize].index());
         slots[opacity1].resolved[0] = (frame % 100) as f32 / 99.0;
         slots[mute0].resolved[0] = if frame % 7 == 0 { 1.0 } else { 0.0 };
         slots[master].resolved[0] = 0.5 + 0.5 * ((frame % 10) as f32 / 9.0);

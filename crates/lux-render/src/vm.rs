@@ -253,6 +253,32 @@ fn run_block(
                     *x = plane.and_then(|p| p.get(base + l)).copied().unwrap_or(0.0);
                 }
             }
+            Op::FrameLoadAt => {
+                // Neighbour read: input `port` at pixel index `a` (clamped to the frame).
+                fetch(regs, env.uregs, insn.a, &mut a, len);
+                let port = (imm >> 8) as usize;
+                let plane = env
+                    .inputs
+                    .get(port)
+                    .copied()
+                    .flatten()
+                    .map(|f| match imm & 0xff {
+                        0 => f.r,
+                        1 => f.g,
+                        2 => f.b,
+                        3 => f.w,
+                        _ => f.a,
+                    });
+                let last = (env.n as usize).saturating_sub(1);
+                for (l, x) in d.iter_mut().enumerate().take(len) {
+                    let idx = if a[l].is_finite() && a[l] > 0.0 {
+                        (a[l] as usize).min(last)
+                    } else {
+                        0
+                    };
+                    *x = plane.and_then(|p| p.get(idx)).copied().unwrap_or(0.0);
+                }
+            }
             Op::Mask => {
                 let m = env.prog.masks.get(imm as usize);
                 for (l, x) in d.iter_mut().enumerate().take(len) {

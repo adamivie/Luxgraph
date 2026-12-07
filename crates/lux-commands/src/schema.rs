@@ -329,7 +329,21 @@ pub(crate) fn classify(doc: &Document, anchor: Anchor, rest: &[Seg]) -> Class {
                 class.touched = pseudo("mixer/track_order");
                 class.dirty = mixer_dirt();
             }
+            MixerField::Session => {
+                class.touched = pseudo("mixer/session");
+                class.dirty = mixer_dirt();
+            }
         },
+        // Bus edits recompile the mixer (strip values included: the live fast path covers
+        // tracks and the master).
+        Anchor::Bus(id) => {
+            class.touched = any(id);
+            if rest.len() == 1 && first == Some("name") {
+                rename(&mut class);
+            } else {
+                class.dirty = mixer_dirt();
+            }
+        }
         Anchor::Track(id) => {
             class.touched = any(id);
             match (first, rest.len()) {

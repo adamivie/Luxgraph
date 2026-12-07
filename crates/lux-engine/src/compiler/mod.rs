@@ -7,6 +7,7 @@
 //! ready-to-push [`ShowSwap`]. Value-only dirt never reaches this module: Control turns
 //! `DirtySet::value_updates` into `ControlEvent::SetDocValue` directly (01 §7.3).
 
+pub mod graph_cache;
 pub mod graveyard;
 
 use std::sync::Arc;

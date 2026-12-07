@@ -6,6 +6,10 @@
 //! `output_retired_ring`) can be handed over with [`Graveyard::watch_output_ring`], after
 //! which the Graveyard drains that ring itself.
 //!
+//! GPU halves of retired epochs are dropped through [`retire_gpu`]: the Graveyard first waits
+//! for the GPU to finish the frames that used them, so wgpu destroys their resources here and
+//! never inside the Render thread's next submit (`GpuContext::retire`).
+//!
 //! State objects of removed nodes enter the [`GracePool`] (60 s, 256 MiB) so an undo within
 //! the grace period revives them (C38): the Compiler asks [`Graveyard::revive`] for every
 //! state it would otherwise build fresh. The pool sits behind a mutex shared by the Graveyard
@@ -141,13 +145,14 @@ impl Graveyard {
     pub fn bury(&self, tomb: Tomb) {
         match self.tx.try_send(Msg::Bury(tomb)) {
             Ok(()) => {}
-            Err(TrySendError::Full(m) | TrySendError::Disconnected(m)) => {
+            Err(TrySendError::Full(Msg::Bury(t)) | TrySendError::Disconnected(Msg::Bury(t))) => {
                 self.shared
                     .stats
                     .dropped_on_caller
                     .fetch_add(1, Ordering::Relaxed);
-                drop(m);
+                drop_tomb(t);
             }
+            Err(TrySendError::Full(m) | TrySendError::Disconnected(m)) => drop(m),
         }
     }
 
@@ -233,7 +238,29 @@ fn handle(msg: Msg, shared: &Shared, rings: &mut Vec<rtrb::Consumer<Box<OutputRt
     }
 }
 
-fn bury_now(tomb: Tomb, shared: &Shared) {
+/// Drops a tomb on a non-real-time thread that has no grace pool (Control's fallback, a full
+/// tomb channel): its GPU half is retired first ([`retire_gpu`]).
+pub fn drop_tomb(mut tomb: Tomb) {
+    retire_gpu(&mut tomb);
+    drop(tomb);
+}
+
+/// Retires the GPU half a tomb carries (applied or not) with `GpuContext::retire`: waits for
+/// the frames in flight, then drops it here. Blocking; never on Render.
+pub fn retire_gpu(tomb: &mut Tomb) {
+    let (Tomb::Swap(swap) | Tomb::Render(Retired::Swap { swap, .. })) = tomb else {
+        return;
+    };
+    if let Some(gpu) = swap.gpu.take() {
+        let ctx = Arc::clone(gpu.context());
+        if !ctx.retire(gpu) && !ctx.is_lost() {
+            tracing::warn!("retired GPU half dropped before the GPU went idle");
+        }
+    }
+}
+
+fn bury_now(mut tomb: Tomb, shared: &Shared) {
+    retire_gpu(&mut tomb);
     match tomb {
         Tomb::Swap(swap) => park_leftovers(swap, shared),
         Tomb::Render(Retired::Swap { swap, old_show }) => {

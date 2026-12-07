@@ -257,6 +257,8 @@ pub struct TransportState {
     pub follow_tempo_map: bool,
     /// Session tempo (restored when map following ends).
     pub session_bpm: f64,
+    /// Tap-tempo history for `transport.tap_tempo` events (05 §8.4).
+    pub tap: crate::tap_tempo::TapTempo,
 }
 
 impl TransportState {
@@ -283,6 +285,7 @@ impl TransportState {
             time_sig: TimeSig::COMMON,
             follow_tempo_map: false,
             session_bpm: bpm,
+            tap: crate::tap_tempo::TapTempo::new(),
         }
     }
 
@@ -333,6 +336,32 @@ impl TransportState {
         self.song_anchor_mono = t;
     }
 
+    /// Sets the nominal tempo at `now` (tap tempo, 05 §8.4; tempo edits): the beat timeline is
+    /// re-anchored first, so the beat position is continuous across the change. The tempo is
+    /// clamped with [`clamp_bpm`] and becomes the session tempo too. Returns
+    /// [`ApplyOutcome::NoChange`] when the clamped tempo equals the current one, and
+    /// [`ApplyOutcome::Unsupported`] while a tempo map owns the tempo. RT-safe.
+    pub fn set_bpm(&mut self, bpm: f64, now: MonoNs) -> ApplyOutcome {
+        if self.follow_tempo_map {
+            return ApplyOutcome::Unsupported;
+        }
+        let bpm = clamp_bpm(bpm);
+        if bpm == self.bpm {
+            return ApplyOutcome::NoChange;
+        }
+        self.reanchor(now);
+        self.bpm = bpm;
+        self.session_bpm = bpm;
+        ApplyOutcome::Applied
+    }
+
+    /// Feeds a tap at `now` to `tap` and applies the resulting estimate with
+    /// [`set_bpm`](Self::set_bpm). Returns the new tempo when one was applied.
+    pub fn tap_tempo(&mut self, tap: &mut crate::tap_tempo::TapTempo, now: MonoNs) -> Option<f64> {
+        let bpm = tap.tap(now)?;
+        (self.set_bpm(bpm, now) == ApplyOutcome::Applied).then_some(self.bpm)
+    }
+
     /// Applies a transport event (tick step 1a, errata E19). `now` is the presentation time of
     /// the frame being rendered, so a `Play` lands in this tick. RT-safe.
     ///
@@ -341,7 +370,11 @@ impl TransportState {
     ///   `Play` with `arg == 1` (play from a position) needs `Locate` and is unsupported.
     /// * `Stop` while playing: song and beat time freeze at `now`.
     /// * `Stop` while stopped (Ableton double stop): return to the start (song zero, beat 0).
-    /// * Every other op: [`ApplyOutcome::Unsupported`] (constant BPM, no locate/tap/nudge/loop).
+    /// * `SetBpm`: [`set_bpm`](Self::set_bpm) with `value` (beat position continuous); a
+    ///   non-finite value is rejected as [`ApplyOutcome::Unsupported`].
+    /// * `TapTempo`: one tap into [`TransportState::tap`]; once the estimator has a tempo it
+    ///   is applied with `set_bpm` (05 §8.4). A tap that yields no new tempo is `NoChange`.
+    /// * Every other op: [`ApplyOutcome::Unsupported`] (no locate/nudge/loop yet).
     pub fn apply(&mut self, ev: &TransportEvent, now: MonoNs) -> ApplyOutcome {
         match ev.op {
             TransportOpTag::Play if ev.arg == 1 => ApplyOutcome::Unsupported,
@@ -372,6 +405,17 @@ impl TransportState {
                     self.pending_discontinuity = true;
                 }
                 ApplyOutcome::Applied
+            }
+            TransportOpTag::SetBpm if ev.value.is_finite() => self.set_bpm(ev.value, now),
+            TransportOpTag::TapTempo => {
+                let mut tap = self.tap;
+                let applied = self.tap_tempo(&mut tap, now).is_some();
+                self.tap = tap;
+                if applied {
+                    ApplyOutcome::Applied
+                } else {
+                    ApplyOutcome::NoChange
+                }
             }
             _ => ApplyOutcome::Unsupported,
         }
@@ -654,6 +698,26 @@ mod tests {
     }
 
     #[test]
+    fn set_bpm_keeps_the_beat_continuous() {
+        let mut ts = TransportState::new(120.0);
+        tick(&mut ts, MonoNs(0), &[TransportOpTag::Play]);
+        let t1 = MonoNs(2 * SEC);
+        let before = ts.beat_at(t1);
+        assert_eq!(ts.set_bpm(60.0, t1), ApplyOutcome::Applied);
+        assert!((ts.beat_at(t1) - before).abs() < 1e-9);
+        assert!((ts.beat_at(MonoNs(3 * SEC)) - (before + 1.0)).abs() < 1e-9);
+        assert_eq!(ts.set_bpm(60.0, t1), ApplyOutcome::NoChange);
+        assert_eq!(ts.session_bpm, 60.0);
+        let mut tap = crate::tap_tempo::TapTempo::new();
+        assert_eq!(ts.tap_tempo(&mut tap, MonoNs(4 * SEC)), None);
+        assert_eq!(
+            ts.tap_tempo(&mut tap, MonoNs(4 * SEC + SEC / 2)),
+            Some(120.0)
+        );
+        assert_eq!(ts.bpm, 120.0);
+    }
+
+    #[test]
     fn outcomes() {
         let mut ts = TransportState::new(120.0);
         let t = MonoNs(SEC);
@@ -668,8 +732,6 @@ mod tests {
         let before = ts;
         for op in [
             TransportOpTag::Locate,
-            TransportOpTag::SetBpm,
-            TransportOpTag::TapTempo,
             TransportOpTag::Nudge,
             TransportOpTag::SetLoop,
         ] {
@@ -680,6 +742,25 @@ mod tests {
         from.value = 10.0;
         assert_eq!(ts.apply(&from, t), ApplyOutcome::Unsupported);
         assert_eq!(ts, before, "unsupported ops leave the state untouched");
+    }
+
+    #[test]
+    fn set_bpm_and_tap_tempo_events_apply() {
+        let mut ts = TransportState::new(120.0);
+        let mut e = ev(TransportOpTag::SetBpm);
+        e.value = 90.0;
+        assert_eq!(ts.apply(&e, MonoNs(SEC)), ApplyOutcome::Applied);
+        assert_eq!(ts.bpm, 90.0);
+        e.value = f64::NAN;
+        assert_eq!(ts.apply(&e, MonoNs(SEC)), ApplyOutcome::Unsupported);
+        assert_eq!(ts.bpm, 90.0);
+        // Taps every 0.4 s → 150 BPM once the estimator has an interval.
+        let tap = ev(TransportOpTag::TapTempo);
+        assert_eq!(ts.apply(&tap, MonoNs(2 * SEC)), ApplyOutcome::NoChange);
+        for k in 1..4u64 {
+            ts.apply(&tap, MonoNs(2 * SEC + k * 400_000_000));
+        }
+        assert_eq!(ts.bpm, 150.0);
     }
 
     #[test]

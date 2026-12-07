@@ -110,6 +110,9 @@ pub struct OutputCountersSnapshot {
     pub stale_frames: u64,
     /// Active epoch.
     pub active_epoch: u64,
+    /// Retired packages leaked because the retirement slots were full (01 §7.6 overflow
+    /// policy; must stay 0).
+    pub leaked_retirements: u64,
 }
 
 impl OutputCounters {
@@ -137,6 +140,7 @@ impl OutputCounters {
             eagain: self.eagain.load(Ordering::Relaxed),
             stale_frames: self.stale_frames.load(Ordering::Relaxed),
             active_epoch: self.active_epoch.load(Ordering::Acquire),
+            leaked_retirements: self.leaked_retirements.load(Ordering::Relaxed),
         }
     }
 
@@ -631,7 +635,11 @@ impl OutputRtPackage {
                 d.latched_frame = od.latched_frame;
             }
             if od.plan.timing == d.plan.timing {
-                d.k = od.k;
+                // `od.k` is the index *after* the old package's queued frame job, which is
+                // discarded with the old queue: resume at that queued frame so a swap never
+                // skips a device frame (M1d verification: one frame per device per swap was
+                // lost under an edit storm).
+                d.k = od.k.saturating_sub(1);
                 d.free_grid = od.free_grid;
                 d.carried = true;
             }
@@ -646,6 +654,11 @@ impl OutputRtPackage {
                 .find(|os| os.dest == s.dest && os.template == s.template)
             {
                 s.seq = os.seq;
+                // The frame in progress: members already sent and a sync still queued in the
+                // old package's queue (discarded at activation) carry over, so a swap never
+                // drops an ArtSync / sACN sync packet.
+                s.done = os.done.min(s.members);
+                s.queued = os.queued;
             }
         }
         if !armed {
@@ -698,9 +711,16 @@ impl OutputRtPackage {
     /// (Re)builds the job queue at activation time `now`.
     fn schedule_all(&mut self, now: MonoNs, grid: Option<&FrameGrid>) {
         self.queue.clear();
-        for s in &mut self.syncs {
-            s.done = 0;
-            s.queued = false;
+        for (g, s) in self.syncs.iter_mut().enumerate() {
+            // Only a sync taken over from the previous package can be pending here.
+            if s.queued {
+                s.queued = self.queue.push(
+                    now.add_ns(SYNC_GUARD_NS),
+                    Job::Sync {
+                        group: u32::try_from(g).unwrap_or(u32::MAX),
+                    },
+                );
+            }
         }
         for (i, d) in self.devices.iter_mut().enumerate() {
             if d.socket.is_none() {
@@ -715,8 +735,12 @@ impl OutputRtPackage {
                 }
                 d.k = 0;
             }
+            let at = if d.carried {
+                resume_frame_time(d, grid, now)
+            } else {
+                next_frame_time(d, grid, now)
+            };
             d.carried = false;
-            let at = next_frame_time(d, grid, now);
             let _ = self.queue.push(
                 at,
                 Job::DeviceFrame {
@@ -729,6 +753,25 @@ impl OutputRtPackage {
 
 /// Next frame-job time strictly after the previous one and not before `now - period` (late
 /// wakes resync instead of bursting, 01 §4.3). Advances `d.k`.
+/// Send time of the frame a carried device resumes with after a swap: grid index `d.k` (the
+/// frame the old package had queued), even if it is due already (it is sent in this wake),
+/// unless it is more than one period late, in which case the grid catches up as usual.
+fn resume_frame_time(d: &mut DeviceRt, grid: Option<&FrameGrid>, now: MonoNs) -> MonoNs {
+    let picked = match (d.plan.timing, d.free_grid.as_ref()) {
+        (DeviceTimingRt::FreeRun { .. }, Some(fg)) => Some((fg, 0)),
+        (DeviceTimingRt::FrameLocked { offset_ns }, _) => grid.map(|g| (g, offset_ns)),
+        (DeviceTimingRt::FreeRun { .. }, None) => None,
+    };
+    if let Some((g, offset)) = picked {
+        let at = g.deadline(FrameIndex(d.k)).add_ns(offset);
+        if now.0.saturating_sub(at.0) <= d.period_ns {
+            d.k = d.k.saturating_add(1);
+            return at;
+        }
+    }
+    next_frame_time(d, grid, now)
+}
+
 fn next_frame_time(d: &mut DeviceRt, grid: Option<&FrameGrid>, now: MonoNs) -> MonoNs {
     let picked = match (d.plan.timing, d.free_grid.as_ref()) {
         (DeviceTimingRt::FreeRun { .. }, Some(fg)) => Some((fg, 0)),

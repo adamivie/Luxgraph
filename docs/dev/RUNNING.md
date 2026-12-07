@@ -214,6 +214,7 @@ Global flag: `--log FILTER` (or `LUX_LOG`), a `tracing` filter such as
 | | `--play` | Start the transport playing (otherwise it is stopped at beat 0) |
 | | `--set PATH=VALUE` | Live value at boot, repeatable. VALUE is JSON (`0.5`, `true`, `[1,0,0]`, `"Add"`). Bare words are taken as strings. It goes to Render as `ControlEvent::SetSlot { source: Script }` |
 | | `--threads N` | Render pool workers (0 = available cores − 2, at least 1) |
+| | `--gpu off\|auto\|require` | Render backend (M1d, see §9). Default `auto` for `run` and `studio`, `off` for `render-frames` |
 | `run` | `--arm` | Arm output. Disarmed, nothing is sent |
 | | `--export-layout FILE` | Write `layout_json` at start |
 | | `--duration SECS` | Stop by itself after SECS (graceful), for scripted runs |
@@ -246,6 +247,9 @@ Environment variables:
 * `LUX_LOG`: the log filter, same as `--log`.
 * `LUX_RT_ABORT=1`: abort on the first heap allocation inside an RT section. Use it to find RT
   violations during development.
+* `LUX_GPU=0`: never open a GPU adapter (same as `--gpu off`).
+* `LUX_GPU_BACKENDS`: restrict wgpu backends, e.g. `vulkan`, `metal`, `dx12`, `gl`.
+* `LUX_REQUIRE_GPU=1` (tests only): a GPU test without an adapter fails instead of skipping.
 
 ## 6. Threads (M0)
 
@@ -405,3 +409,45 @@ second, errors, would-block drops and late frames; sent on change and at most on
 while counters move, and the latest value to every new subscriber), and
 `project.list_recent` (newest first, from `<config_dir>/recent.json`; the engine records every
 project it opens or saves).
+
+## 9. GPU rendering (M1d)
+
+The CPU backend is the reference and is always available. With `--gpu auto` (the default for
+`run`) the engine opens a wgpu adapter at start; if none is found it logs
+`I01-GPU-FALLBACK` and renders on the CPU. `--gpu require` exits with an error instead.
+`--gpu off` (the default for `render-frames`, whose output must be bit-reproducible against
+the M0 goldens) never touches the GPU.
+
+On the GPU backend each clip instance is compiled to WGSL kernels; the control part of a graph
+(LFOs, envelopes, parameter math) still runs on the CPU every tick and is uploaded with the
+frame. Instances the GPU path cannot run (texture nodes, unsupported steps) fall back to the CPU
+per instance and are uploaded as frames (`W01-GPU-BUILD` info diagnostic). Mixer inserts force
+the whole show onto the CPU in M1d. Live output uses pipelined readback: the LED frame is one
+render tick behind the GPU submit, and Render never waits on the GPU. Offline rendering uses a
+synchronous readback.
+
+Device loss is one-way: Render holds the last good frame, Control recompiles the show for the
+CPU and the engine stays on the CPU until restart.
+
+Software Vulkan for development and CI on Linux:
+
+```sh
+sudo apt-get install -y mesa-vulkan-drivers libvulkan1   # lavapipe
+LUX_REQUIRE_GPU=1 cargo test -p lux-render --test gpu_alloc --test gpu_rt
+LUX_REQUIRE_GPU=1 cargo test -p lux-engine --test gpu_e2e
+```
+
+GPU tests print a loud `GPU TEST SKIPPED` banner and pass when no adapter exists (macOS and
+Windows CI); `LUX_REQUIRE_GPU=1` turns that into a failure.
+
+The GPU backend agrees with the CPU within the WGSL accuracy table, not bit for bit (see
+M1d-VERIFICATION §5, "Precision contract"). Chase edges (`lux.topo.chase_strand`, `gen.chase`
+with softness 0) are anti-aliased over one pixel: a pulse whose edges fall on whole pixels is
+as crisp as before, and otherwise the edge pixel is fractional. This keeps both backends
+continuous at an edge.
+
+`gpu_rt::edit_storm_never_misses_a_frame` prints one summary line: the adapter, the ticks and
+skipped deadlines, the missed frames by cause (own / driver / late wake-up), and the worst tick
+split into encoder/record/submit. `LUX_EDIT_STORM_SECS` shortens it. On lavapipe, driver stalls
+are expected and only reported, because lavapipe runs the GPU work inside the submit.
+`MESA_VK_ENABLE_SUBMIT_THREAD=1` gives it a hardware-like asynchronous queue.

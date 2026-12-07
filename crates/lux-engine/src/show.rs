@@ -15,6 +15,7 @@ use lux_core::Diagnostic;
 use lux_core::id::TrackId;
 use lux_core::rt::SlotState;
 use lux_core::time::Epoch;
+use lux_graph::caps::BackendKind;
 use lux_graph::state::StateKey;
 use lux_graph::{GraphInstanceId, GraphOwner, GraphProgram, StateObj, StatePlan};
 use lux_mixer::{MixerProgram, MixerRt};
@@ -23,6 +24,7 @@ use lux_output::{EncodedBuffers, OutputPlan};
 use lux_render::GraphRuntime;
 use lux_stage::{CompiledStage, LayoutJson};
 
+use crate::gpu_show::GpuShow;
 use crate::preview_bus::PreviewInput;
 use crate::readback::ReadbackInput;
 
@@ -65,6 +67,9 @@ pub struct CompiledShow {
     pub layout: Arc<LayoutJson>,
     /// All diagnostics of this compile (stage, graphs, mixer, output plan).
     pub diagnostics: Arc<[Diagnostic]>,
+    /// Backend this epoch renders on (owner: gpu). `Gpu` only when the swap carries a
+    /// [`GpuShow`]; any fallback is in `diagnostics`.
+    pub backend: BackendKind,
 }
 
 impl CompiledShow {
@@ -117,6 +122,9 @@ pub struct ShowSwap {
     /// Replacement observation buffers (preview bus, readback) when the epoch outgrew the
     /// current ones; Control fills this after the compile. After the swap: the replaced ones.
     pub taps: SwapTaps,
+    /// The GPU half of the epoch (owners: gpu, mixer; M1d D7) when it renders on the GPU.
+    /// After the swap: the previous epoch's GPU half, if any (dropped on Control).
+    pub gpu: Option<Box<GpuShow>>,
 }
 
 /// Observation buffers Render writes each tick (C8 readback, C9 preview bus), replaced through

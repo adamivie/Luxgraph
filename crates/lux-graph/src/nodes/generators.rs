@@ -18,9 +18,9 @@ use crate::registry::{
 use crate::state::{NodeState, PhaseState, StateDesc};
 
 use super::common::{
-    COORD_MODES, Def, INTENSITY, Kern, PHASE_OFFSET, PhaseParams, SYNC, WHITE, color, coord,
-    emit_opaque, enumeration, fingerprint, float, int, mix4, pcolor, phase_state, port, pv, scale4,
-    seed, seed_f32, speed,
+    COORD_MODES, Def, INTENSITY, Kern, PHASE_OFFSET, PhaseParams, SYNC, WHITE, aa_pulse, color,
+    coord, emit_opaque, enumeration, fingerprint, float, int, mix4, pcolor, phase_state, port, pv,
+    scale4, seed, seed_f32, speed,
 };
 
 /// `gen.solid` type ref.
@@ -328,7 +328,7 @@ const CHASE_PARAMS: &[ParamDescriptor] = &[
         1000.0,
         1.0,
         Unit::None,
-        "Edge ramp length in pixels.",
+        "Edge ramp length in pixels (edges are anti-aliased over at least one pixel).",
     ),
     float(
         "speed",
@@ -382,7 +382,7 @@ fn lower_chase(b: &mut IrBuilder, p: &ParamRefs, c: &ChaseCfg) -> Result<(), Dia
     let off = b.derived(0);
     let pos = b.sub(x, off);
     let m = b.bin(Op::Mod, pos, period);
-    let k = pulse(b, p, m, width);
+    let k = pulse(b, p, m, period, width);
     let fg = pcolor(b, p, "color");
     let bg = pcolor(b, p, "background");
     let col = mix4(b, bg, fg, k);
@@ -412,27 +412,21 @@ pub(crate) fn directed(
     }
 }
 
-/// Soft pulse `[0, width)` with `softness`-pixel ramps at both ends.
+/// Soft pulse `[0, width)` of period `period` with `softness`-pixel ramps at both ends (at
+/// most half the width), anti-aliased over at least one pixel ([`aa_pulse`]).
 fn pulse(
     b: &mut IrBuilder,
     p: &ParamRefs,
     m: crate::ir::Val,
+    period: crate::ir::Val,
     width: crate::ir::Val,
 ) -> crate::ir::Val {
     let soft = pv(b, p, "softness");
     let half = b.konst(0.5);
     let hw = b.mul(width, half);
     let soft = b.min(soft, hw);
-    let zero = b.konst(0.0);
-    let rise = b.smoothstep(zero, soft, m);
-    let e0 = b.sub(width, soft);
-    let fall = b.smoothstep(e0, width, m);
-    let one = b.konst(1.0);
-    let keep = b.sub(one, fall);
-    let k = b.mul(rise, keep);
-    // Zero-width pulses render nothing.
-    let has = b.bin(Op::Lt, zero, width);
-    b.mul(k, has)
+    let one_px = b.konst(1.0);
+    aa_pulse(b, m, period, width, soft, soft, one_px)
 }
 
 fn build_chase(req: &BuildRequest<'_>) -> Result<BuiltNode, Diagnostic> {

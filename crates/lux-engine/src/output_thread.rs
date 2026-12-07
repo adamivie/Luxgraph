@@ -17,7 +17,11 @@ use lux_output::{OutputCmd, OutputCmdReturn, OutputRtPackage, OutputScheduler};
 /// Loops run outside an [`RtSection`] at thread start.
 pub const WARMUP_LOOPS: u64 = 16;
 
-/// Retired packages are collected from the scheduler every this many loops.
+/// Command returns are collected from the scheduler every this many loops. Retired packages
+/// are handed back every loop: the scheduler has only four retirement slots, and an edit storm
+/// installs a package per epoch (two retirements each: the superseded pending package and the
+/// replaced active one), so polling them every 64 loops overflowed the slots and leaked
+/// packages (M1d verification).
 const RETIRE_POLL_LOOPS: u64 = 64;
 
 /// Channels and shared handles of the Output thread.
@@ -62,7 +66,11 @@ pub fn output_main(
             }
             hand_back_returns(&mut scheduler, &mut io);
         }
+        // Installs above and activations inside `run_once` retire packages; hand them back
+        // every loop (wait-free, allocation-free) so the four slots never overflow.
+        hand_back_retired(&mut scheduler, &mut io);
         let more = scheduler.run_once(clock);
+        hand_back_retired(&mut scheduler, &mut io);
         io.heartbeat.beat(loops, clock.now());
         if let Some(s) = section {
             let v = s.violations();
@@ -75,7 +83,6 @@ pub fn output_main(
         }
         loops += 1;
         if loops.is_multiple_of(RETIRE_POLL_LOOPS) {
-            hand_back_retired(&mut scheduler, &mut io);
             hand_back_returns(&mut scheduler, &mut io);
         }
     }

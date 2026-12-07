@@ -25,6 +25,10 @@ use lux_core::{Epoch, FrameIndex, MonoNs};
 
 /// Track taps with their own buffer (`Track(i)` for `i < TRACK_SLOTS`).
 pub const TRACK_SLOTS: u16 = 8;
+/// `node_tap` preview slots (`Node(i)` for `i < NODE_SLOTS`, 01-10). A slot is bound to one
+/// `(graph, node, port)` by Control; the compile materializes that output
+/// (`ShowCompiler::set_taps`) and Render copies it with [`fill_node_tap`].
+pub const NODE_SLOTS: u16 = 8;
 
 /// Tap selector (01 §10.8 pixels payload `tap`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -38,6 +42,8 @@ pub enum PreviewTap {
     Track(u16),
     /// Emitted light after the colour pipeline (07 R4).
     OutputLight,
+    /// A `node_tap` preview slot (01-10).
+    Node(u16),
 }
 
 impl PreviewTap {
@@ -48,7 +54,8 @@ impl PreviewTap {
             Self::Master => 1,
             Self::Wire => 1 << 1,
             Self::OutputLight => 1 << 2,
-            Self::Track(i) => 1 << (3 + (i as u64 % 61)),
+            Self::Track(i) => 1 << (3 + (i as u64 % 53)),
+            Self::Node(i) => 1 << (56 + (i as u64 % 8)),
         }
     }
 
@@ -68,7 +75,8 @@ impl PreviewTap {
             Self::Master => PixelTap::Master,
             Self::Wire => PixelTap::Wire,
             Self::Track(_) => PixelTap::Track,
-            Self::OutputLight => PixelTap::OutputLight,
+            // Node taps travel on `node_tap` streams; the pixels header only needs a tag.
+            Self::OutputLight | Self::Node(_) => PixelTap::OutputLight,
         }
     }
 
@@ -76,7 +84,35 @@ impl PreviewTap {
         [Self::Master, Self::Wire, Self::OutputLight]
             .into_iter()
             .chain((0..TRACK_SLOTS).map(Self::Track))
+            .chain((0..NODE_SLOTS).map(Self::Node))
     }
+}
+
+/// Copies a node tap of a graph runtime into preview slot `slot` when it has subscribers
+/// (Render side, RT-safe: the frame buffers are preallocated). Returns whether a frame was
+/// published.
+pub fn fill_node_tap(
+    input: &mut PreviewInput,
+    slot: u16,
+    runtime: &lux_render::GraphRuntime,
+    node: lux_core::id::NodeId,
+    port: &str,
+) -> bool {
+    let tap = PreviewTap::Node(slot);
+    if !input.wants(tap) {
+        return false;
+    }
+    let Some(src) = runtime.tap_frame(node, port) else {
+        return false;
+    };
+    input.write(tap, |f| {
+        let n = src.r.len().min(f.rgba.len());
+        let at = |plane: &[f32], i: usize| plane.get(i).copied().unwrap_or(0.0);
+        for (i, px) in f.rgba.iter_mut().enumerate().take(n) {
+            *px = [at(src.r, i), at(src.g, i), at(src.b, i), at(src.w, i)];
+        }
+        f.len = u32::try_from(n).unwrap_or(u32::MAX);
+    })
 }
 
 /// Subscriber bitmask written by the Preview thread, read by Render each tick (Relaxed).

@@ -32,6 +32,7 @@ fn compile(g: &Graph, reg: &NodeRegistry, doc: &Stage, st: &CompiledStage) -> Co
         stage: st,
         doc_stage: doc,
         render_hz: 60.0,
+        fusion: lux_graph::fusion::FusionMode::On,
     };
     let mut b = ParamTableBuilder::new();
     let owner = GraphOwner::Clip {
@@ -107,8 +108,12 @@ fn builtin_catalogue_is_complete() {
             "lux.sel.by_tag@1",
             "lux.struct.constant_color@1",
             "lux.struct.constant_scalar@1",
+            "lux.struct.feedback@1",
+            "lux.struct.feedback_read@1",
+            "lux.struct.feedback_write@1",
             "lux.struct.graph_input@1",
             "lux.struct.graph_output@1",
+            "lux.struct.subgraph@1",
             "lux.topo.chase_strand@1",
         ]
     );
@@ -138,7 +143,14 @@ fn valid_graph_compiles_cleanly() {
     let ci = compile(&g, &reg, &doc, &st);
     assert_eq!(errors(&ci), 0, "{:?}", ci.program.diagnostics);
     assert!(ci.program.output.is_some());
-    assert_eq!(ci.program.kernels.len(), 2);
+    // solid → brightness fuse into one kernel (02 §6.11).
+    assert_eq!(ci.program.kernels.len(), 1);
+    assert!(
+        ci.program
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::FusedKernel { members, .. } if members.len() == 2))
+    );
     // Field → Frame at the graph output is the only auto-converter.
     assert!(
         ci.program
@@ -339,6 +351,7 @@ fn check_program(ci: &CompiledInstance) {
     let vr = |v: &ValueRef| match *v {
         ValueRef::Frame(f) => fr(f),
         ValueRef::Control(c) | ValueRef::ControlGray(c) => assert!(c < p.control_regs),
+        ValueRef::Texture(t) => assert!(usize::from(t) < p.textures.len()),
     };
     for s in &p.steps {
         match s {
@@ -406,6 +419,7 @@ proptest! {
             stage: &st,
             doc_stage: &doc,
             render_hz: 60.0,
+            fusion: lux_graph::fusion::FusionMode::On,
         });
     }
 }

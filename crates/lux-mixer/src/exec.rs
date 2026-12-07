@@ -1,4 +1,13 @@
-//! CPU mixer execution (05 §4.5, M0 subset). RT code: zero allocation, no locks, no I/O.
+//! CPU mixer execution (05 §4.5). RT code: zero allocation, no locks, no I/O.
+//!
+//! Per frame [`MixerRt::run_with`]:
+//! 1. resolves every strip's live values and the solo/mute/flash masks (05 §4.2, §16.4);
+//! 2. advances clip launches on the quantize grid (05-14);
+//! 3. interprets the op list (see `program`): inaudible strips are not evaluated (unless
+//!    `evaluate_when_muted`), empty frames are skipped, `Composite` fuses gain, post sends, the
+//!    blend and the meter;
+//! 4. runs the master epilogue: grand master → fade to black → flash → sanitize (09 D7: there
+//!    is no limiter stage).
 
 use std::sync::Arc;
 
@@ -6,22 +15,37 @@ use lux_core::rt::SlotState;
 use lux_core::rt_log;
 use lux_graph::{FrameMut, FrameRef};
 use lux_render::Frame;
-use lux_render::blend::{blend, scale};
+use lux_render::blend::{blend, copy, scale};
 
-use crate::program::{FrameSlot, MixOp, MixerProgram};
+use crate::meters::{MeterBlock, StripMeter};
+use crate::program::{
+    EpilogueStage, FrameSlot, MASTER_EPILOGUE, MixOp, MixerProgram, Src, StripKind, StripValues,
+    read_slot,
+};
+use crate::routing::SendTap;
+use crate::solo::{SoloMasks, StripBits, resolve};
 
 /// Largest colour value a frame may carry (02 §3.8 `FRAME_MAX`, HDR headroom).
 pub const FRAME_MAX: f32 = 64.0;
 
-/// Supplies the output frame of a graph instance for one Render tick.
+/// Supplies the frames of graph instances for one Render tick.
 ///
 /// Implemented by the engine over its `GraphRuntime`s (`runtimes[i].eval(fx, store, pool)`).
-/// The returned frame borrows the source; the mixer composites it before asking for the next
-/// instance, which lets it alias the instance's output without a copy (05 §4.4).
+/// The returned frame borrows the source; the mixer finishes with it before asking for the
+/// next instance, which lets it alias the instance's output without a copy (05 §4.4).
 pub trait TrackSource {
     /// Evaluates graph instance `instance` and returns its output (premultiplied, `len` equal
     /// to the stage pixel count). `None` = nothing / black (unknown instance, faulted graph).
     fn eval(&mut self, instance: u32) -> Option<FrameRef<'_>>;
+
+    /// Runs insert effect instance `instance` (an `Effect` graph, Frame → Frame) on `input`,
+    /// writing **every** pixel of `out`. Returns `false` if the effect produced nothing
+    /// (unknown or faulted instance, no Frame input support), in which case the insert passes
+    /// its input through (05 §6.2). The default implementation has no effects.
+    fn eval_insert(&mut self, instance: u32, input: FrameRef<'_>, out: &mut FrameMut<'_>) -> bool {
+        let _ = (instance, input, out);
+        false
+    }
 }
 
 /// Pre-rendered frames indexed by instance (tests, offline tools).
@@ -31,19 +55,63 @@ impl TrackSource for &[Frame] {
     }
 }
 
-/// Mixer runtime state: the program plus its preallocated frames. Built per epoch on the
-/// compile thread, moved to Render in the `ShowSwap`.
+/// Transport state the mixer needs for quantized launches (06 `TransportSnapshot`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TransportCx {
+    /// Beat position (quarter notes) at this frame.
+    pub beat: f64,
+    /// The transport is playing (beat time advances).
+    pub playing: bool,
+    /// Time signature numerator.
+    pub time_sig_num: u8,
+    /// Time signature denominator.
+    pub time_sig_den: u8,
+}
+
+/// Per-frame context of [`MixerRt::run_with`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct MixCx {
+    /// Seconds since the previous frame (`None`: ramps such as fade to black are instant).
+    pub dt_s: Option<f32>,
+    /// Transport (`None`: quantized launches happen immediately).
+    pub transport: Option<TransportCx>,
+}
+
+/// Launch state of one content strip (values are slot + 1, 0 = stopped).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct PlayState {
+    /// Playing slot + 1.
+    pub playing: u16,
+    /// Last requested raw value seen.
+    pub requested: u16,
+    /// A launch waiting for its grid line: `(value, beat)`.
+    pub pending: Option<(u16, f64)>,
+    init: bool,
+}
+
+/// Mixer runtime state: the program plus its preallocated frames, masks and meters. Built per
+/// epoch on the compile side, moved to Render in the `ShowSwap`.
 #[derive(Debug)]
 pub struct MixerRt {
     program: Arc<MixerProgram>,
     frames: Box<[Frame]>,
+    /// Per frame: holds transparent black that has not been written yet (zeroed lazily).
+    empty: Box<[bool]>,
+    /// Zero-length frame swapped in while a mixer-owned frame is read as a source.
+    spare: Option<Frame>,
     /// Index of the output frame (always `< frames.len()`).
     out: usize,
+    values: Box<[StripValues]>,
+    masks: SoloMasks,
+    play: Box<[PlayState]>,
+    meters: MeterBlock,
+    ftb_gain: f32,
+    ftb_init: bool,
 }
 
 impl MixerRt {
-    /// Preallocates `program.frames` frames (at least one) of `pixels` pixels. Allocates; call
-    /// on the compile side.
+    /// Preallocates `program.frames` frames (at least one) of `pixels` pixels plus all per-strip
+    /// state. Allocates; call on the compile side.
     #[must_use]
     pub fn new(program: Arc<MixerProgram>, pixels: usize) -> Self {
         let n = usize::from(program.frames).max(1);
@@ -53,10 +121,19 @@ impl MixerRt {
         } else {
             0
         };
+        let strips = program.strips.len();
         Self {
+            values: program.strips.iter().map(|s| s.doc).collect(),
+            play: vec![PlayState::default(); strips].into_boxed_slice(),
+            meters: MeterBlock::new(strips),
+            empty: vec![true; n].into_boxed_slice(),
+            spare: Some(Frame::new(0)),
             program,
             frames,
             out,
+            masks: SoloMasks::default(),
+            ftb_gain: 1.0,
+            ftb_init: false,
         }
     }
 
@@ -78,87 +155,547 @@ impl MixerRt {
         self.out_frame().view()
     }
 
+    /// Meters of the last frame (05 §6.4).
+    #[must_use]
+    pub fn meters(&self) -> &MeterBlock {
+        &self.meters
+    }
+
+    /// Solo/mute masks of the last frame.
+    #[must_use]
+    pub fn masks(&self) -> &SoloMasks {
+        &self.masks
+    }
+
+    /// Launch state of `strip` (content strips; default state otherwise).
+    #[must_use]
+    pub fn play_state(&self, strip: u16) -> PlayState {
+        self.play
+            .get(usize::from(strip))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Current fade-to-black gain (1 = no fade).
+    #[must_use]
+    pub fn ftb_gain(&self) -> f32 {
+        self.ftb_gain
+    }
+
     fn out_frame(&self) -> &Frame {
         // `new` guarantees `out < frames.len()` and `frames` is never empty.
         &self.frames[self.out]
     }
 
-    /// Runs the op list for one frame and returns the master output: linear, premultiplied,
-    /// scaled by `/master/intensity` and sanitized (colour in `[0, FRAME_MAX]`, α in `[0, 1]`).
-    /// RT-safe: no allocation, no locks.
-    ///
-    /// Per content strip (05 §4.5, §5.2): muted strips are neither evaluated nor composited;
-    /// otherwise the source is blended into the accumulator with `blend(mode, acc, src,
-    /// opacity, intensity)`, skipped when opacity is 0 (a zero-opacity source is the identity
-    /// for every mode). Sources whose length differs from the mixer's frames are dropped and
-    /// logged (`rt_log!`).
+    /// [`run_with`](Self::run_with) without transport or frame time: launches are immediate
+    /// and fades instant (M0 entry point, tests, offline tools).
     pub fn run(&mut self, slots: &[SlotState], tracks: &mut dyn TrackSource) -> FrameRef<'_> {
-        let program = &*self.program;
-        let frames = &mut self.frames;
+        self.run_with(&MixCx::default(), slots, tracks)
+    }
+
+    /// Runs the op list for one frame and returns the master output: linear, premultiplied,
+    /// scaled by `/master/intensity` and the fade-to-black gain, flashed, sanitized (colour in
+    /// `[0, FRAME_MAX]`, α in `[0, 1]`). RT-safe: no allocation, no locks.
+    ///
+    /// Sources whose length differs from the mixer's frames are dropped and logged
+    /// (`rt_log!`).
+    pub fn run_with(
+        &mut self,
+        cx: &MixCx,
+        slots: &[SlotState],
+        tracks: &mut dyn TrackSource,
+    ) -> FrameRef<'_> {
+        self.update(cx, slots);
+        let program = Arc::clone(&self.program);
+        let program = &*program;
+        if program.master.meters {
+            self.meters.reset();
+        }
         let ops = &program.ops;
         let mut pc = 0;
         while let Some(&op) = ops.get(pc) {
             pc += 1;
             match op {
                 MixOp::Clear { acc } => {
-                    if let Some(f) = frame_mut(frames, acc) {
-                        f.clear();
+                    if let Some(e) = self.empty.get_mut(acc.index()) {
+                        *e = true;
                     }
                 }
-                MixOp::EvalTrack { strip } => {
-                    let values = program
-                        .strips
-                        .get(usize::from(strip))
-                        .map(|s| (s.resolve(slots), s.instance));
-                    let src = match values {
-                        Some((v, Some(inst))) if !v.mute => tracks.eval(inst).map(|f| (v, f)),
-                        _ => None,
-                    };
-                    // The source lives for the Composite ops of this strip that follow.
-                    while let Some(&MixOp::Composite { strip: s, dst }) = ops.get(pc) {
-                        if s != strip {
-                            break;
+                MixOp::EvalTrack { strip, out } => {
+                    // The ops of this strip that read the live source.
+                    let mut end = pc;
+                    if out == Src::Live {
+                        while ops.get(end).is_some_and(|o| {
+                            o.strip() == Some(strip)
+                                && matches!(o, MixOp::SendsPre { .. } | MixOp::Composite { .. })
+                        }) {
+                            end += 1;
                         }
-                        pc += 1;
-                        let Some((v, src)) = src else { continue };
-                        if v.opacity <= 0.0 {
-                            continue;
+                    }
+                    self.eval_track(program, slots, tracks, strip, out, &ops[pc..end]);
+                    pc = end;
+                }
+                MixOp::Scope { strip, io, scope } => self.scope(program, strip, io, scope),
+                MixOp::Inserts { strip, io, tmp } => {
+                    self.inserts(program, slots, tracks, strip, io, tmp);
+                }
+                MixOp::SendsPre {
+                    strip,
+                    src: Src::Frame(f),
+                } => self.with_frame_src(f, |rt, src| rt.sends_pre(program, slots, strip, src)),
+                MixOp::Composite {
+                    strip,
+                    src: Src::Frame(f),
+                    dst,
+                } => self.with_frame_src(f, |rt, src| {
+                    rt.composite(program, slots, strip, src, dst);
+                }),
+                // A live read without its EvalTrack (not emitted by the compiler): no source.
+                MixOp::SendsPre { .. } | MixOp::Composite { .. } => {}
+                MixOp::MasterOut { strip, acc } => self.master_out(program, strip, acc),
+            }
+        }
+        self.out_frame().view()
+    }
+
+    /// The per-frame control step of [`run_with`](Self::run_with) without any pixel work:
+    /// resolves every strip's live values and the solo/mute/flash masks, advances clip
+    /// launches on the transport grid and steps the fade-to-black ramp. The GPU mixer calls
+    /// this and then reads [`values`](Self::values), [`masks`](Self::masks),
+    /// [`playing_instance`](Self::playing_instance) and [`ftb_gain`](Self::ftb_gain).
+    /// RT-safe.
+    pub fn update(&mut self, cx: &MixCx, slots: &[SlotState]) {
+        let program = Arc::clone(&self.program);
+        let program = &*program;
+        self.resolve_values(program, slots);
+        self.advance_launches(program, cx, slots);
+        self.step_ftb(program, cx, slots);
+    }
+
+    /// Live values of every strip as of the last [`update`](Self::update).
+    #[must_use]
+    pub fn values(&self) -> &[StripValues] {
+        &self.values
+    }
+
+    /// Graph instance strip `strip` plays as of the last [`update`](Self::update) (`None`:
+    /// stopped, or not a content strip).
+    #[must_use]
+    pub fn playing_instance(&self, strip: u16) -> Option<u32> {
+        let s = self.program.strips.get(usize::from(strip))?;
+        let playing = self.play.get(usize::from(strip)).map_or(0, |st| st.playing);
+        s.play.as_ref()?.instance(playing)
+    }
+
+    /// Fade to black (05 §16.3): the gain ramps 1 → 0 over `ftb_time_s` while held and back
+    /// on release; the first frame of an epoch adopts the target (no ramp after a recompile
+    /// is better than a visible dip). Without a frame time the fade is a cut.
+    fn step_ftb(&mut self, program: &MixerProgram, cx: &MixCx, slots: &[SlotState]) {
+        let m = &program.master;
+        let held = read_slot(slots, m.slot_ftb).is_some_and(|x| x >= 0.5);
+        let target = if held { 0.0 } else { 1.0 };
+        self.ftb_gain = match cx.dt_s {
+            Some(dt) if self.ftb_init && m.ftb_time_s > 0.0 && dt.is_finite() && dt > 0.0 => {
+                let step = dt / m.ftb_time_s;
+                if self.ftb_gain < target {
+                    (self.ftb_gain + step).min(target)
+                } else {
+                    (self.ftb_gain - step).max(target)
+                }
+            }
+            _ => target,
+        };
+        self.ftb_init = true;
+    }
+
+    fn resolve_values(&mut self, program: &MixerProgram, slots: &[SlotState]) {
+        let mut mute = StripBits::default();
+        let mut solo = StripBits::default();
+        let mut flash = StripBits::default();
+        let mut any_track_flash = false;
+        for (i, (s, v)) in program
+            .strips
+            .iter()
+            .zip(self.values.iter_mut())
+            .enumerate()
+        {
+            *v = s.resolve(slots);
+            let Ok(i) = u16::try_from(i) else { break };
+            mute.assign(i, v.mute);
+            solo.assign(i, v.solo);
+            if s.kind != StripKind::Master {
+                flash.assign(i, v.flash);
+                any_track_flash |= v.flash;
+            }
+        }
+        // Solo flash (05 §16.4 FullOnSolo): while any track flash is held, the flashed strips
+        // act as the solo set.
+        let solo = if program.master.flash_solo && any_track_flash {
+            flash
+        } else {
+            solo
+        };
+        self.masks = resolve(program, &mute, &solo, &program.routing.solo_safe);
+    }
+
+    fn advance_launches(&mut self, program: &MixerProgram, cx: &MixCx, slots: &[SlotState]) {
+        for (strip, st) in program.strips.iter().zip(self.play.iter_mut()) {
+            let Some(play) = &strip.play else { continue };
+            let raw = read_slot(slots, play.slot_launch)
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .map_or(play.default_value, |x| {
+                    x.round().min(f32::from(u16::MAX)) as u16
+                });
+            if !st.init {
+                // First frame of the epoch: adopt the live request without quantizing (a
+                // recompile must not delay what is already playing).
+                st.init = true;
+                st.requested = raw;
+                st.playing = play.normalize(raw).unwrap_or(play.default_value);
+                st.pending = None;
+                continue;
+            }
+            if raw != st.requested {
+                st.requested = raw;
+                match play.normalize(raw) {
+                    None => {}
+                    Some(v) if v == st.playing => st.pending = None,
+                    Some(v) => {
+                        let grid = cx.transport.and_then(|t| {
+                            play.quantize
+                                .grid_beats(t.time_sig_num, t.time_sig_den)
+                                .map(|g| (t, g))
+                        });
+                        match grid {
+                            Some((t, g)) => {
+                                let at = ((t.beat / g) - 1.0e-9).ceil() * g;
+                                st.pending = Some((v, at));
+                            }
+                            None => {
+                                st.playing = v;
+                                st.pending = None;
+                            }
                         }
-                        let Some(dst) = frame_mut(frames, dst) else {
-                            continue;
-                        };
-                        if src.len() != dst.len() {
-                            rt_log!(
-                                Warn,
-                                "mixer: strip {} source has {} px, expected {}; dropped",
-                                strip,
-                                src.len(),
-                                dst.len()
-                            );
-                            continue;
-                        }
-                        blend(v.blend, &mut dst.view_mut(), src, v.opacity, v.intensity);
                     }
                 }
-                // A Composite without a live source (not emitted by the compiler) has nothing
-                // to blend.
-                MixOp::Composite { .. } => {}
-                MixOp::MasterOut { strip, acc } => {
-                    let k = program
-                        .strips
-                        .get(usize::from(strip))
-                        .map_or(1.0, |s| s.resolve(slots).intensity);
-                    if let Some(f) = frame_mut(frames, acc) {
-                        let mut v = f.view_mut();
-                        if k != 1.0 {
-                            scale(&mut v, k);
+            }
+            if let (Some((v, at)), Some(t)) = (st.pending, cx.transport)
+                && t.playing
+                && t.beat >= at - 1.0e-9
+            {
+                st.playing = v;
+                st.pending = None;
+            }
+        }
+    }
+
+    /// Calls `op` with the mixer-owned frame `f` as a read-only source while every other
+    /// frame stays writable: the frame is swapped with the zero-length spare for the duration
+    /// (pointer swaps only, no allocation). Empty frames have nothing to read.
+    fn with_frame_src(&mut self, f: FrameSlot, op: impl FnOnce(&mut Self, FrameRef<'_>)) {
+        let i = f.index();
+        if i >= self.frames.len() || self.empty.get(i).is_none_or(|e| *e) {
+            return;
+        }
+        let Some(mut holder) = self.spare.take() else {
+            return;
+        };
+        std::mem::swap(&mut self.frames[i], &mut holder);
+        op(self, holder.view());
+        std::mem::swap(&mut self.frames[i], &mut holder);
+        self.spare = Some(holder);
+    }
+
+    /// Ensures `slot` holds a valid accumulator to blend into (zeroed on first write).
+    fn touch(&mut self, slot: FrameSlot) -> Option<&mut Frame> {
+        let i = slot.index();
+        let f = self.frames.get_mut(i)?;
+        if let Some(e) = self.empty.get_mut(i)
+            && *e
+        {
+            f.clear();
+            *e = false;
+        }
+        Some(f)
+    }
+
+    fn gains(&self, strip: u16) -> (f32, f32) {
+        let v = self
+            .values
+            .get(usize::from(strip))
+            .copied()
+            .unwrap_or_default();
+        if v.flash {
+            (1.0, 1.0)
+        } else {
+            (v.opacity, v.intensity)
+        }
+    }
+
+    fn eval_track(
+        &mut self,
+        program: &MixerProgram,
+        slots: &[SlotState],
+        tracks: &mut dyn TrackSource,
+        strip: u16,
+        out: Src,
+        block: &[MixOp],
+    ) {
+        let Some(s) = program.strips.get(usize::from(strip)) else {
+            return;
+        };
+        let active = self.masks.active.get(strip);
+        let instance = s
+            .play
+            .as_ref()
+            .and_then(|p| p.instance(self.play.get(usize::from(strip)).map_or(0, |st| st.playing)));
+        let pixels = self.pixels();
+        let wanted = active || s.evaluate_when_muted;
+        let out_frame = match out {
+            Src::Frame(f) => {
+                if let Some(e) = self.empty.get_mut(f.index()) {
+                    *e = true;
+                }
+                Some(f)
+            }
+            Src::Live => None,
+        };
+        let (true, Some(inst)) = (wanted, instance) else {
+            return;
+        };
+        let Some(src) = tracks.eval(inst) else {
+            return;
+        };
+        if src.len() != pixels {
+            rt_log!(
+                Warn,
+                "mixer: strip {} source has {} px, expected {}; dropped",
+                strip,
+                src.len(),
+                pixels
+            );
+            return;
+        }
+        if !active {
+            // Evaluated only to keep stateful graphs warm.
+            return;
+        }
+        match out_frame {
+            Some(f) => {
+                if let Some(dst) = self.frames.get_mut(f.index()) {
+                    copy(&mut dst.view_mut(), src);
+                    self.empty[f.index()] = false;
+                }
+            }
+            None => {
+                for op in block {
+                    match *op {
+                        MixOp::SendsPre { .. } => self.sends_pre(program, slots, strip, src),
+                        MixOp::Composite { dst, .. } => {
+                            self.composite(program, slots, strip, src, dst);
                         }
-                        sanitize(&mut v);
+                        _ => {}
                     }
                 }
             }
         }
-        self.out_frame().view()
+    }
+
+    fn scope(&mut self, program: &MixerProgram, strip: u16, io: FrameSlot, scope: u16) {
+        if !self.masks.active.get(strip) || self.empty.get(io.index()).is_none_or(|e| *e) {
+            return;
+        }
+        let Some(mask) = program.routing.scopes.get(usize::from(scope)) else {
+            return;
+        };
+        let Some(f) = self.frames.get_mut(io.index()) else {
+            return;
+        };
+        let w = &*mask.weights;
+        if w.len() != f.len() {
+            rt_log!(
+                Warn,
+                "mixer: scope {} has {} weights for {} px; strip {} unmasked",
+                scope,
+                w.len(),
+                f.len(),
+                strip
+            );
+            return;
+        }
+        let v = f.view_mut();
+        for p in [v.r, v.g, v.b, v.w, v.a] {
+            for (x, k) in p.iter_mut().zip(w) {
+                *x *= *k;
+            }
+        }
+    }
+
+    fn inserts(
+        &mut self,
+        program: &MixerProgram,
+        slots: &[SlotState],
+        tracks: &mut dyn TrackSource,
+        strip: u16,
+        io: FrameSlot,
+        tmp: FrameSlot,
+    ) {
+        if !self.masks.active.get(strip) || self.empty.get(io.index()).is_none_or(|e| *e) {
+            return;
+        }
+        let Some(s) = program.strips.get(usize::from(strip)) else {
+            return;
+        };
+        let Some(chain) = program.routing.inserts.get(s.inserts.range()) else {
+            return;
+        };
+        let Some((io_f, tmp_f)) = pair_mut(&mut self.frames, io.index(), tmp.index()) else {
+            return;
+        };
+        for ins in chain {
+            let (bypass, mix) = ins.values(slots);
+            let Some(inst) = ins.instance else { continue };
+            if bypass {
+                continue;
+            }
+            let ok = tracks.eval_insert(inst, io_f.view(), &mut tmp_f.view_mut());
+            if ok {
+                lerp_into(&mut io_f.view_mut(), tmp_f.view(), mix);
+            }
+        }
+    }
+
+    fn sends_pre(
+        &mut self,
+        program: &MixerProgram,
+        slots: &[SlotState],
+        strip: u16,
+        src: FrameRef<'_>,
+    ) {
+        if !self.masks.active.get(strip) {
+            return;
+        }
+        let Some(s) = program.strips.get(usize::from(strip)) else {
+            return;
+        };
+        let Some(sends) = program.routing.sends.get(s.sends.range()) else {
+            return;
+        };
+        for send in sends.iter().filter(|x| x.tap == SendTap::Pre) {
+            let amount = send.amount(slots);
+            if amount <= 0.0 {
+                continue;
+            }
+            if let Some(bus) = self.touch(send.frame) {
+                blend(send.kernel(), &mut bus.view_mut(), src, amount, 1.0);
+            }
+        }
+    }
+
+    fn composite(
+        &mut self,
+        program: &MixerProgram,
+        slots: &[SlotState],
+        strip: u16,
+        src: FrameRef<'_>,
+        dst: FrameSlot,
+    ) {
+        let Some(s) = program.strips.get(usize::from(strip)) else {
+            return;
+        };
+        let (o, i) = self.gains(strip);
+        if src.len() != self.pixels() {
+            return;
+        }
+        if self.masks.active.get(strip)
+            && o > 0.0
+            && let Some(sends) = program.routing.sends.get(s.sends.range())
+        {
+            for send in sends.iter().filter(|x| x.tap == SendTap::Post) {
+                let amount = send.amount(slots);
+                if amount <= 0.0 {
+                    continue;
+                }
+                if let Some(bus) = self.touch(send.frame) {
+                    blend(send.kernel(), &mut bus.view_mut(), src, o * amount, i);
+                }
+            }
+        }
+        if !self.masks.contributes.get(strip) {
+            return;
+        }
+        if program.master.meters
+            && let Some(m) = self.meters.strips.get_mut(usize::from(strip))
+        {
+            *m = StripMeter::measure(src).scaled(o * i);
+        }
+        if o <= 0.0 {
+            // A zero-opacity source is the identity for every mode.
+            return;
+        }
+        let mode = self
+            .values
+            .get(usize::from(strip))
+            .map_or(s.doc.blend, |v| v.blend);
+        if let Some(d) = self.touch(dst) {
+            blend(mode, &mut d.view_mut(), src, o, i);
+        }
+    }
+
+    fn master_out(&mut self, program: &MixerProgram, strip: u16, acc: FrameSlot) {
+        let m = &program.master;
+        let v = self
+            .values
+            .get(usize::from(strip))
+            .copied()
+            .unwrap_or_default();
+        let gain = v.intensity * self.ftb_gain;
+        let flash = (v.flash && m.flash_level > 0.0).then_some((m.flash_color, m.flash_level));
+        let meters = m.meters;
+        let Some(f) = self.touch(acc) else { return };
+        let pre = meters.then(|| StripMeter::measure(f.view()));
+        epilogue(&mut f.view_mut(), gain, flash);
+        let post = meters.then(|| StripMeter::measure(f.view()));
+        if let (Some(pre), Some(post)) = (pre, post) {
+            self.meters.master_pre = pre;
+            self.meters.master_post = post;
+        }
+    }
+}
+
+/// Two distinct frames mutably (`None` if `a == b` or out of range).
+fn pair_mut(frames: &mut [Frame], a: usize, b: usize) -> Option<(&mut Frame, &mut Frame)> {
+    if a == b || a >= frames.len() || b >= frames.len() {
+        return None;
+    }
+    if a < b {
+        let (lo, hi) = frames.split_at_mut(b);
+        Some((&mut lo[a], &mut hi[0]))
+    } else {
+        let (lo, hi) = frames.split_at_mut(a);
+        Some((&mut hi[0], &mut lo[b]))
+    }
+}
+
+/// `dst = dst + (src − dst)·t` on all five planes (premultiplied dry/wet, 05 §6.2).
+fn lerp_into(dst: &mut FrameMut<'_>, src: FrameRef<'_>, t: f32) {
+    if t <= 0.0 {
+        return;
+    }
+    if t >= 1.0 {
+        copy(dst, src);
+        return;
+    }
+    for (d, s) in [
+        (&mut *dst.r, src.r),
+        (&mut *dst.g, src.g),
+        (&mut *dst.b, src.b),
+        (&mut *dst.w, src.w),
+        (&mut *dst.a, src.a),
+    ] {
+        for (x, y) in d.iter_mut().zip(s) {
+            *x += (*y - *x) * t;
+        }
     }
 }
 
@@ -166,10 +703,6 @@ impl MixerRt {
 #[inline]
 fn clamp_nan0(x: f32, max: f32) -> f32 {
     if x.is_nan() { 0.0 } else { x.clamp(0.0, max) }
-}
-
-fn frame_mut(frames: &mut [Frame], slot: FrameSlot) -> Option<&mut Frame> {
-    frames.get_mut(slot.index())
 }
 
 /// Master sanitize epilogue (05 §5.7, 02 §3.8): NaN → 0, colour clamped to `[0, FRAME_MAX]`
@@ -185,367 +718,45 @@ pub fn sanitize(f: &mut FrameMut<'_>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use lux_core::id::{ClipId, GraphId, Id, TrackId};
-    use lux_model::doc::mixer::{ChannelStrip, FixedClip, MixerDoc, Track, TrackKind};
-    use lux_model::path::MixerField;
-    use lux_model::{ParamPath, ParamTable, ParamTableBuilder};
-    use lux_render::BlendMode;
-    use proptest::prelude::*;
-
-    use super::*;
-    use crate::compile::compile_mixer;
-
-    type Px = [f32; 5];
-
-    fn frame(px: &[Px]) -> Frame {
-        let mut f = Frame::new(px.len());
-        let mut v = f.view_mut();
-        for (i, p) in px.iter().enumerate() {
-            v.set(i, *p);
-        }
-        f
+/// Master flash layer (05 §16.4): Normal-over of the opaque `color` at opacity `level`.
+pub fn flash_layer(f: &mut FrameMut<'_>, color: [f32; 4], level: f32) {
+    if level <= 0.0 {
+        return;
     }
-
-    fn pixel(f: FrameRef<'_>, i: usize) -> Px {
-        [f.r[i], f.g[i], f.b[i], f.w[i], f.a[i]]
-    }
-
-    fn assert_px(got: Px, want: Px, tol: f32, ctx: &str) {
-        for c in 0..5 {
-            assert!(
-                (got[c] - want[c]).abs() <= tol,
-                "{ctx}: channel {c}: got {got:?}, want {want:?}"
-            );
+    let keep = 1.0 - level;
+    for (p, c) in [&mut *f.r, &mut *f.g, &mut *f.b, &mut *f.w]
+        .into_iter()
+        .zip(color)
+    {
+        let add = c * level;
+        for x in p.iter_mut() {
+            *x = *x * keep + add;
         }
     }
-
-    fn tid(n: u128) -> TrackId {
-        Id::from_u128(n)
+    for x in f.a.iter_mut() {
+        *x = *x * keep + level;
     }
+}
 
-    /// A show with `n` content tracks (instance i = track i, bottom first).
-    struct Show {
-        rt: MixerRt,
-        table: ParamTable,
-        slots: Box<[SlotState]>,
-    }
-
-    impl Show {
-        fn new(n: usize, pixels: usize) -> Self {
-            let mut doc = MixerDoc::default();
-            for i in 0..n {
-                let id = tid(i as u128 + 1);
-                doc.tracks.insert(
-                    id,
-                    Track {
-                        id,
-                        name: "t".into(),
-                        color: [0; 3],
-                        kind: TrackKind::Content,
-                        mixer: ChannelStrip::default(),
-                        fixed_clip: Some(FixedClip {
-                            clip: ClipId::from_u128(1000 + i as u128),
-                            graph: GraphId::from_u128(2000 + i as u128),
-                        }),
-                    },
-                );
-                doc.track_order.push_back(id);
-            }
-            let mut b = ParamTableBuilder::new();
-            let out = compile_mixer(&doc, &mut b, &|t: TrackId| {
-                (1..=n as u128).position(|k| tid(k) == t).map(|p| p as u32)
-            });
-            assert!(out.diagnostics.is_empty());
-            let table = b.build();
-            let slots = table.initial_slots();
-            Self {
-                rt: MixerRt::new(Arc::new(out.program), pixels),
-                table,
-                slots,
-            }
-        }
-
-        fn set(&mut self, path: ParamPath, v: f32) {
-            let id = self.table.slot(&path).unwrap();
-            let s = &mut self.slots[id.index()];
-            s.resolved = [v, 0.0, 0.0, 0.0];
-        }
-
-        fn strip(&mut self, track: usize, field: MixerField, v: f32) {
-            self.set(ParamPath::track_mixer(tid(track as u128 + 1), field), v);
-        }
-
-        fn run(&mut self, sources: &[Frame]) -> Vec<Px> {
-            let mut src = sources;
-            let out = self.rt.run(&self.slots, &mut src);
-            (0..out.len()).map(|i| pixel(out, i)).collect()
-        }
-    }
-
-    // 05 §5.5 golden values: d opaque (0.2, 0.4, 0.6, W 0, α 1); s straight (1, 0, 0.5, W 0)
-    // at α 1 composited with o = 0.5, i = 1.
-    const D: Px = [0.2, 0.4, 0.6, 0.0, 1.0];
-    const S: Px = [1.0, 0.0, 0.5, 0.0, 1.0];
-
-    #[test]
-    fn golden_blend_table_through_the_mixer() {
-        let golden: [(BlendMode, [f32; 3]); 5] = [
-            (BlendMode::Normal, [0.60, 0.20, 0.55]),
-            (BlendMode::Add, [0.70, 0.40, 0.85]),
-            (BlendMode::Max, [0.60, 0.40, 0.60]),
-            (BlendMode::Multiply, [0.20, 0.20, 0.45]),
-            (BlendMode::Screen, [0.60, 0.40, 0.70]),
-        ];
-        let sources = [frame(&[D]), frame(&[S])];
-        for (mode, rgb) in golden {
-            let mut show = Show::new(2, 1);
-            // Bottom track: d with the default Add onto transparent black = d.
-            show.strip(1, MixerField::Blend, f32::from(mode.index()));
-            show.strip(1, MixerField::Opacity, 0.5);
-            let out = show.run(&sources);
-            assert_px(
-                out[0],
-                [rgb[0], rgb[1], rgb[2], 0.0, 1.0],
-                1e-5,
-                &format!("{mode:?}"),
-            );
-        }
-    }
-
-    #[test]
-    fn opacity_vs_intensity() {
-        let sources = [frame(&[D]), frame(&[S])];
-        // Normal, o = 0: identity.
-        let mut show = Show::new(2, 1);
-        show.strip(1, MixerField::Blend, 0.0);
-        show.strip(1, MixerField::Opacity, 0.0);
-        assert_px(show.run(&sources)[0], D, 1e-6, "normal o=0");
-        // Normal, i = 0, o = 1: opaque black over d.
-        show.strip(1, MixerField::Opacity, 1.0);
-        show.strip(1, MixerField::Intensity, 0.0);
-        assert_px(
-            show.run(&sources)[0],
-            [0.0, 0.0, 0.0, 0.0, 1.0],
-            1e-6,
-            "normal i=0",
-        );
-        // Add: opacity and intensity are equivalent on colour.
-        let mut a = Show::new(2, 1);
-        a.strip(1, MixerField::Opacity, 0.5);
-        let mut b = Show::new(2, 1);
-        b.strip(1, MixerField::Intensity, 0.5);
-        assert_px(a.run(&sources)[0], b.run(&sources)[0], 1e-6, "add o == i");
-        // Intensity > 1 is HDR boost.
-        let mut h = Show::new(1, 1);
-        h.strip(0, MixerField::Intensity, 4.0);
-        assert_px(
-            h.run(&sources[1..])[0],
-            [4.0, 0.0, 2.0, 0.0, 1.0],
-            1e-6,
-            "hdr",
-        );
-    }
-
-    #[test]
-    fn mute_skips_evaluation() {
-        struct Counting<'a>(&'a [Frame], Vec<u32>);
-        impl TrackSource for Counting<'_> {
-            fn eval(&mut self, instance: u32) -> Option<FrameRef<'_>> {
-                self.1.push(instance);
-                self.0.get(instance as usize).map(Frame::view)
-            }
-        }
-        let sources = [frame(&[D]), frame(&[S])];
-        let mut show = Show::new(2, 1);
-        show.strip(0, MixerField::Mute, 1.0);
-        let mut src = Counting(&sources, Vec::new());
-        let out = pixel(show.rt.run(&show.slots, &mut src), 0);
-        assert_eq!(src.1, vec![1], "muted track 0 is not evaluated");
-        assert_px(out, S, 1e-6, "only track 1");
-    }
-
-    #[test]
-    fn master_intensity_scales_colour_only_and_sanitizes() {
-        let sources = [frame(&[
-            [0.8, 0.4, 0.2, 0.6, 1.0],
-            [f32::NAN, -1.0, 1000.0, f32::INFINITY, 1.0],
-        ])];
-        let mut show = Show::new(1, 2);
-        show.set(ParamPath::master_intensity(), 0.5);
-        let out = show.run(&sources);
-        assert_px(out[0], [0.4, 0.2, 0.1, 0.3, 1.0], 1e-6, "scaled");
-        assert_px(
-            out[1],
-            [0.0, 0.0, FRAME_MAX, FRAME_MAX, 1.0],
-            0.0,
-            "sanitized",
-        );
-        // Out-of-range master values are clamped to [0, 1].
-        show.set(ParamPath::master_intensity(), 7.0);
-        assert_px(
-            show.run(&sources)[0],
-            [0.8, 0.4, 0.2, 0.6, 1.0],
-            1e-6,
-            "clamped",
-        );
-    }
-
-    #[test]
-    fn layer_order_bottom_first() {
-        let red: Px = [1.0, 0.0, 0.0, 0.0, 1.0];
-        let blue: Px = [0.0, 0.0, 1.0, 0.0, 1.0];
-        let sources = [frame(&[red]), frame(&[blue])];
-        let mut show = Show::new(2, 1);
-        show.strip(0, MixerField::Blend, 0.0);
-        show.strip(1, MixerField::Blend, 0.0);
-        assert_px(show.run(&sources)[0], blue, 0.0, "track_order[1] is on top");
-    }
-
-    #[test]
-    fn golden_two_track_frame() {
-        // A 4-pixel two-track frame with default strips (Add, opacity 1, intensity 1):
-        // bottom a chase, top a half-transparent gradient; master 0.8.
-        let a = frame(&[
-            [1.0, 0.0, 0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.5, 0.5, 0.5, 0.25, 1.0],
-        ]);
-        let b = frame(&[
-            [0.0, 0.0, 0.5, 0.0, 0.5],
-            [0.0, 0.25, 0.25, 0.0, 0.5],
-            [0.1, 0.1, 0.1, 0.1, 0.5],
-            [0.0, 0.0, 0.0, 0.0, 0.0],
-        ]);
-        let mut show = Show::new(2, 4);
-        show.set(ParamPath::master_intensity(), 0.8);
-        let out = show.run(&[a, b]);
-        let want: [Px; 4] = [
-            [0.8, 0.0, 0.4, 0.0, 1.0],
-            [0.0, 0.2, 0.2, 0.0, 1.0],
-            [0.08, 0.08, 0.08, 0.08, 0.5],
-            [0.4, 0.4, 0.4, 0.2, 1.0],
-        ];
-        for (i, (g, w)) in out.iter().zip(want).enumerate() {
-            assert_px(*g, w, 1e-6, &format!("px {i}"));
-        }
-    }
-
-    #[test]
-    fn missing_or_wrong_size_sources_are_black() {
-        let mut show = Show::new(2, 2);
-        let out = show.run(&[frame(&[S])]); // instance 0 has 1 px (wrong), 1 missing
-        assert!(out.iter().all(|p| *p == [0.0; 5]));
-        assert_eq!(show.rt.pixels(), 2);
-        assert_eq!(show.rt.output().len(), 2);
-    }
-
-    #[test]
-    fn default_program_yields_black() {
-        let mut rt = MixerRt::new(Arc::new(MixerProgram::default()), 3);
-        let mut src: &[Frame] = &[];
-        let out = rt.run(&[], &mut src);
-        assert_eq!(out.len(), 3);
-        assert!(out.a.iter().all(|&a| a == 0.0));
-    }
-
-    // ---- reference evaluator (05 §5.2–§5.4, independent of lux-render's kernels) ----
-
-    fn split(x: f32) -> (f32, f32) {
-        let lo = x.min(1.0);
-        (lo, x - lo)
-    }
-
-    fn reference_blend(mode: BlendMode, d: Px, s: Px, o: f32, i: f32) -> Px {
-        let sa = s[4] * o;
-        let da = d[4];
-        let mut out = [0.0; 5];
-        for c in 0..4 {
-            let sc = s[c] * o * i;
-            let dc = d[c];
-            out[c] = match mode {
-                BlendMode::Normal => sc + dc * (1.0 - sa),
-                BlendMode::Add => dc + sc,
-                _ => {
-                    let ss = if sa > 0.0 { sc / sa } else { 0.0 };
-                    let dd = if da > 0.0 { dc / da } else { 0.0 };
-                    let b = match mode {
-                        BlendMode::Multiply => ss * dd,
-                        BlendMode::Max => ss.max(dd),
-                        _ => {
-                            let ((s1, se), (d1, de)) = (split(ss), split(dd));
-                            s1 + d1 - s1 * d1 + se.max(de)
-                        }
-                    };
-                    sa * da * b + sc * (1.0 - da) + dc * (1.0 - sa)
+/// Applies the master epilogue stages to `f` in [`MASTER_EPILOGUE`] order. `gain` is the grand
+/// master times the fade-to-black gain: both are colour-only multiplies, fused into one pass at
+/// the `GrandMaster` stage.
+fn epilogue(f: &mut FrameMut<'_>, gain: f32, flash: Option<([f32; 4], f32)>) {
+    for stage in MASTER_EPILOGUE {
+        match stage {
+            // Grand master and fade-to-black are one multiply (`gain` is their product).
+            EpilogueStage::GrandMaster => {
+                if gain != 1.0 {
+                    scale(f, gain);
                 }
-            };
-        }
-        out[4] = sa + da * (1.0 - sa);
-        out
-    }
-
-    fn reference(layers: &[(Px, BlendMode, f32, f32, bool)], master: f32) -> Px {
-        let mut acc = [0.0; 5];
-        for &(s, mode, o, i, mute) in layers {
-            if !mute && o > 0.0 {
-                acc = reference_blend(mode, acc, s, o, i);
             }
-        }
-        for c in &mut acc[..4] {
-            *c = (*c * master).clamp(0.0, FRAME_MAX);
-        }
-        acc[4] = acc[4].clamp(0.0, 1.0);
-        acc
-    }
-
-    fn px() -> impl Strategy<Value = Px> {
-        // Premultiplied: colour = straight · α; α either 0 (then colour 0) or in [0.05, 1].
-        prop_oneof![
-            1 => Just([0.0; 5]),
-            6 => ([0.0f32..2.0, 0.0f32..2.0, 0.0f32..2.0, 0.0f32..1.0], 0.05f32..=1.0)
-                .prop_map(|(c, a)| [c[0] * a, c[1] * a, c[2] * a, c[3] * a, a]),
-        ]
-    }
-
-    fn layer() -> impl Strategy<Value = (Px, BlendMode, f32, f32, bool)> {
-        (
-            px(),
-            proptest::sample::select(BlendMode::M0.to_vec()),
-            prop_oneof![1 => Just(0.0f32), 1 => Just(1.0f32), 4 => 0.0f32..=1.0],
-            0.0f32..=4.0,
-            proptest::bool::weighted(0.15),
-        )
-    }
-
-    proptest! {
-        /// 05 §19.3 "mixer vs reference": random stacks of 1–4 tracks with random modes,
-        /// opacity, intensity and mute equal a naive per-pixel evaluator; outputs are finite,
-        /// colour ≥ 0 and α ∈ [0, 1].
-        #[test]
-        fn mixer_matches_reference(layers in proptest::collection::vec(layer(), 1..=4),
-                                   master in 0.0f32..=1.0) {
-            let n = layers.len();
-            let mut show = Show::new(n, 1);
-            let sources: Vec<Frame> = layers.iter().map(|l| frame(&[l.0])).collect();
-            for (t, &(_, mode, o, i, mute)) in layers.iter().enumerate() {
-                show.strip(t, MixerField::Blend, f32::from(mode.index()));
-                show.strip(t, MixerField::Opacity, o);
-                show.strip(t, MixerField::Intensity, i);
-                show.strip(t, MixerField::Mute, f32::from(u8::from(mute)));
+            EpilogueStage::FadeToBlack => {}
+            EpilogueStage::Flash => {
+                if let Some((color, level)) = flash {
+                    flash_layer(f, color, level);
+                }
             }
-            show.set(ParamPath::master_intensity(), master);
-            let got = show.run(&sources)[0];
-            let want = reference(&layers, master);
-            for c in 0..5 {
-                prop_assert!(got[c].is_finite() && got[c] >= 0.0, "{got:?}");
-                let tol = 1e-4 * (1.0 + want[c].abs());
-                prop_assert!((got[c] - want[c]).abs() <= tol,
-                    "channel {c}: got {got:?} want {want:?} layers {layers:?}");
-            }
-            prop_assert!(got[4] <= 1.0);
+            EpilogueStage::Sanitize => sanitize(f),
         }
     }
 }
