@@ -223,7 +223,7 @@ impl ShowCompiler {
 
         // Output plan (04), consuming the PatchTable (errata E4).
         let plan_cx = PlanCx {
-            sacn_cid: Some(uuid::Uuid::from_u128(doc.project.id.to_u128())),
+            sacn_cid: Some(sacn_cid_for_project(doc.project.id.to_u128())),
             ..PlanCx::new(&self.ics, render_hz, epoch)
         };
         let plan = compile_output_plan(
@@ -361,9 +361,26 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// The sACN CID of a project: stable across runs (receivers key sources by CID), derived from
+/// the 128-bit project id. E1.31 §5.6 requires an RFC 4122 (now RFC 9562) UUID, so the version
+/// (8, "custom") and variant bits are set rather than reinterpreting the ULID bits verbatim.
+fn sacn_cid_for_project(project_id: u128) -> uuid::Uuid {
+    uuid::Builder::from_custom_bytes(project_id.to_be_bytes()).into_uuid()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sacn_cid_is_an_rfc4122_uuid_and_stable() {
+        let id = 0x0193_E000_0000_0000_0000_0000_2D20_0001_u128;
+        let cid = sacn_cid_for_project(id);
+        assert_eq!(cid.get_variant(), uuid::Variant::RFC4122);
+        assert_eq!(cid.get_version_num(), 8);
+        assert_eq!(cid, sacn_cid_for_project(id));
+        assert_ne!(cid, sacn_cid_for_project(id + 1));
+    }
 
     #[test]
     fn hz_sanitizing() {
