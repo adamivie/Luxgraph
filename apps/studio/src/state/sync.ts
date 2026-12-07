@@ -181,9 +181,14 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
           if (isRecord(params)) {
             const t = params['transport'];
             if (isTransportSnap(t)) bus.transport.onSnapshot(t, client.clock, now());
-            const overrides = params['overrides'];
-            if (Array.isArray(overrides)) {
-              bus.setLiveOverrides(overrides.filter((p): p is string => typeof p === 'string'));
+            // `lux-api` `LiveStateMsg { epoch, transport, live_slots: u32[] }`.
+            const epoch = params['epoch'];
+            const liveSlots = params['live_slots'];
+            if (typeof epoch === 'number' && Array.isArray(liveSlots)) {
+              bus.setLiveSlots(
+                epoch,
+                liveSlots.filter((s): s is number => typeof s === 'number'),
+              );
             }
           }
           return;

@@ -6,7 +6,7 @@ import { createFrameScheduler, manualRaf } from './frameScheduler';
 import { createStudioStore } from './store';
 import { connectEngineSync, type EngineSync } from './sync';
 
-const set = (path: string, value: unknown) => ({ kind: 'Set', args: { path, value } }) as const;
+const set = (path: string, value: unknown) => ({ kind: 'set', args: { path, value } }) as const;
 
 const disposeAll: (() => void)[] = [];
 afterEach(() => {

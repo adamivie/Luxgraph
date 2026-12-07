@@ -17,8 +17,16 @@ export type DocPath = string;
 /** A live-parameter path (01 §5.2). */
 export type ParamPath = string;
 
-/** 01 §6.5 `ClientKind` serde names. */
-export type ClientKind = 'studio' | 'studio-web' | 'studio-show' | 'remote' | 'agent' | 'co-pilot' | 'osc' | 'script';
+/** 01 §6.5 `ClientKind` serde names, as `lux-api::wire::ClientKind` serializes them (CoPilot is `copilot`). */
+export type ClientKind = 'studio' | 'studio-web' | 'studio-show' | 'remote' | 'agent' | 'copilot' | 'osc' | 'script';
+
+/**
+ * Client-chosen gesture id (`lux-api` `GestureBegin.gesture: u64`). Kept below
+ * 2⁵³ so it survives JSON number round-trips exactly.
+ */
+export type GestureId = number;
+/** Transaction id returned by `txn.begin` (`u64`). */
+export type TxnId = number;
 
 export interface ProtocolVersion {
   readonly major: number;
@@ -114,15 +122,20 @@ export interface DocSnapshotResult {
   readonly doc: unknown;
 }
 
-/** 01 §6.1 `Command` (serde `tag = "kind", content = "args"`); M1 Studio builds `Set` directly. */
+/**
+ * 01 §6.1 `Command`. `lux-api::wire::Command` (the schema source of truth, 01
+ * §10.2) serializes it `tag = "kind", content = "args", rename_all = "snake_case"`,
+ * so the generic property write is `{"kind":"set","args":{path,value}}`.
+ */
 export type Command =
   | {
-      readonly kind: 'Set';
+      readonly kind: 'set';
       readonly args: { readonly path: DocPath; readonly value: unknown; readonly expect?: unknown };
     }
   | { readonly kind: string; readonly args?: unknown };
 
-export type GroupRef = { readonly Gesture: string } | { readonly Txn: string };
+/** `lux-api::wire::GroupRef` (snake_case externally tagged): `{"gesture": 7}` / `{"txn": 3}`. */
+export type GroupRef = { readonly gesture: GestureId } | { readonly txn: TxnId };
 
 /** `cmd.apply` params: `CommandEnvelope` minus `client` (01 §6.3). */
 export interface CommandEnvelope {
@@ -163,7 +176,7 @@ export interface CtlSlotsMsg {
 }
 
 export interface GesturePreemptedMsg {
-  readonly gesture: string;
+  readonly gesture: GestureId;
   readonly path: ParamPath;
   readonly by: ClientId;
 }
@@ -299,7 +312,7 @@ export function isCtlSlotsMsg(v: unknown): v is CtlSlotsMsg {
 }
 
 export function isGesturePreemptedMsg(v: unknown): v is GesturePreemptedMsg {
-  return isRecord(v) && isStr(v['gesture']) && isStr(v['path']) && isNum(v['by']);
+  return isRecord(v) && isNum(v['gesture']) && isStr(v['path']) && isNum(v['by']);
 }
 
 export function isHistoryChangedMsg(v: unknown): v is HistoryChangedMsg {

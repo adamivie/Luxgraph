@@ -15,13 +15,17 @@ test('workspace loads with mode tabs and switches modes', async ({ page }) => {
   await page.goto('/');
   await expect(page).toHaveTitle('Studio · LuxGraph Studio');
 
-  const tabs = page.getByRole('tab');
-  await expect(tabs).toHaveText(['Stage', 'Content', 'Perform', 'Arrange', 'Output', 'Show']);
-  await expect(page.getByRole('tab', { name: 'Stage' })).toHaveAttribute('aria-selected', 'true');
+  // `/` opens the workspace in the last used mode (Stage on a fresh profile); modes are routes.
+  await expect(page).toHaveURL(/\/stage$/);
+  const modes = page.getByRole('tablist', { name: 'Workspace modes' });
+  await expect(modes.getByRole('tab')).toHaveText(['Stage', 'Content', 'Perform', 'Arrange', 'Output', 'Show']);
+  await expect(modes.getByRole('tab', { name: 'Stage' })).toHaveAttribute('aria-selected', 'true');
 
-  await page.getByRole('tab', { name: 'Perform' }).click();
-  await expect(page.getByRole('tab', { name: 'Perform' })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('tabpanel')).toHaveText('Perform');
+  await modes.getByRole('tab', { name: 'Perform' }).click();
+  await expect(page).toHaveURL(/\/perform$/);
+  await expect(modes.getByRole('tab', { name: 'Perform' })).toHaveAttribute('aria-selected', 'true');
+  // Without an engine the main view is the connection screen.
+  await expect(page.locator('#workspace-main')).toContainText('Connect to an engine');
   expect(errors).toEqual([]);
 });
 
@@ -47,7 +51,7 @@ test('/design is reachable in-app and renders token swatches with their values',
   expect(chipColor).toBe('rgb(7, 8, 11)');
 
   await page.goBack();
-  await expect(page.getByRole('tablist')).toBeVisible();
+  await expect(page.getByRole('tablist', { name: 'Workspace modes' })).toBeVisible();
   expect(errors).toEqual([]);
 });
 

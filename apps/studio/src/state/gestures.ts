@@ -20,7 +20,7 @@
  *   change) and settles against the readback after reconnect.
  */
 
-import { type ClientId, isRecord, type ParamPath } from '@/net';
+import { type ClientId, type GestureId, isRecord, type ParamPath } from '@/net';
 
 import { type FrameScheduler } from './frameScheduler';
 import { type LiveBus } from './liveBus';
@@ -31,15 +31,15 @@ export type GestureState =
   | { readonly kind: 'idle' }
   | {
       readonly kind: 'active';
-      readonly id: string;
+      readonly id: GestureId;
       readonly paths: readonly ParamPath[];
       readonly start: readonly number[];
       readonly last: readonly number[];
       readonly mode: SessionMode;
       readonly owned: readonly boolean[];
     }
-  | { readonly kind: 'preempted'; readonly id: string; readonly by: ClientId; readonly path: ParamPath }
-  | { readonly kind: 'ending'; readonly id: string; readonly commit: boolean };
+  | { readonly kind: 'preempted'; readonly id: GestureId; readonly by: ClientId; readonly path: ParamPath }
+  | { readonly kind: 'ending'; readonly id: GestureId; readonly commit: boolean };
 
 /** The engine calls the gesture controller needs (an `EngineClient` satisfies it). */
 export interface GestureTransport {
@@ -54,7 +54,7 @@ export interface GestureDeps {
   readonly mode: () => SessionMode;
   readonly rttMs: () => number;
   readonly now?: () => number;
-  readonly newId?: () => string;
+  readonly newId?: () => GestureId;
   readonly setTimer?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly clearTimer?: (h: ReturnType<typeof setTimeout>) => void;
 }
@@ -101,19 +101,28 @@ export class LiveSender {
   };
 }
 
-/** A ULID-like id: 48-bit ms timestamp + 80 random bits, Crockford base32 (26 chars). */
-export function newGestureId(now: number = Date.now(), random: (n: number) => Uint8Array = randomBytes): string {
-  const A = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-  let t = Math.floor(now);
-  let time = '';
-  for (let i = 0; i < 10; i++) {
-    time = (A[t % 32] ?? '0') + time;
-    t = Math.floor(t / 32);
+/** Largest gesture id that is still an exact JSON number (2⁵³ − 1). */
+const MAX_GESTURE_ID = Number.MAX_SAFE_INTEGER;
+
+/**
+ * Gesture ids are `u64` on the wire (`lux-api` `GestureBegin.gesture`). Each
+ * client page starts at a random 52-bit offset (so ids from a reloaded page or a
+ * second tab never collide with a still-open gesture) and counts up from there.
+ */
+let gestureCounter = -1;
+
+/** The next client-chosen gesture id: a positive safe integer, unique within this page. */
+export function newGestureId(random: (n: number) => Uint8Array = randomBytes): GestureId {
+  if (gestureCounter < 0 || gestureCounter >= MAX_GESTURE_ID) {
+    const b = random(7);
+    // 52 random bits: 6 full bytes + 4 bits; leaves 2⁵² ids of headroom below MAX_SAFE_INTEGER.
+    let seed = 0;
+    for (let i = 0; i < 6; i++) seed = seed * 256 + (b[i] ?? 0);
+    seed = seed * 16 + ((b[6] ?? 0) & 0x0f);
+    gestureCounter = seed;
   }
-  const bytes = random(16);
-  let rand = '';
-  for (let i = 0; i < 16; i++) rand += A[(bytes[i] ?? 0) % 32] ?? '0';
-  return time + rand;
+  gestureCounter += 1;
+  return gestureCounter;
 }
 
 function randomBytes(n: number): Uint8Array {
@@ -122,7 +131,7 @@ function randomBytes(n: number): Uint8Array {
 
 interface Active {
   readonly key: string;
-  readonly id: string;
+  readonly id: GestureId;
   readonly paths: ParamPath[];
   readonly start: number[];
   readonly last: number[];
@@ -140,7 +149,7 @@ export class GestureController {
   readonly sender: LiveSender;
   private readonly deps: GestureDeps;
   private readonly now: () => number;
-  private readonly newId: () => string;
+  private readonly newId: () => GestureId;
   private readonly setTimer: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimer: (h: ReturnType<typeof setTimeout>) => void;
 
@@ -173,7 +182,7 @@ export class GestureController {
    * pointerdown. `key` identifies the pointer (multi-touch: one gesture per
    * pointer id); `start` are the current display values of `paths`.
    */
-  begin(key: string, paths: readonly ParamPath[], start: readonly number[]): string {
+  begin(key: string, paths: readonly ParamPath[], start: readonly number[]): GestureId {
     if (this.active.has(key)) this.end(key, true);
     const id = this.newId();
     const mode = this.deps.mode();
@@ -274,7 +283,7 @@ export class GestureController {
   }
 
   /** `gesture.preempted {gesture, path, by}` notification. */
-  onPreempted(gesture: string, path: ParamPath, by: ClientId): void {
+  onPreempted(gesture: GestureId, path: ParamPath, by: ClientId): void {
     for (const g of this.active.values()) {
       if (g.id !== gesture || !g.paths.includes(path)) continue;
       this.preemptPath(g, path, by);

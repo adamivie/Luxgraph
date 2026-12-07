@@ -8,7 +8,7 @@ export const topBar = style([
     position: 'relative',
     display: 'flex',
     alignItems: 'center',
-    gap: '12px',
+    gap: '8px',
     minWidth: 0,
     padding: '6px 10px',
     zIndex: vars.z.safety,
@@ -21,6 +21,7 @@ export const brand = style({
   color: vars.color.text.primary,
   letterSpacing: '0.02em',
   whiteSpace: 'nowrap',
+  '@media': { '(max-width: 1600px)': { display: 'none' } },
 });
 
 export const projectButton = style({ maxWidth: '220px' });
@@ -29,7 +30,14 @@ export const projectName = style({ minWidth: 0, overflow: 'hidden', textOverflow
 
 export const dirtyDot = style({ color: vars.color.state.warn, marginLeft: '4px' });
 
-export const cluster = style({ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 });
+export const cluster = style({
+  display: 'flex',
+  alignItems: 'center',
+  gap: '6px',
+  flexShrink: 1,
+  minWidth: 0,
+  overflow: 'hidden',
+});
 
 export const transport = style([
   well,

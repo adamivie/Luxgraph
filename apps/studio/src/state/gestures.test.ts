@@ -49,7 +49,7 @@ function setup(mode: SessionMode = 'edit', opts: { live?: boolean; beginReply?: 
     mode: () => mode,
     rttMs: () => 20,
     now,
-    newId: () => `G${++ids}`,
+    newId: () => ++ids,
     setTimer: (cb, ms) => {
       const id = nextTimer++;
       timers.push({ at: t + ms, cb, id });
@@ -104,10 +104,10 @@ describe('GestureController', () => {
     gestures.begin('p', ['/a'], [0.1]);
     gestures.update('p', [0.7]);
     await Promise.resolve();
-    expect(gestures.state('p')).toMatchObject({ kind: 'active', id: 'G1', owned: [true] });
+    expect(gestures.state('p')).toMatchObject({ kind: 'active', id: 1, owned: [true] });
     gestures.end('p', true);
     expect(sent.map((s) => s.method)).toEqual(['gesture.begin', 'live.set', 'gesture.end']);
-    expect(sent[2]?.params).toEqual({ gesture: 'G1', commit: true, final: { '/a': 0.7 } });
+    expect(sent[2]?.params).toEqual({ gesture: 1, commit: true, final: { '/a': 0.7 } });
     // Held locally until the readback agrees.
     expect(bus.readPath('/a')).toBeCloseTo(0.7);
     expect(gestures.state('p')).toEqual({ kind: 'idle' });
@@ -118,7 +118,7 @@ describe('GestureController', () => {
     gestures.begin('p', ['/a'], [0.1]);
     gestures.update('p', [0.7]);
     gestures.end('p', false);
-    expect(sent.at(-1)?.params).toEqual({ gesture: 'G1', commit: false });
+    expect(sent.at(-1)?.params).toEqual({ gesture: 1, commit: false });
     expect(bus.local.has('/a')).toBe(false);
   });
 
@@ -134,8 +134,8 @@ describe('GestureController', () => {
   it('preemption stops sending that path and drops the override', () => {
     const { gestures, bus, frame, liveSets, advance } = setup();
     gestures.begin('p', ['/a', '/b'], [0, 0]);
-    gestures.onPreempted('G1', '/a', 42);
-    expect(gestures.state('p')).toEqual({ kind: 'preempted', id: 'G1', by: 42, path: '/a' });
+    gestures.onPreempted(1, '/a', 42);
+    expect(gestures.state('p')).toEqual({ kind: 'preempted', id: 1, by: 42, path: '/a' });
     expect(bus.local.has('/a')).toBe(false);
     gestures.update('p', [0.9, 0.3]);
     frame();
@@ -164,7 +164,7 @@ describe('GestureController', () => {
     advance(IMPLICIT_IDLE_MS);
     const ends = sent.filter((s) => s.method === 'gesture.end');
     expect(ends).toHaveLength(1);
-    expect(ends[0]?.params).toEqual({ gesture: 'G1', commit: true, final: { '/a': 0.1 } });
+    expect(ends[0]?.params).toEqual({ gesture: 1, commit: true, final: { '/a': 0.1 } });
   });
 
   it('drops live values while disconnected and applies the per-mode disconnect policy', () => {
@@ -187,11 +187,11 @@ describe('GestureController', () => {
 });
 
 describe('newGestureId', () => {
-  it('is a 26-char Crockford base32 ULID sortable by time', () => {
-    const zero = () => new Uint8Array(16);
-    const a = newGestureId(1_700_000_000_000, zero);
-    const b = newGestureId(1_700_000_000_001, zero);
-    expect(a).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
-    expect(a < b).toBe(true);
+  it('returns increasing positive safe integers (u64 on the wire, exact in JSON)', () => {
+    const a = newGestureId();
+    const b = newGestureId();
+    expect(Number.isSafeInteger(a) && a > 0).toBe(true);
+    expect(b).toBe(a + 1);
+    expect(JSON.parse(JSON.stringify({ gesture: b }))).toEqual({ gesture: b });
   });
 });

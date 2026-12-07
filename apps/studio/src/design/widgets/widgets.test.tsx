@@ -10,6 +10,7 @@ import { ClipSlot } from './ClipSlot';
 import { Fader } from './Fader';
 import { Knob } from './Knob';
 import { Tabs } from './Tabs';
+import { ToastView } from './Toast';
 import { Tooltip } from './Tooltip';
 import { ValueField } from './ValueField';
 
@@ -399,5 +400,21 @@ describe('GlassPopover', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open' }));
     fireEvent.pointerDown(document.body);
     expect(onClose).toHaveBeenCalledWith('outside');
+  });
+});
+
+describe('ToastView', () => {
+  it('runs the action and then dismisses the toast', () => {
+    const order: string[] = [];
+    render(
+      <ToastView
+        severity="info"
+        message="Switched to low effects"
+        action={{ label: 'Keep full effects', run: () => order.push('run') }}
+        onDismiss={() => order.push('dismiss')}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Keep full effects' }));
+    expect(order).toEqual(['run', 'dismiss']);
   });
 });

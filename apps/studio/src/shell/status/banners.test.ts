@@ -39,9 +39,11 @@ describe('deriveBanners', () => {
     expect(
       deriveBanners({ conn: { kind: 'auth_required', method: 'pairing' }, everLive: false, status: null }),
     ).toEqual([]);
-    expect(deriveBanners({ conn: { kind: 'connecting', attempt: 1 }, everLive: true, status: null })[0]?.kind).toBe(
-      'connecting',
-    );
+    expect(deriveBanners({ conn: { kind: 'connecting', attempt: 2 }, everLive: true, status: null })[0]).toMatchObject({
+      kind: 'reconnecting',
+      action: 'retry',
+      message: expect.stringContaining('(attempt 2)') as unknown,
+    });
     expect(
       deriveBanners({ conn: { kind: 'auth_required', method: 'pairing' }, everLive: true, status: null })[0],
     ).toMatchObject({

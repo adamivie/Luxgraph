@@ -43,8 +43,8 @@ export const strip = style([
     justifyItems: 'center',
     gap: '10px',
     flex: '0 0 auto',
-    width: '112px',
-    padding: '10px 8px',
+    width: '118px',
+    padding: '10px 8px 10px 14px',
     boxSizing: 'border-box',
     selectors: {
       '&[data-selected="true"]': { borderColor: vars.color.accent.ui },
@@ -53,7 +53,13 @@ export const strip = style([
   },
 ]);
 
-export const masterStrip = style([strip, { width: '124px' }]);
+/** Full-height track colour bar on the strip's left edge (prototype pad/track chips); glow = live opacity. */
+export const stripChip = style({ position: 'absolute', left: '4px', top: '10px', bottom: '10px' });
+
+export const masterStrip = style([
+  strip,
+  { width: '124px', paddingLeft: '8px', gridTemplateRows: 'auto minmax(0, 1fr)' },
+]);
 
 export const stripHead = style({
   display: 'flex',
@@ -78,7 +84,7 @@ export const stripButtons = style({ display: 'flex', gap: '4px', justifyContent:
 
 export const blendButton = style({ width: '100%' });
 
-export const faderSlot = style({ display: 'grid', placeItems: 'center', minHeight: 0 });
+export const faderSlot = style({ display: 'grid', placeItems: 'center', minHeight: 0, alignSelf: 'stretch' });
 
 // ------------------------------------------------------------------ output
 
@@ -100,6 +106,8 @@ export const th = style({
   color: vars.color.text.muted,
 });
 
+export const tr = style({});
+
 export const td = style({
   padding: '6px 10px',
   backgroundColor: vars.color.glass.fillRaised,
@@ -116,12 +124,7 @@ export const td = style({
       borderTopRightRadius: vars.radius.sm,
       borderBottomRightRadius: vars.radius.sm,
     },
-  },
-});
-
-export const tr = style({
-  selectors: {
-    '&[data-selected="true"] td': { borderColor: vars.color.accent.ui },
+    [`${tr}[data-selected="true"] > &`]: { borderColor: vars.color.accent.ui },
   },
 });
 

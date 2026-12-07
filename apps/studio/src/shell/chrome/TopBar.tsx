@@ -192,15 +192,17 @@ function StatusChips() {
   const live = conn.kind === 'live';
   const chip = connChip(conn);
   const engineGlow = useEngineGlow(live);
+  // Engine status is only current while the session is up; otherwise it is shown as unknown.
+  const current = live ? status : null;
   const renderState: StateColor =
-    status === null ? 'ghost' : status.render_stalled ? 'error' : status.compiling ? 'info' : 'ok';
+    current === null ? 'ghost' : current.render_stalled ? 'error' : current.compiling ? 'info' : 'ok';
   return (
     <div className={css.cluster} role="status" aria-label="Engine status">
       <StatusChip
         state={chip.state}
         label={chip.label}
         lit={live}
-        source={engineGlow}
+        source={live ? engineGlow : null}
         {...(chip.value === undefined ? {} : { value: chip.value })}
         onClick={() => {
           services.ui.getState().setConnectionOpen(true);
@@ -208,9 +210,11 @@ function StatusChips() {
       />
       <StatusChip
         state={renderState}
-        label={status?.render_stalled === true ? 'Render stalled' : status?.compiling === true ? 'Compiling' : 'Render'}
-        lit={live && renderState === 'ok'}
-        value={status === null ? '—' : `${String(Math.round(status.render_hz))} Hz`}
+        label={
+          current?.render_stalled === true ? 'Render stalled' : current?.compiling === true ? 'Compiling' : 'Render'
+        }
+        lit={renderState === 'ok'}
+        value={current === null ? '—' : `${String(Math.round(current.render_hz))} Hz`}
       />
     </div>
   );
@@ -231,6 +235,7 @@ function SafetyCluster() {
       <Toggle
         size="compact"
         pressed={armed}
+        aria-label={armed ? 'Disarm outputs' : 'Arm outputs'}
         disabled={!can('output.arm')}
         onPressedChange={() => {
           run('output.arm');

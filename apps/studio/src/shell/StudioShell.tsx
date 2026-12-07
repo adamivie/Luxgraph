@@ -8,7 +8,7 @@
 import { useEffect } from 'react';
 import { useStore } from 'zustand';
 
-import { ToastRegion, visuallyHidden } from '@/design';
+import { grain, ToastRegion, vignette, visuallyHidden } from '@/design';
 import { useNavigate, usePathname } from '@/router';
 import { type WorkspaceMode } from '@/state';
 
@@ -158,6 +158,9 @@ export function StudioShell() {
   return (
     <ContextMenuProvider>
       <div className={css.root}>
+        <div className={css.backdrop} aria-hidden="true" />
+        <div className={`${vignette} ${css.backdropLayer}`} aria-hidden="true" />
+        <div className={`${grain} ${css.backdropLayer}`} aria-hidden="true" />
         <TopBar mode={shown} />
         <BannerStack />
         <div className={css.workspace}>

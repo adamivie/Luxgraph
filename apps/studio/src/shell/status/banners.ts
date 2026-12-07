@@ -50,8 +50,23 @@ export function deriveBanners({ conn, everLive, status }: BannerInput): BannerMo
       });
       break;
     case 'connecting':
+      // One stable banner across retry cycles (reconnecting ⇄ connecting) so its action stays put.
+      if (everLive)
+        out.push({
+          kind: 'reconnecting',
+          severity: 'warn',
+          message: `Reconnecting to the engine… the show is unaffected (attempt ${String(conn.attempt)}).`,
+          action: 'retry',
+        });
+      break;
     case 'handshaking':
-      if (everLive) out.push({ kind: 'connecting', severity: 'warn', message: 'Reconnecting to the engine…' });
+      if (everLive)
+        out.push({
+          kind: 'reconnecting',
+          severity: 'warn',
+          message: 'Reconnecting to the engine… the show is unaffected.',
+          action: 'retry',
+        });
       break;
     case 'resyncing':
       out.push({

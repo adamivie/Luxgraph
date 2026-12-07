@@ -13,12 +13,16 @@ import { App } from './App';
 /**
  * Web build served by the engine (07 §2.3): the engine answers
  * `GET /api/v1/health` with JSON on the page's own origin. A static server
- * (dev server, preview) answers with HTML instead, so the probe tells the two
- * apart without a failing WebSocket attempt.
+ * (dev server, preview) answers with its HTML fallback instead (the probe accepts
+ * any type so it gets that page rather than a 404), so the two are told apart
+ * without a failing WebSocket attempt.
  */
 async function sameOriginEngine(): Promise<boolean> {
   try {
-    const res = await fetch('/api/v1/health', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+    const res = await fetch('/api/v1/health', {
+      headers: { Accept: 'application/json, */*;q=0.1' },
+      cache: 'no-store',
+    });
     if (!res.ok || !(res.headers.get('content-type') ?? '').includes('json')) return false;
     const body: unknown = await res.json();
     return isRecord(body);

@@ -122,6 +122,15 @@ export interface MockEngineOptions {
 
 export type MethodHandler = (params: unknown, conn: Conn) => Json;
 
+/** `gesture` is a `u64` on the wire (`lux-api` `GestureBegin`); anything else is rejected like serde would. */
+function gestureIdOf(p: Record<string, unknown>): number {
+  const g = p['gesture'];
+  if (typeof g !== 'number' || !Number.isSafeInteger(g) || g < 0) {
+    throw new RpcFailure(-32602, 'invalid params: gesture must be a u64', { code: 'InvalidParams' });
+  }
+  return g;
+}
+
 export class RpcFailure extends Error {
   readonly code: number;
   readonly data: Json;
@@ -168,7 +177,7 @@ export class MockEngine {
   private nextSession = 1;
   private nextSub = 1;
   private nextStream = 1;
-  private readonly gestures = new Map<string, { conn: Conn; gesture: string; clientId: number }>();
+  private readonly gestures = new Map<string, { conn: Conn; gesture: number; clientId: number }>();
   readonly live = new Map<string, number>();
   private readonly o: MockEngineOptions;
   private readonly now: () => number;
@@ -522,7 +531,7 @@ export class MockEngine {
     const before = clone(this.doc);
     try {
       commands.forEach((cmd, index) => {
-        if (!isRec(cmd) || cmd['kind'] !== 'Set' || !isRec(cmd['args'])) {
+        if (!isRec(cmd) || cmd['kind'] !== 'set' || !isRec(cmd['args'])) {
           throw new RpcFailure(-32602, 'unsupported command', {
             code: 'InvalidParams',
             message: 'unsupported command',
@@ -556,7 +565,7 @@ export class MockEngine {
 
   private gestureBegin(p: Record<string, unknown>, c: Conn): Json {
     const s = this.sessionOf(c);
-    const gesture = String(p['gesture']);
+    const gesture = gestureIdOf(p);
     const paths = Array.isArray(p['paths']) ? p['paths'].map(String) : [];
     const preempted: number[] = [];
     for (const path of paths) {
@@ -576,7 +585,7 @@ export class MockEngine {
 
   private gestureEnd(p: Record<string, unknown>, c: Conn): Json {
     const s = this.sessionOf(c);
-    const gesture = String(p['gesture']);
+    const gesture = gestureIdOf(p);
     const mine = [...this.gestures].filter(([, g]) => g.conn === c && g.gesture === gesture).map(([path]) => path);
     for (const path of mine) this.gestures.delete(path);
     if (p['commit'] !== true || !isRec(p['final'])) {

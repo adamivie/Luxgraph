@@ -40,7 +40,14 @@ export function ToastView({ severity, message, count = 1, action, onDismiss }: T
       </span>
       <span className={css.actions}>
         {action !== undefined && (
-          <Button size="compact" onClick={action.run}>
+          <Button
+            size="compact"
+            onClick={() => {
+              // Acting on a toast answers it: run the action, then take the toast away.
+              action.run();
+              onDismiss?.();
+            }}
+          >
             {action.label}
           </Button>
         )}
@@ -121,7 +128,14 @@ export function Banner({ severity, message, action, onDismiss }: BannerProps) {
       </span>
       <span className={css.actions}>
         {action !== undefined && (
-          <Button size="compact" onClick={action.run}>
+          <Button
+            size="compact"
+            onClick={() => {
+              // Acting on a toast answers it: run the action, then take the toast away.
+              action.run();
+              onDismiss?.();
+            }}
+          >
             {action.label}
           </Button>
         )}

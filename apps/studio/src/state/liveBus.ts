@@ -14,7 +14,7 @@
  * stream) rather than written into a `SharedArrayBuffer` by the net worker.
  */
 
-import { type CtlSlotsMsg, type ParamPath } from '@/net';
+import { type CtlSlotsMsg, type GestureId, type ParamPath } from '@/net';
 import {
   type AudioFeatures,
   createAudioFeatures,
@@ -31,7 +31,7 @@ import { TransportModel } from './transport';
 export interface LocalOverride {
   value: number;
   /** Gesture id holding the value. */
-  readonly gesture: string;
+  readonly gesture: GestureId;
   readonly since: number;
   /** After release: hold until readback agrees or this local time passes (07 §4.7). */
   settleUntil?: number;
@@ -164,6 +164,26 @@ export class LiveBus {
     return decodeAudio(bytes, offset, length, this.audio);
   }
 
+  /**
+   * Live overrides from `live.state` as the engine sends them
+   * (`lux-api` `LiveStateMsg.live_slots`: slot ids of the message's `epoch`).
+   * Slot ids are only meaningful against the same epoch's `ctl.slots`; a
+   * message from another epoch is ignored (the next one after `ctl.slots`
+   * catches up, ≤ 30/s).
+   */
+  setLiveSlots(epoch: number, slots: readonly number[]): boolean {
+    if (epoch !== this.epoch) return false;
+    this.liveMask.fill(0);
+    const n = this.liveMask.length * 32;
+    for (const slot of slots) {
+      if (!Number.isInteger(slot) || slot < 0 || slot >= n) continue;
+      this.liveMask[slot >>> 5] = ((this.liveMask[slot >>> 5] ?? 0) | (1 << (slot & 31))) >>> 0;
+    }
+    for (const s of this.slotSubs.keys()) this.dirtySlots.add(s);
+    this.scheduleNotify();
+    return true;
+  }
+
   /** Live overrides from `live.state` (paths with an active live value). */
   setLiveOverrides(paths: readonly ParamPath[]): void {
     this.liveMask.fill(0);
@@ -177,7 +197,7 @@ export class LiveBus {
 
   // ---------------------------------------------------------------- local overrides (gestures)
 
-  setLocal(path: ParamPath, value: number, gesture: string): void {
+  setLocal(path: ParamPath, value: number, gesture: GestureId): void {
     const o = this.local.get(path);
     if (o?.gesture === gesture) {
       o.value = value;
@@ -189,7 +209,7 @@ export class LiveBus {
   }
 
   /** Hold the local value until the readback agrees or `untilMs` passes (07 §4.7 pointerup). */
-  settleLocal(path: ParamPath, gesture: string, untilMs: number): void {
+  settleLocal(path: ParamPath, gesture: GestureId, untilMs: number): void {
     const o = this.local.get(path);
     if (o?.gesture !== gesture) return;
     o.settleUntil = untilMs;
@@ -198,7 +218,7 @@ export class LiveBus {
   }
 
   /** Drops a gesture's override (cancel, preemption, edit-mode disconnect); no-op if another gesture holds it. */
-  clearLocal(path: ParamPath, gesture?: string): void {
+  clearLocal(path: ParamPath, gesture?: GestureId): void {
     const o = this.local.get(path);
     if (o === undefined || (gesture !== undefined && o.gesture !== gesture)) return;
     this.local.delete(path);

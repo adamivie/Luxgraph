@@ -5,6 +5,8 @@
  * toggles and the blend menu are document edits with optimistic prediction.
  */
 
+import { type RefObject, useLayoutEffect, useRef, useState } from 'react';
+
 import { Fader, GlowChip, Knob, Toggle } from '@/design';
 
 import { submitSet } from '../engine/edits';
@@ -13,18 +15,51 @@ import { useHasDocument, useMasterIntensity, useTracks } from '../engine/useDoc'
 import { useLiveParam } from '../engine/useLiveParam';
 import { MenuButton, useContextMenu } from '../menus/Menu';
 import { useServices, useShellUi } from '../services';
-import * as ui from '../ui.css';
 import { EmptyState } from './EmptyState';
 import * as css from './modes.css';
 
 const percent = (v: number): string => `${String(Math.round(v * 100))}%`;
 const gain = (v: number): string => `×${v.toFixed(2)}`;
 
+/** Fader travel bounds (px) and the room its label/value text needs below the groove. */
+const FADER_MIN = 120;
+const FADER_MAX = 520;
+const FADER_TEXT = 52;
+const FADER_DEFAULT = 180;
+
+/**
+ * Fader travel that fills its slot, so strips use the full mixer height (a
+ * long throw is also finer control). Re-measures when the slot resizes; in
+ * environments without layout (jsdom, height 0) it keeps the default.
+ */
+function useFaderLength(): [RefObject<HTMLDivElement | null>, number] {
+  const ref = useRef<HTMLDivElement>(null);
+  const [length, setLength] = useState(FADER_DEFAULT);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el === null) return undefined;
+    const measure = (): void => {
+      const h = el.clientHeight;
+      if (h <= 0) return;
+      setLength(Math.round(Math.min(FADER_MAX, Math.max(FADER_MIN, h - FADER_TEXT))));
+    };
+    measure();
+    if (typeof ResizeObserver !== 'function') return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+  return [ref, length];
+}
+
 function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }) {
   const services = useServices();
   const { ui: shellUi } = services;
   const opacity = useLiveParam(paths.trackMixerParam(track.id, 'opacity'), track.mixer.opacity);
   const intensity = useLiveParam(paths.trackMixerParam(track.id, 'intensity'), track.mixer.intensity);
+  const [faderSlot, faderLength] = useFaderLength();
   const select = (): void => {
     shellUi.getState().select({ k: 'track', id: track.id });
   };
@@ -64,8 +99,13 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
       onFocusCapture={select}
       {...menu}
     >
+      <GlowChip
+        color={track.color}
+        intensity={track.mixer.mute ? 0 : track.mixer.opacity}
+        shape="bar"
+        className={css.stripChip}
+      />
       <button type="button" className={css.stripHead} aria-label={`Select track ${track.name}`} onClick={select}>
-        <GlowChip color={track.color} intensity={track.mixer.mute ? 0 : track.mixer.opacity} size={12} />
         <span className={css.stripName}>{track.name}</span>
       </button>
       <Knob
@@ -76,12 +116,15 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
         defaultValue={1}
         format={gain}
         color={track.color}
-        size="compact"
         onGestureStart={intensity.onGestureStart}
         onChange={intensity.onChange}
         onGestureEnd={intensity.onGestureEnd}
       />
-      <div className={css.faderSlot} data-focus-key={`param:${paths.trackMixerParam(track.id, 'opacity')}`}>
+      <div
+        ref={faderSlot}
+        className={css.faderSlot}
+        data-focus-key={`param:${paths.trackMixerParam(track.id, 'opacity')}`}
+      >
         <Fader
           label={`${track.name} opacity`}
           value={opacity.value}
@@ -90,7 +133,7 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
           defaultValue={1}
           format={percent}
           color={track.color}
-          length={180}
+          length={faderLength}
           onGestureStart={opacity.onGestureStart}
           onChange={opacity.onChange}
           onGestureEnd={opacity.onGestureEnd}
@@ -141,15 +184,13 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
 function MasterStrip() {
   const master = useMasterIntensity();
   const binding = useLiveParam(paths.masterIntensityParam, master);
+  const [faderSlot, faderLength] = useFaderLength();
   return (
     <section className={css.masterStrip} aria-label="Master" data-focus-key="track:master">
       <span className={css.stripHead}>
         <span className={css.stripName}>Master</span>
       </span>
-      <span className={ui.muted} aria-hidden="true">
-        {percent(binding.value)}
-      </span>
-      <div className={css.faderSlot}>
+      <div ref={faderSlot} className={css.faderSlot}>
         <Fader
           label="Master intensity"
           value={binding.value}
@@ -157,7 +198,7 @@ function MasterStrip() {
           max={1}
           defaultValue={1}
           format={percent}
-          length={180}
+          length={faderLength}
           onGestureStart={binding.onGestureStart}
           onChange={binding.onChange}
           onGestureEnd={binding.onGestureEnd}

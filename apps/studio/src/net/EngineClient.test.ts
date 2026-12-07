@@ -6,7 +6,7 @@ import { RpcFailure } from '../../tests/mock-engine/MockEngine';
 import { LuxRpcError } from './errors';
 import { memoryTokenStore } from './pairing';
 
-const setCmd = (path: string, value: unknown) => ({ commands: [{ kind: 'Set', args: { path, value } }], label: 'Set' });
+const setCmd = (path: string, value: unknown) => ({ commands: [{ kind: 'set', args: { path, value } }], label: 'Set' });
 
 async function live(h: ReturnType<typeof createHarness>): Promise<void> {
   h.client.connect();

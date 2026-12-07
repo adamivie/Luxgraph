@@ -51,7 +51,7 @@ function Group({ title, entries, filter }: { title: string; entries: readonly En
                     reveal(e.target);
                   }}
                 >
-                  {e.color !== undefined && <ColorChip color={e.color} size={10} />}
+                  {e.color !== undefined && <ColorChip color={e.color} shape="bar" />}
                   <span className={ui.truncate}>{e.label}</span>
                   <span className={css.rowMeta}>{e.meta}</span>
                 </button>

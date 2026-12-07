@@ -112,12 +112,12 @@ describe('LiveBus', () => {
   it('a local gesture override wins until released, then settles against readback', () => {
     const { bus, raf, setTime } = setup();
     bus.applyValues(...values([{ slot: 0, value: 0.1 }]));
-    bus.setLocal('/a', 0.9, 'G');
+    bus.setLocal('/a', 0.9, 7);
     expect(bus.read(0)).toBe(0.9);
     // Stream values keep arriving underneath without moving the displayed value.
     bus.applyValues(...values([{ slot: 0, value: 0.2 }]));
     expect(bus.read(0)).toBe(0.9);
-    bus.settleLocal('/a', 'G', 300);
+    bus.settleLocal('/a', 7, 300);
     raf.step();
     expect(bus.read(0)).toBe(0.9);
     // Readback agrees → released.
@@ -125,8 +125,8 @@ describe('LiveBus', () => {
     expect(bus.local.has('/a')).toBe(false);
 
     // Readback never agrees → released at the deadline.
-    bus.setLocal('/b', 0.4, 'H');
-    bus.settleLocal('/b', 'H', 300);
+    bus.setLocal('/b', 0.4, 8);
+    bus.settleLocal('/b', 8, 300);
     setTime(299);
     raf.step();
     expect(bus.local.has('/b')).toBe(true);
@@ -137,10 +137,10 @@ describe('LiveBus', () => {
 
   it('clearLocal only drops the named gesture', () => {
     const { bus } = setup();
-    bus.setLocal('/a', 1, 'G1');
-    bus.clearLocal('/a', 'other');
+    bus.setLocal('/a', 1, 1);
+    bus.clearLocal('/a', 99);
     expect(bus.local.has('/a')).toBe(true);
-    bus.clearLocal('/a', 'G1');
+    bus.clearLocal('/a', 1);
     expect(bus.local.has('/a')).toBe(false);
   });
 
@@ -148,7 +148,7 @@ describe('LiveBus', () => {
     const { bus, raf } = setup();
     let n = 0;
     bus.subscribePath('/a', () => n++);
-    bus.setLocal('/a', 0.6, 'G');
+    bus.setLocal('/a', 0.6, 7);
     raf.step();
     n = 0;
     bus.setSlots({ epoch: 2, slots: [{ slot: 5, path: '/a' }] });
@@ -157,6 +157,20 @@ describe('LiveBus', () => {
     expect(bus.slotOf('/a')).toBe(5);
     expect(bus.read(5)).toBe(0.6);
     expect(bus.readPath('/b')).toBeNaN();
+  });
+
+  it('takes live.state live_slots for the current epoch only (lux-api LiveStateMsg)', () => {
+    const { bus } = setup();
+    expect(bus.setLiveSlots(1, [40, 1, 999, -1, 1.5])).toBe(true);
+    expect(bus.isLive(40)).toBe(true);
+    expect(bus.isLive(1)).toBe(true);
+    expect(bus.isLive(0)).toBe(false);
+    // A message from another epoch numbers slots differently: ignored.
+    expect(bus.setLiveSlots(2, [0])).toBe(false);
+    expect(bus.isLive(0)).toBe(false);
+    expect(bus.isLive(40)).toBe(true);
+    expect(bus.setLiveSlots(1, [])).toBe(true);
+    expect(bus.isLive(40)).toBe(false);
   });
 
   it('tracks live overrides as a bitmask and reports demand transitions', () => {

@@ -166,6 +166,14 @@ export function createM1aEngine(opts: M1aOptions = {}): M1aEngine {
   };
 
   const requireRec = (params: unknown): Record<string, unknown> => (isRec(params) ? params : {});
+  /** M1a `GestureBegin.gesture` / `GestureEnd.gesture` are `u64`: serde rejects strings. */
+  const gestureId = (p: Record<string, unknown>): string => {
+    const g = p['gesture'];
+    if (typeof g !== 'number' || !Number.isSafeInteger(g) || g < 0) {
+      throw new RpcFailure(-32602, 'invalid params: gesture must be a u64', { code: 'InvalidParams' });
+    }
+    return String(g);
+  };
 
   engine.overrides.set('cmd.apply', (params, conn) => {
     const p = requireRec(params);
@@ -207,13 +215,13 @@ export function createM1aEngine(opts: M1aOptions = {}): M1aEngine {
   engine.overrides.set('gesture.begin', (params, conn) => {
     const p = requireRec(params);
     const paths = Array.isArray(p['paths']) ? p['paths'].map(String) : [];
-    gestures.set(String(p['gesture']), { paths, client: clientOf(conn) });
+    gestures.set(gestureId(p), { paths, client: clientOf(conn) });
     return { owned: paths.map(() => true), preempted: [] };
   });
 
   engine.overrides.set('gesture.end', (params) => {
     const p = requireRec(params);
-    const id = String(p['gesture']);
+    const id = gestureId(p);
     const g = gestures.get(id);
     gestures.delete(id);
     if (g === undefined) return {};
