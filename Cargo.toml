@@ -120,6 +120,13 @@ tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 
+# ---- M1d: GPU backend (added by the M1d interfaces pass) ----
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "metal", "dx12"] }
+naga = { version = "31.0.1", features = ["wgsl-in"] }
+pollster = "1.0.3"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+blake3 = "1.8.9"
+
 # ---- testing ----
 proptest = "1.12.0"
 insta = { version = "1.49.0", features = ["json"] }

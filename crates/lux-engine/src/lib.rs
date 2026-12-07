@@ -17,6 +17,7 @@ pub mod control;
 pub mod ctl;
 pub mod doctor;
 pub mod engine;
+pub mod gpu_backend;
 pub mod offline;
 pub mod output_thread;
 pub mod params;
@@ -32,6 +33,7 @@ pub mod supervisor;
 pub mod telemetry;
 pub mod tokens;
 pub mod watchdog;
+pub mod workers;
 
 pub use engine::{
     Engine, EngineError, EngineOptions, Prepared, RestartRequest, RunReport, prepare,

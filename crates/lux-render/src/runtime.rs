@@ -99,7 +99,7 @@ fn read_ctl(controls: &[[f32; 4]], r: Option<ValueRef>) -> [f32; 4] {
             let g = controls.get(usize::from(c)).map_or(0.0, |v| v[0]);
             [g, g, g, 0.0]
         }
-        Some(ValueRef::Frame(_)) | None => [0.0; 4],
+        Some(ValueRef::Frame(_) | ValueRef::Texture(_)) | None => [0.0; 4],
     }
 }
 
@@ -156,6 +156,131 @@ fn block_param(program: &GraphProgram, block: &[f32], node: &NodeSpec, key: &str
         .iter()
         .find(|s| s.key == key)?;
     block.get(s.offset as usize).copied()
+}
+
+/// Mutable runtime parts a kernel step needs (split borrows of [`GraphRuntime`]).
+struct KernelRun<'r, 'f> {
+    program: &'r GraphProgram,
+    param_block: &'r mut AlignedBuf<f32>,
+    derived: &'r mut [f32],
+    uregs: &'r mut [f32],
+    frames: &'r mut [Frame],
+    controls: &'r [[f32; 4]],
+    impls: &'r mut [NodeImpl],
+    faulted: &'r mut [bool],
+    fault_pending: &'r mut [bool],
+    store: &'r mut StateStore,
+    base: u32,
+    pixels: usize,
+    domain: &'r PixelSet,
+    fx: &'r FrameCtx<'f>,
+    par: bool,
+}
+
+/// Runs one (single-node or fused) kernel: composes and prepares every node of `prepare`,
+/// runs the uniform prelude, then the varying body into frame `output`. The per-pixel state of
+/// `state_node` (if any) is bound. Returns `false` when the output must be cleared.
+fn run_kernel(
+    k: &mut KernelRun<'_, '_>,
+    prepare: &[u16],
+    state_node: Option<u16>,
+    kernel: u16,
+    inputs: &[Option<ValueRef>],
+    output: u16,
+) -> bool {
+    let Some(prog) = k.program.kernels.get(usize::from(kernel)) else {
+        return false;
+    };
+    for &node in prepare {
+        let ni = usize::from(node);
+        let (Some(spec), Some(imp)) = (k.program.nodes.get(ni), k.impls.get_mut(ni)) else {
+            return false;
+        };
+        if k.faulted.get(ni).copied().unwrap_or(true) {
+            return false;
+        }
+        compose(k.program, k.param_block, k.controls, k.fx.slots, spec);
+        let block = k
+            .param_block
+            .get(spec.block.0 as usize..spec.block.1 as usize)
+            .unwrap_or(&[]);
+        let cx = EvalCtx {
+            fx: k.fx,
+            params: ParamView::new(block),
+            seed: spec.seed,
+            domain: k.domain,
+        };
+        let state = custom_state(k.store, k.base, spec.custom_state);
+        let d = k
+            .derived
+            .get_mut(spec.derived.0 as usize..spec.derived.1 as usize)
+            .unwrap_or(&mut []);
+        let prep = catch_unwind(AssertUnwindSafe(|| match imp {
+            NodeImpl::Kernel(kn) => kn.prepare(&cx, d, state),
+            _ => Ok(()),
+        }));
+        match prep {
+            Err(_) => {
+                mark_fault(k.faulted, k.fault_pending, ni);
+                return false;
+            }
+            Ok(Err(_)) => return false,
+            Ok(Ok(())) => {}
+        }
+    }
+    let controls = k.controls;
+    let block_all: &[f32] = k.param_block;
+    vm::run_uniform(prog, k.uregs, block_all, k.derived, |p, c| {
+        match inputs.get(p as usize).copied().flatten() {
+            Some(ValueRef::Control(r) | ValueRef::ControlGray(r)) => controls
+                .get(usize::from(r))
+                .and_then(|v| v.get(c as usize))
+                .copied()
+                .unwrap_or(0.0),
+            _ => 0.0,
+        }
+    });
+    let spec = state_node.and_then(|n| k.program.nodes.get(usize::from(n)));
+    let elems = spec.map_or(0, |s| s.pixel_state_elems);
+    let pixels = k.pixels;
+    let state: &mut [f32] = match spec
+        .and_then(|s| s.pixel_state)
+        .and_then(|i| k.base.checked_add(i))
+        .and_then(|i| k.store.get_mut(i))
+    {
+        Some(StateObj::CpuBuf(b)) if b.len() >= pixels * elems as usize => b,
+        _ => &mut [],
+    };
+    let elems = if state.is_empty() { 0 } else { elems };
+    let Some((out_f, others)) = split_frames(k.frames, usize::from(output)) else {
+        return false;
+    };
+    let mut ins: [Option<FrameRef<'_>>; MAX_INPUTS] = [None; MAX_INPUTS];
+    for (i, r) in inputs.iter().enumerate().take(MAX_INPUTS) {
+        if let Some(ValueRef::Frame(f)) = r {
+            ins[i] = others.get(*f);
+        }
+    }
+    let env = KernelEnv {
+        prog,
+        uregs: k.uregs,
+        inputs: ins,
+        table: &k.fx.stage.table,
+        n: u32::try_from(pixels).unwrap_or(u32::MAX),
+        state_elems: elems,
+    };
+    let out = chunk(out_f.view_mut(), state);
+    let par = k.par;
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        vm::run_varying(&env, out, par);
+    }));
+    if r.is_err() {
+        let root = state_node.or_else(|| prepare.last().copied());
+        if let Some(n) = root {
+            mark_fault(k.faulted, k.fault_pending, usize::from(n));
+        }
+    }
+    r.is_ok()
 }
 
 fn mark_fault(faulted: &mut [bool], pending: &mut [bool], i: usize) {
@@ -406,103 +531,67 @@ impl GraphRuntime {
                     inputs,
                     output,
                 } => {
-                    let ni = usize::from(*node);
-                    let ok = match (
-                        program.nodes.get(ni),
-                        impls.get_mut(ni),
-                        program.kernels.get(usize::from(*kernel)),
-                    ) {
-                        (Some(spec), Some(imp), Some(prog)) if !faulted[ni] => {
-                            compose(program, param_block, controls, fx.slots, spec);
-                            let block = param_block
-                                .get(spec.block.0 as usize..spec.block.1 as usize)
-                                .unwrap_or(&[]);
-                            let cx = EvalCtx {
-                                fx,
-                                params: ParamView::new(block),
-                                seed: spec.seed,
+                    let ok = run_kernel(
+                        &mut KernelRun {
+                            program,
+                            param_block,
+                            derived,
+                            uregs,
+                            frames,
+                            controls,
+                            impls,
+                            faulted,
+                            fault_pending,
+                            store,
+                            base,
+                            pixels: *pixels,
+                            domain,
+                            fx,
+                            par,
+                        },
+                        std::slice::from_ref(node),
+                        Some(*node),
+                        *kernel,
+                        inputs,
+                        *output,
+                    );
+                    if !ok && let Some(f) = frames.get_mut(usize::from(*output)) {
+                        f.clear();
+                    }
+                }
+                Step::FusedKernel {
+                    kernel,
+                    members,
+                    prepare,
+                    inputs,
+                    output,
+                    state_node,
+                } => {
+                    let ok = members.iter().all(|m| !faulted[usize::from(*m)])
+                        && run_kernel(
+                            &mut KernelRun {
+                                program,
+                                param_block,
+                                derived,
+                                uregs,
+                                frames,
+                                controls,
+                                impls,
+                                faulted,
+                                fault_pending,
+                                store,
+                                base,
+                                pixels: *pixels,
                                 domain,
-                            };
-                            // Control part.
-                            let state = custom_state(store, base, spec.custom_state);
-                            let d = derived
-                                .get_mut(spec.derived.0 as usize..spec.derived.1 as usize)
-                                .unwrap_or(&mut []);
-                            let prep = catch_unwind(AssertUnwindSafe(|| match imp {
-                                NodeImpl::Kernel(k) => k.prepare(&cx, d, state),
-                                _ => Ok(()),
-                            }));
-                            match prep {
-                                Err(_) => {
-                                    mark_fault(faulted, fault_pending, ni);
-                                    false
-                                }
-                                Ok(Err(_)) => false,
-                                Ok(Ok(())) => {
-                                    // Uniform prelude.
-                                    let block_all: &[f32] = param_block;
-                                    vm::run_uniform(prog, uregs, block_all, derived, |p, c| {
-                                        let r = inputs.get(p as usize).copied().flatten();
-                                        match r {
-                                            Some(
-                                                ValueRef::Control(r) | ValueRef::ControlGray(r),
-                                            ) => controls
-                                                .get(usize::from(r))
-                                                .and_then(|v| v.get(c as usize))
-                                                .copied()
-                                                .unwrap_or(0.0),
-                                            _ => 0.0,
-                                        }
-                                    });
-                                    // Varying body.
-                                    let elems = spec.pixel_state_elems;
-                                    let state: &mut [f32] = match spec
-                                        .pixel_state
-                                        .and_then(|i| base.checked_add(i))
-                                        .and_then(|i| store.get_mut(i))
-                                    {
-                                        Some(StateObj::CpuBuf(b))
-                                            if b.len() >= *pixels * elems as usize =>
-                                        {
-                                            b
-                                        }
-                                        _ => &mut [],
-                                    };
-                                    let elems = if state.is_empty() { 0 } else { elems };
-                                    match split_frames(frames, usize::from(*output)) {
-                                        Some((out_f, others)) => {
-                                            let mut ins: [Option<FrameRef<'_>>; MAX_INPUTS] =
-                                                [None; MAX_INPUTS];
-                                            for (k, r) in inputs.iter().enumerate().take(MAX_INPUTS)
-                                            {
-                                                if let Some(ValueRef::Frame(f)) = r {
-                                                    ins[k] = others.get(*f);
-                                                }
-                                            }
-                                            let env = KernelEnv {
-                                                prog,
-                                                uregs,
-                                                inputs: ins,
-                                                table: &fx.stage.table,
-                                                n: u32::try_from(*pixels).unwrap_or(u32::MAX),
-                                                state_elems: elems,
-                                            };
-                                            let out = chunk(out_f.view_mut(), state);
-                                            let r = catch_unwind(AssertUnwindSafe(|| {
-                                                vm::run_varying(&env, out, par);
-                                            }));
-                                            if r.is_err() {
-                                                mark_fault(faulted, fault_pending, ni);
-                                            }
-                                            r.is_ok()
-                                        }
-                                        None => false,
-                                    }
-                                }
-                            }
-                        }
-                        _ => false,
-                    };
+                                fx,
+                                par,
+                            },
+                            prepare,
+                            *state_node,
+                            *kernel,
+                            inputs,
+                            *output,
+                        );
                     if !ok && let Some(f) = frames.get_mut(usize::from(*output)) {
                         f.clear();
                     }
@@ -662,6 +751,43 @@ impl GraphRuntime {
                 Step::Sanitize { frame } => {
                     if let Some(f) = frames.get_mut(usize::from(*frame)) {
                         sanitize(f);
+                    }
+                }
+                Step::FeedbackRead { state, dst } => {
+                    let buf = match base.checked_add(*state).and_then(|i| store.get_mut(i)) {
+                        Some(StateObj::CpuBuf(b)) if b.len() >= 5 * *pixels => Some(&b[..]),
+                        _ => None,
+                    };
+                    if let Some(f) = frames.get_mut(usize::from(*dst)) {
+                        match buf {
+                            Some(b) => {
+                                let m = f.view_mut();
+                                let n = *pixels;
+                                for (k, plane) in [m.r, m.g, m.b, m.w, m.a].into_iter().enumerate() {
+                                    let len = plane.len().min(n);
+                                    plane[..len].copy_from_slice(&b[k * n..k * n + len]);
+                                }
+                            }
+                            None => f.clear(),
+                        }
+                    }
+                }
+                Step::FeedbackWrite { state, src } => {
+                    let n = *pixels;
+                    if let Some(StateObj::CpuBuf(b)) =
+                        base.checked_add(*state).and_then(|i| store.get_mut(i))
+                        && b.len() >= 5 * n
+                    {
+                        match src.and_then(|f| frames.get(usize::from(f))) {
+                            Some(f) => {
+                                let v = f.view();
+                                for (k, plane) in [v.r, v.g, v.b, v.w, v.a].into_iter().enumerate() {
+                                    let len = plane.len().min(n);
+                                    b[k * n..k * n + len].copy_from_slice(&plane[..len]);
+                                }
+                            }
+                            None => b[..5 * n].fill(0.0),
+                        }
                     }
                 }
                 _ => {}

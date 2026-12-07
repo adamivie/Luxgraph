@@ -13,11 +13,18 @@
 //! master scales colour by `/master/intensity` and sanitizes; that frame goes to 04's colour
 //! pipeline unchanged (errata E8).
 //!
+//! M1d (skeletons, `docs/dev/M1d-interfaces.md`): [`solo`] masks, [`meters`], [`routing`]
+//! tables (groups, buses, inserts, sends, scope) and the GPU recorder ([`gpu`]).
+//!
 //! **Owner:** mixer agent.
 
 pub mod compile;
 pub mod exec;
+pub mod gpu;
+pub mod meters;
 pub mod program;
+pub mod routing;
+pub mod solo;
 
 /// 05 mixer document types (defined in `lux_model::doc::mixer`).
 pub mod model {

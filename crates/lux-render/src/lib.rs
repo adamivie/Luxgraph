@@ -8,12 +8,19 @@
 //!
 //! Everything reachable from `GraphRuntime::eval` is RT code: no allocation, locks or I/O.
 //!
+//! M1d (skeletons, `docs/dev/M1d-interfaces.md`): the GPU backend ([`gpu`], gpu agent), the
+//! CPU `Texture` representation and converter references ([`texture`], graph agent) and the WGSL
+//! blend library ([`blend_gpu`], mixer agent).
+//!
 //! **Owner:** render agent (blend kernels shared with the mixer agent). Skeleton by Foundation.
 
 pub mod blend;
+pub mod blend_gpu;
+pub mod gpu;
 pub mod pool;
 pub mod runtime;
 pub mod state_store;
+pub mod texture;
 pub mod vm;
 
 pub use blend::{BlendMode, Frame};

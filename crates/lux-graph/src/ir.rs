@@ -176,6 +176,24 @@ pub enum Op {
     Noise3,
     /// Component `imm` (0 = R, 1 = G, 2 = B) of `hsv2rgb(h = a turns, s = b, v = c)`.
     Hsv2Rgb,
+    /// `⌈a⌉`.
+    Ceil,
+    /// Round half away from zero.
+    Round,
+    /// `sign(a)` (−1, 0, 1; NaN → 0).
+    Sign,
+    /// `tan(a)`.
+    Tan,
+    /// Natural log, 0 for `a ≤ 0` (safe).
+    Log,
+    /// `atan2(a = y, b = x)` (0 at the origin).
+    Atan2,
+    /// Channel `imm & 0xff` of texture input `imm >> 8` sampled bilinearly at UV `(a, b)` with
+    /// mip level `c` (varying; Texture inputs only, 02 §3.6).
+    SampleTex,
+    /// Channel `imm & 0xff` of frame input `imm >> 8` at pixel index `a` (neighbour access,
+    /// 02 §7.3; the input is always materialized, fusion rule M5). Out-of-range → 0.
+    FrameLoadAt,
 }
 
 impl Op {
@@ -191,6 +209,12 @@ impl Op {
             | Self::FrameIn
             | Self::Mask
             | Self::StLoad => 0,
+            Self::Ceil
+            | Self::Round
+            | Self::Sign
+            | Self::Tan
+            | Self::Log
+            | Self::FrameLoadAt => 1,
             Self::StStore
             | Self::Neg
             | Self::Abs
@@ -212,14 +236,16 @@ impl Op {
             | Self::Mod
             | Self::Step
             | Self::Lt
-            | Self::Hash => 2,
+            | Self::Hash
+            | Self::Atan2 => 2,
             Self::Clamp
             | Self::Mix
             | Self::Fma
             | Self::Select
             | Self::Smoothstep
             | Self::Noise3
-            | Self::Hsv2Rgb => 3,
+            | Self::Hsv2Rgb
+            | Self::SampleTex => 3,
         }
     }
 
@@ -228,7 +254,13 @@ impl Op {
     pub const fn is_source_varying(self) -> bool {
         matches!(
             self,
-            Self::Attr(_) | Self::FrameIn | Self::Mask | Self::StLoad | Self::StStore
+            Self::Attr(_)
+                | Self::FrameIn
+                | Self::Mask
+                | Self::StLoad
+                | Self::StStore
+                | Self::SampleTex
+                | Self::FrameLoadAt
         )
     }
 
@@ -246,6 +278,86 @@ impl Op {
                 | Self::Mask
                 | Self::StLoad
                 | Self::StStore
+                | Self::SampleTex
+                | Self::FrameLoadAt
+        )
+    }
+
+    /// Stable mnemonic (WGSL source maps, diagnostics).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Const => "const",
+            Self::Attr(_) => "attr",
+            Self::Param => "param",
+            Self::Derived => "derived",
+            Self::CtlIn => "ctl_in",
+            Self::FrameIn => "frame_in",
+            Self::Mask => "mask",
+            Self::StLoad => "st_load",
+            Self::StStore => "st_store",
+            Self::Neg => "neg",
+            Self::Abs => "abs",
+            Self::Floor => "floor",
+            Self::Fract => "fract",
+            Self::Sin => "sin",
+            Self::Cos => "cos",
+            Self::Exp => "exp",
+            Self::Sqrt => "sqrt",
+            Self::Tri => "tri",
+            Self::Saturate => "saturate",
+            Self::Add => "add",
+            Self::Sub => "sub",
+            Self::Mul => "mul",
+            Self::Div => "div",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Pow => "pow",
+            Self::Mod => "mod",
+            Self::Step => "step",
+            Self::Lt => "lt",
+            Self::Hash => "hash",
+            Self::Clamp => "clamp",
+            Self::Mix => "mix",
+            Self::Fma => "fma",
+            Self::Select => "select",
+            Self::Smoothstep => "smoothstep",
+            Self::Noise3 => "noise3",
+            Self::Hsv2Rgb => "hsv2rgb",
+            Self::Ceil => "ceil",
+            Self::Round => "round",
+            Self::Sign => "sign",
+            Self::Tan => "tan",
+            Self::Log => "log",
+            Self::Atan2 => "atan2",
+            Self::SampleTex => "sample_tex",
+            Self::FrameLoadAt => "frame_load_at",
+        }
+    }
+
+    /// Depends on the pixel identity or a per-pixel buffer, so it cannot be evaluated on a texel
+    /// grid (`FieldToTex` of such a field is `E0204`).
+    #[must_use]
+    pub const fn pixel_bound(self) -> bool {
+        matches!(
+            self,
+            Self::Attr(
+                PixelAttr::PixelIndex
+                    | PixelAttr::PixelU
+                    | PixelAttr::PixelRand
+                    | PixelAttr::PropIndex
+                    | PixelAttr::PropLocal
+                    | PixelAttr::PropLen
+                    | PixelAttr::PropU
+                    | PixelAttr::StrandId
+                    | PixelAttr::StrandIndex
+                    | PixelAttr::StrandLen
+                    | PixelAttr::StrandU
+            ) | Self::Mask
+                | Self::StLoad
+                | Self::StStore
+                | Self::FrameIn
+                | Self::FrameLoadAt
         )
     }
 }
@@ -435,6 +547,32 @@ pub mod math {
             }
             Op::Noise3 => noise3(a, b, c),
             Op::Hsv2Rgb => hsv2rgb(a, b, c, imm),
+            Op::Ceil => a.ceil(),
+            Op::Round => a.round(),
+            Op::Sign => {
+                if a > 0.0 {
+                    1.0
+                } else if a < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                }
+            }
+            Op::Tan => a.tan(),
+            Op::Log => {
+                if a > 0.0 {
+                    a.ln()
+                } else {
+                    0.0
+                }
+            }
+            Op::Atan2 => {
+                if a == 0.0 && b == 0.0 {
+                    0.0
+                } else {
+                    a.atan2(b)
+                }
+            }
             Op::Const
             | Op::Attr(_)
             | Op::Param
@@ -443,7 +581,9 @@ pub mod math {
             | Op::FrameIn
             | Op::Mask
             | Op::StLoad
-            | Op::StStore => 0.0,
+            | Op::StStore
+            | Op::SampleTex
+            | Op::FrameLoadAt => 0.0,
         }
     }
 }
@@ -452,17 +592,38 @@ pub mod math {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Val(u16);
 
-/// How an input port of a kernel node is bound (decided by the compiler).
+/// How an input port of a kernel node is bound (decided by the compiler). Ports carried by
+/// the variants are **kernel** input ports (the VM's `KernelEnv` inputs / control reads); in a
+/// single-node kernel they equal the node's descriptor port.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum InputBinding {
     /// Unconnected: reads 0 (transparent black / zero).
     None,
-    /// A materialised frame register (Frame / Field / PixelSignal source).
-    Frame,
+    /// A materialised frame register (Frame / Field / PixelSignal source) at kernel port.
+    Frame(u16),
     /// A control value broadcast to every pixel (`Color` / `Scalar` promoted to a field).
-    Control,
+    Control(u16),
     /// A scalar control value read as a grey colour (`Scalar` → `Color` broadcast).
-    ControlGray,
+    ControlGray(u16),
+    /// A texture at kernel texture port (sampled with [`IrBuilder::sample_tex`]).
+    Texture(u16),
+    /// The value is computed inline by an upstream node of the same fused kernel
+    /// (`(r, g, b, w, α)` values of that node's output, 02 §6.11).
+    Inline([Val; 5]),
+}
+
+impl InputBinding {
+    /// Single-node binding of descriptor port `port` from the M0 classification.
+    #[must_use]
+    pub fn at_port(self, port: u16) -> Self {
+        match self {
+            Self::Frame(_) => Self::Frame(port),
+            Self::Control(_) => Self::Control(port),
+            Self::ControlGray(_) => Self::ControlGray(port),
+            Self::Texture(_) => Self::Texture(port),
+            other => other,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -472,22 +633,50 @@ struct IrNode {
     imm: u32,
 }
 
-/// Builder for one kernel node's Pixel IR. Hash-consed (identical ops share one value), so
-/// lowering code may freely rebuild common subexpressions.
-#[derive(Debug)]
-pub struct IrBuilder {
-    nodes: Vec<IrNode>,
-    varying: Vec<bool>,
-    dedup: HashMap<IrNode, u16>,
+/// What a lowering touched, recorded for fusion and codegen decisions.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IrUsage {
+    /// Bit `k`: kernel frame port `k` is read at another pixel's index (rule M5).
+    pub neighbour_ports: u32,
+    /// Reads pixel-bound values (topology attributes, masks, state, frames): not evaluable
+    /// on a texel grid.
+    pub pixel_bound: bool,
+    /// Per-pixel state elements used.
+    pub state_elems: u8,
+    /// Samples a texture.
+    pub samples_textures: bool,
+}
+
+/// Node context inside a (possibly fused) builder.
+#[derive(Clone, Debug, Default)]
+struct NodeCx {
     inputs: SmallVec<[InputBinding; 4]>,
     param_base: u32,
     param_len: u32,
     derived_base: u32,
     derived_len: u32,
+}
+
+/// Builder for a kernel's Pixel IR. Hash-consed (identical ops share one value), so lowering
+/// code may freely rebuild common subexpressions, and a fused kernel gets common
+/// subexpression elimination across nodes for free.
+///
+/// Single-node use: [`IrBuilder::new`], the node's `lower`, [`IrBuilder::finish`]. Fused use
+/// (02 §6.11): [`IrBuilder::fused`], then per inlined node in topological order
+/// [`IrBuilder::begin_node`] + `lower` + [`IrBuilder::take_output`], whose values bind the
+/// consumers' [`InputBinding::Inline`] inputs; finally [`IrBuilder::output`] with the root's
+/// values and [`IrBuilder::finish`].
+#[derive(Debug)]
+pub struct IrBuilder {
+    nodes: Vec<IrNode>,
+    varying: Vec<bool>,
+    dedup: HashMap<IrNode, u16>,
+    cx: NodeCx,
     masks: Vec<Box<[f32]>>,
-    state_elems: u8,
+    mask_dedup: HashMap<usize, u32>,
     stores: Vec<u16>,
     output: Option<[Val; 5]>,
+    usage: IrUsage,
     error: Option<&'static str>,
 }
 
@@ -496,21 +685,55 @@ impl IrBuilder {
     /// and whose derived uniforms occupy `derived = (base, len)`.
     #[must_use]
     pub fn new(inputs: &[InputBinding], params: (u32, u32), derived: (u32, u32)) -> Self {
+        let mut b = Self::fused();
+        b.begin_node(inputs, params, derived);
+        b
+    }
+
+    /// Empty builder for a fused kernel (call [`IrBuilder::begin_node`] per node).
+    #[must_use]
+    pub fn fused() -> Self {
         Self {
             nodes: Vec::new(),
             varying: Vec::new(),
             dedup: HashMap::new(),
+            cx: NodeCx::default(),
+            masks: Vec::new(),
+            mask_dedup: HashMap::new(),
+            stores: Vec::new(),
+            output: None,
+            usage: IrUsage::default(),
+            error: None,
+        }
+    }
+
+    /// Switches the node context (inputs, param and derived ranges) for the next `lower`.
+    pub fn begin_node(&mut self, inputs: &[InputBinding], params: (u32, u32), derived: (u32, u32)) {
+        self.cx = NodeCx {
             inputs: inputs.iter().copied().collect(),
             param_base: params.0,
             param_len: params.1,
             derived_base: derived.0,
             derived_len: derived.1,
-            masks: Vec::new(),
-            state_elems: 0,
-            stores: Vec::new(),
-            output: None,
-            error: None,
-        }
+        };
+        self.output = None;
+    }
+
+    /// The output the last lowered node set (and clears it).
+    pub fn take_output(&mut self) -> Option<[Val; 5]> {
+        self.output.take()
+    }
+
+    /// What the IR built so far touches.
+    #[must_use]
+    pub fn usage(&self) -> IrUsage {
+        self.usage
+    }
+
+    /// Number of IR nodes so far (fusion's op budget, rule M4).
+    #[must_use]
+    pub fn op_count(&self) -> usize {
+        self.nodes.len()
     }
 
     fn push(&mut self, op: Op, args: [Val; 3], imm: u32) -> Val {
@@ -527,6 +750,9 @@ impl IrBuilder {
         if self.nodes.len() >= MAX_IR_OPS {
             self.error = Some("kernel exceeds the IR op limit");
             return Val(0);
+        }
+        if op.pixel_bound() {
+            self.usage.pixel_bound = true;
         }
         let varying = op.is_source_varying()
             || args[..op.arity()]
@@ -557,39 +783,47 @@ impl IrBuilder {
 
     /// Composed param at node-local offset `local` (see `ParamRefs::offset`).
     pub fn param(&mut self, local: u32) -> Val {
-        if local >= self.param_len {
+        if local >= self.cx.param_len {
             self.error = Some("param offset out of range");
             return self.konst(0.0);
         }
-        self.nullary(Op::Param, self.param_base + local)
+        self.nullary(Op::Param, self.cx.param_base + local)
     }
 
     /// Derived uniform `local` written by the node's `prepare` this frame.
     pub fn derived(&mut self, local: u32) -> Val {
-        if local >= self.derived_len {
+        if local >= self.cx.derived_len {
             self.error = Some("derived offset out of range");
             return self.konst(0.0);
         }
-        self.nullary(Op::Derived, self.derived_base + local)
+        self.nullary(Op::Derived, self.cx.derived_base + local)
+    }
+
+    fn binding(&self, port: usize) -> InputBinding {
+        self.cx
+            .inputs
+            .get(port)
+            .copied()
+            .unwrap_or(InputBinding::None)
     }
 
     /// Channel `ch` of input port `port` (0 when unconnected; α = 1 for control inputs).
     pub fn input(&mut self, port: usize, ch: Channel) -> Val {
-        let imm = ((port as u32) << 8) | ch as u32;
-        match self.inputs.get(port).copied().unwrap_or(InputBinding::None) {
-            InputBinding::None => self.konst(0.0),
-            InputBinding::Frame => self.nullary(Op::FrameIn, imm),
-            InputBinding::Control => {
+        match self.binding(port) {
+            InputBinding::None | InputBinding::Texture(_) => self.konst(0.0),
+            InputBinding::Inline(v) => v[ch.index()],
+            InputBinding::Frame(k) => self.nullary(Op::FrameIn, (u32::from(k) << 8) | ch as u32),
+            InputBinding::Control(k) => {
                 if ch == Channel::A {
                     self.konst(1.0)
                 } else {
-                    self.nullary(Op::CtlIn, imm)
+                    self.nullary(Op::CtlIn, (u32::from(k) << 8) | ch as u32)
                 }
             }
-            InputBinding::ControlGray => match ch {
+            InputBinding::ControlGray(k) => match ch {
                 Channel::A => self.konst(1.0),
                 Channel::W => self.konst(0.0),
-                _ => self.nullary(Op::CtlIn, (port as u32) << 8),
+                _ => self.nullary(Op::CtlIn, u32::from(k) << 8),
             },
         }
     }
@@ -602,10 +836,51 @@ impl IrBuilder {
     /// True if input `port` is connected.
     #[must_use]
     pub fn input_connected(&self, port: usize) -> bool {
-        !matches!(
-            self.inputs.get(port).copied().unwrap_or(InputBinding::None),
-            InputBinding::None
+        !matches!(self.binding(port), InputBinding::None)
+    }
+
+    /// True if input `port` is a per-pixel value (frame or inlined), false for control
+    /// broadcasts, textures and unconnected inputs.
+    #[must_use]
+    pub fn input_is_pixel(&self, port: usize) -> bool {
+        matches!(
+            self.binding(port),
+            InputBinding::Frame(_) | InputBinding::Inline(_)
         )
+    }
+
+    /// Channel `ch` of frame input `port` read at pixel index `idx` (neighbour access, 02
+    /// §7.3). Control inputs read their uniform value; unconnected inputs read 0. A frame input
+    /// read this way is always materialized (fusion rule M5).
+    pub fn input_at(&mut self, port: usize, ch: Channel, idx: Val) -> Val {
+        match self.binding(port) {
+            InputBinding::Frame(k) => {
+                self.usage.neighbour_ports |= 1u32 << (u32::from(k) & 31);
+                self.push(
+                    Op::FrameLoadAt,
+                    [idx, Val(0), Val(0)],
+                    (u32::from(k) << 8) | ch as u32,
+                )
+            }
+            InputBinding::Inline(_) => {
+                // The fusion planner materializes neighbour-read inputs; reaching this is a
+                // planner bug, reported as a lowering error (the kernel renders black).
+                self.error = Some("neighbour read of an inlined value");
+                self.konst(0.0)
+            }
+            _ => self.input(port, ch),
+        }
+    }
+
+    /// Channel `ch` of texture input `port` sampled at UV `(u, v)` and mip level `lod`.
+    pub fn sample_tex(&mut self, port: usize, ch: Channel, u: Val, v: Val, lod: Val) -> Val {
+        match self.binding(port) {
+            InputBinding::Texture(k) => {
+                self.usage.samples_textures = true;
+                self.push(Op::SampleTex, [u, v, lod], (u32::from(k) << 8) | ch as u32)
+            }
+            _ => self.konst(0.0),
+        }
     }
 
     /// Registers a per-pixel selection mask (1 inside, 0 outside) and returns its value.
@@ -615,15 +890,27 @@ impl IrBuilder {
         self.nullary(Op::Mask, idx)
     }
 
+    /// Like [`IrBuilder::mask`] but deduplicated by `key` (the same selection used by several
+    /// nodes of a fused kernel is stored once).
+    pub fn mask_keyed(&mut self, key: usize, mask: impl FnOnce() -> Box<[f32]>) -> Val {
+        if let Some(&i) = self.mask_dedup.get(&key) {
+            return self.nullary(Op::Mask, i);
+        }
+        let idx = self.masks.len() as u32;
+        self.masks.push(mask());
+        self.mask_dedup.insert(key, idx);
+        self.nullary(Op::Mask, idx)
+    }
+
     /// Per-pixel state element `elem` (requires a per-pixel `StateDesc`).
     pub fn state_load(&mut self, elem: u8) -> Val {
-        self.state_elems = self.state_elems.max(elem.saturating_add(1));
+        self.usage.state_elems = self.usage.state_elems.max(elem.saturating_add(1));
         self.nullary(Op::StLoad, u32::from(elem))
     }
 
     /// Stores `v` into per-pixel state element `elem` (always executed).
     pub fn state_store(&mut self, elem: u8, v: Val) {
-        self.state_elems = self.state_elems.max(elem.saturating_add(1));
+        self.usage.state_elems = self.usage.state_elems.max(elem.saturating_add(1));
         let id = self.push(Op::StStore, [v, Val(0), Val(0)], u32::from(elem));
         self.stores.push(id.0);
     }
@@ -757,6 +1044,8 @@ pub struct VmProgram {
     pub masks: Box<[Box<[f32]>]>,
     /// Per-pixel state elements read or written.
     pub state_elems: u8,
+    /// What the kernel touches (neighbour ports, pixel-bound reads, textures).
+    pub usage: IrUsage,
 }
 
 fn codegen(b: IrBuilder) -> Result<VmProgram, Diagnostic> {
@@ -888,7 +1177,8 @@ fn codegen(b: IrBuilder) -> Result<VmProgram, Diagnostic> {
         n_vregs: n_vregs as u16,
         outputs,
         masks: b.masks.into_boxed_slice(),
-        state_elems: b.state_elems,
+        state_elems: b.usage.state_elems,
+        usage: b.usage,
     })
 }
 
@@ -898,7 +1188,7 @@ mod tests {
 
     #[test]
     fn uniform_and_varying_split() {
-        let mut b = IrBuilder::new(&[InputBinding::Frame], (0, 4), (0, 1));
+        let mut b = IrBuilder::new(&[InputBinding::Frame(0)], (0, 4), (0, 1));
         let p = b.param(0);
         let two = b.konst(2.0);
         let k = b.mul(p, two); // uniform

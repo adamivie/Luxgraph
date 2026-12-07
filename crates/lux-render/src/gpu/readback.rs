@@ -1,0 +1,297 @@
+//! Readback ring (01 §8.4): N = 3 staging buffers tagged by epoch; `issue` after the copy is
+//! recorded, `try_consume` at the start of the next frame without waiting. A ring entry from an
+//! older epoch is discarded, never delivered.
+//!
+//! Each entry moves `Free → Pending → Mapped | Failed → Free`. `issue` records the copy and
+//! registers the map with [`wgpu::CommandEncoder::map_buffer_on_submit`], so the map starts when
+//! the tick's single submit happens; the callback (run inside a later non-blocking `poll`) flips
+//! the entry to `Mapped`. Each issue gets a generation number and the callback only acts if the
+//! entry still carries it, so a late callback can never corrupt a recycled entry.
+//!
+//! Nothing here blocks or allocates in our code; wgpu calls run in a
+//! [`DriverScope`](super::rt::DriverScope).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lux_core::Epoch;
+
+use super::frame::{ALPHA_BYTES_PER_PIXEL, GpuFrame, RGBW_BYTES_PER_PIXEL};
+use super::rt::driver;
+
+/// Ring depth.
+pub const READBACK_DEPTH: usize = 3;
+
+/// `try_consume` calls after which a still-pending entry is cancelled and recycled (a submit
+/// that never happened, e.g. an encoder dropped on device loss). ~10 s at 60 Hz.
+pub const STALL_POLLS: u64 = 600;
+
+const FREE: u64 = 0;
+const PENDING: u64 = 1;
+const MAPPED: u64 = 2;
+const FAILED: u64 = 3;
+const STATE_MASK: u64 = 3;
+
+#[inline]
+fn tag(generation: u64, state: u64) -> u64 {
+    (generation << 2) | state
+}
+
+#[derive(Debug)]
+struct Entry {
+    buffer: wgpu::Buffer,
+    /// `generation << 2 | state`, shared with the map callback.
+    state: Arc<AtomicU64>,
+    epoch: Epoch,
+    /// Issue order (newest wins).
+    seq: u64,
+    /// `polls` when issued (stall detection).
+    issued_at: u64,
+}
+
+/// Counters of one ring (diagnostics; `stale_readbacks` of 02 §6.12).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadbackStats {
+    /// Copies issued.
+    pub issued: u64,
+    /// Issues skipped because every entry was in flight.
+    pub skipped_busy: u64,
+    /// Entries delivered by `try_consume`.
+    pub consumed: u64,
+    /// `try_consume` calls that found nothing ready (the caller keeps its previous value).
+    pub not_ready: u64,
+    /// Mapped entries of an older epoch, or superseded by a newer one, discarded unread.
+    pub discarded: u64,
+    /// Map failures (device lost, cancelled).
+    pub failed: u64,
+    /// Entries cancelled after [`STALL_POLLS`].
+    pub stalled: u64,
+}
+
+/// One ring.
+#[derive(Debug)]
+pub struct ReadbackRing {
+    bytes: u64,
+    entries: [Entry; READBACK_DEPTH],
+    next_generation: u64,
+    seq: u64,
+    polls: u64,
+    stats: ReadbackStats,
+}
+
+impl ReadbackRing {
+    /// Allocate `READBACK_DEPTH` staging buffers of `bytes` each (compile time). `bytes` is
+    /// rounded up to the copy alignment (4).
+    #[must_use]
+    pub fn new(device: &wgpu::Device, bytes: u64) -> Self {
+        let bytes = bytes.max(4).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        let entries = std::array::from_fn(|_| Entry {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lux.readback"),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            state: Arc::new(AtomicU64::new(FREE)),
+            epoch: Epoch::BOOT,
+            seq: 0,
+            issued_at: 0,
+        });
+        Self {
+            bytes,
+            entries,
+            next_generation: 1,
+            seq: 0,
+            polls: 0,
+            stats: ReadbackStats::default(),
+        }
+    }
+
+    /// Bytes per entry.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Counters.
+    #[must_use]
+    pub fn stats(&self) -> ReadbackStats {
+        self.stats
+    }
+
+    /// Entries currently in flight (pending or mapped, not yet consumed).
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.state.load(Ordering::Acquire) & STATE_MASK != FREE)
+            .count()
+    }
+
+    fn free_entry(&self) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.state.load(Ordering::Acquire) & STATE_MASK == FREE)
+    }
+
+    /// Records copies of `parts` (`(buffer, bytes)`, packed back to back) into a free entry
+    /// and registers its map for the tick's submit. Skips (and counts) if all entries are busy.
+    fn issue_parts(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        parts: &[(&wgpu::Buffer, u64)],
+        epoch: Epoch,
+    ) -> bool {
+        let Some(i) = self.free_entry() else {
+            self.stats.skipped_busy += 1;
+            return false;
+        };
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        self.seq += 1;
+        let bytes = self.bytes;
+        let entry = &mut self.entries[i];
+        entry.epoch = epoch;
+        entry.seq = self.seq;
+        entry.issued_at = self.polls;
+        entry
+            .state
+            .store(tag(generation, PENDING), Ordering::Release);
+        let state = Arc::clone(&entry.state);
+        driver(|| {
+            let mut offset = 0u64;
+            for (src, len) in parts {
+                let len = (*len)
+                    .min(src.size())
+                    .min(bytes.saturating_sub(offset))
+                    / wgpu::COPY_BUFFER_ALIGNMENT
+                    * wgpu::COPY_BUFFER_ALIGNMENT;
+                if len > 0 {
+                    enc.copy_buffer_to_buffer(src, 0, &entry.buffer, offset, len);
+                }
+                offset += len;
+            }
+            enc.map_buffer_on_submit(&entry.buffer, wgpu::MapMode::Read, .., move |r| {
+                let to = if r.is_ok() { MAPPED } else { FAILED };
+                let _ = state.compare_exchange(
+                    tag(generation, PENDING),
+                    tag(generation, to),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            });
+        });
+        self.stats.issued += 1;
+        true
+    }
+
+    /// Record `copy_buffer_to_buffer(src → next free entry)`; the map is registered on the
+    /// encoder and starts at [`super::FrameEncoder::submit`]. Skips (and counts) if all entries
+    /// are busy.
+    pub fn issue(&mut self, enc: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, epoch: Epoch) {
+        let len = src.size();
+        self.issue_parts(enc, &[(src, len)], epoch);
+    }
+
+    /// Records a whole frame (`rgbw` plane then `alpha` plane), the layout
+    /// [`super::frame::unpack_frame`] reads. Returns `false` if skipped (ring busy).
+    pub fn issue_frame(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        frame: &GpuFrame,
+        epoch: Epoch,
+    ) -> bool {
+        self.issue_planes(enc, &frame.rgbw, &frame.alpha, frame.len, epoch)
+    }
+
+    /// [`issue_frame`](Self::issue_frame) from the two planes of an `len`-pixel frame.
+    pub fn issue_planes(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        rgbw: &wgpu::Buffer,
+        alpha: &wgpu::Buffer,
+        len: u32,
+        epoch: Epoch,
+    ) -> bool {
+        let n = u64::from(len);
+        self.issue_parts(
+            enc,
+            &[
+                (rgbw, n * RGBW_BYTES_PER_PIXEL),
+                (alpha, n * ALPHA_BYTES_PER_PIXEL),
+            ],
+            epoch,
+        )
+    }
+
+    /// Recycles an entry (unmapping it if needed).
+    fn release(entry: &Entry, mapped: bool) {
+        if mapped {
+            driver(|| entry.buffer.unmap());
+        }
+        entry.state.store(FREE, Ordering::Release);
+    }
+
+    /// Copy the newest mapped entry of `epoch` into `dst`; `false` if none is ready (stale).
+    /// Never waits: completion is driven by the non-blocking poll in
+    /// [`super::FrameEncoder::submit`]. Older-epoch entries are discarded.
+    pub fn try_consume(&mut self, epoch: Epoch, dst: &mut [u8]) -> bool {
+        self.polls += 1;
+        let mut best: Option<usize> = None;
+        for i in 0..READBACK_DEPTH {
+            let entry = &self.entries[i];
+            let st = entry.state.load(Ordering::Acquire);
+            match st & STATE_MASK {
+                MAPPED if entry.epoch != epoch => {
+                    Self::release(entry, true);
+                    self.stats.discarded += 1;
+                }
+                MAPPED => {
+                    if best.is_none_or(|b| self.entries[b].seq < entry.seq) {
+                        best = Some(i);
+                    }
+                }
+                FAILED => {
+                    Self::release(entry, false);
+                    self.stats.failed += 1;
+                }
+                PENDING if self.polls.saturating_sub(entry.issued_at) > STALL_POLLS => {
+                    // Cancel: unmap aborts a pending map; the callback's CAS then fails
+                    // harmlessly because we reset the state first.
+                    entry.state.store(FREE, Ordering::Release);
+                    driver(|| entry.buffer.unmap());
+                    self.stats.stalled += 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(b) = best else {
+            self.stats.not_ready += 1;
+            return false;
+        };
+        // Older mapped entries of the same epoch are superseded.
+        for i in 0..READBACK_DEPTH {
+            let entry = &self.entries[i];
+            if i != b && entry.state.load(Ordering::Acquire) & STATE_MASK == MAPPED {
+                Self::release(entry, true);
+                self.stats.discarded += 1;
+            }
+        }
+        let entry = &self.entries[b];
+        let n = dst.len().min(self.bytes as usize);
+        let ok = driver(|| match entry.buffer.get_mapped_range(..) {
+            Ok(view) => {
+                dst[..n].copy_from_slice(&view[..n]);
+                true
+            }
+            Err(_) => false,
+        });
+        Self::release(entry, true);
+        if ok {
+            self.stats.consumed += 1;
+        } else {
+            self.stats.failed += 1;
+        }
+        ok
+    }
+}

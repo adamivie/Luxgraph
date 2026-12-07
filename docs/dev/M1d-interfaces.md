@@ -1,0 +1,484 @@
+# M1d interfaces: crate placement, ownership and cross-crate contracts
+
+Wave M1d ("render + mixer runtime", `M1-plan.md` §3.4) covers the items S9, 02-7 … 02-24,
+05-4 … 05-15 and 09-1. It also takes over four M1a items that `M1a-VERIFICATION.md` lists as
+FAIL:
+
+* 01-10 `node_tap`;
+* 01-16 `graph.types`;
+* 02-1 per-graph reuse;
+* 02-4 Worker fan-out.
+
+Three parallel builders do the work. Each is identified by an **owner key**:
+
+* **gpu**: the wgpu device layer, the GPU executor, device loss, backend switch, and the
+  allocation measurement on the GPU path;
+* **graph**: the type system, converters, `Texture`, fusion, codegen, the CPU reference,
+  subgraphs, feedback, presets, the catalogue, the compile cache, Worker fan-out, `graph.types`
+  and `node_tap`;
+* **mixer**: blend modes, the mixer runtime (groups, inserts, buses, sends, solo, scope),
+  meters, the GPU mixer kernels, clip slots, tap tempo and the 09 Part D epilogue.
+
+Every skeleton named here exists and compiles (`cargo check --workspace --all-targets`). Owner
+bodies are `unimplemented!("owner: <key> agent")`, and each skeleton module carries
+`#![allow(clippy::unimplemented)]` (the M0 convention). Owners may add private items freely.
+A public signature listed here changes only together with this document.
+
+Spec references use the form `02 §6.11` (document 02, section 6.11).
+
+**Not in this wave:**
+
+* stage models and canvases (M1e);
+* Studio editors (M1c).
+
+The interfaces below leave room for both. Canvas WGSL plugs into codegen through
+`CanvasEmitter` (§5), and `StageGpu` uploads through `GpuContext` (§3.2).
+
+---
+
+## 1. Crate map and placement decisions
+
+```
+lux-core ◄── lux-model ◄── lux-graph (compile side; caps, fusion, plan, WGSL text, naga reflection)
+                               ▲
+                           lux-render (CPU reference: vm/runtime/texture/blend; GPU: gpu/**, blend_gpu)
+                               ▲
+                           lux-mixer (program, exec CPU, gpu recorder, solo, meters, routing)
+                               ▲
+                           lux-engine (compiler/graph_cache, workers, gpu_backend, render, service hooks)
+```
+
+New external dependencies (`[workspace.dependencies]`, additive):
+
+| Dependency | Version | Used by |
+|---|---|---|
+| `wgpu` | 31.0.1 (default features minus `webgpu`) | `lux-render` |
+| `naga` | 31.0.1 (`wgsl-in`) | `lux-graph` |
+| `pollster` | 1.0.3 | `lux-render` |
+| `bytemuck` | 1.25.2 | `lux-render` |
+| `blake3` | 1.8.9 | `lux-render` |
+
+### Placement decisions
+
+* **D1. No new `lux-gpu` crate.** The device layer lives in `lux_render::gpu`. A new workspace
+  member would change Foundation-owned parts of the root `Cargo.toml`, and only `lux-render`,
+  `lux-mixer` (through `lux-render`) and `lux-engine` touch wgpu objects.
+  * If M3 GPU colour (`lux-color`) needs the device without depending on `lux-render`, the gpu
+    owner extracts `lux_render::gpu::{device, scope, pipeline, readback}` into a leaf crate.
+  * That extraction is mechanical: those modules depend only on `wgpu`, `blake3` and
+    `lux-graph::caps`.
+* **D2. `EngineCaps` / `GpuCaps` / `BackendKind` live in `lux_graph::caps`.** This is pure
+  data with no wgpu. The compiler (which has no wgpu dependency) needs them for backend choice,
+  storage-buffer limits, pipeline keys and the memory budget.
+  * 01 §25 lists them under `lux-engine` / `lux-render`; `lux-engine` re-exports them.
+  * `lux-core` is not touched.
+* **D3. One fusion plan, two lowerings.** `lux_graph::fusion::FusionPlan` is computed once per
+  graph. Both lowerings consume it:
+  * the Pixel VM bytecode (CPU reference, `lux_render::vm`);
+  * WGSL (`lux_graph::wgsl`).
+* **D4. One backend-neutral schedule.** `lux_graph::plan::RenderPlan` carries the 02 §6.12
+  steps and the §6.13 resources. The CPU executor (`GraphRuntime`) and the GPU executor
+  (`GpuGraphRuntime`) both run it.
+  * Until the graph owner migrates `GraphRuntime` onto it, the M0 `program::Step` list stays
+    the CPU input.
+  * Both are produced by the same compile, so the ordering and the `(level, NodeId)` tie-break
+    are identical.
+* **D5. WGSL is text in `lux-graph`; pipelines are in `lux-render`.**
+  * Codegen and the binding ABI (`wgsl::abi`) are pure and testable without a device.
+  * Pipeline creation, error scopes and the cache need a `wgpu::Device` and live in
+    `lux_render::gpu`.
+* **D6. WGSL shader-node reflection (naga) lives in `lux-graph::shader_node`, not in
+  `lux-render` as 02 §2 says.** Reflection is compile-side and must work with no GPU. It
+  produces descriptors, which are a `lux-graph` concept.
+* **D7. One `CommandEncoder` per tick.** It is `lux_render::gpu::FrameEncoder`, recorded by
+  implementers of `GpuRecorder` in this order and submitted once:
+  1. graph instances (`GpuGraphRuntime`);
+  2. the mixer (`lux_mixer::gpu::MixerGpu`);
+  3. the master epilogue;
+  4. the output download.
+* **D8. Blend modes: one owner, two implementations.** The mixer owner owns all of these:
+  * the CPU kernels (`lux_render::blend`);
+  * the WGSL library (`lux_render::blend_gpu`);
+  * the `BlendMode` variants in `lux_model::doc::graph`.
+* **D9. Per-graph reuse and fan-out happen inside the Compiler thread's job** (ERRATA E5).
+  * `lux_engine::compiler::graph_cache::GraphCache` persists across jobs.
+  * `lux_engine::workers::WorkerPool` runs the cache misses and pipeline creations.
+  * The Compiler thread joins them and remains the only place a `CompiledShow` is assembled.
+* **D10. The device lives on the engine side.** `lux_engine::gpu_backend::BackendState`
+  (Control) owns the `Arc<GpuContext>`. Render reads only `GpuContext::is_lost()`, a relaxed
+  atomic, and objects already moved to it in a `ShowSwap`.
+
+---
+
+## 2. Ownership (by file)
+
+Every file has exactly one owner. A builder edits only files it owns. Any change elsewhere is
+**minimal, additive, and reported**.
+
+**gpu**
+* `crates/lux-render/src/gpu/**`
+* `crates/lux-graph/src/caps.rs`
+* `crates/lux-engine/src/gpu_backend.rs`
+* the GPU path of `crates/lux-engine/src/render.rs`: building the `FrameEncoder`, ordering the
+  recorders, submit, poll, readback consume and hold-on-loss
+* `lux-engine doctor` GPU lines
+* `.github/workflows/ci.yml`: the lavapipe install step and `LUX_REQUIRE_GPU=1`
+* the GPU allocation measurement (§9)
+
+**graph**
+* `crates/lux-graph/**` except `caps.rs`
+* `crates/lux-render/src/{vm.rs, runtime.rs, state_store.rs, texture.rs}`
+* `crates/lux-model/src/doc/graph.rs` (graph-document extensions, §3.5), except `BlendMode`
+* `crates/lux-commands`: the `GraphCommand` M1 variants and `handlers/graph.rs`
+* `crates/lux-engine/src/compile.rs`, `compiler/graph_cache.rs`, `workers.rs`
+* the `graph_types` impl in `service/control.rs` and `backend.rs` (`EngineHost`)
+* `node_tap` on the Render and preview side of `preview_bus.rs`: the `PreviewTap` variant and
+  tap fill
+
+**mixer**
+* `crates/lux-mixer/**`
+* `crates/lux-render/src/{blend.rs, blend_gpu.rs}`
+* `BlendMode` in `crates/lux-model/src/doc/graph.rs`
+* `crates/lux-model/src/doc/mixer.rs`
+* `crates/lux-commands`: the `MixerCommand` M1 variants and `handlers/mixer.rs`
+* `crates/lux-show/src/tap_tempo.rs`, plus the BPM and tap accessors in `transport.rs`
+  (additive)
+* the master epilogue in the mixer exec
+
+Shared files: each owner may add its own `pub mod` and `pub use` lines to these.
+
+* `crates/*/src/lib.rs`
+* `crates/lux-engine/src/compiler/mod.rs`
+* `crates/lux-engine/src/show.rs`: new `ShowSwap` / `CompiledShow` fields only, each documented
+  with its owner
+
+The root `Cargo.toml` follows the Foundation rule: only `[workspace.dependencies]` entries may
+be added. This pass added the M1d block.
+
+`apps/studio/**` is off limits, except `apps/studio/src/gen/**` when a Rust test regenerates it.
+That applies when the graph owner exports descriptors (02-20) and when TS types change.
+
+---
+
+## 3. Interface types by crate
+
+### 3.1 `lux-graph` (`crates/lux-graph/src`)
+
+| File | Types / functions | Spec | Owner |
+|---|---|---|---|
+| `caps.rs` | `BackendKind {Cpu, Gpu}`, `GpuCaps`, `EngineCaps { backend, gpu, cpu_threads, mem_budget }`, `EngineCaps::fingerprint` (implemented + tested) | 01 §25, 02 §6.13–6.14 | gpu |
+| `convert.rs` | `AutoConverter` (Project, Rasterize, FieldToTex, TexAsField, Fill, Gray, VecToColor, EdgeDetect, Pulse, SelectionMask, SelectionField), `ConversionPlan`, `ConversionError`, `plan_conversion`, `lift_elem` | 02 §3.5–3.6 | graph |
+| `infer.rs` | `ResolvedPort`, `ResolvedTypes { ports, edges, diagnostics }`, `infer_types` | 02 §6.1 ph. 4, §6.3–6.5 | graph |
+| `fold.rs` | `FoldReport`, `fold_constants` | 02 §6.6 | graph |
+| `feedback.rs` | `FeedbackPair`, `split_feedback` | 02 §6.7 | graph |
+| `subgraph.rs` | `derived_node_id`, `expand_subgraphs` | 02 §6.1 ph. 2–3, §9 | graph |
+| `fusion.rs` | `MATERIALIZE_THRESHOLD`=24, `WARP_DUP_LIMIT`=64, `MAX_KERNEL_OPS`=4096, `FusionMode {On, Off}`, `FusionConfig`, `Domain {Pixels, Texels{w,h}}`, `MaterializeReason` (M1–M6 + FusionOff), `MatId`, `Materialized`, `FusionGroup`, `FusionPlan`, `InlineCost`, `plan_fusion` | 02 §6.11 | graph |
+| `plan.rs` | `StepIdx`, `KernelId`, `ResSlot`, `ReadbackRingId`, `FeedbackId`, `TexFmt`, `BufUsage`, `ResourceDesc`, `Lifetime`, `PlanStep` (ReadbackConsume, Control, ComposeParams, Cpu, CpuKernel, Upload, GpuPass, GpuKernel, Clear, ReadbackIssue, FeedbackSwap), `PlannedResource`, `RenderPlan`, `allocate` | 02 §6.12–6.13 | graph |
+| `wgsl/mod.rs` | `WgslKernel { source, entry, io, workgroup, source_map }`, `CodegenError`, `CanvasEmitter`, `EmitCx`, `emit_kernel` | 02 §7.4, §6.14 | graph |
+| `wgsl/abi.rs` | `GROUP_UNIFORMS`/`GROUP_PIXELS`/`GROUP_IO`, `ENTRY_POINT`, `WORKGROUP_PIXELS`=256, `WORKGROUP_TEXELS`=16, `MAX_STORAGE_BUFFERS`=8, `FRAME_BYTES_PER_PIXEL`=12, `IoBinding` | 02 §7.4 | graph |
+| `wgsl/prelude.rs` | `source()`: the WGSL twins of `ir::math` | 02 §7.4–7.5 | graph |
+| `shader_node.rs` | `ShaderKind {Field, Pixel, Image, Compute}`, `Directive`, `ShaderReflection`, `ShaderError`, `parse_directives`, `reflect`, `ShaderNodeType` | 02 §10 | graph |
+| `preset.rs` | `NodePreset`, `PresetEffect`, `classify` | 02 §16 | graph |
+| `quickfix.rs` | `QuickFix`, `quick_fixes` | 02 §19 | graph |
+| `introspect.rs` | `PortDir`, `PortTypeReport`, `port_types` (graph.types), `TapTarget`, `resolve_tap` (node_tap) | 01 §10 (07 R8), 02 §6.11 M1 | graph |
+
+Changes the graph owner makes to existing `lux-graph` types (not done in the skeleton, to keep
+M0 behaviour and existing tests unchanged):
+
+* **`state.rs`**
+  * Add `StateObj::Gpu(Box<dyn GpuStateObj>)`. `GpuStateObj` is a trait defined in `lux-graph`
+    (`Any + Send`, `bytes()`, `migrate_into`), so `lux-graph` stays wgpu-free. `lux-render`
+    implements it for buffers and textures.
+  * Add `migrate_into(&self, new: &mut StateObj, remap: &PixelRemap)` for 02 §8.5. `PixelRemap`
+    comes from M1e; until then the identity remap is used.
+  * Fresh-state recovery follows the 02 §8.6 machine (Healthy → Faulted → Quarantined →
+    Panicked, then recovery with fresh state).
+* **`instance.rs`**
+  * `GraphOwner::Insert { insert, owner: InsertOwner }` with `InsertOwner {Track(TrackId),
+    Bus(BusId), Master}`, hash tag 3 extended.
+  * `GraphOwner::Preview { session }`, hash tag 5, for editor previews.
+  * Existing ids must not change: tags 1–4 keep their encoding.
+* **`types.rs`**: `conversion()` becomes a thin wrapper over `convert::plan_conversion`, kept
+  for M0 callers.
+* **`program.rs`**
+  * Add `GraphProgram.plan: Arc<RenderPlan>` and `GraphProgram.types: Arc<ResolvedTypes>`.
+  * `Step` stays until `GraphRuntime` runs `RenderPlan`.
+* **`registry.rs`**
+  * Descriptors use `&'static str` today. Shader nodes need owned strings, so the graph owner
+    either widens them to `Cow<'static, str>` or interns them once per shader hash. Interning
+    gives bounded leaks, which are acceptable: one per distinct shader text.
+  * Add `NodeDescriptor` TS/JSON export (02-20) as `registry::export_descriptors()`.
+
+### 3.2 `lux-render` (`crates/lux-render/src`)
+
+| File | Types / functions | Spec | Owner |
+|---|---|---|---|
+| `gpu/device.rs` | `GpuOptions { backends, allow_software, disabled }`, `GpuInitError`, `DeviceLostEvent { epoch, reason }`, `GpuContext { adapter, device, queue, info, caps }` + `new`, `is_lost` | 01 §8.4, §25 | gpu |
+| `gpu/scope.rs` | `GpuValidationError`, `capture` (error scopes → `E0701`) | 02 §6.14 | gpu |
+| `gpu/pipeline.rs` | `PipelineKey` (`blake3(wgsl ‖ layout ‖ caps)`, implemented), `CompiledKernel`, `PipelineCache::{get_or_create, trim}` | 02 §6.14 | gpu |
+| `gpu/readback.rs` | `READBACK_DEPTH`=3, `ReadbackRing::{new, issue, try_consume}` | 01 §8.4 | gpu |
+| `gpu/frame.rs` | `GpuFrame { rgbw, alpha, len }`, `upload`, `download_blocking` (tests only) | 02 §7.4 | gpu |
+| `gpu/arena.rs` | `GpuResource`, `TransientArena { pools, exported }`, `build` | 02 §6.13 | gpu |
+| `gpu/encoder.rs` | `GpuRecorder` trait, `FrameEncoder { device, encoder }`, `dispatch`, `submit` | 02 §6.12 step 6, 05 §4.5 | gpu |
+| `gpu/executor.rs` | `GpuGraphRuntime { program, plan, kernels, exported }` (`GpuRecorder`) | 02 §6.12 | gpu |
+| `gpu/testenv.rs` | `REQUIRE_GPU_ENV`, `gpu_or_skip` | — | gpu |
+| `texture.rs` | `CpuImage { w, h, planes }` (`new` implemented), `sample`, `project`, `field_to_tex` | 02 §3.4, §3.6 | graph |
+| `blend_gpu.rs` | `wgsl_library`, `wgsl_fn(mode)` | 05 §5.3–5.5 | mixer |
+
+`M1e` adds `gpu/stage.rs` (`StageGpu`: PixelTable column upload into bind group 1) and owns it.
+It consumes `GpuContext` and `wgsl::abi::GROUP_PIXELS`.
+
+### 3.3 `lux-mixer` (`crates/lux-mixer/src`)
+
+All of these files are owned by **mixer**.
+
+| File | Types / functions | Spec |
+|---|---|---|
+| `solo.rs` | `STRIP_WORDS`, `StripBits` (implemented + tested), `SoloMasks`, `resolve` | 05 §4.2 |
+| `meters.rs` | `StripMeter { mean, peak, color_avg }`, `MeterBlock { strips, master_pre, master_post }` (no `LimiterMeter`, 09 D7) | 05 §6.4 |
+| `routing.rs` | `SendTap {Pre, Post}`, `SendAccum {Add, Max, Over}`, `SendRt`, `InsertRt`, `RoutingTables { parent, sends, inserts, scope }` | 05 §4.3, §6.1–6.3 |
+| `gpu.rs` | `MixerGpu { program, composite, epilogue }` (`GpuRecorder`) | 05 §4.5, 09 D7 |
+
+The mixer owner then extends the existing types as follows:
+
+* `MixOp` gets `Scope`, `Inserts`, `SendsPre` and `Meter` (05 §4.3).
+* `StripKind` gets `Group` and `Bus`.
+* `MixerProgram` gets `routing: RoutingTables` and `meters`.
+* `MixerRt` gets a `MeterBlock` written into the Readback slot.
+
+The master epilogue is exactly: grand master → fade-to-black → flash layer → sanitize. There is
+**no** limiter stage (09 D7). `fx.flash_limit` exists only as an insert the user adds.
+
+### 3.4 `lux-engine` (`crates/lux-engine/src`)
+
+| File | Types / functions | Spec | Owner |
+|---|---|---|---|
+| `compiler/graph_cache.rs` | `GraphCacheKey { graph, instance, structure, registry, caps, taps, topology }`, `CachedGraph { compiled, types, plan, generation }`, `GraphCache` (`get`/`insert`/`retain_generation` implemented), `structure_hash` | 02 §6.15–6.16 | graph |
+| `workers.rs` | `JobError`, `JobHandle<T>::join`, `WorkerPool::{new, threads, spawn}` | 01 §25 | graph |
+| `gpu_backend.rs` | `BackendState {Cpu{reason}, Gpu(Arc<GpuContext>)}`, `init`, `on_device_lost` | 01 §8.4 | gpu |
+
+The following are additive `ShowSwap` / `CompiledShow` fields, added by their owners when they
+wire them:
+
+* `CompiledShow.caps: EngineCaps` (gpu);
+* `CompiledShow.types: HashMap<GraphInstanceId, Arc<ResolvedTypes>>` (graph, for
+  `graph.types`);
+* `ShowSwap.gpu: Option<GpuSwap { arena: TransientArena, graphs: Box<[GpuGraphRuntime]>, mixer:
+  MixerGpu }>` (gpu, mixer).
+
+### 3.5 Documents and commands (`lux-model`, `lux-commands`)
+
+These are not in the skeleton. Serde shapes, JSON Schema and generated TS change together and
+must be round-trip tested, so each owner does it in one step.
+
+* **graph** owns these `lux_model::doc::graph` additions:
+  * `NodeInstance.dynamic_ports`, `backend_pref`, `subgraph: Option<SubgraphRef {Inline(Graph) |
+    Linked(GraphId)}>`;
+  * `Edge.conv: Option<ConvOverride>`;
+  * `Graph.exposed: Vec<ExposedParam>`, `presets: Vec<GraphPreset>`;
+  * `PortKey::Dyn`;
+  * `GraphSettings.fusion: bool` (debug toggle, default true).
+
+  The matching `GraphCommand` variants are `SetExposed`, `ApplyPreset`, `SavePreset`,
+  `SetShaderSource`, `ConvertToSubgraph` and `Unsubgraph`.
+* **mixer** owns:
+  * `BlendMode` variants added after `Max`, keeping the M0 indices 0–4:
+    `Over=5`, `Subtract`, `Difference`, `Overlay`, `Min`, `Mask`, `InverseMask`, `AlphaMask`,
+    `Htp`, `Ltp`, `SoftLight`, `Lighten`, `Darken`. New indices are appended only, and
+    `from_index` is total.
+  * `MixerDoc.groups`, `buses`, `inserts`, `sends`, `ChannelStrip.solo_safe`, `scope`,
+    `clip_slots`.
+  * The matching `MixerCommand` variants (05-12).
+
+  The live `blend` slot must never carry an index the running CPU/GPU kernels do not implement.
+  The mixer owner adds the variant and both kernels in the same change.
+
+---
+
+## 4. CPU reference and GPU: shared node semantics
+
+1. **One IR per kernel node.** `KernelNode::lower` builds the scalar-channel IR
+   (`lux_graph::ir`). Both backends start from the same `VmProgram` instruction stream:
+   * the VM interprets it;
+   * `wgsl::emit_kernel` walks the same instructions and prints WGSL.
+
+   Neither backend has its own per-node implementation. This holds for every built-in kernel
+   node and every converter that is a kernel.
+2. **Math helpers are written twice and pinned.** `ir::math` (Rust) and `wgsl::prelude` (WGSL)
+   implement `hash`, `unit`, `hash2`, `noise3`, `hsv2rgb` and `fract`.
+   * Golden test `wgsl_math_goldens` checks integer hashes bit-exactly and float helpers to
+     1e-5, on CPU against stored values and on GPU against the same values.
+3. **Non-kernel nodes** (CPU nodes, texture passes) implement both `CpuNode` and a GPU pass
+   ("Dual" factory in `NodeImpl`). The CPU implementation is normative. GPU parity is tested
+   per node at f16 tolerance (2e-3).
+4. **Time precision** (02 §7.6): phases are computed in f64 on the CPU and passed to both
+   backends as Derived uniforms. Kernels never accumulate time.
+5. **Sanitize epilogue.** Both backends apply the same sanitize: NaN → 0, clamp to `[0,
+   FRAME_MAX]`, α clamped to `[0, 1]`. On the GPU it is fused into the last kernel writing an
+   output.
+6. **Parity suite** (gpu owner runs it, graph owner supplies the cases). The CPU backend is the
+   oracle. Every catalogue node and every converter runs on both backends from the same
+   compile:
+   * Frame outputs compare at 2e-3, because the GPU stores f16;
+   * control and readback values compare at 1e-5.
+
+## 5. How fusion decides boundaries
+
+`plan_fusion(nodes, taps, cost, cfg)` marks a kernel-node output as **materialized** at the
+first rule that applies (`MaterializeReason`):
+
+| Rule | Condition |
+|---|---|
+| M1 | program output, an active `node_tap`, `FeedbackWrite` input, `Readback` input |
+| M2 | consumed by a CPU node or GPU pass |
+| M3 | ≥ 2 consumers and `inline_cost × (consumers − 1) > MATERIALIZE_THRESHOLD` (24) |
+| M4 | ≥ 2 distinct warped contexts and `inline_cost × contexts > WARP_DUP_LIMIT` (64); also when a kernel exceeds `MAX_KERNEL_OPS` (4096), materialize the largest shared subexpression and retry |
+| M5 | neighbour read (different pixel index) |
+| M6 | Pixels ↔ Texels domain crossing |
+
+Materialized values are grouped by `(domain, level)`, where `level` is the barrier depth. Each
+group is one `FusionGroup` with multiple outputs. Its body is the transitive IR closure
+stopping at materialized loads, followed by CSE, constant folding and DCE.
+
+* **Taps.** The tap set is part of `GraphCacheKey`, so a `node_tap` subscription recompiles
+  only that graph.
+* **Fusion off.** `FusionMode::Off` materializes every output (one kernel per node, the M0
+  shape). It is the oracle for the fused == unfused property (CPU, 1e-6) and the
+  `GraphSettings.fusion=false` debug toggle.
+* **Storage-buffer limit.** If a group would exceed `GpuCaps.max_storage_buffers_per_stage`,
+  codegen splits it at the materialized value with the most consumers. The split is recorded as
+  M2, so the CPU plan uses the same split and backends never diverge.
+
+## 6. `Texture` and its converters
+
+* **Representation.**
+  * GPU: `rgba16float` (`GpuResource::Texture`), allocated by exact `(w, h, fmt, mips)` from
+    `RenderPlan.resources`.
+  * CPU: `lux_render::texture::CpuImage` (premultiplied f32 RGBA planes).
+* **Getting to and from pixels.** A texture reaches pixels only through `Project` (UV
+  projection with mip LOD) or `TexAsField` (plain UV sample). It is produced from fields by
+  `FieldToTex`, which runs in a Texels-domain kernel (16×16 workgroups, storage texture write).
+* **Edge conversion.** `convert::plan_conversion` returns the chain from the 02 §3.5 matrix.
+  * The compiler inserts the chain as hidden nodes with derived ids, so their state keys stay
+    stable.
+  * Fusion then treats them like any other node: `Project` fused with its consumers is one
+    kernel (the 02 §6.11 table example).
+* **Splat** is M2 and returns `ConversionError::NotInMilestone`.
+* **M1e canvases** plug in through `wgsl::CanvasEmitter::emit_uv_fn`. Codegen calls it when
+  lowering `Project` against a canvas. Before M1e, `EmitCx.canvas` is `None` and only the
+  stage UV column is used.
+
+## 7. Mixer GPU kernels in the render plan
+
+The mixer is not a graph and has no `RenderPlan`. Per tick, Render does the following:
+
+1. Each graph instance records its `RenderPlan` GPU steps (`GpuGraphRuntime: GpuRecorder`),
+   writing its output into its **exported** slot (`Lifetime::Exported`) of the show
+   `TransientArena`.
+2. `MixerGpu: GpuRecorder` records the `MixOp`s in order:
+   * `Clear` becomes a clear pass;
+   * `EvalTrack` aliases the instance's exported slot (zero-copy, 05 §4.4);
+   * `Scope` / `Inserts` copy into scratch first, because exported slots are never mutated, so
+     taps can read them;
+   * `Composite` is **one** fused kernel: gain, then post sends, then `blend_gpu` mode
+     function, then meter partial sums;
+   * `MasterOut` is the epilogue kernel.
+3. The output download and `ReadbackIssue` for meters are recorded next. The encoder is
+   submitted once, and the readbacks are consumed next tick.
+
+Kernel pipelines are created on Workers in the same compile job as the graph kernels, keyed by
+`(mode, has_post_sends)`, and moved in the `ShowSwap`.
+
+## 8. `graph.types`, `node_tap`, per-graph reuse and Worker fan-out
+
+These connect to the M1a compiler thread and `lux-api`.
+
+* **Compile job** (Compiler thread, `ShowCompiler::compile_inner`):
+  1. For each `(graph, owner)`, build a `GraphCacheKey`. A hit reuses `CachedGraph`.
+  2. Misses are `WorkerPool::spawn`ed, one job per graph. Each job runs inference, fusion,
+     plan and VM emission, and (on the GPU backend) WGSL emission plus
+     `PipelineCache::get_or_create`.
+  3. Join all jobs, assemble the `CompiledShow`, then call
+     `GraphCache::retain_generation(job)` after publish. Cancellation (30 s) drops the handles
+     and the jobs observe the cancel flag.
+* **`graph.types`.** `EngineHost::graph_types` (`backend.rs`) reads the published
+  `CompiledShow.types` for the instance. When no instance is given, it uses the first instance
+  of the graph. It maps `introspect::port_types` rows to `lux_api::proto::PortTypeInfo`. The
+  protocol does not change: `resolved` is the serde form of `PortType`, and `rate` is the
+  lowercase `Rate`.
+* **`node_tap`** (`stream.open` with `StreamKind::NodeTap`):
+  1. The service records the tap in the Control-side tap set.
+  2. This marks `GRAPH(g)` dirty with a tap-only reason, so the next compile re-fuses with M1
+     for that port.
+  3. `introspect::resolve_tap` gives the slot, and `ShowSwap.taps` carries it to Render.
+  4. Render fills the tap through `preview_bus` (`PreviewTap::Node(u16)`, added by the graph
+     owner). On the GPU it copies through the readback ring.
+  5. Closing the stream removes the tap and recompiles.
+  6. Scalar taps read control registers and need no recompile.
+
+## 9. Test obligations per owner
+
+**gpu**
+
+* `gpu_or_skip` is used by every GPU test. With no adapter it prints a `GPU TEST SKIPPED`
+  banner; with `LUX_REQUIRE_GPU=1` it panics instead. CI installs lavapipe
+  (`mesa-vulkan-drivers`) on ubuntu and sets the variable.
+* GPU/CPU parity suite.
+* Readback ring: N=3, epoch tags, never waits.
+* Device-loss simulation (`Device::destroy`): CPU recompile, no Render stall.
+* Edit-storm on GPU: 50 structural edits/s for 30 s at 60 Hz, zero missed frames.
+* Install swap: 1000 swaps, no RT allocation, under 200 µs.
+* **GPU allocation measurement.** Steady-state tick with `RtSection` around the parts of our
+  code (recorders, arena indexing). Calls into wgpu go through `FrameEncoder` inside an
+  `RtUnchecked` scope whose allocations are counted separately. Pass criteria:
+  * zero allocations in our code;
+  * the driver/wgpu count per frame is bounded and does not grow over 10 000 frames.
+
+**graph**
+
+* Fused == unfused proptest (CPU, 1e-6).
+* Allocation invariant A1 proptest.
+* Conversion matrix table test.
+* Inference goldens.
+* WGSL emission snapshot tests (`insta`).
+* Naga validation of every emitted kernel with no device.
+* `wgsl_math_goldens`.
+* Shader-node reflection tests: directives, parse errors with line/col, loop guard.
+* Subgraph id stability.
+* Feedback one-tick delay.
+* `migrate_into` and fresh-state recovery.
+* Preset classify.
+* Quick-fix coverage.
+* Descriptor TS export regenerates `apps/studio/src/gen`.
+* `graph.types` and `node_tap` end-to-end over the API.
+* Per-graph reuse: an edit to graph A does not recompile graph B (counter).
+* `zero_alloc` stays green.
+
+**mixer**
+
+* Solo matrix (≥ 40 cases).
+* Mixer-vs-reference proptest (≤ 4 levels, ≤ 16 strips, 1e-5).
+* §5.5 golden values for every blend mode on CPU (1e-5) and GPU (f16 2e-3).
+* Meters.
+* Inserts bypass and dry/wet.
+* Sends pre/post.
+* Scope.
+* Clip slots: immediate launch, Cut.
+* Tap tempo.
+* **09 Part D.** Assert the master epilogue has no limiter op. A 20 Hz full-rig strobe at 40 fps
+  output alternates exactly as authored.
+* Serialization round-trip of the new document fields.
+
+## 10. Deviations from the spec text (decided here)
+
+| # | Spec | Deviation | Why |
+|---|---|---|---|
+| V1 | 01 §25 lists `EngineCaps` in lux-engine/lux-render | Defined in `lux_graph::caps`, re-exported by the engine | Compiler needs it without wgpu (D2) |
+| V2 | 02 §2 puts naga glue in `lux-render` | `lux_graph::shader_node` | Reflection is compile-side and GPU-free (D6) |
+| V3 | M1d plan implied a GPU crate | `lux_render::gpu` module | Root manifest members are Foundation-owned; extraction path documented (D1) |
+| V4 | 02 §10 shader nodes on every backend | No CPU interpreter for user WGSL in M1: CPU backend outputs transparent black + `W0702` | A WGSL interpreter is out of scope; engine stays functional without GPU |
+| V5 | 05 §6.4 `MeterBlock.limiter` | Removed | 09 D7 removes the strobe limiter |
+| V6 | 05 §4.3 `MasterOut` "strobe limiter" | Epilogue is grand master → fade-to-black → flash → sanitize | 09 D7 |
+| V7 | 05 §6.4 `color_avg: [f16; 3]` | `[f32; 3]` in Rust; f16 only on the wire | No `f16` type on stable MSRV 1.88 |
+| V8 | 02 §6.14 on-disk wgpu `PipelineCache` | In-memory cache only in M1 | Backend-dependent (Vulkan-only); optional later |
+| V9 | Document/command extensions (§3.5) | Not in the skeleton | Serde, schema and TS must change atomically with round-trip tests; owners do it |

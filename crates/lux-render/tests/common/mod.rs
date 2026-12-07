@@ -145,6 +145,7 @@ pub(crate) fn compile_with(
         stage: &fx.stage,
         doc_stage: &fx.doc,
         render_hz: 60.0,
+        fusion: lux_graph::fusion::FusionMode::On,
     };
     let mut b = ParamTableBuilder::new();
     let prefix = ParamPath::new("/tracks/t1/clips/c1/graph").unwrap();

@@ -55,7 +55,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
+      # GPU tests (M1d): software Vulkan (lavapipe) on Linux so every GPU test really runs;
+      # LUX_REQUIRE_GPU=1 turns the loud "GPU TEST SKIPPED" into a failure there. macOS and
+      # Windows runners have no usable adapter guarantee: GPU tests skip loudly (CPU backend is
+      # the reference and always tested).
+      - name: Install lavapipe (software Vulkan)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       - run: cargo test --workspace --all-targets --locked
+        env:
+          LUX_REQUIRE_GPU: ${{ runner.os == 'Linux' && '1' || '' }}
       - run: cargo test --workspace --doc --locked
 
   # Blocking steady-state zero-allocation test (01 §19.2, errata M0 "Tests").
@@ -72,6 +83,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p lux-engine --test zero_alloc --locked
+
+  # M1d GPU "no per-frame allocation in our code" measurement and GPU real-time tests on
+  # lavapipe (M1d-interfaces §9). Blocking; never skips (LUX_REQUIRE_GPU=1).
+  gpu:
+    name: gpu (lavapipe)
+    runs-on: ubuntu-latest
+    env:
+      LUX_REQUIRE_GPU: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
+      - uses: Swatinem/rust-cache@v2
+      - name: Install lavapipe (software Vulkan)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - run: cargo test -p lux-render --locked --test gpu_alloc --test gpu_rt -- --nocapture
 
   # Early warning: the pinned toolchain gates merges, but this job shows what
   # the newest stable compiler will complain about before we bump the pin.

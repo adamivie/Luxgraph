@@ -202,6 +202,7 @@ impl ShowCompiler {
             stage: &stage,
             doc_stage: &doc.stage,
             render_hz,
+            fusion: lux_graph::fusion::FusionMode::On,
         };
         let mut programs: Vec<Arc<GraphProgram>> = Vec::new();
         let mut instances: Vec<ProgramInstance> = Vec::new();
