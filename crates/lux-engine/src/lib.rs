@@ -18,6 +18,7 @@ pub mod ctl;
 pub mod doctor;
 pub mod engine;
 pub mod gpu_backend;
+pub mod gpu_show;
 pub mod offline;
 pub mod output_thread;
 pub mod params;
@@ -36,7 +37,7 @@ pub mod watchdog;
 pub mod workers;
 
 pub use engine::{
-    Engine, EngineError, EngineOptions, Prepared, RestartRequest, RunReport, prepare,
+    Engine, EngineError, EngineOptions, GpuMode, Prepared, RestartRequest, RunReport, prepare,
 };
 pub use offline::Offline;
 pub use show::{CompiledShow, ProgramInstance, ShowSwap};

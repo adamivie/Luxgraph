@@ -180,7 +180,7 @@ pub fn io_expansion(io: &[IoBinding]) -> Vec<BindingKind> {
                 out.push(BindingKind::StorageReadWrite);
                 out.push(BindingKind::StorageReadWrite);
             }
-            IoBinding::FieldIn => out.push(BindingKind::StorageRead),
+            IoBinding::FieldIn | IoBinding::Mask => out.push(BindingKind::StorageRead),
             IoBinding::FieldOut | IoBinding::State => out.push(BindingKind::StorageReadWrite),
             IoBinding::TextureIn => {
                 out.push(BindingKind::Texture);
@@ -367,14 +367,19 @@ pub fn reflect(
 
     // Group 0: fixed slots.
     for b in &groups[abi::GROUP_UNIFORMS as usize] {
+        // Params(0) is a uniform block or (deviation V12, generated kernels) a read-only
+        // `array<f32>`; Frame(1) is a uniform; domain_idx(2), derived(3) and ctl(4) are
+        // read-only storage.
         let ok = matches!(
             (b.binding, &b.kind),
-            (0 | 1, BindingKind::Uniform { .. }) | (2, BindingKind::StorageRead)
+            (0, BindingKind::Uniform { .. } | BindingKind::StorageRead)
+                | (1, BindingKind::Uniform { .. })
+                | (2..=4, BindingKind::StorageRead)
         );
         if !ok {
             return Err(GpuValidationError::Layout(format!(
-                "group 0 binding {} (`{}`) must be Params(0)/Frame(1) uniform or domain_idx(2) \
-                 read-only storage",
+                "group 0 binding {} (`{}`) must be Params(0) uniform or read-only storage, \
+                 Frame(1) uniform, or domain_idx(2)/derived(3)/ctl(4) read-only storage",
                 b.binding, b.name
             )));
         }

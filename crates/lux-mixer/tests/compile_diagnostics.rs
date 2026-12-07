@@ -1,5 +1,7 @@
 //! Compile diagnostics of malformed mixer documents: every case still yields a valid program.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -23,7 +25,11 @@ fn track_tree_problems_are_reported() {
     d.track_order = [1u128, 1, 99].iter().map(|n| tid(*n)).collect();
     let h = Harness::new(&d, 1);
     let codes = h.codes();
-    for want in ["W05-TRACK-ORDER-DUP", "W05-TRACK-ORDER-UNKNOWN", "W05-TRACK-ORDER-MISSING"] {
+    for want in [
+        "W05-TRACK-ORDER-DUP",
+        "W05-TRACK-ORDER-UNKNOWN",
+        "W05-TRACK-ORDER-MISSING",
+    ] {
         assert!(codes.contains(&want), "{want} in {codes:?}");
     }
     // Track 2 is still mixed (on top).
@@ -45,7 +51,10 @@ fn group_depth_is_limited() {
     d.track_order.push_back(tid(1));
     let h = Harness::new(&d, 1);
     assert!(h.codes().contains(&"E05-GROUP-DEPTH"), "{:?}", h.codes());
-    assert!(h.rt.program().strip_of_track(tid(100)).is_none(), "too deep: not mixed");
+    assert!(
+        h.rt.program().strip_of_track(tid(100)).is_none(),
+        "too deep: not mixed"
+    );
 }
 
 #[test]
@@ -79,7 +88,11 @@ fn send_problems_are_reported() {
     d.track_order.push_back(tid(1));
     let h = Harness::new(&d, 1);
     let codes = h.codes();
-    assert_eq!(codes.iter().filter(|c| **c == "E05-SEND-CYCLE").count(), 2, "{codes:?}");
+    assert_eq!(
+        codes.iter().filter(|c| **c == "E05-SEND-CYCLE").count(),
+        2,
+        "{codes:?}"
+    );
     assert!(codes.contains(&"W05-SEND-UNKNOWN"), "{codes:?}");
 }
 
@@ -103,7 +116,10 @@ fn forward_bus_sends_chain() {
     let mut h = Harness::new(&d, 1);
     assert!(h.diagnostics.is_empty(), "{:?}", h.diagnostics);
     let mut src = Sources::default();
-    src.set(h.lookup.clip_instance(tid(1), 0), &[[0.25, 0.0, 0.0, 0.0, 1.0]]);
+    src.set(
+        h.lookup.clip_instance(tid(1), 0),
+        &[[0.25, 0.0, 0.0, 0.0, 1.0]],
+    );
     // X gets 0.25 and passes it to Y; both add onto the master (default blend Add).
     let got = h.run(&mut src)[0];
     assert!((got[0] - 0.5).abs() < 1e-6, "{got:?}");

@@ -52,11 +52,14 @@ use lux_output::scheduler::{OutputCounters, OutputCountersSnapshot, PackageMirro
 use lux_output::{
     FrameOut, OutputCmd, OutputCmdReturn, OutputRtPackage, OutputScheduler, frame_bus,
 };
+use lux_render::gpu::GpuOptions;
 use lux_render::pool::build_render_pool;
 
 use crate::cli::SetArg;
 use crate::compile::{CompileError, ShowCompiler};
 use crate::compiler::{Graveyard, Tomb};
+use crate::gpu_backend::BackendState;
+use crate::gpu_show::Latency;
 use crate::output_thread::{OutputIo, output_main};
 use crate::params::{SetError, resolve_set, set_event};
 use crate::preview_bus::{
@@ -130,6 +133,12 @@ pub enum EngineError {
         /// Reason.
         #[source]
         source: SetError,
+    },
+    /// `--gpu require` and no GPU adapter initialised.
+    #[error("a GPU is required (--gpu require) but none is usable: {reason}")]
+    GpuRequired {
+        /// Why the GPU could not be used.
+        reason: String,
     },
     /// A ring was full when Control tried to publish (the engine is not consuming).
     #[error("the {0} ring is full")]
@@ -270,6 +279,21 @@ pub struct EngineOptions {
     /// Create the preview bus (C9) so `pixels` streams can be served
     /// ([`Engine::take_preview`]).
     pub preview: bool,
+    /// Render backend selection (01 §8.4; `--gpu`, `LUX_GPU`, `LUX_GPU_BACKENDS`).
+    pub gpu: GpuMode,
+}
+
+/// How the engine picks its render backend (01 §8.4).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum GpuMode {
+    /// CPU backend only (the reference; the library default, so tests are deterministic).
+    #[default]
+    Off,
+    /// Use the best adapter if one initialises, else the CPU (the CLI default). Software
+    /// adapters (lavapipe, llvmpipe, WARP) are used only when nothing else is available.
+    Auto,
+    /// Require a GPU: startup fails if no adapter initialises.
+    Require,
 }
 
 impl EngineOptions {
@@ -290,6 +314,7 @@ impl EngineOptions {
             safe_mode: None,
             safe_mode_arm_outputs: false,
             preview: false,
+            gpu: GpuMode::Off,
         }
     }
 
@@ -317,6 +342,8 @@ pub struct Prepared {
     pub bpm: f64,
     /// Resolved boot events (`--set`, then `Play` if requested).
     pub boot_events: Vec<ControlEvent>,
+    /// Backend state (GPU device or why the CPU is used).
+    pub backend: BackendState,
 }
 
 impl Prepared {
@@ -368,6 +395,8 @@ pub fn prepare_document(
     let render_hz = opts.hz.unwrap_or(document.project.settings.render_hz);
     let bpm = opts.bpm.unwrap_or(document.project.settings.bpm);
     let mut compiler = ShowCompiler::new(NodeRegistry::builtin(), IcDb::builtin()?);
+    let backend = select_backend(opts.gpu, opts.threads)?;
+    compiler.set_gpu(backend.gpu().cloned(), Latency::Pipelined);
     let swap = compiler.compile(&document, render_hz)?;
     let render_hz = swap.show.render_hz;
 
@@ -393,7 +422,40 @@ pub fn prepare_document(
         render_hz,
         bpm,
         boot_events,
+        backend,
     })
+}
+
+/// Initialises the backend for `mode` (blocking; Control at startup).
+///
+/// # Errors
+/// [`EngineError::GpuRequired`] when `mode` is [`GpuMode::Require`] and no adapter
+/// initialises.
+pub fn select_backend(mode: GpuMode, threads: usize) -> Result<BackendState, EngineError> {
+    let threads = u16::try_from(threads).unwrap_or(u16::MAX);
+    let opts = match mode {
+        GpuMode::Off => GpuOptions {
+            disabled: true,
+            ..GpuOptions::default()
+        },
+        GpuMode::Auto | GpuMode::Require => GpuOptions::default().with_env(),
+    };
+    let (state, _) = BackendState::init(&opts, threads);
+    match (&state, mode) {
+        (BackendState::Cpu { reason }, GpuMode::Require) => Err(EngineError::GpuRequired {
+            reason: reason.clone(),
+        }),
+        (BackendState::Gpu(ctx), _) => {
+            tracing::info!(adapter = %ctx.describe(), "render backend: GPU");
+            Ok(state)
+        }
+        (BackendState::Cpu { reason }, _) => {
+            if mode != GpuMode::Off {
+                tracing::info!(%reason, "render backend: CPU");
+            }
+            Ok(state)
+        }
+    }
 }
 
 /// Logs diagnostics through `tracing` (errors as errors, warnings as warnings, the rest as
@@ -618,6 +680,11 @@ pub struct Engine {
     blackout_seen: bool,
     telemetry: Telemetry,
     describe: Arc<CompiledShow>,
+    /// Render backend (Control-owned, 01 §8.4); a loss switches it to the CPU for good.
+    backend: BackendState,
+    /// A device loss was observed: the owner of the compiler must recompile for the CPU
+    /// ([`Engine::take_device_lost`]).
+    device_lost: bool,
 }
 
 impl std::fmt::Debug for Engine {
@@ -647,6 +714,7 @@ impl Engine {
             render_hz,
             bpm,
             boot_events,
+            backend,
             ..
         } = prepared;
         let show = Arc::clone(&swap.show);
@@ -847,6 +915,8 @@ impl Engine {
             blackout_seen: false,
             telemetry: Telemetry::new(opts.summary_interval),
             describe: show,
+            backend,
+            device_lost: false,
         })
     }
 
@@ -1159,6 +1229,7 @@ impl Engine {
         self.control_loops += 1;
         self.control_hb.beat(self.control_loops, self.clock.now());
         self.supervise();
+        self.poll_device_lost();
         while let Ok(ret) = self.out_returns.pop() {
             // Replaced frame-bus readers are dropped here, off the Output thread.
             drop(ret);
@@ -1207,6 +1278,47 @@ impl Engine {
             || counters.take_max_lateness_ns(),
             violations,
         );
+    }
+
+    /// Render backend state (adapter, or why the CPU is used).
+    #[must_use]
+    pub fn backend(&self) -> &BackendState {
+        &self.backend
+    }
+
+    /// Takes the "device lost" request (external-compiler mode): the owner of the Compiler
+    /// thread schedules a full compile, which targets the CPU because the compiler observes
+    /// the lost device itself (01 §8.4). Render holds the last good frame meanwhile.
+    pub fn take_device_lost(&mut self) -> bool {
+        std::mem::take(&mut self.device_lost)
+    }
+
+    /// Observes a GPU device loss (01 §8.4): switches the backend to the CPU and recompiles
+    /// (directly when this engine owns the compiler, else through
+    /// [`Engine::take_device_lost`]).
+    fn poll_device_lost(&mut self) {
+        let threads = u16::try_from(self.threads).unwrap_or(u16::MAX);
+        let Some((ev, _caps)) = self.backend.poll_lost(threads) else {
+            return;
+        };
+        tracing::error!(
+            epoch = ev.epoch.0,
+            reason = %ev.reason,
+            "GPU device lost: holding the last frame and recompiling for the CPU"
+        );
+        let Some(compiler) = self.compiler.as_mut() else {
+            self.device_lost = true;
+            return;
+        };
+        compiler.set_gpu(None, Latency::Pipelined);
+        match compiler.compile(&self.document, self.render_hz) {
+            Ok(swap) => {
+                if let Err(e) = self.install(Box::new(swap)) {
+                    tracing::error!(error = %e, "CPU recompile after device loss not installed");
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "CPU recompile after device loss failed"),
+        }
     }
 
     /// Drops `tomb` on the Graveyard thread if one is connected, else here (Control).

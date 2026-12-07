@@ -1,5 +1,5 @@
 // ---- end prelude ----
-struct FrameU { n: u32, seed: u32, time: f32, pad: f32 }
+struct FrameU { t: f32, dt: f32, beat: f32, frame_idx: u32, n: u32, pad: vec3<u32> }
 @group(0) @binding(0) var<storage, read> params: array<f32>;
 @group(0) @binding(1) var<uniform> frame_u: FrameU;
 @group(0) @binding(2) var<storage, read> domain_idx: array<u32>;

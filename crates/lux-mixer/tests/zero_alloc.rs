@@ -1,6 +1,8 @@
 //! Steady-state zero-allocation check of the mixer (05 §19.5, 01 §19) with `RtGuardAlloc`
 //! installed as the global allocator.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::sync::Arc;
 
 use lux_core::id::{BusId, ClipId, GraphId, Id, TrackId};

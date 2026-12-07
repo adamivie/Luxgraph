@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use lux_core::Diagnostic;
 use lux_core::id::{GraphId, NodeId, TrackId};
 use lux_core::time::Epoch;
+use lux_graph::caps::BackendKind;
 use lux_graph::compile::{CompileCx, CompiledInstance, GraphCompiler};
 use lux_graph::fusion::FusionMode;
 use lux_graph::state::{StateInit, StateKey, plan_states};
@@ -24,12 +25,14 @@ use lux_mixer::{MixerRt, compile_mixer};
 use lux_model::{Document, ParamPath, ParamTableBuilder};
 use lux_output::{EncodedBuffers, OutputPlanner, PlanCx, PlannerStats, resolve_layout};
 use lux_render::GraphRuntime;
+use lux_render::gpu::{GpuContext, PipelineCache};
 use lux_stage::{StageCompiler, export_layout};
 
 use crate::compiler::graph_cache::{
     CachedGraph, GraphCache, GraphCacheKey, ReusableCompile, ReuseStats,
 };
 use crate::compiler::graveyard::Graveyard;
+use crate::gpu_show::{GpuBuildCx, GpuShow, GpuStatePool, Latency, codes as gpu_codes};
 use crate::show::{CompiledShow, ProgramInstance, ShowSwap};
 use crate::workers::{JobHandle, WorkerPool};
 
@@ -51,6 +54,9 @@ pub const RENDER_HZ_RANGE: (f32, f32) = (1.0, 1000.0);
 
 /// Fallback render rate when the configured one is unusable.
 pub const DEFAULT_RENDER_HZ: f32 = 60.0;
+
+/// Pipelines unused by this many compiles are dropped from the cache (02 §6.14).
+const PIPELINE_KEEP_EPOCHS: u32 = 8;
 
 /// Compile failure (internal errors only; content problems are diagnostics).
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +101,18 @@ pub struct ShowCompiler {
     epoch_floor: Epoch,
     /// `(arena bytes, devices)` of the frame-bus buffers currently in circulation.
     encoded_capacity: Option<(usize, usize)>,
+    /// GPU backend (`None`: every epoch renders on the CPU).
+    gpu: Option<GpuCompile>,
+}
+
+/// Compile-side state of the GPU backend (01 §8.4): device, pipeline cache and the carried
+/// per-pixel kernel state.
+#[derive(Debug)]
+struct GpuCompile {
+    ctx: Arc<GpuContext>,
+    pipelines: Arc<PipelineCache>,
+    states: GpuStatePool,
+    latency: Latency,
 }
 
 impl ShowCompiler {
@@ -117,6 +135,93 @@ impl ShowCompiler {
             prev_state_keys: Box::default(),
             epoch_floor: Epoch::BOOT,
             encoded_capacity: None,
+            gpu: None,
+        }
+    }
+
+    /// Selects the backend of subsequent compiles: `Some(device)` renders on the GPU (with
+    /// per-instance CPU fallback, see [`crate::gpu_show`]), `None` on the CPU. Switching the
+    /// device drops the pipeline cache and the carried GPU state (a device-loss recompile
+    /// starts the CPU from its own state store, 01 §8.4).
+    pub fn set_gpu(&mut self, ctx: Option<Arc<GpuContext>>, latency: Latency) {
+        match (ctx, self.gpu.as_mut()) {
+            (Some(ctx), Some(g)) if Arc::ptr_eq(&ctx, &g.ctx) => g.latency = latency,
+            (Some(ctx), _) => {
+                self.gpu = Some(GpuCompile {
+                    ctx,
+                    pipelines: Arc::new(PipelineCache::new()),
+                    states: GpuStatePool::default(),
+                    latency,
+                });
+            }
+            (None, _) => self.gpu = None,
+        }
+    }
+
+    /// Backend the next compile targets.
+    #[must_use]
+    pub fn backend(&self) -> BackendKind {
+        if self.gpu.as_ref().is_some_and(|g| !g.ctx.is_lost()) {
+            BackendKind::Gpu
+        } else {
+            BackendKind::Cpu
+        }
+    }
+
+    /// The GPU device of the backend, if any.
+    #[must_use]
+    pub fn gpu_context(&self) -> Option<&Arc<GpuContext>> {
+        self.gpu.as_ref().map(|g| &g.ctx)
+    }
+
+    /// Builds the GPU half of `show` when the GPU backend is active; on failure the epoch
+    /// renders on the CPU and a [`gpu_codes::GPU_BUILD`] warning says why.
+    fn build_gpu(
+        &mut self,
+        show: &mut CompiledShow,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Box<GpuShow>> {
+        let g = self.gpu.as_mut()?;
+        if g.ctx.is_lost() {
+            diagnostics.push(
+                Diagnostic::warning(
+                    gpu_codes::GPU_BUILD,
+                    "the GPU device is lost; this epoch renders on the CPU",
+                )
+                .with_epoch(show.epoch),
+            );
+            return None;
+        }
+        let threads = u16::try_from(self.workers.threads()).unwrap_or(u16::MAX);
+        let caps = g
+            .ctx
+            .engine_caps(threads, crate::gpu_backend::DEFAULT_MEM_BUDGET);
+        let mut cx = GpuBuildCx {
+            ctx: &g.ctx,
+            pipelines: &g.pipelines,
+            caps: &caps,
+            states: &mut g.states,
+            latency: g.latency,
+        };
+        let built = crate::gpu_show::build(&mut cx, show);
+        g.pipelines.trim(PIPELINE_KEEP_EPOCHS);
+        match built {
+            Ok((gpu, diags)) => {
+                diagnostics.extend(diags);
+                show.backend = BackendKind::Gpu;
+                g.ctx.note_epoch(show.epoch);
+                Some(Box::new(gpu))
+            }
+            Err(e) => {
+                diagnostics.push(
+                    Diagnostic::warning(
+                        gpu_codes::GPU_BUILD,
+                        format!("this epoch renders on the CPU: {e}"),
+                    )
+                    .with_epoch(show.epoch),
+                );
+                None
+            }
         }
     }
 
@@ -234,6 +339,12 @@ impl ShowCompiler {
         };
         let cancelled = || cancel.load(Ordering::Relaxed);
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
+        if self.gpu.as_ref().is_some_and(|g| g.ctx.is_lost()) {
+            // One-way within a process (01 §8.4, `BackendState`): after a loss the engine
+            // stays on the CPU; the pipeline cache and carried GPU state die with the device.
+            tracing::warn!("GPU device lost: compiling for the CPU from now on");
+            self.gpu = None;
+        }
         let render_hz = sanitize_hz(render_hz, &mut diagnostics);
 
         // Stage (03).
@@ -546,7 +657,7 @@ impl ShowCompiler {
             Some(_) => None,
         };
 
-        let show = Arc::new(CompiledShow {
+        let mut show = CompiledShow {
             epoch,
             render_hz,
             stage,
@@ -556,8 +667,15 @@ impl ShowCompiler {
             params,
             output_plan: plan,
             layout: Arc::new(layout),
-            diagnostics: diagnostics.into(),
-        });
+            diagnostics: Arc::from([]),
+            backend: BackendKind::Cpu,
+        };
+        if cancelled() {
+            return None;
+        }
+        let gpu = self.build_gpu(&mut show, &mut diagnostics);
+        show.diagnostics = diagnostics.into();
+        let show = Arc::new(show);
         self.prev = Some(Arc::clone(&show));
         let prev_state_keys: Arc<[StateKey]> = Arc::from(std::mem::replace(
             &mut self.prev_state_keys,
@@ -577,6 +695,7 @@ impl ShowCompiler {
             prev_state_keys,
             applied: false,
             taps: crate::show::SwapTaps::default(),
+            gpu,
         })
     }
 }

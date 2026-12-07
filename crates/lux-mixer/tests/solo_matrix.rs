@@ -14,6 +14,8 @@
 //! The master output decodes which paths reached it: `r = A + 0.5·Ax`, `g = B + 0.5·By`,
 //! `b = C + 0.25·Cx`, `w = D`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;

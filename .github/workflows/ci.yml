@@ -100,6 +100,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       - run: cargo test -p lux-render --locked --test gpu_alloc --test gpu_rt -- --nocapture
+      # Engine-level CPU/GPU parity, device loss and the GPU edit storm (M1d integration).
+      - run: cargo test -p lux-engine --locked --test gpu_e2e -- --nocapture
 
   # Early warning: the pinned toolchain gates merges, but this job shows what
   # the newest stable compiler will complain about before we bump the pin.

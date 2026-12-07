@@ -23,7 +23,9 @@ use crate::cli::{
     CheckArgs, CommonArgs, CtlArgs, DoctorArgs, ProjectAction, ProjectArgs, RenderFramesArgs,
     RunArgs, StallPolicyArg, TokenAction, TokenArgs, ValidateArgs,
 };
-use crate::engine::{Engine, EngineOptions, Prepared, log_diagnostics, prepare, write_layout};
+use crate::engine::{
+    Engine, EngineOptions, GpuMode, Prepared, log_diagnostics, prepare, write_layout,
+};
 use crate::offline::Offline;
 use crate::params::list_params;
 use crate::preview;
@@ -42,13 +44,16 @@ const MAX_INPROCESS_RESTARTS: u32 = 3;
 /// Project-lock heartbeat period.
 const LOCK_HEARTBEAT: Duration = lux_persist::lock::HEARTBEAT_EVERY;
 
-fn options(common: &CommonArgs) -> EngineOptions {
+/// Engine options of a command; `gpu` is the command's default backend mode when `--gpu` is
+/// not given.
+fn options(common: &CommonArgs, gpu: GpuMode) -> EngineOptions {
     EngineOptions {
         hz: common.hz,
         bpm: common.bpm,
         play: common.play,
         sets: common.set.clone(),
         threads: common.threads,
+        gpu: common.gpu.unwrap_or(gpu),
         ..EngineOptions::new(&common.project)
     }
 }
@@ -194,7 +199,7 @@ fn serve_options(args: &RunArgs) -> Option<ServeOptions> {
 }
 
 fn engine_options(args: &RunArgs, safe_mode: Option<SafeModeReason>) -> EngineOptions {
-    let mut opts = options(&args.common);
+    let mut opts = options(&args.common, GpuMode::Auto);
     opts.arm = args.arm;
     opts.safe_mode = safe_mode;
     opts.watchdog.render_stall = stall_policy(args);
@@ -325,7 +330,7 @@ fn run_once(
 /// # Errors
 /// [`EngineError`] on load/IO problems.
 pub fn render_frames(args: &RenderFramesArgs) -> Result<(), EngineError> {
-    let opts = options(&args.common);
+    let opts = options(&args.common, GpuMode::Off);
     let prepared = prepare(&opts)?;
     log_diagnostics(prepared.diagnostics());
     summarize(&prepared);

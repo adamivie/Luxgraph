@@ -223,6 +223,10 @@ impl Core {
         if self.engine.take_reset_request() {
             self.scheduler.request(CompileReason::Reset, now);
         }
+        if self.engine.take_device_lost() {
+            // The compiler sees the lost device and targets the CPU (01 §8.4).
+            self.scheduler.request(CompileReason::Full, now);
+        }
         while let Ok(outcome) = self.compiler.outcomes().try_recv() {
             self.on_compiled(outcome);
         }

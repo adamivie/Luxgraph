@@ -692,7 +692,10 @@ mod tests {
         assert_eq!(ts.session_bpm, 60.0);
         let mut tap = crate::tap_tempo::TapTempo::new();
         assert_eq!(ts.tap_tempo(&mut tap, MonoNs(4 * SEC)), None);
-        assert_eq!(ts.tap_tempo(&mut tap, MonoNs(4 * SEC + SEC / 2)), Some(120.0));
+        assert_eq!(
+            ts.tap_tempo(&mut tap, MonoNs(4 * SEC + SEC / 2)),
+            Some(120.0)
+        );
         assert_eq!(ts.bpm, 120.0);
     }
 

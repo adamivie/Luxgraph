@@ -1,0 +1,853 @@
+//! The GPU half of a compiled show (01 §8.4, 02 §6.12, M1d-interfaces D7 and §7): built on the
+//! Compiler thread next to the CPU runtimes, moved to Render in [`ShowSwap::gpu`], recorded
+//! into **one** command encoder per tick and submitted once.
+//!
+//! # What runs where
+//!
+//! | Part | GPU backend |
+//! |---|---|
+//! | Control nodes, param composition, kernel `prepare` | CPU ([`GraphRuntime::eval_controls`]) |
+//! | Kernel bodies (single and fused) | GPU: WGSL emitted from the very `VmProgram` the VM runs ([`lux_graph::wgsl::emit_program`]) |
+//! | Programs with CPU nodes, built-in blends, feedback or textures | CPU ([`GraphRuntime::eval`]), output uploaded into the instance's exported frame |
+//! | Mixer control (solo, launches, fade) | CPU ([`MixerRt::update`]) |
+//! | Mixer pixels and the master epilogue (no limiter, 09 D7) | GPU ([`MixerGpu`]) |
+//! | Colour pass and output encode | CPU, from the downloaded master frame |
+//!
+//! A show whose mixer uses insert chains compiles for the CPU (the GPU mixer passes inserts
+//! through, deviation V17); every fallback is reported as a [`codes::GPU_FALLBACK`] info
+//! diagnostic, never silently.
+//!
+//! # Latency and determinism
+//!
+//! The master frame reaches the CPU through a [`ReadbackRing`] that never waits: in the live
+//! engine ([`Latency::Pipelined`]) the colour pass uses the newest completed download, which is
+//! normally the previous tick's master (one frame of latency, 01 §8.4); until a download of the
+//! current epoch completes the last good frame is held (also across recompiles, see
+//! [`GpuShow::inherit_master`]). Offline renders and parity tests use [`Latency::Synchronous`]:
+//! the tick waits for its own download, so frame `k` of the GPU backend is frame `k` of the CPU
+//! backend.
+//!
+//! # Real-time rules
+//!
+//! [`GpuShow::render`] allocates nothing in our code: bind groups, uniform staging, readback
+//! entries and the CPU master frame are built by [`build`]. Every call into wgpu runs inside a
+//! [`lux_render::gpu::rt::DriverScope`] (wgpu's own allocations are counted separately, M1d §9).
+//! A lost device is observed through a relaxed atomic; Render then holds the last good frame
+//! and records nothing until Control's CPU recompile lands.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use lux_core::Diagnostic;
+use lux_core::rt::SlotState;
+use lux_core::time::Epoch;
+use lux_graph::caps::{EngineCaps, GpuCaps};
+use lux_graph::fusion::FusionPlan;
+use lux_graph::plan::{KernelArg, KernelOut, PlanInput, RenderPlan};
+use lux_graph::program::{Step, ValueRef};
+use lux_graph::state::StateKey;
+use lux_graph::wgsl::{EmitCx, abi::IoBinding, emit_program};
+use lux_graph::{FrameCtx, FrameRef, GraphProgram};
+use lux_mixer::gpu::{MixerGpu, SourcePlanes};
+use lux_mixer::program::MixOp;
+use lux_mixer::{MixCx, MixerRt};
+use lux_render::blend::Frame;
+use lux_render::gpu::arena::merge_requirements;
+use lux_render::gpu::executor::{
+    FrameUniform, GpuGraphDesc, GpuGraphRuntime, IoRef, KernelBinding, PixelColumns,
+};
+use lux_render::gpu::frame::unpack_frame;
+use lux_render::gpu::rt::driver;
+use lux_render::gpu::{
+    FrameEncoder, GpuContext, GpuRecorder, GpuResource, PipelineCache, ReadbackRing, TransientArena,
+};
+use lux_render::{GraphRuntime, StateStore};
+use lux_stage::PixelTable;
+
+use crate::show::CompiledShow;
+
+/// Diagnostic codes of the GPU backend.
+pub mod codes {
+    /// Part of the show runs on the CPU although the GPU backend is active (info; the
+    /// message names the graph or mixer feature and the reason).
+    pub const GPU_FALLBACK: &str = "I01-GPU-FALLBACK";
+    /// The GPU half of the show could not be built; the whole show runs on the CPU this
+    /// epoch (warning; the message carries the wgpu / codegen error).
+    pub const GPU_BUILD: &str = "W01-GPU-BUILD";
+}
+
+/// When the CPU sees the GPU master frame.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Latency {
+    /// Live engine: never wait; the newest completed download is used (normally the previous
+    /// tick's frame).
+    #[default]
+    Pipelined,
+    /// Offline renders and tests: wait for this tick's download (frame-exact parity with the
+    /// CPU backend; blocks the calling thread).
+    Synchronous,
+}
+
+/// Why the GPU half of a show could not be built.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum GpuShowError {
+    /// The stage has no pixels (nothing to render on any backend).
+    #[error("the stage has no pixels")]
+    NoPixels,
+    /// The mixer needs a feature the GPU mixer does not run.
+    #[error("mixer: {0}")]
+    Mixer(String),
+    /// wgpu rejected a pipeline, resource or bind group.
+    #[error(transparent)]
+    Gpu(#[from] lux_render::gpu::GpuValidationError),
+    /// A graph instance's GPU runtime could not be built.
+    #[error("graph instance {instance}: {source}")]
+    Instance {
+        /// Instance index.
+        instance: usize,
+        /// Cause.
+        source: lux_render::gpu::executor::GpuBuildError,
+    },
+    /// The GPU mixer could not be built.
+    #[error(transparent)]
+    MixerGpu(#[from] lux_mixer::gpu::MixerGpuError),
+}
+
+/// Compile-side inputs of [`build`].
+#[derive(Debug)]
+pub struct GpuBuildCx<'a> {
+    /// Device.
+    pub ctx: &'a Arc<GpuContext>,
+    /// Pipeline cache shared across compiles (02 §6.14).
+    pub pipelines: &'a PipelineCache,
+    /// Capabilities of this compile (pipeline keys).
+    pub caps: &'a EngineCaps,
+    /// Per-pixel GPU kernel state carried across epochs, by state key (Control-owned pool;
+    /// handles are shared, never used by two epochs in the same tick).
+    pub states: &'a mut GpuStatePool,
+    /// Download latency policy.
+    pub latency: Latency,
+}
+
+/// Per-pixel kernel state buffers by key, kept across recompiles so stateful GPU kernels
+/// carry their state like the CPU `StateStore` does (02 §8.5).
+#[derive(Debug, Default)]
+pub struct GpuStatePool {
+    buffers: HashMap<StateKey, wgpu::Buffer>,
+    used: Vec<StateKey>,
+}
+
+impl GpuStatePool {
+    /// The buffer of `key` with `bytes` bytes (reused when the size matches, else fresh and
+    /// zeroed, like a fresh CPU `PixelBuf`).
+    fn get(&mut self, device: &wgpu::Device, key: StateKey, bytes: u64) -> wgpu::Buffer {
+        let size = bytes.max(4).next_multiple_of(4);
+        self.used.push(key);
+        match self.buffers.get(&key) {
+            Some(b) if b.size() == size => b.clone(),
+            _ => {
+                let b = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lux.state.pixel"),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                self.buffers.insert(key, b.clone());
+                b
+            }
+        }
+    }
+
+    /// Drops the buffers the last build did not use (call after each build).
+    fn retain_used(&mut self) {
+        let used = std::mem::take(&mut self.used);
+        self.buffers.retain(|k, _| used.contains(k));
+    }
+
+    /// Forgets every buffer (device change).
+    pub fn clear(&mut self) {
+        self.buffers.clear();
+        self.used.clear();
+    }
+
+    /// Number of carried state buffers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buffers.len()
+    }
+
+    /// True when no state is carried.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.buffers.is_empty()
+    }
+}
+
+/// How one graph instance runs on the GPU backend.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum GpuInstance {
+    /// Kernel bodies dispatched on the GPU; the CPU runtime does the control part.
+    Kernels(Box<GpuGraphRuntime>),
+    /// Evaluated by the CPU runtime; its output is uploaded into the exported frame.
+    Upload,
+}
+
+/// Counters of the GPU path (diagnostics, tests).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuTickStats {
+    /// Ticks recorded and submitted.
+    pub submitted: u64,
+    /// Master downloads consumed.
+    pub downloaded: u64,
+    /// Ticks that presented a held frame (no newer download yet, or the device is lost).
+    pub held: u64,
+    /// Ticks skipped because the device is lost.
+    pub lost: u64,
+}
+
+/// The GPU half of one epoch (see the module docs).
+#[derive(Debug)]
+pub struct GpuShow {
+    ctx: Arc<GpuContext>,
+    epoch: Epoch,
+    pixels: u32,
+    arena: TransientArena,
+    instances: Box<[GpuInstance]>,
+    mixer: MixerGpu,
+    ring: ReadbackRing,
+    scratch: Box<[u8]>,
+    master: Frame,
+    have_master: bool,
+    latency: Latency,
+    needed: Box<[bool]>,
+    stats: GpuTickStats,
+    /// Kept alive with the bind groups that reference them.
+    _columns: PixelColumns,
+    _masks: Box<[wgpu::Buffer]>,
+}
+
+/// Per-tick inputs of [`GpuShow::render`] (split borrows of the Render state).
+pub struct GpuTick<'a, 'f> {
+    /// Graph runtimes (index = instance).
+    pub runtimes: &'a mut [GraphRuntime],
+    /// Node state.
+    pub store: &'a mut StateStore,
+    /// The CPU mixer (control part only on this path).
+    pub mixer: &'a mut MixerRt,
+    /// Live slots.
+    pub slots: &'a [SlotState],
+    /// Frame context.
+    pub fx: &'a FrameCtx<'f>,
+    /// Mixer frame context (transport, dt).
+    pub mix: &'a MixCx,
+    /// Render pool (CPU-evaluated instances).
+    pub pool: &'a rayon::ThreadPool,
+}
+
+impl std::fmt::Debug for GpuTick<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuTick")
+            .field("runtimes", &self.runtimes.len())
+            .field("slots", &self.slots.len())
+            .field("mix", self.mix)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GpuShow {
+    /// The device.
+    #[must_use]
+    pub fn context(&self) -> &Arc<GpuContext> {
+        &self.ctx
+    }
+
+    /// Epoch this half was built for.
+    #[must_use]
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// How each instance runs.
+    #[must_use]
+    pub fn instances(&self) -> &[GpuInstance] {
+        &self.instances
+    }
+
+    /// Number of instances whose kernels run on the GPU.
+    #[must_use]
+    pub fn gpu_instances(&self) -> usize {
+        self.instances
+            .iter()
+            .filter(|i| matches!(i, GpuInstance::Kernels(_)))
+            .count()
+    }
+
+    /// Counters.
+    #[must_use]
+    pub fn stats(&self) -> GpuTickStats {
+        self.stats
+    }
+
+    /// Download latency policy.
+    #[must_use]
+    pub fn latency(&self) -> Latency {
+        self.latency
+    }
+
+    /// Changes the download latency policy (Control, before the swap is published).
+    pub fn set_latency(&mut self, latency: Latency) {
+        self.latency = latency;
+    }
+
+    /// The CPU copy of the newest downloaded master frame (transparent black before the
+    /// first download of the first GPU epoch).
+    #[must_use]
+    pub fn master(&self) -> FrameRef<'_> {
+        self.master.view()
+    }
+
+    /// Adopts the master frame of the previous epoch until this epoch's first download
+    /// completes, so a recompile never flashes black (Render, tick step 0; bounded copy, no
+    /// allocation).
+    pub fn inherit_master(&mut self, prev: &Self) {
+        if !prev.have_master || self.have_master {
+            return;
+        }
+        let src = prev.master.view();
+        let dst = self.master.view_mut();
+        let n = src.r.len().min(dst.r.len());
+        dst.r[..n].copy_from_slice(&src.r[..n]);
+        dst.g[..n].copy_from_slice(&src.g[..n]);
+        dst.b[..n].copy_from_slice(&src.b[..n]);
+        dst.w[..n].copy_from_slice(&src.w[..n]);
+        dst.a[..n].copy_from_slice(&src.a[..n]);
+        self.have_master = true;
+    }
+
+    /// One Render tick on the GPU (tick steps 4–6): control parts on the CPU, kernels, mixer
+    /// and epilogue recorded into one encoder, one submit, master download. Returns the
+    /// master frame the colour pass must use (the newest completed download, or the held
+    /// frame). RT-safe: no allocation in our code.
+    pub fn render(&mut self, t: GpuTick<'_, '_>) -> FrameRef<'_> {
+        if self.ctx.is_lost() {
+            // Hold the last good frame; Control recompiles for the CPU (01 §8.4).
+            self.stats.lost += 1;
+            self.stats.held += 1;
+            return self.master.view();
+        }
+        let GpuTick {
+            runtimes,
+            store,
+            mixer,
+            slots,
+            fx,
+            mix,
+            pool,
+        } = t;
+
+        // Mixer control step: which instances play this tick.
+        mixer.update(mix, slots);
+        self.needed.fill(false);
+        {
+            let masks = mixer.masks();
+            for s in 0..mixer.program().strips.len() {
+                let Ok(s) = u16::try_from(s) else { break };
+                if masks.active.get(s)
+                    && let Some(i) = mixer.playing_instance(s)
+                    && let Some(n) = self.needed.get_mut(i as usize)
+                {
+                    *n = true;
+                }
+            }
+        }
+
+        // Graph instances: control parts (and CPU instances) on the CPU.
+        let frame = FrameUniform {
+            t: fx.time.show_t as f32,
+            dt: fx.time.dt,
+            beat: fx.time.beat as f32,
+            frame_idx: fx.time.frame as u32,
+            ..FrameUniform::default()
+        };
+        let queue = &self.ctx.queue;
+        for (i, inst) in self.instances.iter_mut().enumerate() {
+            if !self.needed.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(rt) = runtimes.get_mut(i) else {
+                continue;
+            };
+            match inst {
+                GpuInstance::Kernels(g) => {
+                    rt.eval_controls(fx, store);
+                    stage_instance(g, rt);
+                    g.set_frame(frame);
+                }
+                GpuInstance::Upload => {
+                    if let Some(exported) = self.arena.exported.get(i) {
+                        match rt.eval(fx, store, pool) {
+                            Some(f) => exported.upload_view(queue, f),
+                            None => {
+                                // No output: transparent black (cleared in the encoder below).
+                                if let Some(n) = self.needed.get_mut(i) {
+                                    *n = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.mixer.prepare(queue, mixer, slots);
+
+        // One encoder: graphs, mixer + epilogue, master download (D7).
+        let mut enc = FrameEncoder::new(&self.ctx.device);
+        for (i, inst) in self.instances.iter_mut().enumerate() {
+            let needed = self.needed.get(i).copied().unwrap_or(false);
+            match inst {
+                GpuInstance::Kernels(g) if needed => g.record(&mut enc),
+                GpuInstance::Upload if needed => {}
+                _ => {
+                    if let Some(f) = self.arena.exported.get(i) {
+                        enc.clear_buffer(&f.rgbw);
+                        enc.clear_buffer(&f.alpha);
+                    }
+                }
+            }
+        }
+        self.mixer.record(&mut enc);
+        if let Some(out) = self.mixer.output() {
+            self.ring.issue_frame(&mut enc.encoder, out, self.epoch);
+        }
+        enc.submit(queue);
+        self.stats.submitted += 1;
+        if self.latency == Latency::Synchronous {
+            let device = &self.ctx.device;
+            driver(|| {
+                // A loss surfaces through the lost callback; the frame is then held.
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            });
+        }
+
+        // Newest completed download → CPU master (else hold).
+        if self.ring.try_consume(self.epoch, &mut self.scratch) {
+            unpack_frame(
+                &self.scratch,
+                self.pixels as usize,
+                &mut self.master.view_mut(),
+            );
+            self.have_master = true;
+            self.stats.downloaded += 1;
+        } else {
+            self.stats.held += 1;
+        }
+        self.master.view()
+    }
+}
+
+/// Copies the control results of the CPU runtime into the GPU runtime's staging (param block,
+/// derived values, control registers, per-kernel enable flags). Allocation-free.
+fn stage_instance(g: &mut GpuGraphRuntime, rt: &GraphRuntime) {
+    let block = rt.param_block();
+    let u = g.uniforms_mut();
+    let n = block.len().min(u.len());
+    u[..n].copy_from_slice(&block[..n]);
+    let derived = rt.derived();
+    let d = g.derived_mut();
+    let n = derived.len().min(d.len());
+    d[..n].copy_from_slice(&derived[..n]);
+    let controls = rt.controls();
+    let c = g.controls_mut();
+    let n = controls.len().min(c.len());
+    c[..n].copy_from_slice(&controls[..n]);
+    let kernels = g.kernels.len();
+    for k in 0..kernels {
+        let id = u16::try_from(k).unwrap_or(u16::MAX);
+        g.set_kernel_enabled(k as u32, rt.kernel_ok(id));
+    }
+}
+
+/// Why a program cannot run its pixel work on the GPU (`None`: it can).
+fn gpu_ineligible(program: &GraphProgram) -> Option<String> {
+    if program.output.is_none() {
+        return Some("the graph has no output".to_owned());
+    }
+    if !program.textures.is_empty() {
+        return Some("texture resources run on the CPU in M1d".to_owned());
+    }
+    for step in &program.steps {
+        let why = match step {
+            Step::Control { .. }
+            | Step::Kernel { .. }
+            | Step::FusedKernel { .. }
+            | Step::Fill { .. }
+            | Step::Rasterize { .. }
+            | Step::Clear { .. }
+            | Step::Sanitize { .. } => continue,
+            Step::Cpu { node, .. } => format!("CPU node #{node}"),
+            Step::Builtin { node, .. } => format!("built-in node #{node} (blend)"),
+            Step::FeedbackRead { .. } | Step::FeedbackWrite { .. } => "feedback".to_owned(),
+            _ => "a step kind without a GPU lowering".to_owned(),
+        };
+        return Some(format!("{why} runs on the CPU"));
+    }
+    None
+}
+
+/// The GPU plan, kernels and extra buffers of one eligible program.
+struct InstanceKernels {
+    plan: Arc<RenderPlan>,
+    kernels: Vec<KernelBinding>,
+    buffers: Vec<wgpu::Buffer>,
+    carried: Vec<(StateKey, GpuResource)>,
+}
+
+/// Emits, compiles and binds every kernel of `program` (Compiler thread; blocking). `Err`
+/// carries a human-readable reason (the instance then runs on the CPU).
+fn instance_kernels(
+    cx: &mut GpuBuildCx<'_>,
+    gpu_caps: &GpuCaps,
+    program: &GraphProgram,
+    pixels: u32,
+) -> Result<InstanceKernels, String> {
+    let device = &cx.ctx.device;
+    let pinned: Vec<u16> = program
+        .taps
+        .iter()
+        .filter_map(|t| match t.value {
+            ValueRef::Frame(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    let state_keys: Vec<StateKey> = program.state_entries().map(|(k, _)| k).collect();
+    let plan = RenderPlan::build(
+        &PlanInput {
+            steps: &program.steps,
+            frame_regs: program.frame_regs,
+            textures: &[],
+            output: program.output,
+            pinned: &pinned,
+            state_keys: &state_keys,
+        },
+        FusionPlan::default(),
+        lux_graph::caps::BackendKind::Gpu,
+    );
+    let emit = EmitCx {
+        caps: gpu_caps,
+        canvas: None,
+    };
+    let mut kernels = Vec::with_capacity(program.kernels.len());
+    let mut buffers: Vec<wgpu::Buffer> = Vec::new();
+    let mut carried: Vec<(StateKey, GpuResource)> = Vec::new();
+    for (ki, vm) in program.kernels.iter().enumerate() {
+        let io = plan
+            .kernel_io
+            .get(ki)
+            .ok_or_else(|| format!("kernel {ki} has no bindings in the plan"))?;
+        let wk = emit_program(vm, &[], &emit).map_err(|e| format!("kernel {ki}: {e}"))?;
+        let compiled = cx
+            .pipelines
+            .get_or_create(device, &wk, cx.caps)
+            .map_err(|e| format!("kernel {ki}: {e}"))?;
+        // References in `wk.io` order: frame inputs by ascending port, masks, state, output.
+        let mut refs: Vec<IoRef> = Vec::with_capacity(wk.io.len());
+        let mut frame_ports = vm
+            .varying
+            .iter()
+            .chain(vm.uniform.iter())
+            .filter(|i| {
+                matches!(
+                    i.op,
+                    lux_graph::ir::Op::FrameIn | lux_graph::ir::Op::FrameLoadAt
+                )
+            })
+            .map(|i| i.imm >> 8)
+            .collect::<Vec<u32>>();
+        frame_ports.sort_unstable();
+        frame_ports.dedup();
+        let mut ports = frame_ports.into_iter();
+        let mut masks = 0usize;
+        for b in &*wk.io {
+            refs.push(match b {
+                IoBinding::FrameIn => {
+                    let port = ports
+                        .next()
+                        .ok_or_else(|| format!("kernel {ki}: frame input list mismatch"))?;
+                    match io.args.get(port as usize) {
+                        Some(KernelArg::Frame(r)) => IoRef::Res(*r),
+                        _ => {
+                            return Err(format!(
+                                "kernel {ki}: frame input port {port} is not bound to a frame"
+                            ));
+                        }
+                    }
+                }
+                IoBinding::Mask => {
+                    let m = vm
+                        .masks
+                        .get(masks)
+                        .ok_or_else(|| format!("kernel {ki}: mask {masks} missing"))?;
+                    masks += 1;
+                    let buf = upload_floats(cx.ctx, "lux.kernel.mask", m);
+                    let idx = u16::try_from(buffers.len())
+                        .map_err(|_| "too many kernel masks".to_owned())?;
+                    buffers.push(buf);
+                    IoRef::Buffer(idx)
+                }
+                IoBinding::State => {
+                    let node = io
+                        .state_node
+                        .and_then(|n| program.nodes.get(usize::from(n)))
+                        .ok_or_else(|| format!("kernel {ki}: state without a state node"))?;
+                    let key = node
+                        .pixel_state
+                        .and_then(|s| state_keys.get(s as usize))
+                        .copied()
+                        .ok_or_else(|| format!("kernel {ki}: state node has no pixel state"))?;
+                    let bytes = u64::from(pixels) * u64::from(vm.state_elems) * 4;
+                    if !carried.iter().any(|(k, _)| *k == key) {
+                        let buf = cx.states.get(device, key, bytes);
+                        carried.push((key, GpuResource::Buffer(buf)));
+                    }
+                    IoRef::State { key, bytes }
+                }
+                IoBinding::FrameOut => match io.out {
+                    KernelOut::Frame(r) => IoRef::Res(r),
+                    _ => {
+                        return Err(format!(
+                            "kernel {ki}: texture output runs on the CPU in M1d"
+                        ));
+                    }
+                },
+                other => return Err(format!("kernel {ki}: binding {other:?} not supported")),
+            });
+        }
+        kernels.push(KernelBinding {
+            kernel: compiled,
+            io: wk.io.clone(),
+            refs: refs.into_boxed_slice(),
+        });
+    }
+    Ok(InstanceKernels {
+        plan: Arc::new(plan),
+        kernels,
+        buffers,
+        carried,
+    })
+}
+
+/// A read-only storage buffer holding `data` (compile side).
+fn upload_floats(ctx: &GpuContext, label: &str, data: &[f32]) -> wgpu::Buffer {
+    let bytes: &[u8] = bytemuck::cast_slice(data);
+    let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (bytes.len() as u64).max(4).next_multiple_of(4),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !bytes.is_empty() {
+        ctx.queue.write_buffer(&buf, 0, bytes);
+    }
+    buf
+}
+
+/// The four PixelTable columns of bind group 1 (02 §7.4 ABI), computed exactly as the Pixel VM
+/// derives its per-pixel attributes (`lux_render::vm`), so both backends see identical inputs:
+/// `px_pos` = (x, y, z, rand), `px_norm` = (normalised x, y, z, pixel u),
+/// `px_topo` = (prop, prop-local index, strand, strand index),
+/// `px_lens` = (prop len, prop u, strand len, strand u).
+#[must_use]
+pub fn pixel_columns(ctx: &GpuContext, table: &PixelTable) -> PixelColumns {
+    let n = table.len as usize;
+    let span = |k: usize| {
+        let ext = table.bounds.max[k] - table.bounds.min[k];
+        if ext > 1.0e-6 {
+            (table.bounds.min[k], 1.0 / ext)
+        } else {
+            (table.bounds.min[k], 0.0)
+        }
+    };
+    let spans = [span(0), span(1), span(2)];
+    let pos = |p: usize| table.pos.get(p).copied().unwrap_or([0.0; 4]);
+    let topo = |p: usize| table.topo.get(p).copied().unwrap_or([0; 4]);
+    let plen = |p: usize| table.emitters.get(topo(p)[0] as usize).map_or(1, |e| e.len);
+    let slen = |p: usize| table.strands.get(topo(p)[2] as usize).map_or(1, |s| s.len);
+    let unit = |i: u32, len: u32| i as f32 / len.saturating_sub(1).max(1) as f32;
+    let count = u32::try_from(n).unwrap_or(u32::MAX);
+    let mut px_pos: Vec<[f32; 4]> = Vec::with_capacity(n);
+    let mut px_norm: Vec<[f32; 4]> = Vec::with_capacity(n);
+    let mut px_topo: Vec<[u32; 4]> = Vec::with_capacity(n);
+    let mut px_lens: Vec<[f32; 4]> = Vec::with_capacity(n);
+    for p in 0..n {
+        let ps = pos(p);
+        let tp = topo(p);
+        let norm = |k: usize| {
+            let (min, inv) = spans[k];
+            if inv == 0.0 { 0.5 } else { (ps[k] - min) * inv }
+        };
+        let pidx = u32::try_from(p).unwrap_or(u32::MAX);
+        px_pos.push(ps);
+        px_norm.push([norm(0), norm(1), norm(2), unit(pidx, count)]);
+        px_topo.push(tp);
+        px_lens.push([
+            plen(p) as f32,
+            unit(tp[1], plen(p)),
+            slen(p) as f32,
+            unit(tp[3], slen(p)),
+        ]);
+    }
+    PixelColumns::from_columns(
+        &ctx.device,
+        &ctx.queue,
+        &[
+            bytemuck::cast_slice(&px_pos),
+            bytemuck::cast_slice(&px_norm),
+            bytemuck::cast_slice(&px_topo),
+            bytemuck::cast_slice(&px_lens),
+        ],
+    )
+}
+
+/// Builds the GPU half of `show` (Compiler thread; blocking). Instances that cannot run their
+/// pixel work on the GPU fall back to CPU evaluation plus upload, each reported in the
+/// returned info diagnostics.
+///
+/// # Errors
+/// [`GpuShowError`] when the show as a whole cannot use the GPU (no pixels, mixer features
+/// the GPU mixer lacks, or wgpu failures); the caller then runs the epoch on the CPU.
+pub fn build(
+    cx: &mut GpuBuildCx<'_>,
+    show: &CompiledShow,
+) -> Result<(GpuShow, Vec<Diagnostic>), GpuShowError> {
+    let pixels = u32::try_from(show.pixel_count()).unwrap_or(u32::MAX);
+    if pixels == 0 {
+        return Err(GpuShowError::NoPixels);
+    }
+    if show
+        .mixer
+        .ops
+        .iter()
+        .any(|op| matches!(op, MixOp::Inserts { .. }))
+    {
+        return Err(GpuShowError::Mixer(
+            "insert chains run on the CPU mixer in M1d (deviation V17)".to_owned(),
+        ));
+    }
+    let gpu_caps = cx.ctx.caps;
+    let system = cx.ctx.system_kernels()?;
+    let columns = pixel_columns(cx.ctx, &show.stage.rt.table);
+    let mut diags = Vec::new();
+
+    // Kernels per instance (CPU fallback per instance with a reason).
+    let mut per: Vec<Option<InstanceKernels>> = Vec::with_capacity(show.instances.len());
+    for inst in show.instances.iter() {
+        let Some(program) = show.graphs.get(inst.program as usize) else {
+            per.push(None);
+            continue;
+        };
+        let reason = match gpu_ineligible(program) {
+            Some(r) => Some(r),
+            None => match instance_kernels(cx, &gpu_caps, program, pixels) {
+                Ok(k) => {
+                    per.push(Some(k));
+                    None
+                }
+                Err(e) => Some(e),
+            },
+        };
+        if let Some(reason) = reason {
+            per.push(None);
+            diags.push(
+                Diagnostic::info(
+                    codes::GPU_FALLBACK,
+                    format!(
+                        "graph {} (track {}) runs on the CPU: {reason}",
+                        program.graph, inst.track
+                    ),
+                )
+                .with_target(format!("/graphs/{}", program.graph))
+                .with_epoch(show.epoch),
+            );
+        }
+    }
+    cx.states.retain_used();
+
+    let req = merge_requirements(per.iter().flatten().map(|k| &*k.plan.transient));
+    let n_inst = u32::try_from(show.instances.len()).unwrap_or(u32::MAX);
+    let arena = TransientArena::try_build(&cx.ctx.device, &req, n_inst, pixels)?;
+
+    let mut instances = Vec::with_capacity(per.len());
+    let mut masks = Vec::new();
+    for (i, (inst, k)) in show.instances.iter().zip(per).enumerate() {
+        let Some(k) = k else {
+            instances.push(GpuInstance::Upload);
+            continue;
+        };
+        let program = show.graphs.get(inst.program as usize).cloned();
+        let (uniform_floats, control_regs) = program
+            .as_ref()
+            .map_or((0, 0), |p| (p.params.defaults.len(), p.control_regs));
+        masks.extend(k.buffers.iter().cloned());
+        let rt = GpuGraphRuntime::build(
+            cx.ctx,
+            GpuGraphDesc {
+                program,
+                plan: k.plan,
+                kernels: k.kernels,
+                exported: u32::try_from(i).unwrap_or(u32::MAX),
+                pixels,
+                domain: None,
+                columns: &columns,
+                arena: &arena,
+                swap_pairs: &[],
+                inputs: &[],
+                buffers: k.buffers,
+                passes: Vec::new(),
+                carried: k.carried,
+                uniform_floats,
+                control_regs,
+                system: &system,
+                epoch: show.epoch,
+            },
+        )
+        .map_err(|source| GpuShowError::Instance {
+            instance: i,
+            source,
+        })?;
+        instances.push(GpuInstance::Kernels(Box::new(rt)));
+    }
+
+    let sources: Vec<Option<SourcePlanes>> = arena
+        .exported
+        .iter()
+        .map(|f| Some(SourcePlanes::from(f)))
+        .collect();
+    let mixer = MixerGpu::new(&cx.ctx.device, Arc::clone(&show.mixer), pixels, sources)?;
+    let bytes = u64::from(pixels) * lux_graph::wgsl::abi::FRAME_BYTES_PER_PIXEL;
+    let ring = ReadbackRing::new(&cx.ctx.device, bytes);
+    let n = instances.len();
+    Ok((
+        GpuShow {
+            ctx: Arc::clone(cx.ctx),
+            epoch: show.epoch,
+            pixels,
+            arena,
+            instances: instances.into_boxed_slice(),
+            mixer,
+            ring,
+            scratch: vec![0u8; usize::try_from(bytes).unwrap_or(0)].into_boxed_slice(),
+            master: Frame::new(pixels as usize),
+            have_master: false,
+            latency: cx.latency,
+            needed: vec![false; n].into_boxed_slice(),
+            stats: GpuTickStats::default(),
+            _columns: columns,
+            _masks: masks.into_boxed_slice(),
+        },
+        diags,
+    ))
+}

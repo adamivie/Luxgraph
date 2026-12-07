@@ -24,6 +24,7 @@
 pub mod compile;
 pub mod exec;
 pub mod gpu;
+pub use gpu::{MixerGpu, MixerGpuError, SourcePlanes};
 pub mod meters;
 pub mod program;
 pub mod routing;

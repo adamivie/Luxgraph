@@ -666,7 +666,6 @@ pub struct ScopeMask {
 }
 
 /// Strips whose bit is set in `bits` (helper for tests and readback).
-#[must_use]
 pub fn strips_in(bits: &StripBits, n: usize) -> impl Iterator<Item = u16> + '_ {
     (0..n.min(MAX_STRIPS))
         .filter_map(|i| u16::try_from(i).ok())

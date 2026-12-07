@@ -1,4 +1,4 @@
-# Running LuxGraph (M0 + M1a)
+# Running LuxGraph (M0 + M1a + M1d)
 
 This page covers how to build the workspace, run the `examples/first-light` demo, watch it with
 the `lux-recv` virtual receiver, and what every `lux-engine` flag does. For the crate map and
@@ -133,6 +133,7 @@ Global flag: `--log FILTER` (or `LUX_LOG`), a `tracing` filter such as
 | | `--play` | Start the transport playing (otherwise it is stopped at beat 0) |
 | | `--set PATH=VALUE` | Live value at boot, repeatable. VALUE is JSON (`0.5`, `true`, `[1,0,0]`, `"Add"`). Bare words are taken as strings. It goes to Render as `ControlEvent::SetSlot { source: Script }` |
 | | `--threads N` | Render pool workers (0 = available cores − 2, at least 1) |
+| | `--gpu off\|auto\|require` | Render backend (M1d, see §8). Default `auto` for `run`, `off` for `render-frames` |
 | `run` | `--arm` | Arm output. Disarmed, nothing is sent |
 | | `--export-layout FILE` | Write `layout_json` at start |
 | | `--duration SECS` | Stop by itself after SECS (graceful), for scripted runs |
@@ -158,6 +159,9 @@ Environment variables:
 * `LUX_LOG`: the log filter, same as `--log`.
 * `LUX_RT_ABORT=1`: abort on the first heap allocation inside an RT section. Use it to find RT
   violations during development.
+* `LUX_GPU=0`: never open a GPU adapter (same as `--gpu off`).
+* `LUX_GPU_BACKENDS`: restrict wgpu backends, e.g. `vulkan`, `metal`, `dx12`, `gl`.
+* `LUX_REQUIRE_GPU=1` (tests only): a GPU test without an adapter fails instead of skipping.
 
 ## 6. Threads (M0)
 
@@ -254,3 +258,33 @@ nodes, edges) recompile in the background and swap in at a frame boundary.
 
 Exit codes of `run`: 0 clean, 3 bind failure, 4 project locked, 5 project cannot be loaded,
 70 the engine kept failing after in-process restarts.
+
+## 8. GPU rendering (M1d)
+
+The CPU backend is the reference and is always available. With `--gpu auto` (the default for
+`run`) the engine opens a wgpu adapter at start; if none is found it logs
+`I01-GPU-FALLBACK` and renders on the CPU. `--gpu require` exits with an error instead.
+`--gpu off` (the default for `render-frames`, whose output must be bit-reproducible against
+the M0 goldens) never touches the GPU.
+
+On the GPU backend each clip instance is compiled to WGSL kernels; the control part of a graph
+(LFOs, envelopes, parameter math) still runs on the CPU every tick and is uploaded with the
+frame. Instances the GPU path cannot run (texture nodes, unsupported steps) fall back to the CPU
+per instance and are uploaded as frames (`W01-GPU-BUILD` info diagnostic). Mixer inserts force
+the whole show onto the CPU in M1d. Live output uses pipelined readback: the LED frame is one
+render tick behind the GPU submit, and Render never waits on the GPU. Offline rendering uses a
+synchronous readback.
+
+Device loss is one-way: Render holds the last good frame, Control recompiles the show for the
+CPU and the engine stays on the CPU until restart.
+
+Software Vulkan for development and CI on Linux:
+
+```sh
+sudo apt-get install -y mesa-vulkan-drivers libvulkan1   # lavapipe
+LUX_REQUIRE_GPU=1 cargo test -p lux-render --test gpu_alloc --test gpu_rt
+LUX_REQUIRE_GPU=1 cargo test -p lux-engine --test gpu_e2e
+```
+
+GPU tests print a loud `GPU TEST SKIPPED` banner and pass when no adapter exists (macOS and
+Windows CI); `LUX_REQUIRE_GPU=1` turns that into a failure.

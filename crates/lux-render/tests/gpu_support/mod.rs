@@ -246,6 +246,7 @@ impl Build<'_> {
                 arena: self.arena,
                 swap_pairs: &[],
                 inputs: &[],
+                buffers: Vec::new(),
                 passes: Vec::new(),
                 carried: Vec::new(),
                 uniform_floats: 16,

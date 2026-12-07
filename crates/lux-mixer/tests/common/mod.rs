@@ -1,7 +1,14 @@
 //! Shared harness of the mixer integration tests: build a document, compile it with explicit
 //! instance tables, run frames from fixed sources and effects.
 
-#![allow(dead_code, unreachable_pub, missing_docs)]
+#![allow(
+    dead_code,
+    unreachable_pub,
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic
+)]
 
 use std::collections::HashMap;
 use std::sync::Arc;

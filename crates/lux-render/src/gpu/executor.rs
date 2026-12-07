@@ -34,7 +34,9 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use lux_core::Epoch;
-use lux_graph::plan::{KernelId, Lifetime, PlanStep, PlannedResource, ResSlot, ResourceDesc};
+use lux_graph::plan::{
+    KernelId, KernelOut, Lifetime, PlanStep, PlannedResource, ResSlot, ResourceDesc,
+};
 use lux_graph::program::ValueRef;
 use lux_graph::state::StateKey;
 use lux_graph::wgsl::abi::{self, IoBinding};
@@ -220,6 +222,9 @@ pub enum IoRef {
         /// Size in bytes.
         bytes: u64,
     },
+    /// Read-only buffer `i` of [`GpuGraphDesc::buffers`] (compile-time data such as the
+    /// selection masks of a kernel, `IoBinding::Mask`).
+    Buffer(u16),
 }
 
 /// One fused kernel and what each entry of its `WgslKernel::io` list is bound to (in order).
@@ -267,6 +272,8 @@ pub struct GpuGraphDesc<'a> {
     pub swap_pairs: &'a [(ResSlot, ResSlot)],
     /// Effect-graph input frames by input index (`InputFrame`).
     pub inputs: &'a [&'a GpuFrame],
+    /// Extra read-only storage buffers referenced by [`IoRef::Buffer`] (kernel masks).
+    pub buffers: Vec<wgpu::Buffer>,
     /// Node passes by node slot.
     pub passes: Vec<(u32, Box<dyn GpuPass>)>,
     /// Persistent resources carried from the previous epoch, by state key.
@@ -321,6 +328,9 @@ pub enum GpuBuildError {
     /// An `InputFrame` step names an input that was not provided.
     #[error("effect input {0} is not provided")]
     MissingInput(u16),
+    /// A kernel binds an extra buffer that was not provided.
+    #[error("extra buffer {0} is not provided")]
+    MissingBuffer(u16),
     /// wgpu rejected a resource or bind group.
     #[error(transparent)]
     Gpu(#[from] GpuValidationError),
@@ -516,6 +526,16 @@ pub struct GpuGraphRuntime {
     params_buf: wgpu::Buffer,
     frame_buf: wgpu::Buffer,
     _domain_buf: wgpu::Buffer,
+    /// Derived uniforms (`@group(0) @binding(3)`), written by the CPU `prepare` step.
+    derived_buf: wgpu::Buffer,
+    derived: Box<[f32]>,
+    /// Per-kernel control inputs (`@group(0) @binding(4)`, one `vec4` per kernel port),
+    /// gathered from the control registers through `RenderPlan::kernel_io` at `ComposeParams`.
+    ctl_bufs: Box<[Option<wgpu::Buffer>]>,
+    ctl_stage: Box<[[f32; 4]]>,
+    /// Kernels disabled for this frame (a member faulted or its `prepare` failed): the output
+    /// is cleared instead of dispatched, as on the CPU.
+    disabled: Box<[bool]>,
     uniforms: Box<[f32]>,
     frame: FrameUniform,
     controls: Box<[[f32; 4]]>,
@@ -564,6 +584,7 @@ impl GpuGraphRuntime {
             arena,
             swap_pairs,
             inputs,
+            buffers,
             passes,
             carried,
             uniform_floats,
@@ -673,7 +694,37 @@ impl GpuGraphRuntime {
                 mapped_at_creation: false,
             })
         };
-        let params_buf = uniform("lux.uniform.params", params_bytes);
+        // Params binds as a uniform block (hand-written kernels) or as read-only storage
+        // (generated kernels, deviation V12): one buffer usable as both.
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lux.uniform.params"),
+            size: params_bytes.next_multiple_of(16),
+            usage: wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let storage_buf = |label, bytes: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.max(16).next_multiple_of(16),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let derived_floats = program.as_ref().map_or(0, |p| p.derived_len as usize);
+        let derived_buf = storage_buf("lux.uniform.derived", derived_floats as u64 * 4);
+        // One control block per kernel: a `vec4` per kernel input port (at least one).
+        let ctl_ports = |ki: usize| plan.kernel_io.get(ki).map_or(0, |io| io.args.len()).max(1);
+        let mut ctl_bufs = Vec::with_capacity(kernels.len());
+        for (ki, k) in kernels.iter().enumerate() {
+            let declared = k.kernel.reflection.groups[abi::GROUP_UNIFORMS as usize]
+                .iter()
+                .any(|b| b.binding == 4);
+            ctl_bufs
+                .push(declared.then(|| storage_buf("lux.uniform.ctl", ctl_ports(ki) as u64 * 16)));
+        }
+        let ctl_stage_len: usize = (0..kernels.len()).map(ctl_ports).sum();
         let frame_buf = uniform("lux.uniform.frame", frame_bytes);
         let identity: Vec<u32>;
         let domain_slice: &[u32] = match domain {
@@ -722,18 +773,31 @@ impl GpuGraphRuntime {
                 _ => [n_domain, 1],
             });
 
-            let g0_entries: Vec<wgpu::BindGroupEntry<'_>> = k.kernel.reflection.groups
-                [abi::GROUP_UNIFORMS as usize]
-                .iter()
-                .map(|b| wgpu::BindGroupEntry {
-                    binding: b.binding,
-                    resource: match b.binding {
-                        0 => params_buf.as_entire_binding(),
-                        1 => frame_buf.as_entire_binding(),
-                        _ => domain_buf.as_entire_binding(),
+            let mut g0_entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(5);
+            for b in &k.kernel.reflection.groups[abi::GROUP_UNIFORMS as usize] {
+                let resource = match b.binding {
+                    0 => params_buf.as_entire_binding(),
+                    1 => frame_buf.as_entire_binding(),
+                    2 => domain_buf.as_entire_binding(),
+                    3 => derived_buf.as_entire_binding(),
+                    _ => match ctl_bufs.get(ki).and_then(Option::as_ref) {
+                        Some(c) => c.as_entire_binding(),
+                        None => {
+                            return Err(GpuBuildError::Resource {
+                                slot: ResSlot::MAX,
+                                reason: format!(
+                                    "kernel {kid}: group 0 binding {} has no buffer",
+                                    b.binding
+                                ),
+                            });
+                        }
                     },
-                })
-                .collect();
+                };
+                g0_entries.push(wgpu::BindGroupEntry {
+                    binding: b.binding,
+                    resource,
+                });
+            }
             let mut g1_entries = Vec::new();
             for b in &k.kernel.reflection.groups[abi::GROUP_PIXELS as usize] {
                 let col = columns
@@ -756,7 +820,9 @@ impl GpuGraphRuntime {
                 entries: &g1_entries,
             });
             let g2 = |parity: usize| -> Result<wgpu::BindGroup, GpuBuildError> {
-                Self::io_bind_group(device, k, &resolver, &states, swap_pairs, parity, &sampler)
+                Self::io_bind_group(
+                    device, k, &resolver, &states, &buffers, swap_pairs, parity, &sampler,
+                )
             };
             let even = g2(0)?;
             let odd = g2(1)?;
@@ -774,6 +840,7 @@ impl GpuGraphRuntime {
                 | PlanStep::InputFrame { dst, .. } => dst == slot,
                 PlanStep::FeedbackWrite { src, .. } => src == Some(slot),
                 PlanStep::ReadbackIssue { src, .. } => src == slot,
+                PlanStep::Copy { src, dst } => src == slot || dst == slot,
                 _ => false,
             })
         };
@@ -908,6 +975,11 @@ impl GpuGraphRuntime {
             params_buf,
             frame_buf,
             _domain_buf: domain_buf,
+            derived_buf,
+            derived: vec![0.0; derived_floats].into_boxed_slice(),
+            disabled: vec![false; ctl_bufs.len()].into_boxed_slice(),
+            ctl_bufs: ctl_bufs.into_boxed_slice(),
+            ctl_stage: vec![[0.0; 4]; ctl_stage_len].into_boxed_slice(),
             uniforms,
             frame: FrameUniform {
                 n_domain,
@@ -937,6 +1009,7 @@ impl GpuGraphRuntime {
         k: &KernelBinding,
         resolver: &Resolver<'_>,
         states: &[(StateKey, GpuResource)],
+        buffers: &[wgpu::Buffer],
         swap_pairs: &[(ResSlot, ResSlot)],
         parity: usize,
         sampler: &wgpu::Sampler,
@@ -964,6 +1037,19 @@ impl GpuGraphRuntime {
                     };
                     (ResSlot::MAX, Resolved::Res(res))
                 }
+                IoRef::Buffer(i) => {
+                    let buf = buffers
+                        .get(usize::from(i))
+                        .ok_or(GpuBuildError::MissingBuffer(i))?;
+                    if !matches!(io, IoBinding::Mask | IoBinding::FieldIn) {
+                        return Err(GpuBuildError::Resource {
+                            slot: ResSlot::MAX,
+                            reason: format!("{io:?}: extra buffers bind only as masks/fields"),
+                        });
+                    }
+                    bound.push(Bound::Buffer(buf));
+                    continue;
+                }
             };
             let bad = |why: &str| GpuBuildError::Resource {
                 slot,
@@ -976,7 +1062,7 @@ impl GpuGraphRuntime {
                     Resolved::Res(GpuResource::Frame(f)),
                 ) => Bound::Frame(f),
                 (
-                    IoBinding::FieldIn | IoBinding::FieldOut | IoBinding::State,
+                    IoBinding::FieldIn | IoBinding::FieldOut | IoBinding::State | IoBinding::Mask,
                     Resolved::Res(GpuResource::Buffer(b)),
                 ) => Bound::Buffer(b),
                 (IoBinding::TextureIn, Resolved::Res(GpuResource::Texture(_, v))) => {
@@ -1047,9 +1133,56 @@ impl GpuGraphRuntime {
         &mut self.uniforms
     }
 
-    /// Control registers (`Fill` sources, `ReadbackConsume` destinations). RT-safe.
+    /// Control registers (`Fill` sources, `ReadbackConsume` destinations, kernel control
+    /// inputs). RT-safe.
     pub fn controls_mut(&mut self) -> &mut [[f32; 4]] {
         &mut self.controls
+    }
+
+    /// The staged derived uniforms (written by the CPU `prepare` of the kernel nodes),
+    /// uploaded at `ComposeParams`. RT-safe.
+    pub fn derived_mut(&mut self) -> &mut [f32] {
+        &mut self.derived
+    }
+
+    /// Enables or disables kernel `kernel` for the next [`GpuRecorder::record`]: a disabled
+    /// kernel's output is cleared instead of dispatched (the CPU runtime's behaviour when a
+    /// member is quarantined or its `prepare` fails). RT-safe.
+    pub fn set_kernel_enabled(&mut self, kernel: KernelId, enabled: bool) {
+        if let Some(d) = self.disabled.get_mut(kernel as usize) {
+            *d = !enabled;
+        }
+    }
+
+    /// Stages the control block of every kernel from the control registers (kernel input
+    /// port `p` reads `RenderPlan::kernel_io[k].args[p]`, grey inputs broadcast `.x`).
+    fn stage_kernel_controls(&mut self) {
+        let mut at = 0usize;
+        for io in &self.plan.kernel_io {
+            let ports = io.args.len().max(1);
+            let Some(block) = self.ctl_stage.get_mut(at..at + ports) else {
+                break;
+            };
+            for (dst, arg) in block.iter_mut().zip(
+                io.args
+                    .iter()
+                    .chain(std::iter::repeat(&lux_graph::plan::KernelArg::None)),
+            ) {
+                *dst = match *arg {
+                    lux_graph::plan::KernelArg::Control(c) => self
+                        .controls
+                        .get(usize::from(c))
+                        .copied()
+                        .unwrap_or([0.0; 4]),
+                    lux_graph::plan::KernelArg::ControlGray(c) => {
+                        let g = self.controls.get(usize::from(c)).map_or(0.0, |v| v[0]);
+                        [g, g, g, 0.0]
+                    }
+                    _ => [0.0; 4],
+                };
+            }
+            at += ports;
+        }
     }
 
     /// Control register `c`.
@@ -1199,13 +1332,34 @@ impl GpuRecorder for GpuGraphRuntime {
                     }
                 }
                 PlanStep::ComposeParams => {
+                    self.stage_kernel_controls();
                     let params: &[u8] = bytemuck::cast_slice(&self.uniforms);
                     let frame: &[u8] = bytemuck::bytes_of(&self.frame);
+                    let derived: &[u8] = bytemuck::cast_slice(&self.derived);
                     let p = (params.len() as u64).min(self.params_buf.size()) as usize;
+                    let d = (derived.len() as u64).min(self.derived_buf.size()) as usize;
                     driver(|| {
                         self.queue.write_buffer(&self.params_buf, 0, &params[..p]);
                         self.queue.write_buffer(&self.frame_buf, 0, frame);
+                        if d > 0 {
+                            self.queue.write_buffer(&self.derived_buf, 0, &derived[..d]);
+                        }
                     });
+                    let mut at = 0usize;
+                    for (ki, buf) in self.ctl_bufs.iter().enumerate() {
+                        let ports = self
+                            .plan
+                            .kernel_io
+                            .get(ki)
+                            .map_or(0, |io| io.args.len())
+                            .max(1);
+                        if let (Some(buf), Some(block)) = (buf, self.ctl_stage.get(at..at + ports))
+                        {
+                            let bytes: &[u8] = bytemuck::cast_slice(block);
+                            driver(|| self.queue.write_buffer(buf, 0, bytes));
+                        }
+                        at += ports;
+                    }
                 }
                 PlanStep::Upload { src, dst } => self.upload(src, dst),
                 PlanStep::Fill { src, dst } => self.fill(src, dst),
@@ -1216,6 +1370,21 @@ impl GpuRecorder for GpuGraphRuntime {
                 }
                 PlanStep::GpuKernel { kernel } => {
                     let k = kernel as usize;
+                    if self.disabled.get(k).copied().unwrap_or(false) {
+                        if let Some(KernelOut::Frame(out) | KernelOut::Texture(out)) =
+                            plan.kernel_io.get(k).map(|io| io.out)
+                        {
+                            match self.target(out) {
+                                Target::Frame { rgbw, alpha, .. } => {
+                                    enc.clear_buffer(rgbw);
+                                    enc.clear_buffer(alpha);
+                                }
+                                Target::Buffer(b) => enc.clear_buffer(b),
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
                     if let (Some(kern), Some(bg), Some(inv)) = (
                         self.kernels.get(k),
                         self.bind_groups.get(k),
@@ -1237,6 +1406,9 @@ impl GpuRecorder for GpuGraphRuntime {
                     }),
                     Target::None => {}
                 },
+                PlanStep::Copy { src, dst } => {
+                    copy_frame(enc, self.target(src), self.target(dst));
+                }
                 PlanStep::FeedbackRead { fb, dst } => {
                     if let Some(store) = self.feedback_stores.get(usize::from(fb)) {
                         copy_frame(enc, store, self.target(dst));

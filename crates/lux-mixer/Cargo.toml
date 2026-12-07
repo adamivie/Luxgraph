@@ -16,6 +16,7 @@ lux-render.workspace = true
 lux-stage.workspace = true
 thiserror.workspace = true
 imbl.workspace = true
+wgpu.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

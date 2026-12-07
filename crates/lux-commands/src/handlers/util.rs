@@ -42,8 +42,26 @@ pub(crate) fn id_occurrences(doc: &Document, id: AnyId) -> usize {
             .map(|(tid, t)| {
                 usize::from(tid.to_u128() == u)
                     + usize::from(t.fixed_clip.as_ref().is_some_and(|c| c.clip.to_u128() == u))
+                    + count(
+                        &mut t
+                            .clip_slots
+                            .iter()
+                            .filter_map(|s| s.clip.as_ref())
+                            .map(|c| c.clip.to_u128()),
+                    )
+                    + count(&mut t.inserts.iter().map(|i| i.id.to_u128()))
             })
             .sum::<usize>()
+        + doc
+            .mixer
+            .buses
+            .iter()
+            .map(|(bid, b)| {
+                usize::from(bid.to_u128() == u)
+                    + count(&mut b.inserts.iter().map(|i| i.id.to_u128()))
+            })
+            .sum::<usize>()
+        + count(&mut doc.mixer.master.inserts.iter().map(|i| i.id.to_u128()))
         + count(&mut doc.assets.keys().map(|k| k.to_u128()))
 }
 

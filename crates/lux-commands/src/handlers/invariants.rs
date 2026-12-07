@@ -107,7 +107,11 @@ impl Scope {
                 s.mixer = match key(1) {
                     None => true,
                     Some("track_order") => true,
-                    Some("tracks") => len <= 3 || key(3) == Some("fixed_clip"),
+                    Some("tracks") => {
+                        len <= 3 || matches!(key(3), Some("fixed_clip" | "kind" | "sends"))
+                    }
+                    Some("buses") => true,
+                    Some("master") => len <= 2 || key(2) == Some("bus_order"),
                     _ => false,
                 };
             }
@@ -249,6 +253,46 @@ pub(crate) fn violations(doc: &Document, scope: &Scope) -> BTreeSet<String> {
                 && !doc.graphs.contains_key(&fc.graph)
             {
                 out.insert(format!("track {tid} plays missing graph {}", fc.graph));
+            }
+            // 05 M1: every track is listed once, at the top level or in one group.
+            for c in t.children().into_iter().flatten() {
+                if !m.tracks.contains_key(c) {
+                    out.insert(format!("group {tid} lists missing track {c}"));
+                }
+                if !seen.insert(*c) {
+                    out.insert(format!("track {c} is listed twice in the track tree"));
+                }
+            }
+            for b in t.sends.keys() {
+                if !m.buses.contains_key(b) {
+                    out.insert(format!("track {tid} sends to missing bus {b}"));
+                }
+            }
+        }
+        let mut seen_bus = HashSet::new();
+        for (pos, b) in m.master.bus_order.iter().enumerate() {
+            if !m.buses.contains_key(b) {
+                out.insert(format!("bus_order names missing bus {b}"));
+            }
+            if !seen_bus.insert(*b) {
+                out.insert(format!("bus_order lists bus {b} twice"));
+            }
+            // 05 M6: buses send only forward.
+            for to in m.buses.get(b).into_iter().flat_map(|x| x.sends.keys()) {
+                let later = m
+                    .master
+                    .bus_order
+                    .iter()
+                    .position(|x| x == to)
+                    .is_some_and(|q| q > pos);
+                if !later {
+                    out.insert(format!("bus {b} sends to {to}, which is not after it"));
+                }
+            }
+        }
+        for (bid, bus) in &m.buses {
+            if bus.id != *bid {
+                out.insert(format!("bus {bid} carries id {}", bus.id));
             }
         }
     }

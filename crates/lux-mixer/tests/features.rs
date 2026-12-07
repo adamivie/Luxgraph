@@ -2,6 +2,8 @@
 //! inserts, sends, scope, meters, clip launch/quantize, flash, fade to black and the 09 Part D
 //! no-limiter guarantee.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use std::sync::Arc;
@@ -73,10 +75,20 @@ fn opacity_scales_alpha_intensity_does_not() {
     let mut src = Sources::default();
     src.set(h.lookup.clip_instance(tid(1), 0), &[px]);
     h.track(1, "mixer/opacity", 0.5);
-    assert_px(h.run(&mut src)[0], [0.4, 0.2, 0.1, 0.05, 0.5], 1e-6, "opacity");
+    assert_px(
+        h.run(&mut src)[0],
+        [0.4, 0.2, 0.1, 0.05, 0.5],
+        1e-6,
+        "opacity",
+    );
     h.track(1, "mixer/opacity", 1.0);
     h.track(1, "mixer/intensity", 0.5);
-    assert_px(h.run(&mut src)[0], [0.4, 0.2, 0.1, 0.05, 1.0], 1e-6, "intensity");
+    assert_px(
+        h.run(&mut src)[0],
+        [0.4, 0.2, 0.1, 0.05, 1.0],
+        1e-6,
+        "intensity",
+    );
 }
 
 #[test]
@@ -152,13 +164,29 @@ fn groups_nest_and_mute_their_subtree() {
     let d = doc_of(vec![content(1), b, g2, group(10, &[1, 20])], &[10]);
     let mut h = Harness::new(&d, 1);
     let mut src = Sources::default();
-    src.set(h.lookup.clip_instance(tid(1), 0), &[[0.2, 0.0, 0.0, 0.0, 1.0]]);
-    src.set(h.lookup.clip_instance(tid(2), 0), &[[0.0, 0.4, 0.0, 0.0, 1.0]]);
+    src.set(
+        h.lookup.clip_instance(tid(1), 0),
+        &[[0.2, 0.0, 0.0, 0.0, 1.0]],
+    );
+    src.set(
+        h.lookup.clip_instance(tid(2), 0),
+        &[[0.0, 0.4, 0.0, 0.0, 1.0]],
+    );
     // G2 frame = B; composited Normal at 0.5 over A: g = 0.4·0.5, r = 0.2·0.5.
-    assert_px(h.run(&mut src)[0], [0.1, 0.2, 0.0, 0.0, 1.0], 1e-6, "nested");
+    assert_px(
+        h.run(&mut src)[0],
+        [0.1, 0.2, 0.0, 0.0, 1.0],
+        1e-6,
+        "nested",
+    );
     h.track(20, "mixer/mute", 1.0);
     src.evaluated.clear();
-    assert_px(h.run(&mut src)[0], [0.2, 0.0, 0.0, 0.0, 1.0], 1e-6, "G2 muted");
+    assert_px(
+        h.run(&mut src)[0],
+        [0.2, 0.0, 0.0, 0.0, 1.0],
+        1e-6,
+        "G2 muted",
+    );
     assert!(
         !src.evaluated.contains(&h.lookup.clip_instance(tid(2), 0)),
         "a muted group's children are not evaluated"
@@ -190,37 +218,69 @@ fn inserts_bypass_and_dry_wet() {
     src.set(h.lookup.clip_instance(tid(1), 0), &[OPAQUE_RED]);
     src.effects.insert(fx, halve);
     assert_px(h.run(&mut src)[0], [0.5, 0.0, 0.0, 0.0, 1.0], 1e-6, "wet");
-    let mix = format!("/tracks/{}/inserts/{}/mix", tid(1), InsertId::from_u128(0x1_0001));
+    let mix = format!(
+        "/tracks/{}/inserts/{}/mix",
+        tid(1),
+        InsertId::from_u128(0x1_0001)
+    );
     h.set(&mix, 0.5);
-    assert_px(h.run(&mut src)[0], [0.75, 0.0, 0.0, 0.0, 1.0], 1e-6, "dry/wet");
-    let bypass = format!("/tracks/{}/inserts/{}/bypass", tid(1), InsertId::from_u128(0x1_0001));
+    assert_px(
+        h.run(&mut src)[0],
+        [0.75, 0.0, 0.0, 0.0, 1.0],
+        1e-6,
+        "dry/wet",
+    );
+    let bypass = format!(
+        "/tracks/{}/inserts/{}/bypass",
+        tid(1),
+        InsertId::from_u128(0x1_0001)
+    );
     h.set(&bypass, 1.0);
     src.inserts_run.clear();
     assert_px(h.run(&mut src)[0], OPAQUE_RED, 0.0, "bypassed");
-    assert!(src.inserts_run.is_empty(), "a bypassed insert is not evaluated");
+    assert!(
+        src.inserts_run.is_empty(),
+        "a bypassed insert is not evaluated"
+    );
 }
 
 #[test]
 fn bus_and_master_inserts_run_in_order() {
     let mut d = doc_of(vec![content(1)], &[1]);
     let x = add_bus(&mut d, 1);
-    d.buses.get_mut(&x).expect("bus").inserts.push_back(insert(2, 1.0));
+    d.buses
+        .get_mut(&x)
+        .expect("bus")
+        .inserts
+        .push_back(insert(2, 1.0));
     d.master.inserts.push_back(insert(3, 1.0));
     d.buses.get_mut(&x).expect("bus").mixer.blend = BlendMode::Normal;
-    d.tracks
-        .get_mut(&tid(1))
-        .expect("track")
-        .sends
-        .insert(x, Send { amount: 1.0, tap: SendTap::Post, enabled: true });
+    d.tracks.get_mut(&tid(1)).expect("track").sends.insert(
+        x,
+        Send {
+            amount: 1.0,
+            tap: SendTap::Post,
+            enabled: true,
+        },
+    );
     let mut h = Harness::new(&d, 1);
     assert!(h.diagnostics.is_empty(), "{:?}", h.diagnostics);
     let mut src = Sources::default();
-    src.set(h.lookup.clip_instance(tid(1), 0), &[[0.4, 0.0, 0.0, 0.0, 1.0]]);
+    src.set(
+        h.lookup.clip_instance(tid(1), 0),
+        &[[0.4, 0.0, 0.0, 0.0, 1.0]],
+    );
     for n in [2, 3] {
-        src.effects.insert(h.lookup.inserts[&InsertId::from_u128(0x1_0000 + n)], halve);
+        src.effects
+            .insert(h.lookup.inserts[&InsertId::from_u128(0x1_0000 + n)], halve);
     }
     // Track 0.4, bus (0.4 halved = 0.2) Normal over it → 0.2; master halves → 0.1.
-    assert_px(h.run(&mut src)[0], [0.1, 0.0, 0.0, 0.0, 1.0], 1e-6, "bus + master inserts");
+    assert_px(
+        h.run(&mut src)[0],
+        [0.1, 0.0, 0.0, 0.0, 1.0],
+        1e-6,
+        "bus + master inserts",
+    );
 }
 
 #[test]
@@ -232,12 +292,22 @@ fn pre_and_post_sends() {
         let mut a = content(1);
         a.mixer.opacity = 0.5;
         a.mixer.blend = BlendMode::Add;
-        a.sends.insert(x, Send { amount: 1.0, tap, enabled: true });
+        a.sends.insert(
+            x,
+            Send {
+                amount: 1.0,
+                tap,
+                enabled: true,
+            },
+        );
         d.tracks.insert(a.id, a);
         d.track_order.push_back(tid(1));
         let mut h = Harness::new(&d, 1);
         let mut src = Sources::default();
-        src.set(h.lookup.clip_instance(tid(1), 0), &[[0.8, 0.0, 0.0, 0.0, 1.0]]);
+        src.set(
+            h.lookup.clip_instance(tid(1), 0),
+            &[[0.8, 0.0, 0.0, 0.0, 1.0]],
+        );
         let got = h.run(&mut src)[0];
         assert!((got[0] - (0.4 + want_bus)).abs() < 1e-6, "{tap:?}: {got:?}");
         // The send amount is live.
@@ -261,14 +331,27 @@ fn bus_input_modes_accumulate() {
             let mut t = content(n);
             t.mixer.mute = false;
             t.mixer.opacity = 0.0; // only the pre send reaches the output
-            t.sends.insert(x, Send { amount: 1.0, tap: SendTap::Pre, enabled: true });
+            t.sends.insert(
+                x,
+                Send {
+                    amount: 1.0,
+                    tap: SendTap::Pre,
+                    enabled: true,
+                },
+            );
             d.tracks.insert(t.id, t);
             d.track_order.push_back(tid(n));
         }
         let mut h = Harness::new(&d, 1);
         let mut src = Sources::default();
-        src.set(h.lookup.clip_instance(tid(1), 0), &[[0.3, 0.0, 0.0, 0.0, 1.0]]);
-        src.set(h.lookup.clip_instance(tid(2), 0), &[[0.6, 0.0, 0.0, 0.0, 1.0]]);
+        src.set(
+            h.lookup.clip_instance(tid(1), 0),
+            &[[0.3, 0.0, 0.0, 0.0, 1.0]],
+        );
+        src.set(
+            h.lookup.clip_instance(tid(2), 0),
+            &[[0.6, 0.0, 0.0, 0.0, 1.0]],
+        );
         let got = h.run(&mut src)[0];
         assert!((got[0] - want).abs() < 1e-6, "{mode:?}: {got:?}");
     }
@@ -312,12 +395,16 @@ fn scope_masks_premultiplied_pixels() {
         let mut h = Harness::with_scopes(&d, 3, Some(&weights));
         assert!(h.diagnostics.is_empty(), "{:?}", h.diagnostics);
         let mut src = Sources::default();
-        src.set(h.lookup.clip_instance(tid(1), 0), &[[0.8, 0.0, 0.0, 0.0, 1.0]; 3]);
+        src.set(
+            h.lookup.clip_instance(tid(1), 0),
+            &[[0.8, 0.0, 0.0, 0.0, 1.0]; 3],
+        );
         // The insert turns α into red and makes the pixel opaque: masked before it, the
         // insert sees the mask but restores α; masked after it, α is masked too.
-        src.effects.insert(h.lookup.inserts[&InsertId::from_u128(0x1_0001)], |p| {
-            [p[4], 0.0, 0.0, 0.0, 1.0]
-        });
+        src.effects
+            .insert(h.lookup.inserts[&InsertId::from_u128(0x1_0001)], |p| {
+                [p[4], 0.0, 0.0, 0.0, 1.0]
+            });
         let out = h.run(&mut src);
         let r: Vec<f32> = out.iter().map(|p| p[0]).collect();
         let a: Vec<f32> = out.iter().map(|p| p[4]).collect();
@@ -356,10 +443,18 @@ fn meters_follow_gain_and_master() {
     let reference = StripMeter::measure(frame(&px).view()).scaled(0.4);
     let m = h.rt.meters();
     let close = |a: f32, b: f32| (a - b).abs() <= 1e-5 * (1.0 + b.abs());
-    assert!(close(m.strips[strip].mean, reference.mean), "{:?} vs {reference:?}", m.strips[strip]);
+    assert!(
+        close(m.strips[strip].mean, reference.mean),
+        "{:?} vs {reference:?}",
+        m.strips[strip]
+    );
     assert!(close(m.strips[strip].peak, reference.peak));
     let post = StripMeter::measure(frame(&out).view());
-    assert!(close(m.master_post.mean, post.mean), "{:?} vs {post:?}", m.master_post);
+    assert!(
+        close(m.master_post.mean, post.mean),
+        "{:?} vs {post:?}",
+        m.master_post
+    );
     assert!(close(m.master_post.mean, m.master_pre.mean * 0.25));
 }
 
@@ -385,7 +480,10 @@ fn launch_doc(quantize: Option<Quantize>) -> MixerDoc {
 fn launch_sources(h: &Harness) -> Sources {
     let mut src = Sources::default();
     src.set(h.lookup.clip_instance(tid(1), 0), &[OPAQUE_RED]);
-    src.set(h.lookup.clip_instance(tid(1), 1), &[[0.0, 1.0, 0.0, 0.0, 1.0]]);
+    src.set(
+        h.lookup.clip_instance(tid(1), 1),
+        &[[0.0, 1.0, 0.0, 0.0, 1.0]],
+    );
     src
 }
 
@@ -399,7 +497,10 @@ fn clip_launch_and_stop_are_immediate_without_quantize() {
     src.evaluated.clear();
     h.track(1, "session/slot", 0.0);
     assert_eq!(h.run(&mut src), vec![[0.0; 5]], "stopped");
-    assert!(src.evaluated.is_empty(), "a stopped track evaluates nothing");
+    assert!(
+        src.evaluated.is_empty(),
+        "a stopped track evaluates nothing"
+    );
     h.track(1, "session/slot", 1.0);
     assert_px(h.run(&mut src)[0], OPAQUE_RED, 0.0, "relaunch");
     // An empty slot with a stop button stops; out-of-range requests are ignored.
@@ -429,11 +530,26 @@ fn clip_launch_waits_for_the_grid() {
     let mut src = launch_sources(&h);
     assert_px(h.run_with(&at(0.2), &mut src)[0], OPAQUE_RED, 0.0, "start");
     h.track(1, "session/slot", 2.0);
-    assert_px(h.run_with(&at(0.5), &mut src)[0], OPAQUE_RED, 0.0, "pending");
+    assert_px(
+        h.run_with(&at(0.5), &mut src)[0],
+        OPAQUE_RED,
+        0.0,
+        "pending",
+    );
     let strip = h.rt.program().strip_of_track(tid(1)).expect("strip");
     assert_eq!(h.rt.play_state(strip).pending.map(|p| p.0), Some(2));
-    assert_px(h.run_with(&at(0.99), &mut src)[0], OPAQUE_RED, 0.0, "still pending");
-    assert_px(h.run_with(&at(1.0), &mut src)[0], [0.0, 1.0, 0.0, 0.0, 1.0], 0.0, "on the beat");
+    assert_px(
+        h.run_with(&at(0.99), &mut src)[0],
+        OPAQUE_RED,
+        0.0,
+        "still pending",
+    );
+    assert_px(
+        h.run_with(&at(1.0), &mut src)[0],
+        [0.0, 1.0, 0.0, 0.0, 1.0],
+        0.0,
+        "on the beat",
+    );
 
     // Bars(1) in 4/4: requested at beat 1.5 → lands on beat 4.
     let mut h = Harness::new(&launch_doc(Some(Quantize::Bars(1))), 1);
@@ -441,9 +557,19 @@ fn clip_launch_waits_for_the_grid() {
     let _ = h.run_with(&at(1.0), &mut src);
     h.track(1, "session/slot", 2.0);
     for beat in [1.5, 2.0, 3.99] {
-        assert_px(h.run_with(&at(beat), &mut src)[0], OPAQUE_RED, 0.0, &format!("{beat}"));
+        assert_px(
+            h.run_with(&at(beat), &mut src)[0],
+            OPAQUE_RED,
+            0.0,
+            &format!("{beat}"),
+        );
     }
-    assert_px(h.run_with(&at(4.0), &mut src)[0], [0.0, 1.0, 0.0, 0.0, 1.0], 0.0, "bar line");
+    assert_px(
+        h.run_with(&at(4.0), &mut src)[0],
+        [0.0, 1.0, 0.0, 0.0, 1.0],
+        0.0,
+        "bar line",
+    );
 }
 
 #[test]
@@ -454,8 +580,18 @@ fn session_quantize_is_the_track_default() {
     let mut src = launch_sources(&h);
     let _ = h.run_with(&at(0.1), &mut src);
     h.track(1, "session/slot", 2.0);
-    assert_px(h.run_with(&at(1.0), &mut src)[0], OPAQUE_RED, 0.0, "half grid: not yet");
-    assert_px(h.run_with(&at(2.0), &mut src)[0], [0.0, 1.0, 0.0, 0.0, 1.0], 0.0, "beat 2");
+    assert_px(
+        h.run_with(&at(1.0), &mut src)[0],
+        OPAQUE_RED,
+        0.0,
+        "half grid: not yet",
+    );
+    assert_px(
+        h.run_with(&at(2.0), &mut src)[0],
+        [0.0, 1.0, 0.0, 0.0, 1.0],
+        0.0,
+        "beat 2",
+    );
 }
 
 #[test]
@@ -465,15 +601,28 @@ fn track_and_master_flash() {
     d.master.flash.master_level = 0.5;
     let mut h = Harness::new(&d, 1);
     let mut src = Sources::default();
-    src.set(h.lookup.clip_instance(tid(1), 0), &[[0.5, 0.0, 0.0, 0.0, 1.0]]);
+    src.set(
+        h.lookup.clip_instance(tid(1), 0),
+        &[[0.5, 0.0, 0.0, 0.0, 1.0]],
+    );
     h.track(1, "mixer/opacity", 0.0);
     h.track(1, "flash", 1.0);
-    assert_px(h.run(&mut src)[0], [0.5, 0.0, 0.0, 0.0, 1.0], 0.0, "track flash: full on");
+    assert_px(
+        h.run(&mut src)[0],
+        [0.5, 0.0, 0.0, 0.0, 1.0],
+        0.0,
+        "track flash: full on",
+    );
     h.track(1, "flash", 0.0);
     h.set("/master/flash", 1.0);
     h.set("/master/intensity", 0.0);
     // Flash is after the grand master (a blackout does not hide a flash).
-    assert_px(h.run(&mut src)[0], [0.0, 0.0, 0.5, 0.0, 0.5], 1e-6, "master flash");
+    assert_px(
+        h.run(&mut src)[0],
+        [0.0, 0.0, 0.5, 0.0, 0.5],
+        1e-6,
+        "master flash",
+    );
 }
 
 #[test]
@@ -482,7 +631,10 @@ fn fade_to_black_ramps_with_frame_time() {
     d.master.fade_to_black.time_s = 1.0;
     let mut h = Harness::new(&d, 1);
     let mut src = Sources::default();
-    src.set(h.lookup.clip_instance(tid(1), 0), &[[1.0, 0.0, 0.0, 0.0, 1.0]]);
+    src.set(
+        h.lookup.clip_instance(tid(1), 0),
+        &[[1.0, 0.0, 0.0, 0.0, 1.0]],
+    );
     let cx = MixCx {
         dt_s: Some(0.25),
         transport: None,
@@ -521,9 +673,15 @@ fn no_limiter_full_rig_strobe_passes_unchanged() {
         h.track(1, "mixer/opacity", if on { 1.0 } else { 0.0 });
         let out = h.run_with(&cx, &mut src);
         let want = if on { [1.0; 5] } else { [0.0; 5] };
-        assert!(out.iter().all(|p| *p == want), "frame {frame}: {:?}", out[0]);
+        assert!(
+            out.iter().all(|p| *p == want),
+            "frame {frame}: {:?}",
+            out[0]
+        );
     }
-    assert!(lux_mixer::MASTER_EPILOGUE
-        .iter()
-        .all(|s| !format!("{s:?}").to_lowercase().contains("limit")));
+    assert!(
+        lux_mixer::MASTER_EPILOGUE
+            .iter()
+            .all(|s| !format!("{s:?}").to_lowercase().contains("limit"))
+    );
 }

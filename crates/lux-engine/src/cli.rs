@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::engine::GpuMode;
+
 /// `lux-engine` command line.
 #[derive(Debug, Parser)]
 #[command(name = "lux-engine", version, about = "LuxGraph lighting engine")]
@@ -225,6 +227,12 @@ pub struct CommonArgs {
     /// Render pool worker threads (0 = available parallelism − 2, at least 1).
     #[arg(long, default_value_t = 0)]
     pub threads: usize,
+    /// Render backend: `auto` (GPU when an adapter initialises, else CPU), `off` (CPU only)
+    /// or `require` (fail without a GPU). Default: `auto` for `run`, `off` for
+    /// `render-frames` (the CPU backend is the bit-exact reference). `LUX_GPU=0` disables the
+    /// GPU; `LUX_GPU_BACKENDS` (e.g. `vulkan,gl`) restricts the wgpu backends.
+    #[arg(long, value_enum)]
+    pub gpu: Option<GpuMode>,
 }
 
 /// `run` options.

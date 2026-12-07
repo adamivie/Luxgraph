@@ -3,6 +3,8 @@
 //! live gains) run through compile + `MixerRt`, compared with a direct interpreter of the
 //! document built on the scalar blend reference `lux_render::blend::blend_pixel`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -53,7 +55,10 @@ fn strip_spec() -> impl Strategy<Value = StripSpec> {
 }
 
 fn pixel_spec() -> impl Strategy<Value = Px> {
-    (prop::array::uniform4(0.0f32..=2.0), prop_oneof![Just(1.0f32), Just(0.0), 0.0f32..=1.0])
+    (
+        prop::array::uniform4(0.0f32..=2.0),
+        prop_oneof![Just(1.0f32), Just(0.0), 0.0f32..=1.0],
+    )
         .prop_map(|(c, a)| [c[0] * a, c[1] * a, c[2] * a, c[3] * a, a])
 }
 
@@ -141,7 +146,13 @@ fn build(nodes: &[NodeSpec], buses: &[BusSpec], gm: f32) -> Built {
     for (i, n) in nodes.iter().enumerate() {
         let id = i as u128 + 1;
         let mut t: Track = if n.group {
-            group(id, &children[i].iter().map(|c| *c as u128 + 1).collect::<Vec<_>>())
+            group(
+                id,
+                &children[i]
+                    .iter()
+                    .map(|c| *c as u128 + 1)
+                    .collect::<Vec<_>>(),
+            )
         } else {
             content(id)
         };
@@ -241,7 +252,13 @@ impl Reference<'_> {
             }
             if let Some(src) = self.bus_acc[b].take() {
                 let s = &spec.strip;
-                blend_img(BlendMode::ALL[s.mode], &mut master, &src, s.opacity, s.intensity);
+                blend_img(
+                    BlendMode::ALL[s.mode],
+                    &mut master,
+                    &src,
+                    s.opacity,
+                    s.intensity,
+                );
             }
         }
         let mut out = master.unwrap_or_else(|| vec![[0.0; 5]; PIXELS]);

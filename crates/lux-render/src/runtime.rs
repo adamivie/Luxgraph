@@ -49,6 +49,8 @@ pub struct GraphRuntime {
     impls: Box<[NodeImpl]>,
     faulted: Box<[bool]>,
     fault_pending: Box<[bool]>,
+    /// Per kernel: whether its control part succeeded in the last control-only evaluation.
+    kernel_ok: Box<[bool]>,
     state_base: u32,
     pixels: usize,
     domain: PixelSet,
@@ -177,20 +179,19 @@ struct KernelRun<'r, 'f> {
     par: bool,
 }
 
-/// Runs one (single-node or fused) kernel: composes and prepares every node of `prepare`,
-/// runs the uniform prelude, then the varying body into frame `output`. The per-pixel state of
-/// `state_node` (if any) is bound. Returns `false` when the output must be cleared.
-fn run_kernel(
-    k: &mut KernelRun<'_, '_>,
-    prepare: &[u16],
-    state_node: Option<u16>,
-    kernel: u16,
-    inputs: &[Option<ValueRef>],
-    output: u16,
-) -> bool {
-    let Some(prog) = k.program.kernels.get(usize::from(kernel)) else {
-        return false;
-    };
+/// What [`GraphRuntime`] evaluates in one call.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RunMode {
+    /// Every step, pixels included (CPU backend).
+    Full,
+    /// Control nodes, param composition and kernel `prepare` only: the pixel work runs on the
+    /// GPU from the composed block, the derived values and the control registers.
+    ControlOnly,
+}
+
+/// Composes and prepares every node of `prepare` (the control part of a kernel). Returns
+/// `false` when the kernel must not run (faulted member, failed `prepare`).
+fn prepare_kernel(k: &mut KernelRun<'_, '_>, prepare: &[u16]) -> bool {
     for &node in prepare {
         let ni = usize::from(node);
         let (Some(spec), Some(imp)) = (k.program.nodes.get(ni), k.impls.get_mut(ni)) else {
@@ -227,6 +228,26 @@ fn run_kernel(
             Ok(Err(_)) => return false,
             Ok(Ok(())) => {}
         }
+    }
+    true
+}
+
+/// Runs one (single-node or fused) kernel: composes and prepares every node of `prepare`,
+/// runs the uniform prelude, then the varying body into frame `output`. The per-pixel state of
+/// `state_node` (if any) is bound. Returns `false` when the output must be cleared.
+fn run_kernel(
+    k: &mut KernelRun<'_, '_>,
+    prepare: &[u16],
+    state_node: Option<u16>,
+    kernel: u16,
+    inputs: &[Option<ValueRef>],
+    output: u16,
+) -> bool {
+    let Some(prog) = k.program.kernels.get(usize::from(kernel)) else {
+        return false;
+    };
+    if !prepare_kernel(k, prepare) {
+        return false;
     }
     let controls = k.controls;
     let block_all: &[f32] = k.param_block;
@@ -369,6 +390,7 @@ impl GraphRuntime {
             impls,
             faulted: vec![false; n_nodes].into_boxed_slice(),
             fault_pending: vec![false; n_nodes].into_boxed_slice(),
+            kernel_ok: vec![true; program.kernels.len()].into_boxed_slice(),
             state_base,
             pixels,
             domain: PixelSet::All {
@@ -402,13 +424,53 @@ impl GraphRuntime {
     ) -> Option<FrameRef<'_>> {
         let big = self.pixels >= PAR_MIN;
         if big && pool.current_thread_index().is_none() {
-            pool.install(|| self.run(fx, store, true));
+            pool.install(|| self.run(fx, store, true, RunMode::Full));
         } else {
             let par = big && pool.current_thread_index().is_some();
-            self.run(fx, store, par);
+            self.run(fx, store, par, RunMode::Full);
         }
         let out = usize::from(self.program.output?);
         self.frames.get(out).map(Frame::view)
+    }
+
+    /// The control part of one frame for a program whose pixel work runs on the GPU
+    /// (`GpuGraphRuntime`): runs the control nodes, composes the param block and runs every
+    /// kernel's `prepare` (derived values), with the same fault isolation as [`eval`]. Pixel
+    /// steps (kernel bodies, CPU nodes, fills, clears, sanitize) are skipped; read the results
+    /// with [`param_block`](Self::param_block), [`derived`](Self::derived),
+    /// [`controls`](Self::controls) and [`kernel_ok`](Self::kernel_ok). RT-safe.
+    ///
+    /// [`eval`]: Self::eval
+    pub fn eval_controls(&mut self, fx: &FrameCtx<'_>, store: &mut StateStore) {
+        self.run(fx, store, false, RunMode::ControlOnly);
+    }
+
+    /// The composed param block of the last evaluation (index = `ParamLayout` offset).
+    #[must_use]
+    pub fn param_block(&self) -> &[f32] {
+        &self.param_block
+    }
+
+    /// Derived values written by the kernels' `prepare` in the last evaluation.
+    #[must_use]
+    pub fn derived(&self) -> &[f32] {
+        &self.derived
+    }
+
+    /// Control registers after the last evaluation.
+    #[must_use]
+    pub fn controls(&self) -> &[[f32; 4]] {
+        &self.controls
+    }
+
+    /// Whether kernel `kernel`'s control part succeeded in the last
+    /// [`eval_controls`](Self::eval_controls) (`false`: its output must be black).
+    #[must_use]
+    pub fn kernel_ok(&self, kernel: u16) -> bool {
+        self.kernel_ok
+            .get(usize::from(kernel))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// A compiled-in `node_tap` value after the last [`GraphRuntime::eval`] (01-10): the
@@ -470,7 +532,7 @@ impl GraphRuntime {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn run(&mut self, fx: &FrameCtx<'_>, store: &mut StateStore, par: bool) {
+    fn run(&mut self, fx: &FrameCtx<'_>, store: &mut StateStore, par: bool, mode: RunMode) {
         let Self {
             program,
             param_block,
@@ -481,13 +543,24 @@ impl GraphRuntime {
             impls,
             faulted,
             fault_pending,
+            kernel_ok,
             state_base,
             pixels,
             domain,
         } = self;
+        let control_only = mode == RunMode::ControlOnly;
         let program: &GraphProgram = program;
         let base = *state_base;
         for step in &program.steps {
+            if control_only
+                && !matches!(
+                    step,
+                    Step::Control { .. } | Step::Kernel { .. } | Step::FusedKernel { .. }
+                )
+            {
+                // Pixel work: done by the GPU executor.
+                continue;
+            }
             match step {
                 Step::Control {
                     node,
@@ -552,6 +625,30 @@ impl GraphRuntime {
                     inputs,
                     output,
                 } => {
+                    let mut run = KernelRun {
+                        program,
+                        param_block,
+                        derived,
+                        uregs,
+                        frames,
+                        controls,
+                        impls,
+                        faulted,
+                        fault_pending,
+                        store,
+                        base,
+                        pixels: *pixels,
+                        domain,
+                        fx,
+                        par,
+                    };
+                    if control_only {
+                        let ok = prepare_kernel(&mut run, std::slice::from_ref(node));
+                        if let Some(k) = kernel_ok.get_mut(usize::from(*kernel)) {
+                            *k = ok;
+                        }
+                        continue;
+                    }
                     let ok = run_kernel(
                         &mut KernelRun {
                             program,
@@ -588,6 +685,33 @@ impl GraphRuntime {
                     output,
                     state_node,
                 } => {
+                    if control_only {
+                        let ok = members.iter().all(|m| !faulted[usize::from(*m)])
+                            && prepare_kernel(
+                                &mut KernelRun {
+                                    program,
+                                    param_block,
+                                    derived,
+                                    uregs,
+                                    frames,
+                                    controls,
+                                    impls,
+                                    faulted,
+                                    fault_pending,
+                                    store,
+                                    base,
+                                    pixels: *pixels,
+                                    domain,
+                                    fx,
+                                    par,
+                                },
+                                prepare,
+                            );
+                        if let Some(k) = kernel_ok.get_mut(usize::from(*kernel)) {
+                            *k = ok;
+                        }
+                        continue;
+                    }
                     let ok = members.iter().all(|m| !faulted[usize::from(*m)])
                         && run_kernel(
                             &mut KernelRun {

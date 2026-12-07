@@ -205,10 +205,9 @@ impl MixerRt {
         slots: &[SlotState],
         tracks: &mut dyn TrackSource,
     ) -> FrameRef<'_> {
+        self.update(cx, slots);
         let program = Arc::clone(&self.program);
         let program = &*program;
-        self.resolve_values(program, slots);
-        self.advance_launches(program, cx, slots);
         if program.master.meters {
             self.meters.reset();
         }
@@ -253,10 +252,60 @@ impl MixerRt {
                 }),
                 // A live read without its EvalTrack (not emitted by the compiler): no source.
                 MixOp::SendsPre { .. } | MixOp::Composite { .. } => {}
-                MixOp::MasterOut { strip, acc } => self.master_out(program, cx, slots, strip, acc),
+                MixOp::MasterOut { strip, acc } => self.master_out(program, strip, acc),
             }
         }
         self.out_frame().view()
+    }
+
+    /// The per-frame control step of [`run_with`](Self::run_with) without any pixel work:
+    /// resolves every strip's live values and the solo/mute/flash masks, advances clip
+    /// launches on the transport grid and steps the fade-to-black ramp. The GPU mixer calls
+    /// this and then reads [`values`](Self::values), [`masks`](Self::masks),
+    /// [`playing_instance`](Self::playing_instance) and [`ftb_gain`](Self::ftb_gain).
+    /// RT-safe.
+    pub fn update(&mut self, cx: &MixCx, slots: &[SlotState]) {
+        let program = Arc::clone(&self.program);
+        let program = &*program;
+        self.resolve_values(program, slots);
+        self.advance_launches(program, cx, slots);
+        self.step_ftb(program, cx, slots);
+    }
+
+    /// Live values of every strip as of the last [`update`](Self::update).
+    #[must_use]
+    pub fn values(&self) -> &[StripValues] {
+        &self.values
+    }
+
+    /// Graph instance strip `strip` plays as of the last [`update`](Self::update) (`None`:
+    /// stopped, or not a content strip).
+    #[must_use]
+    pub fn playing_instance(&self, strip: u16) -> Option<u32> {
+        let s = self.program.strips.get(usize::from(strip))?;
+        let playing = self.play.get(usize::from(strip)).map_or(0, |st| st.playing);
+        s.play.as_ref()?.instance(playing)
+    }
+
+    /// Fade to black (05 §16.3): the gain ramps 1 → 0 over `ftb_time_s` while held and back
+    /// on release; the first frame of an epoch adopts the target (no ramp after a recompile
+    /// is better than a visible dip). Without a frame time the fade is a cut.
+    fn step_ftb(&mut self, program: &MixerProgram, cx: &MixCx, slots: &[SlotState]) {
+        let m = &program.master;
+        let held = read_slot(slots, m.slot_ftb).is_some_and(|x| x >= 0.5);
+        let target = if held { 0.0 } else { 1.0 };
+        self.ftb_gain = match cx.dt_s {
+            Some(dt) if self.ftb_init && m.ftb_time_s > 0.0 && dt.is_finite() && dt > 0.0 => {
+                let step = dt / m.ftb_time_s;
+                if self.ftb_gain < target {
+                    (self.ftb_gain + step).min(target)
+                } else {
+                    (self.ftb_gain - step).max(target)
+                }
+            }
+            _ => target,
+        };
+        self.ftb_init = true;
     }
 
     fn resolve_values(&mut self, program: &MixerProgram, slots: &[SlotState]) {
@@ -593,37 +642,13 @@ impl MixerRt {
         }
     }
 
-    fn master_out(
-        &mut self,
-        program: &MixerProgram,
-        cx: &MixCx,
-        slots: &[SlotState],
-        strip: u16,
-        acc: FrameSlot,
-    ) {
+    fn master_out(&mut self, program: &MixerProgram, strip: u16, acc: FrameSlot) {
         let m = &program.master;
         let v = self
             .values
             .get(usize::from(strip))
             .copied()
             .unwrap_or_default();
-        // Fade to black (05 §16.3): the gain ramps 1 → 0 over `ftb_time_s` while held and back
-        // on release; the first frame of an epoch adopts the target (no ramp after a recompile
-        // is better than a visible dip).
-        let held = read_slot(slots, m.slot_ftb).is_some_and(|x| x >= 0.5);
-        let target = if held { 0.0 } else { 1.0 };
-        self.ftb_gain = match cx.dt_s {
-            Some(dt) if self.ftb_init && m.ftb_time_s > 0.0 && dt.is_finite() && dt > 0.0 => {
-                let step = dt / m.ftb_time_s;
-                if self.ftb_gain < target {
-                    (self.ftb_gain + step).min(target)
-                } else {
-                    (self.ftb_gain - step).max(target)
-                }
-            }
-            _ => target,
-        };
-        self.ftb_init = true;
         let gain = v.intensity * self.ftb_gain;
         let flash = (v.flash && m.flash_level > 0.0).then_some((m.flash_color, m.flash_level));
         let meters = m.meters;

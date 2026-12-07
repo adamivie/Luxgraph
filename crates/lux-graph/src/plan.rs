@@ -152,6 +152,13 @@ pub enum PlanStep {
         /// GPU-side resource.
         dst: ResSlot,
     },
+    /// Plane copy of one frame resource into another (the `Rasterize` auto-converter).
+    Copy {
+        /// Source resource.
+        src: ResSlot,
+        /// Destination resource.
+        dst: ResSlot,
+    },
     /// Node-encoded GPU pass (texture nodes, WGSL `Image`/`Compute` shader nodes).
     GpuPass {
         /// Node slot.
@@ -554,8 +561,9 @@ impl RenderPlan {
                 Step::Rasterize { src, dst } => {
                     touch(*src, at, &mut first, &mut last);
                     touch(*dst, at, &mut first, &mut last);
-                    // A plane copy; recorded as a pass of no node.
-                    steps.push(PlanStep::GpuPass { node: u32::MAX });
+                    if let (Some(src), Some(dst)) = (fres(*src), fres(*dst)) {
+                        steps.push(PlanStep::Copy { src, dst });
+                    }
                 }
                 Step::Fill { src, dst } => {
                     touch(*dst, at, &mut first, &mut last);

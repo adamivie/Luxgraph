@@ -33,11 +33,12 @@ use lux_core::rt::{
 use lux_core::time::{DeltaNs, Epoch, FrameIndex, MonoNs};
 use lux_core::{Clock, rt_log};
 use lux_graph::{FrameCtx, FrameRef};
-use lux_mixer::{MixerRt, TrackSource};
+use lux_mixer::{MixCx, MixerRt, TrackSource, TransportCx};
 use lux_output::{EncodedBuffers, FrameBusWriter, install_black, run_color_pass};
 use lux_render::{GraphRuntime, StateStore};
 use lux_show::TransportState;
 
+use crate::gpu_show::{GpuShow, GpuTick};
 use crate::preview_bus::{PreviewInput, PreviewTap};
 use crate::readback::ReadbackInput;
 use crate::show::{CompiledShow, ShowSwap};
@@ -71,6 +72,8 @@ pub struct RtState {
     pub mixer: Option<MixerRt>,
     /// Node state.
     pub store: StateStore,
+    /// The GPU half of the current epoch (`None`: the epoch renders on the CPU).
+    pub gpu: Option<Box<GpuShow>>,
 }
 
 impl RtState {
@@ -85,6 +88,7 @@ impl RtState {
             runtimes: Box::default(),
             mixer: None,
             store: StateStore::new(),
+            gpu: None,
         }
     }
 }
@@ -224,9 +228,13 @@ impl Renderer {
         self.counters
     }
 
-    /// The master frame of the last tick (black/empty before the first show).
+    /// The master frame of the last tick (black/empty before the first show). On the GPU
+    /// backend this is the newest downloaded master (see [`crate::gpu_show::Latency`]).
     #[must_use]
     pub fn master(&self) -> Option<FrameRef<'_>> {
+        if let Some(g) = self.state.gpu.as_ref() {
+            return Some(g.master());
+        }
         self.state.mixer.as_ref().map(MixerRt::output)
     }
 
@@ -340,6 +348,7 @@ impl Renderer {
             runtimes,
             mixer,
             store,
+            gpu,
             ..
         } = &mut self.state;
         let (Some(show), Some(mixer)) = (show.as_ref(), mixer.as_mut()) else {
@@ -352,13 +361,39 @@ impl Renderer {
             stage: &show.stage.rt,
             slots: slots.as_slice(),
         };
-        let mut tracks = Tracks {
-            runtimes,
-            store,
-            pool,
-            fx: &fx,
+        // Mixer frame context: quantized launches follow the transport grid, ramps the frame
+        // time (05 §11, §16.3).
+        let mix = MixCx {
+            dt_s: Some(dt),
+            transport: Some(TransportCx {
+                beat: snap.beat,
+                playing: snap.state == lux_show::transport::PlayStateTag::Playing,
+                time_sig_num: snap.time_sig.num,
+                time_sig_den: snap.time_sig.den,
+            }),
         };
-        let master = mixer.run(slots.as_slice(), &mut tracks);
+        let master = match gpu.as_mut() {
+            // GPU backend (D7): one encoder, one submit; the master comes back through the
+            // readback ring (held while none is ready or the device is lost).
+            Some(g) => g.render(GpuTick {
+                runtimes,
+                store,
+                mixer,
+                slots: slots.as_slice(),
+                fx: &fx,
+                mix: &mix,
+                pool,
+            }),
+            None => {
+                let mut tracks = Tracks {
+                    runtimes,
+                    store,
+                    pool,
+                    fx: &fx,
+                };
+                mixer.run_with(&mix, slots.as_slice(), &mut tracks)
+            }
+        };
         if let Some(preview) = self.io.preview.as_mut() {
             publish_master_preview(preview, &master, show.epoch, frame, frame_time);
         }
@@ -495,9 +530,14 @@ impl Renderer {
         let old_slots = mem::replace(&mut self.state.slots, SlotTable::new(new_slots));
         sw.new_slots = old_slots.into_inner();
 
-        // Runtimes, mixer, show.
+        // Runtimes, mixer, GPU half, show.
         mem::swap(&mut self.state.runtimes, &mut sw.runtimes);
         mem::swap(&mut self.state.mixer, &mut sw.mixer);
+        mem::swap(&mut self.state.gpu, &mut sw.gpu);
+        if let (Some(new), Some(old)) = (self.state.gpu.as_mut(), sw.gpu.as_ref()) {
+            // Hold the previous master until the new epoch's first download (no black flash).
+            new.inherit_master(old);
+        }
         let old_show = self.state.show.replace(Arc::clone(&sw.show));
         let epoch = sw.show.epoch;
         self.state.epoch = epoch;

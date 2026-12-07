@@ -1184,6 +1184,7 @@ name = "lux-engine"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "bytemuck",
  "clap",
  "crossbeam-channel",
  "futures-util",
@@ -1217,6 +1218,7 @@ dependencies = [
  "tracing-subscriber",
  "triple_buffer",
  "uuid",
+ "wgpu",
 ]
 
 [[package]]
@@ -1259,6 +1261,7 @@ dependencies = [
  "lux-stage",
  "proptest",
  "thiserror",
+ "wgpu",
 ]
 
 [[package]]
