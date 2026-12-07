@@ -10,6 +10,7 @@
 //! half), the allocation lands inside an RT section. [`warm_pool`] forces every worker through
 //! one sleep/wake cycle at build time, so those lazies are paid before any frame runs.
 
+use lux_core::Clock as _;
 use lux_core::rt::{ThreadClass, promote_current_thread};
 
 /// Error building the pool.
@@ -42,7 +43,7 @@ pub fn build_render_pool(threads: usize) -> Result<rayon::ThreadPool, PoolError>
 /// How long [`warm_pool`] lets idle workers settle into rayon's sleep state each round. rayon
 /// spins for a few dozen yields before parking, which takes microseconds; this leaves ample
 /// slack for loaded CI machines.
-const SETTLE: std::time::Duration = std::time::Duration::from_millis(25);
+const SETTLE_NS: u64 = 25_000_000;
 
 /// Rounds of broadcast → settle in [`warm_pool`].
 const WARM_ROUNDS: usize = 3;
@@ -52,11 +53,15 @@ const WARM_ROUNDS: usize = 3;
 /// section. Call once after building any pool that will run RT work, from a non-RT thread.
 /// Blocks for roughly `WARM_ROUNDS × 25 ms`. Harmless on platforms without the lazy init.
 pub fn warm_pool(pool: &rayon::ThreadPool) {
+    let clock = lux_core::SystemClock::new();
     for _ in 0..WARM_ROUNDS {
         // Runs a job on every worker (waking any that are parked) and waits for all of them;
         // afterwards each worker finds no work and parks on its own mutex + condvar.
         pool.broadcast(|_| ());
-        std::thread::sleep(SETTLE);
+        // Setup-time wait through the engine's sanctioned sleep primitive (01 §4.4); a zero
+        // spin window makes it a plain OS sleep, since precision does not matter here.
+        let deadline = lux_core::MonoNs(clock.now().0.saturating_add(SETTLE_NS));
+        lux_core::sleep_until(&clock, deadline, std::time::Duration::ZERO);
     }
     // Calling `install` from outside the pool also uses a lazily created thread-local latch on
     // the calling thread; touching it here keeps the caller's first real frame clean too.

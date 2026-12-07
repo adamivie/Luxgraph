@@ -1,0 +1,496 @@
+//! The [`Command`] enum (01 §6.1).
+//!
+//! Commands are intent-level, typed and self-contained. Atomicity belongs to the
+//! [`CommandEnvelope`](crate::CommandEnvelope); there is no batch variant. Every command has a
+//! canonical JSON form (`{"kind": "...", "args": ...}`) used by the journal, MCP and tests.
+//!
+//! M1a defines the subsystem enums for the entities that exist since M0 (project, stage,
+//! graph, mixer, asset). Session / arrangement / modulation / mapping / cue commands are added
+//! by later waves as new top-level variants; the enums are `#[non_exhaustive]` for that reason.
+//! Values are carried as `serde_json::Value` in the canonical JSON encoding of the target
+//! (typed by the property schema at apply time, 01 §6.2).
+
+use lux_core::id::{AssetId, ControllerId, EdgeId, GraphId, NodeId, PropId, TrackId};
+use lux_model::doc::asset::{AssetRef, AssetStorage};
+use lux_model::doc::stage::Transform3;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::path::DocPath;
+
+/// A document command (01 §6.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "args", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Command {
+    /// Generic property write (param defaults, names, colours, flags).
+    Set(SetProperty),
+    /// Insert/remove/move in an ordered collection addressed by [`DocPath`].
+    ListOp(ListOp),
+    /// Project settings and metadata (06).
+    Project(ProjectCommand),
+    /// Stage edits (03).
+    Stage(StageCommand),
+    /// Graph edits (02).
+    Graph(GraphCommand),
+    /// Mixer topology edits (05).
+    Mixer(MixerCommand),
+    /// Asset registry edits (06 §16.7).
+    Asset(AssetCommand),
+    /// Opaque extension command: round-tripped and journaled, no engine effect.
+    Extension {
+        /// Namespace (e.g. `"com.vendor.plugin"`).
+        ns: String,
+        /// Payload.
+        cmd: Value,
+    },
+}
+
+impl Command {
+    /// Short human label used to derive a default undo label ("Set opacity", "Add node").
+    #[must_use]
+    pub fn label(&self) -> String {
+        let (verb, noun) = self.label_parts();
+        if noun.is_empty() {
+            verb.to_owned()
+        } else {
+            format!("{verb} {noun}")
+        }
+    }
+
+    /// Label of a batch of commands (01 §6.3 default undo label): `"Add node"`,
+    /// `"Add 3 nodes"`, `"Set opacity"`, or `"Add node + 2 more"` for mixed batches.
+    #[must_use]
+    pub fn batch_label(commands: &[Self]) -> String {
+        let Some(first) = commands.first() else {
+            return "Edit".to_owned();
+        };
+        let n = commands.len();
+        if n == 1 {
+            return first.label();
+        }
+        let (verb, noun) = first.label_parts();
+        if commands.iter().all(|c| c.label_parts() == (verb, noun)) && !noun.is_empty() {
+            return format!("{verb} {n} {}", plural(noun));
+        }
+        format!("{} + {} more", first.label(), n - 1)
+    }
+
+    /// `(verb, noun)` of the default label. For `Set` the noun is the last key of the path.
+    fn label_parts(&self) -> (&'static str, &str) {
+        match self {
+            Self::Set(s) => (
+                "Set",
+                s.path
+                    .segs()
+                    .iter()
+                    .rev()
+                    .find_map(|seg| match seg {
+                        crate::path::Seg::Key(k) if k.parse::<lux_core::Id<()>>().is_err() => {
+                            Some(k.as_str())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or("value"),
+            ),
+            Self::ListOp(ListOp::Insert { .. }) => ("Insert", "item"),
+            Self::ListOp(ListOp::Remove { .. }) => ("Remove", "item"),
+            Self::ListOp(ListOp::Move { .. }) => ("Move", "item"),
+            Self::Project(c) => match c {
+                ProjectCommand::ReplaceSettings { .. } | ProjectCommand::SetSettings { .. } => {
+                    ("Edit", "project settings")
+                }
+                ProjectCommand::Rename { .. } => ("Rename", "project"),
+                ProjectCommand::SetMeta { .. } => ("Edit", "project info"),
+            },
+            Self::Stage(c) => match c {
+                StageCommand::AddProp { .. } => ("Add", "prop"),
+                StageCommand::RemoveProp { .. } => ("Remove", "prop"),
+                StageCommand::SetModel { .. } => ("Change", "prop model"),
+                StageCommand::SetTransform { .. } => ("Move", "prop"),
+                StageCommand::AddController { .. } => ("Add", "controller"),
+                StageCommand::RemoveController { .. } => ("Remove", "controller"),
+                StageCommand::SetPorts { .. } => ("Edit", "ports"),
+                StageCommand::PatchRun { .. } => ("Patch", "run"),
+                StageCommand::UnpatchRun { .. } => ("Unpatch", "run"),
+            },
+            Self::Graph(c) => match c {
+                GraphCommand::AddGraph { .. } => ("Add", "graph"),
+                GraphCommand::RemoveGraph { .. } => ("Remove", "graph"),
+                GraphCommand::ReplaceGraph { .. } => ("Replace", "graph"),
+                GraphCommand::AddNode { .. } => ("Add", "node"),
+                GraphCommand::RemoveNode { .. } => ("Remove", "node"),
+                GraphCommand::RemoveNodes { .. } => ("Remove", "nodes"),
+                GraphCommand::Connect { .. } => ("Connect", ""),
+                GraphCommand::Disconnect { .. } => ("Disconnect", ""),
+                GraphCommand::SetParam { param, .. } => ("Set", param.as_str()),
+                GraphCommand::MoveNodes { .. } => ("Move", "nodes"),
+                GraphCommand::SetBypass { .. } => ("Bypass", "node"),
+            },
+            Self::Mixer(c) => match c {
+                MixerCommand::AddTrack { .. } => ("Add", "track"),
+                MixerCommand::RemoveTrack { .. } => ("Remove", "track"),
+                MixerCommand::MoveTrack { .. } => ("Move", "track"),
+            },
+            Self::Asset(c) => match c {
+                AssetCommand::Register { .. } => ("Import", "asset"),
+                AssetCommand::Remove { .. } => ("Remove", "asset"),
+                AssetCommand::Relink { .. } => ("Relink", "asset"),
+                AssetCommand::SetStorage { .. } => ("Change", "asset storage"),
+            },
+            Self::Extension { .. } => ("Extension", "edit"),
+        }
+    }
+}
+
+fn plural(noun: &str) -> String {
+    if noun.ends_with('s') {
+        noun.to_owned()
+    } else {
+        format!("{noun}s")
+    }
+}
+
+/// Generic property write (01 §6.1). Inverse is `Set` with the old value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SetProperty {
+    /// Target property.
+    pub path: DocPath,
+    /// New value (canonical JSON of the property type).
+    pub value: Value,
+    /// Optional compare-and-set precondition: the current value must equal this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Value>,
+}
+
+/// Ordered-collection edit (01 §6.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ListOp {
+    /// Insert `item` at `index` (`index == len` appends).
+    Insert {
+        /// The list.
+        list: DocPath,
+        /// Position.
+        index: u32,
+        /// Item (typed by the list schema).
+        item: Value,
+    },
+    /// Remove the element at `index`.
+    Remove {
+        /// The list.
+        list: DocPath,
+        /// Position.
+        index: u32,
+        /// Optional precondition: the element's id must be this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_id: Option<crate::envelope::AnyId>,
+    },
+    /// Move an element.
+    Move {
+        /// The list.
+        list: DocPath,
+        /// Source position.
+        from: u32,
+        /// Destination position (after removal).
+        to: u32,
+    },
+}
+
+/// Project-level commands (06 §5.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProjectCommand {
+    /// Replace the project settings object (`/project/settings`) wholesale. This is also the
+    /// inverse of [`ProjectCommand::SetSettings`].
+    ReplaceSettings {
+        /// New settings (canonical JSON of `ProjectSettings`).
+        settings: Value,
+    },
+    /// Merge-patch the project settings (RFC 7386: members set to `null` are removed, nested
+    /// objects merge, everything else replaces).
+    SetSettings {
+        /// The merge patch (a JSON object).
+        patch: Value,
+    },
+    /// Rename the project.
+    Rename {
+        /// New name.
+        name: String,
+    },
+    /// Edit descriptive metadata; absent fields are left unchanged.
+    SetMeta {
+        /// New name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// New author.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+        /// New description.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+}
+
+/// Stage commands (03 §16.1, M1a subset for the M0 entities). Entities are carried as
+/// canonical JSON so that client-supplied ids (01 §6.1 rule 3) and every model field
+/// round-trip without a parallel DTO hierarchy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StageCommand {
+    /// Add a prop (`Prop` JSON; `id` optional → server-generated).
+    AddProp {
+        /// Prop JSON.
+        prop: Value,
+        /// Position in `emitter_order`; `None` leaves the prop unlisted (unlisted emitters are
+        /// ordered after the listed ones, by id).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Remove a prop. The handler captures the prop, its `emitter_order` position, the port
+    /// runs that patch it and the selections that name it, so undo restores all of them.
+    RemoveProp {
+        /// Prop.
+        prop: PropId,
+    },
+    /// Replace a prop's geometry model (`PropModel` JSON); parameter edits use `Set` paths.
+    SetModel {
+        /// Prop.
+        prop: PropId,
+        /// Model JSON.
+        model: Value,
+    },
+    /// Set the transforms of several props (prop drags; gesture-coalescable).
+    SetTransform {
+        /// Props.
+        props: Vec<PropId>,
+        /// One transform per prop.
+        transforms: Vec<Transform3>,
+    },
+    /// Add a controller (`Controller` JSON; `id` optional → server-generated).
+    AddController {
+        /// Controller JSON.
+        controller: Value,
+        /// Position in `controller_order`; `None` leaves it unlisted (unlisted controllers
+        /// are patched after the listed ones, by id).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Remove a controller.
+    RemoveController {
+        /// Controller.
+        controller: ControllerId,
+    },
+    /// Replace a controller's ports (`Vec<Port>` JSON).
+    SetPorts {
+        /// Controller.
+        controller: ControllerId,
+        /// Ports JSON (physical port numbers `index` must be unique).
+        ports: Value,
+    },
+    /// Insert a run into a port's daisy chain.
+    PatchRun {
+        /// Controller.
+        controller: ControllerId,
+        /// Physical port number (`Port.index`).
+        port: u16,
+        /// Position in the port's `runs` (`len` appends).
+        index: u32,
+        /// `PortRun` JSON.
+        run: Value,
+    },
+    /// Remove a run from a port's daisy chain.
+    UnpatchRun {
+        /// Controller.
+        controller: ControllerId,
+        /// Physical port number (`Port.index`).
+        port: u16,
+        /// Position in the port's `runs`.
+        index: u32,
+    },
+}
+
+/// Graph commands (02 §4.7, M1a subset).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum GraphCommand {
+    /// Create a graph (`Graph` JSON; `id` optional → server-generated).
+    AddGraph {
+        /// Graph JSON.
+        graph: Value,
+    },
+    /// Delete a graph (rejected while a track plays it).
+    RemoveGraph {
+        /// Graph.
+        graph: GraphId,
+    },
+    /// Replace a whole graph (imports, agent rewrites). Inverse is `ReplaceGraph` with the old one.
+    ReplaceGraph {
+        /// Graph JSON (must carry the same id).
+        graph: Value,
+    },
+    /// Add a node (`Node` JSON; type checked against the [`NodeCatalog`](crate::NodeCatalog)).
+    AddNode {
+        /// Graph.
+        graph: GraphId,
+        /// Node JSON.
+        node: Value,
+        /// Position in the graph's node order (append if `None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Remove a node and every edge touching it (captured for undo).
+    RemoveNode {
+        /// Graph.
+        graph: GraphId,
+        /// Node.
+        node: NodeId,
+    },
+    /// Remove several nodes and every edge touching them.
+    RemoveNodes {
+        /// Graph.
+        graph: GraphId,
+        /// Nodes.
+        nodes: Vec<NodeId>,
+    },
+    /// Connect two ports. An existing edge into the same input is replaced (one edge per
+    /// input); the inverse restores it.
+    Connect {
+        /// Graph.
+        graph: GraphId,
+        /// Edge JSON (`id` optional).
+        edge: Value,
+        /// Position in the graph's edge order (append if `None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Remove an edge.
+    Disconnect {
+        /// Graph.
+        graph: GraphId,
+        /// Edge.
+        edge: EdgeId,
+    },
+    /// Set (or, with `value: None`, reset to its default) a node parameter. Live params take
+    /// the value-only fast path (no compile); structural params recompile the graph.
+    SetParam {
+        /// Graph.
+        graph: GraphId,
+        /// Node.
+        node: NodeId,
+        /// Param key.
+        param: String,
+        /// New value (canonical JSON of the param kind); `None` removes the stored value.
+        #[serde(default)]
+        value: Option<Value>,
+    },
+    /// Move nodes in the editor (UI-only: no compile; coalescable).
+    MoveNodes {
+        /// Graph.
+        graph: GraphId,
+        /// New positions.
+        moves: Vec<NodeMove>,
+    },
+    /// Set a node's default bypass.
+    SetBypass {
+        /// Graph.
+        graph: GraphId,
+        /// Node.
+        node: NodeId,
+        /// Bypassed.
+        bypass: bool,
+    },
+}
+
+/// One node position of [`GraphCommand::MoveNodes`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NodeMove {
+    /// Node.
+    pub node: NodeId,
+    /// New editor position.
+    pub pos: [f32; 2],
+}
+
+/// Mixer commands (05 §3.7, M1a subset). Scalar strip properties (opacity, intensity, blend,
+/// mute, solo, name, colour) use the generic [`Command::Set`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MixerCommand {
+    /// Add a track (`Track` JSON; `id` optional) at `index` in `track_order` (append if `None`).
+    AddTrack {
+        /// Track JSON.
+        track: Value,
+        /// Position in track order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Remove a track (captured with its strip and clip for undo).
+    RemoveTrack {
+        /// Track.
+        track: TrackId,
+    },
+    /// Move a track to position `to` of `track_order` (position after removal).
+    MoveTrack {
+        /// Track.
+        track: TrackId,
+        /// Destination.
+        to: u32,
+    },
+}
+
+/// Asset registry commands (06 §5.1, §16.7). Bytes are stored by the
+/// `AssetStore` before `Register`; registration is the undoable part.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AssetCommand {
+    /// Register a stored asset.
+    Register {
+        /// The asset record.
+        asset: Box<AssetRef>,
+    },
+    /// Unregister an asset (rejected while referenced; bytes stay until GC on save).
+    Remove {
+        /// Asset.
+        asset: AssetId,
+    },
+    /// Point an asset at new content / location (the id stays, so references survive).
+    Relink {
+        /// Asset.
+        asset: AssetId,
+        /// Replacement record (same id).
+        to: Box<AssetRef>,
+    },
+    /// Switch an asset between embedded and external storage.
+    SetStorage {
+        /// Asset.
+        asset: AssetId,
+        /// New storage.
+        storage: AssetStorage,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_json_shape() {
+        let c = Command::Set(SetProperty {
+            path: DocPath::parse("/project/name").unwrap(),
+            value: Value::from("Show"),
+            expect: None,
+        });
+        let j = serde_json::to_value(&c).unwrap();
+        assert_eq!(
+            j,
+            serde_json::json!({"kind": "set", "args": {"path": "/project/name", "value": "Show"}})
+        );
+        let back: Command = serde_json::from_value(j).unwrap();
+        assert_eq!(back, c);
+    }
+}

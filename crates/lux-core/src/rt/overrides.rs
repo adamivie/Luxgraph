@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use bitflags::bitflags;
 
+use crate::time::MonoNs;
+
 bitflags! {
     /// Per-frame status flags (`FrameOut.flags`, `FrameStats.flags`).
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -23,6 +25,93 @@ bitflags! {
     }
 }
 
+/// What Output does while Render is stalled (01 §16.1 `watchdog.render_stall`), in the
+/// compact form Output reads from [`OutputOverrides`] (packed into one atomic word).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StallPolicyRt {
+    /// Keep resending the last good frame (default).
+    #[default]
+    Hold,
+    /// Hold for `after_ms`, then fade the held frame to black over `fade_ms` (via `stall_dim`).
+    FadeToBlack {
+        /// Hold time before the fade, ms (saturates at 2^24 − 1).
+        after_ms: u32,
+        /// Fade duration, ms (saturates at 2^24 − 1).
+        fade_ms: u32,
+    },
+    /// Black as soon as the stall is detected.
+    Blackout,
+}
+
+impl StallPolicyRt {
+    const MS_MASK: u64 = (1 << 24) - 1;
+
+    /// Packs into one word: bits 0–7 mode, 8–31 `after_ms`, 32–55 `fade_ms`.
+    #[must_use]
+    pub const fn pack(self) -> u64 {
+        match self {
+            Self::Hold => 0,
+            Self::FadeToBlack { after_ms, fade_ms } => {
+                let a = if (after_ms as u64) > Self::MS_MASK {
+                    Self::MS_MASK
+                } else {
+                    after_ms as u64
+                };
+                let f = if (fade_ms as u64) > Self::MS_MASK {
+                    Self::MS_MASK
+                } else {
+                    fade_ms as u64
+                };
+                1 | (a << 8) | (f << 32)
+            }
+            Self::Blackout => 2,
+        }
+    }
+
+    /// Inverse of [`Self::pack`]; unknown modes decode as [`StallPolicyRt::Hold`].
+    #[must_use]
+    pub const fn unpack(w: u64) -> Self {
+        match w & 0xff {
+            1 => Self::FadeToBlack {
+                after_ms: ((w >> 8) & Self::MS_MASK) as u32,
+                fade_ms: ((w >> 32) & Self::MS_MASK) as u32,
+            },
+            2 => Self::Blackout,
+            _ => Self::Hold,
+        }
+    }
+
+    /// The stall fader value (`stall_dim`, 0..1) `stalled_for_ns` into a Render stall.
+    #[must_use]
+    pub fn dim_after(self, stalled_for_ns: u64) -> f32 {
+        match self {
+            Self::Hold => 1.0,
+            Self::Blackout => 0.0,
+            Self::FadeToBlack { after_ms, fade_ms } => {
+                let after = u64::from(after_ms) * 1_000_000;
+                if stalled_for_ns <= after {
+                    return 1.0;
+                }
+                let fade = u64::from(fade_ms) * 1_000_000;
+                if fade == 0 {
+                    return 0.0;
+                }
+                let into = stalled_for_ns - after;
+                if into >= fade {
+                    0.0
+                } else {
+                    // Precision loss is irrelevant here: the result is a 0..1 fader value.
+                    #[allow(clippy::cast_precision_loss)]
+                    let x = 1.0 - (into as f64 / fade as f64);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let x = x as f32;
+                    x.clamp(0.0, 1.0)
+                }
+            }
+        }
+    }
+}
+
 /// Emergency override atomics. Cache-line aligned to avoid false sharing.
 #[derive(Debug)]
 #[repr(align(64))]
@@ -33,6 +122,10 @@ pub struct OutputOverrides {
     master_dim: AtomicU32,
     stall_dim: AtomicU32,
     generation: AtomicU64,
+    /// `MonoNs` at which the Supervisor saw Render stall (0 = Render is running).
+    render_stalled_since: AtomicU64,
+    /// [`StallPolicyRt::pack`]ed stall policy.
+    stall_policy: AtomicU64,
 }
 
 /// A consistent-enough snapshot of [`OutputOverrides`] for one send.
@@ -48,6 +141,10 @@ pub struct OverrideSnapshot {
     pub master_dim: f32,
     /// Output's own stall fader, 0..1.
     pub stall_dim: f32,
+    /// Set while the Supervisor reports Render as stalled (01 §16.1): since when.
+    pub render_stalled_since: Option<MonoNs>,
+    /// The stall policy Output executes while `render_stalled_since` is set.
+    pub stall_policy: StallPolicyRt,
 }
 
 impl OverrideSnapshot {
@@ -73,6 +170,8 @@ impl OutputOverrides {
             master_dim: AtomicU32::new(0x3f80_0000), // 1.0f32
             stall_dim: AtomicU32::new(0x3f80_0000),
             generation: AtomicU64::new(0),
+            render_stalled_since: AtomicU64::new(0),
+            stall_policy: AtomicU64::new(StallPolicyRt::Hold.pack()),
         }
     }
 
@@ -118,6 +217,49 @@ impl OutputOverrides {
             .store(clamp01(v).to_bits(), Ordering::Release);
     }
 
+    /// Supervisor: Render stalled at `since` (`Some`) or recovered (`None`). A stall at
+    /// `MonoNs::ZERO` is recorded as 1 ns so it stays distinguishable from "running".
+    pub fn set_render_stalled(&self, since: Option<MonoNs>) {
+        let v = since.map_or(0, |t| t.0.max(1));
+        let old = self.render_stalled_since.swap(v, Ordering::AcqRel);
+        if (old == 0) != (v == 0) {
+            self.bump();
+        }
+    }
+
+    /// When Render was seen stalled, or `None` while it runs.
+    #[must_use]
+    pub fn render_stalled_since(&self) -> Option<MonoNs> {
+        match self.render_stalled_since.load(Ordering::Acquire) {
+            0 => None,
+            t => Some(MonoNs(t)),
+        }
+    }
+
+    /// Sets the Render stall policy Output executes (hot-reloadable `watchdog.render_stall`).
+    pub fn set_stall_policy(&self, policy: StallPolicyRt) {
+        self.stall_policy.store(policy.pack(), Ordering::Release);
+        self.bump();
+    }
+
+    /// The current Render stall policy.
+    #[must_use]
+    pub fn stall_policy(&self) -> StallPolicyRt {
+        StallPolicyRt::unpack(self.stall_policy.load(Ordering::Acquire))
+    }
+
+    /// The emergency master dim (0..1).
+    #[must_use]
+    pub fn master_dim(&self) -> f32 {
+        f32::from_bits(self.master_dim.load(Ordering::Acquire))
+    }
+
+    /// The stall fader (0..1).
+    #[must_use]
+    pub fn stall_dim(&self) -> f32 {
+        f32::from_bits(self.stall_dim.load(Ordering::Acquire))
+    }
+
     /// Armed?
     #[must_use]
     pub fn armed(&self) -> bool {
@@ -149,8 +291,10 @@ impl OutputOverrides {
             armed: self.armed(),
             blackout: self.blackout(),
             freeze: self.freeze(),
-            master_dim: f32::from_bits(self.master_dim.load(Ordering::Acquire)),
-            stall_dim: f32::from_bits(self.stall_dim.load(Ordering::Acquire)),
+            master_dim: self.master_dim(),
+            stall_dim: self.stall_dim(),
+            render_stalled_since: self.render_stalled_since(),
+            stall_policy: self.stall_policy(),
         }
     }
 }
@@ -186,5 +330,72 @@ mod tests {
         assert_eq!(o.load().master_dim, 0.0);
         assert!(o.generation() >= 4);
         assert_eq!(align_of::<OutputOverrides>(), 64);
+    }
+
+    #[test]
+    fn stall_signal_and_policy() {
+        let o = OutputOverrides::new(true);
+        assert_eq!(o.render_stalled_since(), None);
+        let g = o.generation();
+        o.set_render_stalled(Some(MonoNs(0)));
+        assert_eq!(o.render_stalled_since(), Some(MonoNs(1)));
+        assert!(o.generation() > g);
+        o.set_render_stalled(Some(MonoNs(500)));
+        assert_eq!(o.load().render_stalled_since, Some(MonoNs(500)));
+        o.set_render_stalled(None);
+        assert_eq!(o.load().render_stalled_since, None);
+        let p = StallPolicyRt::FadeToBlack {
+            after_ms: 3000,
+            fade_ms: 1000,
+        };
+        o.set_stall_policy(p);
+        assert_eq!(o.stall_policy(), p);
+        assert_eq!(o.load().stall_policy, p);
+    }
+
+    #[test]
+    fn stall_policy_pack_round_trip_and_fader() {
+        for p in [
+            StallPolicyRt::Hold,
+            StallPolicyRt::Blackout,
+            StallPolicyRt::FadeToBlack {
+                after_ms: 0,
+                fade_ms: 0,
+            },
+            StallPolicyRt::FadeToBlack {
+                after_ms: 3000,
+                fade_ms: 1000,
+            },
+        ] {
+            assert_eq!(StallPolicyRt::unpack(p.pack()), p);
+        }
+        let big = StallPolicyRt::FadeToBlack {
+            after_ms: u32::MAX,
+            fade_ms: u32::MAX,
+        };
+        assert_eq!(
+            StallPolicyRt::unpack(big.pack()),
+            StallPolicyRt::FadeToBlack {
+                after_ms: (1 << 24) - 1,
+                fade_ms: (1 << 24) - 1
+            }
+        );
+        let ms = 1_000_000;
+        let f = StallPolicyRt::FadeToBlack {
+            after_ms: 3000,
+            fade_ms: 1000,
+        };
+        assert_eq!(f.dim_after(0), 1.0);
+        assert_eq!(f.dim_after(3000 * ms), 1.0);
+        assert!((f.dim_after(3500 * ms) - 0.5).abs() < 1e-6);
+        assert_eq!(f.dim_after(4000 * ms), 0.0);
+        assert_eq!(f.dim_after(u64::MAX), 0.0);
+        assert_eq!(StallPolicyRt::Hold.dim_after(u64::MAX), 1.0);
+        assert_eq!(StallPolicyRt::Blackout.dim_after(0), 0.0);
+        let instant = StallPolicyRt::FadeToBlack {
+            after_ms: 10,
+            fade_ms: 0,
+        };
+        assert_eq!(instant.dim_after(11 * ms), 0.0);
     }
 }

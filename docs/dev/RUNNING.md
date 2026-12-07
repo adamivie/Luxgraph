@@ -1,4 +1,4 @@
-# Running LuxGraph (M0)
+# Running LuxGraph (M0 + M1a)
 
 This page covers how to build the workspace, run the `examples/first-light` demo, watch it with
 the `lux-recv` virtual receiver, and what every `lux-engine` flag does. For the crate map and
@@ -172,3 +172,85 @@ Environment variables:
 
 On Linux, the RT classes need `CAP_SYS_NICE` (or an `rtprio` limit) for SCHED_FIFO. Without it,
 the engine falls back to `nice` and logs the degraded promotion. It runs either way.
+
+## 7. Serving the API (M1a)
+
+`run` with any of `--serve ADDR:PORT`, `--port N`, `--sidecar` or `--print-token` starts the
+**serving engine** (`lux_engine::backend`). On top of the M0 threads it runs:
+
+| Thread | Class | Role |
+|---|---|---|
+| main (Control) | normal | Owns the document, the undo log and command application (`ControlService`); answers API requests (C5); schedules compiles; installs epochs; republishes the readback at ≤ 30 Hz; batches journal lines |
+| `lux-compiler` | low | Incremental show compiles (latest-wins, 33 ms gesture debounce). Value-only edits skip it (`SetDocValue` slot writes) |
+| `lux-graveyard` | low | Drops retired epochs, output packages and released shows, never on Render / Output |
+| `lux-preview` | normal | Encodes `pixels` streams from the preview bus (LXB1 frames) |
+| `lux-persist` | normal | Project lock and heartbeat, saves, autosave snapshots and the journal |
+| tokio runtime (`lux-api`) | normal | WebSocket / REST server, sessions, auth, `values` / `live.state` streams |
+
+Ports and discovery:
+
+* `--port 7700` serves on `127.0.0.1:7700` (the default port when only `--sidecar` or
+  `--print-token` is given). `--port 0` picks a free port. `--serve 0.0.0.0:7700` serves on
+  every interface (use tokens).
+* WebSocket endpoint `ws://HOST:PORT/ws`, subprotocol `luxgraph.v1`. The first message must
+  be `session.hello`.
+* On bind the engine writes `<runtime_dir>/luxgraph/engine-<port>.json` (mode `0600`). It
+  holds the port, the pid, the project and the **local owner token** (role `admin`). The
+  runtime dir is `$XDG_RUNTIME_DIR` on Linux, `~/Library/Application Support/LuxGraph/run`
+  on macOS and `%LOCALAPPDATA%\LuxGraph\run` on Windows. The file is removed on clean
+  shutdown.
+* `--sidecar` prints one JSON line on stdout once listening:
+  `{"event":"listening","pid":…,"port":…,"url":"ws://127.0.0.1:…/ws","runtime_file":"…"}`.
+  The token is never printed (read it from the runtime file). `--print-token` prints it.
+* More tokens (other roles, remote devices) live in `<config_dir>/tokens.json`. Manage them
+  with `lux-engine token create NAME --role operator`, `token list` and `token revoke NAME`.
+
+Project service (serving engine only):
+
+* The project lock is taken when the project opens. A second engine on the same project
+  exits with code 4 unless `--force-unlock`.
+* Every applied batch is appended to the autosave journal (`<project>/.autosave/`, flushed to
+  the OS per batch, fsynced every second). A snapshot is written at open and every 60 s while
+  the document changes.
+* A clean shutdown (SIGINT / SIGTERM / `sys.shutdown`) writes the clean marker. After a crash
+  or `kill -9`, the next `run` recovers the unsaved edits automatically (snapshot plus
+  journal replay; `engine.status.dirty` is then true). Save with `project.save`.
+
+`ctl` examples (they find the engine through the runtime file and use its owner token; pass
+`--port`, `--url` or `--token` / `LUX_TOKEN` to override):
+
+```sh
+lux-engine run --project examples/first-light --port 7700 --arm --play &
+
+lux-engine ctl sys.status
+lux-engine ctl params.list
+lux-engine ctl live.set '{"path":"/master/intensity","value":0.5}'
+lux-engine ctl cmd.apply '{"seq":1,"commands":[{"kind":"set","args":{"path":"/project/name","value":"Tonight"}}]}'
+lux-engine ctl undo
+lux-engine ctl redo
+lux-engine ctl doc.get '{"path":"/project/name"}'
+lux-engine ctl project.save
+lux-engine ctl output.blackout '{"on":true}'
+lux-engine ctl sys.shutdown
+```
+
+A minimal WebSocket session (any client; the shape is the same in Studio):
+
+```json
+→ {"jsonrpc":"2.0","id":1,"method":"session.hello","params":{"protocol":{"major":1,"minor":0},
+   "client":{"name":"me","version":"0","kind":"studio"},"auth":{"token":"<owner token>"},
+   "features":["patches.v1","binary.v1"]}}
+→ {"jsonrpc":"2.0","id":2,"method":"sub.add","params":{"topic":"doc.patch"}}
+→ {"jsonrpc":"2.0","id":3,"method":"stream.open","params":{"kind":"pixels","rate_hz":30,"params":{"format":"rgb8"}}}
+→ {"jsonrpc":"2.0","id":4,"method":"cmd.apply","params":{"seq":1,"commands":[
+   {"kind":"stage","args":{"op":"add_prop","index":2,"prop":{"name":"Extra",
+    "model":{"type":"Line","nodes":5,"length_m":0.5},"color_model":"Rgb"}}}]}}
+← {"jsonrpc":"2.0","method":"doc.patch","params":{"rev":1,…}}
+← binary LXB1 pixels frames (rgb8, sRGB-encoded master output), with the new epoch
+```
+
+`live.set` values go straight to Render (no compile, same epoch). Structural edits (props,
+nodes, edges) recompile in the background and swap in at a frame boundary.
+
+Exit codes of `run`: 0 clean, 3 bind failure, 4 project locked, 5 project cannot be loaded,
+70 the engine kept failing after in-process restarts.

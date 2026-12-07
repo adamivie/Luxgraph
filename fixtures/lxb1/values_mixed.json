@@ -1,0 +1,4 @@
+{
+  "frames": 12,
+  "description": "values: scalar slots 0 and 2, vec4 slot 1, vec2 slot 4 (sent as 4 floats), slot 3 not streamed; changed slots only, keyframes every 2 s"
+}

@@ -1,0 +1,27 @@
+[package]
+name = "lux-commands"
+description = "LuxGraph command layer (01 §6): Command enum, envelopes, handlers, RFC 6902 doc patches, undo log, transactions, gestures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lux-core.workspace = true
+lux-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+imbl.workspace = true
+indexmap.workspace = true
+smol_str.workspace = true
+compact_str.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

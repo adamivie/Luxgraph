@@ -9,20 +9,32 @@
 //! [`ShowSwap`], [`RtState`](render::RtState). [`Engine`] is the library form of
 //! `lux-engine run`; [`Offline`] drives the same Render tick from the calling thread.
 
+pub mod backend;
 pub mod cli;
 pub mod compile;
+pub mod compiler;
 pub mod control;
+pub mod ctl;
+pub mod doctor;
 pub mod engine;
 pub mod offline;
 pub mod output_thread;
 pub mod params;
 pub mod preview;
+pub mod preview_bus;
+pub mod readback;
 pub mod render;
+pub mod serve;
+pub mod service;
 pub mod show;
 pub mod signals;
 pub mod supervisor;
 pub mod telemetry;
+pub mod tokens;
+pub mod watchdog;
 
-pub use engine::{Engine, EngineError, EngineOptions, Prepared, RunReport, prepare};
+pub use engine::{
+    Engine, EngineError, EngineOptions, Prepared, RestartRequest, RunReport, prepare,
+};
 pub use offline::Offline;
 pub use show::{CompiledShow, ProgramInstance, ShowSwap};

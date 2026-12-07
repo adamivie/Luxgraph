@@ -26,7 +26,14 @@ lux-mixer.workspace = true
 lux-show.workspace = true
 lux-color.workspace = true
 lux-output.workspace = true
+lux-commands.workspace = true
+lux-persist.workspace = true
+lux-api.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 arc-swap.workspace = true
+triple_buffer.workspace = true
 clap.workspace = true
 png.workspace = true
 rayon.workspace = true
@@ -36,9 +43,13 @@ signal-hook.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+libc.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 lux-recv.workspace = true
 proptest.workspace = true
 

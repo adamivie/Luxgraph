@@ -1,0 +1,1370 @@
+//! Wire types of the control protocol (01 §10.2–§10.10, 07 §25.3).
+//!
+//! Every params / result / notification payload the server speaks is a type here (or a
+//! [`crate::wire`] mirror of an engine type). They derive `specta::Type` (TypeScript,
+//! `apps/studio/src/gen/proto.ts`) and `schemars::JsonSchema` (`GET /api/v1/schema`,
+//! `schema.get`). Document payloads stay canonical JSON (`unknown` in TS).
+//!
+//! `u64` fields (revs, epochs, nanoseconds) are emitted as TS `number`: they stay below 2^53
+//! in practice (M1a-interfaces §7).
+
+use std::collections::BTreeSet;
+
+use compact_str::CompactString;
+use lux_commands::AnyId as Ulid;
+use lux_core::rt::event::ClientKind;
+use lux_core::{DocRev, Epoch};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use specta_typescript::{Number, Unknown};
+
+use crate::auth::Permission;
+use crate::stream::StreamKind;
+use crate::stream::pixels::{PixelEncoding, PixelFormat, PixelTap};
+use crate::wire;
+
+/// Protocol major of this build.
+pub const PROTOCOL_MAJOR: u32 = 1;
+/// Protocol minor of this build.
+pub const PROTOCOL_MINOR: u32 = 0;
+/// WebSocket subprotocol.
+pub const SUBPROTOCOL: &str = "luxgraph.v1";
+/// Majors this server speaks (`VersionMismatch.supported`).
+pub const SUPPORTED_MAJORS: &[u32] = &[PROTOCOL_MAJOR];
+/// Features this server can negotiate (01 §10.2; the result is the intersection).
+pub const SERVER_FEATURES: &[&str] = &["patches.v1", "binary.v1", "presence", "resume.v1"];
+
+/// `{major, minor}`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ProtocolVersion {
+    /// Major.
+    pub major: u32,
+    /// Minor.
+    pub minor: u32,
+}
+
+/// Client identification in `session.hello`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ClientInfo {
+    /// Name (`"lux-studio"`).
+    pub name: String,
+    /// Version.
+    pub version: String,
+    /// Kind.
+    #[specta(type = wire::ClientKind)]
+    #[schemars(with = "wire::ClientKind")]
+    pub kind: ClientKind,
+    /// Install instance id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<String>)]
+    #[schemars(with = "Option<String>")]
+    pub instance: Option<Ulid>,
+}
+
+/// Credentials.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(untagged)]
+pub enum HelloAuth {
+    /// Bearer token.
+    Token {
+        /// Token.
+        token: String,
+    },
+    /// Pairing code.
+    Pairing {
+        /// 6 digits.
+        pairing_code: String,
+    },
+}
+
+impl std::fmt::Debug for HelloAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never log secrets.
+        match self {
+            Self::Token { .. } => f.write_str("HelloAuth::Token(<redacted>)"),
+            Self::Pairing { .. } => f.write_str("HelloAuth::Pairing(<redacted>)"),
+        }
+    }
+}
+
+/// Reconnect request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ResumeRequest {
+    /// Previous session.
+    #[specta(type = String)]
+    #[schemars(with = "String")]
+    pub session: Ulid,
+    /// Last seq the client sent.
+    #[specta(type = Number)]
+    pub last_seq: u64,
+    /// Doc rev the client holds.
+    #[specta(type = Number)]
+    #[schemars(with = "u64")]
+    pub doc_rev: DocRev,
+}
+
+/// `session.hello` params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct HelloParams {
+    /// Protocol.
+    pub protocol: ProtocolVersion,
+    /// Client.
+    pub client: ClientInfo,
+    /// Credentials (absent with `auth.mode = "none"` on loopback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<HelloAuth>,
+    /// Resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<ResumeRequest>,
+    /// Features.
+    #[serde(default)]
+    pub features: BTreeSet<String>,
+}
+
+/// Resume outcome.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeOutcome {
+    /// Patches replayed, subscriptions re-established.
+    Ok,
+    /// Client must snapshot (and re-subscribe).
+    ResyncRequired,
+}
+
+/// Server identification in the hello result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ServerInfo {
+    /// `"lux-engine"`.
+    pub name: String,
+    /// Engine version.
+    pub version: String,
+    /// Build id (`git:abc123`) if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// `<os>-<arch>`.
+    pub os: String,
+}
+
+impl ServerInfo {
+    /// This build.
+    #[must_use]
+    pub fn current(version: &str) -> Self {
+        Self {
+            name: "lux-engine".to_owned(),
+            version: version.to_owned(),
+            build: option_env!("LUX_BUILD_ID").map(str::to_owned),
+            os: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        }
+    }
+}
+
+/// Per-client rate limits (01 §14.5).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct RateLimits {
+    /// Commands per second (burst ×2); excess → `RateLimited`.
+    pub cmd_per_s: u32,
+    /// Live ops per second (burst ×2); excess is coalesced per path.
+    pub live_per_s: u32,
+}
+
+/// Limits advertised in the hello result.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct Limits {
+    /// Max text message bytes.
+    pub max_text: u32,
+    /// Max subscriptions.
+    pub max_subs: u32,
+    /// Max open streams.
+    pub max_streams: u32,
+    /// Rates.
+    pub rate: RateLimits,
+}
+
+/// `session.hello` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct HelloResult {
+    /// Session (keep it for `resume`).
+    #[specta(type = String)]
+    #[schemars(with = "String")]
+    pub session: Ulid,
+    /// Assigned client id (`PatchOrigin.client` of this connection's patches).
+    pub client_id: u32,
+    /// Server.
+    pub server: ServerInfo,
+    /// Negotiated protocol (`minor = min(client, server)`).
+    pub protocol: ProtocolVersion,
+    /// Role name.
+    #[specta(type = String)]
+    #[schemars(with = "String")]
+    pub role: CompactString,
+    /// Permissions.
+    pub permissions: BTreeSet<Permission>,
+    /// Negotiated features (intersection).
+    pub features: BTreeSet<String>,
+    /// Current doc rev.
+    #[specta(type = Number)]
+    #[schemars(with = "u64")]
+    pub doc_rev: DocRev,
+    /// Current show epoch.
+    #[specta(type = Number)]
+    #[schemars(with = "u64")]
+    pub show_epoch: Epoch,
+    /// Resume outcome, if requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<ResumeOutcome>,
+    /// Limits.
+    pub limits: Limits,
+}
+
+/// Why the engine is in safe mode (01 §16.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SafeModeReason {
+    /// ≥ 3 unclean boots within 120 s.
+    CrashLoop {
+        /// Last crash signature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    /// `--safe-mode`.
+    Requested,
+    /// Render restarted too often (≥ 3 in 60 s) or hung twice.
+    RenderUnstable,
+}
+
+/// `engine.status` / `sys.status` core payload.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct EngineStatus {
+    /// Engine version.
+    pub version: String,
+    /// Open project name / path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Doc rev.
+    #[specta(type = Number)]
+    #[schemars(with = "u64")]
+    pub doc_rev: DocRev,
+    /// Show epoch.
+    #[specta(type = Number)]
+    #[schemars(with = "u64")]
+    pub epoch: Epoch,
+    /// Unsaved changes since last save.
+    pub dirty: bool,
+    /// Outputs armed.
+    pub armed: bool,
+    /// Blackout active.
+    pub blackout: bool,
+    /// Safe mode, if active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_mode: Option<SafeModeReason>,
+    /// Render stalled (stall policy active).
+    pub render_stalled: bool,
+    /// Compile in progress.
+    pub compiling: bool,
+    /// Render rate, Hz.
+    pub render_hz: f32,
+}
+
+/// `GET /api/v1/health` (01 §11).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct Health {
+    /// `"ok"`, `"degraded"` or `"safe_mode"`.
+    pub status: HealthStatus,
+    /// Seconds since the API started.
+    #[specta(type = Number)]
+    pub uptime_s: u64,
+}
+
+/// Health summary.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    /// Everything running.
+    Ok,
+    /// Render stalled or Control unresponsive.
+    Degraded,
+    /// Safe mode.
+    SafeMode,
+}
+
+/// Notification topics (01 §10.4) the M1 server publishes.
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+#[non_exhaustive]
+pub enum Topic {
+    /// `doc.patch` (reliable).
+    #[serde(rename = "doc.patch")]
+    DocPatch,
+    /// `doc.reset` (reliable).
+    #[serde(rename = "doc.reset")]
+    DocReset,
+    /// `history.changed` (reliable).
+    #[serde(rename = "history.changed")]
+    HistoryChanged,
+    /// `diag` (reliable).
+    #[serde(rename = "diag")]
+    Diag,
+    /// `ctl.slots` (reliable).
+    #[serde(rename = "ctl.slots")]
+    CtlSlots,
+    /// `live.state` (latest-wins).
+    #[serde(rename = "live.state")]
+    LiveState,
+    /// `stage.layout` (reliable).
+    #[serde(rename = "stage.layout")]
+    StageLayout,
+    /// `telemetry.layout` (reliable).
+    #[serde(rename = "telemetry.layout")]
+    TelemetryLayout,
+    /// `engine.status` (latest-wins).
+    #[serde(rename = "engine.status")]
+    EngineStatus,
+    /// `health` (latest-wins).
+    #[serde(rename = "health")]
+    Health,
+    /// `telemetry` (latest-wins).
+    #[serde(rename = "telemetry")]
+    Telemetry,
+    /// `log` (lossy).
+    #[serde(rename = "log")]
+    Log,
+    /// `project.saved` (reliable).
+    #[serde(rename = "project.saved")]
+    ProjectSaved,
+    /// `devices` (reliable, 04).
+    #[serde(rename = "devices")]
+    Devices,
+    /// `presence` (latest-wins).
+    #[serde(rename = "presence")]
+    Presence,
+}
+
+/// Delivery class of a topic (01 §10.7).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Bounded reliable queue; overflow → lagging → `doc.reset`.
+    Reliable,
+    /// One pending per topic.
+    LatestWins,
+    /// Lossy with a dropped count.
+    Lossy,
+}
+
+impl Topic {
+    /// Every topic.
+    pub const ALL: [Self; 15] = [
+        Self::DocPatch,
+        Self::DocReset,
+        Self::HistoryChanged,
+        Self::Diag,
+        Self::CtlSlots,
+        Self::LiveState,
+        Self::StageLayout,
+        Self::TelemetryLayout,
+        Self::EngineStatus,
+        Self::Health,
+        Self::Telemetry,
+        Self::Log,
+        Self::ProjectSaved,
+        Self::Devices,
+        Self::Presence,
+    ];
+
+    /// Delivery class.
+    #[must_use]
+    pub const fn delivery(self) -> Delivery {
+        match self {
+            Self::LiveState
+            | Self::EngineStatus
+            | Self::Health
+            | Self::Telemetry
+            | Self::Presence => Delivery::LatestWins,
+            Self::Log => Delivery::Lossy,
+            _ => Delivery::Reliable,
+        }
+    }
+
+    /// The JSON-RPC notification method name.
+    #[must_use]
+    pub const fn method(self) -> &'static str {
+        match self {
+            Self::DocPatch => "doc.patch",
+            Self::DocReset => "doc.reset",
+            Self::HistoryChanged => "history.changed",
+            Self::Diag => "diag",
+            Self::CtlSlots => "ctl.slots",
+            Self::LiveState => "live.state",
+            Self::StageLayout => "stage.layout",
+            Self::TelemetryLayout => "telemetry.layout",
+            Self::EngineStatus => "engine.status",
+            Self::Health => "health",
+            Self::Telemetry => "telemetry",
+            Self::Log => "log",
+            Self::ProjectSaved => "project.saved",
+            Self::Devices => "devices",
+            Self::Presence => "presence",
+        }
+    }
+
+    /// Delivered without `sub.add` (01 §10.4: `engine.status` is always delivered; the
+    /// `doc.reset` of a subscribed `doc.patch` is implied by it).
+    #[must_use]
+    pub const fn always_delivered(self) -> bool {
+        matches!(self, Self::EngineStatus)
+    }
+
+    /// Bit in a subscription mask.
+    #[must_use]
+    pub const fn bit(self) -> u32 {
+        1 << (self as u32)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Session / system
+
+/// `session.set` mode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    /// Edit mode (gestures commit to the document).
+    Edit,
+    /// Show mode (live only).
+    Show,
+}
+
+/// `session.set` params.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct SessionSetParams {
+    /// Mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SessionMode>,
+    /// Display name (presence, undo labels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Strict validation (reject instead of clamp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+/// `sys.ping` params.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct PingParams {
+    /// Client time, echoed.
+    pub t: f64,
+}
+
+/// `sys.ping` result.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct PingResult {
+    /// Client time, echoed.
+    pub t: f64,
+    /// Server monotonic ns since API start.
+    #[specta(type = Number)]
+    pub server_ns: u64,
+}
+
+/// `schema.get` params.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct SchemaParams {
+    /// Part (all if absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<SchemaPart>,
+}
+
+/// Schema part.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaPart {
+    /// Command types.
+    Commands,
+    /// Protocol types.
+    Proto,
+    /// Project file kinds.
+    Document,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Subscriptions
+
+/// `sub.add` filter.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct SubFilter {
+    /// `doc.patch`: keep only ops under these `DocPath` prefixes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefixes: Vec<String>,
+}
+
+/// `sub.add` params.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct SubAddParams {
+    /// Topic.
+    pub topic: Topic,
+    /// Filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SubFilter>,
+    /// Max rate for latest-wins topics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_hz: Option<f32>,
+}
+
+/// `sub.add` result / `sub.remove` params.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct SubRef {
+    /// Subscription id.
+    pub sub: u32,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Document reads
+
+/// `doc.snapshot` params.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct DocSnapshotParams {
+    /// Subset of paths (whole document if absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+}
+
+/// `doc.snapshot` result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct DocSnapshotResult {
+    /// Rev read at.
+    #[specta(type = Number)]
+    pub rev: u64,
+    /// Canonical JSON (or `{path: value}` for a subset).
+    #[specta(type = Unknown)]
+    pub doc: Value,
+}
+
+/// `doc.get` params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct DocGetParams {
+    /// Path.
+    pub path: String,
+    /// Depth limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+}
+
+/// `doc.get` result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct DocGetResult {
+    /// Rev read at.
+    #[specta(type = Number)]
+    pub rev: u64,
+    /// Value.
+    #[specta(type = Unknown)]
+    pub value: Value,
+}
+
+/// Predicate operator (01 §10.6).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PredicateOp {
+    /// `==`.
+    Eq,
+    /// `!=`.
+    Ne,
+    /// `<` (numbers, strings).
+    Lt,
+    /// `>` (numbers, strings).
+    Gt,
+    /// Substring (strings) or element (arrays).
+    Contains,
+    /// `tags` array contains the value.
+    HasTag,
+    /// Glob (`*`, `?`) on strings.
+    Matches,
+}
+
+/// `where` clause.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct Predicate {
+    /// Field (a relative JSON Pointer without the leading `/`, or a plain key).
+    pub field: String,
+    /// Operator.
+    pub op: PredicateOp,
+    /// Operand.
+    #[specta(type = Unknown)]
+    pub value: Value,
+}
+
+/// `doc.query` (01 §10.6).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct Query {
+    /// Collection to scan (`/stage/props`).
+    pub from: String,
+    /// Filter.
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Predicate>,
+    /// Projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+    /// Limit (default 500, max 10 000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Cursor from a previous result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// `doc.query` params.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct DocQueryParams {
+    /// Query.
+    pub select: Query,
+}
+
+/// One query hit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct QueryItem {
+    /// Path of the item.
+    pub path: String,
+    /// Value (projected).
+    #[specta(type = Unknown)]
+    pub value: Value,
+}
+
+/// `doc.query` result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct QueryResult {
+    /// Rev read at.
+    #[specta(type = Number)]
+    pub rev: u64,
+    /// Items.
+    pub items: Vec<QueryItem>,
+    /// Continue with this cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands, undo, txns
+
+/// `cmd.validate` params.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ValidateParams {
+    /// Commands.
+    pub commands: Vec<wire::Command>,
+    /// Also report compile diagnostics.
+    #[serde(default)]
+    pub compile: bool,
+}
+
+/// `cmd.validate` result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ValidateResult {
+    /// No errors.
+    pub ok: bool,
+    /// Errors (as JSON-RPC error data).
+    pub errors: Vec<LuxErrorData>,
+    /// Warnings and compile diagnostics.
+    pub diagnostics: Vec<wire::Diagnostic>,
+    /// Dirty classes the batch would cause.
+    pub dirty: Vec<String>,
+}
+
+/// A `LuxError` as data (01 §21), typed loosely for TS (`{code, …}`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(transparent)]
+pub struct LuxErrorData(#[specta(type = Unknown)] pub Value);
+
+/// `undo` params.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct UndoParams {
+    /// Scope (default global).
+    #[serde(default)]
+    pub scope: wire::UndoScope,
+}
+
+/// `undo` / `redo` / `history.jump` result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct UndoResult {
+    /// Rev after.
+    #[specta(type = Number)]
+    pub rev: u64,
+    /// Entry undone / redone (the new entry for selective undo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Number>)]
+    pub entry: Option<u64>,
+}
+
+/// `history.list` params.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct HistoryListParams {
+    /// Limit (default 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// `history.jump` params.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct HistoryJumpParams {
+    /// Target entry (undo until it is the newest, or redo up to it).
+    #[specta(type = Number)]
+    pub entry: u64,
+}
+
+/// `history.changed` notification.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct HistoryChangedMsg {
+    /// Can undo.
+    pub can_undo: bool,
+    /// Can redo.
+    pub can_redo: bool,
+    /// Label of the entry `undo` would revert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_label: Option<String>,
+    /// Its origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_origin: Option<wire::Origin>,
+}
+
+/// `txn.begin` params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct TxnBeginParams {
+    /// Undo label.
+    pub label: String,
+}
+
+/// `txn.begin` result / `txn.commit`, `txn.abort` params.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct TxnRef {
+    /// Transaction.
+    #[specta(type = Number)]
+    pub txn: u64,
+}
+
+/// `txn.commit` result.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct TxnCommitResult {
+    /// The sealed undo entry (none if the txn applied nothing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Number>)]
+    pub undo_entry: Option<u64>,
+}
+
+/// `gesture.end` result.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GestureEndResult {
+    /// Undo entry of the commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Number>)]
+    pub undo_entry: Option<u64>,
+}
+
+/// `gesture.preempted` notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GesturePreemptedMsg {
+    /// The preempted gesture.
+    #[specta(type = Number)]
+    pub gesture: u64,
+    /// Path taken over.
+    pub path: String,
+    /// New owner.
+    pub by: u32,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live
+
+/// One `live.set` item.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct LiveSetItem {
+    /// Live parameter path.
+    pub path: String,
+    /// Value (canonical JSON of the param type).
+    #[specta(type = Unknown)]
+    pub value: Value,
+    /// Dezipper time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoothing_ms: Option<f32>,
+}
+
+/// `live.set` params: one item or `{items}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(untagged)]
+pub enum LiveSetParams {
+    /// Batch.
+    Many {
+        /// Items.
+        items: Vec<LiveSetItem>,
+    },
+    /// Single.
+    One(LiveSetItem),
+}
+
+/// `live.release` params.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct LiveReleaseParams {
+    /// One path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Every override under a `DocPath` prefix (all if both are absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+/// `live.trigger` params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct LivePathParams {
+    /// Path.
+    pub path: String,
+}
+
+/// `live.capture` params.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct LiveCaptureParams {
+    /// Scope prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Undo label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// `output.blackout` / `output.freeze` params (absent `on` = on).
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct OnOffParams {
+    /// On (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+}
+
+/// `output.dim` params.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct DimParams {
+    /// Master dimmer 0..1.
+    pub level: f32,
+}
+
+/// Transport position / tempo (06 §7.2 subset, 07 R5).
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct TransportSnap {
+    /// Playing.
+    pub playing: bool,
+    /// Tempo.
+    pub bpm: f64,
+    /// Song position in beats.
+    pub beat: f64,
+    /// Engine `MonoNs` of the snapshot frame.
+    #[specta(type = Number)]
+    pub at_ns: u64,
+}
+
+/// `live.state` notification (latest-wins, ≤ 30/s).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct LiveStateMsg {
+    /// Epoch of the readback.
+    #[specta(type = Number)]
+    pub epoch: u64,
+    /// Transport.
+    pub transport: TransportSnap,
+    /// Slots with an active live override.
+    pub live_slots: Vec<u32>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Show-derived notifications
+
+/// One `ctl.slots` entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct SlotInfo {
+    /// Slot index (the `values` stream key).
+    pub slot: u32,
+    /// Live parameter path.
+    pub path: String,
+    /// Components (1 scalar, 2..4 vectors / colours).
+    pub len: u8,
+}
+
+/// `ctl.slots` notification (per epoch).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct CtlSlotsMsg {
+    /// Epoch.
+    #[specta(type = Number)]
+    pub epoch: u64,
+    /// Slots.
+    pub slots: Vec<SlotInfo>,
+}
+
+/// `stage.layout` notification (07 R2).
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct StageLayout {
+    /// Epoch (low 32 bits, matches the LXB1 header).
+    pub epoch: u32,
+    /// Topology version.
+    #[specta(type = Number)]
+    pub topo_version: u64,
+    /// Geometry version.
+    #[specta(type = Number)]
+    pub geom_version: u64,
+    /// Pixels.
+    pub len: u32,
+    /// Emitters.
+    pub emitter_count: u32,
+}
+
+/// `telemetry.layout` kernel (07 R9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct KernelInfo {
+    /// Kernel index.
+    pub id: u32,
+    /// Node indices fused into it.
+    pub nodes: Vec<u32>,
+}
+
+/// `telemetry.layout` instance (07 R9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct TelemetryInstance {
+    /// Instance index (`NodeTiming.instance`).
+    pub idx: u32,
+    /// Owner (`GraphOwner` JSON, 02).
+    #[specta(type = Unknown)]
+    pub owner: Value,
+    /// Graph id.
+    pub graph: String,
+    /// Node ids by node index.
+    pub nodes: Vec<String>,
+    /// Kernels.
+    pub kernels: Vec<KernelInfo>,
+}
+
+/// `telemetry.layout` notification (07 R9).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct TelemetryLayout {
+    /// Epoch (low 32 bits).
+    pub epoch: u32,
+    /// Instances.
+    pub instances: Vec<TelemetryInstance>,
+}
+
+/// `diag` notification (full replace per epoch).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct DiagMsg {
+    /// Epoch.
+    #[specta(type = Number)]
+    pub epoch: u64,
+    /// Doc rev compiled.
+    #[specta(type = Number)]
+    pub rev: u64,
+    /// Diagnostics.
+    pub diagnostics: Vec<wire::Diagnostic>,
+}
+
+/// `doc.reset` notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct DocResetMsg {
+    /// Current rev.
+    #[specta(type = Number)]
+    pub rev: u64,
+    /// `"lag"`, `"project_open"`, `"recover"`, …
+    pub reason: String,
+}
+
+/// `client.error` notification (async errors of notification-style requests).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ClientErrorMsg {
+    /// Method.
+    pub method: String,
+    /// Path, if the error is about one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The error (`LuxError` JSON).
+    pub error: LuxErrorData,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Graph / stage queries
+
+/// `graph.types` params (07 R8).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GraphTypesParams {
+    /// Graph id.
+    pub graph: String,
+    /// Instance (`GraphOwner` JSON), first running instance if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Unknown>)]
+    pub instance: Option<Value>,
+}
+
+/// One resolved port (07 R8).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct PortTypeInfo {
+    /// Node id.
+    pub node: String,
+    /// Port key.
+    pub port: String,
+    /// `"in"` / `"out"`.
+    pub dir: String,
+    /// Resolved port type (`PortType` JSON, 02 §3).
+    #[specta(type = Unknown)]
+    pub resolved: Value,
+    /// `"compile"`, `"control"` or `"render"`.
+    pub rate: String,
+    /// Frames of latency.
+    pub latency: u32,
+}
+
+/// `graph.types` result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GraphTypesResult {
+    /// Ports.
+    pub ports: Vec<PortTypeInfo>,
+    /// Epoch the types belong to.
+    #[specta(type = Number)]
+    pub epoch: u64,
+}
+
+/// `stage.pixel_geometry` params / REST query (07 R2).
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct PixelGeometryParams {
+    /// Expected topology version (`409` if different).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Number>)]
+    pub topo: Option<u64>,
+    /// Expected geometry version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Number>)]
+    pub geom: Option<u64>,
+    /// Comma-separated optional fields (`pos` is always present): `emitter`, `flags`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<String>,
+}
+
+/// `params.list` params.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct ParamsListParams {
+    /// Path prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Only params with a live slot.
+    #[serde(default)]
+    pub live_only: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streams
+
+/// `stream.open` params (01 §10.8).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct StreamOpenParams {
+    /// Kind.
+    pub kind: StreamKind,
+    /// Rate (frames per second, ≤ render rate).
+    pub rate_hz: f32,
+    /// Kind-specific params ([`PixelsStreamParams`], [`NodeTapParams`], [`ValuesStreamParams`]).
+    #[serde(default)]
+    #[specta(type = Unknown)]
+    pub params: Value,
+}
+
+/// `pixels` stream params.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(default)]
+pub struct PixelsStreamParams {
+    /// Tap.
+    pub tap: PixelTap,
+    /// Mixer track index for `tap = "track"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track: Option<u16>,
+    /// Format.
+    pub format: PixelFormat,
+    /// `[first, end)` PixelTable range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<[u32; 2]>,
+    /// Decimation (every n-th pixel).
+    pub decimate: u16,
+    /// Encoding.
+    pub encoding: PixelEncoding,
+    /// Bandwidth cap (kbit/s); 0 = none.
+    pub max_kbps: u32,
+}
+
+impl Default for PixelsStreamParams {
+    fn default() -> Self {
+        Self {
+            tap: PixelTap::Master,
+            track: None,
+            format: PixelFormat::Rgb8,
+            range: None,
+            decimate: 1,
+            encoding: PixelEncoding::DeltaLz4,
+            max_kbps: 0,
+        }
+    }
+}
+
+/// `node_tap` preview spec.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(untagged)]
+pub enum NodeTapPreview {
+    /// Thumbnail image.
+    Thumb {
+        /// `[w, h]`.
+        thumb: [u16; 2],
+    },
+    /// `"scalar"`: the port's control value.
+    Scalar(String),
+}
+
+/// `node_tap` stream params (07 R14).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct NodeTapParams {
+    /// Graph.
+    pub graph: String,
+    /// Instance (`GraphOwner` JSON); a budgeted preview instance is created if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Unknown>)]
+    pub instance: Option<Value>,
+    /// Node.
+    pub node: String,
+    /// Output port.
+    pub port: String,
+    /// Preview kind.
+    pub preview: NodeTapPreview,
+}
+
+/// `values` stream params.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct ValuesStreamParams {
+    /// Only these slots (all if absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<Vec<u32>>,
+}
+
+/// `stream.open` result.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct StreamOpenResult {
+    /// Allocated id (the LXB1 `stream_id`).
+    pub stream_id: u16,
+}
+
+/// `stream.update` params.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct StreamUpdateParams {
+    /// Stream.
+    pub stream_id: u16,
+    /// Force a keyframe (07 R3).
+    #[serde(default)]
+    pub force_keyframe: bool,
+    /// New rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_hz: Option<f32>,
+    /// New kind-specific params.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Unknown>)]
+    pub params: Option<Value>,
+}
+
+/// `stream.close` params.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct StreamCloseParams {
+    /// Stream.
+    pub stream_id: u16,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Projects and assets
+
+/// `project.new` params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ProjectNewParams {
+    /// Where to create it.
+    pub path: String,
+    /// Project name.
+    pub name: String,
+}
+
+/// `project.open` params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ProjectOpenParams {
+    /// Project path (directory or zip).
+    pub path: String,
+    /// Options.
+    #[serde(default)]
+    pub opts: wire::OpenOpts,
+}
+
+/// `project.save` params.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct ProjectSaveParams {
+    /// Options.
+    #[serde(default)]
+    pub opts: wire::SaveOpts,
+}
+
+/// `project.save_as` params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ProjectSaveAsParams {
+    /// Target path.
+    pub path: String,
+    /// Options.
+    #[serde(default)]
+    pub opts: wire::SaveOpts,
+}
+
+/// `project.recover` params.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ProjectRecoverParams {
+    /// Choice.
+    pub choice: wire::RecoveryChoice,
+}
+
+/// `asset.upload.begin` params (01 §10.10).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct UploadBeginParams {
+    /// File name (extension picks the stored blob's extension).
+    pub name: String,
+    /// Total bytes.
+    #[specta(type = Number)]
+    pub size: u64,
+    /// Expected sha256 (lowercase hex).
+    pub sha256: String,
+    /// MIME type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+}
+
+/// `asset.upload.begin` result.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct UploadBeginResult {
+    /// Upload id (the LXB1 `stream_id` of kind `0x80` chunks).
+    pub upload_id: u16,
+    /// Bytes per chunk (every chunk but the last is exactly this long).
+    pub chunk_size: u32,
+}
+
+/// `asset.upload.end` params.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct UploadEndParams {
+    /// Upload id.
+    pub upload_id: u16,
+}
+
+/// `asset.upload.end` / `POST /api/v1/assets` result: register it with
+/// `Command::Asset({op: "register", asset})`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct UploadEndResult {
+    /// Asset id.
+    pub asset_id: String,
+    /// sha256 (lowercase hex).
+    pub hash: String,
+    /// The `AssetRef` to register (06 §16.7).
+    #[specta(type = Unknown)]
+    pub asset: Value,
+}
+
+/// `PUT /api/v1/params/{*path}` body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ParamPutBody {
+    /// Value.
+    #[specta(type = Unknown)]
+    pub value: Value,
+    /// `"live"` (default) or `"doc"`.
+    #[serde(default)]
+    pub mode: ParamWriteMode,
+}
+
+/// Where a REST param write goes.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamWriteMode {
+    /// Live override.
+    #[default]
+    Live,
+    /// Document default (undoable command).
+    Doc,
+}
+
+/// JSON-RPC error object (01 §21).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct RpcErrorObject {
+    /// JSON-RPC code.
+    pub code: i32,
+    /// Human-readable message.
+    pub message: String,
+    /// `LuxError` JSON (`{code: "Busy", …}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<LuxErrorData>,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn topic_names_match_serde() {
+        for t in Topic::ALL {
+            assert_eq!(serde_json::to_value(t).unwrap(), json!(t.method()));
+        }
+        let bits: u32 = Topic::ALL.iter().map(|t| t.bit()).sum();
+        assert_eq!(bits.count_ones() as usize, Topic::ALL.len());
+    }
+
+    #[test]
+    fn live_set_shapes() {
+        let one: LiveSetParams =
+            serde_json::from_value(json!({"path": "/mixer/master/intensity", "value": 0.5}))
+                .unwrap();
+        assert!(matches!(one, LiveSetParams::One(_)));
+        let many: LiveSetParams =
+            serde_json::from_value(json!({"items": [{"path": "/a", "value": 1}]})).unwrap();
+        assert!(matches!(many, LiveSetParams::Many { items } if items.len() == 1));
+    }
+
+    #[test]
+    fn hello_auth_is_redacted_in_debug() {
+        let a = HelloAuth::Token {
+            token: "secret".into(),
+        };
+        assert!(!format!("{a:?}").contains("secret"));
+    }
+
+    #[test]
+    fn pixels_params_defaults() {
+        let p: PixelsStreamParams = serde_json::from_value(json!({"format": "rgbw8"})).unwrap();
+        assert_eq!(p.format, PixelFormat::Rgbw8);
+        assert_eq!(p.encoding, PixelEncoding::DeltaLz4);
+        assert_eq!(p.decimate, 1);
+    }
+}

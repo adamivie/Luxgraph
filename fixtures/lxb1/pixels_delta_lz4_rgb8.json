@@ -1,0 +1,4 @@
+{
+  "frames": 12,
+  "description": "pixels rgb8, delta+lz4 against the last keyframe (keyframe every 5 frames), 300 px"
+}

@@ -15,6 +15,9 @@ members = [
     "crates/lux-color",
     "crates/lux-output",
     "crates/lux-engine",
+    "crates/lux-commands",
+    "crates/lux-persist",
+    "crates/lux-api",
     "tools/lux-recv",
 ]
 default-members = [
@@ -29,6 +32,9 @@ default-members = [
     "crates/lux-color",
     "crates/lux-output",
     "crates/lux-engine",
+    "crates/lux-commands",
+    "crates/lux-persist",
+    "crates/lux-api",
     "tools/lux-recv",
 ]
 
@@ -53,6 +59,9 @@ lux-show = { path = "crates/lux-show" }
 lux-color = { path = "crates/lux-color" }
 lux-output = { path = "crates/lux-output" }
 lux-recv = { path = "tools/lux-recv" }
+lux-commands = { path = "crates/lux-commands" }
+lux-persist = { path = "crates/lux-persist" }
+lux-api = { path = "crates/lux-api" }
 
 # ---- serialization / data ----
 serde = { version = "1.0.229", features = ["derive", "rc"] }
@@ -91,9 +100,28 @@ signal-hook = "0.4.6"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 png = "0.18.1"
 
+# ---- M1a: API / persistence (added by the M1a interfaces pass) ----
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "fs", "signal"] }
+axum = { version = "0.8.9", features = ["ws", "http1", "json", "tokio"] }
+specta = { version = "=2.0.0-rc.28", features = ["derive"] }
+sha2 = "0.11.3"
+crc32c = "0.6.9"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+lz4_flex = "0.14.2"
+base64 = "0.23.1"
+subtle = "2.6.1"
+tempfile = "3"
+ryu = "1.0.23"
+# ---- M1a: API (api owner) ----
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+specta-typescript = "0.0.15"
+specta-serde = "0.0.15"
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
 # ---- testing ----
 proptest = "1.12.0"
-insta = { version = "1.49.0", features = ["json"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

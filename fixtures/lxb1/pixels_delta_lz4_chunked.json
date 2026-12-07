@@ -1,0 +1,4 @@
+{
+  "frames": 12,
+  "description": "pixels rgb8, delta+lz4, 5000 px, frames split into 4096-byte chunks"
+}

@@ -317,6 +317,18 @@ impl ParamTableBuilder {
         Ok(id)
     }
 
+    /// Number of slots allocated so far (the next insert gets `SlotId(len)`).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.metas.len()
+    }
+
+    /// True if no slot has been allocated.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.metas.is_empty()
+    }
+
     /// Finishes the table.
     #[must_use]
     pub fn build(mut self) -> ParamTable {
