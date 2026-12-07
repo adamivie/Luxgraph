@@ -391,6 +391,7 @@ The Studio must look and feel like a premium instrument. These are **acceptance 
 | `06-arrangement-persistence.md` | Transport (single owner), timeline, automation, recording, tempo map, timecode (generation via Output jobs), FSEQ/xsq, project file format (authoritative layout and tags), migrations, autosave |
 | `07-studio-ux.md` | Studio UI: layout, views, node editor, previews, prop editor, performance layouts, mapping UX, show mode, remote UI |
 | `08-ai.md` | MCP/agent API, text→patch/shader, music intelligence, co-pilot, camera mapping (scan mode), generative video, AI governor, safety and evaluation |
+| `09-decks-displays-patching.md` | **Normative amendment** (wins over 02/03/04/05/07 where they conflict): expandable decks (N decks × N channels × N effect layers, crossfade groups, stack clips), multi-window/multi-display layouts and hot-plug, patching without channel maths (derived addresses, `AddressMap`, lookup both ways, wiring pictures, controller config sync), and removal of the strobe limiter |
 
 ## 18. Spine changes (status)
 
@@ -401,6 +402,7 @@ The spine itself proposes no changes. Verdicts on the subsystem specs' proposals
 
 ## Changelog
 
+* **v0.2.1 (2026-12-07)** — Added `09-decks-displays-patching.md` (normative amendment). The §5.4 step 6 strobe limiter is removed by 09 Part D.
 * **v0.2 (2026-12-07)** — Reconciled with `ERRATA-review-1.md`.
   * §2: principle clarifications (nothing-UI-only scope, one-frame-late rule, Graveyard drops, Supervisor watchdog, f16-or-better, premultiplied, world coordinates, `safety.config` never for agents).
   * §3: JSON-RPC 2.0/`luxgraph.v1` framing, MCP at `/mcp` + stdio bridge, ports 7700/tcp and 7701/udp, independent window clients, `ClientKind`/`SourceTag` owned by 01, no network API in M0.
