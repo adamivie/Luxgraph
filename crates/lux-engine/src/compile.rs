@@ -156,20 +156,18 @@ impl ShowCompiler {
                 clip: fixed.clip,
                 voice: 0,
             };
-            let prefix = match ParamPath::new(&format!(
-                "/tracks/{}/clips/{}/graph",
-                track.id, fixed.clip
-            )) {
-                Ok(p) => p,
-                Err(e) => {
-                    diagnostics.push(
-                        Diagnostic::error(codes::PARAM_PREFIX, e.to_string())
-                            .with_target(target)
-                            .with_epoch(epoch),
-                    );
-                    continue;
-                }
-            };
+            let prefix =
+                match ParamPath::new(&format!("/tracks/{}/clips/{}/graph", track.id, fixed.clip)) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        diagnostics.push(
+                            Diagnostic::error(codes::PARAM_PREFIX, e.to_string())
+                                .with_target(target)
+                                .with_epoch(epoch),
+                        );
+                        continue;
+                    }
+                };
             let compiled = catch_unwind(AssertUnwindSafe(|| {
                 GraphCompiler.compile(graph, owner, &prefix, &mut params, &cx)
             }));
@@ -214,9 +212,7 @@ impl ShowCompiler {
         }
 
         // Mixer (05).
-        let mixer_out = compile_mixer(&doc.mixer, &mut params, &|t| {
-            instance_of.get(&t).copied()
-        });
+        let mixer_out = compile_mixer(&doc.mixer, &mut params, &|t| instance_of.get(&t).copied());
         diagnostics.extend(
             mixer_out
                 .diagnostics

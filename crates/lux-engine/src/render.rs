@@ -159,7 +159,6 @@ impl TrackSource for Tracks<'_, '_> {
 
 /// The Render tick and everything it owns. Runs on the Render thread (inside the render pool,
 /// see [`render_main`]) or offline.
-#[derive(Debug)]
 pub struct Renderer {
     state: RtState,
     io: RenderIo,
@@ -176,6 +175,16 @@ pub struct Renderer {
     last_frame_time: Option<MonoNs>,
     pending_rate: Option<f32>,
     counters: RenderCounters,
+}
+
+impl std::fmt::Debug for Renderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Renderer")
+            .field("epoch", &self.state.epoch)
+            .field("nominal_hz", &self.nominal_hz)
+            .field("counters", &self.counters)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Renderer {
@@ -274,7 +283,11 @@ impl Renderer {
             if let ControlEvent::Transport(t) = ev
                 && self.state.transport.apply(t, frame_time) == lux_show::ApplyOutcome::Unsupported
             {
-                rt_log!(Warn, "transport op {} is not supported in this version", t.op as u8);
+                rt_log!(
+                    Warn,
+                    "transport op {} is not supported in this version",
+                    t.op as u8
+                );
                 self.counters.events_discarded += 1;
             }
         }
@@ -352,7 +365,12 @@ impl Renderer {
             let rt_events = &mut self.io.rt_events;
             let dropped = &mut self.counters.rt_events_dropped;
             rt.drain_faults(|node| {
-                rt_log!(Warn, "node {} of instance {} faulted (quarantined)", node, i);
+                rt_log!(
+                    Warn,
+                    "node {} of instance {} faulted (quarantined)",
+                    node,
+                    i
+                );
                 let ev = RtEvent::NodeFault {
                     instance: u32::try_from(i).unwrap_or(u32::MAX),
                     node,
@@ -412,6 +430,8 @@ impl Renderer {
             back.plan = Some(Arc::clone(&show.output_plan));
         }
         back.flags = flags;
+        let node_count = u16::try_from(show.graphs.iter().map(|g| g.nodes.len()).sum::<usize>())
+            .unwrap_or(u16::MAX);
         self.io.frame_bus.publish();
         if self
             .pending_encoded
@@ -424,13 +444,7 @@ impl Renderer {
         let t_pub = self.clock.now();
         stats.add_phase(Phase::Publish, ns_between(t_color, t_pub));
         stats.flags = flags;
-        stats.node_count = u16::try_from(
-            show.graphs
-                .iter()
-                .map(|g| g.nodes.len())
-                .sum::<usize>(),
-        )
-        .unwrap_or(u16::MAX);
+        stats.node_count = node_count;
         self.finish_tick(stats, t_start, frame);
     }
 
@@ -456,7 +470,7 @@ impl Renderer {
         let mut new_slots = mem::take(&mut sw.new_slots);
         {
             let old = self.state.slots.as_slice();
-            for &(o, n) in sw.slot_carry.iter() {
+            for &(o, n) in &sw.slot_carry {
                 if let (Some(old), Some(new)) = (old.get(o as usize), new_slots.get_mut(n as usize))
                 {
                     carry_slot(old, new);
@@ -514,11 +528,17 @@ impl Renderer {
                     s.smoothing_ms = smoothing_ms;
                     s.last_change_frame = frame.0;
                 }),
-                ControlEvent::SetSlotNorm { slot, norm, source, .. } => {
+                ControlEvent::SetSlotNorm {
+                    slot, norm, source, ..
+                } => {
                     let meta = metas.and_then(|m| m.get(slot.index()));
                     match (self.state.slots.get_mut(slot), meta) {
                         (Some(s), Some(m)) => {
-                            let n = if norm.is_finite() { norm.clamp(0.0, 1.0) } else { 0.0 };
+                            let n = if norm.is_finite() {
+                                norm.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
                             let v = m.min + (m.max - m.min) * n;
                             s.live_value = m.clamp([v, 0.0, 0.0, 0.0]);
                             s.live_active = true;
@@ -584,7 +604,10 @@ impl Renderer {
         if let Err(item) = self.overflow.push(item) {
             // Bounded leak instead of a stall or an RT-thread drop (01 §7.6).
             self.counters.leaked_retirements += 1;
-            rt_log!(Error, "retired ring and overflow full; leaking one retirement");
+            rt_log!(
+                Error,
+                "retired ring and overflow full; leaking one retirement"
+            );
             #[allow(clippy::mem_forget)] // documented 01 §7.6 policy
             mem::forget(item);
         }
@@ -690,14 +713,11 @@ pub fn render_main(
         }
         let mut renderer = renderer;
         let clock = Arc::clone(&renderer.clock);
-        let grid = match FrameGrid::aligned(hz) {
-            Ok(g) => g,
-            Err(_) => {
-                rt_log!(Error, "invalid render rate; render loop not started");
-                cfg.failed.store(true, Ordering::Release);
-                cfg.stop.store(true, Ordering::Release);
-                return Some(renderer);
-            }
+        let Ok(grid) = FrameGrid::aligned(hz) else {
+            rt_log!(Error, "invalid render rate; render loop not started");
+            cfg.failed.store(true, Ordering::Release);
+            cfg.stop.store(true, Ordering::Release);
+            return Some(renderer);
         };
         let mut pacer = GridPacer::new(grid, clock.now(), GridPacer::DEFAULT_MAX_LATE_PERIODS);
         let mut ticks: u64 = 0;
@@ -711,11 +731,11 @@ pub fn render_main(
                 }
                 let section = (ticks >= WARMUP_TICKS).then(RtSection::enter);
                 renderer.tick(timing.frame, timing.deadline, timing.lateness, pool);
-                if let Some(rate) = renderer.take_rate_change() {
-                    if pacer.set_rate(f64::from(rate)).is_ok() {
-                        renderer.nominal_hz = rate;
-                        renderer.emit(RtEvent::RateChanged { hz: rate });
-                    }
+                if let Some(rate) = renderer.take_rate_change()
+                    && pacer.set_rate(f64::from(rate)).is_ok()
+                {
+                    renderer.nominal_hz = rate;
+                    renderer.emit(RtEvent::RateChanged { hz: rate });
                 }
                 if let Some(s) = section {
                     let v = s.violations();

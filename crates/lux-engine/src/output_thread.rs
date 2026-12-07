@@ -63,7 +63,7 @@ pub fn output_main(
             break;
         }
         loops += 1;
-        if loops % RETIRE_POLL_LOOPS == 0 {
+        if loops.is_multiple_of(RETIRE_POLL_LOOPS) {
             hand_back_retired(&mut scheduler, &mut io);
         }
     }
@@ -79,7 +79,10 @@ fn hand_back_retired(scheduler: &mut OutputScheduler, io: &mut OutputIo) {
     lux_core::rt_unchecked!({
         for pkg in scheduler.take_retired() {
             if let Err(rtrb::PushError::Full(pkg)) = io.retired.push(pkg) {
-                rt_log!(Warn, "output retired ring full; dropping a package on Output");
+                rt_log!(
+                    Warn,
+                    "output retired ring full; dropping a package on Output"
+                );
                 drop(pkg);
             }
         }
