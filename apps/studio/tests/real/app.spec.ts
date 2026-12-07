@@ -87,6 +87,9 @@ test('Output mode lists the real controllers with their protocols, endpoints and
     'aria-pressed',
     'false',
   );
+  await palette(page, 'Show History panel');
+  await expect(undoHistory(page)).toHaveCount(1);
+  await page.locator('body').click({ position: { x: 2, y: 2 } });
   await page.keyboard.press('Control+z');
   await expect(page.getByRole('button', { name: 'Output enabled: Matrix bottom DDP' })).toHaveAttribute(
     'aria-pressed',
@@ -141,22 +144,27 @@ test('undo and redo from the palette and the keyboard reach the engine', async (
   await expect.poll(() => probe.docGet(MASTER_DOC)).toBe(0);
   await expect.poll(() => probe.brightness).toBe(0);
 
+  // Undo and redo are offered only while the engine's history allows them, so each step waits
+  // until the history (shown in the History panel) has caught up, as a user sees it before
+  // pressing on.
+  await palette(page, 'Show History panel');
+  const history = page.getByRole('list', { name: 'Undo history' });
+  const redoEntries = history.getByRole('button', { name: /^Redo to / });
+  await expect(history.getByRole('button', { name: /^Revert to / })).toHaveCount(1);
+
   // Palette.
   await palette(page, 'Undo');
   await expect(master).toHaveAttribute('aria-valuenow', '1');
+  await expect(redoEntries).toHaveCount(1);
   await expect.poll(() => probe.docGet(MASTER_DOC)).toBe(1);
   await expect.poll(() => probe.brightness ?? 0).toBeGreaterThan(0);
   await palette(page, 'Redo');
   await expect(master).toHaveAttribute('aria-valuenow', '0');
+  await expect(redoEntries).toHaveCount(0);
   await expect.poll(() => probe.docGet(MASTER_DOC)).toBe(0);
   await expect.poll(() => probe.brightness).toBe(0);
 
-  // Shortcuts, with the focus outside any text field: Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y. Undo and
-  // redo are offered only while the engine's history allows them, so each step waits until the
-  // history (shown in the History panel) has caught up, as a user sees it before pressing on.
-  await palette(page, 'Show History panel');
-  const redoEntries = page.getByRole('list', { name: 'Undo history' }).getByRole('button', { name: /^Redo to / });
-  await expect(redoEntries).toHaveCount(0);
+  // Shortcuts, with the focus outside any text field: Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y.
   await page.locator('body').click({ position: { x: 2, y: 2 } });
   await page.keyboard.press('Control+z');
   await expect(master).toHaveAttribute('aria-valuenow', '1');
