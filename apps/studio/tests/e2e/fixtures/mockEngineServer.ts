@@ -1,0 +1,128 @@
+/**
+ * A real WebSocket endpoint for e2e tests, backed by the in-process
+ * MockEngine with the M1a emulation layer (tests/unit/support/m1aEngine.ts).
+ * Each browser connection is bridged to one MockSocket; test controls (drop,
+ * refuse, inspect received messages and the document) act on the engine.
+ */
+
+import { type AddressInfo } from 'node:net';
+
+import { type WebSocket, WebSocketServer } from 'ws';
+
+/** The parts of a MockSocket the bridge drives (structural; the engine module is loaded at run time). */
+interface BridgedSocket {
+  onopen: ((ev: unknown) => unknown) | null;
+  onmessage: ((ev: { readonly data: unknown }) => unknown) | null;
+  onclose: ((ev: { readonly code: number; readonly reason: string }) => unknown) | null;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+}
+
+export interface ReceivedMessage {
+  readonly method: string;
+  readonly params: unknown;
+}
+
+export interface EngineControls {
+  socketFactory(url: string): BridgedSocket;
+  refuseConnections: boolean;
+  dropAll(code?: number): void;
+  allReceived(method?: string): ReceivedMessage[];
+  getAt(pointer: string): unknown;
+}
+
+export interface M1aControls {
+  readonly engine: EngineControls;
+  undoLabels(): string[];
+}
+
+interface M1aModule {
+  readonly createM1aEngine: () => M1aControls;
+}
+
+function isM1aModule(v: unknown): v is M1aModule {
+  return (
+    typeof v === 'object' && v !== null && typeof (v as { createM1aEngine?: unknown }).createM1aEngine === 'function'
+  );
+}
+
+/** Node 22 has no global CloseEvent; the MockEngine constructs one when it closes a socket. */
+function ensureCloseEvent(): void {
+  if (typeof (globalThis as { CloseEvent?: unknown }).CloseEvent === 'function') return;
+  class CloseEventPolyfill extends Event {
+    readonly code: number;
+    readonly reason: string;
+    readonly wasClean: boolean;
+    constructor(type: string, init: { code?: number; reason?: string; wasClean?: boolean } = {}) {
+      super(type);
+      this.code = init.code ?? 0;
+      this.reason = init.reason ?? '';
+      this.wasClean = init.wasClean ?? false;
+    }
+  }
+  Object.defineProperty(globalThis, 'CloseEvent', { value: CloseEventPolyfill, configurable: true, writable: true });
+}
+
+export interface MockEngineServer {
+  readonly url: string;
+  readonly m1a: M1aControls;
+  readonly close: () => Promise<void>;
+}
+
+export async function startMockEngineServer(): Promise<MockEngineServer> {
+  ensureCloseEvent();
+  // Loaded at run time so the e2e TypeScript project does not compile the app's sources.
+  const modulePath = new URL('../../unit/support/m1aEngine.ts', import.meta.url).href;
+  const mod: unknown = await import(modulePath);
+  if (!isM1aModule(mod)) throw new Error('m1aEngine module has no createM1aEngine');
+  const m1a = mod.createM1aEngine();
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/ws' });
+  await new Promise<void>((resolve) => {
+    wss.once('listening', resolve);
+  });
+  const { port } = wss.address() as AddressInfo;
+  const url = `ws://127.0.0.1:${String(port)}/ws`;
+
+  wss.on('connection', (ws: WebSocket) => {
+    const sock = m1a.engine.socketFactory(url);
+    const early: string[] = [];
+    let open = false;
+    sock.onopen = () => {
+      open = true;
+      for (const m of early.splice(0)) sock.send(m);
+    };
+    sock.onmessage = (ev) => {
+      if (ws.readyState !== ws.OPEN) return;
+      const d = ev.data;
+      if (typeof d === 'string') ws.send(d);
+      else if (d instanceof ArrayBuffer) ws.send(Buffer.from(d));
+    };
+    sock.onclose = (ev) => {
+      // Engine-side drops reach the browser as a clean "service restart" close (no console noise).
+      if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING)
+        ws.close(ev.code >= 3000 ? ev.code : 1012, ev.reason);
+    };
+    ws.on('message', (data: Buffer, isBinary: boolean) => {
+      if (isBinary) return;
+      const text = data.toString('utf8');
+      if (open) sock.send(text);
+      else early.push(text);
+    });
+    ws.on('close', () => {
+      sock.close();
+    });
+  });
+
+  return {
+    url,
+    m1a,
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const c of wss.clients) c.terminate();
+        wss.close(() => {
+          resolve();
+        });
+      }),
+  };
+}

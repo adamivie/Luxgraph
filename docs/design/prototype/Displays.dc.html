@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LuxGraph Studio — Displays</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07080B}
+a{color:#7CC4FF}a:hover{color:#E8EAF0}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-feature-settings:"tnum" 1,"zero" 1}
+.glass{position:relative;isolation:isolate;background:linear-gradient(180deg,rgba(255,255,255,0.05) 0%,rgba(255,255,255,0) 36%,rgba(0,0,0,0.10) 100%),rgba(18,20,28,0.62);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid transparent;box-shadow:inset 0 1px 0 rgba(255,255,255,0.10),0 10px 30px rgba(0,0,0,0.5),0 1px 2px rgba(0,0,0,0.5);border-radius:12px}
+.glass::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.06;mix-blend-mode:overlay;pointer-events:none}
+.glass::after{content:"";position:absolute;inset:-1px;z-index:-1;border-radius:inherit;padding:1px;background:linear-gradient(170deg,rgba(255,255,255,0.26),rgba(255,255,255,0.06) 30%,rgba(255,255,255,0.03) 70%,rgba(255,255,255,0.10));-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
+.grain{position:absolute;inset:0;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.045;mix-blend-mode:overlay;pointer-events:none}
+.vignette{position:absolute;inset:0;background:radial-gradient(ellipse 85% 75% at 50% 40%,transparent 55%,rgba(0,0,0,0.55));pointer-events:none}
+.metal{background:radial-gradient(circle at 35% 26%,rgba(255,255,255,0.22),transparent 42%),repeating-conic-gradient(from 0deg,rgba(255,255,255,0.045) 0deg 1.5deg,rgba(0,0,0,0.05) 1.5deg 3deg),radial-gradient(circle at 35% 30%,#3E4352 0%,#23262F 55%,#101217 100%)}
+.capbar{background:linear-gradient(180deg,rgba(255,255,255,0.16),rgba(255,255,255,0.02) 45%,rgba(0,0,0,0.25)),repeating-linear-gradient(90deg,rgba(255,255,255,0.05) 0 1px,transparent 1px 2px),linear-gradient(180deg,#3E4352,#101217)}
+.sheen{background-image:linear-gradient(125deg,rgba(255,255,255,0.13) 0%,rgba(255,255,255,0.02) 34%,rgba(255,255,255,0) 60%)}
+.phys{transition:transform 160ms cubic-bezier(0.34,1.3,0.64,1),filter 160ms}
+.phys:hover{transform:translateY(-1px);filter:brightness(1.12)}
+.phys:active{transform:translateY(2px);filter:brightness(0.95);transition-duration:120ms}
+.phys:focus-visible{outline:2px solid #7CC4FF;outline-offset:2px}
+@keyframes tw{0%,100%{opacity:0.25}50%{opacity:1}}
+@keyframes flow{from{background-position:0 0}to{background-position:200% 0}}
+@keyframes q{0%,49%{box-shadow:0 0 0 1.5px #7CF3FF,0 0 12px rgba(124,243,255,0.7)}50%,100%{box-shadow:0 0 0 1.5px rgba(124,243,255,0.3)}}
+.tw{animation:tw 1.6s ease-in-out infinite}.flow{animation:flow 2.4s linear infinite}.queued{animation:q 0.94s steps(1) infinite}
+@keyframes beat{0%,22%{background:#FF8A3D;box-shadow:0 0 6px rgba(255,138,61,0.9),0 0 14px rgba(255,138,61,0.5)}23%,100%{background:#2A2E3A;box-shadow:none}}
+@keyframes strobe{0%,14%{opacity:1}15%,100%{opacity:0.06}}
+.beat{animation:beat 1.875s steps(1) infinite}.strobe{animation:strobe 0.334s steps(1) infinite}.frozen *{animation-play-state:paused!important}
+.knob-brush{background:repeating-conic-gradient(from 0deg,rgba(255,255,255,0.05) 0deg 1.5deg,rgba(0,0,0,0.06) 1.5deg 3deg),radial-gradient(circle at 35% 30%,#3E4352 0%,#23262F 55%,#101217 100%)}
+.knob-spec{background:radial-gradient(ellipse 58% 38% at 40% 22%,rgba(255,255,255,0.30),transparent 70%),radial-gradient(circle at 50% 50%,transparent 62%,rgba(0,0,0,0.35) 100%)}
+.well-slot:hover{box-shadow:inset 0 2px 4px rgba(0,0,0,0.6),inset 0 0 0 1px rgba(255,255,255,0.08)}
+.rng{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:grab}
+@media (prefers-reduced-motion:reduce){.tw,.flow,.queued,.beat,.strobe{animation:none}.phys,.phys:hover{transition:none;transform:none}}
+.lbl{font-size:11px;color:#A3A8B8}.ttl{font-size:13px;font-weight:600}
+.seg{display:flex;gap:2px;padding:2px;border-radius:7px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7)}
+.seg button{flex:1;min-width:0;border:0;cursor:pointer;font:inherit;font-size:12px;padding:6px 10px;border-radius:5px;white-space:nowrap}
+.key{border:1px solid rgba(255,255,255,0.10);cursor:pointer;font:inherit;color:#E8EAF0;background:linear-gradient(125deg,rgba(255,255,255,0.12),rgba(255,255,255,0) 50%),linear-gradient(180deg,rgba(255,255,255,0.05),rgba(0,0,0,0.22)),rgba(30,33,44,0.78);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 3px 8px rgba(0,0,0,0.45)}
+.mons{display:grid;gap:18px;grid-template-columns:repeat(3,minmax(0,1fr));align-items:end}
+@media (max-width:900px){.mons{grid-template-columns:minmax(0,1fr)}}
+.bezel{position:relative;border-radius:12px;padding:10px;background:linear-gradient(160deg,#2A2E39,#12141A 40%,#0B0C10);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),inset 0 -1px 0 rgba(0,0,0,0.6),0 18px 40px rgba(0,0,0,0.6)}
+.screen{position:relative;aspect-ratio:16/10;border-radius:4px;overflow:hidden;background:radial-gradient(ellipse 60% 50% at 50% 0%,rgba(255,255,255,0.04),transparent 70%),#06070A;box-shadow:inset 0 0 0 1px rgba(255,255,255,0.05)}
+.mini{display:grid;grid-template-columns:repeat(16,minmax(0,1fr));gap:1px;padding:5px;border-radius:4px;background:#020203}
+.mini span{aspect-ratio:1}
+.pane{border-radius:5px;background:linear-gradient(180deg,rgba(255,255,255,0.05),rgba(255,255,255,0) 40%),rgba(18,20,28,0.85);box-shadow:inset 0 0 0 1px rgba(255,255,255,0.07)}
+table{border-collapse:collapse;width:100%;font-size:12px}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid rgba(255,255,255,0.06)}th{font-weight:500;color:#A3A8B8;font-size:11px}
+</style>
+</helmet>
+<div style="position:relative;min-height:820px;padding:20px;box-sizing:border-box;font-family:Inter,system-ui,sans-serif;color:#E8EAF0;background:radial-gradient(ellipse 50% 40% at 50% 30%,rgba(124,196,255,0.06),transparent 70%),linear-gradient(180deg,#0A0B10,#07080B 50%,#050608);overflow:hidden">
+<div class="grain"></div><div class="vignette"></div>
+<div style="position:relative;display:flex;flex-direction:column;gap:18px">
+  <div style="display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:12px">
+    <div style="display:flex;flex-direction:column;gap:4px;min-width:0">
+      <span style="font-size:28px;font-weight:700;letter-spacing:-0.02em;line-height:1.1">One window per display</span>
+      <span style="font-size:14px;color:#A3A8B8">{{headline}}</span>
+    </div>
+    <div class="seg" role="group" aria-label="Display layout">
+      <sc-for list="{{presets}}" as="p" hint-placeholder-count="3"><button type="button" onClick="{{p.pick}}" aria-pressed="{{p.p}}" style="color:{{p.color}};background:{{p.bg}};box-shadow:{{p.shadow}}">{{p.name}}</button></sc-for>
+    </div>
+  </div>
+
+  <div class="mons">
+    <sc-for list="{{monitors}}" as="m" hint-placeholder-count="3">
+    <figure style="margin:0;display:flex;flex-direction:column;align-items:center;gap:0;min-width:0;opacity:{{m.opacity}}">
+      <div class="bezel" style="width:100%;box-sizing:border-box">
+        <div class="screen">
+          <div style="position:absolute;inset:0;display:{{m.onShow}};flex-direction:column;gap:5px;padding:7px">
+            <div style="display:{{m.tabsShow}};gap:3px">
+              <sc-for list="{{m.tabs}}" as="tb" hint-placeholder-count="2"><span style="font-size:9px;padding:2px 7px;border-radius:4px;color:{{tb.color}};background:{{tb.bg}}">{{tb.name}}</span></sc-for>
+            </div>
+            <div style="flex:1;min-height:0;display:grid;grid-template-columns:{{m.cols}};gap:5px">
+              <sc-for list="{{m.panes}}" as="pn" hint-placeholder-count="1">
+              <div class="pane" style="display:flex;flex-direction:column;gap:4px;padding:5px;min-width:0;overflow:hidden">
+                <div style="display:flex;align-items:center;gap:4px"><span style="width:12px;height:12px;border-radius:3px;font-size:8px;font-weight:800;color:#0A0C10;display:flex;align-items:center;justify-content:center;background:{{pn.hex}};box-shadow:0 0 6px {{pn.hex}}">{{pn.letter}}</span><span style="font-size:9px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{pn.title}}</span></div>
+                <div class="mini" style="display:{{pn.gridShow}};box-shadow:inset 0 0 0 1px {{pn.ring}}"><sc-for list="{{pn.pixels}}" as="px" hint-placeholder-count="112"><span style="background:radial-gradient(circle,{{px}} 0 40%,rgba(0,0,0,0) 74%)"></span></sc-for></div>
+                <div style="display:{{pn.xfShow}};align-items:center;gap:4px"><span style="width:8px;height:8px;border-radius:2px;background:#5CB8FF"></span><div style="position:relative;flex:1;height:4px;border-radius:2px;background:#040507"><span style="position:absolute;top:-3px;left:40%;width:8px;height:10px;border-radius:2px;background:linear-gradient(180deg,#3E4352,#101217);box-shadow:inset 0 1px 0 rgba(255,255,255,0.3)"></span></div><span style="width:8px;height:8px;border-radius:2px;background:#FFB547"></span></div>
+                <sc-for list="{{pn.bars}}" as="b" hint-placeholder-count="3"><div style="display:flex;align-items:center;gap:4px;height:9px"><span style="width:3px;align-self:stretch;border-radius:1px;background:{{b.hex}};box-shadow:0 0 4px {{b.hex}}"></span><span style="flex:1;height:5px;border-radius:2px;background:linear-gradient(90deg,{{b.fill}} 0 {{b.w}}%,rgba(255,255,255,0.06) {{b.w}}%)"></span></div></sc-for>
+              </div>
+              </sc-for>
+            </div>
+          </div>
+          <div style="position:absolute;inset:0;display:{{m.offShow}};align-items:center;justify-content:center;flex-direction:column;gap:6px;background:repeating-linear-gradient(135deg,rgba(255,255,255,0.03) 0 6px,transparent 6px 12px)"><span style="font-size:13px;font-weight:600;color:#FF8FA3">No signal</span><span class="lbl">Display unplugged</span></div>
+          <div aria-hidden="true" style="position:absolute;inset:0;display:{{m.idShow}};align-items:center;justify-content:center;background:rgba(4,5,7,0.55)"><span style="font-size:72px;font-weight:800;line-height:1;color:#E8EAF0;text-shadow:0 0 18px rgba(124,196,255,0.8),0 0 40px rgba(124,196,255,0.4)">{{m.num}}</span></div>
+          <div style="position:absolute;left:0;right:0;top:0;height:40%;background:linear-gradient(170deg,rgba(255,255,255,0.06),rgba(255,255,255,0) 60%);pointer-events:none"></div>
+        </div>
+      </div>
+      <div aria-hidden="true" style="width:16%;height:22px;background:linear-gradient(90deg,#0B0C10,#2A2E39 50%,#0B0C10)"></div>
+      <div aria-hidden="true" style="width:38%;height:8px;border-radius:4px 4px 2px 2px;background:linear-gradient(180deg,#2A2E39,#0B0C10);box-shadow:0 8px 16px rgba(0,0,0,0.6)"></div>
+      <figcaption style="margin-top:10px;display:flex;flex-direction:column;align-items:center;gap:2px;text-align:center"><span class="ttl">Display {{m.num}} · {{m.role}}</span><span class="lbl">{{m.spec}}</span></figcaption>
+    </figure>
+    </sc-for>
+  </div>
+
+  <div style="display:{{toastShow}};align-items:center;gap:10px;align-self:center;padding:10px 14px;border-radius:10px;border:1px solid rgba(255,181,71,0.5);background:rgba(40,28,10,0.85);box-shadow:0 0 18px rgba(255,181,71,0.25)"><span aria-hidden="true" style="color:#FFB547">▲</span><span style="font-size:13px">{{toast}}</span></div>
+
+  <section class="glass" aria-label="Windows" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px">
+      <span class="ttl">Windows</span>
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        <button type="button" class="key phys" onClick="{{identify}}" aria-pressed="{{idP}}" style="height:30px;padding:0 12px;border-radius:8px;font-size:12px">{{idLabel}}</button>
+        <button type="button" class="key phys" onClick="{{unplug}}" aria-pressed="{{unP}}" style="height:30px;padding:0 12px;border-radius:8px;font-size:12px;color:{{unText}}">{{unLabel}}</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead><tr><th>Window</th><th>Display</th><th>Mode</th><th>Engine link</th></tr></thead>
+        <tbody>
+          <sc-for list="{{windows}}" as="w" hint-placeholder-count="3"><tr><td><span style="display:inline-flex;align-items:center;gap:8px"><span aria-hidden="true" style="width:8px;height:8px;border-radius:2px;background:{{w.hex}};box-shadow:0 0 6px {{w.hex}}"></span>{{w.name}}</span></td><td class="mono">{{w.display}}</td><td>{{w.mode}}</td><td><span style="color:#3DDC97">●</span> <span class="mono lbl">{{w.link}}</span></td></tr></sc-for>
+        </tbody>
+      </table>
+    </div>
+    <span class="lbl">Each window is a separate engine client with its own connection, so a stalled window never freezes the others or the output. Layouts are saved per show and per monitor set. Sample monitors shown.</span>
+  </section>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":820}}'>
+const W = 24, H = 10, N = W * H;
+const cl = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+const hash = (a, b, c) => { const v = Math.sin(a * 12.9898 + b * 78.233 + c * 37.719) * 43758.5453; return v - Math.floor(v); };
+const hsv = (h, s, v) => {
+  h = ((h % 1) + 1) % 1; const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);
+  switch (i % 6) { case 0: return [v, t, p]; case 1: return [q, v, p]; case 2: return [p, v, t]; case 3: return [p, q, v]; case 4: return [t, p, v]; default: return [v, p, q]; }
+};
+const EFFECTS = [
+  ['Rainbow', 'linear-gradient(90deg,#FF3B5C,#FFB547,#B5F04D,#2ED8F0,#7A6BFF,#E85CF0,#FF3B5C)', '#B5F04D', (x, y, t) => hsv(x / 24 + y / 60 + t * 0.25, 1, 1)],
+  ['Plasma', 'linear-gradient(90deg,#E85CF0,#7A6BFF,#2ED8F0,#7A6BFF,#E85CF0)', '#7A6BFF', (x, y, t) => {
+    const v = Math.sin(x * 0.45 + t) + Math.sin(y * 0.6 - t * 1.3) + Math.sin((x + y) * 0.25 + t * 0.7) + Math.sin(Math.hypot(x - 12, y - 5) * 0.5 - t);
+    return hsv(v / 8 + 0.5 + t * 0.03, 1, 0.55 + 0.45 * Math.sin(v * 1.2));
+  }],
+  ['Fire', 'linear-gradient(90deg,#3A0500,#FF3B1C,#FFB547,#FFE9A8,#FFB547,#FF3B1C,#3A0500)', '#FF3B1C', (x, y, t) => {
+    const base = y / (H - 1); const fl = hash(x, Math.floor(t * 10), 1) * 0.5 + 0.25 * Math.sin(x * 1.3 + t * 5 + y * 0.7);
+    const h = cl(base * 1.25 - 0.35 + (fl - 0.375) * 0.6); return [cl(h * 2.2), cl(h * 2 - 0.7), cl(h * 3 - 2.5)];
+  }],
+  ['Sparkle', 'radial-gradient(circle at 12% 50%,#fff 0 1.5px,transparent 2.5px),radial-gradient(circle at 38% 30%,#CFE3FF 0 1.5px,transparent 2.5px),radial-gradient(circle at 63% 65%,#fff 0 1.5px,transparent 2.5px),radial-gradient(circle at 88% 40%,#CFE3FF 0 1.5px,transparent 2.5px),#0B1430', '#CFE3FF', (x, y, t) => {
+    const v = (t * 0.7 + hash(x, y, 3)) % 1; const i = v < 0.15 ? 1 - v / 0.15 : 0; const k = i * i; return [0.02 + k * 0.85, 0.03 + k * 0.9, 0.08 + k * 0.92];
+  }],
+  ['Chase', 'repeating-linear-gradient(90deg,#FF5C8A 0 8px,rgba(255,92,138,0.12) 8px 24px)', '#FF5C8A', (x, y, t) => {
+    const dir = y % 2 ? -1 : 1; const d = (((dir * x - t * 6) % 12) + 12) % 12; return hsv(0.93 + y * 0.006, 0.85, Math.pow(cl(1 - d / 6), 1.5));
+  }],
+  ['Bars', 'linear-gradient(90deg,#3DDC97,#B5F04D,#FFD84D,#FF8A3D,#FF3B5C)', '#FFD84D', (x, y, t) => {
+    const h = 0.5 + 0.45 * Math.sin(x * 0.8 + t * 3) * Math.cos(t * 1.7 + x * 0.3); const lv = (H - 1 - y) / (H - 1); return hsv(0.36 - lv * 0.36, 1, lv <= h ? 1 : 0.04);
+  }],
+  ['Spiral', 'linear-gradient(90deg,#2ED8F0,#7A6BFF,#E85CF0,#FF3B5C,#2ED8F0)', '#E85CF0', (x, y, t) => {
+    const dx = (x - 11.5) / 1.6, dy = y - 4.5; const a = Math.atan2(dy, dx); const v = 0.5 + 0.5 * Math.sin(a * 3 + Math.hypot(dx, dy) * 0.9 - t * 3); return hsv(a / (2 * Math.PI) + t * 0.1, 1, v * v);
+  }],
+  ['Metaballs', 'radial-gradient(circle at 22% 50%,#2ED8F0 0 3px,transparent 9px),radial-gradient(circle at 55% 40%,#7A6BFF 0 4px,transparent 11px),radial-gradient(circle at 84% 60%,#3DDC97 0 3px,transparent 9px),#06121A', '#2ED8F0', (x, y, t) => {
+    const c = [[12 + 9 * Math.sin(t * 0.7), 5 + 3.5 * Math.sin(t * 1.1)], [12 + 9 * Math.cos(t * 0.5), 5 + 3.5 * Math.cos(t * 0.9)], [12 + 6 * Math.sin(t * 1.3 + 1), 5 + 3 * Math.cos(t * 0.6)]];
+    let f = 0; for (const [cx, cy] of c) f += 5 / ((x - cx) ** 2 + ((y - cy) * 1.6) ** 2 + 1);
+    const v = cl((f - 0.45) * 1.4); return hsv(0.5 + v * 0.25, 1 - v * 0.35, v);
+  }],
+];
+const MW = 16, MH = 7;
+const mini = (layers) => {
+  const out = [];
+  for (let y = 0; y < MH; y++) for (let x = 0; x < MW; x++) {
+    const X = x * 1.5, Y = y * 1.5; let c = [0, 0, 0];
+    for (const [k, t, w] of layers) { const e = EFFECTS[k][3](X, Y, t); c = c.map((v, j) => Math.min(1, v + cl(e[j]) * w)); }
+    out.push('rgb(' + c.map((v, j) => Math.round([14, 16, 22][j] + v * (255 - [14, 16, 22][j]))).join(',') + ')');
+  }
+  return out;
+};
+const PIX = { A: mini([[1, 3.2, 0.8], [0, 1.1, 0.35]]), B: mini([[2, 2.4, 0.9], [5, 1.3, 0.3]]), M: mini([[1, 3.2, 0.45], [0, 1.1, 0.2], [2, 2.4, 0.55], [5, 1.3, 0.18]]) };
+const BARS = { A: [['#5CB8FF', 72], ['#9B8CFF', 55], ['#5CB8FF', 90]], B: [['#FFB547', 64], ['#FF7A5C', 48], ['#FFB547', 80]], M: [['#FFD84D', 40], ['#E8EAF0', 92]] };
+const pane = (kind, opts = {}) => {
+  const hex = kind === 'A' ? '#5CB8FF' : kind === 'B' ? '#FFB547' : '#E8EAF0';
+  return { letter: kind, hex, title: opts.title || (kind === 'M' ? 'Master · main mix · FX · scenes' : 'Deck ' + kind + ' · channels ' + (kind === 'A' ? '1–2' : '3–4')),
+    gridShow: opts.noGrid ? 'none' : 'grid', ring: kind === 'M' ? 'rgba(232,234,240,0.18)' : hex + '55', pixels: PIX[kind],
+    xfShow: kind === 'M' ? 'flex' : 'none', bars: (opts.noBars ? [] : BARS[kind]).map(([h, w]) => ({ hex: h, fill: h + '99', w })) };
+};
+class Component extends DCLogic {
+  constructor(p) { super(p); this.state = { preset: 2, id: false, unplugged: false }; }
+  renderVals() {
+    const s = this.state; const n = s.preset + 1; const un = s.unplugged && n > 1;
+    const lost = n; // the right-most display is the one we unplug
+    let mons;
+    if (n === 1) mons = [{ role: 'Decks layout', spec: 'Laptop · 2560 × 1600', cols: 'minmax(0,1fr) minmax(0,1.1fr) minmax(0,1fr)', panes: [pane('A'), pane('M'), pane('B')] }];
+    else if (n === 2) mons = [
+      { role: 'Decks control', spec: 'Laptop · 2560 × 1600', cols: 'minmax(0,1fr) minmax(0,1.1fr) minmax(0,1fr)', panes: [pane('A'), pane('M', { noGrid: true }), pane('B')] },
+      { role: 'Master + stage', spec: 'External · 3840 × 2160', cols: 'minmax(0,1fr)', panes: [pane('M', { title: 'Master out · stage preview', noBars: true })] }];
+    else mons = [
+      { role: 'Deck A', spec: 'Left · 1920 × 1080', cols: 'minmax(0,1fr)', panes: [pane('A')] },
+      { role: 'Master', spec: 'Centre · 2560 × 1600', cols: 'minmax(0,1fr)', panes: [pane('M')] },
+      { role: 'Deck B', spec: 'Right · 1920 × 1080', cols: 'minmax(0,1fr)', panes: [pane('B')] }];
+    const monitors = mons.map((m, i) => {
+      const num = i + 1; const off = un && num === lost;
+      let tabs = []; let panes = m.panes;
+      if (un && num === lost - 1) { const moved = mons[lost - 1]; tabs = [{ name: m.role, on: true }, { name: moved.role + ' (moved here)', on: false }]; }
+      return { num, role: off ? m.role + ' — offline' : m.role, spec: m.spec, cols: m.cols, panes, opacity: off ? '0.7' : '1',
+        onShow: off ? 'none' : 'flex', offShow: off ? 'flex' : 'none', idShow: s.id ? 'flex' : 'none',
+        tabsShow: tabs.length ? 'flex' : 'none', tabs: tabs.map((t) => ({ name: t.name, color: t.on ? '#E8EAF0' : '#FFB547', bg: t.on ? 'rgba(44,48,62,0.95)' : 'rgba(60,40,10,0.8)' })) };
+    });
+    const seg = (names, cur, pick) => names.map((name, i) => ({ name, p: i === cur ? 'true' : 'false', pick: () => pick(i), color: i === cur ? '#E8EAF0' : '#6E7486',
+      bg: i === cur ? 'linear-gradient(180deg,rgba(255,255,255,0.10),rgba(255,255,255,0.02)),rgba(30,33,44,0.95)' : 'transparent',
+      shadow: i === cur ? 'inset 0 1px 0 rgba(255,255,255,0.14), inset 0 -2px 0 #7CC4FF, 0 2px 6px rgba(0,0,0,0.5)' : 'none' }));
+    const W3 = [['Deck A', '#5CB8FF'], ['Master', '#E8EAF0'], ['Deck B', '#FFB547']];
+    let windows;
+    if (n === 1) windows = [{ name: 'Studio · Decks', hex: '#7CC4FF', display: '1', mode: 'Windowed, maximised' }];
+    else if (n === 2) windows = [{ name: 'Studio · Decks control', hex: '#7CC4FF', display: '1', mode: 'Windowed, maximised' }, { name: 'Master + stage preview', hex: '#E8EAF0', display: un ? '1 (tab, display 2 offline)' : '2', mode: un ? 'Tab in display 1' : 'Fullscreen' }];
+    else windows = W3.map(([name, hex], i) => ({ name, hex, display: un && i === 2 ? '2 (tab, display 3 offline)' : String(i + 1), mode: un && i === 2 ? 'Tab in display 2' : 'Fullscreen' }));
+    windows = windows.map((w, i) => ({ ...w, link: 'client ' + (i + 1) + ' · 2 ms' }));
+    const lostRole = n > 1 ? mons[lost - 1].role : '';
+    return {
+      headline: n === 1 ? 'A single display shows both decks with the master between them.' : n === 2 ? 'Decks on the laptop, master and stage preview full screen on the external display.' : 'Deck A left, master centre, deck B right, each full screen.',
+      presets: seg(['1 display', '2 displays', '3 displays'], s.preset, (i) => this.setState({ preset: i, unplugged: false })),
+      monitors, windows,
+      identify: () => this.setState({ id: !s.id }), idP: s.id ? 'true' : 'false', idLabel: s.id ? 'Hide display numbers' : 'Identify displays',
+      unplug: () => this.setState({ unplugged: !s.unplugged }), unP: un ? 'true' : 'false', unText: n === 1 ? '#6E7486' : '#E8EAF0',
+      unLabel: n === 1 ? 'Unplug test needs 2+ displays' : un ? 'Reconnect display ' + lost : 'Simulate unplugging display ' + lost,
+      toastShow: un ? 'flex' : 'none', toast: 'Display ' + lost + ' disconnected. ' + lostRole + ' moved to display ' + (lost - 1) + ' as a tab and returns when the display is back. Output is unaffected.',
+    };
+  }
+}
+
+</script>
+</body>
+</html>

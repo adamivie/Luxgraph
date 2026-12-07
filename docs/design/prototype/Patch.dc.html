@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LuxGraph Studio — Patch</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07080B}
+a{color:#7CC4FF}a:hover{color:#E8EAF0}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-feature-settings:"tnum" 1,"zero" 1}
+.glass{position:relative;isolation:isolate;background:linear-gradient(180deg,rgba(255,255,255,0.05) 0%,rgba(255,255,255,0) 36%,rgba(0,0,0,0.10) 100%),rgba(18,20,28,0.62);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid transparent;box-shadow:inset 0 1px 0 rgba(255,255,255,0.10),0 10px 30px rgba(0,0,0,0.5),0 1px 2px rgba(0,0,0,0.5);border-radius:12px}
+.glass::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.06;mix-blend-mode:overlay;pointer-events:none}
+.glass::after{content:"";position:absolute;inset:-1px;z-index:-1;border-radius:inherit;padding:1px;background:linear-gradient(170deg,rgba(255,255,255,0.26),rgba(255,255,255,0.06) 30%,rgba(255,255,255,0.03) 70%,rgba(255,255,255,0.10));-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
+.grain{position:absolute;inset:0;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.045;mix-blend-mode:overlay;pointer-events:none}
+.vignette{position:absolute;inset:0;background:radial-gradient(ellipse 85% 75% at 50% 40%,transparent 55%,rgba(0,0,0,0.55));pointer-events:none}
+.metal{background:radial-gradient(circle at 35% 26%,rgba(255,255,255,0.22),transparent 42%),repeating-conic-gradient(from 0deg,rgba(255,255,255,0.045) 0deg 1.5deg,rgba(0,0,0,0.05) 1.5deg 3deg),radial-gradient(circle at 35% 30%,#3E4352 0%,#23262F 55%,#101217 100%)}
+.capbar{background:linear-gradient(180deg,rgba(255,255,255,0.16),rgba(255,255,255,0.02) 45%,rgba(0,0,0,0.25)),repeating-linear-gradient(90deg,rgba(255,255,255,0.05) 0 1px,transparent 1px 2px),linear-gradient(180deg,#3E4352,#101217)}
+.sheen{background-image:linear-gradient(125deg,rgba(255,255,255,0.13) 0%,rgba(255,255,255,0.02) 34%,rgba(255,255,255,0) 60%)}
+.phys{transition:transform 160ms cubic-bezier(0.34,1.3,0.64,1),filter 160ms}
+.phys:hover{transform:translateY(-1px);filter:brightness(1.12)}
+.phys:active{transform:translateY(2px);filter:brightness(0.95);transition-duration:120ms}
+.phys:focus-visible{outline:2px solid #7CC4FF;outline-offset:2px}
+@keyframes tw{0%,100%{opacity:0.25}50%{opacity:1}}
+@keyframes flow{from{background-position:0 0}to{background-position:200% 0}}
+@keyframes q{0%,49%{box-shadow:0 0 0 1.5px #7CF3FF,0 0 12px rgba(124,243,255,0.7)}50%,100%{box-shadow:0 0 0 1.5px rgba(124,243,255,0.3)}}
+.tw{animation:tw 1.6s ease-in-out infinite}.flow{animation:flow 2.4s linear infinite}.queued{animation:q 0.94s steps(1) infinite}
+@keyframes beat{0%,22%{background:#FF8A3D;box-shadow:0 0 6px rgba(255,138,61,0.9),0 0 14px rgba(255,138,61,0.5)}23%,100%{background:#2A2E3A;box-shadow:none}}
+@keyframes strobe{0%,14%{opacity:1}15%,100%{opacity:0.06}}
+.beat{animation:beat 1.875s steps(1) infinite}.strobe{animation:strobe 0.334s steps(1) infinite}.frozen *{animation-play-state:paused!important}
+.knob-brush{background:repeating-conic-gradient(from 0deg,rgba(255,255,255,0.05) 0deg 1.5deg,rgba(0,0,0,0.06) 1.5deg 3deg),radial-gradient(circle at 35% 30%,#3E4352 0%,#23262F 55%,#101217 100%)}
+.knob-spec{background:radial-gradient(ellipse 58% 38% at 40% 22%,rgba(255,255,255,0.30),transparent 70%),radial-gradient(circle at 50% 50%,transparent 62%,rgba(0,0,0,0.35) 100%)}
+.well-slot:hover{box-shadow:inset 0 2px 4px rgba(0,0,0,0.6),inset 0 0 0 1px rgba(255,255,255,0.08)}
+.rng{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:grab}
+@media (prefers-reduced-motion:reduce){.tw,.flow,.queued,.beat,.strobe{animation:none}.phys,.phys:hover{transition:none;transform:none}}
+.lbl{font-size:11px;color:#A3A8B8}.ttl{font-size:13px;font-weight:600}
+.seg{display:flex;gap:2px;padding:2px;border-radius:7px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7)}
+.seg button{flex:1;min-width:0;border:0;cursor:pointer;font:inherit;font-size:11px;padding:5px 8px;border-radius:5px;white-space:nowrap}
+.key{border:1px solid rgba(255,255,255,0.10);cursor:pointer;font:inherit;color:#E8EAF0;background:linear-gradient(125deg,rgba(255,255,255,0.12),rgba(255,255,255,0) 50%),linear-gradient(180deg,rgba(255,255,255,0.05),rgba(0,0,0,0.22)),rgba(30,33,44,0.78);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 3px 8px rgba(0,0,0,0.45)}
+.tog{display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 10px;border-radius:7px;font-size:11px}
+.tog i{width:7px;height:7px;border-radius:50%;flex:none}
+.pg{display:grid;gap:14px;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);align-items:start}
+@media (max-width:980px){.pg{grid-template-columns:minmax(0,1fr)}}
+.groove{border-radius:3px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7),inset 0 -1px 0 rgba(255,255,255,0.05)}
+.num{width:76px;height:28px;box-sizing:border-box;padding:0 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#040507;color:#E8EAF0;font:inherit;font-size:16px;font-family:"JetBrains Mono",ui-monospace,monospace}
+.num:focus-visible{outline:2px solid #7CC4FF;outline-offset:1px}
+.hatch{background:repeating-linear-gradient(135deg,rgba(255,255,255,0.035) 0 5px,transparent 5px 10px)}
+.clash{background:repeating-linear-gradient(135deg,rgba(255,59,92,0.95) 0 4px,rgba(60,8,18,0.9) 4px 8px);box-shadow:0 0 10px rgba(255,59,92,0.7)}
+</style>
+</helmet>
+<div style="position:relative;min-height:960px;padding:16px;box-sizing:border-box;font-family:Inter,system-ui,sans-serif;color:#E8EAF0;background:radial-gradient(ellipse 45% 40% at 30% 25%,rgba(155,140,255,0.08),transparent 70%),radial-gradient(ellipse 40% 40% at 85% 60%,rgba(46,216,240,0.06),transparent 70%),linear-gradient(180deg,#0A0B10,#07080B 50%,#050608);overflow:hidden">
+<div class="grain"></div><div class="vignette"></div>
+<div style="position:relative;display:flex;flex-direction:column;gap:14px">
+
+  <header class="glass" style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:10px 14px">
+    <span style="font-weight:700;font-size:15px">LuxGraph</span>
+    <span class="ttl" style="padding:5px 12px;border-radius:6px;background:rgba(30,33,44,0.95);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14)">Patch</span>
+    <span class="mono" style="font-size:12px;color:{{summaryColor}}">{{summary}}</span>
+    <div style="flex:1"></div>
+    <span class="mono lbl" style="display:inline-flex;align-items:center;gap:6px"><span aria-hidden="true" style="width:7px;height:7px;border-radius:50%;background:#3DDC97;box-shadow:0 0 6px rgba(61,220,151,0.8)"></span>Falcon F16 · 10.0.1.50 · sACN unicast · 40 fps</span>
+    <button type="button" class="key phys tog" onClick="{{togglePerPort}}" aria-pressed="{{perPort.p}}" style="color:{{perPort.text}}"><i aria-hidden="true" style="background:{{perPort.led}};box-shadow:{{perPort.glow}}"></i>Each port starts a new universe</button>
+    <button type="button" class="key phys tog" onClick="{{toggleSplit}}" aria-pressed="{{split.p}}" style="color:{{split.text}}"><i aria-hidden="true" style="background:{{split.led}};box-shadow:{{split.glow}}"></i>Split pixels across universes</button>
+  </header>
+
+  <div class="pg">
+    <div style="display:flex;flex-direction:column;gap:14px;min-width:0">
+      <section class="glass" aria-label="Stage" style="padding:12px;display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px"><span class="ttl">Stage · click any pixel to see its address</span><span class="lbl">Sample house front</span></div>
+        <div onClick="{{pickPixel}}" style="position:relative;aspect-ratio:16/10;border-radius:8px;overflow:hidden;cursor:crosshair;background:radial-gradient(ellipse 70% 60% at 50% 40%,rgba(255,255,255,0.025),transparent 70%),#030406;box-shadow:inset 0 2px 8px rgba(0,0,0,0.8),inset 0 0 0 1px rgba(255,255,255,0.06)">
+          <svg viewBox="0 0 640 400" preserveAspectRatio="none" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%">
+            <path d="M30 160 L320 50 L610 160 M60 150 V398 M580 150 V398 M240 184 H448 V398 M240 184 V398" fill="none" stroke="rgba(255,255,255,0.07)" stroke-width="1.5"></path>
+            <polyline points="{{wirePts}}" fill="none" stroke="rgba(232,234,240,0.55)" stroke-width="1" stroke-linejoin="round" style="display:{{wireShow}}"></polyline>
+          </svg>
+          <sc-for list="{{pixels}}" as="p" hint-placeholder-count="1162"><span data-k="{{p.k}}" style="position:absolute;left:{{p.x}}%;top:{{p.y}}%;width:{{p.sz}}px;height:{{p.sz}}px;margin:-6px 0 0 -6px;transform:translate(calc(6px - 50%),calc(6px - 50%));border-radius:50%;background:{{p.c}};opacity:{{p.o}};box-shadow:{{p.ring}};z-index:{{p.z}}"></span></sc-for>
+          <span aria-hidden="true" style="position:absolute;left:{{wsx}}%;top:{{wsy}}%;display:{{wireShow}};transform:translate(-50%,-150%);padding:1px 5px;border-radius:4px;font-size:10px;font-weight:700;color:#0A0C10;background:#E8EAF0;z-index:3">1</span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:10px 12px;border-radius:8px;background:rgba(10,11,15,0.6);border:1px solid rgba(255,255,255,0.07)">
+          <span aria-hidden="true" style="width:10px;height:10px;border-radius:3px;background:{{roHex}};box-shadow:0 0 8px {{roHex}}"></span>
+          <span class="ttl">{{roName}}</span><span class="lbl">{{roPx}}</span>
+          <span style="flex:1"></span>
+          <span class="mono" style="font-size:13px;color:#E8EAF0">{{roAddr}}</span><span class="mono lbl">{{roOrder}}</span>
+        </div>
+        <div style="display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px">
+          <span class="lbl">Walk pixels</span>
+          <div style="position:relative;height:22px;min-width:0">
+            <div class="groove" style="position:absolute;left:0;right:0;top:8px;height:6px;overflow:hidden"><div style="height:100%;width:{{walkPct}}%;background:linear-gradient(90deg,rgba(0,0,0,0),{{walkHex}})"></div></div>
+            <div class="capbar" style="position:absolute;top:1px;left:calc((100% - 14px) * {{walkPct}} / 100);width:14px;height:20px;border-radius:3px;box-shadow:inset 0 1px 0 rgba(255,255,255,0.24),0 2px 4px rgba(0,0,0,0.6)"></div>
+            <input class="rng" type="range" min="0" max="{{walkMax}}" step="1" value="{{walkV}}" onInput="{{setWalk}}" aria-label="Walk pixels of the selected prop">
+          </div>
+          <span class="mono lbl" style="min-width:96px;text-align:right">{{walkLabel}}</span>
+        </div>
+      </section>
+
+      <section class="glass" aria-label="Find an address" style="padding:12px;display:flex;flex-wrap:wrap;align-items:center;gap:10px">
+        <span class="ttl">Find address</span>
+        <label class="lbl" for="look-u">Universe</label><input id="look-u" class="num" type="number" min="1" inputmode="numeric" value="{{lookU}}" onInput="{{setLookU}}" placeholder="7">
+        <label class="lbl" for="look-c">Channel</label><input id="look-c" class="num" type="number" min="1" max="512" inputmode="numeric" value="{{lookC}}" onInput="{{setLookC}}" placeholder="412">
+        <span style="font-size:12px;color:{{lookColor}};min-width:0">{{lookMsg}}</span>
+      </section>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:14px;min-width:0">
+      <section class="glass" aria-label="Controller ports" style="padding:12px;display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;justify-content:space-between;align-items:baseline"><span class="ttl">Falcon F16 · ports</span><span class="lbl">Click a prop to select it</span></div>
+        <sc-for list="{{ports}}" as="pt" hint-placeholder-count="8">
+          <div style="display:grid;grid-template-columns:48px minmax(0,1fr);gap:8px;align-items:center">
+            <span class="mono lbl">{{pt.name}}</span>
+            <div style="display:flex;flex-direction:column;gap:3px;min-width:0">
+              <div class="groove hatch" style="position:relative;display:flex;height:22px;overflow:hidden">
+                <sc-for list="{{pt.segs}}" as="sg" hint-placeholder-count="1"><button type="button" onClick="{{sg.pick}}" aria-label="Select {{sg.name}}" style="flex:none;width:{{sg.w}}%;height:100%;border:0;border-right:1px solid #040507;cursor:pointer;padding:0 6px;font:inherit;font-size:10px;font-weight:600;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:{{sg.text}};background:linear-gradient(180deg,rgba(255,255,255,0.22),rgba(255,255,255,0) 60%),{{sg.fill}};box-shadow:{{sg.glow}}">{{sg.name}}</button></sc-for>
+              </div>
+              <div style="display:flex;justify-content:space-between;gap:8px"><span class="mono" style="font-size:10px;color:{{pt.rangeColor}}">{{pt.range}}</span><span class="mono lbl" style="font-size:10px">{{pt.used}}</span></div>
+            </div>
+          </div>
+        </sc-for>
+      </section>
+
+      <section class="glass" aria-label="Selected prop" style="display:flex;overflow:hidden">
+        <span aria-hidden="true" style="flex:none;width:6px;background:linear-gradient(180deg,{{propHex}},rgba(0,0,0,0.2));box-shadow:{{propChipGlow}}"></span>
+        <div style="flex:1;min-width:0;padding:12px;display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-size:16px;font-weight:600">{{propName}}</span><span class="mono lbl">{{propIc}}</span></div>
+          <span class="lbl">{{propPx}}</span>
+          <div style="padding:10px 12px;border-radius:8px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7)"><span class="mono" style="font-size:14px">{{propRange}}</span></div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px"><span class="lbl">Start</span><div class="seg" role="group" aria-label="Start address"><sc-for list="{{startSeg}}" as="m" hint-placeholder-count="2"><button type="button" onClick="{{m.pick}}" aria-pressed="{{m.p}}" style="color:{{m.color}};background:{{m.bg}};box-shadow:{{m.shadow}}">{{m.name}}</button></sc-for></div><span style="display:{{pinShow}};align-items:center;gap:6px"><label class="lbl" for="pin-u">Universe</label><input id="pin-u" class="num" type="number" min="1" max="63999" value="{{pinV}}" onInput="{{setPin}}"></span></div>
+          <span class="lbl">{{autoNote}}</span>
+          <div style="display:{{matrixShow}};flex-direction:column;gap:8px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.06)">
+            <span class="ttl">Wiring</span>
+            <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center">
+              <div style="display:grid;grid-template-columns:repeat(2,26px);gap:4px" role="group" aria-label="Data enters at">
+                <sc-for list="{{corners}}" as="cn" hint-placeholder-count="4"><button type="button" class="phys" onClick="{{cn.pick}}" aria-pressed="{{cn.p}}" aria-label="Data enters at {{cn.name}}" title="{{cn.name}}" style="width:26px;height:20px;border-radius:5px;border:1px solid rgba(255,255,255,0.12);cursor:pointer;background:{{cn.fill}};box-shadow:{{cn.glow}}"></button></sc-for>
+              </div>
+              <svg viewBox="0 0 160 80" width="160" height="80" role="img" aria-label="Wiring diagram" style="flex:none;border-radius:6px;background:#040507">
+                <polyline points="{{miniPts}}" fill="none" stroke="{{propHex}}" stroke-width="2" stroke-linejoin="round" opacity="0.85"></polyline>
+                <circle cx="{{miniSX}}" cy="{{miniSY}}" r="5" fill="#E8EAF0"></circle>
+                <circle cx="{{miniEX}}" cy="{{miniEY}}" r="3" fill="none" stroke="#E8EAF0" stroke-width="1.5"></circle>
+              </svg>
+              <div style="display:flex;flex-direction:column;gap:6px"><div class="seg" role="group" aria-label="Run direction"><sc-for list="{{orient}}" as="m" hint-placeholder-count="2"><button type="button" onClick="{{m.pick}}" aria-pressed="{{m.p}}" style="color:{{m.color}};background:{{m.bg}};box-shadow:{{m.shadow}}">{{m.name}}</button></sc-for></div><button type="button" class="key phys tog" onClick="{{toggleZig}}" aria-pressed="{{zig.p}}" style="color:{{zig.text}}"><i aria-hidden="true" style="background:{{zig.led}};box-shadow:{{zig.glow}}"></i>Serpentine</button></div>
+            </div>
+            <span class="lbl">The white dot is where the data cable enters. Pick the picture that matches your panel; addresses follow.</span>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px"><button type="button" class="key phys tog" onClick="{{toggleWire}}" aria-pressed="{{wire.p}}" style="color:{{wire.text}}"><i aria-hidden="true" style="background:{{wire.led}};box-shadow:{{wire.glow}}"></i>Show wiring</button><button type="button" class="key phys tog" onClick="{{toggleIdent}}" aria-pressed="{{ident.p}}" style="color:{{ident.text}}"><i aria-hidden="true" style="background:{{ident.led}};box-shadow:{{ident.glow}}"></i>Identify prop</button><button type="button" class="key phys tog" onClick="{{toggleOrder}}" aria-pressed="{{orderT.p}}" style="color:{{orderT.text}}"><i aria-hidden="true" style="background:{{orderT.led}};box-shadow:{{orderT.glow}}"></i>Test colour order</button></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <section class="glass" aria-label="Universe map" style="padding:12px;display:flex;flex-direction:column;gap:6px;box-shadow:{{diagGlow}};border-color:{{diagBorder}}">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px"><span class="ttl">Universe map · 512 channels per row</span><span class="lbl">Computed from the props above. Nothing here is typed by hand.</span></div>
+    <sc-for list="{{universes}}" as="u" hint-placeholder-count="9">
+      <div style="display:grid;grid-template-columns:40px minmax(0,1fr) 72px;gap:8px;align-items:center">
+        <span class="mono lbl">{{u.name}}</span>
+        <div class="groove" style="position:relative;height:18px;overflow:hidden">
+          <sc-for list="{{u.segs}}" as="sg" hint-placeholder-count="1"><span title="{{sg.title}}" style="position:absolute;top:0;bottom:0;left:{{sg.l}}%;width:{{sg.w}}%;opacity:{{sg.o}};padding-left:6px;box-sizing:border-box;font-size:10px;line-height:18px;font-weight:600;color:#0A0C10;white-space:nowrap;overflow:hidden;background:linear-gradient(180deg,rgba(255,255,255,0.25),rgba(255,255,255,0) 60%),repeating-linear-gradient(90deg,rgba(0,0,0,0) 0 5px,rgba(0,0,0,0.18) 5px 6px),{{sg.hex}};border-right:1px solid #040507">{{sg.label}}</span></sc-for>
+          <sc-for list="{{u.clash}}" as="cx" hint-placeholder-count="0"><span class="clash" style="position:absolute;top:0;bottom:0;left:{{cx.l}}%;width:{{cx.w}}%"></span></sc-for>
+        </div>
+        <span class="mono" style="font-size:10px;text-align:right;color:{{u.usedColor}}">{{u.used}}</span>
+      </div>
+    </sc-for>
+    <div style="display:{{okShow}};align-items:center;gap:8px;padding-top:4px"><span style="color:#3DDC97">✓</span><span class="lbl">No overlaps. Every pixel has exactly one address.</span></div>
+    <sc-for list="{{conflicts}}" as="cf" hint-placeholder-count="0">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;background:rgba(60,8,18,0.6);border:1px solid rgba(255,59,92,0.5)"><span style="color:#FF3B5C">✕</span><span style="font-size:12px;flex:1;min-width:0">{{cf.text}}</span><button type="button" class="key phys" onClick="{{cf.fix}}" style="height:26px;padding:0 10px;border-radius:6px;font-size:11px">{{cf.fixLabel}}</button></div>
+    </sc-for>
+  </section>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":960}}'>
+const PROPS = [
+  { name: 'Roofline', hex: '#2ED8F0', n: 150, port: 1, ic: 'WS2811 · RGB · 12 V' },
+  { name: 'Arch left', hex: '#3DDC97', n: 50, port: 2, ic: 'WS2811 · RGB · 12 V' },
+  { name: 'Arch right', hex: '#B5F04D', n: 50, port: 2, ic: 'WS2811 · RGB · 12 V' },
+  { name: 'Garage matrix', hex: '#9B8CFF', n: 512, port: 3, ic: 'WS2812B · GRB · 5 V', w: 32, h: 16 },
+  { name: 'Mega tree', hex: '#FF5C8A', n: 400, port: 4, ic: 'WS2811 · RGB · 12 V', strings: 8 },
+];
+const CAP = 1024; const UCH = 512; const VW = 640, VH = 400;
+const CORNERS = ['Top left', 'Top right', 'Bottom left', 'Bottom right'];
+const matrixXY = (k, w, h, cfg) => {
+  let c, r;
+  if (!cfg.vertical) { r = Math.floor(k / w); c = k % w; if (cfg.zig && r % 2) c = w - 1 - c; }
+  else { c = Math.floor(k / h); r = k % h; if (cfg.zig && c % 2) r = h - 1 - r; }
+  const right = cfg.corner === 1 || cfg.corner === 3, bottom = cfg.corner >= 2;
+  return [right ? w - 1 - c : c, bottom ? h - 1 - r : r];
+};
+const posOf = (p, i, cfg) => {
+  if (p === 0) { const t = i / 149; return t < 0.5 ? [30 + t * 2 * 290, 160 - t * 2 * 110] : [320 + (t - 0.5) * 2 * 290, 50 + (t - 0.5) * 2 * 110]; }
+  if (p === 1 || p === 2) { const cx = p === 1 ? 80 : 190; const a = Math.PI - (i / 49) * Math.PI; return [cx + 50 * Math.cos(a), 390 - 50 * Math.sin(a)]; }
+  if (p === 3) { const [x, y] = matrixXY(i, 32, 16, cfg); return [254 + x * 6, 196 + y * 6]; }
+  const s = Math.floor(i / 50), j = i % 50; const bx = 490 + (s / 7) * 140; const t = j / 49; return [bx + (560 - bx) * t, 390 - t * 220];
+};
+class Component extends DCLogic {
+  constructor(p) {
+    super(p);
+    this.state = { sel: { p: 3, i: 136 }, selProp: 3, walk: 136, perPort: true, split: false,
+      pin: [0, 0, 0, 0, 0], wiring: { corner: 0, vertical: false, zig: true }, showWire: true,
+      lookU: '', lookC: '', identify: false, orderTest: false };
+  }
+  address() {
+    const s = this.state; const addr = PROPS.map((p) => new Array(p.n)); let U = 1, C = 1, maxU = 0; let lastPort = 0;
+    PROPS.forEach((p, pi) => {
+      if (s.pin[pi] > 0) { U = s.pin[pi]; C = 1; }
+      else if (p.port !== lastPort && lastPort !== 0 && s.perPort) { U = maxU + 1; C = 1; }
+      lastPort = p.port;
+      for (let i = 0; i < p.n; i++) {
+        if (!s.split && C + 2 > UCH) { U++; C = 1; }
+        addr[pi][i] = [U, C, s.split && C + 2 > UCH ? [U + 1, C + 2 - UCH] : null];
+        C += 3; if (C > UCH) { U += 1; C -= UCH; }
+        const a = addr[pi][i]; maxU = Math.max(maxU, a[2] ? a[2][0] : a[0]);
+      }
+    });
+    return { addr, maxU };
+  }
+  renderVals() {
+    const s = this.state; const { addr, maxU } = this.address();
+    // universe occupancy
+    const uni = []; for (let u = 1; u <= maxU; u++) uni.push([]);
+    addr.forEach((a, pi) => a.forEach(([u, c, wrap]) => {
+      const add = (uu, c0, c1) => { const row = uni[uu - 1]; const last = row[row.length - 1]; if (last && last.p === pi && last.e + 1 === c0) last.e = c1; else row.push({ p: pi, s: c0, e: c1 }); };
+      if (wrap) { add(u, c, UCH); add(wrap[0], 1, wrap[1] - 1); } else add(u, c, c + 2);
+    }));
+    const conflicts = [];
+    uni.forEach((row, ui) => { const r = row.slice().sort((a, b) => a.s - b.s); for (let i = 0; i < r.length; i++) for (let j = i + 1; j < r.length; j++) if (r[j].p !== r[i].p && r[j].s <= r[i].e) conflicts.push({ u: ui + 1, a: r[i].p, b: r[j].p, s: r[j].s, e: Math.min(r[i].e, r[j].e) }); });
+    const sel = s.sel; const sp = s.selProp; const P = PROPS[sp];
+    const fmt = (pi, i) => { const [u, c, w] = addr[pi][i]; return w ? 'U' + u + ' ch ' + c + '–512 + U' + w[0] + ' ch 1–' + (w[1] - 1) : 'U' + u + ' ch ' + c + '–' + (c + 2); };
+    let hit = null; let hitSel = null;
+    // lookup
+    const lu = parseInt(s.lookU, 10), lc = parseInt(s.lookC, 10); let lookMsg = 'Type a universe and channel to find the pixel'; let lookColor = '#A3A8B8';
+    if (lu > 0 && lc > 0) {
+      hit = null; addr.forEach((a, pi) => a.forEach(([u, c, w], i) => { if (!hit && ((u === lu && lc >= c && lc <= Math.min(c + 2, UCH)) || (w && w[0] === lu && lc < w[1]))) hit = [pi, i, w && w[0] === lu ? lc + (UCH - c + 1) : lc - c]; }));
+      if (hit) { const [pi, i, k] = hit; hitSel = { p: pi, i }; const ord = PROPS[pi].ic.split(' · ')[1]; lookMsg = PROPS[pi].name + ' · pixel ' + (i + 1) + ' · this channel carries ' + ord[k] + ' (' + ord + ' wire order)'; lookColor = PROPS[pi].hex; }
+      else { lookMsg = 'U' + lu + ' ch ' + lc + ' is not used by any prop'; lookColor = '#FFB547'; }
+    }
+    // stage pixels
+    const pixels = []; const glowOn = (pi, i) => (sel && sel.p === pi && sel.i === i) || (hitSel && hitSel.p === pi && hitSel.i === i);
+    PROPS.forEach((p, pi) => { for (let i = 0; i < p.n; i++) {
+      const [x, y] = posOf(pi, i, s.wiring); const on = glowOn(pi, i); const isSel = pi === sp;
+      let c = p.hex; let o = isSel ? 1 : 0.38;
+      if (isSel && s.identify) c = '#FFFFFF';
+      if (isSel && s.orderTest && i < 4) { c = ['#FF2A2A', '#2AFF5A', '#2A6BFF', '#FFFFFF'][i]; o = 1; }
+      pixels.push({ k: pi + ':' + i, x: (x / VW * 100).toFixed(2), y: (y / VH * 100).toFixed(2), sz: on ? 11 : pi === 3 ? 4 : 5, c, o, ring: on ? '0 0 0 2px #07080B, 0 0 0 3.5px #FFFFFF, 0 0 14px ' + p.hex : 'none', z: on ? 2 : 1 });
+    } });
+    let wirePts = ''; let wireStart = { x: 0, y: 0 };
+    if (s.showWire && sp === 3) { const pts = []; for (let i = 0; i < 512; i++) { const [x, y] = posOf(3, i, s.wiring); pts.push(x.toFixed(1) + ',' + y.toFixed(1)); } wirePts = pts.join(' '); const [x0, y0] = posOf(3, 0, s.wiring); wireStart = { x: x0, y: y0 }; }
+    const readout = sel ? (() => { const p = PROPS[sel.p]; let where = ''; if (sel.p === 3) { const [x, y] = matrixXY(sel.i, 32, 16, s.wiring); where = ' · column ' + (x + 1) + ', row ' + (y + 1); } return { name: p.name, hex: p.hex, px: 'Pixel ' + (sel.i + 1) + ' of ' + p.n + where, addr: 'Falcon F16 · port ' + p.port + ' · ' + fmt(sel.p, sel.i), order: p.ic.split(' · ')[1].split('').join(' ') }; })() : null;
+    // ports
+    const ports = [1, 2, 3, 4, 5, 6, 7, 8].map((port) => {
+      const ps = PROPS.map((p, pi) => [p, pi]).filter(([p]) => p.port === port); const used = ps.reduce((a, [p]) => a + p.n, 0);
+      const first = ps.length ? addr[ps[0][1]][0] : null; const lp = ps.length ? ps[ps.length - 1] : null; const last = lp ? addr[lp[1]][lp[0].n - 1] : null;
+      return { name: 'Port ' + port, used: used + ' / ' + CAP + ' px', range: ps.length ? 'U' + first[0] + '.' + first[1] + ' → U' + (last[2] ? last[2][0] : last[0]) + '.' + (last[2] ? last[2][1] - 1 : last[1] + 2) : 'Empty · drop a prop here',
+        rangeColor: ps.length ? '#C9CDD8' : '#6E7486',
+        segs: ps.map(([p, pi]) => ({ name: p.name, w: (p.n / CAP * 100).toFixed(2), hex: p.hex, fill: pi === sp ? p.hex : this.rgba(p.hex, 0.4), text: pi === sp ? '#0A0C10' : '#E8EAF0', glow: pi === sp ? '0 0 10px ' + this.rgba(p.hex, 0.6) : 'none', pick: () => this.setState({ selProp: pi, walk: 0, sel: { p: pi, i: 0 } }) })) };
+    });
+    const conflictU = new Set(conflicts.map((c) => c.u));
+    const universes = uni.map((row, ui) => {
+      const usedCh = row.reduce((a, r) => a + (r.e - r.s + 1), 0);
+      return { name: 'U' + (ui + 1), used: Math.min(usedCh, UCH) + ' / 512', usedColor: conflictU.has(ui + 1) ? '#FF8FA3' : '#A3A8B8',
+        segs: row.map((r) => ({ l: ((r.s - 1) / UCH * 100).toFixed(2), w: ((r.e - r.s + 1) / UCH * 100).toFixed(2), hex: PROPS[r.p].hex, o: r.p === sp ? 1 : 0.55, label: (r.e - r.s + 1) >= 90 ? PROPS[r.p].name + ' · ch ' + r.s + '–' + r.e : '', title: PROPS[r.p].name + ': channels ' + r.s + '–' + r.e })),
+        clash: conflicts.filter((c) => c.u === ui + 1).map((c) => ({ l: ((c.s - 1) / UCH * 100).toFixed(2), w: ((c.e - c.s + 1) / UCH * 100).toFixed(2) })) };
+    });
+    const segOf = (names, cur, pick, hex) => names.map((name, i) => ({ name, p: i === cur ? 'true' : 'false', pick: () => pick(i), color: i === cur ? '#E8EAF0' : '#6E7486',
+      bg: i === cur ? 'linear-gradient(180deg,rgba(255,255,255,0.10),rgba(255,255,255,0.02)),rgba(30,33,44,0.95)' : 'transparent',
+      shadow: i === cur ? 'inset 0 1px 0 rgba(255,255,255,0.14), inset 0 -2px 0 ' + hex + ', 0 2px 6px rgba(0,0,0,0.5)' : 'none' }));
+    const tog = (on, hex) => ({ p: on ? 'true' : 'false', led: on ? hex : '#2A2E3A', glow: on ? this.glow(hex, 0.7) : 'none', text: on ? '#E8EAF0' : '#A3A8B8' });
+    const pinned = s.pin[sp] > 0; const a0 = addr[sp][0], aN = addr[sp][P.n - 1];
+    // mini wiring diagram 8x4
+    const mw = { corner: s.wiring.corner, vertical: s.wiring.vertical, zig: s.wiring.zig }; const mpts = []; for (let k = 0; k < 32; k++) { const [x, y] = matrixXY(k, 8, 4, mw); mpts.push((10 + x * 20) + ',' + (10 + y * 20)); }
+    const [sx, sy] = matrixXY(0, 8, 4, mw); const [ex, ey] = matrixXY(31, 8, 4, mw);
+    const totalPx = PROPS.reduce((a, p) => a + p.n, 0);
+    return {
+      summary: PROPS.length + ' props · ' + totalPx.toLocaleString('en-US') + ' pixels · ' + maxU + ' universes · ' + (conflicts.length ? conflicts.length + ' conflict' + (conflicts.length > 1 ? 's' : '') : 'no conflicts'),
+      summaryColor: conflicts.length ? '#FF8FA3' : '#3DDC97',
+      pixels, wirePts, wireShow: wirePts ? 'block' : 'none', wsx: (wireStart.x / VW * 100).toFixed(2), wsy: (wireStart.y / VH * 100).toFixed(2),
+      pickPixel: (e) => { const el = e.target && e.target.closest ? e.target.closest('[data-k]') : null; if (!el) return; const [pi, i] = el.getAttribute('data-k').split(':').map(Number); this.setState({ sel: { p: pi, i }, selProp: pi, walk: i }); },
+      roName: readout ? readout.name : '', roHex: readout ? readout.hex : '#6E7486', roPx: readout ? readout.px : 'Click any pixel', roAddr: readout ? readout.addr : '', roOrder: readout ? 'Wire order ' + readout.order : '',
+      walkV: s.walk, walkMax: P.n - 1, walkLabel: 'Pixel ' + (s.walk + 1) + ' / ' + P.n, walkHex: P.hex, walkPct: (s.walk / (P.n - 1) * 100).toFixed(2),
+      setWalk: (e) => { const i = Number(e.target.value); this.setState({ walk: i, sel: { p: this.state.selProp, i } }); },
+      ports, universes,
+      perPort: tog(s.perPort, '#7CC4FF'), togglePerPort: () => this.setState({ perPort: !s.perPort }),
+      split: tog(s.split, '#FFB547'), toggleSplit: () => this.setState({ split: !s.split }),
+      lookU: s.lookU, lookC: s.lookC, setLookU: (e) => this.setState({ lookU: e.target.value }), setLookC: (e) => this.setState({ lookC: e.target.value }), lookMsg, lookColor,
+      propName: P.name, propHex: P.hex, propChipGlow: this.glow(P.hex, 0.5), propIc: P.ic, propPx: P.n + ' pixels · port ' + P.port + ' · ' + (P.n * 3) + ' channels',
+      propRange: 'U' + a0[0] + ' ch ' + a0[1] + '  →  U' + (aN[2] ? aN[2][0] : aN[0]) + ' ch ' + (aN[2] ? aN[2][1] - 1 : aN[1] + 2),
+      startSeg: segOf(['Auto', 'Pin universe'], pinned ? 1 : 0, (i) => { const pin = s.pin.slice(); pin[sp] = i ? (a0[0]) : 0; this.setState({ pin }); }, P.hex),
+      pinShow: pinned ? 'flex' : 'none', pinV: s.pin[sp] || '', setPin: (e) => { const v = Math.max(1, Math.min(63999, parseInt(e.target.value, 10) || 1)); const pin = this.state.pin.slice(); pin[this.state.selProp] = v; this.setState({ pin }); },
+      autoNote: pinned ? 'Pinned. Later props on this port continue after it.' : 'Starts where the previous port ends, so nothing ever overlaps.',
+      matrixShow: sp === 3 ? 'flex' : 'none',
+      corners: CORNERS.map((name, i) => ({ name, p: s.wiring.corner === i ? 'true' : 'false', fill: s.wiring.corner === i ? P.hex : 'rgba(30,33,44,0.85)', glow: s.wiring.corner === i ? this.glow(P.hex, 0.6) : 'none', pick: () => this.setState({ wiring: { ...this.state.wiring, corner: i } }) })),
+      orient: segOf(['Rows', 'Columns'], s.wiring.vertical ? 1 : 0, (i) => this.setState({ wiring: { ...this.state.wiring, vertical: !!i } }), P.hex),
+      zig: tog(s.wiring.zig, P.hex), toggleZig: () => this.setState({ wiring: { ...s.wiring, zig: !s.wiring.zig } }),
+      wire: tog(s.showWire, P.hex), toggleWire: () => this.setState({ showWire: !s.showWire }),
+      miniPts: mpts.join(' '), miniSX: 10 + sx * 20, miniSY: 10 + sy * 20, miniEX: 10 + ex * 20, miniEY: 10 + ey * 20,
+      ident: tog(s.identify, '#FFFFFF'), toggleIdent: () => this.setState({ identify: !s.identify, orderTest: false }),
+      orderT: tog(s.orderTest, '#FF2A2A'), toggleOrder: () => this.setState({ orderTest: !s.orderTest, identify: false }),
+      conflicts: conflicts.slice(0, 3).map((c) => ({ text: 'Universe ' + c.u + ', channels ' + c.s + '–' + c.e + ': ' + PROPS[c.a].name + ' and ' + PROPS[c.b].name + ' both write here', fix: () => { const pin = this.state.pin.map(() => 0); this.setState({ pin }); }, fixLabel: 'Set all to Auto' })),
+      okShow: conflicts.length ? 'none' : 'flex', diagBorder: conflicts.length ? 'rgba(255,59,92,0.55)' : 'rgba(61,220,151,0.35)', diagGlow: conflicts.length ? this.glow('#FF3B5C', 0.35) : 'none',
+    };
+  }
+  rgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  rgba(h, a) { const [r, g, b] = this.rgb(h); return 'rgba(' + r + ',' + g + ',' + b + ',' + a.toFixed(3) + ')'; }
+  glow(h, g) { return '0 0 6px ' + this.rgba(h, 0.9 * g) + ', 0 0 12px ' + this.rgba(h, 0.55 * g) + ', 0 0 22px ' + this.rgba(h, 0.25 * g); }
+}
+
+</script>
+</body>
+</html>

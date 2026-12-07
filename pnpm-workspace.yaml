@@ -1,0 +1,11 @@
+# pnpm workspace for the TypeScript side of LuxGraph (the Rust side is the
+# Cargo workspace in Cargo.toml). One lockfile (pnpm-lock.yaml) at the repo
+# root; CI installs with `pnpm install --frozen-lockfile`.
+packages:
+  - apps/*
+
+# pnpm 10 does not run dependency install scripts unless allow-listed.
+# esbuild (used by vanilla-extract's compiler) validates its native binary in
+# a postinstall step.
+onlyBuiltDependencies:
+  - esbuild

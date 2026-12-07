@@ -1,0 +1,232 @@
+/**
+ * User preferences (07 §4.9): panel layouts per mode, the engine endpoint,
+ * palette recents, key overrides, visual settings. Per user and machine,
+ * never in the project. Web build: IndexedDB (`luxgraph-prefs`); the desktop
+ * shell will provide a Tauri-store backend with the same interface.
+ *
+ * {@link Prefs} loads everything once at startup (prefs are small), serves
+ * synchronous reads from memory and writes through, debounced, to the
+ * backend. Values are untrusted JSON: every reader validates.
+ *
+ * Secrets never go here (the engine token lives in the encrypted token store
+ * of `@/net`, 01 §15.1).
+ */
+
+export interface PrefsBackend {
+  readonly loadAll: () => Promise<ReadonlyMap<string, unknown>>;
+  readonly write: (entries: ReadonlyMap<string, unknown>, removed: readonly string[]) => Promise<void>;
+}
+
+export function memoryPrefsBackend(initial: Readonly<Record<string, unknown>> = {}): PrefsBackend & {
+  readonly data: Map<string, unknown>;
+} {
+  const data = new Map<string, unknown>(Object.entries(initial));
+  return {
+    data,
+    loadAll: () => Promise.resolve(new Map(data)),
+    write: (entries, removed) => {
+      for (const [k, v] of entries) data.set(k, structuredClone(v));
+      for (const k of removed) data.delete(k);
+      return Promise.resolve();
+    },
+  };
+}
+
+const DB_NAME = 'luxgraph-prefs';
+const STORE = 'prefs';
+
+function request<T>(r: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    r.onsuccess = () => {
+      resolve(r.result);
+    };
+    r.onerror = () => {
+      reject(r.error ?? new Error('IndexedDB request failed'));
+    };
+  });
+}
+
+function openDb(factory: IDBFactory): Promise<IDBDatabase> {
+  const r = factory.open(DB_NAME, 1);
+  r.onupgradeneeded = () => {
+    if (!r.result.objectStoreNames.contains(STORE)) r.result.createObjectStore(STORE);
+  };
+  return request(r);
+}
+
+/** IndexedDB backend (web build). */
+export function indexedDbPrefsBackend(factory: IDBFactory = indexedDB): PrefsBackend {
+  let db: Promise<IDBDatabase> | null = null;
+  const getDb = (): Promise<IDBDatabase> => (db ??= openDb(factory));
+  return {
+    async loadAll() {
+      const d = await getDb();
+      const tx = d.transaction(STORE, 'readonly');
+      const store = tx.objectStore(STORE);
+      const [keys, values] = await Promise.all([request(store.getAllKeys()), request(store.getAll())]);
+      const out = new Map<string, unknown>();
+      keys.forEach((k, i) => {
+        if (typeof k === 'string') out.set(k, values[i]);
+      });
+      return out;
+    },
+    async write(entries, removed) {
+      const d = await getDb();
+      const tx = d.transaction(STORE, 'readwrite');
+      const store = tx.objectStore(STORE);
+      for (const [k, v] of entries) store.put(v, k);
+      for (const k of removed) store.delete(k);
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => {
+          resolve();
+        };
+        tx.onerror = () => {
+          reject(tx.error ?? new Error('IndexedDB transaction failed'));
+        };
+        tx.onabort = () => {
+          reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+        };
+      });
+    },
+  };
+}
+
+export interface PrefsOptions {
+  /** Debounce for writes (ms). */
+  readonly flushMs?: number;
+  readonly onError?: (err: unknown) => void;
+  readonly setTimer?: (cb: () => void, ms: number) => unknown;
+  readonly clearTimer?: (handle: unknown) => void;
+}
+
+export class Prefs {
+  private readonly values = new Map<string, unknown>();
+  private readonly dirty = new Set<string>();
+  private readonly removed = new Set<string>();
+  private readonly listeners = new Set<(key: string) => void>();
+  private timer: unknown = null;
+  private flushing: Promise<void> = Promise.resolve();
+  private readonly backend: PrefsBackend;
+  private readonly opts: Required<Omit<PrefsOptions, 'onError'>> & {
+    readonly onError: ((err: unknown) => void) | undefined;
+  };
+
+  constructor(backend: PrefsBackend, opts: PrefsOptions = {}) {
+    this.backend = backend;
+    this.opts = {
+      flushMs: opts.flushMs ?? 300,
+      onError: opts.onError,
+      setTimer: opts.setTimer ?? ((cb, ms) => setTimeout(cb, ms)),
+      clearTimer:
+        opts.clearTimer ??
+        ((h) => {
+          clearTimeout(h as ReturnType<typeof setTimeout>);
+        }),
+    };
+  }
+
+  /** Loads all stored prefs. A failing backend leaves the defaults in place (reported via `onError`). */
+  async load(): Promise<void> {
+    try {
+      const all = await this.backend.loadAll();
+      for (const [k, v] of all) if (!this.dirty.has(k)) this.values.set(k, v);
+    } catch (err) {
+      this.opts.onError?.(err);
+    }
+  }
+
+  /** Reads and validates a value; returns `fallback` when absent or invalid. */
+  get<T>(key: string, parse: (raw: unknown) => T | undefined, fallback: T): T {
+    if (!this.values.has(key)) return fallback;
+    return parse(this.values.get(key)) ?? fallback;
+  }
+
+  has(key: string): boolean {
+    return this.values.has(key);
+  }
+
+  set(key: string, value: unknown): void {
+    this.values.set(key, value);
+    this.removed.delete(key);
+    this.dirty.add(key);
+    this.schedule();
+    this.emit(key);
+  }
+
+  delete(key: string): void {
+    if (!this.values.has(key)) return;
+    this.values.delete(key);
+    this.dirty.delete(key);
+    this.removed.add(key);
+    this.schedule();
+    this.emit(key);
+  }
+
+  subscribe(listener: (key: string) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** Writes pending changes now (also called on `pagehide`). */
+  flush(): Promise<void> {
+    if (this.timer !== null) {
+      this.opts.clearTimer(this.timer);
+      this.timer = null;
+    }
+    if (this.dirty.size === 0 && this.removed.size === 0) return this.flushing;
+    const entries = new Map<string, unknown>();
+    for (const k of this.dirty) entries.set(k, this.values.get(k));
+    const removed = [...this.removed];
+    this.dirty.clear();
+    this.removed.clear();
+    this.flushing = this.flushing
+      .then(() => this.backend.write(entries, removed))
+      .catch((err: unknown) => {
+        this.opts.onError?.(err);
+      });
+    return this.flushing;
+  }
+
+  private schedule(): void {
+    if (this.timer !== null) return;
+    this.timer = this.opts.setTimer(() => {
+      this.timer = null;
+      void this.flush();
+    }, this.opts.flushMs);
+  }
+
+  private emit(key: string): void {
+    for (const l of [...this.listeners]) l(key);
+  }
+}
+
+// ------------------------------------------------------------------ keys and parsers
+
+export const PREF_KEYS = {
+  engineUrl: 'engine.url',
+  paletteRecent: 'palette.recent',
+  keyOverrides: 'keys.overrides',
+  fxMode: 'view.fx',
+  lastMode: 'view.lastMode',
+  layout: (projectKey: string) => `layout:${projectKey}`,
+} as const;
+
+export function parseString(raw: unknown): string | undefined {
+  return typeof raw === 'string' ? raw : undefined;
+}
+
+export function parseStringList(raw: unknown): string[] | undefined {
+  return Array.isArray(raw) && raw.every((x) => typeof x === 'string') ? raw : undefined;
+}
+
+export function parseKeyOverrides(raw: unknown): Map<string, string[]> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const out = new Map<string, string[]>();
+  for (const [id, keys] of Object.entries(raw)) {
+    const list = parseStringList(keys);
+    if (list !== undefined) out.set(id, list);
+  }
+  return out;
+}

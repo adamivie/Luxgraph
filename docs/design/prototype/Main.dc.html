@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Black Glass — tokens and materials</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07080B}
+a{color:#7CC4FF}a:hover{color:#E8EAF0}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-feature-settings:"tnum" 1,"zero" 1}
+.glass{position:relative;isolation:isolate;background:linear-gradient(180deg,rgba(255,255,255,0.05) 0%,rgba(255,255,255,0) 36%,rgba(0,0,0,0.10) 100%),rgba(18,20,28,0.62);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid transparent;box-shadow:inset 0 1px 0 rgba(255,255,255,0.10),0 10px 30px rgba(0,0,0,0.5),0 1px 2px rgba(0,0,0,0.5);border-radius:12px}
+.glass::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.06;mix-blend-mode:overlay;pointer-events:none}
+.glass::after{content:"";position:absolute;inset:-1px;z-index:-1;border-radius:inherit;padding:1px;background:linear-gradient(170deg,rgba(255,255,255,0.26),rgba(255,255,255,0.06) 30%,rgba(255,255,255,0.03) 70%,rgba(255,255,255,0.10));-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
+.grain{position:absolute;inset:0;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.045;mix-blend-mode:overlay;pointer-events:none}
+.vignette{position:absolute;inset:0;background:radial-gradient(ellipse 85% 75% at 50% 40%,transparent 55%,rgba(0,0,0,0.55));pointer-events:none}
+.metal{background:radial-gradient(circle at 35% 26%,rgba(255,255,255,0.22),transparent 42%),repeating-conic-gradient(from 0deg,rgba(255,255,255,0.045) 0deg 1.5deg,rgba(0,0,0,0.05) 1.5deg 3deg),radial-gradient(circle at 35% 30%,#3E4352 0%,#23262F 55%,#101217 100%)}
+.capbar{background:linear-gradient(180deg,rgba(255,255,255,0.16),rgba(255,255,255,0.02) 45%,rgba(0,0,0,0.25)),repeating-linear-gradient(90deg,rgba(255,255,255,0.05) 0 1px,transparent 1px 2px),linear-gradient(180deg,#3E4352,#101217)}
+.sheen{background-image:linear-gradient(125deg,rgba(255,255,255,0.13) 0%,rgba(255,255,255,0.02) 34%,rgba(255,255,255,0) 60%)}
+</style>
+</helmet>
+<div style="width:1440px;height:1000px;box-sizing:border-box;position:relative;overflow:hidden;background:#07080B;font-family:Inter,system-ui,sans-serif;color:#E8EAF0">
+  <div aria-hidden="true" style="position:absolute;inset:0;background:radial-gradient(420px 300px at 18% 30%, rgba(255,59,92,0.30), transparent 70%),radial-gradient(520px 340px at 78% 22%, rgba(77,184,255,0.26), transparent 70%),radial-gradient(460px 320px at 62% 88%, rgba(180,140,255,0.24), transparent 70%),radial-gradient(360px 260px at 30% 92%, rgba(255,201,77,0.18), transparent 70%)"></div>
+  <div aria-hidden="true" class="vignette"></div><div aria-hidden="true" class="grain"></div>
+  <div style="position:relative;padding:48px 56px;display:flex;flex-direction:column;gap:24px">
+    <header style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px">
+      <div style="display:flex;flex-direction:column;gap:6px">
+        <p class="mono" style="margin:0;font-size:12px;letter-spacing:0.14em;text-transform:uppercase;color:#A3A8B8">LuxGraph Studio · Visual language v0.1</p>
+        <h1 style="margin:0;font-size:44px;font-weight:600;letter-spacing:-0.02em">Black Glass</h1>
+        <p style="margin:0;font-size:15px;color:#A3A8B8;max-width:640px">Near-black canvas, translucent glass panels, physical controls and colour that glows with the light it represents.</p>
+      </div>
+      <div style="display:flex;gap:10px">
+        <sc-for list="{{status}}" as="s" hint-placeholder-count="3">
+          <div class="glass" style="display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:999px">
+            <span aria-hidden="true" style="width:8px;height:8px;border-radius:50%;background:{{s.hex}};box-shadow:{{s.glow}}"></span>
+            <span style="font-size:13px;color:#E8EAF0">{{s.glyph}} {{s.label}}</span>
+          </div>
+        </sc-for>
+      </div>
+    </header>
+
+    <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px">
+      <section class="glass" style="padding:24px;display:flex;flex-direction:column;gap:20px">
+        <div style="display:flex;justify-content:space-between;align-items:baseline">
+          <h2 style="margin:0;font-size:15px;font-weight:600">Accent colour chips</h2>
+          <span class="mono" style="font-size:11px;color:#A3A8B8">glow = live intensity · drag below</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px">
+          <sc-for list="{{content}}" as="c" hint-placeholder-count="24">
+            <div title="{{c.hex}}" style="aspect-ratio:1;border-radius:6px;background:{{c.core}};box-shadow:inset 0 1px 0 rgba(255,255,255,0.35),inset 0 -1px 0 rgba(0,0,0,0.35),{{c.glow}}"></div>
+          </sc-for>
+        </div>
+        <label style="display:flex;align-items:center;gap:12px;font-size:12px;color:#A3A8B8">Live intensity
+          <input type="range" min="0" max="100" value="{{g100}}" onInput="{{setG}}" style="flex:1;accent-color:#5CB8FF">
+          <span class="mono" style="width:40px;text-align:right;color:#E8EAF0">{{gLabel}}</span>
+        </label>
+        <div style="height:1px;background:rgba(255,255,255,0.06)"></div>
+        <h3 style="margin:0;font-size:13px;font-weight:600;color:#A3A8B8">State — always colour + glyph</h3>
+        <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px">
+          <sc-for list="{{states}}" as="s" hint-placeholder-count="8">
+            <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;background:rgba(30,33,44,0.72);border:1px solid rgba(255,255,255,0.10);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14)">
+              <span aria-hidden="true" style="width:12px;height:12px;border-radius:4px;background:{{s.hex}};box-shadow:{{s.glow}}"></span>
+              <span style="font-size:12px">{{s.glyph}} {{s.label}}</span>
+            </div>
+          </sc-for>
+        </div>
+        <h3 style="margin:0;font-size:13px;font-weight:600;color:#A3A8B8">Node port types</h3>
+        <div style="display:flex;flex-wrap:wrap;gap:8px">
+          <sc-for list="{{ports}}" as="p" hint-placeholder-count="8">
+            <span class="mono" style="display:inline-flex;align-items:center;gap:8px;padding:4px 10px 4px 6px;border-radius:999px;background:rgba(10,12,16,0.7);border:1px solid rgba(255,255,255,0.08);font-size:11px;color:#E8EAF0">
+              <span aria-hidden="true" style="width:10px;height:10px;border-radius:50%;background:{{p.hex}};box-shadow:{{p.glow}}"></span>{{p.label}}</span>
+          </sc-for>
+        </div>
+      </section>
+
+      <section class="glass" style="padding:24px;display:flex;flex-direction:column;gap:18px">
+        <div style="display:flex;justify-content:space-between;align-items:baseline">
+          <h2 style="margin:0;font-size:15px;font-weight:600">Elevation ladder</h2>
+          <span class="mono" style="font-size:11px;color:#A3A8B8">blur · fill · border · shadow</span>
+        </div>
+        <div style="position:relative;height:300px;border-radius:10px;background:#0A0C10;border:1px solid rgba(255,255,255,0.06);overflow:hidden">
+          <div aria-hidden="true" style="position:absolute;inset:0;background:radial-gradient(160px 120px at 30% 40%, rgba(255,138,61,0.55), transparent 70%),radial-gradient(180px 140px at 75% 60%, rgba(46,216,240,0.45), transparent 70%)"></div>
+          <div style="position:absolute;left:24px;top:28px;width:150px;height:96px;border-radius:8px;background:linear-gradient(180deg, #020304, #0A0C10);box-shadow:inset 0 2px 4px rgba(0,0,0,0.7),inset 0 -1px 0 rgba(255,255,255,0.05);padding:12px;box-sizing:border-box">
+            <p style="margin:0;font-size:12px;font-weight:600">−1 Well</p><p class="mono" style="margin:4px 0 0;font-size:10px;color:#A3A8B8">inset · #040507</p></div>
+          <div class="glass" style="position:absolute;left:150px;top:96px;width:230px;height:170px;padding:14px;box-sizing:border-box">
+            <p style="margin:0;font-size:12px;font-weight:600">1 Panel</p><p class="mono" style="margin:4px 0 0;font-size:10px;color:#A3A8B8">blur 18 · fill 62%</p>
+            <div style="margin-top:14px;width:150px;padding:12px;box-sizing:border-box;border-radius:8px;background:rgba(30,33,44,0.72);border:1px solid rgba(255,255,255,0.10);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 4px 12px rgba(0,0,0,0.5),0 1px 0 rgba(0,0,0,0.6)">
+              <p style="margin:0;font-size:12px;font-weight:600">2 Raised</p><p class="mono" style="margin:4px 0 0;font-size:10px;color:#A3A8B8">no own blur</p></div>
+          </div>
+          <div style="position:absolute;right:28px;top:40px;width:210px;padding:16px;box-sizing:border-box;border-radius:16px;background:rgba(16,18,25,0.74);backdrop-filter:blur(28px) saturate(160%);-webkit-backdrop-filter:blur(28px) saturate(160%);border:1px solid rgba(255,255,255,0.18);box-shadow:inset 0 1px 0 rgba(255,255,255,0.12),0 18px 48px rgba(0,0,0,0.6),0 2px 6px rgba(0,0,0,0.5)">
+            <p style="margin:0;font-size:12px;font-weight:600">3 Floating</p><p class="mono" style="margin:4px 0 0;font-size:10px;color:#A3A8B8">popovers · blur 28</p>
+            <p style="margin:10px 0 0;font-size:12px;color:#A3A8B8">Menus and sheets sit highest, with the brightest edge.</p></div>
+          <p class="mono" style="position:absolute;left:24px;bottom:16px;margin:0;font-size:10px;color:#6E7486">0 Canvas · #0A0C10</p>
+        </div>
+        <h3 style="margin:0;font-size:13px;font-weight:600;color:#A3A8B8">Type</h3>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <p style="margin:0;font-size:20px;font-weight:600">Roofline · Chase on kick</p>
+          <p style="margin:0;font-size:13px;color:#A3A8B8">Inter 13 — compact UI text for dense Build and Arrange views.</p>
+          <p class="mono" style="margin:0;font-size:12px;color:#E8EAF0">128.00 BPM · 4/4 · bar 017.3 · U 1–14 · 2,380 px</p>
+          <p style="margin:0;font-size:36px;font-weight:600;letter-spacing:-0.01em">SHOW 36</p>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1000}}'>
+class Component extends DCLogic {
+  constructor(p) { super(p); this.state = { g: 0.7 }; }
+  rgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  glow(h, g, small) {
+    const [r, gg, b] = this.rgb(h);
+    const a = (x) => 'rgba(' + r + ',' + gg + ',' + b + ',' + (x * g).toFixed(3) + ')';
+    return '0 0 6px ' + a(0.9) + ', 0 0 12px ' + a(0.55) + (small ? '' : ', 0 0 22px ' + a(0.25));
+  }
+  lift(h, g) {
+    const [r, gg, b] = this.rgb(h); const k = 0.15 * g;
+    const m = (v) => Math.round(v + (255 - v) * k);
+    return 'rgb(' + m(r) + ',' + m(gg) + ',' + m(b) + ')';
+  }
+  renderVals() {
+    const g = this.state.g;
+    const content = ['#FF3B5C','#FF6B4D','#FF8A3D','#FFB547','#FFD84D','#E6F55A','#B5F04D','#7CE36A','#3DDC97','#2EE6C5','#2ED8F0','#4DB8FF','#5C8CFF','#7A6BFF','#9B5CFF','#C05CFF','#E85CF0','#FF5CC8','#FF5C96','#FF8FA8','#FFC2A0','#E8EAF0','#A3A8B8','#8C96B0'];
+    const st = [['#3DDC97','✓','OK'],['#FFB547','▲','Warn'],['#FF5D6C','✕','Error'],['#5CB8FF','i','Info'],['#FF8A3D','●','Live'],['#FF3B5C','◉','Armed'],['#7CF3FF','◷','Queued'],['#B48CFF','◌','Ghost']];
+    const ports = [['#FFC94D','Frame'],['#4DD6FF','Texture'],['#B48CFF','Field'],['#FF7AD9','PixelSignal'],['#9BE37A','Scalar'],['#FFFFFF','Color'],['#FF6B4D','Trigger'],['#D4FF4D','Audio'],['#6FA8FF','Selection']];
+    return {
+      g100: Math.round(g * 100),
+      gLabel: Math.round(g * 100) + '%',
+      setG: (e) => this.setState({ g: Number(e.target.value) / 100 }),
+      content: content.map((hex) => ({ hex, core: this.lift(hex, g), glow: this.glow(hex, g, false) })),
+      states: st.map(([hex, glyph, label]) => ({ hex, glyph, label, glow: this.glow(hex, 0.55, true) })),
+      ports: ports.map(([hex, label]) => ({ hex, label, glow: this.glow(hex, 0.55, true) })),
+      status: [
+        { hex: '#3DDC97', glyph: '✓', label: 'Engine 60.0 Hz', glow: this.glow('#3DDC97', 0.6, true) },
+        { hex: '#FF3B5C', glyph: '◉', label: 'Outputs armed', glow: this.glow('#FF3B5C', 0.85, true) },
+        { hex: '#4DB8FF', glyph: '●', label: '3 controllers', glow: this.glow('#4DB8FF', 0.55, true) },
+      ],
+    };
+  }
+}
+</script>
+</body>
+</html>
