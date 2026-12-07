@@ -18,6 +18,7 @@ import { TopBar } from './chrome/TopBar';
 import { createBuiltinActions } from './commands/builtins';
 import { useGlobalShortcuts } from './commands/useActions';
 import { ConnectionPanel, ConnectionScreen } from './connection/ConnectionPanel';
+import { useShellContributions } from './contributions';
 import { Dialog } from './dialogs/Dialog';
 import { ShellDialogs } from './dialogs/ProjectDialogs';
 import { errorMessage } from './engine/requests';
@@ -35,6 +36,8 @@ import { type ShellServices, useEngine, useServices, useShellUi } from './servic
 import * as css from './shell.css';
 
 function ModeView({ mode }: { mode: WorkspaceMode }) {
+  const Contributed = useShellContributions().modes[mode];
+  if (Contributed !== undefined) return <Contributed />;
   switch (mode) {
     case 'stage':
       return <StageMode />;

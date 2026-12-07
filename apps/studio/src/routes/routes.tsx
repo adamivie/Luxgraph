@@ -1,12 +1,25 @@
 import { type ComponentType, lazy, type LazyExoticComponent } from 'react';
 
 import { type RouteDef } from '@/router';
-import { MODES, StudioShell, TAB_MODES } from '@/shell';
+import { MODES, ShellContributionsProvider, StudioShell, TAB_MODES } from '@/shell';
+import { WORKBENCH } from '@/views';
 
 export interface AppRoute extends RouteDef {
   /** Document title suffix shown while the route is active. */
   readonly title: string;
   readonly component: ComponentType | LazyExoticComponent<ComponentType>;
+}
+
+/**
+ * The workspace: the shell frame with the M1c editors contributed by `@/views`
+ * (the shell never imports views; docs/dev/M1c-frontend.md §2.3).
+ */
+function Workspace() {
+  return (
+    <ShellContributionsProvider value={WORKBENCH}>
+      <StudioShell />
+    </ShellContributionsProvider>
+  );
 }
 
 /**
@@ -17,7 +30,7 @@ export interface AppRoute extends RouteDef {
  * the workspace bundle.
  */
 export const routes: readonly AppRoute[] = [
-  { path: '/', title: 'Studio', component: StudioShell },
-  ...TAB_MODES.map((m) => ({ path: MODES[m].path, title: 'Studio', component: StudioShell })),
+  { path: '/', title: 'Studio', component: Workspace },
+  ...TAB_MODES.map((m) => ({ path: MODES[m].path, title: 'Studio', component: Workspace })),
   { path: '/design', title: 'Design system', component: lazy(() => import('@/design/DesignSystemPage')) },
 ];

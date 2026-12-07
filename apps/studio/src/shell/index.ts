@@ -9,3 +9,28 @@ export { createShellServices, ShellProvider, type ShellServices, type ShellServi
 export { type ConnectionFactory, EngineHost, validateEngineUrl } from './engine/EngineHost';
 export { indexedDbPrefsBackend, memoryPrefsBackend, parseString, PREF_KEYS, Prefs } from './prefs/prefs';
 export { CommandRegistry, type UiAction } from './commands/registry';
+export {
+  type InspectorContribution,
+  inspectorFor,
+  type InspectorProps,
+  NO_CONTRIBUTIONS,
+  type ShellContributions,
+  ShellContributionsProvider,
+  useShellContributions,
+} from './contributions';
+export {
+  createShellUiStore,
+  type SelKind,
+  type SelRef,
+  type ShellUi,
+  type ShellUiStore,
+  useEngine,
+  useMode,
+  useServices,
+  useShellUi,
+  useSync,
+} from './services';
+export { reportFailure, reported } from './engine/calls';
+export { submitSet } from './engine/edits';
+export { MenuButton, type MenuItem, useContextMenu } from './menus/Menu';
+export { EmptyState } from './modes/EmptyState';

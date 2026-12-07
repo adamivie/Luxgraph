@@ -5,6 +5,7 @@
 
 import { ColorChip, StatusChip } from '@/design';
 
+import { inspectorFor, useShellContributions } from '../contributions';
 import { healthChip, useDeviceHealth } from '../engine/useDevices';
 import { useControllers, useGraphs, useTracks } from '../engine/useDoc';
 import { useShellUi } from '../services';
@@ -55,9 +56,13 @@ export function InspectorPanel() {
   const selection = useShellUi((s) => s.selection);
   const tracks = useTracks();
   const graphs = useGraphs();
+  const contributions = useShellContributions();
+  const Contributed = selection === null ? undefined : inspectorFor(contributions, selection.k);
   let body;
   if (selection === null) {
     body = <p className={css.hint}>Select a track, controller or graph to see its properties.</p>;
+  } else if (Contributed !== undefined) {
+    body = <Contributed selection={selection} />;
   } else if (selection.k === 'track') {
     const t = tracks.find((x) => x.id === selection.id);
     body =
@@ -83,7 +88,7 @@ export function InspectorPanel() {
       );
   } else if (selection.k === 'controller') {
     body = <ControllerInspector id={selection.id} />;
-  } else {
+  } else if (selection.k === 'graph') {
     const g = graphs.find((x) => x.id === selection.id);
     body =
       g === undefined ? (
@@ -99,6 +104,8 @@ export function InspectorPanel() {
           />
         </>
       );
+  } else {
+    body = <p className={css.hint}>No inspector is available for this selection yet.</p>;
   }
   return (
     <div className={css.panel} style={{ gridTemplateRows: 'auto' }}>
