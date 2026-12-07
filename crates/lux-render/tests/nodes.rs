@@ -254,6 +254,30 @@ fn test_pattern_level_bars_and_strands() {
     assert!(px[1][0] > 0.5);
 }
 
+/// GLSL `smoothstep` (the IR's, for `e0 < e1`).
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// ULP neighbour `k` steps away from `x` (positive = larger magnitude).
+fn nudge(x: f32, k: i32) -> f32 {
+    f32::from_bits(x.to_bits().wrapping_add_signed(k))
+}
+
+fn max_diff(a: &[[f32; 5]], b: &[[f32; 5]]) -> (f32, usize) {
+    let mut worst = (0.0f32, 0usize);
+    for (i, (p, q)) in a.iter().zip(b).enumerate() {
+        for k in 0..5 {
+            let d = (p[k] - q[k]).abs();
+            if d > worst.0 {
+                worst = (d, i);
+            }
+        }
+    }
+    worst
+}
+
 #[test]
 fn strand_chase_heads_at_strand_start() {
     let fx = fixture();
@@ -268,9 +292,98 @@ fn strand_chase_heads_at_strand_start() {
     let t = fx.stage.table();
     for (i, p) in px.iter().enumerate() {
         let topo = t.topo[i];
-        let len = t.strands[topo[2] as usize].len;
-        let u = topo[3] as f32 / len.max(1) as f32;
-        assert_eq!(p[0] > 0.5, u < 0.25, "{i} u={u}");
+        let len = t.strands[topo[2] as usize].len.max(1) as f32;
+        let x = topo[3] as f32;
+        // Pixels inside [0, len/4) are lit, the head edge is box-filtered over the last pixel
+        // (crisp when len/4 is a whole number of pixels).
+        let want = 1.0 - smoothstep(0.25 * len - 1.0, 0.25 * len, x);
+        assert!(close(p[0], want), "{i}: x={x} len={len}: {} vs {want}", p[0]);
+        if (0.25 * len).fract() == 0.0 {
+            assert_eq!(p[0] > 0.5, x < 0.25 * len, "{i}");
+        }
+    }
+}
+
+/// Deterministic CPU reproduction of the macOS parity failure (M1d-VERIFICATION, "chase
+/// heads"): a pulse head sitting exactly on a pixel. The strand chase used to compute
+/// `fract(x / len · count − phase) < width`, a full on/off step right at that pixel, so a
+/// last-bit change of its inputs — or a GPU division within WGSL's 2.5 ULP — switched the
+/// pixel between 0 and 1. Its output must now be continuous there: phases a few ULP apart
+/// render (almost) the same frame, and the aligned head still renders crisply.
+#[test]
+fn strand_chase_is_continuous_at_a_head_on_a_pixel() {
+    let fx = fixture();
+    let t = fx.stage.table();
+    // A pixel in the middle of the longest strand.
+    let i0 = (0..t.len as usize)
+        .max_by_key(|&i| t.strands[t.topo[i][2] as usize].len)
+        .unwrap();
+    let len = t.strands[t.topo[i0][2] as usize].len;
+    assert!(len >= 16, "fixture strand too short: {len}");
+    let x0 = len / 2;
+    let head = (0..t.len as usize)
+        .find(|&i| t.topo[i][2] == t.topo[i0][2] && t.topo[i][3] == x0)
+        .unwrap();
+    let mut g = G::default();
+    g.node(
+        1,
+        "topo.chase_strand",
+        json!({"width": 0.1, "softness": 0.5, "speed": 0.0}),
+    )
+    .output(1, "out");
+    let graph = g.build();
+    // Phase that puts the head (fract == width) exactly on pixel x0.
+    let phase = ((f64::from(x0) - 0.1 * f64::from(len)) / f64::from(len)) as f32;
+    let frame = |ph: f32| {
+        let mut r = run(&fx, &graph);
+        r.set(1, "phase_offset", [ph, 0.0, 0.0, 0.0]);
+        r.frame(&fx)
+    };
+    let at = frame(phase);
+    // Aligned: the pixel on the head is outside the pulse, the one behind it fully inside.
+    assert!(at[head][0] < 1.0e-3, "head pixel {}", at[head][0]);
+    assert!(at[head - 1][0] > 0.999, "pixel behind the head {}", at[head - 1][0]);
+    for k in [-8, -4, -2, -1, 1, 2, 4, 8] {
+        let (d, i) = max_diff(&at, &frame(nudge(phase, k)));
+        assert!(
+            d < 1.0e-3,
+            "phase {k:+} ULP changed pixel {i} by {d}: the head is a discontinuity"
+        );
+    }
+}
+
+/// Same for `gen.chase` with hard edges (`softness = 0`): an offset of exactly one pixel puts
+/// every pulse edge on a pixel; time steps a few ULP apart must render (almost) the same.
+#[test]
+fn hard_edged_chase_is_continuous_at_an_edge_on_a_pixel() {
+    let fx = fixture();
+    let mut g = G::default();
+    g.node(
+        1,
+        "gen.chase",
+        json!({"scope": "all", "width": 2.0, "gap": 8.0, "softness": 0.0, "speed": 60.0}),
+    )
+    .output(1, "out");
+    let graph = g.build();
+    let frame = |dt: f32| {
+        let mut r = run(&fx, &graph);
+        r.time.dt = dt;
+        r.time.raw_dt = dt;
+        r.frame(&fx)
+    };
+    // 60 px/s over 1/60 s: every edge is on a pixel; still crisp.
+    let dt = 1.0f32 / 60.0;
+    let at = frame(dt);
+    for (i, p) in at.iter().enumerate() {
+        let on = (i + 9) % 10 < 2;
+        assert!(close(p[0], if on { 1.0 } else { 0.0 }), "{i}: {p:?}");
+    }
+    for k in [-8, -2, -1, 1, 2, 8] {
+        let (d, i) = max_diff(&at, &frame(nudge(dt, k)));
+        assert!(
+            d < 1.0e-3,
+            "dt {k:+} ULP changed pixel {i} by {d}: an edge is a discontinuity"
+        );
     }
 }
 

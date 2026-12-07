@@ -42,7 +42,10 @@ pub const MAX_DIVISION_PERTURBATION_ULPS: i32 = 2;
 #[doc(hidden)]
 pub fn set_division_perturbation_ulps(ulps: i32) {
     DIV_ULPS.store(
-        ulps.clamp(-MAX_DIVISION_PERTURBATION_ULPS, MAX_DIVISION_PERTURBATION_ULPS),
+        ulps.clamp(
+            -MAX_DIVISION_PERTURBATION_ULPS,
+            MAX_DIVISION_PERTURBATION_ULPS,
+        ),
         Ordering::Relaxed,
     );
 }

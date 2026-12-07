@@ -195,6 +195,43 @@ fn fused_kernel_snapshot() {
     assert_eq!(w.source_map.len(), 1);
 }
 
+/// The conformance hook that emulates a GPU dividing as inaccurately as WGSL allows still
+/// produces valid WGSL, and only `lx_quot` changes.
+#[test]
+fn division_perturbation_hook_emits_valid_wgsl() {
+    let reg = NodeRegistry::builtin();
+    let ci = compile(
+        &chain(&reg, &["lux.topo.chase_strand@1"]),
+        &reg,
+        FusionMode::Off,
+    );
+    let emit = || {
+        emit_program(
+            &ci.program.kernels[0],
+            &[NodeId::from_u128(1)],
+            &EmitCx {
+                caps: &caps(),
+                canvas: None,
+            },
+        )
+        .unwrap()
+        .source
+    };
+    let exact = emit();
+    // Other tests of this binary may emit concurrently; the perturbed prelude is valid WGSL
+    // too, so they are unaffected.
+    prelude::set_division_perturbation_ulps(5);
+    let perturbed = emit();
+    prelude::set_division_perturbation_ulps(0);
+    validate(&perturbed).unwrap();
+    assert!(
+        perturbed.contains("bitcast<i32>(q) + (2)"),
+        "clamped to 2 ULP"
+    );
+    assert!(!exact.contains("bitcast<i32>(q)"));
+    assert_eq!(exact.lines().count() + 3, perturbed.lines().count());
+}
+
 /// Golden values of the shared math (the WGSL prelude mirrors these functions; a GPU run of
 /// the same table lives in the GPU owner's suite and skips without an adapter).
 #[test]
