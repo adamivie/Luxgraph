@@ -1249,7 +1249,7 @@ impl ControlHost for EngineHost {
         serde_json::to_value(asset).map_err(LuxError::internal)
     }
 
-    fn project_root(&self) -> Option<std::path::PathBuf> {
+    fn project_root(&self) -> Option<PathBuf> {
         self.core()
             .location
             .as_ref()

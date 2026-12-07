@@ -182,3 +182,38 @@ fn bad_shaders_are_e0701() {
         .count();
     assert_eq!(e0701, 2, "{:?}", ci.program.diagnostics);
 }
+
+/// `compile::check` (the analysis behind `graph.diagnostics`) checks a Library graph as the
+/// content it expands into; only playing it directly is `E0501`.
+#[test]
+fn library_graphs_are_checked_but_not_played() {
+    let reg = NodeRegistry::builtin();
+    let mut g = chain(false);
+    g.kind = lux_graph::model::GraphKind::Library;
+    let checked = lux_graph::compile::check(&g, &reg);
+    assert!(
+        checked.iter().all(|d| d.severity != lux_core::Severity::Error),
+        "{checked:?}"
+    );
+    let played = compile(&g, &reg);
+    assert!(
+        played.program.diagnostics.iter().any(|d| d.code == "E0501"),
+        "{:?}",
+        played.program.diagnostics
+    );
+    // A broken library graph still reports its real errors.
+    let mut bad = graph(
+        &[
+            (1, "lux.gen.nope@1", json!({}), false),
+            (3, "lux.struct.graph_output@1", json!({}), false),
+        ],
+        &[(1, "out", 3, "in")],
+    );
+    bad.kind = lux_graph::model::GraphKind::Library;
+    let codes: Vec<_> = lux_graph::compile::check(&bad, &reg)
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+    assert!(!codes.contains(&"E0501".into()), "{codes:?}");
+    assert!(!codes.is_empty(), "the unknown node type is reported");
+}

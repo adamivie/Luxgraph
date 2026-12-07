@@ -308,12 +308,36 @@ impl GraphCompiler {
 /// The compiler's analysis diagnostics of `graph` without a stage (02 §19 `graph.diagnostics`):
 /// shader reflection, schema and kind checks, node resolution, edge validation, cycles and
 /// typing. Build-time diagnostics (selections, params needing the stage) are not included.
+///
+/// A `Library` graph is checked as the content it becomes once a subgraph node expands it
+/// (02 §4.3): it is never played on its own, so the "not playable" kind error (`E0501`) of
+/// [`GraphCompiler::compile`] does not apply to it here.
 #[must_use]
 pub fn check(graph: &Graph, registry: &NodeRegistry) -> Vec<Diagnostic> {
     let (registry, mut diags) = registry.with_shader_nodes(graph);
     let (prepared, _) = prepare_graph(graph, &registry);
-    diags.extend(Analysis::run(prepared.as_ref().unwrap_or(graph), &registry).diags);
+    let g = prepared.as_ref().unwrap_or(graph);
+    diags.extend(Analysis::run_kinds(g, &registry, Playable::OrLibrary).diags);
     diags
+}
+
+/// Graph kinds an analysis accepts.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Playable {
+    /// Graphs the compiler plays (Content, Effect).
+    Only,
+    /// Those plus `Library` graphs (checked as the content they expand into).
+    OrLibrary,
+}
+
+impl Playable {
+    fn accepts(self, kind: GraphKind) -> bool {
+        match kind {
+            GraphKind::Content | GraphKind::Effect => true,
+            GraphKind::Library => self == Self::OrLibrary,
+            GraphKind::Control => false,
+        }
+    }
 }
 
 /// The compiler's typing phases on `graph` (no schema or graph-kind check, no build): the
@@ -463,6 +487,10 @@ impl<'g, 'c> Analysis<'g, 'c> {
     }
 
     fn run(graph: &'g Graph, registry: &'c NodeRegistry) -> Self {
+        Self::run_kinds(graph, registry, Playable::Only)
+    }
+
+    fn run_kinds(graph: &'g Graph, registry: &'c NodeRegistry, kinds: Playable) -> Self {
         let mut a = Self::empty(graph, registry);
         let (kind, major) = kinds::GRAPH;
         if let Err(e) = graph.schema.check(kind, major) {
@@ -471,7 +499,7 @@ impl<'g, 'c> Analysis<'g, 'c> {
             a.fatal = true;
             return a;
         }
-        if !matches!(graph.kind, GraphKind::Content | GraphKind::Effect) {
+        if !kinds.accepts(graph.kind) {
             a.diags.push(a.graph_diag(Diagnostic::error(
                 "E0501",
                 format!(
