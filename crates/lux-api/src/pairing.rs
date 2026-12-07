@@ -282,7 +282,7 @@ mod linux {
             8 => IpAddr::V4(Ipv4Addr::from(word(addr)?)),
             32 => {
                 let mut b = [0u8; 16];
-                for (i, chunk) in b.chunks_exact_mut(4).enumerate() {
+                for (i, chunk) in b.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     chunk.copy_from_slice(&word(addr.get(i * 8..i * 8 + 8)?)?);
                 }
                 IpAddr::V6(Ipv6Addr::from(b))
