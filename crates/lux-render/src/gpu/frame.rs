@@ -116,16 +116,17 @@ pub fn unpack_frame(bytes: &[u8], len: usize, dst: &mut FrameMut<'_>) {
     let n = len.min(dst.len());
     let rgbw_len = len * RGBW_BYTES_PER_PIXEL as usize;
     let (rgbw, alpha) = bytes.split_at(rgbw_len.min(bytes.len()));
-    for (i, px) in rgbw.chunks_exact(8).take(n).enumerate() {
-        let (r, g) = unpack2x16float(u32::from_le_bytes([px[0], px[1], px[2], px[3]]));
-        let (b, w) = unpack2x16float(u32::from_le_bytes([px[4], px[5], px[6], px[7]]));
+    for (i, px) in rgbw.as_chunks::<8>().0.iter().take(n).enumerate() {
+        let [r0, r1, r2, r3, b0, b1, b2, b3] = *px;
+        let (r, g) = unpack2x16float(u32::from_le_bytes([r0, r1, r2, r3]));
+        let (b, w) = unpack2x16float(u32::from_le_bytes([b0, b1, b2, b3]));
         dst.r[i] = r;
         dst.g[i] = g;
         dst.b[i] = b;
         dst.w[i] = w;
     }
-    for (i, a) in alpha.chunks_exact(4).take(n).enumerate() {
-        dst.a[i] = f32::from_le_bytes([a[0], a[1], a[2], a[3]]);
+    for (i, a) in alpha.as_chunks::<4>().0.iter().take(n).enumerate() {
+        dst.a[i] = f32::from_le_bytes(*a);
     }
 }
 

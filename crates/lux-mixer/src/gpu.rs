@@ -681,8 +681,8 @@ impl MixerGpu {
         let write = |staging: &mut [u8], slot: u32, words: [u32; 4]| {
             let at = slot as usize * UNIFORM_STRIDE as usize;
             if let Some(dst) = staging.get_mut(at..at + 16) {
-                for (c, w) in dst.chunks_exact_mut(4).zip(words) {
-                    c.copy_from_slice(&w.to_le_bytes());
+                for (c, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                    *c = w.to_le_bytes();
                 }
             }
         };
@@ -769,11 +769,13 @@ impl MixerGpu {
                         ],
                     );
                     if let Some(dst) = self.staging.get_mut(16..32) {
-                        for (b, w) in
-                            dst.chunks_exact_mut(4)
-                                .zip([gain.to_bits(), level.to_bits(), n, 0])
-                        {
-                            b.copy_from_slice(&w.to_le_bytes());
+                        for (b, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip([
+                            gain.to_bits(),
+                            level.to_bits(),
+                            n,
+                            0,
+                        ]) {
+                            *b = w.to_le_bytes();
                         }
                     }
                 }
