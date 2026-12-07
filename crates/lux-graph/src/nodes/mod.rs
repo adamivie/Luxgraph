@@ -14,6 +14,7 @@ pub mod compose;
 pub mod conv;
 pub mod ctl;
 pub mod fields;
+pub mod fire;
 pub mod fx;
 pub mod generators;
 pub mod math;
@@ -39,4 +40,5 @@ pub fn register_builtin(registry: &mut NodeRegistry) {
     strands::register(registry);
     utility::register(registry);
     texture::register(registry);
+    fire::register(registry);
 }

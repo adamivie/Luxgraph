@@ -116,7 +116,7 @@ const CATALOGUE_M1: &[&str] = &[
     "lux.gen.strobe_gen@1",
     "lux.gen.color_wash@1",
     "lux.gen.fire@1",
-    "lux.gen.image@1",
+    // `gen.image` needs the media/asset pipeline (not in M1d; reported as a gap).
     // 15.2 fields.
     "lux.field.sphere@1",
     "lux.field.plane_wave@1",

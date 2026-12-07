@@ -152,3 +152,53 @@ fn inserted_converters_fill_gray_and_selection() {
     assert!(f.iter().any(|p| close(p[0], 0.5)), "selection field × 0.5");
     assert!(f.iter().all(|p| close(p[0], p[1]) && close(p[3], 0.0)));
 }
+
+#[test]
+fn texture_round_trip_through_texels() {
+    // gen.gradient along stage X → (inserted conv.field_to_tex) → conv.project: the projected
+    // texture matches the field up to texel resolution (planar canvas, bilinear).
+    let fx = fixture();
+    let grad = json!({"mode": "x", "extend": "clamp",
+                      "color_a": [0.0, 0.0, 0.0], "color_b": [1.0, 1.0, 1.0]});
+    let mut g = G::default();
+    g.node(1, "gen.gradient", grad.clone());
+    g.output(1, "out");
+    let direct = run(&fx, &g.build()).frame(&fx);
+    let mut g = G::default();
+    g.node(1, "gen.gradient", grad);
+    g.node(2, "conv.project", json!({})).input(1, "out", 2, "in");
+    g.output(2, "out");
+    let (ci, _) = common::compile_with(&fx, &g.build(), &NodeRegistry::builtin());
+    assert_eq!(ci.program.textures.len(), 1, "{:?}", ci.program.diagnostics);
+    let projected = run(&fx, &g.build()).frame(&fx);
+    // One texel of 128 across X is < 0.01 of the ramp.
+    for (d, p) in direct.iter().zip(&projected) {
+        assert!(near(d[0], p[0], 0.02), "{d:?} vs {p:?}");
+        assert!(near(p[4], 1.0, 1e-4), "{p:?}");
+    }
+    // Texture as field fuses into a downstream kernel.
+    let mut g = G::default();
+    g.node(1, "gen.gradient", json!({"mode": "x", "extend": "clamp"}));
+    g.node(2, "conv.field_to_tex", json!({"width": 64, "height": 8}))
+        .input(1, "out", 2, "in");
+    g.node(3, "field.tex_as_field", json!({})).input(2, "out", 3, "in");
+    g.node(4, "fx.invert", json!({})).input(3, "out", 4, "in");
+    g.output(4, "out");
+    let f = run(&fx, &g.build()).frame(&fx);
+    assert!(f.iter().any(|p| p[0] > 0.5) && f.iter().any(|p| p[0] < 0.5));
+}
+
+#[test]
+fn texel_kernels_reject_pixel_bound_fields() {
+    let fx = fixture();
+    let mut g = G::default();
+    g.node(1, "gen.sparkle", json!({}));
+    g.node(2, "conv.project", json!({})).input(1, "out", 2, "in");
+    g.output(2, "out");
+    let (ci, _) = common::compile_with(&fx, &g.build(), &NodeRegistry::builtin());
+    assert!(
+        ci.program.diagnostics.iter().any(|d| d.code == "E0202"),
+        "{:?}",
+        ci.program.diagnostics
+    );
+}
