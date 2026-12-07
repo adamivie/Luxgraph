@@ -50,6 +50,8 @@ fn large_frames_run_in_parallel_and_match() {
         .num_threads(4)
         .build()
         .unwrap();
+    // Pay one-time per-worker lazies (parking mutex/condvar on macOS) before measuring.
+    lux_render::pool::warm_pool(&pool);
     let (violations, px) = pool.install(|| {
         let ctx = FrameCtx {
             time: r.time,
