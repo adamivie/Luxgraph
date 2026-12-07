@@ -151,13 +151,14 @@ export { type DemoState } from './widgets/types';
 export { ValueField, type ValueFieldProps } from './widgets/ValueField';
 
 // M1c widgets (docs/dev/M1c-frontend.md §2.4).
-export { InspectorSection, type InspectorSectionProps, PropertyRow, type PropertyRowProps } from './widgets/InspectorSection';
-export { PerfHud, type PerfHudProps, type PerfSample } from './widgets/PerfHud';
 export {
-  SegmentedControl,
-  type SegmentedControlProps,
-  type SegmentedOption,
-} from './widgets/SegmentedControl';
+  InspectorSection,
+  type InspectorSectionProps,
+  PropertyRow,
+  type PropertyRowProps,
+} from './widgets/InspectorSection';
+export { PerfHud, type PerfHudProps, type PerfSample } from './widgets/PerfHud';
+export { SegmentedControl, type SegmentedControlProps, type SegmentedOption } from './widgets/SegmentedControl';
 export { Select, type SelectOption, type SelectProps } from './widgets/Select';
 export { Slider, type SliderProps } from './widgets/Slider';
 export { SwatchPicker, type SwatchPickerProps } from './widgets/SwatchPicker';
