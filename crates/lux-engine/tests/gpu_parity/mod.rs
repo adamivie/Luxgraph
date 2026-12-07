@@ -151,7 +151,52 @@ pub(crate) fn chain_project(
             .descriptor()
             .clone()
     };
-    let mut prev: Option<(usize, String)> = None;
+    // A source node for an input of type `want`: `sel.by_tag` for selections, `gen.gradient`
+    // for everything the gradient converts to, else the first (sorted) built-in node whose
+    // first output is exactly `want`, its own required inputs fed the same way.
+    let compatible = |from: &PortTypeSpec, to: &PortTypeSpec| match (from, to) {
+        (PortTypeSpec::Exact(a), PortTypeSpec::Exact(b)) => {
+            lux_graph::convert::plan_conversion(*a, *b).is_ok()
+        }
+        _ => true,
+    };
+    let mut by_output: Vec<_> = reg.descriptors().filter(|d| !d.ty.starts_with("lux.struct.")).collect();
+    by_output.sort_unstable_by_key(|d| (d.inputs.iter().filter(|i| i.required).count(), d.ty));
+    let gradient = PortTypeSpec::Exact(PortType::Field(lux_graph::model::Elem::Color));
+    fn feed(
+        want: &PortTypeSpec,
+        depth: usize,
+        nodes: &mut serde_json::Map<String, Value>,
+        edges: &mut serde_json::Map<String, Value>,
+        cx: &mut dyn FnMut(&mut serde_json::Map<String, Value>, &str) -> usize,
+        pick: &dyn Fn(&PortTypeSpec) -> &'static str,
+        desc: &dyn Fn(&str) -> lux_graph::registry::NodeDescriptor,
+        link: &dyn Fn(&mut serde_json::Map<String, Value>, usize, &str, usize, &str),
+    ) -> (usize, String) {
+        let ty = pick(want);
+        let d = desc(ty);
+        let me = cx(nodes, ty);
+        if depth < 3 {
+            for inp in d.inputs.iter().filter(|i| i.required) {
+                let (s, out) = feed(&inp.ty, depth + 1, nodes, edges, cx, pick, desc, link);
+                link(edges, s, &out, me, inp.key);
+            }
+        }
+        (me, d.outputs[0].key.to_string())
+    }
+    let pick = |want: &PortTypeSpec| -> &'static str {
+        if *want == PortTypeSpec::Exact(PortType::Selection) {
+            "lux.sel.by_tag@1"
+        } else if compatible(&gradient, want) {
+            "lux.gen.gradient@1"
+        } else {
+            by_output
+                .iter()
+                .find(|d| d.outputs.first().is_some_and(|o| o.ty == *want))
+                .map_or("lux.gen.gradient@1", |d| d.ty)
+        }
+    };
+    let mut prev: Option<(usize, String, PortTypeSpec)> = None;
     let all = chain
         .iter()
         .copied()
@@ -160,22 +205,25 @@ pub(crate) fn chain_project(
         let d = desc(ty);
         let me = add(&mut nodes, ty);
         for (j, inp) in d.inputs.iter().enumerate() {
-            if j == 0
-                && let Some((from, out)) = prev.take()
-            {
-                link(&mut edges, from, &out, me, inp.key);
-            } else if inp.required {
-                let src = if inp.ty == PortTypeSpec::Exact(PortType::Selection) {
-                    "lux.sel.by_tag@1"
-                } else {
-                    "lux.gen.gradient@1"
-                };
-                let s = add(&mut nodes, src);
-                let out = desc(src).outputs[0].key;
-                link(&mut edges, s, out, me, inp.key);
+            let upstream = if j == 0 { prev.take() } else { None };
+            match upstream {
+                Some((from, out, oty)) if compatible(&oty, &inp.ty) => {
+                    link(&mut edges, from, &out, me, inp.key);
+                }
+                // An upstream of another type is left dangling: the node under test gets a
+                // source of its own input type instead.
+                up if inp.required || up.is_some() => {
+                    let (s, out) =
+                        feed(&inp.ty, 0, &mut nodes, &mut edges, &mut add, &pick, &desc, &link);
+                    link(&mut edges, s, &out, me, inp.key);
+                }
+                _ => {}
             }
         }
-        prev = d.outputs.first().map(|o| (me, o.key.to_string()));
+        prev = d
+            .outputs
+            .first()
+            .map(|o| (me, o.key.to_string(), o.ty.clone()));
     }
     let graph = json!({
         "schema": "luxgraph/graph@1.0.0",
@@ -197,11 +245,13 @@ pub(crate) fn chain_project(
 pub(crate) fn catalogue_types() -> Vec<&'static str> {
     use lux_model::doc::graph::{PortType, PortTypeSpec};
     let reg = lux_graph::NodeRegistry::builtin();
-    let pixel = |t: &PortTypeSpec| {
-        !matches!(
-            t,
-            PortTypeSpec::Exact(PortType::Selection | PortType::Scalar | PortType::Color)
-        )
+    // Nodes whose first output is per-pixel (or a texture, projected to the output), or
+    // type-variable / lifted (resolved per-pixel by the chain's per-pixel first input).
+    let pixel = |t: &PortTypeSpec| match t {
+        PortTypeSpec::Exact(t) => {
+            lux_graph::types::is_pointwise(*t) || *t == PortType::Texture
+        }
+        _ => true,
     };
     let mut types: Vec<&'static str> = reg
         .descriptors()

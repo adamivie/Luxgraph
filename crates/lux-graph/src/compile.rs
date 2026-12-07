@@ -22,6 +22,7 @@ use lux_stage::doc::Stage;
 use lux_stage::{CompiledStage, PixelSet};
 use smallvec::SmallVec;
 
+use crate::fold::FoldReport;
 use crate::fusion::{FusionConfig, FusionMode, FusionVertex, MaterializeReason, plan_fusion};
 use crate::instance::GraphOwner;
 use crate::ir::{InputBinding, IrBuilder, Op, VmProgram};
@@ -247,13 +248,19 @@ impl GraphCompiler {
         cx: &CompileCx<'_>,
         taps: &[(NodeId, smol_str::SmolStr)],
     ) -> CompiledInstance {
-        let prepared = prepare_graph(graph, cx.registry);
+        let (prepared, mut fold) = prepare_graph(graph, cx.registry);
         let graph = prepared.as_ref().unwrap_or(graph);
-        let mut a = Analysis::run(graph, cx);
+        let mut a = Analysis::run(graph, cx.registry);
         let pixels = cx.stage.table().len;
         if a.fatal {
-            return black_instance(graph, owner, pixels, a.diags);
+            // Still typed for `graph.types` (a schema or kind error does not hide the ports).
+            let types = Arc::new(analyze_types(graph, cx.registry));
+            let mut ci = black_instance(graph, owner, pixels, a.diags);
+            ci.program.types = types;
+            ci.program.fold = fold;
+            return ci;
         }
+        let types = Arc::new(a.resolved_types());
         let mut b = Builder::new(&a, owner, param_prefix, pixels, cx);
         b.build(&mut a, params);
         for (node, port) in taps {
@@ -270,36 +277,44 @@ impl GraphCompiler {
             };
             b.taps.push((*node, port.clone(), r));
         }
+        fold.selections = b.folded_selections;
+        fold.dead = a.dead_count();
         let mut ci = b.finish(a.diags);
-        ci.program.types = Arc::new(crate::infer::infer_types(graph, cx.registry));
+        ci.program.types = types;
+        ci.program.fold = fold;
         ci
     }
 
     /// Validation only (no build, no param allocation), for diagnostics.
     #[must_use]
     pub fn validate(&self, graph: &Graph, cx: &CompileCx<'_>) -> Vec<Diagnostic> {
-        let prepared = prepare_graph(graph, cx.registry);
-        Analysis::run(prepared.as_ref().unwrap_or(graph), cx).diags
+        let (prepared, _) = prepare_graph(graph, cx.registry);
+        Analysis::run(prepared.as_ref().unwrap_or(graph), cx.registry).diags
     }
 }
 
-/// The compiler's private rewrite of `graph` (bypass folding, feedback splitting, inserted
-/// converters, `crate::autoconv`), or `None` when the graph needs none.
-fn prepare_graph(graph: &Graph, registry: &NodeRegistry) -> Option<Graph> {
+/// The compiler's typing phases on `graph` (no schema or graph-kind check, no build): the
+/// implementation of [`crate::infer::infer_types`].
+pub(crate) fn analyze_types(graph: &Graph, registry: &NodeRegistry) -> crate::infer::ResolvedTypes {
+    Analysis::typed(graph, registry).resolved_types()
+}
+
+/// The compiler's private rewrite of `graph` (the fold phase [`crate::fold::fold_constants`],
+/// feedback splitting, inserted converters `crate::autoconv`), or `None` when the graph needs
+/// none, plus the fold phase's report.
+fn prepare_graph(graph: &Graph, registry: &NodeRegistry) -> (Option<Graph>, FoldReport) {
     let has_fb = graph
         .nodes
         .values()
         .any(|n| n.ty.0 == crate::feedback::FEEDBACK);
-    let has_bypass = graph.nodes.values().any(|n| n.bypass);
     let mut g = graph.clone();
-    if has_bypass {
-        crate::fold::fold_bypass(&mut g, registry);
-    }
+    let fold = crate::fold::fold_constants(&mut g, registry);
     if has_fb {
         crate::feedback::split_feedback(&mut g);
     }
     let converted = crate::autoconv::insert_converters(&mut g, registry);
-    (has_fb || has_bypass || converted).then_some(g)
+    let changed = has_fb || converted || fold != FoldReport::default();
+    (changed.then_some(g), fold)
 }
 
 fn black_instance(
@@ -323,6 +338,7 @@ fn black_instance(
             taps: Box::new([]),
             plan: Arc::default(),
             types: Arc::default(),
+            fold: FoldReport::default(),
             params: ParamLayout::default(),
             derived_len: 0,
             frame_regs: 0,
@@ -346,6 +362,8 @@ fn black_instance(
 struct InEdge {
     src: usize,
     port: usize,
+    /// Document edge (conflicts on one input resolve to the smallest id).
+    id: lux_core::id::EdgeId,
 }
 
 /// How a connected input receives its value.
@@ -370,6 +388,8 @@ struct FNode<'g> {
     inputs: Vec<Option<InEdge>>,
     params: Vec<Option<InEdge>>,
     in_types: Vec<Option<PortType>>,
+    /// Inferred type of every input, connected or not (`graph.types`).
+    in_expect: Vec<PortType>,
     in_conv: Vec<Conv>,
     param_conv: Vec<Conv>,
     out_types: Vec<PortType>,
@@ -385,7 +405,7 @@ impl FNode<'_> {
 
 struct Analysis<'g, 'c> {
     graph: &'g Graph,
-    cx: &'c CompileCx<'c>,
+    registry: &'c NodeRegistry,
     nodes: Vec<FNode<'g>>,
     order: Vec<usize>,
     output: Option<usize>,
@@ -394,16 +414,32 @@ struct Analysis<'g, 'c> {
 }
 
 impl<'g, 'c> Analysis<'g, 'c> {
-    fn run(graph: &'g Graph, cx: &'c CompileCx<'c>) -> Self {
-        let mut a = Self {
+    /// The typed analysis only (resolve, validate, cycles, schedule, infer): what
+    /// [`crate::infer::infer_types`] reports, for any graph kind.
+    fn typed(graph: &'g Graph, registry: &'c NodeRegistry) -> Self {
+        let mut a = Self::empty(graph, registry);
+        a.resolve();
+        a.validate_edges();
+        a.break_cycles();
+        a.schedule_order();
+        a.infer();
+        a
+    }
+
+    fn empty(graph: &'g Graph, registry: &'c NodeRegistry) -> Self {
+        Self {
             graph,
-            cx,
+            registry,
             nodes: Vec::with_capacity(graph.nodes.len()),
             order: Vec::new(),
             output: None,
             diags: Vec::new(),
             fatal: false,
-        };
+        }
+    }
+
+    fn run(graph: &'g Graph, registry: &'c NodeRegistry) -> Self {
+        let mut a = Self::empty(graph, registry);
         let (kind, major) = kinds::GRAPH;
         if let Err(e) = graph.schema.check(kind, major) {
             a.diags
@@ -422,11 +458,7 @@ impl<'g, 'c> Analysis<'g, 'c> {
             a.fatal = true;
             return a;
         }
-        a.resolve();
-        a.validate_edges();
-        a.break_cycles();
-        a.schedule_order();
-        a.infer();
+        let mut a = Self::typed(graph, registry);
         a.find_output();
         a.dce();
         a
@@ -465,7 +497,7 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 );
                 self.diags.push(d);
             }
-            let ty = self.cx.registry.get(&inst.ty).cloned();
+            let ty = self.registry.get(&inst.ty).cloned();
             let mut vals = Vec::new();
             if let Some(t) = &ty {
                 let desc = t.descriptor();
@@ -543,6 +575,7 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 inputs: vec![None; n_in],
                 params: vec![None; n_p],
                 in_types: vec![None; n_in],
+                in_expect: Vec::new(),
                 in_conv: vec![Conv::Direct; n_in],
                 param_conv: vec![Conv::Direct; n_p],
                 out_types: outs,
@@ -630,18 +663,35 @@ impl<'g, 'c> Analysis<'g, 'c> {
             } else {
                 &mut self.nodes[t].inputs[slot]
             };
-            if target.is_some() {
-                let d = self.edge_diag(
-                    *key,
-                    Diagnostic::error(
-                        "E0104",
-                        "port already has an incoming edge (one edge per input); edge ignored",
-                    ),
-                );
-                self.diags.push(d);
-                continue;
-            }
-            *target = Some(InEdge { src: s, port });
+            // Invariant I1 (one edge per input): the smallest edge id wins, so the result
+            // never depends on the document's edge order.
+            let ignored = match *target {
+                Some(prev) if prev.id < *key => *key,
+                Some(prev) => {
+                    *target = Some(InEdge {
+                        src: s,
+                        port,
+                        id: *key,
+                    });
+                    prev.id
+                }
+                None => {
+                    *target = Some(InEdge {
+                        src: s,
+                        port,
+                        id: *key,
+                    });
+                    continue;
+                }
+            };
+            let d = self.edge_diag(
+                ignored,
+                Diagnostic::error(
+                    "E0104",
+                    "port already has an incoming edge (one edge per input); edge ignored",
+                ),
+            );
+            self.diags.push(d);
         }
     }
 
@@ -778,8 +828,9 @@ impl<'g, 'c> Analysis<'g, 'c> {
             .unwrap_or_else(|| "out".to_owned())
     }
 
-    /// Phases 3–5: type inference (var binding by domain join), conversion selection (only
-    /// Rasterize is inserted), rate check (E0301), required inputs (E0103).
+    /// Phases 3–5: type inference ([`crate::infer::node_types`]), conversion selection
+    /// (converter nodes were inserted by `crate::autoconv`; the rest are register bindings),
+    /// rate check (E0301), required inputs (E0103).
     fn infer(&mut self) {
         for oi in 0..self.order.len() {
             let v = self.order[oi];
@@ -815,30 +866,18 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 .iter()
                 .map(|e| e.and_then(|e| self.nodes[e.src].out_types.get(e.port).copied()))
                 .collect();
-            // Var bindings (shared with `infer_types`: domain join, `Lifted` element join and
-            // per-pixel lifting).
-            let bindings = crate::infer::resolve_vars(desc, |k| {
-                desc.inputs
-                    .iter()
-                    .position(|p| p.key == k)
-                    .and_then(|i| src_types.get(i).copied().flatten())
-            });
-            let resolve = |spec: PortTypeSpec| -> PortType {
-                match spec {
-                    PortTypeSpec::Exact(t) => t,
-                    PortTypeSpec::Var { id, class }
-                    | PortTypeSpec::Lifted {
-                        id,
-                        elem_class: class,
-                    } => bindings.get(&id.0).copied().unwrap_or(class_default(class)),
-                }
+            // Full inference (02 §6.3): the one typing of this node.
+            let iface = match iface_type {
+                Some(t) if is_in => crate::infer::Interface::Input(t),
+                Some(t) if is_out => crate::infer::Interface::Output(t),
+                _ => crate::infer::Interface::None,
             };
+            let typed =
+                crate::infer::node_types(desc, |i| src_types.get(i).copied().flatten(), iface);
+            self.nodes[v].in_expect.clone_from(&typed.inputs);
             // Input conversions.
             for (i, p) in desc.inputs.iter().enumerate() {
-                let mut expect = resolve(p.ty);
-                if is_out && i == 0 {
-                    expect = iface_type.unwrap_or(expect);
-                }
+                let expect = typed.inputs[i];
                 let Some(src) = src_types.get(i).copied().flatten() else {
                     self.nodes[v].inputs[i] = None;
                     if p.required && !self.nodes[v].disabled {
@@ -902,19 +941,7 @@ impl<'g, 'c> Analysis<'g, 'c> {
                     }
                 }
             }
-            // Output types.
-            let outs: Vec<PortType> = desc
-                .outputs
-                .iter()
-                .map(|p| {
-                    if is_in {
-                        iface_type.unwrap_or_else(|| resolve(p.ty))
-                    } else {
-                        resolve(p.ty)
-                    }
-                })
-                .collect();
-            self.nodes[v].out_types = outs;
+            self.nodes[v].out_types = typed.outputs;
         }
     }
 
@@ -958,6 +985,73 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 format!("{src} cannot connect to {dst} without converters {chain:?}"),
             )),
         }
+    }
+
+    /// The inference result in its published form ([`crate::infer::ResolvedTypes`]): every
+    /// input and output port of every typed node (in schedule order), the converter chain of
+    /// every edge (in document order) and the typing diagnostics.
+    fn resolved_types(&self) -> crate::infer::ResolvedTypes {
+        use crate::infer::{ResolvedPort, edge_plan};
+        let mut ports = Vec::new();
+        for &v in &self.order {
+            let n = &self.nodes[v];
+            let Some(desc) = n.desc() else { continue };
+            for (p, t) in desc.inputs.iter().zip(&n.in_expect) {
+                ports.push(ResolvedPort {
+                    node: n.id,
+                    port: PortKey::In(p.key.into()),
+                    ty: *t,
+                });
+            }
+            for (p, t) in desc.outputs.iter().zip(&n.out_types) {
+                ports.push(ResolvedPort {
+                    node: n.id,
+                    port: PortKey::Out(p.key.into()),
+                    ty: *t,
+                });
+            }
+        }
+        let index: HashMap<NodeId, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i))
+            .collect();
+        let edges = self
+            .graph
+            .edges
+            .iter()
+            .map(|(id, e)| {
+                let accepted = index.get(&e.to.node).and_then(|&t| {
+                    let n = &self.nodes[t];
+                    let PortKey::In(k) = &e.to.port else {
+                        return None;
+                    };
+                    let i = n.desc()?.input(k)?;
+                    let edge = n.inputs.get(i).copied().flatten()?;
+                    (edge.id == *id).then(|| {
+                        let src = self.nodes[edge.src].out_types.get(edge.port).copied()?;
+                        Some(edge_plan(src, *n.in_expect.get(i)?))
+                    })?
+                });
+                accepted.unwrap_or_else(crate::convert::ConversionPlan::same)
+            })
+            .collect();
+        crate::infer::ResolvedTypes {
+            ports: ports.into_boxed_slice(),
+            edges,
+            diagnostics: self.diags.clone(),
+        }
+    }
+
+    /// Typed nodes that DCE dropped from the schedule.
+    fn dead_count(&self) -> u32 {
+        let n = self
+            .nodes
+            .iter()
+            .filter(|n| n.ty.is_some() && !n.live)
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 
     fn find_output(&mut self) {
@@ -1654,6 +1748,7 @@ impl<'a> Builder<'a> {
                 }
             }
             Some(BuiltNode::Selection(set)) => {
+                self.folded_selections += 1;
                 self.selections.push(set);
                 let idx = self.selections.len() as u32 - 1;
                 for port in 0..out_types.len() {
@@ -2599,6 +2694,7 @@ impl<'a> Builder<'a> {
             taps,
             plan: Arc::new(plan),
             types: Arc::new(crate::infer::ResolvedTypes::default()),
+            fold: FoldReport::default(),
             params: ParamLayout {
                 block_len: self.defaults.len() as u32,
                 slots: self.param_slots.into_boxed_slice(),

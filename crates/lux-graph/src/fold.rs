@@ -1,16 +1,23 @@
-//! Constant folding (02 §6.6) at the graph level, run before analysis:
+//! Constant folding (02 §6.1 phase 6, §6.6), run by the compiler on its private copy of the
+//! graph (`GraphCompiler::compile` → [`fold_constants`]; the result is
+//! [`crate::GraphProgram::fold`]):
 //!
 //! * **Bypass** — a bypassed node is replaced by a wire from the source of its first input to
 //!   every consumer of its first output when both ports have the same declared type (the
 //!   usual effect pass-through); otherwise its consumers see an unconnected port (black /
-//!   zero).
-//! * **Dead nodes** — nodes from which no graph output (or feedback node) is reachable are
-//!   removed with their edges.
-//! * **Report** — compile-rate selections (evaluated to index lists by the compiler) and
-//!   baked LUT params are counted for `graph.explain`.
+//!   zero). Bypass is a document default here; the live bypass slot never recompiles.
+//! * **Compile-rate values** — selection algebra (`sel.*`, every node whose outputs are all
+//!   `Selection`) is evaluated to pixel index lists while the program is built; the builder
+//!   records each evaluated selection in [`FoldReport::selections`].
+//! * **Dead code** (phase 8) is counted in [`FoldReport::dead`]; dead nodes are still typed
+//!   (02 §6.8, so the editor shows their errors) and only dropped from the schedule.
 //!
-//! Per-pixel arithmetic folding happens on the IR inside fusion (hash-consing CSE + fold of
-//! constant operands), not here.
+//! What is deliberately **not** folded (02 §6.6): a node with a modulatable param, even one
+//! that is currently unmapped, because a mapping can be added live without a recompile; and
+//! every time-varying or non-deterministic node. Per-pixel arithmetic folding happens on the
+//! IR inside fusion (hash-consing CSE plus folding of constant operands), not here.
+//! [`FoldReport::luts`] counts baked lookup tables; no M1 catalogue node bakes one (gradients
+//! and palettes evaluate their stops in the kernel), so it stays 0 until such a node exists.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -19,43 +26,49 @@ use lux_model::doc::graph::{Edge, Graph, PortKey, PortRef, PortType, PortTypeSpe
 
 use crate::feedback::{FEEDBACK, FEEDBACK_WRITE};
 use crate::nodes::structure::GRAPH_OUTPUT;
-use crate::registry::{NodeRegistry, ParamKind};
+use crate::registry::NodeRegistry;
 
-/// What was folded (for `graph.explain` and tests).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What the fold phase did to one graph (for `graph.explain`, tests and diagnostics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FoldReport {
-    /// Nodes removed (bypassed or dead).
-    pub folded_nodes: u32,
-    /// LUTs baked.
-    pub luts: u32,
-    /// Selections evaluated to index lists.
+    /// Bypassed nodes folded into wires (or removed).
+    pub bypassed: u32,
+    /// Compile-rate selection values evaluated to index lists.
     pub selections: u32,
+    /// Lookup tables baked from non-modulatable params.
+    pub luts: u32,
+    /// Nodes not reachable from an output, tap or side-effect sink (typed, not scheduled).
+    pub dead: u32,
 }
 
-/// Fold bypassed and dead nodes of `graph` in place; returns what changed.
-pub fn fold_constants(graph: &mut Graph, registry: &NodeRegistry) -> FoldReport {
-    let mut report = FoldReport::default();
-    report.folded_nodes += fold_bypass(graph, registry);
-    report.folded_nodes += remove_dead(graph);
-    for n in graph.nodes.values() {
-        let Some(ty) = registry.get(&n.ty) else {
-            continue;
-        };
-        let d = ty.descriptor();
-        if !d.outputs.is_empty()
+impl FoldReport {
+    /// Nodes that cost nothing at run time because of folding (bypassed + dead).
+    #[must_use]
+    pub const fn removed(&self) -> u32 {
+        self.bypassed + self.dead
+    }
+}
+
+/// Selection-algebra nodes: every output is a compile-rate `Selection`.
+#[must_use]
+pub fn is_compile_rate(registry: &NodeRegistry, inst: &lux_model::doc::graph::NodeInstance) -> bool {
+    registry.get(&inst.ty).is_some_and(|t| {
+        let d = t.descriptor();
+        !d.outputs.is_empty()
             && d.outputs
                 .iter()
                 .all(|p| p.ty == PortTypeSpec::Exact(PortType::Selection))
-        {
-            report.selections += 1;
-        }
-        report.luts += d
-            .params
-            .iter()
-            .filter(|p| matches!(p.kind, ParamKind::Vec { .. }) && !p.modulatable)
-            .count() as u32;
+    })
+}
+
+/// The graph-level fold phase on `graph` (in place): folds bypassed nodes. Compile-rate
+/// selections and dead nodes are counted by the compiler after this phase, so the returned
+/// report has only [`FoldReport::bypassed`] set.
+pub fn fold_constants(graph: &mut Graph, registry: &NodeRegistry) -> FoldReport {
+    FoldReport {
+        bypassed: fold_bypass(graph, registry),
+        ..FoldReport::default()
     }
-    report
 }
 
 /// Rewires around bypassed nodes; returns how many were removed.
@@ -111,7 +124,8 @@ pub fn fold_bypass(graph: &mut Graph, registry: &NodeRegistry) -> u32 {
     removed
 }
 
-/// Removes nodes that reach no graph output / feedback; returns how many.
+/// Removes nodes that reach no graph output / feedback; returns how many. The compiler does
+/// not call this (its DCE keeps dead nodes typed); it serves tools that want a minimal graph.
 pub fn remove_dead(graph: &mut Graph) -> u32 {
     let mut preds: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     for e in graph.edges.values() {
@@ -180,7 +194,10 @@ mod tests {
         }))
         .unwrap();
         let r = fold_constants(&mut g, &NodeRegistry::builtin());
-        assert_eq!(r.folded_nodes, 2);
+        assert_eq!(r.bypassed, 1);
+        // Dead nodes survive the fold (they are still typed); DCE removes them.
+        assert_eq!(g.nodes.len(), 3);
+        assert_eq!(remove_dead(&mut g), 1);
         assert_eq!(g.nodes.len(), 2);
         assert_eq!(g.edges.len(), 1);
         let e = g.edges.values().next().unwrap();

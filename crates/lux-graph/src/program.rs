@@ -310,8 +310,10 @@ pub struct GraphProgram {
     pub taps: Box<[ProgramTap]>,
     /// Backend-neutral schedule + resources (CPU and GPU executors, 02 §6.12–6.13).
     pub plan: Arc<RenderPlan>,
-    /// Inferred port types (retained for `graph.types`).
+    /// Inferred port types (the compiler's one inference; retained for `graph.types`).
     pub types: Arc<ResolvedTypes>,
+    /// What the fold phase did (02 §6.6, `graph.explain`).
+    pub fold: crate::fold::FoldReport,
     /// Diagnostics.
     pub diagnostics: Arc<[Diagnostic]>,
 }

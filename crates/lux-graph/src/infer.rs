@@ -1,23 +1,26 @@
-//! Full type inference (02 §6.1 phase 4, §6.3–6.5): type variables, `Lifted` element
-//! polymorphism, `Spatial` class, domain join and preferred bindings (02 §6.3). Replaces the M0
-//! per-node resolution in `compile.rs`. Its result also answers `graph.types` (01-16) through
-//! [`crate::introspect::port_types`].
+//! Full type inference (02 §6.1 phase 3, §6.3–6.5): type variables, `Lifted` element
+//! polymorphism, `Spatial` class, domain join and preferred bindings (02 §6.3). This is the only
+//! inference: the compiler types every node with [`node_types`] (there is no separate M0
+//! resolution any more), stores the result in [`crate::GraphProgram::types`], and codegen,
+//! conversion selection and `graph.types` (01-16, through [`crate::introspect::port_types`])
+//! all read that one result.
 //!
-//! **Algorithm.** Nodes are visited in topological order (Kahn, ties by `NodeId`; nodes on
-//! cycles follow in id order, their back edges read as unconnected). Per node, every type
-//! variable is bound to the domain join of its connected sources (control sources of a
-//! `Pointwise`/`Spatial` variable promote later and do not bind it), falling back to the class
-//! default (preferred binding). `Lifted` variables bind the element type the same way and lift
-//! to a field when any source is per-pixel (Scalar broadcast). Every edge then gets its
-//! converter chain from [`crate::convert::plan_conversion`]. The result is deterministic: it
-//! depends on the graph's content only, never on map iteration order.
+//! **Algorithm.** After edge validation and cycle breaking, nodes are visited in topological
+//! order (`(level, NodeId)`). Per node, every type variable is bound to the domain join of its
+//! connected sources (control sources of a `Pointwise`/`Spatial` variable promote later and do
+//! not bind it), falling back to the class default (preferred binding). `Lifted` variables bind
+//! the element type the same way and lift to a field when any source is per-pixel (Scalar
+//! broadcast). Graph inputs take their interface port's type, and a graph output's input
+//! expects it. Every edge then gets its converter chain from
+//! [`crate::convert::plan_conversion`]. The result is deterministic: it depends on the graph's
+//! content only, never on map iteration order (conflicting edges into one input resolve to the
+//! smallest edge id).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use lux_core::Diagnostic;
 use lux_core::id::NodeId;
 use lux_model::doc::graph::{Elem, Graph, PortKey, PortType, PortTypeSpec, TypeClass};
-use smol_str::SmolStr;
 
 use crate::convert::{ConversionPlan, plan_conversion};
 use crate::registry::{NodeDescriptor, NodeRegistry};
@@ -41,7 +44,8 @@ pub struct ResolvedTypes {
     pub ports: Box<[ResolvedPort]>,
     /// Converter chain per edge, in `graph.edges` order.
     pub edges: Box<[ConversionPlan]>,
-    /// `E03xx` diagnostics (unresolvable variable, incompatible edge, rate mismatch).
+    /// Diagnostics of the typing phases (unknown types, invalid edges, cycles, incompatible
+    /// edges, rate mismatches).
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -57,103 +61,78 @@ impl ResolvedTypes {
 }
 
 /// Infer every port type of `graph` (already subgraph-expanded).
+///
+/// This is exactly the inference the compiler runs (`GraphCompiler::compile` stores the same
+/// result in [`crate::GraphProgram::types`]): edges are validated (invariant I1: one edge per
+/// input, the smallest [`lux_core::id::EdgeId`] wins on a conflict), cycles are broken (their
+/// internal edges read as unconnected, `E0401`), then every node is typed by [`node_types`] in
+/// topological order. The diagnostics are those of these phases.
 #[must_use]
 pub fn infer_types(graph: &Graph, registry: &NodeRegistry) -> ResolvedTypes {
-    let mut diags = Vec::new();
-    let order = topo_order(graph);
-    let mut out_types: HashMap<(NodeId, SmolStr), PortType> = HashMap::new();
-    let mut ports: Vec<ResolvedPort> = Vec::new();
-    // Incoming edges per (node, input key).
-    let mut incoming: BTreeMap<(NodeId, SmolStr), (NodeId, SmolStr)> = BTreeMap::new();
-    for e in graph.edges.values() {
-        if let (PortKey::In(k), PortKey::Out(o)) = (&e.to.port, &e.from.port) {
-            incoming.insert((e.to.node, k.clone()), (e.from.node, o.clone()));
+    crate::compile::analyze_types(graph, registry)
+}
+
+/// Interface role of a node for [`node_types`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Interface {
+    /// An ordinary node.
+    None,
+    /// A `struct.graph_input`: every output has the interface port's type.
+    Input(PortType),
+    /// A `struct.graph_output`: its first input expects the interface port's type.
+    Output(PortType),
+}
+
+/// Resolved port types of one node.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NodeTypes {
+    /// Expected type per input (descriptor order).
+    pub inputs: Vec<PortType>,
+    /// Type per output (descriptor order).
+    pub outputs: Vec<PortType>,
+}
+
+/// Types every port of one node from the types of its connected sources (`src(i)` = type
+/// arriving on input `i`, `None` = unconnected): type variables are bound by
+/// [`resolve_vars`] and fall back to their class default (preferred binding, 02 §6.3).
+pub(crate) fn node_types(
+    desc: &NodeDescriptor,
+    src: impl Fn(usize) -> Option<PortType>,
+    iface: Interface,
+) -> NodeTypes {
+    let bind = resolve_vars(desc, |k| desc.input(k).and_then(&src));
+    let concrete = |spec: PortTypeSpec| -> PortType {
+        match spec {
+            PortTypeSpec::Exact(t) => t,
+            PortTypeSpec::Var { id, class }
+            | PortTypeSpec::Lifted {
+                id,
+                elem_class: class,
+            } => bind
+                .get(&id.0)
+                .copied()
+                .unwrap_or_else(|| class_default(class)),
         }
-    }
-    for id in order {
-        let Some(inst) = graph.nodes.get(&id) else {
-            continue;
-        };
-        let Some(ty) = registry.get(&inst.ty) else {
-            diags.push(
-                Diagnostic::error("E0101", format!("unknown node type {}", inst.ty.0))
-                    .with_target(format!("/graphs/{}/nodes/{id}", graph.id)),
-            );
-            continue;
-        };
-        let desc = ty.descriptor();
-        let src = |key: &str, out: &HashMap<(NodeId, SmolStr), PortType>| {
-            incoming
-                .get(&(id, SmolStr::new(key)))
-                .and_then(|(n, o)| out.get(&(*n, o.clone())).copied())
-        };
-        let bind = resolve_vars(desc, |k| src(k, &out_types));
-        let concrete = |spec: PortTypeSpec| -> PortType {
-            match spec {
-                PortTypeSpec::Exact(t) => t,
-                PortTypeSpec::Var { id, class } => bind
-                    .get(&id.0)
-                    .copied()
-                    .unwrap_or_else(|| class_default(class)),
-                PortTypeSpec::Lifted { id, elem_class } => bind
-                    .get(&id.0)
-                    .copied()
-                    .unwrap_or_else(|| class_default(elem_class)),
-            }
-        };
-        for p in desc.inputs.iter() {
-            ports.push(ResolvedPort {
-                node: id,
-                port: PortKey::In(SmolStr::new(p.key)),
-                ty: concrete(p.ty),
-            });
-        }
-        for p in desc.outputs.iter() {
-            let t = concrete(p.ty);
-            out_types.insert((id, SmolStr::new(p.key)), t);
-            ports.push(ResolvedPort {
-                node: id,
-                port: PortKey::Out(SmolStr::new(p.key)),
-                ty: t,
-            });
-        }
-    }
-    let in_type = |n: NodeId, k: &SmolStr| {
-        ports
-            .iter()
-            .find(|p| p.node == n && matches!(&p.port, PortKey::In(x) if x == k))
-            .map(|p| p.ty)
     };
-    let mut edges = Vec::with_capacity(graph.edges.len());
-    for e in graph.edges.values() {
-        let s = match &e.from.port {
-            PortKey::Out(o) => out_types.get(&(e.from.node, o.clone())).copied(),
-            _ => None,
-        };
-        let d = match &e.to.port {
-            PortKey::In(k) => in_type(e.to.node, k),
-            // Wired params take control values; the compiler checks the param kind.
-            _ => None,
-        };
-        match (s, d) {
-            (Some(s), Some(d)) => match plan_conversion(s, d) {
-                Ok(p) => edges.push(p),
-                Err(err) => {
-                    diags.push(
-                        Diagnostic::error(err.code(), err.to_string())
-                            .with_target(format!("/graphs/{}/edges/{}", graph.id, e.id)),
-                    );
-                    edges.push(ConversionPlan::same());
-                }
-            },
-            _ => edges.push(ConversionPlan::same()),
-        }
+    let mut inputs: Vec<PortType> = desc.inputs.iter().map(|p| concrete(p.ty)).collect();
+    if let (Interface::Output(t), Some(first)) = (iface, inputs.first_mut()) {
+        *first = t;
     }
-    ResolvedTypes {
-        ports: ports.into_boxed_slice(),
-        edges: edges.into_boxed_slice(),
-        diagnostics: diags,
-    }
+    let outputs = desc
+        .outputs
+        .iter()
+        .map(|p| match iface {
+            Interface::Input(t) => t,
+            _ => concrete(p.ty),
+        })
+        .collect();
+    NodeTypes { inputs, outputs }
+}
+
+/// Converter chain of an edge from `src` into a port expecting `dst` (`same` when the
+/// conversion is impossible; the compiler reports that edge).
+pub(crate) fn edge_plan(src: PortType, dst: PortType) -> ConversionPlan {
+    plan_conversion(src, dst).unwrap_or_else(|_| ConversionPlan::same())
 }
 
 /// Binds every type variable of `desc` from the source types of its inputs.
@@ -245,40 +224,6 @@ fn elem_join(a: Elem, b: Elem) -> Elem {
         };
         if w(a) >= w(b) { a } else { b }
     }
-}
-
-/// Kahn order, ties by node id; nodes left on cycles follow in id order.
-fn topo_order(graph: &Graph) -> Vec<NodeId> {
-    let mut indeg: BTreeMap<NodeId, usize> = graph.nodes.keys().map(|k| (*k, 0)).collect();
-    let mut succ: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-    for e in graph.edges.values() {
-        if graph.nodes.contains_key(&e.from.node) && graph.nodes.contains_key(&e.to.node) {
-            *indeg.entry(e.to.node).or_default() += 1;
-            succ.entry(e.from.node).or_default().push(e.to.node);
-        }
-    }
-    let mut ready: std::collections::BTreeSet<NodeId> = indeg
-        .iter()
-        .filter(|(_, d)| **d == 0)
-        .map(|(k, _)| *k)
-        .collect();
-    let mut order = Vec::with_capacity(indeg.len());
-    while let Some(n) = ready.pop_first() {
-        order.push(n);
-        for s in succ.get(&n).into_iter().flatten() {
-            if let Some(d) = indeg.get_mut(s) {
-                *d -= 1;
-                if *d == 0 {
-                    ready.insert(*s);
-                }
-            }
-        }
-    }
-    if order.len() < indeg.len() {
-        let done: std::collections::BTreeSet<NodeId> = order.iter().copied().collect();
-        order.extend(indeg.keys().filter(|k| !done.contains(k)));
-    }
-    order
 }
 
 #[cfg(test)]
