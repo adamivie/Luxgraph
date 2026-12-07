@@ -109,7 +109,11 @@ function useEditErrorToasts(services: ShellServices): void {
       if (s.doc.errors === prev.doc.errors) return;
       for (const e of s.doc.errors) {
         if (seen.has(e.seq)) continue;
-        services.toasts.push({ severity: 'error', message: errorMessage(e.error, e.label), key: `edit:${e.error.kind}` });
+        services.toasts.push({
+          severity: 'error',
+          message: errorMessage(e.error, e.label),
+          key: `edit:${e.error.kind}`,
+        });
       }
       seen = new Set(s.doc.errors.map((e) => e.seq));
     });
@@ -120,7 +124,8 @@ function useEditErrorToasts(services: ShellServices): void {
 function useAnnouncement(mode: WorkspaceMode | null): string {
   const services = useServices();
   const conn = useStore(services.store, (s) => s.conn.state.kind);
-  const connText = conn === 'live' ? ' Connected to the engine.' : conn === 'reconnecting' ? ' Connection lost, reconnecting.' : '';
+  const connText =
+    conn === 'live' ? ' Connected to the engine.' : conn === 'reconnecting' ? ' Connection lost, reconnecting.' : '';
   return mode === null ? connText.trim() : `${MODES[mode].label} mode.${connText}`;
 }
 

@@ -18,17 +18,7 @@ import { type WorkspaceMode } from '@/state';
 import { type KeyChord, normalizeChord } from './keys';
 
 export type ActionGroup =
-  | 'file'
-  | 'edit'
-  | 'view'
-  | 'graph'
-  | 'stage'
-  | 'session'
-  | 'mixer'
-  | 'arrange'
-  | 'output'
-  | 'safety'
-  | 'help';
+  'file' | 'edit' | 'view' | 'graph' | 'stage' | 'session' | 'mixer' | 'arrange' | 'output' | 'safety' | 'help';
 
 /** What actions see when deciding enablement and when running. */
 export interface ActionCtx {

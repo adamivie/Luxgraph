@@ -81,7 +81,9 @@ describe('Prefs', () => {
   });
 
   it('parses key overrides, dropping malformed entries', () => {
-    expect(parseKeyOverrides({ 'edit.undo': ['Mod+U'], bad: [3], other: 'x' })).toEqual(new Map([['edit.undo', ['Mod+U']]]));
+    expect(parseKeyOverrides({ 'edit.undo': ['Mod+U'], bad: [3], other: 'x' })).toEqual(
+      new Map([['edit.undo', ['Mod+U']]]),
+    );
     expect(parseKeyOverrides([])).toBeUndefined();
   });
 });

@@ -33,12 +33,13 @@ export interface LayoutState {
   readonly modes: Readonly<Record<WorkspaceMode, ModeLayout>>;
 }
 
-export const AREA_LIMITS: Readonly<Record<AreaId, { readonly min: number; readonly max: number; readonly initial: number }>> =
-  {
-    left: { min: 180, max: 480, initial: 248 },
-    right: { min: 220, max: 520, initial: 288 },
-    bottom: { min: 120, max: 520, initial: 220 },
-  };
+export const AREA_LIMITS: Readonly<
+  Record<AreaId, { readonly min: number; readonly max: number; readonly initial: number }>
+> = {
+  left: { min: 180, max: 480, initial: 248 },
+  right: { min: 220, max: 520, initial: 288 },
+  bottom: { min: 120, max: 520, initial: 220 },
+};
 
 export function isPanelId(v: unknown): v is PanelId {
   return typeof v === 'string' && (PANEL_IDS as readonly string[]).includes(v);
@@ -202,7 +203,7 @@ function sanitizeMode(raw: unknown, mode: WorkspaceMode): ModeLayout {
   for (const id of AREA_IDS) {
     const a = raw[id];
     if (!isRecord(a)) {
-      out[id] = { ...fallback[id], panels: [] , active: null, open: false };
+      out[id] = { ...fallback[id], panels: [], active: null, open: false };
       continue;
     }
     const panels = (Array.isArray(a['panels']) ? a['panels'] : []).filter((p): p is PanelId => {

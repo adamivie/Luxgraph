@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest';
 
 import { demoDocument } from '../../../tests/unit/support/m1aEngine';
-import { colorFromDoc, controllersOf, graphsOf, masterIntensityOf, paths, setCommand, summarize, tracksOf, writeAtPointer } from './docModel';
+import {
+  colorFromDoc,
+  controllersOf,
+  graphsOf,
+  masterIntensityOf,
+  paths,
+  setCommand,
+  summarize,
+  tracksOf,
+  writeAtPointer,
+} from './docModel';
 import { errorMessage, parseDeviceHealth, parseHistory, parseSaveReport } from './requests';
 import { LuxRpcError } from '@/net';
 
@@ -11,9 +21,19 @@ describe('document model (M1a canonical document)', () => {
   it('reads tracks in track_order with colours and mixer strips', () => {
     const tracks = tracksOf(doc['mixer'], '#000000');
     expect(tracks.map((t) => t.name)).toEqual(['Wash', 'Beams', 'Strobe']);
-    expect(tracks[0]).toMatchObject({ id: 't1', color: '#ff7828', mixer: { opacity: 0.8, intensity: 1, blend: 'Normal', mute: false } });
+    expect(tracks[0]).toMatchObject({
+      id: 't1',
+      color: '#ff7828',
+      mixer: { opacity: 0.8, intensity: 1, blend: 'Normal', mute: false },
+    });
     expect(masterIntensityOf(doc['mixer'])).toBe(1);
-    expect(tracksOf({ tracks: { z: {}, a: { name: 'A' } }, track_order: ['missing'] }, '#123456').map((t) => [t.id, t.name, t.color])).toEqual([
+    expect(
+      tracksOf({ tracks: { z: {}, a: { name: 'A' } }, track_order: ['missing'] }, '#123456').map((t) => [
+        t.id,
+        t.name,
+        t.color,
+      ]),
+    ).toEqual([
       ['a', 'A', '#123456'],
       ['z', 'Track z', '#123456'],
     ]);
@@ -65,13 +85,20 @@ describe('request results', () => {
   });
 
   it('parses save reports and device health payloads', () => {
-    expect(parseSaveReport({ save_id: 's', rev: 4, files_written: 2, files_deleted: 0, bytes: 10 })).toMatchObject({ rev: 4 });
+    expect(parseSaveReport({ save_id: 's', rev: 4, files_written: 2, files_deleted: 0, bytes: 10 })).toMatchObject({
+      rev: 4,
+    });
     expect(parseSaveReport(null)).toBeNull();
     expect(parseDeviceHealth({ Health: { device: 'c1', state: 'Online', reasons: [], fps: 40 } })).toEqual([
       { device: 'c1', state: 'Online', reasons: [], fps: 40, rttMs: null },
     ]);
     expect(
-      parseDeviceHealth({ devices: [{ device: 'c2', state: 'Degraded', reasons: [{ PacketLoss: {} }, 'Late'] }, { device: 'x', state: 'Weird' }] }),
+      parseDeviceHealth({
+        devices: [
+          { device: 'c2', state: 'Degraded', reasons: [{ PacketLoss: {} }, 'Late'] },
+          { device: 'x', state: 'Weird' },
+        ],
+      }),
     ).toEqual([{ device: 'c2', state: 'Degraded', reasons: ['PacketLoss', 'Late'], fps: null, rttMs: null }]);
   });
 

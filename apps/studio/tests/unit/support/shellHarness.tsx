@@ -58,7 +58,8 @@ export function renderShell(
     });
     await waitFor(() => {
       const s = store.getState();
-      if (s.conn.state.kind !== 'live' || s.doc.rev === null || s.status.engine === null) throw new Error('not live yet');
+      if (s.conn.state.kind !== 'live' || s.doc.rev === null || s.status.engine === null)
+        throw new Error('not live yet');
     });
   };
   return { m1a, services, history, view, connect };

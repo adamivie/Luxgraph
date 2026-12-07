@@ -32,9 +32,10 @@ export function focusWhenReady(key: string, frames = 10): void {
       if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       return;
     }
-    if (left > 0) requestAnimationFrame(() => {
-      attempt(left - 1);
-    });
+    if (left > 0)
+      requestAnimationFrame(() => {
+        attempt(left - 1);
+      });
   };
   requestAnimationFrame(() => {
     attempt(frames);

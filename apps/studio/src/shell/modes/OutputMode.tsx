@@ -18,7 +18,15 @@ import * as css from './modes.css';
 import { type ControllerView } from '../engine/docModel';
 import { type DeviceHealth } from '../engine/requests';
 
-function ControllerRow({ c, health, selected }: { c: ControllerView; health: DeviceHealth | undefined; selected: boolean }) {
+function ControllerRow({
+  c,
+  health,
+  selected,
+}: {
+  c: ControllerView;
+  health: DeviceHealth | undefined;
+  selected: boolean;
+}) {
   const services = useServices();
   const chip = healthChip(health?.state ?? null, c.enabled);
   const select = (): void => {
@@ -28,14 +36,23 @@ function ControllerRow({ c, health, selected }: { c: ControllerView; health: Dev
     void submitSet(services, paths.controllerEnabledDoc(c.id), on, `${on ? 'Enable' : 'Disable'} ${c.name}`);
   };
   const menu = useContextMenu(`${c.name} controller`, () => [
-    { label: c.enabled ? 'Disable output' : 'Enable output', onSelect: () => {
-      toggle(!c.enabled);
-    } },
+    {
+      label: c.enabled ? 'Disable output' : 'Enable output',
+      onSelect: () => {
+        toggle(!c.enabled);
+      },
+    },
     { label: 'Show in inspector', onSelect: select },
   ]);
   const detail = health?.reasons.join(', ') ?? '';
   return (
-    <tr className={css.tr} data-selected={selected || undefined} data-focus-key={`controller:${c.id}`} onFocusCapture={select} {...menu}>
+    <tr
+      className={css.tr}
+      data-selected={selected || undefined}
+      data-focus-key={`controller:${c.id}`}
+      onFocusCapture={select}
+      {...menu}
+    >
       <td className={css.td}>
         <button type="button" className={ui.listRow} onClick={select} aria-label={`Select controller ${c.name}`}>
           <span className={ui.truncate}>{c.name}</span>
@@ -53,12 +70,20 @@ function ControllerRow({ c, health, selected }: { c: ControllerView; health: Dev
           state={chip.state}
           label={chip.label}
           lit={chip.state === 'ok'}
-          {...(health?.fps === null || health?.fps === undefined ? {} : { value: `${String(Math.round(health.fps))} fps` })}
+          {...(health?.fps === null || health?.fps === undefined
+            ? {}
+            : { value: `${String(Math.round(health.fps))} fps` })}
         />
         {detail !== '' && <span className={ui.muted}> {detail}</span>}
       </td>
       <td className={css.td}>
-        <Toggle size="compact" pressed={c.enabled} onPressedChange={toggle} aria-label={`Output enabled: ${c.name}`} indicator="led">
+        <Toggle
+          size="compact"
+          pressed={c.enabled}
+          onPressedChange={toggle}
+          aria-label={`Output enabled: ${c.name}`}
+          indicator="led"
+        >
           {c.enabled ? 'On' : 'Off'}
         </Toggle>
       </td>
@@ -74,7 +99,8 @@ export function OutputMode() {
   if (!hasDoc) {
     return (
       <EmptyState title="Output" next="Connect to an engine to see its controllers and their health.">
-        Output lists the stage's controllers (Art-Net, sACN, DDP…) with live health and lets you enable or disable each one.
+        Output lists the stage's controllers (Art-Net, sACN, DDP…) with live health and lets you enable or disable each
+        one.
       </EmptyState>
     );
   }
@@ -88,7 +114,10 @@ export function OutputMode() {
         </span>
       </header>
       {controllers.length === 0 ? (
-        <EmptyState title="No controllers yet" next="Adding and patching controllers arrives with the Stage editor (M1e).">
+        <EmptyState
+          title="No controllers yet"
+          next="Adding and patching controllers arrives with the Stage editor (M1e)."
+        >
           This project does not send to any lighting controller yet.
         </EmptyState>
       ) : (
@@ -96,12 +125,24 @@ export function OutputMode() {
           <table className={css.table} aria-label="Controllers">
             <thead>
               <tr>
-                <th className={css.th} scope="col">Name</th>
-                <th className={css.th} scope="col">Protocol</th>
-                <th className={css.th} scope="col">Endpoint</th>
-                <th className={css.th} scope="col">Ports</th>
-                <th className={css.th} scope="col">Health</th>
-                <th className={css.th} scope="col">Output</th>
+                <th className={css.th} scope="col">
+                  Name
+                </th>
+                <th className={css.th} scope="col">
+                  Protocol
+                </th>
+                <th className={css.th} scope="col">
+                  Endpoint
+                </th>
+                <th className={css.th} scope="col">
+                  Ports
+                </th>
+                <th className={css.th} scope="col">
+                  Health
+                </th>
+                <th className={css.th} scope="col">
+                  Output
+                </th>
               </tr>
             </thead>
             <tbody>

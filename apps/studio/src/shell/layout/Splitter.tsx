@@ -24,7 +24,17 @@ const BIG_STEP = 64;
  * and keyboard resizing (arrows, Shift for larger steps, Home/End, Enter to
  * collapse/expand).
  */
-export function Splitter({ label, orientation, value, min, max, direction, onResize, onToggle, controls }: SplitterProps) {
+export function Splitter({
+  label,
+  orientation,
+  value,
+  min,
+  max,
+  direction,
+  onResize,
+  onToggle,
+  controls,
+}: SplitterProps) {
   const drag = useRef<{ readonly pointer: number; readonly origin: number; readonly start: number } | null>(null);
   const [dragging, setDragging] = useState(false);
   const axis = (e: PointerEvent): number => (orientation === 'vertical' ? e.clientX : e.clientY);

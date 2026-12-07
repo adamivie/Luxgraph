@@ -38,7 +38,10 @@ export function useDeviceHealth(): ReadonlyMap<string, DeviceHealth> {
 }
 
 /** Chip colour + label for a device health state (04 §12.2). */
-export function healthChip(state: DeviceHealthState | null, enabled: boolean): { readonly state: StateColor; readonly label: string } {
+export function healthChip(
+  state: DeviceHealthState | null,
+  enabled: boolean,
+): { readonly state: StateColor; readonly label: string } {
   if (!enabled) return { state: 'ghost', label: 'Disabled' };
   switch (state) {
     case null:

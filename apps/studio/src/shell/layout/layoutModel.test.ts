@@ -58,7 +58,9 @@ describe('layout model', () => {
     expect(focus.modes.stage.right.open).toBe(false);
     const back = toggleSidePanels(focus, 'stage');
     expect(back.modes.stage.left.open).toBe(true);
-    expect(resetModeLayout(resizeArea(l, 'stage', 'left', 400), 'stage').modes.stage.left.size).toBe(AREA_LIMITS.left.initial);
+    expect(resetModeLayout(resizeArea(l, 'stage', 'left', 400), 'stage').modes.stage.left.size).toBe(
+      AREA_LIMITS.left.initial,
+    );
   });
 
   it('round-trips through JSON and sanitizes untrusted stored layouts', () => {
@@ -76,8 +78,18 @@ describe('layout model', () => {
         },
       },
     });
-    expect(broken.modes.stage.left).toEqual({ panels: ['browser'], active: 'browser', size: AREA_LIMITS.left.max, open: true });
-    expect(broken.modes.stage.right).toEqual({ panels: ['inspector'], active: 'inspector', size: AREA_LIMITS.right.initial, open: true });
+    expect(broken.modes.stage.left).toEqual({
+      panels: ['browser'],
+      active: 'browser',
+      size: AREA_LIMITS.left.max,
+      open: true,
+    });
+    expect(broken.modes.stage.right).toEqual({
+      panels: ['inspector'],
+      active: 'inspector',
+      size: AREA_LIMITS.right.initial,
+      open: true,
+    });
     expect(broken.modes.stage.bottom.panels).toEqual([]);
     expect(broken.modes.perform).toEqual(defaultLayout().modes.perform);
   });

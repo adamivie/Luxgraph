@@ -53,7 +53,9 @@ export function useDocSummary(): DocSummary {
 }
 
 export function useGraphs(): ReturnType<typeof graphsOf> {
-  const graphs = useView((d) => (typeof d === 'object' && d !== null ? (d as Record<string, unknown>)['graphs'] : undefined));
+  const graphs = useView((d) =>
+    typeof d === 'object' && d !== null ? (d as Record<string, unknown>)['graphs'] : undefined,
+  );
   return useMemo(() => graphsOf({ graphs }), [graphs]);
 }
 

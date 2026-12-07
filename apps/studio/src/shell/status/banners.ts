@@ -7,14 +7,7 @@
 import { type ConnState, type EngineStatus, isRecord } from '@/net';
 
 export type BannerKind =
-  | 'reconnecting'
-  | 'connecting'
-  | 'resyncing'
-  | 'auth'
-  | 'incompatible'
-  | 'safe_mode'
-  | 'render_stalled'
-  | 'blackout';
+  'reconnecting' | 'connecting' | 'resyncing' | 'auth' | 'incompatible' | 'safe_mode' | 'render_stalled' | 'blackout';
 
 export interface BannerModel {
   readonly kind: BannerKind;

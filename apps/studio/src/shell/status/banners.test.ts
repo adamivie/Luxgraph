@@ -36,9 +36,15 @@ describe('deriveBanners', () => {
 
   it('leaves the first connect to the connection screen', () => {
     expect(deriveBanners({ conn: { kind: 'connecting', attempt: 1 }, everLive: false, status: null })).toEqual([]);
-    expect(deriveBanners({ conn: { kind: 'auth_required', method: 'pairing' }, everLive: false, status: null })).toEqual([]);
-    expect(deriveBanners({ conn: { kind: 'connecting', attempt: 1 }, everLive: true, status: null })[0]?.kind).toBe('connecting');
-    expect(deriveBanners({ conn: { kind: 'auth_required', method: 'pairing' }, everLive: true, status: null })[0]).toMatchObject({
+    expect(
+      deriveBanners({ conn: { kind: 'auth_required', method: 'pairing' }, everLive: false, status: null }),
+    ).toEqual([]);
+    expect(deriveBanners({ conn: { kind: 'connecting', attempt: 1 }, everLive: true, status: null })[0]?.kind).toBe(
+      'connecting',
+    );
+    expect(
+      deriveBanners({ conn: { kind: 'auth_required', method: 'pairing' }, everLive: true, status: null })[0],
+    ).toMatchObject({
       kind: 'auth',
       action: 'connection',
     });
@@ -53,9 +59,11 @@ describe('deriveBanners', () => {
     ]);
     expect(deriveBanners({ conn: live, everLive: true, status: bad })[0]?.message).toContain('crash loop (crash abc)');
     expect(
-      deriveBanners({ conn: { kind: 'reconnecting', since: 0, attempt: 1, resumable: true }, everLive: true, status: bad }).map(
-        (b) => b.kind,
-      ),
+      deriveBanners({
+        conn: { kind: 'reconnecting', since: 0, attempt: 1, resumable: true },
+        everLive: true,
+        status: bad,
+      }).map((b) => b.kind),
     ).toEqual(['reconnecting']);
   });
 });

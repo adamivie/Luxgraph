@@ -37,7 +37,10 @@ function Group({ title, entries, filter }: { title: string; entries: readonly En
         <ul className={ui.list}>
           {shown.map((e) => {
             const selected =
-              selection !== null && e.target.k !== 'param' && selection.k === e.target.k && selection.id === e.target.id;
+              selection !== null &&
+              e.target.k !== 'param' &&
+              selection.k === e.target.k &&
+              selection.id === e.target.id;
             return (
               <li key={e.key}>
                 <button

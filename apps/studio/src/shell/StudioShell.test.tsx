@@ -31,7 +31,12 @@ describe('StudioShell', () => {
       expect(screen.getByRole('group', { name: 'Mixer' })).toBeInTheDocument();
     });
     const strips = within(screen.getByRole('group', { name: 'Mixer' })).getAllByRole('region');
-    expect(strips.map((s) => s.getAttribute('aria-label'))).toEqual(['Track Wash', 'Track Beams', 'Track Strobe', 'Master']);
+    expect(strips.map((s) => s.getAttribute('aria-label'))).toEqual([
+      'Track Wash',
+      'Track Beams',
+      'Track Strobe',
+      'Master',
+    ]);
     expect(screen.getByRole('slider', { name: 'Wash opacity' })).toHaveAttribute('aria-valuenow', '0.8');
     expect(h.services.prefs.get('engine.url', (v) => v, null)).toBe('ws://engine.test:7700/ws');
   });
@@ -51,7 +56,9 @@ describe('StudioShell', () => {
     expect(begins.at(-1)?.params).toMatchObject({ paths: ['/tracks/t2/mixer/opacity'] });
     expect(h.m1a.undoLabels()).toContain('Adjust mixer');
     await waitFor(() => {
-      expect(Number(screen.getByRole('slider', { name: 'Beams opacity' }).getAttribute('aria-valuenow'))).toBeLessThan(1);
+      expect(Number(screen.getByRole('slider', { name: 'Beams opacity' }).getAttribute('aria-valuenow'))).toBeLessThan(
+        1,
+      );
     });
   });
 
@@ -140,7 +147,11 @@ describe('StudioShell', () => {
     fireEvent.keyDown(splitter, { key: 'ArrowRight' });
     expect(splitter).toHaveAttribute('aria-valuenow', '264');
     await waitFor(() => {
-      const saved = h.services.prefs.get('layout:demo.luxproj', (v) => v as { modes: { stage: { left: { size: number } } } }, null);
+      const saved = h.services.prefs.get(
+        'layout:demo.luxproj',
+        (v) => v as { modes: { stage: { left: { size: number } } } },
+        null,
+      );
       expect(saved?.modes.stage.left.size).toBe(264);
     });
   });

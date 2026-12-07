@@ -45,9 +45,7 @@ function useResolve(): (items: readonly MenuItem[]) => ResolvedItem[] {
       items.map((it) => {
         const actionId = it.actionId;
         const enabledByRegistry =
-          actionId === undefined
-            ? true
-            : services.registry.isEnabled(actionId, getActionCtx(services));
+          actionId === undefined ? true : services.registry.isEnabled(actionId, getActionCtx(services));
         const chord = actionId === undefined ? undefined : services.registry.keysOf(actionId)[0];
         return {
           label: it.label,
@@ -241,7 +239,13 @@ export function ContextMenuProvider({ children }: { children: ReactNode }) {
         style={{ left: `${String(menu?.x ?? 0)}px`, top: `${String(menu?.y ?? 0)}px` }}
         aria-hidden="true"
       />
-      <GlassPopover open={menu !== null} role="menu" label={menu?.label ?? 'Menu'} anchorRef={anchorRef} onClose={close}>
+      <GlassPopover
+        open={menu !== null}
+        role="menu"
+        label={menu?.label ?? 'Menu'}
+        anchorRef={anchorRef}
+        onClose={close}
+      >
         <MenuItems items={menu === null ? [] : resolve(menu.items)} onDone={close} />
       </GlassPopover>
     </ContextMenuContext>

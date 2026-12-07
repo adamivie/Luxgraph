@@ -8,7 +8,15 @@ import { WORKSPACE_MODES } from '@/state';
 
 import { hostRequest, reported } from '../engine/calls';
 import { engine } from '../engine/requests';
-import { AREA_IDS, showPanel, toggleArea, toggleSidePanels, resetModeLayout, type PanelId, type AreaId } from '../layout/layoutModel';
+import {
+  AREA_IDS,
+  showPanel,
+  toggleArea,
+  toggleSidePanels,
+  resetModeLayout,
+  type PanelId,
+  type AreaId,
+} from '../layout/layoutModel';
 import { MODES } from '../modes/modes';
 import { PREF_KEYS } from '../prefs/prefs';
 import { type ShellServices } from '../services';

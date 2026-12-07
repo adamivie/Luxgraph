@@ -31,20 +31,24 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
   const menu = useContextMenu(`${track.name} track`, () => [
     {
       label: track.mixer.mute ? 'Unmute' : 'Mute',
-      onSelect: () => void submitSet(services, paths.trackMixerDoc(track.id, 'mute'), !track.mixer.mute, `Mute ${track.name}`),
+      onSelect: () =>
+        void submitSet(services, paths.trackMixerDoc(track.id, 'mute'), !track.mixer.mute, `Mute ${track.name}`),
     },
     {
       label: track.mixer.solo ? 'Unsolo' : 'Solo',
-      onSelect: () => void submitSet(services, paths.trackMixerDoc(track.id, 'solo'), !track.mixer.solo, `Solo ${track.name}`),
+      onSelect: () =>
+        void submitSet(services, paths.trackMixerDoc(track.id, 'solo'), !track.mixer.solo, `Solo ${track.name}`),
     },
     {
       label: 'Reset opacity',
       separatorBefore: true,
-      onSelect: () => void submitSet(services, paths.trackMixerDoc(track.id, 'opacity'), 1, `Reset ${track.name} opacity`),
+      onSelect: () =>
+        void submitSet(services, paths.trackMixerDoc(track.id, 'opacity'), 1, `Reset ${track.name} opacity`),
     },
     {
       label: 'Reset intensity',
-      onSelect: () => void submitSet(services, paths.trackMixerDoc(track.id, 'intensity'), 1, `Reset ${track.name} intensity`),
+      onSelect: () =>
+        void submitSet(services, paths.trackMixerDoc(track.id, 'intensity'), 1, `Reset ${track.name} intensity`),
     },
     { label: 'Show in inspector', separatorBefore: true, onSelect: select },
   ]);
@@ -97,7 +101,9 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
           size="compact"
           pressed={track.mixer.mute}
           aria-label={`Mute ${track.name}`}
-          onPressedChange={(on) => void submitSet(services, paths.trackMixerDoc(track.id, 'mute'), on, `Mute ${track.name}`)}
+          onPressedChange={(on) =>
+            void submitSet(services, paths.trackMixerDoc(track.id, 'mute'), on, `Mute ${track.name}`)
+          }
         >
           M
         </Toggle>
@@ -105,7 +111,9 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
           size="compact"
           pressed={track.mixer.solo}
           aria-label={`Solo ${track.name}`}
-          onPressedChange={(on) => void submitSet(services, paths.trackMixerDoc(track.id, 'solo'), on, `Solo ${track.name}`)}
+          onPressedChange={(on) =>
+            void submitSet(services, paths.trackMixerDoc(track.id, 'solo'), on, `Solo ${track.name}`)
+          }
         >
           S
         </Toggle>
@@ -119,7 +127,8 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
           BLEND_MODES.map((b) => ({
             label: b,
             checked: b === track.mixer.blend,
-            onSelect: () => void submitSet(services, paths.trackMixerDoc(track.id, 'blend'), b, `Blend ${track.name}: ${b}`),
+            onSelect: () =>
+              void submitSet(services, paths.trackMixerDoc(track.id, 'blend'), b, `Blend ${track.name}: ${b}`),
           }))
         }
       >

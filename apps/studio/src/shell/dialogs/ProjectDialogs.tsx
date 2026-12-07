@@ -43,7 +43,17 @@ function usePending(): {
   };
 }
 
-function PathField({ label, value, onChange, hint }: { label: string; value: string; onChange: (v: string) => void; hint: string }) {
+function PathField({
+  label,
+  value,
+  onChange,
+  hint,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  hint: string;
+}) {
   const id = useId();
   const hintId = useId();
   return (

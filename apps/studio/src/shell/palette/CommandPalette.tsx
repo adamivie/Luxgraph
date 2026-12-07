@@ -85,7 +85,10 @@ function PaletteDialog() {
     () => collectItems({ registry: registryAt.registry, ctx, tracks, controllers }),
     [registryAt, ctx, tracks, controllers],
   );
-  const ranked: RankedItem[] = useMemo(() => rankItems(items, query, ctx.mode, recent), [items, query, ctx.mode, recent]);
+  const ranked: RankedItem[] = useMemo(
+    () => rankItems(items, query, ctx.mode, recent),
+    [items, query, ctx.mode, recent],
+  );
   const current = Math.min(active, Math.max(ranked.length - 1, 0));
 
   useEffect(() => {
@@ -225,7 +228,9 @@ function PaletteDialog() {
                     {r.item.disabled ? ' · unavailable now' : ''}
                   </span>
                 </span>
-                {r.item.chord !== undefined && <kbd className={css.breadcrumb}>{displayChord(r.item.chord, platform)}</kbd>}
+                {r.item.chord !== undefined && (
+                  <kbd className={css.breadcrumb}>{displayChord(r.item.chord, platform)}</kbd>
+                )}
               </li>
             ))}
           </ul>
@@ -243,4 +248,3 @@ function PaletteDialog() {
     document.body,
   );
 }
-

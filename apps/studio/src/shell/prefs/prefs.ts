@@ -107,7 +107,9 @@ export class Prefs {
   private timer: unknown = null;
   private flushing: Promise<void> = Promise.resolve();
   private readonly backend: PrefsBackend;
-  private readonly opts: Required<Omit<PrefsOptions, 'onError'>> & { readonly onError: ((err: unknown) => void) | undefined };
+  private readonly opts: Required<Omit<PrefsOptions, 'onError'>> & {
+    readonly onError: ((err: unknown) => void) | undefined;
+  };
 
   constructor(backend: PrefsBackend, opts: PrefsOptions = {}) {
     this.backend = backend;

@@ -31,7 +31,10 @@ export const textField = style([
   },
 ]);
 
-export const monoField = style([textField, { fontFamily: vars.type.mono.family, fontFeatureSettings: vars.type.mono.features }]);
+export const monoField = style([
+  textField,
+  { fontFamily: vars.type.mono.family, fontFeatureSettings: vars.type.mono.features },
+]);
 
 export const field = style({ display: 'grid', gap: '6px' });
 

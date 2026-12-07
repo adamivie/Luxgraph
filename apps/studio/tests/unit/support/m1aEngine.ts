@@ -122,7 +122,8 @@ export function createM1aEngine(opts: M1aOptions = {}): M1aEngine {
     render_hz: 60,
   };
 
-  const clientOf = (conn: { readonly session: { readonly clientId: number } | null }): number => conn.session?.clientId ?? 0;
+  const clientOf = (conn: { readonly session: { readonly clientId: number } | null }): number =>
+    conn.session?.clientId ?? 0;
 
   const publishHistory = (): void => {
     const top = undo[undo.length - 1];
@@ -146,7 +147,13 @@ export function createM1aEngine(opts: M1aOptions = {}): M1aEngine {
       : { forward: { op: 'replace', path, value }, inverse: { op: 'replace', path, value: clone(before) } };
   };
 
-  const commit = (forward: readonly Op[], inverse: readonly Op[], label: string, client: number, record: boolean): number => {
+  const commit = (
+    forward: readonly Op[],
+    inverse: readonly Op[],
+    label: string,
+    client: number,
+    record: boolean,
+  ): number => {
     const patch = engine.injectPatch(forward, { client, kind: 'studio-web', label });
     if (record) {
       undo.push({ id: nextEntry++, label, client, at: Date.now(), forward, inverse: [...inverse].reverse() });
@@ -171,7 +178,11 @@ export function createM1aEngine(opts: M1aOptions = {}): M1aEngine {
     const inverse: Op[] = [];
     commands.forEach((cmd, index) => {
       if (!isRec(cmd) || cmd['kind'] !== 'set' || !isRec(cmd['args']) || typeof cmd['args']['path'] !== 'string') {
-        throw new RpcFailure(-32602, 'unsupported command', { code: 'InvalidParams', message: 'unsupported command', path: null });
+        throw new RpcFailure(-32602, 'unsupported command', {
+          code: 'InvalidParams',
+          message: 'unsupported command',
+          path: null,
+        });
       }
       const path = cmd['args']['path'];
       const value = cmd['args']['value'];
@@ -222,10 +233,20 @@ export function createM1aEngine(opts: M1aOptions = {}): M1aEngine {
     return { undo_entry: rev };
   });
 
-  const step = (from: Entry[], to: Entry[], ops: (e: Entry) => readonly Op[], method: string): { rev: number; entry: number } => {
+  const step = (
+    from: Entry[],
+    to: Entry[],
+    ops: (e: Entry) => readonly Op[],
+    method: string,
+  ): { rev: number; entry: number } => {
     const e = from.pop();
-    if (e === undefined) throw new RpcFailure(-32004, `nothing to ${method}`, { code: 'NotFound', what: 'history', id: '' });
-    const patch = engine.injectPatch(ops(e), { client: 0, kind: 'engine', label: `${method === 'undo' ? 'Undo' : 'Redo'} ${e.label}` });
+    if (e === undefined)
+      throw new RpcFailure(-32004, `nothing to ${method}`, { code: 'NotFound', what: 'history', id: '' });
+    const patch = engine.injectPatch(ops(e), {
+      client: 0,
+      kind: 'engine',
+      label: `${method === 'undo' ? 'Undo' : 'Redo'} ${e.label}`,
+    });
     to.push(e);
     publishHistory();
     publishStatus();
@@ -270,12 +291,26 @@ export function createM1aEngine(opts: M1aOptions = {}): M1aEngine {
   engine.overrides.set('project.save', () => {
     status = { ...status, dirty: false };
     publishStatus();
-    return { save_id: 'save-1', rev: engine.rev, files_written: 3, files_deleted: 0, bytes: 2048, duration: { secs: 0, nanos: 0 } };
+    return {
+      save_id: 'save-1',
+      rev: engine.rev,
+      files_written: 3,
+      files_deleted: 0,
+      bytes: 2048,
+      duration: { secs: 0, nanos: 0 },
+    };
   });
   engine.overrides.set('project.save_as', (params) => {
     const p = requireRec(params);
     project(String(p['path']));
-    return { save_id: 'save-2', rev: engine.rev, files_written: 3, files_deleted: 0, bytes: 2048, duration: { secs: 0, nanos: 0 } };
+    return {
+      save_id: 'save-2',
+      rev: engine.rev,
+      files_written: 3,
+      files_deleted: 0,
+      bytes: 2048,
+      duration: { secs: 0, nanos: 0 },
+    };
   });
   engine.overrides.set('project.open', (params) => project(String(requireRec(params)['path'])));
   engine.overrides.set('project.new', (params) => project(String(requireRec(params)['path'])));

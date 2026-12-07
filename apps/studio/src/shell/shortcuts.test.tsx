@@ -65,7 +65,13 @@ describe('keyboard shortcuts and menus', () => {
     fireEvent.keyDown(strip, { key: 'F10', shiftKey: true });
     const menu = await screen.findByRole('menu', { name: 'Strobe track' });
     const items = within(menu).getAllByRole('menuitem');
-    expect(items.map((i) => i.textContent)).toEqual(['Mute', 'Solo', 'Reset opacity', 'Reset intensity', 'Show in inspector']);
+    expect(items.map((i) => i.textContent)).toEqual([
+      'Mute',
+      'Solo',
+      'Reset opacity',
+      'Reset intensity',
+      'Show in inspector',
+    ]);
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Solo' }));
     await waitFor(() => {
       expect(h.m1a.engine.getAt('/mixer/tracks/t3/mixer/solo')).toBe(true);
@@ -81,7 +87,9 @@ describe('keyboard shortcuts and menus', () => {
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Move Diagnostics to right area' }));
     const right = screen.getByRole('region', { name: 'Right panels' });
     expect(within(right).getByRole('tab', { name: 'Diagnostics' })).toHaveAttribute('aria-selected', 'true');
-    expect(within(screen.getByRole('region', { name: 'Bottom panels' })).queryByRole('tab', { name: 'Diagnostics' })).toBeNull();
+    expect(
+      within(screen.getByRole('region', { name: 'Bottom panels' })).queryByRole('tab', { name: 'Diagnostics' }),
+    ).toBeNull();
     expect(h.services.ui.getState().layout.modes.stage.right.panels).toEqual(['inspector', 'diagnostics']);
   });
 
@@ -93,15 +101,22 @@ describe('keyboard shortcuts and menus', () => {
     const sync = h.services.host.connection?.sync;
     if (sync === undefined) throw new Error('no sync');
     await act(async () => {
-      await sync.submit({ commands: [{ kind: 'set', args: { path: '/mixer/tracks/t1/mixer/mute', value: true } }], label: 'Mute Wash' });
-      await sync.submit({ commands: [{ kind: 'set', args: { path: '/mixer/tracks/t2/mixer/mute', value: true } }], label: 'Mute Beams' });
+      await sync.submit({
+        commands: [{ kind: 'set', args: { path: '/mixer/tracks/t1/mixer/mute', value: true } }],
+        label: 'Mute Wash',
+      });
+      await sync.submit({
+        commands: [{ kind: 'set', args: { path: '/mixer/tracks/t2/mixer/mute', value: true } }],
+        label: 'Mute Beams',
+      });
     });
     const list = await screen.findByRole('list', { name: 'Undo history' });
     await waitFor(() => {
-      expect(within(list).getAllByRole('button').map((b) => b.textContent)).toEqual([
-        expect.stringContaining('Mute Beams'),
-        expect.stringContaining('Mute Wash'),
-      ]);
+      expect(
+        within(list)
+          .getAllByRole('button')
+          .map((b) => b.textContent),
+      ).toEqual([expect.stringContaining('Mute Beams'), expect.stringContaining('Mute Wash')]);
     });
     fireEvent.click(within(list).getByRole('button', { name: 'Revert to Mute Wash' }));
     await waitFor(() => {

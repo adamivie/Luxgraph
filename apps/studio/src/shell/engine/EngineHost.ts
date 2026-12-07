@@ -40,7 +40,8 @@ export function validateEngineUrl(text: string): { readonly url: string } | { re
   }
   if (u.protocol === 'http:') u.protocol = 'ws:';
   else if (u.protocol === 'https:') u.protocol = 'wss:';
-  if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return { error: 'The engine address must start with ws:// or wss://.' };
+  if (u.protocol !== 'ws:' && u.protocol !== 'wss:')
+    return { error: 'The engine address must start with ws:// or wss://.' };
   if (u.username !== '' || u.password !== '') return { error: 'Do not put credentials in the address.' };
   if (u.pathname === '/' || u.pathname === '') u.pathname = '/ws';
   u.hash = '';

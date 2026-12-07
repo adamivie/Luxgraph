@@ -8,10 +8,12 @@
 
 import { type SyntheticEvent, useId, useState } from 'react';
 
-const submitWith = (fn: () => void) => (e: SyntheticEvent): void => {
-  e.preventDefault();
-  fn();
-};
+const submitWith =
+  (fn: () => void) =>
+  (e: SyntheticEvent): void => {
+    e.preventDefault();
+    fn();
+  };
 import { useStore } from 'zustand';
 
 import { Button, StatusChip, type StateColor } from '@/design';
@@ -58,7 +60,15 @@ function describe(s: ConnState | null): { readonly state: StateColor; readonly t
 
 function deviceName(): string {
   const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent;
-  const browser = ua.includes('Firefox/') ? 'Firefox' : ua.includes('Edg/') ? 'Edge' : ua.includes('Chrome/') ? 'Chrome' : ua.includes('Safari/') ? 'Safari' : 'Browser';
+  const browser = ua.includes('Firefox/')
+    ? 'Firefox'
+    : ua.includes('Edg/')
+      ? 'Edge'
+      : ua.includes('Chrome/')
+        ? 'Chrome'
+        : ua.includes('Safari/')
+          ? 'Safari'
+          : 'Browser';
   return `Studio (${browser})`;
 }
 
@@ -68,7 +78,11 @@ export function ConnectionPanel({ onConnected }: { onConnected?: () => void }) {
   const snapshot = useEngine();
   const conn = useStore(services.store, (s) => s.conn.state);
   const state = snapshot.connection === null ? null : conn;
-  const [url, setUrl] = useState(() => snapshot.url ?? prefs.get(PREF_KEYS.engineUrl, (v) => (typeof v === 'string' ? v : undefined), services.defaultEngineUrl));
+  const [url, setUrl] = useState(
+    () =>
+      snapshot.url ??
+      prefs.get(PREF_KEYS.engineUrl, (v) => (typeof v === 'string' ? v : undefined), services.defaultEngineUrl),
+  );
   const [urlError, setUrlError] = useState<string | null>(null);
   const [code, setCode] = useState('');
   const [token, setToken] = useState('');
@@ -153,7 +167,11 @@ export function ConnectionPanel({ onConnected }: { onConnected?: () => void }) {
       </form>
 
       <div className={css.statusLine} role="status" aria-live="polite">
-        <StatusChip state={status.state} label={status.state === 'ok' ? 'Live' : 'Engine'} lit={status.state === 'ok'} />
+        <StatusChip
+          state={status.state}
+          label={status.state === 'ok' ? 'Live' : 'Engine'}
+          lit={status.state === 'ok'}
+        />
         <span>{status.text}</span>
       </div>
 

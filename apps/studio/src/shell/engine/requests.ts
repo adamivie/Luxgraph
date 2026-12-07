@@ -132,7 +132,9 @@ function parseHealth(v: unknown): DeviceHealth | null {
   const state = v['state'];
   if (typeof state !== 'string' || !(HEALTH_STATES as readonly string[]).includes(state)) return null;
   const reasons = Array.isArray(v['reasons'])
-    ? v['reasons'].map((r) => (typeof r === 'string' ? r : isRecord(r) ? (Object.keys(r)[0] ?? '') : '')).filter(Boolean)
+    ? v['reasons']
+        .map((r) => (typeof r === 'string' ? r : isRecord(r) ? (Object.keys(r)[0] ?? '') : ''))
+        .filter(Boolean)
     : [];
   return {
     device: v['device'],
@@ -150,7 +152,11 @@ function parseHealth(v: unknown): DeviceHealth | null {
  */
 export function parseDeviceHealth(v: unknown): DeviceHealth[] {
   const inner: unknown = isRecord(v) ? v['devices'] : undefined;
-  const events: readonly unknown[] = Array.isArray(v) ? (v as unknown[]) : Array.isArray(inner) ? (inner as unknown[]) : [v];
+  const events: readonly unknown[] = Array.isArray(v)
+    ? (v as unknown[])
+    : Array.isArray(inner)
+      ? (inner as unknown[])
+      : [v];
   const out: DeviceHealth[] = [];
   for (const e of events) {
     const inner = isRecord(e) && 'Health' in e ? e['Health'] : e;

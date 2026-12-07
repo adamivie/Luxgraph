@@ -69,7 +69,10 @@ function useEngineGlow(live: boolean): GlowSource | null {
       const t = connection.sync.bus.transport;
       if (!t.playing) return { color: OK_LINEAR, intensity: tokens.glow.level.active };
       const phase = ((t.beatNow(connection.client.clock, now) % 1) + 1) % 1;
-      return { color: OK_LINEAR, intensity: tokens.glow.level.active + (1 - phase) * (1 - tokens.glow.level.active) * 0.6 };
+      return {
+        color: OK_LINEAR,
+        intensity: tokens.glow.level.active + (1 - phase) * (1 - tokens.glow.level.active) * 0.6,
+      };
     },
     [live, connection],
   );
@@ -78,7 +81,10 @@ function useEngineGlow(live: boolean): GlowSource | null {
 function useArmedGlow(armed: boolean): GlowSource | null {
   const reduced = useReducedMotion();
   return useCallback<GlowSource>(
-    (now) => ({ color: ARMED_LINEAR, intensity: armed ? pulseIntensity('armed', { timeMs: now, reducedMotion: reduced }) : tokens.glow.level.idle }),
+    (now) => ({
+      color: ARMED_LINEAR,
+      intensity: armed ? pulseIntensity('armed', { timeMs: now, reducedMotion: reduced }) : tokens.glow.level.idle,
+    }),
     [armed, reduced],
   );
 }

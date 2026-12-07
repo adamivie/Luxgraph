@@ -5,9 +5,19 @@ import { type ActionCtx, CommandRegistry, type UiAction } from '../commands/regi
 import { type ControllerView, type TrackView } from '../engine/docModel';
 import { collectItems, parseQuery, rankItems } from './items';
 
-const ctx: ActionCtx = { mode: 'perform', connected: true, permissions: ['doc.edit', 'live.*'], canUndo: true, canRedo: false };
+const ctx: ActionCtx = {
+  mode: 'perform',
+  connected: true,
+  permissions: ['doc.edit', 'live.*'],
+  canUndo: true,
+  canRedo: false,
+};
 
-const act = (over: Partial<UiAction> & Pick<UiAction, 'id' | 'label'>): UiAction => ({ group: 'edit', run: () => undefined, ...over });
+const act = (over: Partial<UiAction> & Pick<UiAction, 'id' | 'label'>): UiAction => ({
+  group: 'edit',
+  run: () => undefined,
+  ...over,
+});
 
 const track = (id: string, name: string): TrackView => ({
   id,
@@ -16,7 +26,14 @@ const track = (id: string, name: string): TrackView => ({
   mixer: { opacity: 1, intensity: 1, blend: 'Normal', mute: false, solo: false },
 });
 
-const controller: ControllerView = { id: 'c1', name: 'Stage left', enabled: true, endpoint: '10.0.0.21:6454', protocol: 'ArtNet', ports: 2 };
+const controller: ControllerView = {
+  id: 'c1',
+  name: 'Stage left',
+  enabled: true,
+  endpoint: '10.0.0.21:6454',
+  protocol: 'ArtNet',
+  ports: 2,
+};
 
 function setup() {
   const registry = new CommandRegistry();
@@ -27,7 +44,12 @@ function setup() {
     act({ id: 'palette.open', label: 'Command palette', hidden: true }),
     act({ id: 'transport.tap', label: 'Tap tempo', group: 'session', scope: ['perform'] }),
   ]);
-  return collectItems({ registry, ctx, tracks: [track('t1', 'Wash'), track('t2', 'Beams')], controllers: [controller] });
+  return collectItems({
+    registry,
+    ctx,
+    tracks: [track('t1', 'Wash'), track('t2', 'Beams')],
+    controllers: [controller],
+  });
 }
 
 describe('fuzzy scoring', () => {
@@ -38,7 +60,9 @@ describe('fuzzy scoring', () => {
     expect(sub?.indices).toEqual([0, 1, 2, 3]);
     expect(seq?.indices).toEqual([0, 5]);
     expect((sub?.score ?? 0) > (seq?.score ?? 0)).toBe(true);
-    expect((fuzzyScore('pro', 'Save project')?.score ?? 0) > (fuzzyScore('roj', 'Save project')?.score ?? 0)).toBe(true);
+    expect((fuzzyScore('pro', 'Save project')?.score ?? 0) > (fuzzyScore('roj', 'Save project')?.score ?? 0)).toBe(
+      true,
+    );
   });
 
   it('weights secondary texts lower and boosts recent items', () => {
@@ -84,7 +108,9 @@ describe('palette items', () => {
     expect(rankItems(items, '@wash', 'perform', []).map((r) => r.item.key)).toEqual(['track:t1']);
     const params = rankItems(items, '#beams opacity', 'perform', []);
     expect(params[0]?.item.key).toBe('param:/tracks/t2/mixer/opacity');
-    expect(rankItems(items, '/tracks/t1/mixer/m', 'perform', []).map((r) => r.item.key)).toEqual(['param:/tracks/t1/mixer/mute']);
+    expect(rankItems(items, '/tracks/t1/mixer/m', 'perform', []).map((r) => r.item.key)).toEqual([
+      'param:/tracks/t1/mixer/mute',
+    ]);
     expect(rankItems(items, '10.0.0', 'output', [])[0]?.item.key).toBe('controller:c1');
   });
 

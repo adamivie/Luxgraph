@@ -33,10 +33,7 @@ export function useTransportView(): TransportView {
     (cb: () => void) => (connection === null ? () => undefined : connection.scheduler.addDraw(cb)),
     [connection],
   );
-  const read = useCallback(
-    () => (connection === null ? UNKNOWN : viewOf(connection.sync.bus.transport)),
-    [connection],
-  );
+  const read = useCallback(() => (connection === null ? UNKNOWN : viewOf(connection.sync.bus.transport)), [connection]);
   return useSyncExternalStore(subscribe, read, read);
 }
 

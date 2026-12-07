@@ -66,7 +66,9 @@ export function Dialog({
     if (e.key !== 'Tab') return;
     const el = ref.current;
     if (el === null) return;
-    const items = [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((n) => n.getAttribute('aria-hidden') !== 'true');
+    const items = [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+      (n) => n.getAttribute('aria-hidden') !== 'true',
+    );
     const first = items[0];
     const last = items[items.length - 1];
     if (first === undefined || last === undefined) {
