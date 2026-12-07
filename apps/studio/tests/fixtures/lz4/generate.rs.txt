@@ -1,0 +1,27 @@
+use std::io::Write;
+fn hex(b:&[u8])->String{b.iter().map(|x|format!("{:02x}",x)).collect()}
+fn main(){
+  // deterministic inputs
+  let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+  cases.push(("empty".into(), vec![]));
+  cases.push(("one".into(), vec![42]));
+  cases.push(("short_text".into(), b"hello hello hello hello world".to_vec()));
+  cases.push(("zeros_1000".into(), vec![0u8;1000]));
+  let mut g = Vec::new(); for i in 0..3000u32 { g.push((i % 251) as u8); } cases.push(("ramp_3000".into(), g));
+  let mut x: u32 = 0x1234_5678; let mut r = Vec::new();
+  for _ in 0..2048 { x ^= x << 13; x ^= x >> 17; x ^= x << 5; r.push((x & 0xff) as u8); }
+  cases.push(("random_2048".into(), r));
+  let mut px = Vec::new(); for i in 0..10000u32 { let v=(i/7) as u8; px.extend_from_slice(&[v, v.wrapping_mul(3), 255-v]); }
+  cases.push(("pixels_rgb_10000".into(), px));
+  let mut mixed = Vec::new(); for i in 0..20000u32 { mixed.push(if (i/300)%2==0 { (i%7) as u8 } else { ((i.wrapping_mul(2654435761u32))>>24) as u8 }); }
+  cases.push(("mixed_20000".into(), mixed));
+  let mut out = std::io::stdout();
+  writeln!(out, "[").unwrap();
+  for (i,(n,d)) in cases.iter().enumerate() {
+    let c = lz4_flex::compress(d);
+    let comma = if i+1<cases.len() {","} else {""};
+    let mut h: u32 = 0x811c9dc5; for b in d.iter() { h ^= *b as u32; h = h.wrapping_mul(16777619); }
+    writeln!(out, "  {{ \"name\": \"{}\", \"rawLen\": {}, \"rawFnv1a\": {}, \"lz4\": \"{}\" }}{}", n, d.len(), h, hex(&c), comma).unwrap();
+  }
+  writeln!(out, "]").unwrap();
+}

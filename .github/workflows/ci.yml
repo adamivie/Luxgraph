@@ -87,3 +87,42 @@ jobs:
       - run: rustup override set stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # Studio (apps/studio, 07 §3.2 / §27; M1 Foundations exit criterion: green on
+  # Linux, macOS and Windows). Lint includes the design-token rules
+  # (luxgraph/no-raw-color, luxgraph/no-raw-shadow, 07 §7.1) and Prettier.
+  # Playwright e2e + visual goldens (07 §7.11) run on Linux, where goldens are
+  # generated.
+  studio:
+    name: studio (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4  # version from package.json "packageManager"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -C apps/studio lint
+      - run: pnpm -C apps/studio typecheck
+      - run: pnpm -C apps/studio test
+      - name: Install Playwright Chromium
+        if: runner.os == 'Linux'
+        run: pnpm -C apps/studio exec playwright install --with-deps chromium
+      - name: e2e + visual (Playwright, Chromium)
+        if: runner.os == 'Linux'
+        run: pnpm -C apps/studio e2e
+      - name: Upload Playwright report
+        if: failure() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            apps/studio/playwright-report/
+            apps/studio/test-results/
+          retention-days: 7
