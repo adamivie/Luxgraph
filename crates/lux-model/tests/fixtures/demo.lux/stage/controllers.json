@@ -1,0 +1,76 @@
+{
+  "schema": "luxgraph/controllers@1.0.0",
+  "controllers": [
+    {
+      "id": "01JDA00000000000000000CT01",
+      "name": "F16 Garage",
+      "transport": { "Udp": { "ip": "10.0.0.10" } },
+      "output": { "protocol": { "type": "ArtNet", "sync": true } },
+      "ports": [
+        {
+          "index": 0,
+          "addressing": { "Absolute": { "universe": 0, "start_channel": 1 } },
+          "ic": "ws2811",
+          "runs": [
+            { "String": { "emitter": { "Prop": "01JDA00000000000000000PR01" }, "string": 0 } },
+            { "String": { "emitter": { "Prop": "01JDA00000000000000000PR01" }, "string": 1 } }
+          ]
+        },
+        {
+          "index": 1,
+          "addressing": "Sequential",
+          "ic": "ws2811",
+          "runs": [
+            { "String": { "emitter": { "Prop": "01JDA00000000000000000PR01" }, "string": 2 } },
+            { "String": { "emitter": { "Prop": "01JDA00000000000000000PR01" }, "string": 3 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "01JDA00000000000000000CT02",
+      "name": "Door sACN",
+      "transport": { "Udp": { "ip": "10.0.0.11" } },
+      "output": { "protocol": { "type": "Sacn", "transport": "Multicast" } },
+      "ports": [
+        {
+          "index": 0,
+          "addressing": { "Absolute": { "universe": 10, "start_channel": 1 } },
+          "ic": "ws2812b",
+          "color_order": "Grb",
+          "runs": [
+            { "String": { "emitter": { "Prop": "01JDA00000000000000000PR02" }, "string": 0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "01JDA00000000000000000CT03",
+      "name": "WLED Roof",
+      "transport": { "Udp": { "ip": "10.0.0.12", "port": 4048 } },
+      "output": { "protocol": { "type": "Ddp" } },
+      "ports": [
+        {
+          "index": 0,
+          "addressing": "PortNative",
+          "ic": "ws2812b",
+          "runs": [
+            { "String": { "emitter": { "Prop": "01JDA00000000000000000PR03" }, "string": 0 } },
+            { "Gap": { "nodes": 3 } },
+            { "String": { "emitter": { "Prop": "01JDA00000000000000000PR04" }, "string": 0 } }
+          ]
+        },
+        {
+          "index": 1,
+          "addressing": "PortNative",
+          "ic": "sk6812_rgbw",
+          "null_pixels_start": 1,
+          "runs": [
+            { "String": { "emitter": { "Prop": "01JDA00000000000000000PR05" }, "string": 0 } },
+            { "String": { "emitter": { "Prop": "01JDA00000000000000000PR05" }, "string": 1 } }
+          ]
+        }
+      ]
+    }
+  ]
+}

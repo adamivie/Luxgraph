@@ -2,9 +2,9 @@
 
 > **Status:** v0.1 draft. **Crate:** `lux-stage` (plus `lux-stage-import` as a feature-gated sub-crate for heavy parsers).
 > **Agrees with:** `00-architecture.md` (spine) §2.4, §5.3, §6, §8, §12, §13, §14. Builds on `01-engine-runtime-api.md` (Document, Commands, DirtySet, CompiledShow, swap protocol) and `02-node-graph.md` (Pixel IR attributes, `PixelSet`, `SelectionKey`, `CanvasSlot`, `TopoColumns`, `PixelRemap`, `CanvasProjection::emit_wgsl`).
-> Deviations from the spine are listed in §23 **Spine changes proposed**.
+> Deviations from the spine are listed in §23 **Spine changes proposed** (now resolved: see `ERRATA-review-1.md`; accepted items are folded into the spine, SC-03-6 was rejected and replaced by `lux-stage::output_doc`).
 
-This spec defines the **physical model of the show**: what pixels exist, where they are in space, how they are wired, how they are grouped and selected, how 2D content lands on them, how DMX fixtures and video surfaces fit in, and how all of this is imported from xLights/WLED/CSV/scans and exported again. It also defines the compiled, immutable, RT-readable products (`PixelTable`, `CanvasTables`, `BufferTables`, `PatchTable`, `ChannelTable`, `SurfacePlan`) and the algorithms that build them.
+This spec defines the **physical model of the show**: what pixels exist, where they are in space, how they are wired, how they are grouped and selected, how 2D content lands on them, how DMX fixtures and video surfaces fit in, and how all of this is imported from xLights/WLED/CSV/scans and exported again. It also defines the compiled, immutable, RT-readable products (`PixelTable`, `CanvasTables`, `BufferTables`, `PatchTable`, `ChannelTable`, `SurfacePlan`), bundled per epoch as one `CompiledStage` (published as `CompiledShow.stage`, 01 §7.4), and the algorithms that build them. It also hosts, in the module `lux-stage::output_doc`, the data-only output document types whose fields are specified by `04` (ERRATA E3).
 
 ---
 
@@ -50,9 +50,9 @@ This spec defines the **physical model of the show**: what pixels exist, where t
 | K6 | Two versions: `TopologyVersion` (pixel count/identity/order changed → Frame size and per-pixel state remap) and `GeometryVersion` (positions/normals only → re-upload positions, recompute UVs and spatial selections; **no** graph recompile, **no** state remap). Dragging a prop in 3D is a geometry-only change. |
 | K7 | **Selections are compile-rate**, expressed in a small query language, stored as an AST over IDs (rename-safe), resolved to a `PixelSet` (range list or bitset). |
 | K8 | **Texture → pixel sampling** uses a per-pixel, per-canvas footprint computed from neighbour spacing in UV space. Filters: `Nearest`, `Bilinear`, `Mip` (trilinear by footprint), `Area` (footprint box via k×k taps on a pre-filtered mip). `Area` is the default for sparse props. |
-| K9 | **xLights buffer styles** are reproduced as generic `BufferStyle`s over props *and* groups; each requested style compiles into a `BufferColumns` set (GridXY/GridSize per pixel). The default style per prop is always compiled (column set 0). |
+| K9 | **xLights buffer styles** are reproduced as generic `BufferStyle`s over props *and* groups; each requested style compiles into a `BufferColumns` set (GridXY/GridSize per pixel). From M1 the default style per prop is always compiled (column set 0); M0 compiles no buffer sets (ERRATA E15). |
 | K10 | **DMX fixtures:** colour-emitting cells (pixel bars, RGBW pars, LED heads) **join the PixelTable** as pixels with an `EmitterClass`. Non-colour attributes (dimmer, strobe, pan/tilt, zoom, gobo…) go into a separate **ChannelTable**. In M3–M5 their values are addressable parameters; an attribute plane on `Frame` is proposed for M6 (SC-03-4). |
-| K11 | 03 owns the **Document shape** of controllers/ports and the **patch** (which pixel ranges feed which port, in which order, with nulls/reverse/grouping) → `PatchTable`. 04 owns protocols, universes→bytes, IC encoding, colour pipeline, pacing. |
+| K11 | 03 owns the **Document shape** of controllers/ports (identity, transport endpoint, ports, addressing, runs, `enabled`, tags, discovery) and the **patch** (which pixel ranges feed which port, in which order, with nulls/reverse/grouping) → `PatchTable`. Everything protocol-, timing-, colour- and power-related is carried by 04's **embedded** `ControllerOutput`/`PortOutput` payloads. These are data-only types that live in `lux-stage::output_doc` with field specs owned by 04, so `lux-stage` never depends on `lux-output`/`lux-color` (ERRATA E3). 04 owns protocols, universes→bytes, IC encoding, colour pipeline and pacing. |
 | K12 | **Surfaces** are video outputs with a source region (slice) from a surface canvas texture, mesh/bezier/corner-pin warp, masks and soft-edge blend; or **pixel-raster** outputs (LED processors / pixel-exact NDI) that place PixelTable pixels at exact output-raster coordinates. 03 compiles geometry (`SurfacePlan`); 04 owns sinks (display, NDI, Spout, Syphon). |
 | K13 | **Importers are commands** (`StageCommand::Import`) that run their parse on a Worker, produce a deterministic `ImportPlan` (a list of ordinary stage commands), and apply it as one undoable batch. Partial failures yield per-entity diagnostics, never a half-applied import. |
 
@@ -72,7 +72,7 @@ This spec defines the **physical model of the show**: what pixels exist, where t
 
 ### 1.2 Non-goals (for this spec)
 
-* Protocol byte layouts, universes→packets, IC chip database contents, colour pipeline maths, power limiting (→ `04`). We *declare* port parameters; 04 interprets them.
+* Protocol byte layouts, universes→packets, IC chip database contents, colour pipeline maths, power limiting (→ `04`). 03 *hosts* the data-only output payload types in `lux-stage::output_doc` and embeds them in controllers and ports; 04 specifies their fields and interprets them.
 * Node graph semantics and evaluation (→ `02`). We provide attributes and tables.
 * Studio UI layouts and interaction details for the prop editor (→ `07`); we define the commands and query surface it uses.
 * Camera auto-mapping capture/solve algorithms (→ `08`); we define the import of results.
@@ -120,7 +120,11 @@ crates/lux-stage/
     buffer/            // BufferStyle, BufferColumns compile
     canvas/            // Canvas, CanvasProjection, CanvasTables, footprint, WGSL emit
     fixture/           // FixtureType (normalized), GDTF + OFL loaders, ChannelTable
-    controller/        // Controller, Port, PortRun, PatchTable compile
+    controller/        // Controller, Port, PortRun, PortAddressing, PatchTable compile
+    output_doc/        // data-only output document types, field specs owned by 04 (ERRATA E3):
+                       //   ControllerOutput, PortOutput, ProtocolSettings, UniverseLayout, ColorProfile, Calibration,
+                       //   LookCurve, EncodeCurve, PowerModel, Psu, InjectionZone, SafetyCaps (+ IcRef, IcOverride, Grouping…)
+                       //   depends only on lux-core and lux-ic; may be split into a tiny `lux-output-doc` crate
     surface/           // Surface, warp, masks, blend, raster maps, SurfacePlan
     command.rs         // StageCommand + handler
     compile.rs         // CompiledStage orchestration, incremental cache
@@ -129,7 +133,7 @@ crates/lux-stage-import/      // feature "import": quick-xml, csv, zip, gltf, to
     xlights/ wled/ csv_json/ scan/ gdtf/ ofl/ mesh/ export/
 ```
 
-Dependencies: `lux-stage → lux-core, lux-model, lux-ic` (for `IcId`), `glam`, `smallvec`, `imbl`, `rayon` (compile only, on the Worker pool), `wgpu` *only* behind feature `gpu` (GPU buffer creation for `StageRt`, done on the Compiler thread). No tokio. `lux-output → lux-stage` (to read `Stage` controller documents and `PatchTable`) — see SC-03-6.
+Dependencies: `lux-stage → lux-core, lux-model, lux-ic` (for `IcId`/`IcRef`), `glam`, `smallvec`, `imbl`, `rayon` (compile only, on the Worker pool), `wgpu` *only* behind feature `gpu` (GPU buffer creation for `StageRt`, done on the Compiler thread). No tokio. The `output_doc` module depends only on `lux-core` and `lux-ic`. Reverse edges: `lux-color → lux-stage` and `lux-output → lux-stage` (for `output_doc`, `PatchTable`, `ChannelTable`, `PixelTable`); **`lux-stage` never depends on `lux-color` or `lux-output`**, so there is no cycle (spine §13; replaces the rejected SC-03-6, ERRATA E3).
 
 ---
 
@@ -182,6 +186,8 @@ pub struct Stage {
     pub surfaces: IdMap<SurfaceId, Surface>,
     pub controllers: IdMap<ControllerId, Controller>,
     pub controller_order: imbl::Vector<ControllerId>,
+    pub color_profiles: IdMap<ColorProfileId, ColorProfile>,     // output_doc type, fields owned by 04 (§5); referenced by ControllerOutput/PortOutput
+    pub power: PowerModel,                                       // output_doc type, fields owned by 04 (§6): PSUs, injection zones, caps
     pub scenery: IdMap<SceneryId, Scenery>,                      // non-emitting previs objects (house mesh, photo backdrop)
     pub views: IdMap<ViewId, View>,                              // camera bookmarks (07 uses; engine uses for "per preview" canvases)
 }
@@ -739,7 +745,7 @@ Errors: a selection referring to a deleted ID is impossible in a valid Document 
 ### 8.1 Content and memory layout
 
 ```rust
-/// Immutable, published inside CompiledShow (01 §7.4: `pixel_table: Arc<PixelTable>`).
+/// Immutable, published inside CompiledShow as `CompiledShow.stage.rt.table` (01 §7.4: `stage: Arc<CompiledStage>`, SC-03-1, ERRATA E4).
 pub struct PixelTable {
     pub topo_version: TopologyVersion,          // u64; changes when N, order or identity changes
     pub geom_version: GeometryVersion,          // u64; changes when any position/normal changes
@@ -834,7 +840,8 @@ pub struct StageRt {                              // inside CompiledStage; immut
 ### 8.3 Compile algorithm
 
 ```text
-fn compile_pixel_table(stage, prev: Option<&PixelTable>, cache: &mut GeometryCache) -> PixelTableBuild:
+// internal step of StageCompiler::compile (not a public entry point)
+fn build_pixel_table(stage, prev: Option<&PixelTable>, cache: &mut GeometryCache) -> PixelTableBuild:
     // 1. Resolve emitters in emitter_order, skipping disabled.
     emitters = [e for e in stage.emitter_order if enabled(e)]
 
@@ -868,7 +875,7 @@ fn compile_pixel_table(stage, prev: Option<&PixelTable>, cache: &mut GeometryCac
     topo_hash = hash(N, for each emitter: (EmitterId, node_count, hidden set, reverse, strand layout hash))
     geom_hash = hash(topo_hash, all world matrices, geometry hashes)
     // 8. Remap (only if topo changed and prev exists): §8.5
-    // 9. Native grid maps, default BufferColumns (set 0) (§9), kNN (lazy, §8.6).
+    // 9. Native grid maps, default BufferColumns (set 0) (§9), kNN (lazy, §8.6). (M1+; M0 builds none of these.)
     return PixelTableBuild { table, remap, diagnostics }
 ```
 
@@ -887,10 +894,14 @@ fn compile_pixel_table(stage, prev: Option<&PixelTable>, cache: &mut GeometryCac
 ### 8.5 PixelRemap
 
 ```rust
-/// 02 §8.5 step 3. Built from PixelIdentity (emitter id, wire node) equality.
+/// Consumed by 02 §8.5 (per-pixel state migration). Built from PixelIdentity (emitter id, wire node) equality.
 pub struct PixelRemap { pub old_to_new: Box<[u32]> /* u32::MAX = gone */, pub new_to_old: Box<[u32]> }
 ```
-Algorithm: build `HashMap<EmitterId, (old_first, old node→pixel map)>` from `prev`, then for each new pixel look up `(emitter, wire)`; O(N) with per-emitter dense maps (wire index → old pixel, built from old `wire` runs, no hashing per pixel). `new_to_old` is provided because GPU remap passes are gathers (02). Remap is skipped (and `None` sent) when topo is unchanged.
+Algorithm: build `HashMap<EmitterId, (old_first, old node→pixel map)>` from `prev`, then for each new pixel look up `(emitter, wire)`; O(N) with per-emitter dense maps (wire index → old pixel, built from old `wire` runs, no hashing per pixel). Remap is skipped (and `None` sent) when topo is unchanged.
+
+**Pixel identity** for remap is `(emitter, wire node)` — this is the identity 02 cites (ERRATA E21); it is not `(prop_id, prop_index)`. Remap is keyed on `TopologyVersion`; a `GeometryVersion`-only change never produces a remap.
+
+**Where the remap executes (ERRATA E2, E14).** 03 only builds the map, on the Compiler thread, and publishes it as `CompiledStage.remap` (consumed by 01's `PixelRemapJob`). The per-pixel state migration itself runs **on Render at swap time** (01 §7.6 `ShowSwap`, 02 §8.5) on both backends: a **gather** through `new_to_old` into a pre-allocated new state buffer that arrives fresh in the `ShowSwap`, split across the render pool and bounded by pixel count (GPU: a compute gather pass). The old buffer is retired to the Graveyard. No other thread ever reads Render-owned state buffers, which is why `new_to_old` (gather) is the primary direction.
 
 ### 8.6 kNN and adjacency
 
@@ -924,8 +935,10 @@ pub struct BufferColumns {
     pub instance: AlignedBuf<u16>,              // per pixel: which size entry (0xFFFF none) — omitted (implicit = emitter idx) for per-emitter targets
 }
 pub enum BufferTarget { EachEmitter(SelectionKey) /* per-prop buffers within selection */, Group(GroupId), SubProp(SubPropId), Selection(SelectionKey) /* one buffer over the whole selection */ }
-pub struct BufferTables { pub sets: Box<[Arc<BufferColumns>]> }   // set 0 = default per-emitter styles over All
+pub struct BufferTables { pub sets: Box<[Arc<BufferColumns>]> }   // set 0 = default per-emitter styles over All (M1+; empty in M0)
 ```
+
+**`TopoColumns` (the name 02 consumes, ERRATA E21)** is not a separate table: it is a borrowed view `TopoColumns<'a> { topo: &'a AlignedBuf<[u32;4]>, strands: &'a [StrandRange], emitters: &'a [EmitterRange], buffers: Option<&'a BufferColumns> }` over `PixelTable.topo` plus the active `BufferColumns` set. Its version is the PixelTable's `TopologyVersion` (there is no `PixelTable.version`); positions, normals and UVs follow `GeometryVersion`.
 
 02 requests extra sets via `buffer_style_override` (02 §15.3); the request travels as part of the graph program's dependency set (`StageRequests { buffers: SmallVec<[BufferKey; 2]>, canvases: …, knn: bool }`) and is compiled before the graph program is finalized (§17.2).
 
@@ -1133,7 +1146,7 @@ pub struct Fixture {
     pub overrides: FixtureOverrides,          // invert pan/tilt, dimmer curve, per-attr default values, cell reverse
     pub buffer_style: BufferStyle,            // over its cell grid
 }
-pub struct DmxPatch { pub controller: ControllerId, pub universe_port: u16 /* port index on controller */, pub address: u16 /* 1..=512 */ }
+pub struct DmxPatch { pub controller: ControllerId, pub universe_port: u16 /* physical port number (`Port.index`) */, pub address: u16 /* 1..=512 */ }
 
 pub struct FixtureTypeEntry {
     pub id: FixtureTypeId,
@@ -1209,7 +1222,7 @@ pub struct ChannelTable {
     pub width: u8,                             // 1..=3 bytes
     pub source: AttrSource,                    // how the value is produced each frame
     pub default: u32,                          // raw DMX value (width bytes)
-    pub slot: Option<SlotId>,                  // 01 ControlState slot for `/stage/fixtures/{id}/attrs/{attr}`
+    pub slot: Option<SlotId>,                  // 01 SlotId (allocated by the Compiler from ParamTable) for `/stage/fixtures/{id}/attrs/{attr}`
 }
 pub enum AttrSource {
     Constant,                                  // always `default`
@@ -1219,7 +1232,7 @@ pub enum AttrSource {
 }
 ```
 
-Values are evaluated in Render step 7 (alongside 04's colour pipeline) into a preallocated `ChannelValues: AlignedBuf<u32>` that travels in `FrameOut` next to the pixel buffer (04 owns `FrameOut` packing; see §22). No allocation; ChannelTable is fixed per epoch.
+Values are evaluated in Render step 7 (alongside 04's colour pipeline) into a preallocated `ChannelValues: AlignedBuf<u32>` that travels in `FrameOut` next to the encoded pixel bytes (01 §8.2 owns `FrameOut`; 04 owns the packing of these values into DMX slots; see §22). `FrameOut.epoch`/`.show` identify the epoch whose ChannelTable produced them (ERRATA E7). No allocation; ChannelTable is fixed per epoch.
 
 ### 11.5 Intensity handling for fixtures with a master dimmer
 
@@ -1237,44 +1250,48 @@ Fixtures with both RGB cells and a master dimmer need a rule:
 
 ## 12. Controllers, ports and the PatchTable (with 04)
 
-### 12.1 Document types (03 owns shape; 04 owns protocol semantics)
+### 12.1 Document types (03 owns shape; 04 owns the embedded output payloads)
+
+Field ownership is split without duplication (ERRATA E3). 03's `Controller` keeps identity, transport endpoint, ports and runs, `enabled`, tags and discovery. Everything protocol-, timing-, colour- and power-related comes from 04's embedded `ControllerOutput`/`PortOutput`, whose types live in `lux-stage::output_doc` (fields specified by 04 §3). There is exactly one name for protocol configuration, `ProtocolSettings`, and one addressing description, 03's `PortAddressing`.
 
 ```rust
 pub struct Controller {
     pub id: ControllerId,
     pub name: String,
     pub vendor: Option<ControllerModelRef>,   // vendor/model/variant from 04's controller database (port counts, limits)
-    pub transport: Transport,                 // Udp { ip: IpAddr, port: Option<u16>, iface: Option<IfaceRef> } | Serial { path, baud } | Usb { serial_number } | Virtual
-    pub protocol: ProtocolConfig,             // 04-specified enum, data-only: ArtNet{..}, Sacn{..}, Ddp{..}, KinetV1/V2{..}, Tpm2Net, Opc, WledUdp{..}, Serial…
+    pub transport: Transport,                 // endpoint only: Udp { ip: IpAddr, port: Option<u16> } | Serial { path, baud } | Usb { serial_number } | Virtual
+                                              // (NIC selection is ControllerOutput.interface: InterfaceSel, 04 §11)
+    pub output: ControllerOutput,             // output_doc, fields owned by 04: protocol: ProtocolSettings, interface, timing: DeviceTiming
+                                              // (FreeRun{hz} | FrameLocked), pacing, sync, color_default, black_template, passthrough, health
     pub ports: Vec<Port>,
-    pub enabled: bool,
-    pub rate_hz: Option<f32>,                 // per-device send rate (04 scheduler)
-    pub universe_size: Option<u16>,           // channels per universe for universe-based protocols (default 510 for pixels, 512 for DMX)
+    pub enabled: bool,                        // the only enable flag for a controller (ControllerOutput carries none);
+                                              // live toggle at `/outputs/{controllerId}/enabled` (04)
     pub tags: SmallVec<[Tag; 2]>,
     pub origin: Option<ImportOrigin>,
     pub discovered: Option<DiscoveryBinding>, // link to a discovered device identity (04: MAC, serial, mDNS name)
 }
 
 pub struct Port {
-    pub index: u16,                           // physical port number (1-based display; stored 0-based)
+    pub index: u16,                           // physical port number (1-based display; stored 0-based); stable by definition,
+                                              // used in param paths `/outputs/{controllerId}/ports/{portIndex}/{param}` (SC-03-5, ERRATA E4)
     pub kind: PortKind,                       // Pixel | Dmx | Virtual (protocol-level channel space, e.g. plain sACN universes)
-    pub addressing: PortAddressing,           // §12.2
-    pub ic: Option<IcId>,                     // lux-ic chip (WS2811, SK6812-RGBW, APA102…); None for DMX
+    pub addressing: PortAddressing,           // §12.2 — the single addressing description (universe / start channel)
+    pub ic: Option<IcRef>,                    // lux-ic chip ("ws2811", "sk6812_rgbw", …), resolved in IcDb; None for DMX
     pub color_order: Option<ColorOrder>,      // override of IC default (RGB, GRB, …, RGBW orders)
     pub null_pixels_start: u16,
     pub null_pixels_end: u16,
     pub reverse: bool,                        // reverse the whole port's pixel sequence (after runs are concatenated)
-    pub grouping: u16,                        // ≥1: each logical node drives `grouping` physical pixels (controller repeats value)
-    pub brightness: Option<f32>,              // 0..1 per-port limit (04 pipeline)
-    pub gamma: Option<f32>,
-    pub max_current_ma: Option<f32>,          // per-port power limit input (04)
+    pub grouping: Grouping,                   // output_doc (04 §4.6): None | ControllerGroups(n) | ReplicateInStream(n)
+    pub output: PortOutput,                   // output_doc, fields owned by 04: brightness (linear 0..1), color: Option<ColorProfileRef>
+                                              // (calibration, look/encode curves, SafetyCaps), ic_override, max_current_a, zone, priority_class
     pub max_pixels: Option<u32>,              // from controller model; patch over → S0803
     pub runs: Vec<PortRun>,                   // ordered: daisy chain along the port
     pub smart_receiver: Option<SmartReceiverRef>, // differential receivers (Falcon/Kulp smart remotes; VERIFY naming)
 }
 
 pub enum PortAddressing {
-    Sequential,                                             // continues after previous port (universe-based controllers)
+    Sequential,                                             // continues after previous port (universe-based controllers);
+                                                            // on the first port: the protocol's first universe, channel 1
     Absolute { universe: u16, start_channel: u16 },        // 1-based channel in universe
     PortNative,                                             // DDP/pixel-port controllers: protocol addresses port directly (04)
 }
@@ -1285,6 +1302,22 @@ pub enum PortRun {
     Gap { nodes: u32 },                                                      // dark nodes on the wire between props
 }
 ```
+
+Removed from the earlier draft (ERRATA E3), with their replacements:
+
+| Former 03 field | Replacement |
+|---|---|
+| `Controller.protocol: ProtocolConfig` | `Controller.output.protocol: ProtocolSettings` (04) |
+| `Controller.rate_hz` | `ControllerOutput.timing: DeviceTiming::FreeRun { hz }` / `FrameLocked` (04) |
+| `Controller.universe_size` | `UniverseLayout` packing conventions inside the universe-based `ProtocolSettings` (04): `channels_per_universe`, 170 RGB / 128 RGBW pixels per universe, split, pad. `UniverseLayout` does **not** carry a start universe; that is `PortAddressing` |
+| `Transport::Udp.iface` | `ControllerOutput.interface: InterfaceSel` (04) |
+| `Port.brightness` | `PortOutput.brightness` (04), live at `/outputs/{controllerId}/ports/{portIndex}/brightness` |
+| `Port.gamma` | no per-port gamma: the look curve (`LookCurve`) and receiver curve (`EncodeCurve`) live in the port's `ColorProfile` (SC-04-1 look/encode split) |
+| `Port.max_current_ma` | `PortOutput.max_current_a` + `PowerModel` (04 §6) |
+| `ControllerOutput.enabled` | `Controller.enabled` (single flag) |
+| `PortOutput.ic`, `.color_order`, `.start`, `.null_pixels`, `.end_null_pixels`, `.grouping`, `.reverse` | the 03 `Port` fields above (`start` ≡ `PortAddressing`); 04 reads them from `Port`/`PatchPort` |
+
+Edits to safety-relevant embedded fields (`SafetyCaps` in colour profiles, power limits, brightness ceilings) require the `safety.config` permission, which is never grantable to agents (01 §15.2, SC-08-1).
 
 Rules:
 * A prop string may be patched at most once (`S0801` if twice; both patches are kept in the document but the second is reported and **not** output — first in controller order wins). Mirroring the same content to two places is done with a *copy* run: `PortRun::String` with `mirror: true` (explicit; allowed, no diagnostic).
@@ -1299,21 +1332,29 @@ Rules:
 | Universe-based pixel controllers | E1.31 / Art-Net receivers where each port has a start universe | `Absolute { universe, start_channel }` or `Sequential` |
 | DMX universes | Art-Net node / USB DMX | `PortKind::Dmx`, each port = one universe; runs are fixtures at absolute addresses |
 
+Where a universe starts is always `PortAddressing` (03). How many channels/pixels fit in a universe, whether pixels may split across universes and whether universes are padded to 512 are packing conventions in 04's `UniverseLayout` (170 RGB / 128 RGBW per universe by default, no split). 04 computes the universe/channel of every byte from both.
+
 ### 12.3 `PatchTable`
 
 ```rust
-/// Compiled patch: what 04 needs to build the OutputPlan. Pure topology; no protocol bytes.
+/// Compiled patch: what 04's `compile_output_plan` consumes (with `&ChannelTable`) to build the OutputPlan
+/// (ERRATA E4: replaces 04's former `PortPixelMap`/`FixtureChannelMaps`). Pure topology; no protocol bytes.
 pub struct PatchTable {
-    pub controllers: Box<[PatchController]>,
+    pub controllers: Box<[Arc<PatchController>]>,   // in controller_order (enabled only); unchanged entries shared by Arc across epochs
 }
-pub struct PatchController { pub id: ControllerId, pub ports: Box<[PatchPort]> }
+pub struct PatchController {
+    pub id: ControllerId,
+    pub version: PatchVersion,              // u64 hash of everything below; changes only when this controller's patch result changes
+                                            // (its runs, or PixelTable ranges of the emitters it carries) → 04 recompiles only that device
+    pub ports: Box<[PatchPort]>,
+}
 pub struct PatchPort {
-    pub index: u16,
+    pub index: u16,                         // physical port number (Port.index)
     pub kind: PortKind,
     pub addressing: PortAddressing,
     pub segments: Box<[PatchSegment]>,      // in wire order along the port, after `reverse` and nulls applied
     pub wire_nodes: u32,                    // total logical nodes incl. nulls/gaps (before grouping)
-    pub params: PortParams,                 // ic, color_order, grouping, brightness, gamma, max_current (copied)
+    pub params: PortParams,                 // copied from Port: ic, color_order, grouping, output: PortOutput (brightness, colour profile ref, power)
 }
 pub enum PatchSegment {
     Pixels { first: u32, len: u32, step: i8 /* +1/−1 */, emitter: u32 },   // PixelTable range
@@ -1322,6 +1363,8 @@ pub enum PatchSegment {
 }
 pub enum DmxSlot { Cell { pixel: u32, emitter: Emitter, byte: u8 /* 0 coarse, 1 fine */ }, Attr { entry: u32, byte: u8 }, Const(u8), Unused }
 ```
+
+04 maps each `PatchSegment` to its OutputPlan `Segment`s (04 §4.1, §4.8): `Pixels` → pixel range → byte range through the port's IC layout; `Dark` → zero bytes (never touched by dithering or minimum-level offsets, §6.3); `Dmx` → per-slot copies from encoded cell pixels and from `ChannelValues` (`Attr { entry }` indexes the `ChannelTable`). The `compile_output_plan` inputs from 03 are `&Stage` (for the embedded `ControllerOutput`/`PortOutput`, colour profiles and power model), `&PixelTable`, `&PatchTable` and `&ChannelTable`.
 
 ### 12.4 Patch compile algorithm
 
@@ -1345,15 +1388,16 @@ fn compile_patch(stage, table) -> (PatchTable, diags):
         if port.null_pixels_end > 0: segs.push(Dark(n))
         if port.reverse: reverse segs and flip each Pixels.step
         merge adjacent Pixels with contiguous ranges; merge adjacent Dark
-        check wire_nodes·grouping ≤ max_pixels else diag S0803 (truncate at limit; never overflow buffers)
+        check wire_nodes·group_factor(port.grouping) ≤ max_pixels else diag S0803 (truncate at limit; never overflow buffers)
         check DMX overlaps (two fixtures' footprints overlap in a universe) → S0805 (error, later one dropped)
+      version = hash(c.ports' segments, kinds, addressing, params)   // equal to previous → reuse prev Arc<PatchController>
 ```
 
 **Key live-safety rule:** a disabled/missing prop inside a daisy chain is replaced by `Dark` nodes of its length so that props *after* it on the same port keep their addresses. Disabling a prop never shifts other props' data.
 
 ### 12.5 Auto-patch helpers
 
-`StageCommand::AutoPatch { controller, emitters, policy }`: fills ports in order with the given emitters' strings, respecting `max_pixels` per port (`policy: FillPorts | OnePropPerPort | BalanceCurrent`). Produces ordinary `PortRun` edits (undoable). Universe-based controllers get `Sequential` addressing with `universe_size` (default 510 = 170 RGB pixels; 512 for RGBW = 128 pixels).
+`StageCommand::AutoPatch { controller, emitters, policy }`: fills ports in order with the given emitters' strings, respecting `max_pixels` per port (`policy: FillPorts | OnePropPerPort | BalanceCurrent`). Produces ordinary `PortRun` edits (undoable). Universe-based controllers get `Sequential` addressing; how many pixels fit per universe comes from the controller's `UniverseLayout` (04; default 170 RGB pixels = 510 channels, 128 RGBW pixels = 512 channels).
 
 ---
 
@@ -1456,7 +1500,7 @@ Compile: a `RasterMap` = `R32Uint` index texture of `size` with pixel index or `
 ### 13.6 SurfacePlan
 
 ```rust
-/// 01 §7.4 `surfaces: Arc<SurfacePlan>`. 03 builds; Render executes passes; 04 owns sinks.
+/// `CompiledStage.surfaces` (published as `CompiledShow.stage.surfaces`, 01 §7.4). 03 builds; Render executes passes; 04 owns sinks.
 pub struct SurfacePlan {
     pub surfaces: Box<[SurfaceRt]>,
 }
@@ -1572,7 +1616,7 @@ Sources: `xlights_rgbeffects.xml` (models, groups, submodels, layout), `xlights_
 
 **Colour/string type.** `StringType`: `RGB Nodes`, `RBG Nodes`, `GBR Nodes`, `GRB Nodes`, `BRG Nodes`, `BGR Nodes` → `ColorModel::Rgb` + port colour order hint (order belongs on the port, so the importer sets `Port.color_order` when consistent across the port; else per-port diagnostic); `RGBW Nodes` → Rgbw; `Single Color`/`Single Color Intensity` + colour → `Single`; `Strobes`, `3 Channel RGB`, `4 Channel RGBW` → fixtures/manual types (VERIFY list).
 
-**Start channels → patch.** `StartChannel` forms (VERIFY): absolute `"1234"`; `"#univ:chan"` and `"#ip:univ:chan"`; `"!Controller:chan"` (controller-relative); `"@Model:chan"` (relative to another model's start); `">Model:chan"` (after another model's end). The importer resolves all forms to absolute `(controller, channel)` using `xlights_networks.xml` universe sizes, then **infers port runs**: models on the same controller sorted by start channel; `ControllerConnection Port` (when present) is authoritative for the port; gaps between models become `PortRun::Gap`; overlaps become `S0801` diagnostics. Smart-receiver ports, null nodes (`nullNodes`/`StartNulls`/`EndNulls`), `reverse`, `groupCount`, `brightness`, `gamma`, `colorOrder` attributes on `ControllerConnection` map to `Port` fields (VERIFY attribute names).
+**Start channels → patch.** `StartChannel` forms (VERIFY): absolute `"1234"`; `"#univ:chan"` and `"#ip:univ:chan"`; `"!Controller:chan"` (controller-relative); `"@Model:chan"` (relative to another model's start); `">Model:chan"` (after another model's end). The importer resolves all forms to absolute `(controller, channel)` using `xlights_networks.xml` universe sizes, then **infers port runs**: models on the same controller sorted by start channel; `ControllerConnection Port` (when present) is authoritative for the port; gaps between models become `PortRun::Gap`; overlaps become `S0801` diagnostics. Smart-receiver ports, null nodes (`nullNodes`/`StartNulls`/`EndNulls`), `reverse`, `groupCount` and `colorOrder` attributes on `ControllerConnection` map to `Port` fields; `brightness` maps to `PortOutput.brightness`; `gamma` maps to the `LookCurve` of a generated per-port `ColorProfile` (there is no per-port gamma field; reported as `approximated`) (VERIFY attribute names).
 
 **Groups.** `modelGroup.models` (comma list; may reference submodels as `Model/SubModel`) → `Group` members; `layout` → `GroupBufferStyle` (`Minimal Grid`, `Horizontal Per Model`, `Vertical Per Model`, `Single Line`, `Overlay - Centered`, `Overlay - Scaled`, `Per Model Default`, `Per Model Per Preview`, `Default`, … VERIFY list). `GridSize` informs MinimalGrid cell size.
 
@@ -1588,17 +1632,17 @@ Sources: `xlights_rgbeffects.xml` (models, groups, submodels, layout), `xlights_
   </Controller>
 </Networks>
 ```
-(Historically `BaudRate` carried the universe number and `ComPort` the IP for E1.31 networks — VERIFY current semantics.) Mapping: `Protocol` `E131`→Sacn, `ArtNet`→ArtNet, `DDP`→Ddp, `KiNet`→Kinet, `ZCPP`→unsupported (report), serial (`DMX`, `Pixelnet`, `Renard`, `LOR`…) → Serial only for DMX/TPM2-like, else skipped with report. `Vendor`/`Model` → `ControllerModelRef` lookup in 04's database (unknown → generic).
+(Historically `BaudRate` carried the universe number and `ComPort` the IP for E1.31 networks — VERIFY current semantics.) Mapping (into `Controller.output.protocol: ProtocolSettings`; `MaxChannels` → `UniverseLayout.channels_per_universe`; per-universe start → `PortAddressing`): `Protocol` `E131`→Sacn, `ArtNet`→ArtNet, `DDP`→Ddp, `KiNet`→KinetV1/V2, `ZCPP`→unsupported (report), serial (`DMX`, `Pixelnet`, `Renard`, `LOR`…) → Serial only for DMX/TPM2-like, else skipped with report. `Vendor`/`Model` → `ControllerModelRef` lookup in 04's database (unknown → generic).
 
 **`.xmodel`:** root `<custommodel name=... parm1=W parm2=H CustomModel="...">` with optional `<subModel>` / faces / states (VERIFY). Imported as a CustomGrid prop (faces/states → report, not imported).
 
 ### 14.3 WLED
 
-Inputs: device JSON via HTTP (Control/IO side, not Worker: the fetch is done by the API layer's tokio runtime, then handed to the importer as bytes) or files.
+Inputs: device JSON via HTTP (API side, not Worker: the fetch is done by the API layer's tokio runtime, then handed to the importer as bytes) or files.
 
 | Source (VERIFY endpoints/fields against WLED 0.14/0.15 docs) | Content | Mapping |
 |---|---|---|
-| `GET /json/cfg` → `hw.led.ins[]` | outputs: `start`, `len`, `pin[]`, `order` (colour order code: 0 GRB, 1 RGB, 2 BRG, 3 RBG, 4 BGR, 5 GBR), `type` (LED type code: e.g. 22 WS281x, 30 SK6812 RGBW, … VERIFY table), `rev`, `skip` (skip first N LEDs) | one `Controller` (protocol `Ddp` default, or `WledUdp`/`Sacn` per option), one `Port` per bus output with IC from type code, `null_pixels_start = skip`, `reverse = rev` |
+| `GET /json/cfg` → `hw.led.ins[]` | outputs: `start`, `len`, `pin[]`, `order` (colour order code: 0 GRB, 1 RGB, 2 BRG, 3 RBG, 4 BGR, 5 GBR), `type` (LED type code: e.g. 22 WS281x, 30 SK6812 RGBW, … VERIFY table), `rev`, `skip` (skip first N LEDs) | one `Controller` (`output.protocol`: `ProtocolSettings::Ddp` default, or `WledUdp`/`Sacn` per option; built with 04's `SuggestedController` builder), one `Port` per bus output with IC from type code, `null_pixels_start = skip`, `reverse = rev` |
 | `GET /json/cfg` → `hw.led.matrix` | 2D panel config: `mpc` (panel count), `panels[]`: `b` (bottom start), `r` (right start), `v` (vertical), `s` (serpentine), `x`, `y`, `w`, `h` | one `Matrix` prop with `PanelTiling` (per-panel position from x,y) |
 | `GET /json/state` → `seg[]` | segments: `start`, `stop` (exclusive), `len`, `grp` (grouping), `spc` (spacing), `of` (offset), `rev`, `mi` (mirror); 2D: `startY`, `stopY`, `rY`, `mY`, `tp` (transpose) | default: one prop per segment (Line, or Matrix region for 2D) + group "WLED <name>"; alternatively one prop per bus output (option) |
 | `ledmap.json` (and `ledmap1..9.json`) | `{"map":[...], "width": W, "height": H, "n": name}` — `map[i]` = physical LED index for logical position i, `-1` = no LED (gap) (VERIFY width/height keys, version ≥ 0.14) | Custom grid: cell at logical `(i % W, i / W)` gets node `map[i]+1`; `-1` → empty cell |
@@ -1630,6 +1674,8 @@ pub struct ScanResult {
 pub struct ScanPoint { pub pos: Option<[f32; 3]>, pub confidence: f32 /* 0..1 */, pub views_seen: u16, pub reproj_err_px: f32 }
 ```
 
+**Pixel identity during a scan (ERRATA E13).** Scan and test patterns are generated on **Render** as a master-Frame override (04 `ScanMode`, exclusive, through a 'scan' `ColorProgram`), so each bit pattern addresses a **PixelTable index**. 08 converts detected indices back to `(emitter, wire node)` through `PixelTable.identity` of the epoch the scan ran on, which yields `ScanPoint`s indexed by wire node. Output never sees pixel identity; it only records `pattern_sent` timestamps.
+
 Import algorithm (`StageCommand::ApplyScan`):
 1. Register frame: `Camera` frames need a similarity transform to stage space — use ≥ 3 user-picked correspondences or, for an existing prop, Umeyama alignment of scan points to the prop's current positions (robust: RANSAC over 3-point samples, inlier threshold 5 cm).
 2. Points with `confidence < min_conf` (default 0.5) are treated as unknown.
@@ -1653,7 +1699,7 @@ Import algorithm (`StageCommand::ApplyScan`):
 
 | Exporter | Format | Content | M |
 |---|---|---|---|
-| `layout_json` | `luxgraph/layout@1` JSON | PixelTable dump: emitters (name, id, range), per-pixel pos + wire index, patch (controller/port → pixel ranges, universes) | **M0** (used by the virtual receiver to render PNGs in spatial layout) |
+| `layout_json` | `luxgraph/layout@1` JSON | PixelTable dump: emitters (name, id, range), per-pixel pos + wire index, patch (controller/port → pixel ranges, universes) | **M0** (used by the virtual receiver `tools/lux-recv` to render PNGs in spatial layout) |
 | `csv_points` | CSV | per pixel: emitter, wire index, x,y,z, strand, controller, port, universe, channel | M1 |
 | `wled_ledmap` | `ledmap.json` | for a matrix-like or custom-grid prop patched to a WLED: logical → physical map, width/height | M3 |
 | `wled_segments` | JSON state fragment | segments per prop on a WLED (for users who also run WLED effects standalone) | M3 |
@@ -1727,8 +1773,10 @@ Simple field edits (names, model parameters, port brightness, canvas filter, ble
 /stage/surfaces/{surfaceId}/{opacity|brightness|contrast|gamma}
 /stage/surfaces/{surfaceId}/slices/{sliceId}/opacity
 /stage/fixtures/{fixtureId}/attrs/{attribute}
-/outputs/{controllerId}/ports/{i}/brightness           (spine §7 `/outputs/{outputId}/...`; OutputId ≡ ControllerId — see SC-03-5)
+/outputs/{controllerId}/ports/{portIndex}/brightness   (spine §7; OutputId ≡ ControllerId; portIndex = physical port number `Port.index` — SC-03-5 as amended, ERRATA E4)
 ```
+
+The `/outputs/...` paths are registered by 04 (the parameters are fields of the embedded `ControllerOutput`/`PortOutput`); 03 guarantees the path keys (`ControllerId`, physical `Port.index`) are stable. There is no `/master/brightness`: the grand master is 05's `/master/intensity`.
 
 ### 16.2 Dirty classes per command
 
@@ -1762,7 +1810,7 @@ Dragging props/warp points sends `SetTransform`/`SetWarpPoints` with a `GroupRef
 ### 17.1 Products
 
 ```rust
-/// Everything 03 publishes per epoch (fields of CompiledShow, see SC-03-1).
+/// Everything 03 publishes per epoch, as the single field `CompiledShow.stage: Arc<CompiledStage>` (01 §7.4, SC-03-1, ERRATA E4).
 pub struct CompiledStage {
     pub rt: Arc<StageRt>,                     // PixelTable (+GPU), kNN, grid maps
     pub buffers: Arc<BufferTables>,
@@ -1818,7 +1866,10 @@ Each product is rebuilt only when its input hash changes; unchanged products are
 | PixelTable/canvas/buffer/patch/surface compile orchestration, GPU buffer creation & upload | Compiler | yes |
 | Reading PixelTable/Canvas/Buffer columns in kernels; surface warp/mask/blend/raster passes; ChannelTable evaluation | **Render** | **no** — all buffers, pipelines, bind groups preallocated per epoch |
 | PatchTable → packets | Output (04) | no |
-| WLED HTTP fetch for import, device discovery | API/IO (tokio) | yes |
+| WLED HTTP fetch for import | API (tokio runtime) | yes |
+| Device discovery (for `BindDiscovered`, importer suggestions) | Output sends probes (SC-04-5); IO receives replies on cloned handles | Output: no; IO: yes |
+
+**M0 placement.** M0 has no Compiler, Worker, IO or API threads (unified M0 scope). The whole stage compile (CPU PixelTable, selections, PatchTable) runs serially on **Control** as part of the synchronous full compile at load; Render reads the result; Output consumes the OutputPlan built from it. The Compiler/Worker placement above applies from M1.
 
 RT invariants specific to 03:
 * **R1:** No `HashMap` lookups on RT threads: all RT-visible tables are dense arrays indexed by `u32`/`u16` slots.
@@ -1898,19 +1949,22 @@ Diagnostics carry `DocPath` targets so Studio (07) and agents (08) can jump to t
 
 ## 19. Persistence (stage files)
 
-06 owns the file layout and migrations; 03 defines schema kinds and the split:
+06 §16.1 is the **single authority** for project files and schema tags (ERRATA E18); this section is 03's input to it (which stage data goes in which `stage/` file). Every file's first key is `"schema": "luxgraph/<kind>@<MAJOR.MINOR.PATCH>"` (06 F-1); the `stage/` kinds are versioned by 03 and migrated through 06's framework.
 
 ```
 show.lux/stage/
-  stage.json          # "schema": "luxgraph/stage@1"  settings, emitter_order, canvas_order, controller_order, assemblies, views
-  props.json          # "luxgraph/props@1"          array in emitter order (props only)
-  fixtures.json       # "luxgraph/fixtures@1"       fixtures + fixture type entries (types reference assets)
-  groups.json         # "luxgraph/groups@1"         groups, subprops, saved selections, tags
-  canvases.json       # "luxgraph/canvases@1"
-  surfaces.json       # "luxgraph/surfaces@1"
-  controllers.json    # "luxgraph/controllers@1"    controllers, ports, runs
-  scenery.json        # "luxgraph/scenery@1"
+  stage.json          # "luxgraph/stage@1.0.0"       settings, emitter_order, canvas_order, controller_order, assemblies, views
+  props.json          # "luxgraph/props@1.0.0"       array in emitter order (props only)
+  fixtures.json       # "luxgraph/fixtures@1.0.0"    fixtures + fixture type entries (types reference assets)
+  groups.json         # "luxgraph/groups@1.0.0"      groups, subprops, saved selections, tags
+  canvases.json       # "luxgraph/canvases@1.0.0"
+  surfaces.json       # "luxgraph/surfaces@1.0.0"
+  controllers.json    # "luxgraph/controllers@1.0.0" controllers, ports, runs, with embedded ControllerOutput/PortOutput (04 field schemas)
+  scenery.json        # "luxgraph/scenery@1.0.0"
+  power.json  color_profiles.json  ic_overrides.json   # 04 schemas (PowerModel, ColorProfiles, project IC-database entries)
 ```
+
+`stage.json` must be present in any project that has props: it carries `emitter_order` (PixelTable order) and `controller_order` (patch precedence). It is part of 06's M0 read-only loader subset (`stage/stage.json`, `stage/props.json`, `stage/controllers.json`), which checks only the SchemaTag major version (ERRATA E15).
 
 ### 19.1 Serialization rules
 
@@ -1985,7 +2039,7 @@ Content-addressed by sha256 (06 AssetStore).
 
 * **Importer corpus:** xLights (several versions), WLED cfg/state/ledmap from 0.13–0.15 devices, CSV variations (units comments, missing columns), GDTF and OFL fixtures. Snapshot the `ImportReport` and resulting stage JSON.
 * **Round trips:** stage → JSON → stage (D5); xLights import → export → import yields an equal stage (modulo approximations listed in the report); WLED ledmap export → import.
-* **End-to-end M0:** fixture project (2 matrices + 3 lines, Art-Net/sACN/DDP controllers) → engine → virtual receiver; receiver uses `layout_json` export to render a PNG; compare against a golden PNG of a known pattern (`debug.index_view`, 02).
+* **End-to-end M0:** demo directory project (2 matrices + 3 lines, Art-Net/sACN/DDP controllers, two content tracks) loaded read-only → `lux-engine run` → `tools/lux-recv`; the receiver decodes with `lux-output::decode` and uses the `layout_json` export to render a spatial PNG; compare against the two-track golden frame (patterns from `gen.test_pattern`/`gen.gradient`, 02 M0 catalogue).
 * **Live edit:** while rendering at 60 Hz with a stateful effect (sparkle), drag a prop (100 Hz SetTransform gesture for 5 s) → zero dropped frames, state not reset (per-pixel energy continuity check), allocation guard green.
 * **Topology edit under load:** add/remove props in a loop on a 500 k pixel stage → no frame > budget on Render; old show until swap.
 
@@ -2007,28 +2061,30 @@ The allocation guard (01 §19) wraps Render execution of surface passes and Chan
 
 ### M0 — First light (minimal, concrete)
 
+Matches the unified M0 scope in `ERRATA-review-1.md` ("Stage (03)" plus the loader, threads and test items that concern this spec). M0 is CPU-only and has no Compiler, Worker, IO or API threads: the stage compile runs on Control as part of the synchronous full compile (§17.4).
+
 | Item | In M0 | Not in M0 |
 |---|---|---|
 | Models | **Line** and **Matrix** (orientation, start corner, zigzag, strings × nodes × strands) | all others, panel tiling |
-| Prop fields | name, model, transform (translation + rotation + scale), tags, enabled, reverse, color_model Rgb/Rgbw | assemblies, hidden nodes, locks, preview style, buffer styles other than Default |
-| PixelTable | full compile (no fast path), SoA columns `pos`, `topo`, emitters, strands, bounds, wire layouts, `topo_version`; CPU only | GPU upload, geometry fast path, kNN, remap (M0 has no live edits: carry-over is "same show" only, 01 §24) |
-| Buffers | default buffer set 0 (Line: N×1, Matrix: native grid) → `GridXY/GridSize` | other styles, groups buffers |
-| Selections | `all`, `prop:`, `tag:` and `|`/`&`/`!` (enough for 02's `sel.by_tag` M0 and track scopes); `PixelSet::Ranges` only | regions, slices, saved selections, groups |
-| Canvases | none required by M0 nodes (Field nodes use `Pos`/`PosNorm`) | everything in §10 |
-| Controllers | Controller with Art-Net / sACN / DDP `ProtocolConfig` (fields from 04), UDP transport, ports with `Sequential`/`Absolute`/`PortNative` addressing, `null_pixels_start`, `reverse`, `runs` of `String` and `Gap`; `PatchTable` | grouping, brightness/gamma/current (04 M3), fixtures/DMX, auto-patch, discovery binding |
-| Commands | `AddProp`, `AddController`, `SetPorts`, `PatchRun`, plus generic `Set` — used by the JSON project loader and tests | everything else, undo inverses (M1) |
-| Persistence | `stage.json`, `props.json`, `controllers.json` v1 loading | other files |
-| Exporter | `layout_json` (for the virtual receiver PNG) | others |
-| Tests | matrix wiring unit tests + bijection proptest; PixelTable invariants proptest; patch unit tests; M0 end-to-end golden PNG | importer corpus, GPU goldens |
+| Prop fields | name, model, transform (translation + rotation + scale), tags, enabled, reverse, color_model Rgb/Rgbw | assemblies, hidden nodes, locks, preview style, buffer styles |
+| PixelTable | full CPU compile (no fast path): SoA columns `pos`, `topo`, emitters, strands, bounds, wire layouts, `topo_version` | GPU upload, geometry fast path, `GeometryVersion`-driven updates, kNN, grid maps, remap (M0 has no live stage edits; state install is the initial `ShowSwap` only) |
+| Buffers | **none** (no buffer sets, not even set 0; M0 nodes use `Pos`/`PosNorm`/strand topology, e.g. `topo.chase_strand`) | all of §9 (M1) |
+| Selections | `all`, `prop:`, `tag:` combined with `|`, `&`, `!`, resolved to `PixelSet::Ranges` (enough for 02's `comp.selection_mask` + `sel.by_tag`) | regions, slices, saved selections, groups, `PixelSet::Bitset` |
+| Canvases | none | everything in §10 |
+| Controllers & patch | `Controller` with UDP transport (static interface by IP via `ControllerOutput.interface`) and an embedded `ControllerOutput` whose `ProtocolSettings` is Art-Net, sACN or DDP (04's M0 subset: timing FreeRun/FrameLocked, Burst pacing); ports with `Sequential`/`Absolute`/`PortNative` addressing, `ic` (ws2811, ws2812b, sk6812_rgbw, generic_rgb8, generic_rgbw8), colour order, `null_pixels_start`, `reverse`, runs of `String` and `Gap`; embedded `PortOutput` with 04's M0 defaults; full `PatchTable` compile | grouping, `null_pixels_end`, per-port colour profiles/power limits (04), fixtures/DMX/`ChannelTable`, auto-patch, discovery binding, smart receivers |
+| Document / commands | none: the loader deserializes `stage/stage.json`, `stage/props.json` and `stage/controllers.json` directly into the imbl `Document` (06 M0 read-only loader, SchemaTag major check) | `StageCommand`s, undo inverses, save, migrations, assets (M1) |
+| Exporter | `layout_json` (consumed by `tools/lux-recv` for the spatial PNG) | others |
+| Tests | matrix wiring unit tests + bijection proptest; PixelTable invariants (P1–P5) proptest; patch unit tests; demo project load; contribution to the two-track golden frame end-to-end through `tools/lux-recv` (§20.4) | importer corpus, GPU goldens, live-edit tests |
 
 ### M1 — Studio
 
 * All 2D/3D parametric models (§5.3–§5.15), panel tiling, point cloud + CSV/JSON import, `csv_points` exporter, hidden nodes, assemblies, locks, scenery/views.
 * Full command set for props/groups/subprops/tags/selections/canvases with inverses and gesture coalescing.
+* `StageCommand` handlers with inverses for the M0 entities first (`AddProp`, `AddController`, `SetPorts`, `PatchRun`, generic `Set`), saving of the `stage/` files through 06; the stage compile moves to the Compiler thread with Worker fan-out.
 * Geometry fast path, `GeometryVersion`, PixelRemap, GPU upload (`StageGpu`), kNN, grid maps.
 * Full selection language and `PixelSet::Bitset`.
 * Canvases: PlanarOrtho, PlanarPerspective, Cylindrical, Spherical, PropNative; Auto bounds/resolution with hysteresis; footprints; filters Nearest/Bilinear/Mip/Area; WGSL emission.
-* Buffer styles (all per-emitter and group styles); `StageRequests` from 02.
+* Buffer styles: default buffer set 0 (Line: N×1, Matrix: native grid → `GridXY/GridSize`), all per-emitter and group styles; `StageRequests` from 02.
 * Mesh props (Vertices mode) and `CustomUv` from mesh UVs.
 
 ### M2 — Live
@@ -2041,7 +2097,7 @@ The allocation guard (01 §19) wraps Render execution of surface passes and Chan
 
 * Importers: xLights rgbeffects/networks/.xmodel, WLED cfg/state/ledmap (files + live fetch), GDTF and OFL; exporters: WLED ledmap/segments, wiring report, glTF stage.
 * Fixtures with colour cells in the PixelTable; ChannelTable with Constant/Param/DerivedFromCells; DMX ports and `PatchSegment::Dmx`.
-* Ports: grouping, brightness, gamma, current, max_pixels, smart receivers; auto-patch; discovery binding (with 04).
+* Ports: grouping, `null_pixels_end`, max_pixels, smart receivers; embedded `PortOutput` brightness, colour profiles and power fields as 04 brings them up; auto-patch; discovery binding (with 04).
 * Surfaces: displays/windows, NDI/Spout/Syphon sinks (04), slices, CornerPin/Mesh/Bezier warps, masks, edge blend, black level, PixelRaster (LED processors); CPU subset.
 * Mesh props SurfaceSampled/Lines modes; `CustomUv` per-pixel assets.
 
@@ -2073,16 +2129,17 @@ The allocation guard (01 §19) wraps Render execution of surface passes and Chan
 | `Stage` (Document part) and all entity types (`Prop`, `PropModel`, `Fixture`, `Group`, `SubProp`, `Assembly`, `Canvas`, `Surface`, `Controller`, `Port`, `PortRun`, `Scenery`, `View`) | lux-stage | 01 (Document), 06 (serialization), 07 (editor), 08 (agents) | `#[derive(DocNode, JsonSchema, specta::Type)]` |
 | `StageCommand` + `StageCommandHandler: CommandHandler` | lux-stage | 01 dispatch; 07/08 build envelopes | §16 |
 | `StageDirtyDetail` (Geometry/Topology/Membership + ids) | lux-stage | 01 dirty propagation | SC-03-7 |
-| `StageCompiler::compile(&Stage, &StageRequests, &mut StageCompileCache) -> CompiledStage` and `ensure(StageRequest)` | lux-stage | 01 (Compiler thread orchestration), 02 (on-demand canvases/buffers) | supersedes 01's `compile_pixel_table(&Stage) -> PixelTable` (same role, richer result) |
-| `PixelTable`, `TopologyVersion`, `GeometryVersion`, `EmitterRange`, `StrandRange`, `EmitterClass`, `WireLayout`, `PixelIdentity` | lux-stage | 02 (pixel attrs), 04 (patch→bytes, emitter classes for colour pipeline), 05 (track scope sizes), 01 (preview pixel streams), 07 (preview) | |
+| `StageCompiler::compile(&Stage, &StageRequests, &mut StageCompileCache) -> CompiledStage` and `ensure(StageRequest)` | lux-stage | 01 (Compiler thread orchestration from M1; Control in M0; published as `CompiledShow.stage`), 02 (on-demand canvases/buffers) | the only stage compile entry point (01 §25 names it; 01's former `compile_pixel_table(&Stage)` entry point is retired, ERRATA E4) |
+| `output_doc` types: `ControllerOutput`, `PortOutput`, `ProtocolSettings`, `UniverseLayout`, `ColorProfile`, `Calibration`, `LookCurve`, `EncodeCurve`, `PowerModel`, `Psu`, `InjectionZone`, `SafetyCaps` (+ `IcRef`, `IcOverride`, `Grouping`, `DeviceTiming`, `InterfaceSel`…) | lux-stage::output_doc (or `lux-output-doc`) | 04 (specifies fields, validates, compiles), lux-color, 06 (serialization), 07 (output editors) | hosted here to keep crate edges acyclic (ERRATA E3) |
+| `PixelTable`, `TopologyVersion`, `GeometryVersion`, `EmitterRange`, `StrandRange`, `EmitterClass`, `WireLayout`, `PixelIdentity` | lux-stage | 02 (pixel attrs), 04 (patch→bytes, emitter classes for colour pipeline, Render-side scan override by pixel index), 05 (track scope sizes), 01 (preview pixel streams), 07 (preview), 08 (scan index → identity) | |
 | `StageRt` (+ `StageGpu` bind group 1 layout §8.2), `GridMaps`, `KnnTable` | lux-stage | 02 (`FrameCtx.stage`, neighbour access) | |
-| `PixelRemap` | lux-stage | 02 (per-pixel state migration) | |
-| `TopoColumns` view = (`PixelTable.topo` + `BufferColumns`) ; `BufferKey`, `BufferStyle`, `BufferTables` | lux-stage | 02 (`GridXY/GridSize/PolarProp`) | |
+| `PixelRemap` (identity `(emitter, wire node)`, §8.5) | lux-stage | 01 `PixelRemapJob` / 02 (per-pixel state migration, executed on Render at swap) | keyed on `TopologyVersion` |
+| `TopoColumns` view = (`PixelTable.topo` + `BufferColumns`), §9.1 — no separate table ; `BufferKey`, `BufferStyle`, `BufferTables` | lux-stage | 02 (`GridXY/GridSize/PolarProp`, strand attributes) | versioned by `TopologyVersion` |
 | `SelectionExpr`, `SelectionKey`, `PixelSet`, `SelectionCache`, query parser/printer (`parse_selection(&str, &Stage) -> Result<SelectionExpr, ParseError>`) | lux-stage | 02 (`sel.*` nodes, domains), 05 (track scopes, masks), 07 (selection UI), 08 (MCP stage tools) | |
 | `GeometryView { bounds, centroid, emitters, normals_present }` | lux-stage | 02 (`Geometry` type, `GeoInfo`) | |
 | `CanvasTables`, `CanvasSlot`, `CanvasSlotData`, `CanvasProjection::emit_wgsl`, `ProjectionRt`, `ProjFilter`, footprint (`UvFootprint` f32 and `UvFootprint2` vec2) | lux-stage | 02 (projection, `TexAsField`, `FieldToTex`, Texels domain) | `UvFootprint2` is an additive attribute request to 02 |
-| `PatchTable`, `PatchSegment`, `DmxSlot`, `PortParams` | lux-stage | 04 (`compile_output_plan`) | |
-| `ChannelTable`, `ChannelEntry`, `AttrSource` | lux-stage | 04 (DMX packing), 01/Render (evaluation step), 05 (param slots for attrs) | |
+| `PatchTable` (per-controller `PatchVersion`), `PatchSegment`, `DmxSlot`, `PortParams` | lux-stage | 04 (`compile_output_plan` consumes `&PatchTable` + `&ChannelTable`) | replaces 04's former `PortPixelMap`/`FixtureChannelMaps` (ERRATA E4) |
+| `ChannelTable`, `ChannelEntry`, `AttrSource` | lux-stage | 04 (DMX packing), 01/Render (evaluation step; `SlotId`s from 01's `ParamTable`) | |
 | `SurfacePlan`, `SurfaceRt`, `SurfacePass`, `SinkHandleKey`, `SurfaceSink` config | lux-stage | Render (02/01 executes passes), 04 (sinks) | |
 | `ScanResult` import (`ApplyScan`) | lux-stage | 08 produces `ScanResult` | type defined here |
 | Importers (`Importer` trait, `ImportPlan`, `ImportReport`) and exporters (`layout_json`, …) | lux-stage-import | 01 (Import command jobs), 06 (xsq model mapping helper `ModelNameMap`), 07 (import UI), 08 (dry-run reports) | |
@@ -2092,11 +2149,11 @@ The allocation guard (01 §19) wraps Render execution of surface passes and Chan
 
 | From | Item | Used for |
 |---|---|---|
-| **01** | `Id<T>`, `IdGen`, `Document`, `IdMap`, `DocPath`, `ParamPath`, `Command`, `CommandHandler`, `ApplyCx`, `Applied`, `Change`, `DirtyClass`, `DirtySet`, `CompiledShow` fields, `SlotId`, `Diagnostic`, `AlignedBuf`, Worker pool & Compiler thread, `GroupRef` (gestures), show lock/roles | command handling, compile orchestration, RT publication |
+| **01** | `Id<T>`, `IdGen`, `Document`, `IdMap`, `DocPath`, `ParamPath`, `Command`, `CommandHandler`, `ApplyCx`, `Applied`, `Change`, `DirtyClass`, `DirtySet`, `CompiledShow.stage`, `ShowSwap`/`PixelRemapJob` (Render-side remap at swap), Graveyard, `ParamTable` → `SlotId`, `Diagnostic`, `AlignedBuf`, Worker pool & Compiler thread (M1+), `GroupRef` (gestures), show lock/roles, `safety.config` permission | command handling, compile orchestration, RT publication |
 | **02** | `StageRequests` (canvas, buffer-style and kNN requests from graph programs; dependency sets per program), `CanvasSlot` binding conventions (bind groups 1/2), `ProjFilter` usage in `conv.project`, `StateMigrate` for canvas resolution changes, `PixelAttr` list (§7.1) | on-demand compile, WGSL emission contract |
-| **04** | `ProtocolConfig` (data shape, specified by 04, defined in lux-stage or a shared `lux-proto-config` module — SC-03-6), `ControllerModelRef` + controller database (port counts, `max_pixels`), `IcId` / `IcDb` lookups (via lux-ic), `ColorOrder`, `SinkHandleKey` semantics, `DiscoveryBinding`/`DeviceEvent` identity (MAC/serial/mDNS), `compile_output_plan(&Stage, &PatchTable, &ChannelTable, &PixelTable, &IcDb)` signature, FrameOut slots for `ChannelValues` and surface textures, current estimates for wiring report | patch semantics, surfaces sinks, reports |
-| **05** | `TrackScope` uses `SelectionExpr`; parameter slots for live stage params (`/stage/...` paths) registered via the param registry; Frame surface routing (which tracks feed which composition) | selection consumers, live params |
-| **06** | `AssetStore` (content-addressed assets for point data, fixtures, meshes, masks), project file layout & migrations for `luxgraph/stage@1` etc., FSEQ export coordination (`fpp_channel_outputs`), `.xsq` import needs `ModelNameMap` from us | persistence |
+| **04** | Field specifications and validation (`validate_controller_output`) of the `output_doc` types (`ControllerOutput`, `PortOutput`, `ProtocolSettings`, `UniverseLayout`, colour/power types — defined in `lux-stage::output_doc`, ERRATA E3), `ControllerModelRef` + controller database (port counts, `max_pixels`), `IcRef` / `IcDb` lookups (via lux-ic), `ColorOrder`, `SuggestedController` builder (WLED/xLights import), `SinkHandleKey` semantics, `DiscoveryBinding`/`DeviceEvent` identity (MAC/serial/mDNS), `compile_output_plan(&Stage, &PixelTable, &PatchTable, &ChannelTable, &IcDb, …)` (ERRATA E4), `ScanMode`/`TestPattern` (Render-side override, E13), current estimates for wiring report | patch semantics, surfaces sinks, reports |
+| **05** | `TrackScope` uses `SelectionExpr`; Frame surface routing (which tracks feed which composition) | selection consumers |
+| **06** | `AssetStore` (sha256 content-addressed assets for point data, fixtures, meshes, masks), project file layout (06 §16.1, single authority for files and tags) & migrations for `luxgraph/stage@1.0.0` etc., M0 read-only loader subset including `stage/stage.json`, FSEQ export coordination (`fpp_channel_outputs`), `.xsq` import needs `ModelNameMap` from us | persistence |
 | **07** | Requirements: prop editor operations (gizmos → `SetTransform` gestures), canvas editor, warp editor (`SetWarpPoints`), patch view, import dialogs with dry-run report | command/query design |
 | **08** | `ScanResult` production; agent tool usage of `parse_selection`, `Import{dry_run}`, stage commands | camera mapping, AI stage authoring |
 
@@ -2104,15 +2161,19 @@ The allocation guard (01 §19) wraps Render execution of surface passes and Chan
 
 ## 23. Spine changes proposed
 
-| ID | Spine § | Change | Rationale |
-|---|---|---|---|
-| SC-03-1 | §5.3, (01 §7.4) | `PixelTable` holds geometry/topology only; per-canvas UVs live in **`CanvasTables`** (same index space), buffer-style grid coordinates in **`BufferTables`**. Add `patch: Arc<PatchTable>`, `channels: Arc<ChannelTable>` and `buffers: Arc<BufferTables>` (or one `stage: Arc<CompiledStage>`) to `CompiledShow`. | Spine lists `uv_canvas per canvas` and `channel_layout` inside PixelTable entries. Storing UVs inline would make every canvas edit a PixelTable change (and a GPU re-upload of all columns) and waste memory for canvases nobody uses. 01 already separates `canvases` from `pixel_table`; this makes it explicit. `channel_layout` is reduced to a per-pixel `EmitterClass` index; the wire layout (byte order, IC) is per port (04). |
-| SC-03-2 | §2.4, §5.3 | PixelTable order is **emitter order, then wire order**, never controller/port order; plus a two-level version (`TopologyVersion`, `GeometryVersion`). | Re-patching must not reset effect state; moving props must not recompile graphs. |
-| SC-03-3 | §3/§8 | Fix world coordinates: **right-handed, Y-up, metres, +Z toward audience**. | Spine is silent; every subsystem (02 Fields, 07 three.js, importers) needs one convention. |
-| SC-03-4 | §6 (Frame) | **(M6)** Add an optional **attribute plane** to `Frame`: per-fixture non-colour attributes (pan, tilt, zoom, gobo, strobe…) as `f32` values with per-attribute merge rule (HTP for intensity-like, LTP/crossfade for position-like), mixed by tracks like pixels. Until then, attributes are ControlState parameters (`/stage/fixtures/{id}/attrs/{attr}`). | Movers need track-level mixing/crossfading of attributes; RGBW pixel buffers cannot carry them. Deferring keeps M0–M5 Frame simple. |
-| SC-03-5 | §7 | Clarify `/outputs/{outputId}/…` where `OutputId ≡ ControllerId` for pixel/DMX outputs and `SurfaceId` for video outputs; port-level params at `/outputs/{controllerId}/ports/{i}/{param}`; stage live params at `/stage/...`. | Spine path list has `/outputs/{outputId}` but no definition of OutputId. |
-| SC-03-6 | §13 | Crate edges: `lux-stage → lux-ic` (IcId on ports) and `lux-output → lux-stage` (Stage controller documents, PatchTable, ChannelTable). `ProtocolConfig` (data-only) lives in `lux-stage::controller::protocol` with its fields specified by 04 (or in a tiny shared `lux-proto-config` crate under `core`). | 01 already defines `compile_output_plan(&Stage, …)` in 04, which implies output depends on stage; making it explicit avoids a cycle. |
-| SC-03-7 | (01 §7.2) | Extend `DirtySet` with `stage: StageDirtyDetail { geometry: SmallSet<EmitterId>, topology: bool, membership: bool }`. | Enables the geometry fast path (K6) without guessing from `DirtyClass::STAGE`. |
+All of 03's proposals were decided in `ERRATA-review-1.md` (Spine change verdicts). Accepted items are folded into the spine (`00-architecture.md`) and 01, and are no longer open proposals.
+
+| ID | Verdict | Status in this spec |
+|---|---|---|
+| SC-03-1 | ACCEPT | **Folded into spine.** `PixelTable` holds geometry/topology only; UVs in `CanvasTables`, grid coordinates in `BufferTables`, plus `PatchTable`, `ChannelTable`, `SurfacePlan`, bundled as `CompiledStage` and published as the single field `CompiledShow.stage: Arc<CompiledStage>` (01 §7.4, ERRATA E4). §8, §17.1. |
+| SC-03-2 | ACCEPT | **Folded into spine.** PixelTable order = emitter order, then wire order; `TopologyVersion`/`GeometryVersion`. §8.3–§8.4. |
+| SC-03-3 | ACCEPT | **Folded into spine.** World coordinates right-handed, Y-up, metres, +Z toward the audience. §3. |
+| SC-03-4 | ACCEPT (M6) | **Folded into spine.** Optional Frame attribute plane for fixture attributes in M6; until then attributes are slots at `/stage/fixtures/{id}/attrs/{attr}`. §11.4, §21 M6. |
+| SC-03-5 | ACCEPT with amendment | **Folded into spine.** `OutputId ≡ ControllerId` (pixel/DMX) or `SurfaceId` (video); ports addressed by **physical port number**: `/outputs/{controllerId}/ports/{portIndex}/{param}` (no `{portId}`); stage live params at `/stage/...`. §12.1, §16.1. |
+| SC-03-6 | **REJECT** | Rewritten per ERRATA E3: the data-only output document types (`ControllerOutput`, `PortOutput`, `ProtocolSettings`, `UniverseLayout`, `ColorProfile`, `Calibration`, `LookCurve`, `EncodeCurve`, `PowerModel`, `Psu`, `InjectionZone`, `SafetyCaps`) live in `lux-stage::output_doc` (or a tiny `lux-output-doc` crate depending only on lux-core and lux-ic), with field specs owned by 04. Edges: `lux-stage → output_doc`; `lux-output`/`lux-color → lux-stage`; never the reverse. One name, `ProtocolSettings` (no `ProtocolConfig`). Duplicated controller/port fields merged (§12.1 table). Spine §13 updated accordingly. |
+| SC-03-7 | ACCEPT | **Folded into spine** (01 §7.2). `DirtySet.stage: StageDirtyDetail { geometry: SmallSet<EmitterId>, topology: bool, membership: bool }`. §16.2. |
+
+No new spine changes are proposed by this revision.
 
 ---
 
@@ -2134,3 +2195,7 @@ The allocation guard (01 §19) wraps Render execution of surface passes and Chan
 | Q12 | Selection globs: dynamic vs frozen at creation | dynamic (re-match each compile) vs resolve to IDs | **Dynamic** for `NameGlob`/`Tag` (users expect "all arches" to include new arches); explicit `prop:` with an exact name resolves to an ID. Studio displays the live match count. |
 | Q13 | Pixel identity when a parametric model's node count changes | identity by wire index (current) vs by spatial proximity | **Wire index** (simple, deterministic). Spatial re-identification is a later optional "smart remap" for point-cloud rescans (M5). |
 | Q14 | `allow_topology_in_show` default for desktop | true vs false | **true** on desktop (users fix props during rehearsals), **false** for `--serve` installs with show lock. |
+
+---
+
+Reconciled with ERRATA-review-1 (E-items: E2, E3, E4, E7, E8, E13, E14, E15, E18, E21, E22; spine-change verdicts SC-03-1 to SC-03-7, SC-04-5, SC-08-1/5).

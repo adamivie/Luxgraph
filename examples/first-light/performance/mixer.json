@@ -1,0 +1,21 @@
+{
+  "schema": "luxgraph/mixer@1.0.0",
+  "tracks": {
+    "01JFG000000000000000TR0001": {
+      "id": "01JFG000000000000000TR0001",
+      "name": "Rainbow chase",
+      "color": [255, 140, 0],
+      "mixer": { "opacity": 1.0, "intensity": 1.0, "blend": "Add" },
+      "fixed_clip": { "clip": "01JFG000000000000000CP0001", "graph": "01JFG000000000000000GR0001" }
+    },
+    "01JFG000000000000000TR0002": {
+      "id": "01JFG000000000000000TR0002",
+      "name": "Matrix sparkle",
+      "color": [80, 160, 255],
+      "mixer": { "opacity": 0.9, "intensity": 1.0, "blend": "Screen" },
+      "fixed_clip": { "clip": "01JFG000000000000000CP0002", "graph": "01JFG000000000000000GR0002" }
+    }
+  },
+  "track_order": ["01JFG000000000000000TR0001", "01JFG000000000000000TR0002"],
+  "master": { "intensity": 1.0 }
+}

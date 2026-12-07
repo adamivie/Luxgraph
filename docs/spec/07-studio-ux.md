@@ -1,6 +1,6 @@
 # 07 — Studio UI/UX
 
-> **Status:** v0.1 draft. **Depends on:** `00-architecture.md` (spine), `01-engine-runtime-api.md` (protocol, gestures, undo, streams), `02-node-graph.md` (descriptors, diagnostics, preview taps), `03-stage-mapping.md` (stage model, commands, PixelTable), `04-output-protocols.md` (device health, discovery, identify), `05-mixer-performance.md` (mixer, session, decks, modulation, mapping, cues), `06-arrangement-persistence.md` (timeline, automation, recording).
+> **Status:** v0.2 draft, reconciled with `ERRATA-review-1.md` (normative; it overrides this file wherever they conflict). **Milestones:** the Studio has **no M0 content** (unified M0 scope, ERRATA E15); it starts in M1. **Depends on:** `00-architecture.md` (spine), `01-engine-runtime-api.md` (protocol, gestures, undo, streams), `02-node-graph.md` (descriptors, diagnostics, preview taps), `03-stage-mapping.md` (stage model, commands, PixelTable), `04-output-protocols.md` (device health, discovery, identify), `05-mixer-performance.md` (mixer, session, decks, modulation, mapping, cues), `06-arrangement-persistence.md` (timeline, automation, recording).
 > **Owns:** `apps/studio` (Tauri 2 shell + React/TS front end), the remote/tablet web build, the design system (`apps/studio/src/design/`), and the opaque `ui` blobs in the Document (`Graph.ui`, `Track.ui`, `CueList.ui` …).
 >
 > The Studio is **a client** (spine principle 1). It holds no authoritative state, has no private channel to the engine (01 G3), and must stay usable over a LAN from a tablet. Every feature in this document is expressed as protocol calls defined in 01 (plus the small, explicitly listed additions in §25.3).
@@ -15,7 +15,7 @@
 4. State sync architecture (mirror, pending overlay, live bus, latency hiding)
 5. Preview streams: transport, decoding, GPU upload
 6. Workspace modes and overall layout
-7. Design system implementation (tokens, glass, glow, widgets)
+7. Visual design system (spine §16 hard requirement: tokens, elevation, glass, physical controls, glow, bloom, low-FX, acceptance tests)
 8. Node editor (React Flow)
 9. Stage editor (2D/3D)
 10. 3D preview and output-faithful preview
@@ -34,7 +34,7 @@
 23. Performance budgets and enforcement
 24. Live-show edge cases and failure modes
 25. Interfaces with other subsystems
-26. Spine changes proposed
+26. Spine changes (status: folded into spine)
 27. Testing strategy
 28. Milestone breakdown
 29. Open questions
@@ -98,7 +98,8 @@
    lux-engine (sidecar, detached process group; 01 §2.1)  ◄── also reachable from browsers/tablets
 ```
 
-* **Each window is an independent client.** A detached 3D preview on a second monitor has its own WebSocket and subscriptions. If the main window hangs, the preview window keeps rendering (and vice versa). Presence (01 §14.3) groups windows of one Studio instance by `client.instance`.
+* **Each window is an independent client.** A detached 3D preview on a second monitor has its own WebSocket and subscriptions. If the main window hangs, the preview window keeps rendering (and vice versa). Presence (01 §14.3) groups windows of one Studio instance by `client.instance`. (SC-07-6, folded into spine §3.)
+* **Client kind.** Each window identifies itself in `session.hello` with 01's `ClientKind` (01 §6.5, the single definition, ERRATA E11): `Studio` for the desktop app windows, `StudioWeb` for the browser/tablet editor build, `StudioShow` for the route-split operator/show build (serde names `studio`, `studio-web`, `studio-show`). 07 does not declare its own kind list. Live ops from all three carry `SourceTag::Ui` (01 §5.3), stamped by the engine from `ClientKind`; the Studio never sets a `SourceTag` itself.
 * The shell **never** talks to the engine except to (a) read the runtime discovery file (01 §2.3) and hand the URL + local owner token to webviews, (b) spawn/monitor the sidecar, (c) ask `GET /api/v1/health` for liveness. All app behaviour goes through the front end and the public protocol (01 G3).
 
 ### 2.2 Sidecar manager (Rust, `apps/studio/src-tauri/src/sidecar.rs`)
@@ -148,7 +149,7 @@ Rules:
 
 ### 2.3 Web build (remote/tablet)
 
-* Same front end compiled with `PLATFORM=web`. Served by the engine at `/` (01 §11, `web_ui = true`).
+* Same front end compiled with `PLATFORM=web`. Served by the engine at `/` (01 §11, `web_ui = true`). Requires `lux-api` (the WebSocket API), which first exists in M1 (01 SC-10: no network API in M0).
 * `platform/web` replaces Tauri APIs: file dialogs → `<input type=file>` + HTTP upload (`POST /api/v1/assets`), native menus → in-app menu, multi-window → browser tabs, sidecar → none.
 * Auth: a stored device token (from pairing, 01 §15.3) in IndexedDB (encrypted with a non-extractable WebCrypto key; this protects against casual exfiltration, not against a compromised browser profile — documented). If none: pairing screen asks for the 6-digit code.
 * Route-level code splitting: `/show` and `/perform` load ≤ 400 KB gzipped JS (no React Flow, no timeline, no stage editor) so a tablet on weak Wi-Fi starts in < 3 s.
@@ -196,8 +197,9 @@ apps/studio/
     design/
       tokens.ts                  #   THE ONLY source of colours/elevation/glow/radius/blur/motion (spine §16)
       tokens.css.ts              #   tokens → CSS custom properties (vanilla-extract)
-      glass/                     #   GlassPanel, GlassPopover, noise texture, inner-highlight
-      glow/                      #   GlowChip, glow intensity driver (§7.4)
+      recipes.css.ts             #   elevation / bevel / well / glow / press recipes built only from tokens (§7.2–§7.4)
+      glass/                     #   GlassPanel, GlassPopover, noise texture, inner-highlight, pre-blurred viewport backdrop
+      glow/                      #   GlowChip, GlowDriver (engine data → glow, §7.4)
       widgets/                   #   Knob, Fader, Pad, ClipSlot, Meter, ValueField, ColorChip, Toggle, HoldButton …
       DesignSystemPage.tsx       #   living design-system page (route /design)
     client/
@@ -447,6 +449,7 @@ gesture.preempted{path, by}: stop sending for path; local override dropped; widg
 * **Send rate:** at most one `live.set` notification per animation frame per window (all moved paths in `items`), i.e. ≤ 60/s ≪ `limits.rate.live_per_s` (default 2000).
 * **Multi-touch:** each pointer id owns its own gesture; two faders moved with two fingers send one `live.set{items:[a,b]}` per frame.
 * **Wheel / keyboard nudges** (no pointerdown): treated as an implicit gesture with an 800 ms idle timeout before `gesture.end{commit:true}` (edit mode), so 10 wheel ticks make one undo entry (01 §6.6 coalescing also helps).
+* **Where the values land (engine side, for orientation only):** `live.set` becomes `ControlEvent::SetSlot` into `RtState.slots` (01 §5.3, the only live-value store, ERRATA E6); a committed edit-mode gesture is a `Set` command whose value reaches Render as `ControlEvent::SetDocValue` → `SlotState.doc_value` (ERRATA E5). The Studio addresses everything by `ParamPath`; it never sees `SlotId`-level plumbing beyond the `ctl.slots` index map used by the LiveBus.
 * **Automated params in edit mode:** the UI does nothing special; 06 SA-7 writes a breakpoint on commit. The widget shows the automation glyph and, after commit, the new point flashes in the timeline if visible.
 
 ### 4.8 Clock model and latency hiding
@@ -462,7 +465,8 @@ export class EngineClock {                 // client/clock.ts
 }
 
 export class TransportModel {
-  // last authoritative snapshot (live.state transport, requires at_ns — §25.3 R5)
+  // last authoritative snapshot: live.state.transport, i.e. 06's TransportSnapshot (06 §7.2, the single
+  // transport owner, ERRATA E1) plus `at_ns` and f64 `beat` (§25.3 R5, accepted in 01 §10.4)
   beat = 0; bpm = 120; playing = false; atNs = 0; timeSig = { num: 4, den: 4 };
   beatNow(clock: EngineClock): number {
     if (!this.playing) return this.beat;
@@ -476,7 +480,8 @@ export class TransportModel {
 
 * Ping every 2 s (`sys.ping`), RTT shown in the status bar; `rtt > 100 ms` shows an amber "high latency" chip.
 * **Blink phase-locking:** a queued clip blinks at its quantization grid using `beatNow()`, so blinking in the Studio, on a tablet and on the controller LEDs (05 §13.7, which uses readback beat) agree within one display frame on LAN.
-* **Countdown:** pending launch "in 3 beats" text uses `pending.at_beat − beatNow()` (05 §9.3).
+* **Countdown:** pending launch "in 3 beats" text uses `pending.at_beat − beatNow()` (05 §9.3, which computes launch beats from 06's `snapshot.beat_at()` and `snapshot.time_sig`).
+* **Transport controls** send 06's `TransportOp` (06 §7.3; 01 §5.4 references it) through `transport.*`; tap, nudge, Link and MIDI-clock input semantics are 05's (05 §8), the tempo source shown in the top bar is 06's `TransportSource` {Internal, AudioFollow, AudioRef, Link, MidiClock, Timecode(kind)}. The stop button's behaviour follows the single stop-semantics table in 06 §7.4 (session clips keep running unless `stop_stops_clips`; arrangement tracks per `arrangement_stop`), and the Studio shows the resulting state from the snapshot rather than predicting it.
 
 ### 4.9 Persistence of UI state
 
@@ -490,6 +495,8 @@ export class TransportModel {
 | Viewport of graphs, timeline scroll | prefs | Per user |
 
 `ui` blobs are written via `Set` commands with `undo: Record` when the user edits them (comments, frames); viewport-like data never goes into the Document.
+
+**Project `.user/` directory (ERRATA E18, SC-06-5 amendment).** 06 §16.1 lists `.user/` as optional, unversioned and non-Document. The Studio decides **not to use it**: per-user presentation state stays client-local in prefs (SC-07-2, folded into spine §2), so opening the same project from two machines or two users never produces conflicting files, zips stay deterministic and git status stays clean. The Studio never reads or writes `.user/`; if a future feature needs project-portable personal state, it is exported explicitly ("Export my layout…") rather than written there silently.
 
 ---
 
@@ -681,113 +688,326 @@ export interface UiAction {
 
 ---
 
-## 7. Design system implementation
+## 7. Visual design system (spine §16, hard requirement)
 
-### 7.1 Tokens (`src/design/tokens.ts`)
+Spine §16 makes the look an **acceptance criterion**: a UI milestone is not done until it meets this section. Everything visual is defined once in `apps/studio/src/design/tokens.ts`, turned into CSS custom properties and recipes by vanilla-extract (`tokens.css.ts`, `recipes.css.ts`), shown on the living design-system page (§7.7) and gated by the Playwright visual-regression suite (§7.11). The first milestone with Studio code, and so with these gates, is **M1** (ERRATA E15).
 
-The only place colours, elevations, glows, radii, blur, motion and typography are defined (spine §16). A lint rule (`no-raw-color`) fails CI on hex/rgb/hsl literals elsewhere.
+### 7.0 Compliance map (spine §16 → this spec → test)
+
+| Spine §16 requirement | Where it is specified | Verified by |
+|---|---|---|
+| Dark only by default; near-black base `#07080B`–`#0E1016` | §7.1 `color.base`, §22.3 | VD-1, lint `no-raw-color` |
+| Black-glass panels: translucent fill, backdrop blur, 1 px inner top highlight, faint outer shadow, noise/grain | §7.2 glass panel recipe | VD-2, VD-7 |
+| ≥ 3 elevation levels (canvas → panel → floating) via blur, shadow, border luminance, hover parallax | §7.1 `elevation` (5 levels: well, canvas, panel, raised, floating, plus the safety layer) | VD-2 (elevation ladder metrics) |
+| Physical 3D controls: bevelled glass, specular top highlight, inset wells, press states that sink | §7.3 recipes (clip pad, knob, fader, button) | VD-3 (state matrix + geometry asserts) |
+| Glowing accent colour chips; intensity tracks live state; glow driven by real engine data | §7.1 `glow`, §7.3 colour chip, §7.4 GlowDriver | VD-4 (data-driven glow, freeze test) |
+| Light as content: bloom in stage preview, node thumbnails, clip thumbnails | §7.10, §10.2 | VD-5 |
+| Compact sans + monospace; dense Build modes; large Show targets | §7.1 `type`, `touch` | VD-1, show audit §19.6 |
+| Motion 120–200 ms, eased, never on the real-time path, reduced motion honoured | §7.1 `motion`, §7.5 | VD-8 |
+| GPU-composited, 60 fps on a mid-range laptop; low-FX keeps the same look | §7.2 blur budget, §7.6, §23 | VD-6, §23.2 perf scenarios |
+| Tokens in `apps/studio/src/design/tokens.ts`; living design-system page; no ad-hoc colours | §7.1, §7.7 | lint, VD-1 |
+| WCAG AA on glass; state never by colour/glow alone | §7.8, §22.1, §27.5 | VD-10, axe-core |
+| (SC-07-5, folded) pre-blurred viewport copy for glass over 3D; automatic low-FX | §7.2, §7.6 | VD-7, VD-6 |
+
+### 7.1 Tokens (`apps/studio/src/design/tokens.ts`)
+
+The only place colours, elevations, glows, radii, blur, motion and typography are defined (spine §16). A lint rule (`no-raw-color`) fails CI on hex/rgb/hsl/oklch literals anywhere else; a second rule (`no-raw-shadow`) fails on `box-shadow`/`filter`/`backdrop-filter` literals outside `recipes.css.ts`. Values below are normative starting points; changing one is a design-review change and updates the screenshot goldens in the same PR.
 
 ```ts
 export const tokens = {
   color: {
-    base:      { 0: '#07080B', 1: '#0A0C10', 2: '#0E1016' },              // canvas levels
-    glass:     { fill: 'rgba(18,20,28,0.62)', fillStrong: 'rgba(22,25,34,0.78)', lowFx: '#14161E' },
+    base:      { 0: '#07080B', 1: '#0A0C10', 2: '#0E1016' },              // canvas levels (app bg, main view, docks)
+    well:      { fill: '#040507', edgeShade: 'rgba(0,0,0,0.70)', edgeLight: 'rgba(255,255,255,0.05)' }, // inset wells
+    glass: {
+      fill:         'rgba(18,20,28,0.62)',   // panel (elevation 1)
+      fillRaised:   'rgba(30,33,44,0.72)',   // cards/controls on a panel (elevation 2; no own backdrop blur)
+      fillFloating: 'rgba(16,18,25,0.74)',   // popovers, menus, sheets, modals (elevation 3)
+      fillStrong:   'rgba(22,25,34,0.86)',   // under text blocks / nested panels (no own blur)
+      lowFx:         '#14161E',              // low-FX solid equivalents (same perceived luminance, ΔE ≤ 6)
+      lowFxRaised:   '#1C1F29',
+      lowFxFloating: '#171A22',
+    },
     border:    { faint: 'rgba(255,255,255,0.06)', normal: 'rgba(255,255,255,0.10)', hi: 'rgba(255,255,255,0.18)' },
-    highlight: { top: 'rgba(255,255,255,0.09)' },                         // 1px inner top edge
+    highlight: {
+      top:       'rgba(255,255,255,0.09)',   // 1 px inner top edge on panels
+      topRaised: 'rgba(255,255,255,0.14)',   // 1 px inner top edge on raised controls
+      specular:  'rgba(255,255,255,0.24)',   // specular hotspot on caps/pads (idle)
+      specularHover: 'rgba(255,255,255,0.32)',
+      specularPressed: 'rgba(255,255,255,0.12)',
+      bevelShade: 'rgba(0,0,0,0.38)',        // bottom bevel edge
+    },
+    cap:       { top: '#3A3F4E', mid: '#22252F', bottom: '#12141A' },     // knob/fader cap body gradient stops
     text:      { primary: '#E8EAF0', secondary: '#A3A8B8', muted: '#6E7486', onAccent: '#0A0C10' },
+    accent:    { ui: '#5CB8FF', focus: '#7CC4FF' },                       // UI chrome accent (fixed) and focus ring
     state: {                                                              // semantic; each has an icon+shape too (§22.1)
       ok: '#3DDC97', warn: '#FFB547', error: '#FF5D6C', info: '#5CB8FF',
       live: '#FF8A3D', armed: '#FF3B5C', queued: '#7CF3FF', recording: '#FF2E4D', ghost: '#B48CFF',
+    },
+    stateCvd: {                                                           // "CVD-safe palette" swap (§22.1)
+      ok: '#4DA3FF', warn: '#FFB000', error: '#FF6A00', info: '#9AC8FF',
+      live: '#FFB000', armed: '#FF6A00', queued: '#7CF3FF', recording: '#FF6A00', ghost: '#C9B3FF',
     },
     port: {                                                               // §8.3, paired with shapes
       Frame: '#FFC94D', Texture: '#4DD6FF', Field: '#B48CFF', PixelSignal: '#FF7AD9',
       Scalar: '#9BE37A', Int: '#7FCB6A', Bool: '#5FB35A', Vec: '#4DE0C2', Color: '#FFFFFF',
       Trigger: '#FF6B4D', AudioFeatures: '#D4FF4D', Selection: '#6FA8FF', Geometry: '#8C96B0',
     },
+    content: [                                                            // 24 luminous swatches offered for tracks/clips/props
+      '#FF3B5C', '#FF6B4D', '#FF8A3D', '#FFB547', '#FFD84D', '#E6F55A', '#B5F04D', '#7CE36A',
+      '#3DDC97', '#2EE6C5', '#2ED8F0', '#4DB8FF', '#5C8CFF', '#7A6BFF', '#9B5CFF', '#C05CFF',
+      '#E85CF0', '#FF5CC8', '#FF5C96', '#FF8FA8', '#FFC2A0', '#E8EAF0', '#A3A8B8', '#8C96B0',
+    ],
     safety: { blackout: '#000000', blackoutRing: '#FF3B5C', panic: '#FF2E4D' },
   },
-  elevation: {                    // canvas → panel → floating; plus safety layer
-    canvas:   { blur: 0,  shadow: 'none', border: 'faint' },
-    panel:    { blur: 18, shadow: '0 8px 24px rgba(0,0,0,0.45)', border: 'normal' },
-    floating: { blur: 28, shadow: '0 18px 48px rgba(0,0,0,0.6)', border: 'hi' },
-    safety:   { z: 10_000 },
+  elevation: {                    // ≥ 3 visible levels required; we use 5 + safety
+    well:     { level: -1, blur: 0,  fill: 'well.fill',          border: 'none',   z: 0 },
+    canvas:   { level: 0,  blur: 0,  fill: 'base.*',             border: 'faint',  z: 0 },
+    panel:    { level: 1,  blur: 18, fill: 'glass.fill',         border: 'normal', z: 100 },
+    raised:   { level: 2,  blur: 0,  fill: 'glass.fillRaised',   border: 'normal', z: 200 },  // inherits parent blur
+    floating: { level: 3,  blur: 28, fill: 'glass.fillFloating', border: 'hi',     z: 1000 },
+    safety:   { z: 10_000 },          // top bar safety cluster: never covered by popovers or modals
   },
-  glow: { off: 0, idle: 0.15, active: 0.55, playing: 0.85, alert: 1.0, radiusPx: { sm: 6, md: 12, lg: 22 } },
-  radius: { xs: 3, sm: 5, md: 8, lg: 12, pad: 10, pill: 999 },
-  blur:   { panel: 18, popover: 28, lowFx: 0 },
-  motion: { fast: 120, base: 160, slow: 200, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' },   // spine: 120–200 ms
+  shadow: {                       // recipes consume these; never written inline
+    wellInset:   'inset 0 2px 4px rgba(0,0,0,0.70), inset 0 -1px 0 rgba(255,255,255,0.05)',
+    panel:       '0 8px 24px rgba(0,0,0,0.45), 0 1px 2px rgba(0,0,0,0.50)',
+    raised:      '0 4px 12px rgba(0,0,0,0.50), 0 1px 0 rgba(0,0,0,0.60)',
+    raisedHover: '0 6px 16px rgba(0,0,0,0.55), 0 1px 0 rgba(0,0,0,0.60)',
+    pressed:     '0 1px 2px rgba(0,0,0,0.60)',
+    pressedInset:'inset 0 2px 3px rgba(0,0,0,0.50)',
+    floating:    '0 18px 48px rgba(0,0,0,0.60), 0 2px 6px rgba(0,0,0,0.50)',
+    capDrop:     '0 2px 4px rgba(0,0,0,0.60)',
+  },
+  glow: {
+    level:    { off: 0, idle: 0.15, active: 0.55, playing: 0.85, alert: 1.0 },
+    radiusPx: { sm: 6, md: 12, lg: 22 },
+    layerAlpha: { sm: 0.90, md: 0.55, lg: 0.25 },   // per-layer alpha multiplied by intensity g (§7.4 recipe)
+    coreLift: 0.15,                                  // chip core mixes toward white by coreLift × g
+    minCoreL: 0.28,                                  // OKLCh L floor for chip cores so dark content stays visible
+    pulse: {
+      armed:     { shape: 'sine',   hz: 1.0, min: 0.55, max: 1.0 },
+      queued:    { shape: 'square', grid: 'quantize', duty: 0.5, min: 0.20, max: 0.90 },  // phase-locked to beatNow()
+      bta:       { shape: 'sine',   periodMs: 1200, min: 0.20, max: 0.80 },
+      recording: { shape: 'sine',   hz: 0.5, min: 0.60, max: 1.0 },
+      activity:  { holdMs: 300, decayMs: 160 },     // port/wire activity flash
+    },
+  },
+  radius: { xs: 3, sm: 5, md: 8, lg: 12, xl: 16, pad: 10, pill: 999 },   // panels lg, floating xl, pads `pad`
+  blur:   { panel: 18, popover: 28, viewportCopyScale: 0.25, lowFx: 0, saturate: { panel: 1.4, popover: 1.6 } },
+  bevel:  {                                                               // gradient overlays for physical controls
+    convex:  'linear-gradient(180deg, rgba(255,255,255,0.10) 0%, rgba(255,255,255,0.02) 40%, rgba(0,0,0,0.22) 100%)',
+    concave: 'linear-gradient(180deg, rgba(0,0,0,0.25) 0%, rgba(0,0,0,0.05) 50%, rgba(255,255,255,0.04) 100%)',
+    capRadial: 'radial-gradient(circle at 35% 30%, #3A3F4E 0%, #22252F 55%, #12141A 100%)',
+  },
+  press:  { sinkPx: { pad: 2, button: 1, knob: 1, fader: 1 }, liftPx: 1, tiltMaxDeg: 2, perspectivePx: 600 },
+  motion: {
+    duration: { press: 120, fast: 120, base: 160, slow: 200 },            // spine: 120–200 ms
+    easing: {
+      standard: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
+      enter:    'cubic-bezier(0.0, 0.0, 0.2, 1)',
+      exit:     'cubic-bezier(0.4, 0.0, 1, 1)',
+      press:    'cubic-bezier(0.3, 0.0, 0.2, 1)',                         // sink: fast start, soft landing
+      release:  'cubic-bezier(0.34, 1.30, 0.64, 1)',                      // spring-back with ≤ 1 px overshoot
+    },
+    glowDataDriven: 'none',     // glow follows engine data per frame; it is never tweened by CSS
+  },
   type: {
-    ui:   { family: '"Inter var", system-ui, sans-serif', size: { xs: 11, sm: 12, md: 13, lg: 15, xl: 20 } },
-    mono: { family: '"JetBrains Mono", ui-monospace, monospace', size: { sm: 11, md: 12 } },
+    ui:   { family: '"Inter var", system-ui, sans-serif', size: { xs: 11, sm: 12, md: 13, lg: 15, xl: 20 }, weight: { normal: 450, strong: 600 } },
+    mono: { family: '"JetBrains Mono", ui-monospace, monospace', size: { sm: 11, md: 12 }, features: '"tnum" 1, "zero" 1' },
     show: { size: { md: 18, lg: 24, xl: 36 } },                           // Show mode
   },
-  touch: { minTarget: 44, showTarget: 64 },                               // px (CSS)
-  noise:  { opacity: 0.035, size: 128 },                                  // grain to avoid banding
+  focus:  { ringPx: 2, offsetPx: 2, color: 'accent.focus' },
+  touch:  { minTarget: 44, showTarget: 64, buildTarget: 24 },             // px (CSS)
+  noise:  { opacity: 0.035, size: 128, blend: 'overlay' },                // grain to avoid banding
 } as const;
 ```
 
-VERIFY: final colour values against WCAG AA for text on the glass fill composited over `base.0`..`base.2` and over the brightest expected preview content behind a translucent panel (worst case: panel over a saturated bloom). The contrast test (§27.5) composites each text token over sampled worst-case backgrounds.
+Fonts (Inter var, JetBrains Mono) are **bundled** with the app and the web build (no network fonts), so screenshots are deterministic and offline venues render identically.
 
-### 7.2 Glass panels
+VERIFY: final colour values against WCAG AA for text on the glass fills composited over `base.0`..`base.2` and over the brightest expected preview content behind a translucent panel (worst case: panel over a saturated bloom). The contrast test (§27.5, VD-10) composites each text token over sampled worst-case backgrounds.
 
-* `GlassPanel`: `background: glass.fill; backdrop-filter: blur(panel) saturate(140%)`; 1 px inner top highlight (`box-shadow: inset 0 1px 0 highlight.top`); faint outer shadow; noise overlay (a 128 px tiled PNG at 3.5 % opacity, `mix-blend-mode: overlay`) to prevent banding.
+### 7.2 Glass panels (recipe)
+
+**`GlassPanel` (elevation 1)**, layers bottom → top:
+
+| # | Layer | Value |
+|---|---|---|
+| 1 | Backdrop | `backdrop-filter: blur(18px) saturate(140%)`; over the 3D viewport: the **pre-blurred viewport copy** instead (below) |
+| 2 | Fill | `glass.fill` `rgba(18,20,28,0.62)` |
+| 3 | Grain | 128 px tiled blue-noise PNG, opacity 0.035, `mix-blend-mode: overlay` |
+| 4 | Header sheen | `linear-gradient(180deg, rgba(255,255,255,0.03), transparent 32px)` on panels with a header |
+| 5 | Border | 1 px `border.normal` |
+| 6 | Inner top highlight | `box-shadow: inset 0 1px 0 rgba(255,255,255,0.09)` |
+| 7 | Outer shadow | `shadow.panel` = `0 8px 24px rgba(0,0,0,0.45), 0 1px 2px rgba(0,0,0,0.50)` |
+| — | Radius | `radius.lg` 12 px (docked edges square) |
+
+**`GlassPopover` / sheets / menus / modals (elevation 3):** same stack with `blur(28px) saturate(160%)`, `glass.fillFloating`, `border.hi`, inner highlight `0.12`, `shadow.floating`, `radius.xl` 16 px, enter animation `opacity 0→1, translateY(4px→0), scale(0.98→1)` over 160 ms `easing.enter`.
+
+**Raised cards (elevation 2)** — node cards, mixer strips, modulator cards, inspector groups: `glass.fillRaised`, `border.normal`, inner highlight `highlight.topRaised`, `shadow.raised`, **no own backdrop filter** (they sit on a panel or on the canvas and inherit what is behind). Hover adds `translateY(-1px)` and `shadow.raisedHover`.
+
 * **Blur budget:** at most 6 simultaneously visible backdrop-filtered regions (each costs a full-res blur pass in the compositor). Nested panels inside a glass panel use the solid `fillStrong` without their own backdrop filter.
-* Behind the 3D viewport, glass panels sample a **pre-blurred copy** of the viewport (rendered by the viewport worker at ¼ resolution) instead of the browser's backdrop filter, because backdrop-filter over a WebGL/WebGPU canvas forces expensive readbacks on some compositors (VERIFY per webview).
+* **Pre-blurred viewport copy (SC-07-5, folded into spine §16):** behind the 3D viewport, glass panels sample a copy of the viewport that the viewport worker renders at ¼ resolution (`blur.viewportCopyScale`), blurred with a 2-pass separable Gaussian (σ = 6 px at ¼ res ≈ 24 px at full res) and handed to the main thread as an `ImageBitmap` at ≤ 30 Hz; the panel draws it as its layer 1 with the same fill/grain/highlight stack on top. This avoids `backdrop-filter` over a WebGL/WebGPU canvas, which forces expensive readbacks on some compositors (VERIFY per webview). The look must match CSS blur within VD-7's tolerance.
+* Elevation must stay readable without blur: border luminance and shadow alone distinguish the levels (this is what low-FX relies on, §7.6).
 
-### 7.3 Physical controls
+### 7.3 Physical controls (component recipes)
+
+All controls are **raised objects on a panel**, built from four primitives in `recipes.css.ts`: **well** (inset), **bevel** (convex gradient + specular top edge + shaded bottom edge), **glow** (§7.4), **press** (sink transform + inverted bevel + shrunken shadow). Pointer interaction is applied in the same frame as `pointerdown`; the action (launch, live.set) is sent **before** any animation starts (§7.5).
+
+**Clip pad / `ClipSlot` / `Pad`** (default 88×56 px in the grid, 64×64 min in Show mode, `radius.pad` 10 px):
+
+| State | Recipe |
+|---|---|
+| Empty | Inset **well**: `well.fill`, `shadow.wellInset`, no border; stop square glyph if `has_stop` |
+| Stopped (has clip) | Tile fill = clip colour mapped to OKLCh L 0.35 (chroma kept), overlay `bevel.convex`; `inset 0 1px 0 highlight.specular` (specular top edge), `inset 0 -2px 0 highlight.bevelShade` (bottom bevel); `shadow.raised`; colour chip (left, 4×20 px bar) at `glow.idle`; poster thumbnail inset at 70 % with bloom (§7.10) |
+| Hover (desktop) | `translateY(-1px)`, specular → `specularHover`, `shadow.raisedHover`, perspective tilt ≤ 2° toward the pointer (`press.perspectivePx` 600) |
+| Pressed | `translateY(+2px)` (sinks), `bevel.concave` replaces `bevel.convex`, specular → `specularPressed`, `shadow.pressed` + `shadow.pressedInset`; 120 ms `easing.press`; release 160 ms `easing.release` |
+| Queued | Outline 2 px `state.queued` with `glow.pulse.queued` (square wave phase-locked to the quantize grid via `beatNow()`), ◷ glyph, countdown |
+| Playing | Fill L raised to 0.55; full **glow** in the track's live `color_avg` at `glow.playing × clamp(strip.mean × 2, 0.3, 1)`; ▶ glyph; 2 px progress ring |
+| Disabled | 40 % opacity, no glow, no hover lift |
+| Focus | 2 px `accent.focus` ring at 2 px offset (outside the glow) |
+
+**Knob** (36 px default, 28 px compact, 56 px Show):
+
+| Layer | Recipe |
+|---|---|
+| Track well | 270° arc (−135°…+135°), 4 px stroke, `well.fill` with an inner-shadow stroke (`edgeShade` above, `edgeLight` below) |
+| Value arc | 3 px stroke in track/param colour, `glow` sm layer at `glow.active` while the value is live-overridden, `idle` otherwise |
+| Modulation arcs | outside the track at r + 4 px, modulator colour (§17.3) |
+| Cap | `bevel.capRadial` body; 1 px bevel ring `rgba(255,255,255,0.12)` (top) → `rgba(0,0,0,0.60)` (bottom); specular ellipse at the top (40 % width, `highlight.specular` → transparent); `shadow.capDrop` |
+| Pointer | 2 px line in `text.primary`; live-resolved dot (values stream) |
+| Hover | cap lifts 1 px (`shadow` → `0 3px 6px rgba(0,0,0,0.6)`), specular → `specularHover` |
+| Active (drag) | cap sinks 1 px (`shadow.pressed`), specular → `specularPressed` |
+| Badges | live-override `L`, mapped `⇄`, automated `A`, disabled 40 % |
+
+**Fader** (strip: 120 px travel; Show: full column):
+
+| Layer | Recipe |
+|---|---|
+| Groove | inset **well**, 6 px wide, `radius.xs`, `shadow.wellInset` |
+| Value fill | inside the groove, track colour × live meter level, `glow` sm at the meter's mean luminance (§7.4) |
+| Cap | 28×14 px (Show 48×24): `linear-gradient(180deg, cap.top, cap.bottom)`, `bevel.convex` overlay, three grip lines (1 px light `rgba(255,255,255,0.18)` over 1 px dark `rgba(0,0,0,0.5)`), `inset 0 1px 0 highlight.specular`, `shadow.capDrop` |
+| Pressed | cap sinks (`scale(0.98)`, `shadow.pressed`, specular → `specularPressed`) |
+| Ghost cap | hollow 1 px dashed `state.ghost` cap at the hardware position with a dotted link to the real value (§16.2) |
+
+**Button / Toggle** (`radius.sm` or pill; ≥ 24 px Build, 44 px touch, 64 px Show):
+
+| State | Recipe |
+|---|---|
+| Off | raised: `glass.fillRaised`, `bevel.convex`, `highlight.topRaised`, `shadow.raised`, label `text.secondary` |
+| On | as Off plus a **luminous chip**: 6 px LED dot (or full-width 2 px underline for segmented controls) in the semantic/accent colour with `glow` md at `glow.active`; label `text.primary` |
+| Pressed | `translateY(1px)` (sinks), `shadow.pressedInset`, top highlight removed, `bevel.concave` |
+| Hold-to-confirm | 2 px ring stroke fills clockwise over 800 ms (linear, so the operator can judge time); releases early cancel |
+| Safety (Blackout / Panic) | larger (≥ 64 px in Show), `safety.*` colours, permanent `glow.idle` ring; engaged = steady `glow.alert`; z = `elevation.safety` |
+
+**Colour chip / `ColorChip` / `GlowChip`** (12–16 px, `radius.sm`):
+
+| Layer | Recipe |
+|---|---|
+| Core | the content colour (linear, from the Document or live data) tonemapped to sRGB (§7.4), OKLCh L floored at `glow.minCoreL`, mixed toward white by `coreLift × g` |
+| Bevel | `inset 0 1px 0 rgba(255,255,255,0.35)`, `inset 0 -1px 0 rgba(0,0,0,0.35)` |
+| Bloom | glow recipe (§7.4) with sm + md layers at intensity `g` from live data |
+| HDR | small "+" corner mark if any linear channel > 1 |
+| Black content | hollow chip with `border.hi` ring so it never disappears |
+
+Other widgets follow the same primitives:
 
 | Widget | Construction | States |
 |---|---|---|
-| **Knob** | SVG/canvas: inset well (radial gradient), bevelled cap with specular top highlight, value arc (track colour), modulation arcs (§17), live-resolved dot | idle, hover (cap lifts 1 px + highlight), active (cap sinks), live-override badge, mapped badge, automated glyph, disabled |
-| **Fader** | Inset groove well, glass cap with grip lines, value fill glows with track colour × meter level | same + ghost cap (§16.5) |
-| **Pad / ClipSlot** | Bevelled glass tile, inner glow chip, press sinks 2 px with 120 ms ease | §12.2 |
-| **Toggle / button** | Glass pill; on-state = luminous chip | + hold-to-confirm ring (§19.4) |
-| **Meter** | Canvas; segmented glow bar; mean (solid) + peak (hairline with 1.5 s hold) | limiting overlay |
-| **ValueField** | Monospace, drag to scrub (horizontal), double-click to type, units, arrow keys ± step | invalid (shake 120 ms, reverts) |
-| **ColorChip** | Luminous chip with bloom; for linear colours shows tonemapped swatch + HDR indicator if > 1 | |
+| **Meter** | Canvas; segmented glow bar; mean (solid) + peak (hairline with 1.5 s hold) in an inset well | limiting overlay |
+| **ValueField** | Monospace (`tnum`), drag to scrub (horizontal), double-click to type, units, arrow keys ± step; sits in a shallow well | invalid (shake 120 ms, reverts) |
+| **Node card** (React Flow) | raised card (§7.2), header strip in category colour at L 0.30, port handles as colour chips | selected (`accent.ui` 1 px border + glow sm), faulted (`state.error` header) |
 
-Parallax/perspective on hover: ≤ 2° tilt for pads/clip tiles on pointer hover (desktop only; disabled for reduced motion and in low-FX).
+Parallax/perspective on hover: ≤ 2° tilt for pads/clip tiles on pointer hover (desktop only; disabled for reduced motion, in low-FX and on touch).
 
 ### 7.4 Glow driven by engine data
 
-`GlowDriver` maps live data to glow intensity and colour each frame (rAF, imperatively setting CSS custom properties on the element, no React re-render):
+**Glow recipe.** For colour `c` (sRGB after tonemap) and intensity `g ∈ [0, 1]`, the element gets
+`box-shadow: 0 0 6px rgba(c, 0.90·g), 0 0 12px rgba(c, 0.55·g), 0 0 22px rgba(c, 0.25·g)` (layers `glow.radiusPx` × `glow.layerAlpha`; small chips use sm + md only), plus the chip core lift. CSS reads `--glow-r/g/b` and `--glow-g` custom properties; the shadow string is static, so updating glow means writing four custom properties, never re-parsing styles. Canvas-drawn elements (meters, session grid glow layer, mixer canvas) use the same recipe as additive radial sprites.
+
+**Tonemapping live colours.** Engine colours are linear and may exceed 1 (`color_avg` of HDR content). `GlowDriver` maps them with `c' = c / max(1, max(c))` then sRGB-encodes; the overflow `max(c) − 1` (capped at 3) adds up to +0.15 to `g` so HDR content reads brighter without clipping hue.
+
+`GlowDriver` maps live data to glow intensity and colour each frame (rAF, imperatively setting the CSS custom properties on the element, no React re-render; data from the LiveBus `values`/`meters` streams and `live.state`):
 
 | Element | Glow colour | Glow intensity |
 |---|---|---|
 | Playing clip slot | track strip `color_avg` (05 §6.4) | `glow.playing × clamp(strip.mean × 2, 0.3, 1)` |
 | Track header / mixer chip | track colour blended 50 % with `color_avg` | strip mean luminance |
-| Queued slot | `state.queued` | square wave at quant grid from `beatNow()` |
+| Queued slot | `state.queued` | `glow.pulse.queued`: square wave at quant grid from `beatNow()` |
+| Armed (outputs armed, record arm) | `state.armed` / `state.recording` | `glow.pulse.armed` / `glow.pulse.recording` |
 | Port handle (node editor) | port type colour | 1.0 for 300 ms after data activity (thumbnail change / value change) else idle |
 | Output device chip | `state.ok/warn/error` | pulse when packets flowing (pps > 0) |
-| BTA button | `state.live` | breathing 1.2 s while `bta_needed` |
+| BTA button | `state.live` | `glow.pulse.bta` while `bta_needed` |
 | Blackout button | `safety.blackoutRing` | steady 1.0 when engaged |
+| Power chip / PSU meter | `state.warn` | `glow.active` while 04 power limiting is engaged |
+
+* Synthetic animation is allowed only for states that have no continuous engine signal (queued, armed, recording, BTA) and is phase-locked to engine time where a grid exists. Everything else freezes when the engine data freezes (VD-4).
+* When data is stale (disconnected, stream stalled) glows drop to `glow.idle` with a hatched overlay rather than holding a bright, misleading value.
 
 ### 7.5 Motion
 
-* All UI transitions 120–200 ms with the shared easing; nothing animates on the critical path of an action (a pad press sends the launch on `pointerdown` *before* any animation).
-* `prefers-reduced-motion` or the in-app setting: no pulses, no breathing, no parallax; blinking queued states become a static striped pattern + "Q" glyph; glow intensity steps instead of animating.
+* All UI transitions 120–200 ms with the token easings (`standard` for layout/state, `enter`/`exit` for popovers, `press`/`release` for physical controls); nothing animates on the critical path of an action (a pad press sends the launch on `pointerdown` *before* any animation).
+* Engine-driven values (glow, meters, playhead, rings) are **not** tweened by CSS: they are drawn from data each frame (`motion.glowDataDriven = 'none'`), with the local interpolation of §4.8 where the source is slower than the display.
+* `prefers-reduced-motion` or the in-app setting: no pulses, no breathing, no parallax; blinking queued states become a static striped pattern + "Q" glyph; glow intensity steps instead of animating; press states still sink (state, not motion) but without easing.
 
-### 7.6 Low-FX mode
+### 7.6 Low-FX mode (fallback recipe)
 
-Triggered manually, by `gpuTier ≤ 1`, by battery saver, or automatically when the UI frame time p95 > 20 ms for 5 s (with a toast "Switched to low-FX"). Low-FX keeps layout, colours and glow *colours* but replaces backdrop blur with `glass.lowFx` solid fills, uses box-shadow glows instead of filter blurs, disables noise overlay and parallax, and halves 3D bloom resolution.
+Triggered manually, by `gpuTier ≤ 1`, by battery saver, when `backdropFilter` is unsupported or software-rendered (§2.4), or automatically when the UI frame time p95 > 20 ms for 5 s (with a toast "Switched to low-FX"; SC-07-5, folded). Low-FX keeps layout, colours, elevation order, glow *colours* and press geometry, and replaces only the expensive parts:
+
+| Component | Normal | Low-FX |
+|---|---|---|
+| Glass panel / popover | backdrop blur 18/28 px + translucent fill + grain | solid `glass.lowFx` / `lowFxFloating`, no grain; border and inner highlight kept; shadows kept but single-layer (`0 8px 20px rgba(0,0,0,0.45)` / `0 16px 40px rgba(0,0,0,0.6)`) |
+| Raised cards | translucent `fillRaised` | solid `glass.lowFxRaised` |
+| Glass over viewport | pre-blurred viewport copy | solid fill (no copy rendered; saves the worker pass) |
+| Glow | 3-layer box-shadow | 1 layer (`0 0 8px rgba(c, 0.7·g)`); canvas sprites at half resolution |
+| Bevel / specular / wells | gradients + inset shadows | kept (cheap) |
+| Parallax / tilt | ≤ 2° | off |
+| 3D bloom | 5 mips, ¼ res on tier ≤ 2 | 4 mips at ½ the normal resolution |
+| Thumbnail bloom (§7.10) | 2-level | 1-level |
+
+Low-FX must hold 60 fps on tier-1 hardware (§7.9 item 5) and stay within ΔE ≤ 6 of the normal look on flat areas (VD-6).
 
 ### 7.7 Living design-system page
 
-Route `/design`: every token swatch with its name, contrast ratios, every widget in every state (from Ladle stories), elevation demo, glow demo driven by a synthetic meter, motion demo. Screenshot-golden-tested (§27.4). A UI milestone is not done until new widgets appear here (spine §16).
+Route `/design` (desktop and web builds; reachable from Help → Design system): every token swatch with its name, hex value and contrast ratios (against each base and glass fill); the elevation ladder (well, canvas, panel, raised, floating) side by side over a busy synthetic bloom backdrop; every widget in every state (from Ladle stories: idle, hover, pressed, active, disabled, focus, live-override, mapped, automated, ghost); the glow demo driven by a **synthetic meter** (slider + deterministic test waveform) and by a live engine meter when connected; the motion demo (each easing on a 200 ms track); the low-FX toggle and the CVD palette toggle applied page-wide; the bloom demo (§7.10) showing a bulb field with and without bloom. Screenshot-golden-tested (VD-1…VD-8). A UI milestone is not done until new widgets appear here (spine §16).
 
 ### 7.8 Iconography and shapes
 
 A single icon set (custom, 16/20/24 px grid, 1.5 px strokes). State icons are mandatory alongside colours (§22.1): ok ✓, warn ▲, error ✕, queued ◷, playing ▶, live ●, armed ◉, recording ⏺, ghost ◌, locked 🔒-equivalent glyph.
 
-### 7.9 Design acceptance checklist (per UI milestone)
+### 7.9 Design acceptance checklist (per UI milestone, M1 onward)
 
-1. No raw colours outside tokens (lint green).
-2. Three elevation levels distinguishable in screenshots (canvas/panel/floating).
-3. Physical controls have hover/press/disabled/focus states in the design page.
-4. Glows that represent live state are driven by engine data (checked by a test that freezes the engine and asserts glows stop changing).
+1. No raw colours, shadows or filters outside tokens/recipes (lint green).
+2. At least three elevation levels distinguishable in screenshots (canvas/panel/floating; raised and well in addition) — VD-2.
+3. Physical controls have hover/press/disabled/focus states in the design page, and press states visibly sink — VD-3.
+4. Glows that represent live state are driven by engine data (checked by a test that freezes the engine and asserts glows stop changing) — VD-4.
 5. 60 fps on reference laptops in the mode's perf scenario (§23.2); low-FX ≥ 60 fps on tier-1.
-6. WCAG AA text contrast (§27.5); no state communicated by colour/glow alone.
-7. Reduced motion honoured.
+6. WCAG AA text contrast (§27.5); no state communicated by colour/glow alone — VD-10.
+7. Reduced motion honoured — VD-8.
+8. Previews (stage, node thumbnails, clip thumbnails) render with bloom — VD-5.
+9. Low-FX look matches normal look within tolerance — VD-6.
+
+### 7.10 Light as content: bloom in previews and thumbnails
+
+* **Stage preview:** linear HDR bulbs + physically based bloom + AgX tonemap (§10.2).
+* **Node thumbnails and clip thumbnails/posters:** thumbnails are decoded into an `ImageBitmap` and drawn through a small shared WebGL2 compositor canvas (one per panel, not per tile) that applies a 2-level bloom (threshold 0.8 in display-referred luminance, radius 4/10 px at thumbnail size, intensity 0.6) before display; 2D-rasterized live clip tiles (§12.3) use the same pass. Static posters are stored un-bloomed and bloomed at display time so the look follows the tokens.
+* **Colour chips** bloom through the CSS glow recipe (§7.4); the mixer and session-grid canvases draw additive glow sprites.
+* Bloom budget: ≤ 0.3 ms GPU per visible thumbnail panel per update; tiles beyond the budget fall back to the 1-level low-FX pass.
+
+### 7.11 Acceptance tests: visual regression (Playwright)
+
+Run in CI on every PR touching `apps/studio` (M1 onward), Chromium on Linux GPU runners; WebKit added in M2 for the web build. Determinism: bundled fonts, fixed viewport 1440×900 at DPR 1 and 2, `prefers-reduced-motion` emulated where motion is not under test, a controllable test clock for pulses, mock engine (`tests/mock-engine`) with fixed synthetic meter/colour values. Image comparison: ≤ 0.1 % differing pixels and perceptual ΔE2000 ≤ 2 unless stated. Goldens are updated only together with a token/recipe change in the same PR.
+
+| ID | Test | Pass criteria |
+|---|---|---|
+| VD-1 | `/design` token page: swatches, typography, palette | Screenshot matches golden; every swatch label equals its `tokens.ts` value (DOM check) |
+| VD-2 | Elevation ladder over a fixed bloom backdrop | Golden match; plus metrics: mean top-edge luminance (border + inner highlight) strictly increases canvas < panel < raised < floating; shadow region below each level is darker than the backdrop by ≥ 3 L*; the backdrop under panel/floating has measurably lower high-frequency energy (blur present) |
+| VD-3 | Widget state matrix: clip pad, knob, fader, button/toggle, colour chip, meter, ValueField × {idle, hover, pressed, active, disabled, focus} | Golden match per state; computed transform shows pad sinks 2 px, button/knob/fader 1 px when pressed and lifts 1 px on hover; specular highlight alpha decreases when pressed; inset wells present (inner shadow in computed style) |
+| VD-4 | Data-driven glow | Mock engine meter at 0, 0.5, 1.0 → glow pixel energy around a playing pad strictly increasing; colour of glow matches `color_avg` within ΔE ≤ 5; engine frozen for 2 s → consecutive screenshots identical for non-synthetic glows |
+| VD-5 | Bloom previews | Stage preview and a thumbnail panel rendering a single lit bulb on black: halo pixels at 4–20 px from the bulb above threshold (bloom present); unlit bulbs visible as dim discs; golden match |
+| VD-6 | Low-FX | Every VD-2/VD-3 scene in low-FX: no `backdrop-filter` in computed styles; flat-area colour ΔE ≤ 6 vs normal; elevation metrics of VD-2 still hold |
+| VD-7 | Glass over 3D viewport | Panel over the viewport using the pre-blurred copy vs a reference CSS-blur render: ΔE ≤ 4 on the panel area; no compositor readback warnings in the trace |
+| VD-8 | Motion and reduced motion | With the test clock, a press transition reaches its end state within 120 ms and a popover within 160 ms; with reduced motion, queued pads show the striped pattern + "Q" and no frame-to-frame change |
+| VD-9 | Per-mode screenshots | Each workspace mode with the canonical mock projects (§27.4) matches golden |
+| VD-10 | Contrast and CVD | Text tokens over worst-case composites ≥ 4.5:1 (body) / 3:1 (large); CVD palette screenshots match golden; state glyphs present for every state cell (DOM check) |
 
 ---
 
@@ -896,9 +1116,9 @@ apply desired set only when: viewport settled ≥ 500 ms AND no pointer gesture 
 for nodes not in desired: show last cached ImageBitmap (greyed 30 %, "paused" glyph); never blank
 ```
 
-* Tap requests go through `stream.open { kind: "node_tap", params: { instance, port, preview: "thumb", w: 128, h: 72, rate_hz: 15 } }` (the engine maps this to 02 `SetPreviewTaps`). One stream per tap, refcounted.
+* Tap requests go through `stream.open { kind: "node_tap", params: { graph, instance?: GraphOwner, node, port, preview: { thumb: [128, 72] }, rate_hz: 15 } }` (R14, accepted in 01 §10.8; the engine maps this to 02 `SetPreviewTaps`). One stream per tap, refcounted.
 * Scalar/Color outputs: sparkline/swatch drawn from the `values` stream when the output is slot-backed; otherwise `PreviewKind::Scalar` tap.
-* **Which instance?** A graph document can have several instances (02 §4.2). Thumbnails come from the **focused instance**: the instance whose owner the user navigated from (e.g. the clip clicked in Session), else the most recently playing instance, else a **preview instance** (`GraphOwner::Preview{session}`) that the engine runs only while the editor is open and nothing else plays the graph (budget permitting; the editor shows "preview instance" chip).
+* **Which instance?** A graph document can have several instances (02 §4.2, `GraphOwner` owned by 02, ERRATA E9). Thumbnails come from the **focused instance**: the instance whose owner the user navigated from (e.g. the clip clicked in Session or on the timeline → `GraphOwner::Clip{track, clip, voice: 0}`, the instance shared by the slot and all timeline placements; during a retrigger/self-crossfade the UI keeps showing voice 0 and marks voice 1 with a "2 voices" chip), else the most recently playing instance, else a **preview instance** (`GraphOwner::Preview{session}`) that the engine runs only while the editor is open and nothing else plays the graph (budget permitting; the editor shows "preview instance" chip).
 * `ThumbnailCache`: LRU of `ImageBitmap`s keyed by `(instance, node, port)`, 64 MB cap; persisted low-res (64×36 WebP) snapshots into prefs-cache per graph so reopening a project shows thumbnails instantly.
 
 ### 8.7 Parameter inspector
@@ -1091,10 +1311,11 @@ Over budget for 2 s → step down: bloom scale ½ → ¼, then point budget halv
 | Mode | Source | What it shows | Use |
 |---|---|---|---|
 | **Design** (default) | `pixels` tap 0 (master linear → sRGB8) or `rgb16f` locally | What the content *intends*, before per-output processing | Content creation |
-| **Output-faithful** | Proposed `pixels` tap 3 `output_light` (§25.3 R4): per-pixel emitted light after 04's pipeline (calibration, white extraction, brightness, power limiting, dithering average, quantization), converted to linear display RGB by the engine using each emitter class's primaries and calibrated white | What the LEDs will actually emit (dimmer when power-limited, quantization steps at low brightness, W channel rendered as its CCT) | Pre-show checks, power planning |
+| **Output-faithful** | Proposed `pixels` tap 3 `output_light` (§25.3 R4): per-pixel emitted light after 04's colour pipeline in its normative order (SC-04-1, 04 §5.1: output · port · prop brightness and power limiting on linear duty → look curve → calibration → gamut → explicit-W merge and W extraction → encode curve → dither/quantize; the master Frame already arrives intensity-scaled and strobe-limited from 05, ERRATA E8), converted to linear display RGB by the engine using each emitter class's primaries and calibrated white | What the LEDs will actually emit (dimmer when power-limited, quantization steps at low brightness, W channel rendered as its CCT) | Pre-show checks, power planning |
 | **Wire** | `pixels` tap 1 (post-pipeline wire bytes, rgbw8) | False-colour per channel byte values; hover shows `R G B W` bytes and the device/port/universe/channel | Debugging colour order, gamma, patch |
 
-* Until R4 exists (M1–M2), Output-faithful is approximated client-side from tap 1 for RGB8 linear-encode outputs only (inverse encode curve unknown otherwise) and the toggle shows "approximate".
+* R4 is accepted (01 §10.8 tap 3). When the engine runs 04's GPU colour path, tap 3 frames carry the readback latency (+1–2 frames, 01 SC-11, ERRATA E7) and their header epoch is the epoch of the encoded bytes; the viewport matches them against geometry by that epoch (§5.2), so a swap never mixes layouts.
+* Until the engine implements R4 (M1–M2), Output-faithful is approximated client-side from tap 1 for RGB8 linear-encode outputs only (inverse encode curve unknown otherwise) and the toggle shows "approximate".
 * Output-faithful mode adds an **LED look** panel: diffuser (bulb size multiplier), viewing distance (bloom radius), exposure (EV ±3), "show power-limited props" (props whose PSU is limiting get an amber outline, from `MeterBlock.psu` + 04 PSU mapping).
 * **Overrides indication:** when blackout/freeze/dim (01 §16.2) is active, the preview shows a corner badge and, for blackout in output-faithful mode, renders black (because that is what the rig shows), with a ghost of design colours at 10 % to keep orientation.
 
@@ -1140,7 +1361,7 @@ Each viewport is a worker with its own camera; all share one pixels stream per (
 * **Configured controllers** from `/stage/controllers` (03) with live `DeviceHealth` (04 §12.2) from the `devices` topic: state chip (Online ● / Degraded ▲ / Offline ✕ / Unknown ◌ / Stale ◷ / SendOnly ↗ / Disabled –), fps, RTT, errors/s, reasons on hover (`HealthReason` → text: "Not subscribed to universe 12", "Send errors: host unreachable", "Power limiting").
 * **Discovered** (04 `DeviceEvent::Discovered`): name, IP, MAC, vendor/model/firmware, protocols, LED count (WLED). `[Adopt]` → `StageCommand::Controller(Adopt{discovery_key, template})` using `suggested` (04 §13.1); one click gives a working DDP controller for a WLED.
 * **Conflicts:** `SourceConflict` (another sACN source with ≥ priority), `DuplicateCid` → red banner with remedy buttons ("Regenerate CID", "Raise priority").
-* Context menu: Enable/Disable (`Set /stage/controllers/{id}/enabled`), Identify, Open device web UI (opens `http://ip/` in system browser; desktop only), Rename, Remove.
+* Context menu: Enable/Disable (`Set /stage/controllers/{id}/enabled` — the one `enabled` field, on 03's `Controller`; 04 reads it as `/outputs/{controllerId}/enabled`), Identify, Open device web UI (opens `http://ip/` in system browser; desktop only), Rename, Remove.
 
 ### 11.3 Port strips (patch canvas)
 
@@ -1149,7 +1370,10 @@ Each viewport is a worker with its own camera; all share one pixels stream per (
 * **Auto-patch:** select controller + props → "Auto-patch ▾ Fill ports / One prop per port / Balance current" → `AutoPatch` (03 §12.5), with a preview diff before apply.
 * **Duplicate patch** (S0801) shows both segments, second one striped red with "not output" label and a "Make mirror copy" fix (sets `mirror: true`).
 * **Unpatched strings** list (S0802) at the bottom: drag targets.
-* Port inspector edits `Port` fields (IC from `IcDb::search` with autocomplete, colour order with a visual RGB test, null pixels, reverse, grouping, brightness, gamma, max current, addressing mode, start universe/channel).
+* **Port inspector** edits two documents that the UI presents as one form (ERRATA E3):
+  * **Wiring/addressing** — 03 `Port` and `PortAddressing` (`/stage/controllers/{id}/ports/{portIndex}/…`): runs, null pixels, reverse, grouping, addressing mode, universe/start channel. This is the single addressing description.
+  * **Protocol, colour, power** — 04's embedded `PortOutput` (data-only types in `lux-stage::output_doc`, field specs owned by 04): IC (`IcDb::search` with autocomplete), colour order (with a visual RGB test), `ColorProfile` brightness, `LookCurve`/`EncodeCurve` (two separate curves per SC-04-1; there is no single "gamma" field), `PowerModel` current limits. Universe packing conventions (170/128 per universe, split, pad) come from 04's `UniverseLayout`; controller-wide protocol options from `ControllerOutput`/`ProtocolSettings` (one name; the former 03 `ProtocolConfig`, `rate_hz`, `universe_size`, `Port.gamma`, `Port.brightness` and `Port.max_current_ma` no longer exist).
+  * Live-adjustable port params use the path `/outputs/{controllerId}/ports/{portIndex}/{param}` (ERRATA E4, SC-03-5 amended), where `portIndex` is the physical port number shown on the strip (stable by definition), e.g. `/outputs/01J…/ports/3/brightness`. Port selection (`SelRef { k: 'port', controller, port }`, §6.3) uses the same physical number.
 
 ### 11.4 Universe map
 
@@ -1164,11 +1388,15 @@ Canvas grid (Canvas 2D, virtualized): one row per universe (or per DDP port rang
 
 | Action | API | Pattern | Safety |
 |---|---|---|---|
-| Identify device | `output.identify { controller, port?: null, pattern: "blink" }` (01 §10.3; params per §25.3 R10) | Blink all at `identify_max` (04 §6.6, default 25 %) | Works even if Render stalls (04 §10.8); auto-off after 10 s unless held |
-| Identify port | `output.identify { controller, port, pattern: "port_number" }` | Port number in binary on first pixels (04) | — |
-| Identify prop | `output.identify { target: { prop } }` (R10) | Chase first 10 pixels of the prop, then blink | — |
-| Test pattern per port | `output.test_pattern { controller, port, pattern, on }` (R10 → 04 `OutputCmd::TestPattern`) | `solid_r/g/b/w`, `color_order` (R,G,B,W on pixels 1–4 then repeat), `chase`, `single_node{k}`, `gradient_ramp` (gamma check, 04 O25), `count` | Brightness capped at `identify_max`; "full white power test" requires hold-to-confirm and shows estimated amps first |
-| Walk nodes | slider → `single_node{k}` at 15 Hz max | §9.5 | — |
+| Identify device | `output.identify { controller, port?: null, pattern: "blink" }` (01 §10.3, R10) → 04 `OutputCmd::Identify` (emergency identify) | Byte-level whole-device blink at `identify_max` (04 §6.6, default 25 %) | Works even if Render stalls (04 §10.8); auto-off after 10 s unless held |
+| Identify port | `output.identify { controller, port, pattern: "blink" }` → `OutputCmd::Identify{dev, port}` | Whole-port blink (no pixel identity needed) | Works even if Render stalls |
+| Identify port number | `output.test_pattern { controller, port, pattern: { kind: "Count" }, on }` | Port/pixel numbering on the first pixels (Render-generated) | — |
+| Identify prop | `output.identify { target: { prop } }` (R10) | Chase first 10 pixels of the prop, then blink (Render-generated, needs pixel identity) | — |
+| Test pattern per port | `output.test_pattern` with 04's `TestPatternRequest { controller, port?, pattern: TestPattern, on, confirm? }` (R10) | 04 `TestPattern`: `SolidR/G/B/W`, `ColorOrder` (R,G,B,W on pixels 1–4 then repeat), `Chase{speed_hz}`, `SingleNode{k}`, `GradientRamp` (gamma check, 04 O25), `Count`, `FullWhite` | Brightness capped at `SafetyCaps.identify_max`; `FullWhite` (power test) requires hold-to-confirm, shows estimated amps first and sends the `confirm` token |
+| Walk nodes | slider → `SingleNode{k}` at 15 Hz max | §9.5 | — |
+
+* **Where patterns are generated (ERRATA E13).** Everything that needs pixel identity (test patterns, identify-prop, walk nodes, and 08's camera scan) is generated **on Render** as a master-Frame override over the covered devices' pixels and passed through 04's *scan* `ColorProgram` (calibration and dither off, fixed W policy). Output only does the byte-level emergency identify and records `pattern_sent` timestamps. The Studio therefore uses exactly 04's `TestPattern`/`TestPatternRequest` (04 §10.8.1, mirrored in `lux-api::proto` and generated into `src/gen/proto.ts`); it declares no pattern enum of its own. Test-pattern frames are ordinary frames, so the 3D preview in Output-faithful/Wire mode shows them too.
+* **Scan mode (M5, 08 camera auto-mapping).** The Studio's camera-mapping wizard drives 04's exclusive `ScanMode { program, devices }` through 08's tools (01 `LiveOp::Output(Scan)`), gated by the `scan.run` permission (SC-08-1). The UI shows the scanned devices with a "SCAN" chip, other devices keep running; scan is refused under show lock (the wizard explains why) and is cleared by blackout or panic, which the wizard reports as "scan aborted".
 
 * Identify/test buttons glow while active; an "Active test patterns: 3 — Stop all" chip appears in the status bar whenever any test overlay is on (so a forgotten test pattern is never on during a show). Entering Show mode stops all test patterns (with toast).
 * When outputs are **disarmed** (01 §16.2), identify/test still works only if the device is enabled; the UI explains "Outputs disarmed — test patterns are sent; show content is not".
@@ -1203,7 +1431,7 @@ Canvas grid (Canvas 2D, virtualized): one row per universe (or per DDP port rang
 
 ### 12.2 Clip slot states
 
-From `SessionSnapshot` (05 §21.1) via `live.state`, plus the Document (clip present, colour, follow actions, launch mode) and 05 `RtEvent`s.
+From `SessionSnapshot` (05 §21.1) via `live.state`, plus the Document (clip present, colour, follow actions, launch mode) and 05 `SessionRtEvent`s (`ClipStarted`/`ClipStopped` carry `song_secs`, `content_offset` and `transition`, ERRATA E10, so the same events drive the session grid and the timeline's growing record blocks).
 
 | State | Visual (colour + shape/glyph; never colour only) | Source |
 |---|---|---|
@@ -1278,7 +1506,7 @@ Clip properties (05 §3.3): timing (base, length, loop, start offset, rate), lau
 ```
 
 * **Meters show output light, not "audio level":** mean luminance (solid fill, colour = `color_avg` tonemapped) and peak luminance (hairline, 1.5 s hold) of what the strip contributes (05 §6.4). Scale: linear 0–1 with an HDR region above 1 (up to 4, compressed) marked with a hatched band.
-* **Master strip:** grand master (`/master/intensity`), crossfader, FTB (fade-to-black time), flash, master inserts (FX rack), master pre/post meters, **strobe limiter** indicator (engaged zones count + gain reduction; persistent red "LIMITER OFF" badge with who/when if disabled, W05-LIMITER-OFF), output-safe status (blackout/freeze/dim chips).
+* **Master strip:** grand master (`/master/intensity`), crossfader, FTB (fade-to-black time), flash, master inserts (FX rack), master pre/post meters, **strobe limiter** indicator (engaged zones count + gain reduction; persistent red "LIMITER OFF" badge with who/when if disabled, W05-LIMITER-OFF), output-safe status (blackout/freeze/dim chips). Ownership (SC-05-9, ERRATA E8): `/master/intensity` and the strobe limiter are 05's and act on the master Frame; per-output brightness and power limiting are 04's and are shown on the power meters and in Output mode. There is no `/master/brightness` and the UI never offers one. Disabling the limiter (and editing `SafetyCaps`/`PowerModel`) needs the `safety.config` permission (SC-08-1, never grantable to agents); the control is hidden for roles without it.
 * **Power meters** in the master section: total estimated amps / watts across PSUs, with the worst PSU's ratio; click opens Output mode power panel.
 * **Bus strips** (returns): same anatomy minus clip slots; input mode; xfade assign.
 * **Group strips:** fold/unfold children.
@@ -1413,7 +1641,7 @@ Shown in Perform mode when the session has `Track.ui.layout = "decks"` on the de
 
 * Mapped widgets show a small badge (MIDI ⇄, OSC ⌁, HID ⊕, key ⌨); hover lists sources; badges hidden unless "Show mappings" (`Shift+M`) or learn mode, to keep the UI clean.
 * **Ghost (Pickup takeover, 05 §13.5):** when a hardware control's last position differs from the param value and the mapping is not engaged, the fader/knob shows a hollow **ghost cap** at the hardware position with a dotted line to the real value, plus "↕ pick up" hint. Data: per-mapping `{hw, engaged}` for currently visible params (§25.3 R13). The ghost disappears on engagement.
-* **Source tag:** when a value is being moved by a controller, the widget briefly shows the source (05 F2: "moved by APC40") so operators understand who is in control.
+* **Source tag:** when a value is being moved by a controller, the widget briefly shows the source (05 F2: "moved by APC40") so operators understand who is in control. The kind of source is 01's `SourceTag` (01 §5.3: `Ui`, `Midi`, `Osc`, `Hid`, `Key`, `Api`, `Agent`, `CoPilot`, `AutoPilot`, `Cue`, `Automation`, `Script`) from the live-overrides list in `live.state`, refined with the device name from the mapping (R13 `source`); each tag has a fixed glyph (MIDI ⇄, OSC ⌁, HID ⊕, key ⌨, agent/co-pilot ✦, auto-pilot ⟳, cue ▷, automation A).
 
 ### 16.3 Mapping browser
 
@@ -1549,7 +1777,7 @@ Available widgets: scene list, clip grid subset (selected tracks/scenes), deck p
 | **Performance** | Launch clip/scene, GO, faders, flash | Instant |
 | **Disruptive** | Stop all, disarm outputs, change BPM source, toggle Link, release all live, auto-pilot off | Hold-to-confirm 800 ms in Show mode; instant in edit mode |
 | **Destructive/doc** | Delete, structural edits | Not available in Show mode |
-| **Limiter off** | Disable strobe limiter | Modal with explicit acknowledgement text + logged (05 §16.5); never available in Show mode |
+| **Limiter off / safety config** | Disable strobe limiter, edit `SafetyCaps` or `PowerModel` | Requires the `safety.config` permission (01 §15.2, SC-08-1); modal with explicit acknowledgement text + logged (05 §16.5); never available in Show mode; agent approval sheets can never contain it |
 
 ### 19.5 Remote/tablet specifics
 
@@ -1656,7 +1884,7 @@ Non-blocking bottom sheet: agent name, label, summary, semantic diff (from `bran
 
 ### 21.7 History panel
 
-`history.list`: labels, origin (avatar + kind: Studio/Remote/Agent/OSC/Script), time; click = `history.jump`. The undo button tooltip shows "Undo 'Set opacity' (by iPad FOH)" from `history.changed.top_origin` (01 E-simultaneous undo) so users never unknowingly undo someone else's change; when the top entry is from another client the undo button shows that client's avatar.
+`history.list`: labels, origin (avatar + `ClientKind` from 01 §6.5: Studio/StudioWeb/StudioShow/Remote/Agent/CoPilot/Osc/Script), time; click = `history.jump`. The undo button tooltip shows "Undo 'Set opacity' (by iPad FOH)" from `history.changed.top_origin` (01 E-simultaneous undo) so users never unknowingly undo someone else's change; when the top entry is from another client the undo button shows that client's avatar.
 
 ---
 
@@ -1816,19 +2044,19 @@ At startup a 300 ms micro-benchmark renders 250 k instanced bulbs offscreen and 
 
 | From | Items (type names) | Used for |
 |---|---|---|
-| **01 engine-runtime-api** | Protocol (`lux-api::proto`, TS-generated into `src/gen/proto.ts`): `session.hello/set/bye`, `sys.ping/status/logs/profile.start`, `doc.snapshot/get/query`, `cmd.apply/validate`, `txn.*`, `undo/redo`, `history.list/jump`, `gesture.begin/end`, `live.set/release/trigger/capture`, `transport.*`, `clip.*`, `scene.*`, `output.arm/disarm/blackout/freeze/dim/identify`, `panic`, `sub.add/remove`, `stream.open/close/update`, `project.*`, `asset.upload.*`, `catalog.nodes`, `params.list`, `presence.set`, `approval.respond`, `branch.*` (M5), `auth.pairing.start`; notifications `doc.patch`, `doc.reset`, `history.changed`, `diag`, `ctl.slots`, `live.state`, `engine.status`, `health`, `telemetry`, `log`, `devices`, `presence`, `gesture.preempted`, `approval.request`, `client.error`; binary `LXB1` streams (pixels, surface, node_tap, values, meters, audio, telemetry_frames); REST `/api/v1/health`, `/assets`, `/pair`, `/profile/last.json`. Types: `CommandEnvelope`, `ApplyResult`, `Command` (+ `SetProperty`, `ListOp`), `LiveOp`, `ParamPath`, `DocPath`, `ParamMeta`, `Value`, `Curve`, `Unit`, `Diagnostic`, `Severity`, `LuxError`, `ValidationReason`, `EngineStatus`, `Health`, `HealthIssue`, `FrameStats`, `NodeTiming`, `UndoEntry` (list view), `Origin`, `GroupRef`. Runtime discovery file (§2.3 of 01) | Everything |
-| **02 node-graph** | `Graph`, `NodeInstance`, `Edge`, `PortRef`, `PortKey`, `GraphKind`, `GraphInterface`, `SubgraphRef`, `ExposedParam`, `GraphCommand` variants (§4.7), `NodeDescriptor`, `PortDescriptor`, `ParamDescriptor`, `ParamKind`, `Category`, `PortTypeSpec`, `AutoConverter`, `ConverterKind`, `EdgeConversionParams`, `Diagnostic` codes E01xx–W09xx + `QuickFix`, `ResolvedTypes`, `FaultState`, `ErrorPolicy`, `NodePreset`, `Preset`, `MorphState`, `GraphOwner` (incl. `Preview{session}`), `GraphCompileState`, preview taps (`PreviewKind::{Thumb, Frame, Scalar}`), compatibility matrix (§3.5) as generated data | Node editor, thumbnails, perf overlay, presets |
-| **03 stage-mapping** | `Stage`, `Prop`, `PropModel` (+ JSON Schema for forms), `Transform3`, `Assembly`, `Group`, `SubProp`, `Tag`, `NamedSelection`, `SelectionExpr` (string syntax + parse errors), `Canvas`, `Surface`, `Controller`, `Port`, `PortRun`, `PortAddressing`, `Scenery`, `View`, `CameraSpec`, `StageCommand` (§16.1), `ImportReport`/`ImportPlan` (dry run), diagnostics `S0001–S1999`, `PixelTable` versions (`TopologyVersion`, `GeometryVersion`) and emitter ranges (via R2), coordinate convention (SC-03-3) | Stage editor, patch view, import, preview geometry |
-| **04 output-protocols** | `DeviceHealth`, `HealthState`, `HealthReason`, `DeviceEvent` (`Discovered`, `Updated`, `Lost`, `Health`, `SourceConflict`, `InterfaceChanged`), `DiscoveredDevice`, `SuggestedController`, `PlanSummary` (`output.plan` read API), `PsuMeter` (in `MeterBlock.psu`), `SafetyCaps.identify_max`, `IcDb::search` results (via a query method), `OutputCmd::{Identify, TestPattern}` semantics (through R10), calibration helpers (`primaries_to_matrix`, `cct_to_xy`) as wasm or golden vectors, diagnostics E04xx/W04xx | Output mode, power panel, wizards |
-| **05 mixer-performance** | `Track`, `ChannelStrip`, `Insert`, `Send`, `TrackScope`, `XfadeAssign`, `Bus`, `Master`, `Slot`, `Clip`, `ClipTiming`, `LaunchSettings`, `LaunchMode`, `FollowActions`, `TransitionSpec`, `Scene`, `Quantize`, `CrossfaderSettings`, `DeckPresetOptions`, `AutoChangeSpec`, `Modulator`, `ModulatorKind`, `ModRoute`, `ModSource`, `Polarity`, `ModCurve`, `ModMode`, `Macro`, `Mapping`, `InputSource`, `MidiPattern`, `MapTarget`, `Action`, `MapTransform`, `Takeover`, `ControllerProfile`, `ControlDef`, `CueList`, `Cue`, `CueAction`; commands `MixerCommand`, `SessionCommand`, `ModulationCommand`, `MappingCommand`, `CueCommand`; runtime `SessionSnapshot`, `TrackSnap`, `TransportSnapshot`, `MeterBlock`, `StripMeter` (`color_avg`), `SessionRtEvent`; API methods `mapping.learn.begin/end`, `cue.go/back/goto`, `perf.flash`, `autopilot.set`, `input.key`; diagnostics `W05-*`/`E05-*`/`I05-*`; layout hint `Track.ui.layout = "decks"` | Perform mode, mixer, decks, modulation, mapping, cues |
-| **06 arrangement-persistence** | `Arrangement`, `TempoMap`, `TempoPoint`, `MeterPoint`, `Marker`, `TrackLane`, `TlClip`, `Warp`, `Fade`, `AutomationLane`, `LaneKind`, `Breakpoint`, `Curve` (Hold/Linear/Power/Bezier/Smooth), `ClipEnvelope`, `Region`, `RecordSettings`, `TimeBase`, `TlPos`; `ArrangementCommand` (§5.1) incl. `SetPoints`, `CommitTake`; record modes; Readback bits `arr_overridden`, `bta_needed`; timecode status; FSEQ/xsq import reports; project open/recover flows; thinning tolerance rule (§10.6) for client-side drawing parity | Arrange mode, recording UX, import dialogs |
-| **08 ai** | Agent origins in history/presence; `approval.request` payloads; branch diffs (`branch.diff`); co-pilot state (M5, via 05 auto-pilot yield + 08 status topic, TBD by 08); camera-mapping job progress; prompt endpoints for text→patch/shader (via 08 tools) | Approval sheet, AI panels (M5) |
+| **01 engine-runtime-api** | Protocol (`lux-api::proto`, TS-generated into `src/gen/proto.ts`): `session.hello/set/bye`, `sys.ping/status/logs/profile.start`, `doc.snapshot/get/query`, `cmd.apply/validate`, `txn.*`, `undo/redo`, `history.list/jump`, `gesture.begin/end`, `live.set/release/trigger/capture`, `transport.*`, `clip.*`, `scene.*`, `output.arm/disarm/blackout/freeze/dim/identify`, `panic`, `sub.add/remove`, `stream.open/close/update`, `project.*`, `asset.upload.*`, `catalog.nodes`, `params.list`, `presence.set`, `approval.respond`, `branch.*` (M5), `auth.pairing.start`; notifications `doc.patch`, `doc.reset`, `history.changed`, `diag`, `ctl.slots`, `live.state`, `engine.status`, `health`, `telemetry`, `log`, `devices`, `presence`, `gesture.preempted`, `approval.request`, `client.error`; binary `LXB1` streams (pixels, surface, node_tap, values, meters, audio, telemetry_frames); REST `/api/v1/health`, `/assets`, `/pair`, `/profile/last.json`. Types: `CommandEnvelope`, `ApplyResult`, `Command` (+ `SetProperty`, `ListOp`), `LiveOp`, `ParamPath`, `DocPath`, `ParamMeta`, `Value`, `Curve`, `Unit`, `Diagnostic`, `Severity`, `LuxError`, `ValidationReason`, `EngineStatus`, `Health`, `HealthIssue`, `FrameStats`, `NodeTiming`, `UndoEntry` (list view), `Origin`, `ClientKind` (01 §6.5), `SourceTag` (01 §5.3; both single definitions, ERRATA E11, referenced and never re-declared here), `PatchOrigin` (incl. `seq`, R1), `GroupRef`; permissions incl. `scan.run` and `safety.config` (01 §15.2). Runtime discovery file (§2.3 of 01) | Everything |
+| **02 node-graph** | `Graph`, `NodeInstance`, `Edge`, `PortRef`, `PortKey`, `GraphKind`, `GraphInterface`, `SubgraphRef`, `ExposedParam`, `GraphCommand` variants (§4.7), `NodeDescriptor`, `PortDescriptor`, `ParamDescriptor`, `ParamKind`, `Category`, `PortTypeSpec`, `AutoConverter`, `ConverterKind`, `EdgeConversionParams`, `Diagnostic` codes E01xx–W09xx + `QuickFix`, `ResolvedTypes`, `FaultState`, `ErrorPolicy`, `NodePreset`, `Preset`, `MorphState`, `GraphOwner` (`Clip{track, clip, voice}`, `Transition{track}`, `Insert`, `Modulator`, `Preview{session}`; ERRATA E9), `GraphCompileState`, preview taps (`PreviewKind::{Thumb, Frame, Scalar}`), compatibility matrix (§3.5) as generated data | Node editor, thumbnails, perf overlay, presets |
+| **03 stage-mapping** | `Stage`, `Prop`, `PropModel` (+ JSON Schema for forms), `Transform3`, `Assembly`, `Group`, `SubProp`, `Tag`, `NamedSelection`, `SelectionExpr` (string syntax + parse errors), `Canvas`, `Surface`, `Controller` (identity, endpoint, ports, runs, `enabled`, tags, discovery), `Port`, `PortRun`, `PortAddressing` (the single addressing description), the hosted data-only output types in `lux-stage::output_doc` (fields owned by 04, ERRATA E3), `Scenery`, `View`, `CameraSpec`, `StageCommand` (§16.1), `ImportReport`/`ImportPlan` (dry run), diagnostics `S0001–S1999`, `PixelTable` versions (`TopologyVersion`, `GeometryVersion`) and emitter ranges (via R2), coordinate convention (SC-03-3) | Stage editor, patch view, import, preview geometry |
+| **04 output-protocols** | `DeviceHealth`, `HealthState`, `HealthReason`, `DeviceEvent` (`Discovered`, `Updated`, `Lost`, `Health`, `SourceConflict`, `InterfaceChanged`), `DiscoveredDevice`, `SuggestedController`, `PlanSummary` (`output.plan` read API), `PsuMeter` (in `MeterBlock.psu`), `SafetyCaps.identify_max`, `IcDb::search` results (via a query method), `ControllerOutput`/`PortOutput`, `ProtocolSettings`, `UniverseLayout`, `ColorProfile`, `LookCurve`, `EncodeCurve`, `PowerModel`, `Psu` (field specs; hosted in `lux-stage::output_doc`), `OutputCmd::Identify` (emergency identify), `TestPattern`/`TestPatternRequest` and `ScanMode` (04 §10.8.1; Render-generated, ERRATA E13), port param paths `/outputs/{controllerId}/ports/{portIndex}/{param}` (ERRATA E4), calibration helpers (`primaries_to_matrix`, `cct_to_xy`) as wasm or golden vectors, diagnostics E04xx/W04xx | Output mode, power panel, wizards |
+| **05 mixer-performance** | `Track`, `ChannelStrip`, `Insert`, `Send`, `TrackScope`, `XfadeAssign`, `Bus`, `Master`, `Slot`, `Clip`, `ClipTiming`, `LaunchSettings`, `LaunchMode`, `FollowActions`, `TransitionSpec`, `Scene`, `Quantize`, `CrossfaderSettings`, `DeckPresetOptions`, `AutoChangeSpec`, `Modulator`, `ModulatorKind`, `ModRoute`, `ModSource`, `Polarity`, `ModCurve`, `ModMode`, `Macro`, `Mapping`, `InputSource`, `MidiPattern`, `MapTarget`, `Action`, `MapTransform`, `Takeover`, `ControllerProfile`, `ControlDef`, `CueList`, `Cue`, `CueAction`; commands `MixerCommand`, `SessionCommand`, `ModulationCommand`, `MappingCommand`, `CueCommand`; runtime `SessionSnapshot`, `TrackSnap`, `MeterBlock`, `StripMeter` (`color_avg`), `SessionRtEvent`; API methods `mapping.learn.begin/end`, `cue.go/back/goto`, `perf.flash`, `autopilot.set`, `input.key`; tempo-input semantics (tap, nudge, Link, MIDI clock, AudioFollow arbitration and flywheel, 05 §8); param paths `/master/{intensity\|crossfader\|…}`, `/tracks/{t}/mixer/…` (SC-05-2); diagnostics `W05-*`/`E05-*`/`I05-*`; layout hint `Track.ui.layout = "decks"` | Perform mode, mixer, decks, modulation, mapping, cues |
+| **06 arrangement-persistence** | Transport (single owner, ERRATA E1): `TransportState`/`TransportSnapshot` (06 §7.2, incl. `beat_at()`, `time_sig`, `TransportSource`), `TransportOp` (06 §7.3), stop semantics (06 §7.4); `Arrangement`, `TempoMap`, `TempoPoint`, `MeterPoint`, `Marker`, `TrackLane`, `TlClip`, `Warp`, `Fade`, `AutomationLane`, `LaneKind`, `Breakpoint`, `Curve` (Hold/Linear/Power/Bezier/Smooth), `ClipEnvelope`, `Region`, `RecordSettings`, `TimeBase`, `TlPos`; `ArrangementCommand` (§5.1) incl. `SetPoints`, `CommitTake`; record modes; Readback bits `arr_overridden`, `bta_needed`; timecode status; FSEQ/xsq import reports; project open/recover flows; thinning tolerance rule (§10.6) for client-side drawing parity; project layout and per-file schema tags (06 §16.1, the single authority, ERRATA E18) | Arrange mode, recording UX, import dialogs |
+| **08 ai** | Agent origins in history/presence; `approval.request` payloads; branch diffs (`branch.diff`); co-pilot state (M5; `ClientKind::CoPilot` / `SourceTag::CoPilot`, 05 auto-pilot yield + 08 status topic); camera-mapping job progress (08 §13.3 over 04 `ScanMode`, `scan.run`); prompt endpoints for text→patch/shader (via 08 tools) | Approval sheet, AI panels (M5) |
 
 ### 25.2 What 07 provides
 
 | To | Item | Notes |
 |---|---|---|
-| **01** | Protocol validation by a real client; requirements R1–R16 (§25.3); `instance` ULID per Studio install, `client.kind = "studio" \| "studio-web" \| "studio-show"` | |
+| **01** | Protocol validation by a real client; requirements R1–R16 (§25.3, accepted and consolidated into 01 §10–§11 per ERRATA E22; R11 is 05's); `instance` ULID per Studio install; uses 01's `ClientKind::{Studio, StudioWeb, StudioShow}` (serde `studio`/`studio-web`/`studio-show`) — no 07-local kind list (ERRATA E11) | |
 | **02** | `Graph.ui` schema `luxgraph/ui-graph@1` (§8.10); `NodeInstance.pos` writes via `MoveNodes`; preview-tap demand profile (≤ 8 stable taps, hysteresis) | 02 treats `ui` as opaque |
 | **03** | Prop editor operations as commands (gizmo gestures at ≤ 30 Hz, `SetTransform`, `AddProp`, `PatchRun`…); import dry-run review UX; shared camera bookmarks via `AddView` | |
 | **04** | Device list/adoption UI, identify/test UI, power and calibration wizards, plan diagnostics display | |
@@ -1836,7 +2064,9 @@ At startup a 300 ms micro-benchmark renders 250 k instanced bulbs offscreen and 
 | **06** | Timeline UI; client-side RDP thinning identical to 06 §10.6 (golden-tested) so drawn automation commands are deterministic; `AutomationLane.height` written as a UI hint | |
 | **08** | UI surfaces for approval/branch review; all onboarding flows are command-based (agents can replicate); the search palette's action registry IDs are stable for agent "explain UI" features | |
 
-### 25.3 Protocol requests (additive; owners must accept or counter-propose)
+### 25.3 Protocol requests (status: all accepted)
+
+**Status (ERRATA E22).** All requests are accepted. R1–R10 and R12–R16 are consolidated into 01 (§10.3 method catalogue, §10.4 notifications, §10.8 binary streams, §11 REST; payload owners as listed); R11 is accepted by 05 (`TrackSnap.follow_due_beat`, `pending_kind`). R10's pattern enum is **04's** `TestPattern` (one enum, one shape, ERRATA E13). The table records the rationale; the owning specs are normative for shapes.
 
 | ID | Owner | Request | Why |
 |---|---|---|---|
@@ -1849,7 +2079,7 @@ At startup a 300 ms micro-benchmark renders 250 k instanced bulbs offscreen and 
 | R7 | 01 + 02 | Generated TS artefacts: `compat.ts` (02 §3.5 matrix), `curves.ts` golden vectors for `ParamMeta.curve` normalize/denormalize, `ConverterKind` glyph metadata | Instant client-side highlighting identical to the compiler |
 | R8 | 02 + 01 | Query `graph.types { graph, instance? } → { ports: [{node, port, resolved: PortTypeSpec, rate, latency}] , epoch }` (or included per graph in `diag`) | Wire colours from resolved types |
 | R9 | 01 | Notification `telemetry.layout { epoch, instances: [{ idx, owner: GraphOwner, graph: GraphId, nodes: [NodeId], kernels: [{id, nodes:[u32]}] }] }` | Map `NodeTiming{instance,node}` indices to ids for the perf overlay |
-| R10 | 01 + 04 | `output.identify { controller, port?, target?: {prop} \| {fixture}, pattern, duration_s? }`; new `output.test_pattern { controller, port?, pattern: TestPattern, on: bool }` mapped to `OutputCmd::TestPattern`; `engine.status` lists active test overlays | Patch-mode tools (§11.5) |
+| R10 | 01 + 04 | `output.identify { controller, port?, target?: {prop} \| {fixture}, pattern, duration_s? }`; `output.test_pattern` taking 04's `TestPatternRequest { controller, port? (physical port number), pattern: TestPattern, on, confirm? }`, generated on Render as a master-Frame override (04 §10.8.1; `OutputCmd::TestPattern` is bookkeeping only); `engine.status` lists active test overlays | Patch-mode tools (§11.5) |
 | R11 | 05 | `TrackSnap` gains `follow_due_beat: Option<f64>` and `pending_kind` | Follow-action countdown ring, stop vs launch pending |
 | R12 | 01 + 05 | Allow `UndoPolicy::Skip` for cosmetic clip thumbnail updates (`Set /clips/{id}/thumbnail`), or a dedicated non-undoable `SessionCommand::SetThumbnail` | Auto-thumbnails must not pollute undo |
 | R13 | 05 + 01 | Subscription topic `mapping.takeover { filter: {paths} }` → `{ items: [{mapping, path, hw_norm, engaged, source}] }` latest-wins ≤ 15 Hz | Ghost caps (§16.2) |
@@ -1857,21 +2087,16 @@ At startup a 300 ms micro-benchmark renders 250 k instanced bulbs offscreen and 
 | R15 | 06 | `arrangement.audio.peaks { from, to, buckets } → f32 min/max pairs` (or a peaks asset) | Waveform in the timeline |
 | R16 | 05 | `mapping.devices` query/topic: connected MIDI/HID devices, matched profile, activity counter | Controllers panel |
 
-Sketch of the additive Rust types (to live in `lux-api::proto`, generating TS):
+Sketch of the additive Rust types as accepted (in `lux-api::proto`, generating TS; 01 is normative). `TestPattern`/`TestPatternRequest` are **not** re-declared here: they are 04's (04 §10.8.1), mirrored into `lux-api::proto`.
 
 ```rust
 #[derive(Serialize, Deserialize, JsonSchema, specta::Type)]
-pub struct PatchOrigin { pub client: ClientId, pub kind: OriginKind, pub label: Option<String>, pub seq: Option<u64> }   // R1
+pub struct PatchOrigin { pub client: ClientId, pub kind: ClientKind /* 01 §6.5 */, pub label: Option<String>, pub seq: Option<u64> }   // R1
 
 #[derive(Serialize, Deserialize, JsonSchema, specta::Type)]
 pub struct StageLayout { pub epoch: u32, pub topo_version: u64, pub geom_version: u64, pub len: u32, pub emitter_count: u32 } // R2
 
-#[derive(Serialize, Deserialize, JsonSchema, specta::Type)]
-#[serde(tag = "kind")]
-pub enum TestPattern { SolidR, SolidG, SolidB, SolidW, ColorOrder, Chase { speed_hz: f32 }, SingleNode { k: u32 }, GradientRamp, Count, FullWhite /* requires confirm token */ }
-
-#[derive(Serialize, Deserialize, JsonSchema, specta::Type)]
-pub struct TestPatternRequest { pub controller: ControllerId, pub port: Option<u16>, pub pattern: TestPattern, pub on: bool, pub confirm: Option<String> } // R10
+// R10: uses lux_output::TestPattern / TestPatternRequest (04 §10.8.1), re-exported by lux-api::proto.
 
 #[derive(Serialize, Deserialize, JsonSchema, specta::Type)]
 pub struct TakeoverItem { pub mapping: MappingId, pub path: ParamPath, pub hw_norm: f32, pub engaged: bool, pub source: CompactString } // R13
@@ -1886,16 +2111,20 @@ pub struct KernelInfo { pub id: u32, pub nodes: Vec<u32> }
 
 ---
 
-## 26. Spine changes proposed
+## 26. Spine changes (status: folded into spine)
 
-| ID | Spine § | Change | Rationale |
+All six proposals were **ACCEPTED** in `ERRATA-review-1` and are **folded into the spine** (`00-architecture.md` §18). They are kept here as a record of what 07 relies on; the spine text is normative.
+
+| ID | Spine § | Change (as folded) | Status |
 |---|---|---|---|
-| SC-07-1 | §15 | Add UI targets: "Studio UI holds 60 fps on a mid-range laptop with a 1 M-pixel stage previewed via a decimated stream; local gesture echo within one display frame; pad press → launch request sent ≤ 2 ms" | Spine §16 states 60 fps for effects but no end-to-end UI responsiveness target; G2/G3 make the Studio testable |
-| SC-07-2 | §2 principle 1 (clarification) | "Nothing is UI-only" applies to **engine state and capabilities**. Per-user presentation state (panel layout, viewport, camera, zoom) is client-local and deliberately *not* in the Document; shared presentation data (node positions, comments, camera bookmarks, show layouts) is in the Document | Avoids diff noise and multi-user fights over viewports while keeping remote UIs consistent |
-| SC-07-3 | §14 milestones | Move a **basic Show mode** (locked layout, big touch targets, blackout/panic/FTB, scene list, master, tablet pairing and operator web build) into **M2**; M4 keeps the full show-layout editor, cue lists and the show-mode audit gate | M2 is "Live": performing without a safe, locked operator surface and a tablet remote is not realistic; M4's show mode becomes the polished version |
-| SC-07-4 | §4 tech table (additive) | Studio-internal choices: vanilla-extract (typed CSS from tokens), ELK.js (graph auto-layout), CodeMirror 6 (shader editor), `lz4_flex` compiled to wasm (stream decode, shared with engine), Ladle (widget stories), OffscreenCanvas workers for 3D/timeline | Records decisions that affect the design-token and performance requirements of §16 |
-| SC-07-5 | §16 (clarification) | Glass over the 3D viewport may use a pre-blurred viewport copy instead of CSS `backdrop-filter` (same look, avoids compositor readbacks); "low-FX" may be entered automatically when UI frame time exceeds budget | Keeps the 60 fps requirement achievable on WebKit-based webviews |
-| SC-07-6 | §3 (clarification) | Each Studio window is an independent API client; the remote web build includes route-split operator/show bundles and a PWA manifest | Failure isolation between windows; tablet start-up time |
+| SC-07-1 | §15 | UI targets: the Studio UI holds 60 fps on a mid-range laptop with a 1 M-pixel stage previewed via a decimated stream; local gesture echo within one display frame; pad press → launch request sent ≤ 2 ms (§1.1 G2/G3, §23) | Folded into spine |
+| SC-07-2 | §2 principle 1 (clarification) | "Nothing is UI-only" applies to engine state and capabilities. Per-user presentation state (panel layout, viewport, camera, zoom) is client-local and not in the Document; shared presentation data (node positions, comments, camera bookmarks, show layouts) is in the Document. 06's `.user/` is optional and non-Document; the Studio does not use it (§4.9, ERRATA E18) | Folded into spine |
+| SC-07-3 | §14 milestones | Basic Show mode (locked layout, big touch targets, blackout/panic/FTB, scene list, master, tablet pairing and operator web build) in **M2**; M4 keeps the full show-layout editor, cue lists and the show-mode audit gate | Folded into spine (§14 M2/M4) |
+| SC-07-4 | §4 tech table (additive) | Studio-internal choices: vanilla-extract, ELK.js, CodeMirror 6, `lz4_flex` compiled to wasm, Ladle, OffscreenCanvas workers for 3D/timeline | Folded into spine (§4 "Studio internals") |
+| SC-07-5 | §16 (clarification) | Glass over the 3D viewport may use a pre-blurred viewport copy instead of CSS `backdrop-filter`; low-FX may be entered automatically when UI frame time exceeds budget. Does not relax §16 (§7.2, §7.6) | Folded into spine (§16 clarification) |
+| SC-07-6 | §3 (clarification) | Each Studio window is an independent API client (`ClientKind` per 01 §6.5); the remote web build includes route-split operator/show bundles and a PWA manifest | Folded into spine (§3) |
+
+07 proposes no further spine changes.
 
 ---
 
@@ -1934,6 +2163,8 @@ pub struct KernelInfo { pub id: u32, pub nodes: Vec<u32> }
 * **Selection/marquee:** selection results are invariant under camera roll for orthographic views.
 
 ### 27.4 Visual tests (Playwright screenshots)
+
+The normative visual-regression suite for spine §16 is **§7.11 (VD-1…VD-10)**; the items below are its inputs and environment.
 
 * Design-system page: every token swatch, every widget state, elevation and glow demos (deterministic: glows driven by a fixed synthetic meter value; animations paused via `prefers-reduced-motion` emulation + a test clock).
 * Each mode against a **mock engine** (`tests/mock-engine`, a TS server replaying recorded protocol traffic) with canonical projects: empty, demo (2 tracks), large (200 props, 300-node graph, 32×32 session).
@@ -1975,19 +2206,21 @@ The scenario suite of §23.2 on GPU runners (Chromium + one WebKit) with Chrome 
 
 ## 28. Milestone breakdown
 
-### M0 — First light (minimal, concrete)
+### M0 — First light
 
-The spine's M0 has no Studio and 01 SC-10 has no network API in M0, so 07's M0 is limited to foundations that de-risk M1 and need no engine connection:
+**No 07 items.** The unified M0 scope (ERRATA E15, spine §14.1) excludes `apps/studio` and `lux-api`; there is no network API and no stream to decode in M0 (01 SC-10). The former 07 M0 content (Studio scaffold, design tokens and `/design` page, LXB1 parser and lz4/delta decoder) moves to the start of M1. Nothing in M0 depends on 07.
+
+### M1 — Studio
+
+**Foundations (formerly 07 M0; the first M1 deliverables):**
 
 | Item | Exit criterion |
 |---|---|
-| `apps/studio` scaffold (Vite + React + TS strict, ESLint incl. `no-raw-color`, vitest, Playwright) builds in the workspace CI | CI green on Linux/macOS/Windows runners |
-| `src/design/tokens.ts` + vanilla-extract CSS vars + `/design` page with GlassPanel, Knob, Fader, Pad, Meter, GlowChip in all states (static data) | Screenshot goldens committed; contrast test passes for text tokens on `base.*` and `glass.fill` |
-| `preview/lxb1.ts` header parser + reassembler + wasm `lz4_flex` decode + delta XOR, against hand-written fixtures from 01 §10.8 byte layout | Unit tests (§27.1 LXB1, lz4/delta) green; zero allocations growth over 10 k frames (heap snapshot test) |
+| `apps/studio` scaffold (Vite + React + TS strict, ESLint incl. `no-raw-color`/`no-raw-shadow`, vitest, Playwright) in the workspace CI | CI green on Linux/macOS/Windows runners |
+| `src/design/tokens.ts` + `recipes.css.ts` + vanilla-extract CSS vars + `/design` page with GlassPanel, GlassPopover, raised card, ClipSlot/Pad, Knob, Fader, Button/Toggle, ColorChip/GlowChip, Meter, ValueField in all states (synthetic data) | VD-1, VD-2, VD-3, VD-8, VD-10 goldens committed and green; contrast test passes for text tokens on `base.*` and glass fills |
+| `preview/lxb1.ts` header parser + reassembler + wasm `lz4_flex` decode + delta XOR, against Rust-generated fixtures from 01 §10.8 (`lux-api` exists from M1) | Unit tests (§27.1 LXB1, lz4/delta) green; no heap growth over 10 k frames (heap snapshot test) |
 
-Not in M0: Tauri shell, any engine connection, node editor, 3D.
-
-### M1 — Studio
+**Then:**
 
 * Tauri shell + SidecarManager (spawn/attach/restart, runtime file, quit-with-show-running); web build served by engine (editor role, desktop browsers).
 * EngineClient: net worker, handshake/resume, subscriptions manager, RPC, error mapping, pairing screen (web).
@@ -1998,8 +2231,8 @@ Not in M0: Tauri shell, any engine connection, node editor, 3D.
 * 3D preview (instanced bulbs, bloom, tonemap, decimation controller, OffscreenCanvas worker + main fallback), 2D PiP preview, design colour mode; pixel geometry (R2).
 * Perform (basic, per 05 M1): mixer strips (opacity/intensity/blend/mute/solo, inserts with bypass/mix, sends, groups), meters, simple clip slots (immediate launch).
 * Output (basic): controllers list with health, port strips with drag-to-patch, port inspector, identify device/port (R10).
-* Design system complete for all M1 widgets; a11y basics (keyboard, ARIA sliders/grid, reduced motion); low-FX auto mode.
-* Exit: §27.6 tests 1–9, 12; §23.2 Stage and Content scenarios; design checklist §7.9.
+* Design system complete for all M1 widgets (§7: glass, ≥ 3 elevations, physical controls, data-driven glow, bloom in stage preview and node thumbnails, pre-blurred viewport glass); a11y basics (keyboard, ARIA sliders/grid, reduced motion); low-FX auto mode.
+* Exit: §27.6 tests 1–9, 12; §23.2 Stage and Content scenarios; design checklist §7.9 and VD-1…VD-10 (§7.11) green on Chromium.
 
 ### M2 — Live
 
@@ -2008,10 +2241,11 @@ Not in M0: Tauri shell, any engine connection, node editor, 3D.
 * Deck layout (§14) with crossfader, FX rack, auto-pilot UI.
 * Modulation UX (§17): modulators panel, macros, drag-to-modulate, rings, route inspector.
 * Mapping UX (§16): learn overlay (MIDI/OSC/key), conflicts, badges, ghosts (R13), mapping browser, controllers panel + controller view (R16), templates.
-* Audio panel (bands, beat, BPM), tap/Link UI, transport.
+* Audio panel (bands, beat, BPM), tap/Link UI, transport (06 `TransportOp`, tempo-source selector over 06 `TransportSource`, stop semantics per 06 §7.4).
 * Basic Show mode + tablet operator build + pairing QR (SC-07-3).
 * Approval sheet for agents (MCP arrives in M2).
-* Exit: §27.6 tests 10–11; Perform and Tablet scenarios of §23.2; show audit items 1–5.
+* Bloom on live clip tiles and posters (§7.10); data-driven glows on session grid, mixer and decks (§7.4).
+* Exit: §27.6 tests 10–11; Perform and Tablet scenarios of §23.2; show audit items 1–5; VD-1…VD-10 also green on WebKit (web build).
 
 ### M3 — Stage
 
@@ -2020,6 +2254,7 @@ Not in M0: Tauri shell, any engine connection, node editor, 3D.
 * Output-faithful and Wire colour modes (R4); LED look panel; power-limited outlines.
 * Surfaces/warp/mask/blend editor; surface preview streams (R6 for remote).
 * TLS fingerprint pinning UX; HID devices in controllers panel.
+* FSEQ import dialog with report (06 FSEQ reader and `lux.media.seq@1` node are M3, SC-06-10).
 * Exit: patch a 50-controller imported show end to end via UI; output-faithful matches virtual-receiver capture within ΔE ≤ 3 on the golden scene.
 
 ### M4 — Arrangement
@@ -2027,12 +2262,12 @@ Not in M0: Tauri shell, any engine connection, node editor, 3D.
 * Timeline (§15): lanes, clips, tempo/meter lane, markers, regions, zoom/snap, automation tools, overridden lanes, BTA, recording UX, timecode readout, sync calibration tool, audio waveform (R15).
 * Cue lists and action macros UI (§18).
 * Full Show mode: layout editor (`studio.show_layouts`), all show widgets, audit gate §19.6 complete.
-* FSEQ/xsq import dialogs with reports.
+* xLights `.xsq` import dialog with report; FSEQ export dialog (06 M4).
 * Exit: Arrange scenario of §23.2; record a 10-minute session performance and edit it; show-mode audit passes.
 
 ### M5 — AI
 
-* Prompt panels for text→patch/shader with branch preview (preview-only `CompiledShow`, 01 §13.5) and diff review; co-pilot indicators/suggestion chips in Perform; camera auto-mapping wizard (capture guidance, progress, apply `ApplyScan` with review); generative video node UI; modulation matrix view; offline-rendered filmstrips for timeline clips.
+* Prompt panels for text→patch/shader with branch preview (preview-only `CompiledShow`, 01 §13.5) and diff review; co-pilot indicators/suggestion chips in Perform; camera auto-mapping wizard over 04 `ScanMode` (requires `scan.run`; capture guidance, progress, SCAN device chips, abort on blackout/panic, apply `ApplyScan` with review); generative video node UI; modulation matrix view; offline-rendered filmstrips for timeline clips.
 
 ### M6 — Scale
 
@@ -2059,3 +2294,7 @@ Not in M0: Tauri shell, any engine connection, node editor, 3D.
 | Q13 | Timeline renderer | (a) Canvas 2D; (b) WebGL | **(a)**; switch dense automation lanes to WebGL only if > 200 k visible points per frame is a real case |
 | Q14 | Undo scope in Studio with several human editors | (a) global (01 Q1); (b) "mine" by default when ≥ 2 editors are connected | **(a)** with the origin-aware undo button (§21.7); offer "Undo my last change" as a separate action using `scope: "mine"` |
 | Q15 | Remote tablet auth persistence | (a) device token in IndexedDB (WebCrypto-wrapped); (b) re-pair each session | **(a)** with token expiry configurable by admin (01 `TokenRecord.expires`), and a visible "Forget this device" |
+
+---
+
+Reconciled with ERRATA-review-1 (E-items: E1, E3, E4, E5, E6, E7, E8, E9, E10, E11, E13, E15, E18, E22; spine-change verdicts SC-07-1 … SC-07-6 folded, SC-08-1/SC-08-5 and SC-05-9 applied to the UI).

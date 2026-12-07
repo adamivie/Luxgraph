@@ -1,0 +1,259 @@
+{
+  "$id": "https://luxgraph.dev/schema/layout/1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "layout",
+  "description": "Root of a layout file.",
+  "type": "object",
+  "properties": {
+    "bounds": {
+      "description": "Stage bounds `[min, max]`.",
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "format": "float"
+        },
+        "maxItems": 3,
+        "minItems": 3
+      },
+      "maxItems": 2,
+      "minItems": 2
+    },
+    "emitters": {
+      "description": "Emitters in PixelTable order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LayoutEmitter"
+      }
+    },
+    "pixel_count": {
+      "description": "Pixel count.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "pos": {
+      "description": "Per pixel world position (metres, RH, Y up).",
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "format": "float"
+        },
+        "maxItems": 3,
+        "minItems": 3
+      }
+    },
+    "schema": {
+      "description": "Schema tag, `luxgraph/layout@1.<minor>.<patch>`",
+      "type": "string",
+      "pattern": "^luxgraph/layout@1(\\.[0-9]+){0,2}$"
+    },
+    "wire_index": {
+      "description": "Per pixel wire index within its emitter (`prop_local`).",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      }
+    },
+    "wires": {
+      "description": "Wire segments (one per contiguous pixel run on a port).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LayoutWire"
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "pixel_count",
+    "bounds",
+    "emitters",
+    "pos",
+    "wires"
+  ],
+  "$defs": {
+    "LayoutEmitter": {
+      "description": "An emitter entry.",
+      "type": "object",
+      "properties": {
+        "first": {
+          "description": "First pixel.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "id": {
+          "description": "Emitter id text (the ULID; fixtures are prefixed `fixture:`).",
+          "type": "string"
+        },
+        "len": {
+          "description": "Pixel count.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "name": {
+          "description": "Name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "first",
+        "len"
+      ]
+    },
+    "LayoutWire": {
+      "description": "One contiguous pixel run on a controller port.",
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "Protocol address.",
+          "$ref": "#/$defs/WireAddress"
+        },
+        "bytes_per_px": {
+          "description": "Bytes per pixel.",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "controller": {
+          "description": "Controller.",
+          "$ref": "#/$defs/Ulid"
+        },
+        "count": {
+          "description": "Count.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "node_offset": {
+          "description": "Wire node offset of the run's first node within the port (after nulls, gaps and\n`reverse`); lux-output turns it into the protocol address.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "order": {
+          "description": "Wire emitter order, e.g. `\"GRB\"`, `\"GRBW\"` (filled by lux-output).",
+          "type": "string"
+        },
+        "pixel_first": {
+          "description": "First pixel (stream order).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "port": {
+          "description": "Physical port number.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "protocol": {
+          "description": "Protocol name (`artnet`, `sacn`, `ddp`), filled by lux-output.",
+          "type": "string"
+        },
+        "step": {
+          "description": "+1 / −1.",
+          "type": "integer",
+          "format": "int8",
+          "maximum": 127,
+          "minimum": -128
+        }
+      },
+      "required": [
+        "controller",
+        "port",
+        "protocol",
+        "pixel_first",
+        "count",
+        "step",
+        "order",
+        "bytes_per_px",
+        "address"
+      ]
+    },
+    "Ulid": {
+      "description": "ULID, 26 characters of Crockford base32",
+      "type": "string",
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$"
+    },
+    "WireAddress": {
+      "description": "Where a wire segment's bytes live in the protocol.",
+      "oneOf": [
+        {
+          "description": "Not yet resolved (stage-only export).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unresolved"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Universe-based (Art-Net / sACN): first byte at `universe`, 1-based `channel`.",
+          "type": "object",
+          "properties": {
+            "channel": {
+              "description": "1-based channel.",
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "universe"
+            },
+            "universe": {
+              "description": "Universe.",
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "universe",
+            "channel"
+          ]
+        },
+        {
+          "description": "Byte-offset based (DDP).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "bytes"
+            },
+            "offset": {
+              "description": "Byte offset in the device stream.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "offset"
+          ]
+        }
+      ]
+    }
+  }
+}

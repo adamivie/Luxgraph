@@ -1,0 +1,30 @@
+[package]
+name = "lux-model"
+description = "LuxGraph document model: the imbl Document, data-only doc types of every subsystem, schema tags, param table, read-only M0 project loader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lux-core.workspace = true
+lux-ic.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+schemars.workspace = true
+imbl.workspace = true
+indexmap.workspace = true
+smallvec.workspace = true
+smol_str.workspace = true
+compact_str.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

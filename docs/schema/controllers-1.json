@@ -1,0 +1,443 @@
+{
+  "$id": "https://luxgraph.dev/schema/controllers/1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "controllers",
+  "description": "`stage/controllers.json`: controllers with ports, runs and embedded 04 payloads (03 §19).",
+  "type": "object",
+  "properties": {
+    "controllers": {
+      "description": "Controllers.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Controller"
+      }
+    },
+    "schema": {
+      "description": "Schema tag, `luxgraph/controllers@1.<minor>.<patch>`; must be the first key",
+      "type": "string",
+      "pattern": "^luxgraph/controllers@1(\\.[0-9]+){0,2}$"
+    }
+  },
+  "required": [
+    "schema"
+  ],
+  "$defs": {
+    "ColorOrder": {
+      "description": "Wire colour order: \"Rgb\" | \"Rbg\" | \"Grb\" | \"Gbr\" | \"Brg\" | \"Bgr\" | {\"Custom\": [emitters]}"
+    },
+    "Controller": {
+      "description": "A controller (03 §12.1, merged per errata E3).",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "The only enable flag (live at `/outputs/{controllerId}/enabled`).",
+          "type": "boolean",
+          "default": true
+        },
+        "id": {
+          "description": "Id.",
+          "$ref": "#/$defs/Ulid"
+        },
+        "name": {
+          "description": "Name.",
+          "type": "string"
+        },
+        "output": {
+          "description": "Protocol / timing / colour payload (04).",
+          "$ref": "#/$defs/ControllerOutput"
+        },
+        "ports": {
+          "description": "Ports in physical order.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Port"
+          }
+        },
+        "tags": {
+          "description": "Tags.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Tag"
+          }
+        },
+        "transport": {
+          "description": "Endpoint.",
+          "$ref": "#/$defs/Transport"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "transport",
+        "output"
+      ]
+    },
+    "ControllerOutput": {
+      "description": "04 controller output payload (protocol, interface, timing, pacing, sync, colour default, brightness); field schema owned by 04"
+    },
+    "EmitterId": {
+      "description": "Anything that emits light and owns PixelTable rows.",
+      "oneOf": [
+        {
+          "description": "A prop.",
+          "type": "object",
+          "properties": {
+            "Prop": {
+              "$ref": "#/$defs/Ulid"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Prop"
+          ]
+        },
+        {
+          "description": "A DMX fixture (M3).",
+          "type": "object",
+          "properties": {
+            "Fixture": {
+              "$ref": "#/$defs/Ulid"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Fixture"
+          ]
+        }
+      ]
+    },
+    "Grouping": {
+      "description": "04 port grouping: \"None\" | {\"ControllerGroups\": n} | {\"ReplicateInStream\": n}"
+    },
+    "Port": {
+      "description": "A physical port (03 §12.1).",
+      "type": "object",
+      "properties": {
+        "addressing": {
+          "description": "Addressing.",
+          "$ref": "#/$defs/PortAddressing",
+          "default": "Sequential"
+        },
+        "color_order": {
+          "description": "Colour order override of the IC default.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ColorOrder"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "grouping": {
+          "description": "Grouping (M0: None).",
+          "$ref": "#/$defs/Grouping",
+          "default": "None"
+        },
+        "ic": {
+          "description": "IC slug resolved in the `IcDb` (None for DMX).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "index": {
+          "description": "Physical port number (0-based storage); stable, used in param paths.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "kind": {
+          "description": "Kind.",
+          "$ref": "#/$defs/PortKind",
+          "default": "Pixel"
+        },
+        "max_pixels": {
+          "description": "Controller-model limit (S0803).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "null_pixels_end": {
+          "description": "Null pixels at the end.",
+          "type": "integer",
+          "format": "uint16",
+          "default": 0,
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "null_pixels_start": {
+          "description": "Null pixels at the start.",
+          "type": "integer",
+          "format": "uint16",
+          "default": 0,
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "output": {
+          "description": "04 payload.",
+          "$ref": "#/$defs/PortOutput",
+          "default": {
+            "bit_depth": "Auto",
+            "brightness": 1.0,
+            "color": null,
+            "ic_override": null,
+            "max_current_a": null,
+            "priority_class": 0,
+            "zone": null
+          }
+        },
+        "reverse": {
+          "description": "Reverse the whole port.",
+          "type": "boolean",
+          "default": false
+        },
+        "runs": {
+          "description": "Daisy chain.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PortRun"
+          }
+        }
+      },
+      "required": [
+        "index"
+      ]
+    },
+    "PortAddressing": {
+      "description": "Where a port's data starts (03 §12.2) — the single addressing description.",
+      "oneOf": [
+        {
+          "description": "Continue after the previous port (first port: protocol's first universe, channel 1).",
+          "type": "string",
+          "const": "Sequential"
+        },
+        {
+          "description": "Explicit universe and 1-based start channel.",
+          "type": "object",
+          "properties": {
+            "Absolute": {
+              "type": "object",
+              "properties": {
+                "start_channel": {
+                  "description": "1-based channel.",
+                  "type": "integer",
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0
+                },
+                "universe": {
+                  "description": "Universe.",
+                  "type": "integer",
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "universe",
+                "start_channel"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Absolute"
+          ]
+        },
+        {
+          "description": "The protocol addresses the port directly (DDP: running byte offset).",
+          "type": "string",
+          "const": "PortNative"
+        }
+      ]
+    },
+    "PortKind": {
+      "description": "Kind of port.",
+      "oneOf": [
+        {
+          "description": "Pixel port.",
+          "type": "string",
+          "const": "Pixel"
+        },
+        {
+          "description": "DMX universe (M3).",
+          "type": "string",
+          "const": "Dmx"
+        },
+        {
+          "description": "Protocol-level channel space (plain sACN universes).",
+          "type": "string",
+          "const": "Virtual"
+        }
+      ]
+    },
+    "PortOutput": {
+      "description": "04 port output payload (IC override, bit depth, brightness, colour profile, power); field schema owned by 04"
+    },
+    "PortRun": {
+      "description": "One element of a port's daisy chain (03 §12.1).",
+      "oneOf": [
+        {
+          "description": "A string of an emitter (or a node sub-range).",
+          "type": "object",
+          "properties": {
+            "String": {
+              "type": "object",
+              "properties": {
+                "emitter": {
+                  "description": "Emitter.",
+                  "$ref": "#/$defs/EmitterId"
+                },
+                "mirror": {
+                  "description": "Deliberate copy (no S0801).",
+                  "type": "boolean",
+                  "default": false
+                },
+                "nodes": {
+                  "description": "Node sub-range of the string, as string-local node indices `[start, end)`.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Range_of_uint32"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "string": {
+                  "description": "String index in *wire* order (after the prop's `reverse`; string 0 is where the\ndata enters the prop).",
+                  "type": "integer",
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "emitter",
+                "string"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "String"
+          ]
+        },
+        {
+          "description": "Dark nodes between props.",
+          "type": "object",
+          "properties": {
+            "Gap": {
+              "type": "object",
+              "properties": {
+                "nodes": {
+                  "description": "Node count.",
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "nodes"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Gap"
+          ]
+        }
+      ]
+    },
+    "Range_of_uint32": {
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ]
+    },
+    "Tag": {
+      "description": "Lowercase tag, `[a-z0-9_\\-/.]+`, `/` = hierarchy.",
+      "$ref": "#/$defs/Tag2"
+    },
+    "Tag2": {
+      "description": "Lowercase tag; `/` separates hierarchy levels (03 §7.3)",
+      "type": "string",
+      "pattern": "^[a-z0-9_\\-/.]+$"
+    },
+    "Transport": {
+      "description": "Transport endpoint of a controller (03 §12.1; NIC selection is `ControllerOutput.interface`).",
+      "oneOf": [
+        {
+          "description": "UDP endpoint (port default per protocol).",
+          "type": "object",
+          "properties": {
+            "Udp": {
+              "type": "object",
+              "properties": {
+                "ip": {
+                  "description": "Receiver IP (or multicast-irrelevant for sACN multicast).",
+                  "type": "string",
+                  "format": "ip"
+                },
+                "port": {
+                  "description": "Port override.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint16",
+                  "default": null,
+                  "maximum": 65535,
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "ip"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Udp"
+          ]
+        },
+        {
+          "description": "Virtual (no sending; previews / tests).",
+          "type": "string",
+          "const": "Virtual"
+        }
+      ]
+    },
+    "Ulid": {
+      "description": "ULID, 26 characters of Crockford base32",
+      "type": "string",
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$"
+    }
+  }
+}

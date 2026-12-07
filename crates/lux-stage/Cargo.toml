@@ -1,0 +1,25 @@
+[package]
+name = "lux-stage"
+description = "LuxGraph stage mapping: prop geometry, PixelTable, selections, PatchTable, CompiledStage, layout export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lux-core.workspace = true
+lux-ic.workspace = true
+lux-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

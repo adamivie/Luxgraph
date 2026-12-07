@@ -1,0 +1,11 @@
+{
+  "schema": "luxgraph/project@1.0.0",
+  "id": "01JD8V7Q9H2N4K6M8P0R2T4V6X",
+  "name": "M0 demo",
+  "description": "Two matrices and three lines on Art-Net, sACN and DDP; two content tracks",
+  "author": "",
+  "created": "2026-12-01T00:00:00Z",
+  "app": { "name": "luxgraph", "min_version": "0.1.0", "saved_by": "0.1.0" },
+  "settings": { "render_hz": 40, "bpm": 128.0 },
+  "extensions": {}
+}

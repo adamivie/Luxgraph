@@ -1,0 +1,513 @@
+{
+  "$id": "https://luxgraph.dev/schema/props/1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "props",
+  "description": "`stage/props.json`: the props, in emitter order (03 §19).",
+  "type": "object",
+  "properties": {
+    "props": {
+      "description": "Props.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Prop"
+      }
+    },
+    "schema": {
+      "description": "Schema tag, `luxgraph/props@1.<minor>.<patch>`; must be the first key",
+      "type": "string",
+      "pattern": "^luxgraph/props@1(\\.[0-9]+){0,2}$"
+    }
+  },
+  "required": [
+    "schema"
+  ],
+  "$defs": {
+    "ColorModel": {
+      "description": "What a prop physically emits (03 §4.1). M0: Rgb, Rgbw, Single.",
+      "oneOf": [
+        {
+          "description": "RGB.",
+          "type": "string",
+          "const": "Rgb"
+        },
+        {
+          "description": "RGB + white.",
+          "type": "object",
+          "properties": {
+            "Rgbw": {
+              "type": "object",
+              "properties": {
+                "white": {
+                  "description": "White spec.",
+                  "$ref": "#/$defs/WhiteSpec",
+                  "default": {
+                    "cct_k": null,
+                    "xy": null
+                  }
+                }
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Rgbw"
+          ]
+        },
+        {
+          "description": "Single colour channel.",
+          "type": "object",
+          "properties": {
+            "Single": {
+              "type": "object",
+              "properties": {
+                "color": {
+                  "description": "Emitted colour (linear).",
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "format": "float"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3
+                }
+              },
+              "required": [
+                "color"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Single"
+          ]
+        }
+      ]
+    },
+    "Corner": {
+      "description": "Corner where node 0 is.",
+      "oneOf": [
+        {
+          "description": "Bottom left.",
+          "type": "string",
+          "const": "BottomLeft"
+        },
+        {
+          "description": "Bottom right.",
+          "type": "string",
+          "const": "BottomRight"
+        },
+        {
+          "description": "Top left.",
+          "type": "string",
+          "const": "TopLeft"
+        },
+        {
+          "description": "Top right.",
+          "type": "string",
+          "const": "TopRight"
+        }
+      ]
+    },
+    "LineParams": {
+      "description": "Line parameters.",
+      "type": "object",
+      "properties": {
+        "length_m": {
+          "description": "Length in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 1.0
+        },
+        "nodes": {
+          "description": "Total nodes (default 50).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 50,
+          "minimum": 0
+        },
+        "spacing": {
+          "description": "Spacing.",
+          "$ref": "#/$defs/Spacing",
+          "default": "Centers"
+        },
+        "strings": {
+          "description": "Strings (equal split, remainder on last).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        }
+      }
+    },
+    "MatrixParams": {
+      "description": "Matrix parameters (03 §5.6; panel tiling is M1).",
+      "type": "object",
+      "properties": {
+        "layout": {
+          "description": "String layout.",
+          "$ref": "#/$defs/StringLayout",
+          "default": {
+            "nodes_per_string": 50,
+            "strands_per_string": 1,
+            "strings": 16
+          }
+        },
+        "orientation": {
+          "description": "Orientation.",
+          "$ref": "#/$defs/Orientation",
+          "default": "Horizontal"
+        },
+        "pitch_m": {
+          "description": "Pitch override (wins over `size_m`).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "maxItems": 2,
+          "minItems": 2
+        },
+        "size_m": {
+          "description": "Physical size; default `W·pitch × H·pitch` with pitch 0.0333 m.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "maxItems": 2,
+          "minItems": 2
+        },
+        "start": {
+          "description": "Start corner.",
+          "$ref": "#/$defs/Corner",
+          "default": "BottomLeft"
+        },
+        "zigzag": {
+          "description": "Serpentine wiring.",
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "NodeRangeSet": {
+      "description": "Sorted, merged, non-overlapping node ranges.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Range_of_uint32"
+      }
+    },
+    "Orientation": {
+      "description": "Matrix strand orientation.",
+      "oneOf": [
+        {
+          "description": "Strands are rows.",
+          "type": "string",
+          "const": "Horizontal"
+        },
+        {
+          "description": "Strands are columns.",
+          "type": "string",
+          "const": "Vertical"
+        }
+      ]
+    },
+    "Prop": {
+      "description": "A prop (03 §4.1).",
+      "type": "object",
+      "properties": {
+        "color_model": {
+          "description": "Emission model.",
+          "$ref": "#/$defs/ColorModel",
+          "default": "Rgb"
+        },
+        "enabled": {
+          "description": "Disabled props have no pixels.",
+          "type": "boolean",
+          "default": true
+        },
+        "hidden_nodes": {
+          "description": "Nodes on the wire without a position, as *model* node indices (before `reverse`).",
+          "$ref": "#/$defs/NodeRangeSet",
+          "default": []
+        },
+        "id": {
+          "description": "Id.",
+          "$ref": "#/$defs/Ulid"
+        },
+        "lights_per_node": {
+          "description": "Lights per node (preview + power), ≥ 1.",
+          "type": "integer",
+          "format": "uint16",
+          "default": 1,
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "model": {
+          "description": "Geometry model.",
+          "$ref": "#/$defs/PropModel"
+        },
+        "name": {
+          "description": "Unique name (case-insensitive), ≤ 128 chars.",
+          "type": "string"
+        },
+        "notes": {
+          "description": "Notes.",
+          "type": "string",
+          "default": ""
+        },
+        "parent": {
+          "description": "Parent assembly (M1; ignored with a diagnostic in M0).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ulid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reverse": {
+          "description": "Flip wire order.",
+          "type": "boolean",
+          "default": false
+        },
+        "tags": {
+          "description": "Tags.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Tag"
+          }
+        },
+        "transform": {
+          "description": "Placement.",
+          "$ref": "#/$defs/Transform3",
+          "default": {
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "translation": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "model"
+      ]
+    },
+    "PropModel": {
+      "description": "Geometry model of a prop (03 §5.2). M0: Line and Matrix.",
+      "oneOf": [
+        {
+          "description": "Straight line (03 §5.3).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Line"
+            }
+          },
+          "$ref": "#/$defs/LineParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Matrix with wiring pattern (03 §5.6).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Matrix"
+            }
+          },
+          "$ref": "#/$defs/MatrixParams",
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "Range_of_uint32": {
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ]
+    },
+    "Spacing": {
+      "description": "Node spacing along a line.",
+      "oneOf": [
+        {
+          "description": "First node at s/2.",
+          "type": "string",
+          "const": "Centers"
+        },
+        {
+          "description": "First/last node at the ends.",
+          "type": "string",
+          "const": "Endpoints"
+        }
+      ]
+    },
+    "StringLayout": {
+      "description": "`strings × nodes_per_string × strands_per_string` (xLights parm1/2/3).",
+      "type": "object",
+      "properties": {
+        "nodes_per_string": {
+          "description": "Nodes per string ≥ 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "strands_per_string": {
+          "description": "Strands per string ≥ 1, divides `nodes_per_string` (else S0102).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "strings": {
+          "description": "Strings ≥ 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "strings",
+        "nodes_per_string"
+      ]
+    },
+    "Tag": {
+      "description": "Lowercase tag, `[a-z0-9_\\-/.]+`, `/` = hierarchy.",
+      "$ref": "#/$defs/Tag2"
+    },
+    "Tag2": {
+      "description": "Lowercase tag; `/` separates hierarchy levels (03 §7.3)",
+      "type": "string",
+      "pattern": "^[a-z0-9_\\-/.]+$"
+    },
+    "Transform3": {
+      "description": "Affine transform (03 §3.1).",
+      "type": "object",
+      "properties": {
+        "rotation": {
+          "description": "Unit quaternion (x, y, z, w).",
+          "type": "array",
+          "default": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "maxItems": 4,
+          "minItems": 4
+        },
+        "scale": {
+          "description": "Scale (|s| ≥ 1e-6).",
+          "type": "array",
+          "default": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        },
+        "translation": {
+          "description": "Translation in metres.",
+          "type": "array",
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        }
+      }
+    },
+    "Ulid": {
+      "description": "ULID, 26 characters of Crockford base32",
+      "type": "string",
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$"
+    },
+    "WhiteSpec": {
+      "description": "White channel description for RGBW props.",
+      "type": "object",
+      "properties": {
+        "cct_k": {
+          "description": "CCT in kelvin.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "default": null
+        },
+        "xy": {
+          "description": "Chromaticity.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "maxItems": 2,
+          "minItems": 2
+        }
+      }
+    }
+  }
+}

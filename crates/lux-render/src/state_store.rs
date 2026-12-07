@@ -1,0 +1,138 @@
+//! Render's node state store: the indexed array of 01 §7.6 (errata E2), never a hash map.
+
+use lux_graph::{StateObj, StatePlan};
+
+/// `Box<[Option<StateObj>]>`, index = position in the epoch's `StatePlan.keys`.
+#[derive(Debug, Default)]
+pub struct StateStore {
+    objs: Box<[Option<StateObj>]>,
+}
+
+impl StateStore {
+    /// Empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.objs.len()
+    }
+
+    /// True if empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.objs.is_empty()
+    }
+
+    /// State object by index.
+    pub fn get_mut(&mut self, idx: u32) -> Option<&mut StateObj> {
+        self.objs.get_mut(idx as usize).and_then(Option::as_mut)
+    }
+
+    /// Installs a new epoch at swap time (tick step 0, Render thread): moves carried objects
+    /// from the old store into `new_states` per `plan.carry`, runs migrations, and returns the
+    /// old store's remainder for retirement off the RT thread (Graveyard / Control in M0).
+    /// Allocation-free: `new_states` was pre-sized by the Compiler.
+    ///
+    /// Carry pairs whose indices are out of range are ignored (the slot keeps whatever
+    /// `new_states` holds there). M0 has no migrations (02 §21).
+    pub fn install(
+        &mut self,
+        plan: &StatePlan,
+        mut new_states: Box<[Option<StateObj>]>,
+    ) -> Box<[Option<StateObj>]> {
+        for &(old, new) in &plan.carry {
+            let Some(obj) = self.objs.get_mut(old as usize).and_then(Option::take) else {
+                continue;
+            };
+            match new_states.get_mut(new as usize) {
+                // Never drop on the RT thread: a pre-built object displaced by a carry goes
+                // back into the old array for retirement.
+                Some(slot) => {
+                    if let Some(prev) = slot.replace(obj)
+                        && let Some(back) = self.objs.get_mut(old as usize)
+                    {
+                        *back = Some(prev);
+                    }
+                }
+                None => {
+                    if let Some(back) = self.objs.get_mut(old as usize) {
+                        *back = Some(obj);
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut self.objs, &mut new_states);
+        new_states
+    }
+
+    /// Resets every object whose index is in `indices` (clip launch with
+    /// `reset_on_launch`): node-defined states via [`NodeState::reset`](lux_graph::NodeState),
+    /// per-pixel buffers by zeroing. RT-safe.
+    pub fn reset(&mut self, indices: impl IntoIterator<Item = u32>) {
+        for i in indices {
+            match self.get_mut(i) {
+                Some(StateObj::CpuBuf(b)) => b.fill(0.0),
+                Some(StateObj::Custom(c)) => c.reset(),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lux_core::id::Id;
+    use lux_graph::instance::GraphInstanceId;
+    use lux_graph::state::{StateInit, StateKey, plan_states};
+
+    use super::*;
+
+    fn key(n: u128, sig: u64) -> StateKey {
+        StateKey {
+            instance: GraphInstanceId(7),
+            node: Id::from_u128(n),
+            slot: 1,
+            signature: sig,
+        }
+    }
+
+    fn buf(store: &mut StateStore, i: u32) -> &mut [f32] {
+        match store.get_mut(i) {
+            Some(StateObj::CpuBuf(b)) => b,
+            other => panic!("expected a buffer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn install_keeps_carried_and_builds_fresh() {
+        let init = StateInit::PixelBuf { len: 3 };
+        let mut store = StateStore::new();
+        let a = plan_states(&[], &[(key(1, 1), init), (key(2, 1), init)]);
+        let old = store.install(&a.plan, a.new_states);
+        assert!(old.is_empty());
+        buf(&mut store, 0)[0] = 5.0;
+        buf(&mut store, 1)[0] = 6.0;
+
+        // Epoch 2: node 2 kept (moves to index 0), node 1 dropped, node 3 fresh, node 2's
+        // signature unchanged.
+        let b = plan_states(&a.plan.keys, &[(key(2, 1), init), (key(3, 1), init)]);
+        let retired = store.install(&b.plan, b.new_states);
+        assert_eq!(store.len(), 2);
+        assert_eq!(buf(&mut store, 0)[0], 6.0, "kept");
+        assert_eq!(buf(&mut store, 1)[0], 0.0, "fresh");
+        // The dropped object is handed back for off-RT retirement.
+        assert_eq!(retired.iter().filter(|o| o.is_some()).count(), 1);
+
+        // Signature change = fresh.
+        let c = plan_states(&b.plan.keys, &[(key(2, 2), init)]);
+        store.install(&c.plan, c.new_states);
+        assert_eq!(buf(&mut store, 0)[0], 0.0);
+
+        store.reset([0]);
+        assert_eq!(buf(&mut store, 0)[0], 0.0);
+    }
+}

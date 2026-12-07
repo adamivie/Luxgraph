@@ -1,0 +1,11 @@
+{
+  "schema": "luxgraph/project@1.0.0",
+  "id": "01JFG000000000000000PJ0001",
+  "name": "First Light",
+  "description": "M0 demo: a 300-pixel roofline and a 32x16 serpentine matrix on sACN, Art-Net and DDP (loopback), two content tracks",
+  "author": "LuxGraph",
+  "created": "2026-12-07T00:00:00Z",
+  "app": { "name": "luxgraph", "min_version": "0.1.0", "saved_by": "0.1.0" },
+  "settings": { "render_hz": 40, "bpm": 120.0 },
+  "extensions": {}
+}

@@ -1,8 +1,8 @@
 # 06 — Arrangement, Timeline & Persistence
 
-> **Status:** v0.1 draft. **Owner crates:** `lux-show` (transport, tempo map, arrangement, automation, recording, timecode), `lux-model` (project store, canonical serialization, migrations, assets, autosave formats), `lux-seq` (new: FSEQ / xLights sequence I/O, offline render driver).
-> Agrees with the spine `00-architecture.md` and builds on `01-engine-runtime-api.md`, `02-node-graph.md`, `03-stage-mapping.md` and `04-output-protocols.md`. `05-mixer-performance.md` was not yet written when this spec was drafted. Every assumption about 05 types is listed in §27 and marked **(05 to confirm)**.
-> Deviations from the spine are listed in **§28 Spine changes proposed**.
+> **Status:** v0.2 draft, reconciled with `ERRATA-review-1.md` (normative; it overrides this file wherever they conflict). **Owner crates:** `lux-show` (the single transport, tempo map, arrangement, automation, recording, timecode), `lux-model` (project store and loader, canonical serialization, migrations, assets, autosave formats), `lux-seq` (new: FSEQ / xLights sequence I/O, offline render driver).
+> Agrees with the spine `00-architecture.md` and builds on `01-engine-runtime-api.md` (single channel table §9, tick order §8.1, `SourceTag`/`ClientKind`), `02-node-graph.md` (`GraphOwner`, `NodeEvent`), `03-stage-mapping.md`, `04-output-protocols.md` (`TcGen` jobs) and `05-mixer-performance.md` (tempo-input semantics, session engine, `Quantize`, `Clip`, `RtEvent` shapes). The remaining open coordination points with other specs are marked **(… to confirm)**.
+> The spine changes this spec proposed have been resolved by the errata; their status is recorded in **§28**.
 
 ## Table of contents
 
@@ -34,7 +34,7 @@
 25. Testing strategy
 26. Milestone breakdown
 27. Interfaces with other subsystems
-28. Spine changes proposed
+28. Spine changes (resolved)
 29. Open questions
 
 ---
@@ -48,11 +48,11 @@
 | K3 | A timeline clip **references** a `Clip` entity (05) by `ClipId` and adds placement (start, length, offset, loop, warp, fades). Session slots and timeline clips can share one content clip. `MakeUnique` duplicates it. At most **two** timeline clips may overlap on one lane, and only inside a crossfade. | §4.3 |
 | K4 | Automation lanes target any `ParamPath`. They store **native values** (not normalized), with per-segment curves `Hold`, `Linear`, `Power{k}`, `Bezier{x1,y1,x2,y2}` (CSS-style, monotone in time), `Smooth`. Event lanes target `Trigger` params. | §4.4 |
 | K5 | Arrangement evaluation writes a per-slot **arrangement layer** (`arr_value`, `arr_active`). A performer touching an automated slot sets the slot's **override** bit. "Back to Arrangement" releases overrides and returns tracks to their timeline clips. This matches 01's base resolution `live ?? arrangement ?? doc`. | §8, §9 |
-| K6 | **Transport ownership:** 06 owns `TransportState`, song position, tempo map following, loop/punch, and timecode/FPP/audio clock sources. 05 owns Link, MIDI clock, launch quantization and the session engine. Both consume `TransportSnapshot`. (Spine change SC-06-1.) | §7 |
+| K6 | **Single transport owner (SC-06-1, ERRATA E1):** 06 defines the one `TransportState`, `TransportSnapshot`, `TransportSource`, `TransportOp` and stop-semantics table. The struct absorbs 05's beat-anchor model (anchor beat, `time_sig`, nudge, `beat_at()`, tap, Link and MIDI-clock sub-states, flywheel). 05 owns only the input semantics (tap, nudge, Link, MIDI clock, AudioFollow, arbitration, flywheel), launch quantization and the session engine, and calls 06's accessors. | §7 |
 | K7 | The Render thread processes a **song-time span** `(from, to]` every tick. Clip starts, event-lane triggers and marker actions inside the span are applied with **sub-frame offsets**, so clip phase is exact and results do not depend on the frame rate (property P-span). | §7.5, §8 |
 | K8 | Recording captures clip launches (from `RtEvent`s) and **pre-modulation live values** (from a new `capture_ring`) into a Control-side take buffer. The buffer is checkpointed to disk every second and committed as **one undoable command** at stop, panic or disconnect. Work is never silently discarded. | §10 |
 | K9 | When the reference audio plays, the **audio device clock is the transport master**: the song position is derived from the sample position mapped through a `ClockMap`. Latency compensation follows from presentation timestamps plus one user `av_offset`. | §11 |
-| K10 | Timecode decoders (LTC, MTC, Art-Net, FPP multisync) run off the RT path. Each fits a `ClockMap` (PLL) and publishes a `TcSnapshot`. Render only evaluates an affine map. The chase state machine handles acquire → lock → freewheel → lost, with jam-sync and relocate thresholds. | §12 |
+| K10 | Timecode decoders (LTC, MTC, Art-Net, FPP multisync) run off the RT path. Each fits a `ClockMap` (PLL) and publishes a `TcSnapshot` on its own channel (`tc_io` from IO, `tc_ltc` from Audio analysis; ERRATA E20). Render only evaluates an affine map and picks the active source. The chase state machine handles acquire → lock → freewheel → lost, with jam-sync and relocate thresholds. Network timecode **generation** (Art-Net Timecode, FPP multisync master) runs as Output `TcGen` jobs (ERRATA E12). | §12 |
 | K11 | FSEQ v2 is read and written natively (none / zstd / zlib, multi-block, sparse ranges, variable headers). Imported sequences play through a `lux.media.seq@1` node in pixel space. An exact channel passthrough mode is an M6 option (requires 04). | §13 |
 | K12 | `.xsq` import, M4: **bake** (with the matching `.fseq`, or by asking xLights to render it) plus timing tracks → markers/event lanes, the media reference → the audio track, and the model map. Partial effect translation of a whitelisted effect set is M6. | §14 |
 | K13 | The project format is a directory of **canonical JSON**, one file per large entity (graph, clip, track lane). It uses ULID references, content-addressed assets under `assets/blobs/sha256/`, and atomic per-file writes with a torn-save marker. Volatile data (timestamps, rev, view state) is kept out of versioned files. | §16 |
@@ -103,7 +103,8 @@
 ```
 lux-core::time           Beats, MonoNs (01) + Tick, Micros, TimeBase, SongTime, TimecodePos, TcRate (06 adds)
 lux-show::tempo          TempoMap, MeterMap, TempoMapRt (compiled), conversions
-lux-show::transport      TransportState, TransportSource, TransportOp(06 part), advance(), TransportSnapshot, TransportClock
+lux-show::transport      the single TransportState (+ 05 sub-states TapState/LinkRt/MidiClockRt/SourceState), TransportSource,
+                         TransportOp (full enum), stop policy, advance(), TransportSnapshot, TransportClock
 lux-show::arrangement    Arrangement document types, ArrangementCommand handler, compiler → ArrangementProgram, ArrangementRt
 lux-show::automation     AutomationLane, Breakpoint, Curve, evaluators (shared with clip envelopes)
 lux-show::record         Recorder (Control side), TakeBuffer, thinning, CommitTake builder
@@ -125,9 +126,10 @@ Dependency direction follows the spine: `lux-core ← lux-model ← … ← lux-
 | Transport advance, span processing, automation eval, track resolution | **Render** | **no / no** |
 | Capture of live values for recording | **Render** (push to `capture_ring`) | no / no |
 | Take buffering, thinning, checkpoints | Control (buffer), Worker (checkpoint I/O) | yes |
-| LTC decode | **Audio** analysis thread (consumes the capture samples ring C12) | no / no (preallocated) |
-| MTC / Art-Net TC / FPP decode, TC PLL | IO | non-RT, but allocation-free per packet |
-| MTC / Art-Net TC / FPP generation | IO (scheduled from `TransportClock`) | non-RT |
+| LTC decode | **Audio** analysis thread (consumes the capture samples ring C12; publishes `tc_ltc`, C29) | no / no (preallocated) |
+| MTC / Art-Net TC / FPP decode, TC PLL | IO (receives only; publishes `tc_io`, C19) | non-RT, but allocation-free per packet |
+| MTC generation (MIDI out) | IO (scheduled from `TransportClock`) | non-RT |
+| Art-Net TC / FPP multisync generation | **Output**, as `TcGen` periodic jobs in 04's `TimerQueue` (04 §8.9, §10), reading `transport_clock` (C22); encoders in `lux-output::tc` (ERRATA E12, 01 T2) | no / no |
 | LTC generation, audio-reference playback | **Audio output callback** (cpal) | **no / no** |
 | Audio decode-ahead, waveform peaks | Worker | yes |
 | FSEQ block decompression for playback | Worker (prefetch) → RT reads a ring | Worker yes; RT no |
@@ -199,7 +201,9 @@ pub struct TempoPoint {
 pub enum TempoRamp { Step, LinearBeats }   // LinearBeats: bpm varies linearly with beats to the next point
 
 #[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
-pub struct MeterPoint { pub bar: i32, pub num: u8 /*1..=64*/, pub den: u8 /*1,2,4,8,16,32*/ }
+pub struct MeterPoint { pub bar: i32, pub num: u8 /*1..=32*/, pub den: u8 /*1,2,4,8,16*/ }
+// num/den ranges equal 05's `TimeSig` (05 §3.4), so the meter at the playhead converts 1:1 into
+// `TransportState.time_sig` (§7.2), which 05 uses for launch quantization and the Link quantum.
 ```
 
 **Invariants T-1…T-5**
@@ -396,7 +400,7 @@ pub enum FadeCurve { Linear, EqualPower, SCurve, Exp { k: f32 } }
 ```text
 given song time s (secs & beats), clip placed at S (secs_s, beats_s):
   Warp::Beats{r}:   cb = offset_beats + r·(s.beats − S.beats);  ct = cb · 60 / clip_ref_bpm   (clip_ref_bpm = Clip.ref_bpm (05) or current tempo)
-  Warp::Free{r}:    ct = offset_secs + r·(s.secs − S.secs);     cb = ct · bpm_now / 60
+  Warp::Free{r}:    ct = offset_secs + r·(s.secs − S.secs);     cb = ct · bpm / 60    (bpm = TransportState.bpm at s)
   Warp::Markers:    piecewise-linear interpolation in the lane's base, then the same derivations
   looping:          if c ≥ loop.end: c = loop.start + (c − loop.start) mod (loop.end − loop.start)
   progress:         (s − S) / length    (timeline progress, not content progress)
@@ -519,8 +523,11 @@ base(slot) = if live_active                  → live_value               (overr
              else if env_abs_active          → env_value                (Absolute clip envelope of the playing clip)
              else                            → doc_value
 smoothed   = dezip(base)
-resolved   = modulate(smoothed)              // 05; Modulate-mode clip envelopes are modulator sources here
+resolved   = clamp(smoothed + mod_offset)    // ERRATA E6: 05 writes offsets through 02's ModSink/ModBlock;
+                                             // Modulate-mode clip envelopes are modulator sources there
 ```
+
+All addressing is by 01 `SlotId` (ERRATA E6): the arrangement layer (`arr_value`, `arr_active`, `arr_overridden`, `env_value`, `env_abs_active`) consists of `SlotState` fields in `RtState.slots`, and 06 writes nothing else. There is no separate live-parameter table.
 
 If both an arrangement lane and an Absolute envelope target the same slot, the lane wins and the compiler emits `W0612 envelope shadowed by automation`.
 
@@ -545,8 +552,8 @@ pub struct AudioReference {
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecordSettings {
     pub clip_mode: ClipRecMode,          // Replace (default) | Overdub
-    pub auto_mode: AutoRecMode,          // Touch (default) | Latch | Write
-    pub midi_auto_mode: AutoRecMode,     // for sources without touch info (MIDI/OSC): Latch
+    pub auto_mode: AutoRecMode,          // Touch (default) | Latch | Write — for gesture sources (01 `SourceTag::Ui`)
+    pub midi_auto_mode: AutoRecMode,     // for sources without touch info (`SourceTag::Midi | Osc | Hid | Key`): Latch
     pub thin_tolerance: f32,             // fraction of param range, default 0.002
     pub min_point_spacing_ms: f32,       // default = 1 render period
     pub preroll_bars: u8,                // default 1
@@ -624,7 +631,7 @@ Generic edits (rename a marker, toggle `muted`, change `gain`, set `loop_enabled
 * **Inverse capture.** Every command captures exactly what it overwrites. `SetPoints` captures the old points in `range` (inverse = `SetPoints` with the old points). `PlaceClip{Overwrite}` captures each trimmed or removed clip whole (inverse = `RemoveClips[new]` + re-place the originals with identical IDs). `DeleteTime` captures everything it shifts or removes (inverse = `InsertTime` + restore). This is O(affected), and imbl makes the snapshot restore O(1) on failure.
 * **Atomic per command** (01 §6.2): on error the Document is untouched.
 * **Client-supplied IDs** for `PlaceClip`, `SplitClip.new_id`, `DuplicateClips.new_ids`, `AddLane`, `AddMarker` allow single-batch create-and-edit (01 rule 3).
-* **Clip deletion cascade:** 05's `RemoveClip` handler must call `arrangement::cascade_remove_clip(doc, clip_id) -> Vec<Command>` (inverses) so timeline clips referencing it are removed in the same undo entry **(05 to confirm)**. A `Clip` that is in no session slot and has no timeline clip is *not* garbage-collected automatically. It stays in the clip pool and can be listed with `clips.unreferenced`.
+* **Clip deletion cascade:** 05's `RemoveClip` handler (05 `SessionCommand`) must call `arrangement::cascade_remove_clip(doc, clip_id) -> Vec<Command>` (inverses) so timeline clips referencing it are removed in the same undo entry **(05 to confirm)**. A `Clip` that is in no session slot and has no timeline clip is *not* garbage-collected automatically. It stays in the clip pool and can be listed with `clips.unreferenced`.
 
 ### 5.3 Rounding rule for time-base conversion
 
@@ -675,7 +682,8 @@ pub struct TrackLaneRt {
 #[derive(Copy, Clone)]
 pub struct ClipSpanRt {
     pub tl_clip_idx: u32,                      // index into a per-show TlClip table (ids for events)
-    pub instance: u32,                         // ProgramInstance index for the clip's graph (02/01) — PER TIMELINE CLIP (see §6.3)
+    pub instance: u32,                         // ProgramInstance index for the clip's graph (02/01); owner GraphOwner::Clip{track, clip, voice} (§6.3)
+    pub voice: u8,                             // 0 = shared instance; 1 = overlapping placement of the same clip (self-crossfade)
     pub start: SongTime, pub end: SongTime,
     pub fade_in_end: f64, pub fade_out_start: f64,   // secs
     pub fade_in_curve: FadeCurve, pub fade_out_curve: FadeCurve,
@@ -729,11 +737,11 @@ Cost target: 1,000 lanes × 1,000 points + 2,000 clips < **5 ms** on the desktop
 
 ### 6.3 Graph instances for timeline clips
 
-A content clip may appear in a session slot and in N timeline places. 02 §4.2 says instances never share runtime state, and 01's `GraphOwner::Clip{track, clip}` identifies an instance by `(track, clip)`.
+A content clip may appear in a session slot and in N timeline places. 02 §4.2 says instances never share runtime state. 02 owns the instance-identity enum (ERRATA E9): `GraphOwner::Clip { track, clip, voice: u8 }` (plus `Transition{track}`, `Insert`, `Modulator`, `Preview`), and the voice is part of the `GraphInstanceId` hash (= 01 `InstanceKey`).
 
-**Decision:** within one track, all placements of the same `ClipId` **share one graph instance**, and the session slot shares it too. Rationale: one track renders at most one clip at a time, except during crossfades. Feedback or particle state carrying across adjacent repeats of the same clip is desirable (no reset at each repetition, like a looping session clip). The exception: two overlapping placements of the **same** clip on one track (a self-crossfade) need two instances. The compiler then allocates a second instance with owner `GraphOwner::TimelineAlt { track, clip }` **(02 to confirm: additive `GraphOwner` variant)**.
+**Decision:** within one track, all placements of the same `ClipId` **share one graph instance**, `voice: 0`, and the session slot shares it too. Rationale: one track renders at most one clip at a time, except during crossfades. Feedback or particle state carrying across adjacent repeats of the same clip is desirable (no reset at each repetition, like a looping session clip). The exception is two overlapping placements of the **same** clip on one track (a self-crossfade, A→A), which need two instances. The compiler gives the incoming placement `voice: 1`, so the two instances never collide on `StateKey`s. Voice 1 is the same overlap voice 05 uses for session retrigger/A→A crossfades (05 §10.5). When 05's session instance and a timeline placement of the same clip are both live on one track (SA-2 crossfade), the incoming one takes the voice not in use (0 ↔ 1). There is no `TimelineAlt` variant. `max_instances_per_track = 2` (voices 0/1) plus one transition instance (02).
 
-When a span starts (not continuing), the track player sends 02 a `ClipEvent::Launch` (or `Retrigger`) so nodes with "reset on launch" semantics reset. When a span starts because of a relocate or loop wrap, `TimeInfo.discontinuity = true`.
+When a span starts (not continuing), the track player sends 02 a `NodeEvent::ClipLaunch` (or `NodeEvent::ClipRetrigger`) so nodes with "reset on launch" semantics reset (ERRATA E10; `ClipEvent` names only 05's control payload). When a span starts because of a relocate or loop wrap, `TimeInfo.discontinuity = true`.
 
 ### 6.4 State carry-over across compiles
 
@@ -743,21 +751,29 @@ When a span starts (not continuing), the track player sends 02 a `ClipEvent::Lau
 
 ## 7. Transport
 
-### 7.1 Ownership (K6)
+### 7.1 Ownership (K6, SC-06-1, ERRATA E1)
 
-The spine lists the transport under `lux-show`, and 01 attributes `TransportState` to "05/06". This spec defines it (SC-06-1). 05 supplies tempo/phase **inputs** (Link, MIDI clock in, tap tempo) and consumes the snapshot for launch quantization.
+There is **one** transport. This section defines the single `TransportState` (in `RtState`, single writer Render), the single `TransportSnapshot`, the single `TransportSource` enum (§7.2), the full `TransportOp` (§7.3; 01 §5.4 references it instead of keeping its own list) and the single stop-semantics table for session and arrangement tracks (§7.4). 05 §8 owns only the **input semantics** that feed this state: tap tempo, nudge, Ableton Link, MIDI clock, AudioFollow, source arbitration and the flywheel. 05 specifies the sub-state types `TapState`, `LinkRt`, `MidiClockRt` and `SourceState` that 06 embeds, and its code calls 06's accessors (`beat_at`, `set_bpm_at`, `bpm_eff`, `time_sig`, `is_playing`). Nobody else declares a transport struct. 05 consumes the snapshot for launch quantization (05 §9.3: `snapshot.beat_at()`, `snapshot.time_sig`).
 
 ### 7.2 Types
+
+Two time axes live in one struct:
+
+* **Song position** (06): `pos: SongTime`, the arrangement axis, advanced by `transport_advance` (§7.5) from the active source.
+* **Beat timeline** (05 semantics): a piecewise-linear beat anchor, `beat_at(t) = anchor_beat + (t − anchor_mono)·bpm_eff/60e9` while playing. It drives launch quantization, `TimeInfo.beat`/`beat_phase` and the Link quantum.
+
+When the transport follows the tempo map (`follow_tempo_map = true`, always the case while the arrangement plays, including Link `Follow` where beats come from Link, §7.7), the two axes coincide: Render re-anchors the beat timeline every tick at step 1b (`anchor_beat = pos.beats`, `anchor_mono = frame_time`, `bpm = tempo_rt.bpm_at(pos.beats)`). 05's linear `beat_at` is then exact on constant-tempo segments and first-order accurate inside a ramp over one frame (< 1e-4 beat for ramps ≤ 60 BPM per bar). Session-only use (arrangement empty or stopped, `follow_tempo_map = false`) runs the beat timeline from 05's tempo inputs, and `pos.beats` is display-only.
 
 ```rust
 // lux-show::transport
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum TransportSource {
-    Internal,                 // engine clock; tempo from the arrangement tempo map (or session tempo when no map following)
-    AudioRef,                 // K9: audio-reference playback clock (automatic while audio plays and clock_master)
-    Timecode(TcSourceKind),   // LTC | MTC | ArtNet | Fpp (§12)
-    Link,                     // 05: beats from Link session; arrangement follows beats (tempo map ignored for beats→secs: see §7.7)
+pub enum TransportSource {          // the single source enum (ERRATA E1); exactly one is active
+    Internal,                 // engine clock; tempo from the arrangement tempo map, or session tempo (manual/tap/scene) when not following it
+    AudioFollow,              // 05: BPM + phase from the audio beat tracker (05 §14); semantics 05 §8.2
+    AudioRef,                 // 06 K9: audio-reference playback clock (automatic while audio plays and clock_master)
+    Link,                     // 05: beats from the Link session; arrangement follows beats (§7.7)
     MidiClock,                // 05 (M4+): 24 ppqn clock + SPP
+    Timecode(TcSourceKind),   // 06: LTC | MTC | ArtNet | Fpp (§12)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -771,34 +787,76 @@ pub enum PlayState {
 /// Lives inside RtState (01 §5.3). Single writer: Render. Copy, no heap.
 #[derive(Copy, Clone)]
 pub struct TransportState {
+    // --- play state and source ---
     pub state: PlayState,
     pub source: TransportSource,
+    pub source_state: SourceState,      // 05 §8.2: Locked | Flywheel { since } | Unavailable
+    // --- song position (06) ---
     pub pos: SongTime,                  // position at the presentation time of the current frame
     pub prev_pos: SongTime,             // position at the previous frame (span start)
     pub rate: f64,                      // song seconds per engine second (1.0 nominal; ≠1 under chase/varispeed)
-    pub bpm_now: f64,
+    pub song_anchor_mono: MonoNs,       // engine time at which `song_anchor` holds (Internal-source extrapolation)
+    pub song_anchor: SongTime,
     pub bar: BarPos,                    // bar, beat-in-bar, fraction (display + 05 quantization)
     pub loop_on: bool, pub punch_on: bool,
     pub recording: RecState,            // Off | Armed | Recording{take_id} | PunchWait
-    pub anchor_mono: MonoNs,            // engine time at which `anchor_pos` holds (for extrapolation)
-    pub anchor_pos: SongTime,
     pub discontinuity: bool,            // set for one frame after relocate/loop wrap/source switch
-    pub follow_tempo_map: bool,         // false when session-only usage sets bpm manually (05)
-    pub session_bpm: f64,               // tempo when not following the map (05 SetBpm/tap)
+    // --- beat timeline (fields absorbed from 05 §8.1; semantics owned by 05) ---
+    pub anchor_beat: f64,               // beat anchor: beat_at(t) = anchor_beat + (t − anchor_mono)·bpm_eff/60e9 while playing
+    pub anchor_mono: MonoNs,
+    pub bpm: f64,                       // nominal tempo in force [20, 999]: the tempo map at pos when following it, else session tempo
+    pub nudge: f32,                     // temporary rate offset (05 §8.3); never changes `bpm`
+    pub time_sig: TimeSig,              // 05 type; the meter at pos when following the map (MeterPoint converts 1:1), else session/scene value
+    pub beat_at_wire: f64,              // beat at frame_time + output_latency (05 §14.6, beat-locked looks)
+    pub follow_tempo_map: bool,         // true while the arrangement plays; false for session-only use (05 owns tempo)
+    pub session_bpm: f64,               // session tempo kept while the map rules; restored when map following ends
+    // --- tempo-input sub-states (types specified by 05 §8.4–§8.6) ---
+    pub tap: TapState,
+    pub link: LinkRt,                   // last LinkSnapshot (C18), ClockMap, slew state
+    pub midi_clock: MidiClockRt,        // last MidiClockSnapshot (C36), lock state
 }
 
-/// Published read-only to 05, 02 (→ TimeInfo), readback, IO and Audio threads.
+impl TransportState {   // accessors called by 05 (semantics: 05 §8.1, normative)
+    #[inline] pub fn is_playing(&self) -> bool { matches!(self.state, PlayState::Playing | PlayState::Chasing { .. }) }
+    #[inline] pub fn bpm_eff(&self) -> f64 { self.bpm * (1.0 + self.nudge as f64) }
+    #[inline] pub fn beat_at(&self, t: MonoNs) -> f64 {
+        if !self.is_playing() { return self.anchor_beat; }
+        self.anchor_beat + (t.0 as f64 - self.anchor_mono.0 as f64) * self.bpm_eff() / 60e9
+    }
+    /// Re-anchor at t, then apply the clamped tempo; the beat stays continuous (05 §8.1).
+    /// While `follow_tempo_map`, the map owns `bpm`: this writes `session_bpm` only.
+    pub fn set_bpm_at(&mut self, t: MonoNs, bpm: f64) {
+        let bpm = bpm.clamp(20.0, 999.0);
+        if self.follow_tempo_map { self.session_bpm = bpm; return; }
+        self.anchor_beat = self.beat_at(t); self.anchor_mono = t; self.bpm = bpm; self.session_bpm = bpm;
+    }
+}
+
+/// Published read-only each tick to 05 (launch scheduling), 02 (→ TimeInfo), readback, IO and Audio threads.
 #[derive(Copy, Clone)]
 pub struct TransportSnapshot {
-    pub state: PlayStateTag, pub source: TransportSource,
-    pub pos: SongTime, pub bpm: f64, pub bar: BarPos, pub rate: f64,
-    pub frame_time: MonoNs, pub recording: bool, pub loop_on: bool,
+    pub state: PlayStateTag, pub source: TransportSource, pub source_state: SourceState,
+    pub pos: SongTime, pub rate: f64, pub bar: BarPos,
+    pub anchor_beat: f64, pub anchor_mono: MonoNs, pub bpm: f64, pub nudge: f32,
+    pub beat: f64,                       // beat_at(frame_time)
+    pub beat_at_wire: f64,
+    pub time_sig: TimeSig,
+    pub frame_time: MonoNs, pub recording: bool, pub loop_on: bool, pub discontinuity: bool,
     pub chase: ChaseStatus,              // lock state, offset error (µs), source
+    pub link_peers: u32, pub tap_bpm: Option<f32>,
 }
+impl TransportSnapshot {
+    pub fn is_playing(&self) -> bool;    // PlayState Playing or Chasing
+    pub fn bpm_eff(&self) -> f64;        // bpm · (1 + nudge)
+    pub fn beat_at(&self, t: MonoNs) -> f64;   // same formula as TransportState::beat_at (used by 05 §9.3 with input timestamps)
+    pub fn beat_phase(&self, quantum: f64) -> f64 { self.beat.rem_euclid(quantum) / quantum }
+}
+// 02 TimeInfo: beat = snapshot.beat, bpm = snapshot.bpm_eff(), beat_phase = snapshot.beat_phase(1.0)
+// (bar phase with quantum = time_sig.num · 4 / time_sig.den), discontinuity = snapshot.discontinuity.
 
-/// Affine song-time model published by Render each tick (triple buffer, new channel C22, SC-06-3),
-/// so IO/Audio threads can extrapolate the song position at arbitrary instants (TC/MTC/FPP generation,
-/// audio-ref scheduling) without asking Render.
+/// Affine song-time model published by Render each tick (triple buffer `transport_clock`, C22, 01 §9),
+/// so IO (MTC, MIDI clock out), Output (`TcGen` jobs) and Audio-out threads can extrapolate the song position
+/// at arbitrary instants without asking Render.
 #[derive(Copy, Clone)]
 pub struct TransportClock {
     pub playing: bool,
@@ -809,9 +867,11 @@ pub struct TransportClock {
 impl TransportClock { pub fn secs_at(&self, t: MonoNs) -> f64 { if self.playing { self.anchor_secs + self.rate * (t - self.anchor_mono).as_secs_f64() } else { self.anchor_secs } } }
 ```
 
-### 7.3 Transport operations (06 part of `TransportOp`)
+**Invariant T1 (05 §8.1):** while playing and with no explicit relocate or loop jump, the beat at successive frames is non-decreasing and continuous, except during slew corrections bounded by `max_slew`. It is property-tested against this implementation (05 §19.3).
 
-01's `LiveOp::Transport(TransportOp)` lists `Play, Stop, Continue, Locate(Beats|Tc), SetBpm, TapTempo, Nudge`. We define the full enum. 05 owns the semantics of `SetBpm`, `TapTempo` and `Nudge`.
+### 7.3 Transport operations (the single `TransportOp`)
+
+This is the only definition of `TransportOp`. 01's `LiveOp::Transport(TransportOp)` carries it (01 §5.4 references this section; ERRATA E1, SC-06-9). 06 owns the state machine and the semantics of `Play`, `Stop`, `Continue`, `Locate`, loop, punch, record, source, chase and Back-to-Arrangement. 05 owns the semantics of `SetBpm`, `TapTempo` and `Nudge`, the Link-specific behaviour of `Play`/`Stop`/`Locate`, and the session-track rules in the stop table (05 §8.3).
 
 ```rust
 #[derive(Clone, Serialize, Deserialize, JsonSchema, specta::Type)]
@@ -824,15 +884,15 @@ pub enum TransportOp {
     Record(RecordOp),                            // Arm | Disarm | Toggle  (§10)
     SetSource(TransportSource),
     SetChase(bool),
-    SetBpm(f64), TapTempo, Nudge { dir: i8, amount: f32 },   // 05
-    BackToArrangement { scope: BtaScope, quantize: Option<Quant> },  // §9.3
+    SetBpm(f64), TapTempo, Nudge { dir: i8, amount: f32 },   // semantics: 05 §8.3–§8.4
+    BackToArrangement { scope: BtaScope, quantize: Option<Quantize> },  // §9.2; `Quantize` is 05's type (ERRATA E10)
 }
 pub enum LocateTarget { Song(TlPos, TimeBase), Secs(f64), Beats(f64), Marker(MarkerId), Tc(TimecodePos), NextMarker, PrevMarker, Start }
 ```
 
-They travel API → Control (validate, resolve `Marker`/`Tc` to song seconds against the current program) → `ControlEvent::Transport(TransportEvent)`. That is a `Copy` payload: `{ op: TransportOpTag, secs: f64, arg: u32 }`.
+They travel API → Control (validate, resolve `Marker`/`Tc` to song seconds against the current program) → `ControlEvent::Transport(TransportEvent)`. That is a `Copy` payload: `{ op: TransportOpTag, secs: f64, arg: u32, ts: MonoNs, source: SourceTag }` (01 `SourceTag`; `ts` is the input arrival time used by tap tempo). Render drains transport events at **step 1a**, before the advance at step 1b (01 §8.1, ERRATA E19), so a `Locate`/`Play` lands in the same tick.
 
-### 7.4 State machine
+### 7.4 State machine and the single stop-semantics table
 
 ```
             Play                         reach end & EndAction::Stop / Stop
@@ -845,35 +905,56 @@ They travel API → Control (validate, resolve `Marker`/`Tc` to song seconds aga
 
 | From | Event | To | Action |
 |---|---|---|---|
-| Stopped | `Play{from}` | CountIn (if `count_in_bars>0` and recording) else Playing | set anchor; `discontinuity=true`; arrangement chases clips at pos (§8.3) |
-| Playing | `Stop` | Stopped | stop policy (below); recorder finalizes (§10) |
-| Stopped | `Stop` | Stopped | `pos = start marker or 0` (Ableton double-stop) |
-| any | `Locate` | same | `prev_pos = pos = target`; `discontinuity=true`; no events fire in the jumped range |
+| Stopped | `Play{from}` | CountIn (if `count_in_bars>0` and recording) else Playing | set song and beat anchors; `discontinuity=true`; arrangement chases clips at pos (§8.3); session part per 05 §8.3 (playing session clips are re-based so `clip_beat` continues; Link start/stop sync if on) |
+| Playing | `Stop` | Stopped | stop policy (table below); recorder finalizes (§10) |
+| Stopped | `Stop` | Stopped | `pos = start marker or 0` (Ableton double-stop; same as `Locate(Start)`) |
+| any | `Locate` | same | `prev_pos = pos = target`; `discontinuity=true`; no events fire in the jumped range; when following the map the beat timeline re-anchors with it; in Link mode see 05 §8.3 |
 | Playing | span crosses `loop.end` with loop on | Playing | split span (§7.5) |
 | Playing | span crosses end | per `EndAction` | |
 | Stopped/Playing | chase on, TC locked | Chasing{Locked} | position from TC map (§12.6) |
 | Chasing | TC lost after freewheel | Stopped or Playing (`ChaseConfig.on_loss`) | |
 | any | `SetSource` | same state | source switch without position step: new source's map is offset-aligned to current pos (seamless), unless the source dictates an absolute position (TC) → relocate |
+| any | configured 05 source unavailable (MidiClock, AudioFollow) | same state | `source_state = Flywheel{since}` per 05 §8.2; position and beat continue at the last tempo |
 
-**Stop behaviour** (`ProjectSettings.arrangement_stop`): `StopClips` (default; tracks in arrangement mode render empty, matching Ableton), `HoldFrame` (tracks keep their clip at its last content time, frozen; for theatre where "stop" must not go dark) or `KeepRunning` (clips keep animating at the stopped position; only song time freezes).
+**Stop semantics (the single table, ERRATA E1).** On `Stop` (and on `EndAction::Stop`), song time and beat time freeze. What each track renders depends on its mode (§9.1):
 
-### 7.5 Per-tick advance (Render, step 1)
+| Track / item | Rule on Stop | Setting (default) | Owner of semantics |
+|---|---|---|---|
+| Track playing **session** clips (SessionOverride, or any track while the arrangement is empty) | Session clips **keep running in show time**: lights never freeze because the transport stopped. With `stop_stops_clips = true` they stop with their fade-out (Ableton-like, for arrangement work). | `transport.stop_stops_clips = false` | 05 §8.3 |
+| Pending quantized session launches | Stay pending until Play, unless `launch_starts_transport` (then the launch starts the transport, 05 §9.3). | `launch_starts_transport` (05) | 05 |
+| Track in **Arrangement** mode | Per `ProjectSettings.arrangement_stop`: `StopClips` (tracks render empty, matching Ableton), `HoldFrame` (the timeline clip stays at its last content time, frozen; for theatre, where "stop" must not go dark) or `KeepRunning` (timeline clips keep animating at the stopped position; only song time freezes). | `arrangement_stop = StopClips` | 06 |
+| Arrangement automation lanes | `StopClips`/`KeepRunning`: `arr_active = false`, slots glide back to doc values through the dezipper. `HoldFrame`: last automation values are held. | follows `arrangement_stop` | 06 |
+| Free-running modulators and show-time content (`fx.time.show_t`) | Keep running. | — | 05 |
+| Second `Stop` while stopped | Song position returns to the start marker (or 0). Session clips are unaffected. | — | 06 |
+| Panic (01 §16.3) | Not a stop: stops all clips and releases live values (§9.3). | — | 01/05 |
+
+### 7.5 Per-tick advance (Render, steps 1a–1b)
+
+The Render tick order is normative in 01 §8.1 (ERRATA E19): **0** swap; **1a** drain transport events; **1b** transport advance (this section); **1c** arrangement process (§8.2); **2** drain the remaining control events plus 05's launch scheduling, using this frame's `snapshot.beat_at()`/`time_sig`; **3** modulation; and so on.
 
 ```text
+// step 1a (01 §8.1): apply_pending_transport_events() — every ControlEvent::Transport from C3/C4 is applied
+//                    before the advance (SC-06-9), so a Locate/Play takes effect in this frame; tap/nudge/SetBpm
+//                    events update the beat timeline per 05 §8.3–§8.4.
+// step 1b:
 fn transport_advance(ts: &mut TransportState, frame_time: MonoNs, prog: &ArrangementProgram,
-                     tc: &TcSnapshot, audio: &AudioClockSnapshot, link: &LinkSnapshot) -> SpanList  // fixed-cap list (≤ 8 subspans)
+                     tc_io: &TcSnapshot /* C19 */, tc_ltc: &TcSnapshot /* C29 */, audio: &AudioClockSnapshot /* C24 */,
+                     link: &LinkSnapshot /* C18 */, midi: &MidiClockSnapshot /* C36 */, af: &AudioFeatures /* C13 */) -> SpanList  // fixed-cap list (≤ 8 subspans)
     ts.prev_pos = ts.pos; ts.discontinuity = false
-    apply_pending_transport_events()           // transport ControlEvents are pre-drained here, before 01's step 2 (SC-06-9),
-                                               // so a Locate/Play takes effect in this frame
+    update tempo-input sub-states (05 semantics): ts.link ← link (slew, 05 §8.5); ts.midi_clock ← midi (05 §8.6);
+        AudioFollow tracker; ts.source_state per 05 §8.2 arbitration (Flywheel on loss)
     match ts.state:
-      Stopped | CountIn: return []             // CountIn only advances its counter
+      Stopped | CountIn: publish snapshot; return []      // CountIn only advances its counter
       Playing:
         target_secs = match ts.source:
-            Internal  => ts.anchor_pos.secs + ts.rate * (frame_time - ts.anchor_mono).secs
-            AudioRef  => audio.song_secs_at(frame_time)        // §11.4 (ClockMap from DAC sample clock)
-            Link      => tempo_rt.secs_at(link.beat_at(frame_time) - link_origin_beats)   // §7.7
-            MidiClock => midi_clock_map.secs_at(frame_time)
-      Chasing{..}: target_secs = tc.song_secs_at(frame_time)   // includes freewheel extrapolation
+            Internal    => ts.song_anchor.secs + ts.rate * (frame_time - ts.song_anchor_mono).secs
+            AudioRef    => audio.song_secs_at(frame_time)        // §11.4 (ClockMap from DAC sample clock)
+            Link        => tempo_rt.secs_at(ts.link.beat_at(frame_time) - link_origin_beats)   // §7.7 (Follow policy)
+            MidiClock   => tempo_rt.secs_at(ts.midi_clock.beat_at(frame_time) - clock_origin_beats)
+            AudioFollow => tempo_rt.secs_at(audio_follow_beat_at(frame_time) - follow_origin_beats)  // flywheel per 05 §8.2
+            Timecode(_) => unreachable (Chasing)
+      Chasing{..}: tc = active_tc_source(tc_io, tc_ltc, chase_config)   // Render-side chase picks the active source (§12.6, ERRATA E20)
+                   target_secs = tc.song_secs_at(frame_time)            // includes freewheel extrapolation
     // monotonicity guard: small backward steps (< relock threshold) are absorbed by slewing (01 rule C2)
     if target_secs < ts.pos.secs and ts.pos.secs - target_secs < BACKSTEP_ABSORB (= 2 ms): target_secs = ts.pos.secs
     else if target_secs < ts.pos.secs or target_secs - ts.pos.secs > JUMP_THRESHOLD (= max(4 frames, 100 ms)·rate):
@@ -884,6 +965,10 @@ fn transport_advance(ts: &mut TransportState, frame_time: MonoNs, prog: &Arrange
     if markers with actions in (pos, target]: split at each, append MarkerAction (§7.6)
     if end in (pos, target]: split, EndAction
     ts.pos = SongTime{ secs: final, beats: tempo_rt.beats_at(final) }
+    if ts.follow_tempo_map: ts.anchor_beat = ts.pos.beats; ts.anchor_mono = frame_time;
+                            ts.bpm = tempo_rt.bpm_at(ts.pos.beats); ts.time_sig = meter_at(ts.pos.beats)   // §7.2
+    ts.beat_at_wire = ts.beat_at(frame_time + output_latency); ts.bar = bar_pos(...)
+    publish TransportSnapshot (RtState) and TransportClock (C22)
     return spans
 ```
 
@@ -909,9 +994,9 @@ Markers crossed **backwards** (reverse scrub, TC rewinds) never fire actions.
 | Situation | Behaviour |
 |---|---|
 | Link off | tempo map rules (Internal or chase). |
-| Link on, arrangement playing, `link_policy = Lead` (**default**) | Arrangement is the tempo authority: Render publishes `bpm_now` and phase to Link each tick (05 writes the Link session). Tempo changes from peers are rejected while arrangement plays (we re-assert ours); a status hint is shown. |
+| Link on, arrangement playing, `link_policy = Lead` (**default**) | Arrangement is the tempo authority: Render publishes `bpm` and phase to the Link thread each tick on `link_cmd_rt` (C33, Render's own ring; ERRATA E20), and the Link thread commits them to the session (05 §8.5). Tempo changes from peers are rejected while arrangement plays (we re-assert ours); a status hint is shown. |
 | Link on, `link_policy = Follow` | `source = Link`: beats come from Link, secs derived through `TempoMapRt` from beats (so beat-based lanes stay on the beat; time-based lanes/audio drift → warning W0621 when the project has time-based content or audio). |
-| Session only (arrangement empty/stopped) | 05 owns tempo; `follow_tempo_map = false`. |
+| Session only (arrangement empty/stopped) | 05's tempo inputs own the beat timeline (`source` = Internal/Link/MidiClock/AudioFollow per 05 §8.2); `follow_tempo_map = false`. |
 
 ### 7.8 Count-in, pre-roll
 
@@ -940,7 +1025,7 @@ pub struct TrackArrState {
 #[derive(Copy, Clone)]
 pub struct ActiveSpan { pub span_idx: u32, pub started_at_secs: f64 }
 
-/// Written every tick, read by 05's track player (same thread, same tick, after step 1).
+/// Written every tick at step 1c, read by 05's track player (same thread, same tick, steps 2 and 4–6).
 pub struct ArrangementOutput {                 // preallocated, len = tracks
     pub per_track: Box<[TrackTimeline]>,
 }
@@ -954,13 +1039,13 @@ pub struct TimelinePlay {
     pub instance: u32,                         // graph instance (§6.3)
     pub clip_t: f64, pub clip_beat: f64, pub progress: f32,
     pub weight: f32,                           // fade × gain (0..1), applied as clip opacity by 05
-    pub launched_this_tick: bool,              // → ClipEvent::Launch (02)
+    pub launched_this_tick: bool,              // → NodeEvent::ClipLaunch (02, ERRATA E10)
     pub launch_offset_secs: f64,               // sub-frame: how far past the span start the content already is
     pub discontinuity: bool,
 }
 ```
 
-### 8.2 Tick processing (step 1b, after `transport_advance`)
+### 8.2 Tick processing (step 1c, after `transport_advance`; 01 §8.1, ERRATA E19)
 
 ```text
 fn arrangement_process(prog, rt: &mut ArrangementRt, ts: &TransportState, spans: &SpanList, out: &mut ArrangementOutput, sink: &mut RtSinks):
@@ -1043,7 +1128,7 @@ All arrays are allocated by the Compiler (01 S1), and the RT code runs inside `r
 
 ## 9. Session ↔ Arrangement interplay
 
-Semantics follow Ableton Live and are restated here as rules for 05 to implement in its track player **(05 to confirm)**.
+Semantics follow Ableton Live and are restated here as rules for 05's track player; 05 §11 implements them as rules R1–R9 (05 calls the modes `Arrangement`/`Session`; 06's `SessionOverride` is 05's `Session`).
 
 ### 9.1 Per-track mode
 
@@ -1091,7 +1176,7 @@ The Studio shows a global Back-to-Arrangement button that glows while `bta_neede
 
 | Source | Recorded as | Capture path |
 |---|---|---|
-| Session clip launches/stops on any track (manual, scene, follow actions, MIDI, OSC, API, co-pilot from 08) | `TlClip`s on that track's lane referencing the same `ClipId`, with exact start offset (legato/launch phase) | `RtEvent::ClipStarted/ClipStopped { track_idx, clip_idx, song_secs, content_offset, transition }` (05 emits; **05 to confirm fields**) |
+| Session clip launches/stops on any track (manual, scene, follow actions, MIDI, OSC, API, co-pilot from 08) | `TlClip`s on that track's lane referencing the same `ClipId`, with exact start offset (legato/launch phase) | `RtEvent::ClipStarted/ClipStopped { track, clip, at_beat, song_secs, content_offset, transition, … }` (05 §21.1 emits; field names are 05's, ERRATA E10) |
 | Live param values (faders, knobs, macros, crossfader, node params) | `SetPoints` on lanes (created if missing) | `capture_ring` (C23 below): `AutoCapture { slot, secs, value, flags }` |
 | Triggers fired from mappings into Trigger params | Events lanes | `capture_ring` with `flags = TRIGGER` |
 | Scene launches (optional) | `Section` markers named after the scene | `RtEvent::SceneLaunched` |
@@ -1115,13 +1200,14 @@ Render owns `RecState` because it needs the exact punch boundary. Control owns t
 ### 10.3 Capture on the RT thread
 
 ```text
-// during step 2 (draining ControlEvents), Render records which slots changed this tick
+// during steps 1a–2 (draining ControlEvents), Render records which slots changed this tick
 changed_slots: FixedVec<SlotId, 4096>   // overflow → set "capture_overflow" flag; Recorder fills gap by sampling readback
 
 // at end of step 3 (after base values known), if RecState == Recording:
 for slot in changed_slots ∪ latched_slots:                    // latched: Latch-mode slots that were touched in this take
     if slot.record_enable (bit in SlotRtFlags, set by Control when armed: all live && modulatable slots by default):
-        push capture_ring AutoCapture{ slot, epoch, secs: pos.secs (sub-frame: event ts if provided by IO), value: base_live_value, flags: TOUCH_BEGIN/END/TRIGGER }
+        push capture_ring AutoCapture{ slot, epoch, secs: pos.secs (sub-frame: event ts if provided by IO), value: base_live_value,
+                                       flags: TOUCH_BEGIN/END/TRIGGER (bits 0–2) | (slot.live_source as u8) << 4 }   // 01 SourceTag
 for slot released this tick (ReleaseSlot) → push flags=TOUCH_END
 ```
 
@@ -1133,9 +1219,11 @@ for slot released this tick (ReleaseSlot) → push flags=TOUCH_END
 
 | Mode | Writes while | After release |
 |---|---|---|
-| **Touch** (default for UI gestures) | slot is touched (gesture open or live value changing within `touch_timeout` 500 ms for sources without gesture info) | stops writing; existing automation resumes (with `touch_return_ms` = 200 ms linear glide point) |
-| **Latch** (default for MIDI/OSC) | from first touch until record stops | keeps writing the last value until stop/punch out |
+| **Touch** (default for UI gestures, `SourceTag::Ui`) | slot is touched (gesture open or live value changing within `touch_timeout` 500 ms for sources without gesture info) | stops writing; existing automation resumes (with `touch_return_ms` = 200 ms linear glide point) |
+| **Latch** (default for `SourceTag::Midi`/`Osc`/`Hid`/`Key`) | from first touch until record stops | keeps writing the last value until stop/punch out |
 | **Write** | for all record-enabled slots that have lanes, from punch-in to stop, whether touched or not | — |
+
+The Recorder picks the mode per captured segment from the `SourceTag` packed into `AutoCapture.flags` (01 §5.3 defines `SourceTag`; 06 does not re-declare it): `Ui` → `auto_mode`; `Midi`, `Osc`, `Hid`, `Key` → `midi_auto_mode`; `Api`, `Agent`, `CoPilot`, `Script` → `auto_mode`; `AutoPilot`, `Cue` → `midi_auto_mode`; `Automation` (the arrangement itself) is never captured.
 
 Overdub vs replace for automation: Touch/Latch replace **only the ranges actually written** (merge). Write replaces the entire recorded range on all written lanes.
 
@@ -1296,7 +1384,8 @@ validity: DF labels f ∈ {0,1} at s == 0 and m % 10 != 0 are invalid → decode
 ```rust
 pub struct TcFrame { pub pos: TimecodePos, pub at: MonoNs /* instant the frame STARTED */, pub source: TcSourceKind, pub flags: TcFlags /* reverse, user bits valid, full-frame(locate) */ }
 
-/// Published by the decoder thread (IO or Audio) via triple buffer C19 (01): Render only evaluates it.
+/// Published by the decoder thread via its own triple buffer (ERRATA E20): IO decoders (MTC, Art-Net, FPP) on `tc_io` (C19),
+/// the LTC decoder (Audio analysis) on `tc_ltc` (C29). Render only evaluates it; the Render-side chase picks the active source (§12.6).
 #[derive(Copy, Clone)]
 pub struct TcSnapshot {
     pub state: ChasePhase,               // NoSignal | Acquiring | Locked | Freewheel | Lost
@@ -1343,7 +1432,7 @@ Arrival-time correction per source (the `at` field is the frame *start*):
 
 ### 12.3 LTC decoder (Audio thread)
 
-* **Input:** a chosen input device and channel (05/lux-io capture ring C12). The decoder runs inside the audio analysis thread, after the FFT work and allocation-free. LTC on its own device runs as a separate cpal input stream, with its own ring feeding the same thread.
+* **Input:** a chosen input device and channel (05/lux-io capture ring C12). The decoder runs inside the audio analysis thread, after the FFT work and allocation-free, and publishes on `tc_ltc` (C29; ERRATA E20, so `tc_io` keeps a single producer). LTC on its own device runs as a separate cpal input stream, with its own ring feeding the same thread.
 * **Algorithm** (biphase-mark):
 
 ```text
@@ -1392,7 +1481,7 @@ The decoder assembles the value when all 8 pieces arrive in order (forward). Pie
 
 ### 12.5 Art-Net Timecode (IO thread)
 
-OpCode `OpTimeCode = 0x9700`, UDP 6454, shared socket with 05/04 Art-Net input decoders:
+OpCode `OpTimeCode = 0x9700`, UDP 6454. The IO thread receives it on its cloned handle of the Art-Net socket, shared with the 05/04 Art-Net input decoders (IO only receives; SC-04-5). The same 19-byte layout is used by the Output-side generator (§12.9):
 
 | Offset | Size | Field |
 |---|---|---|
@@ -1442,6 +1531,8 @@ Song position while chasing: `secs = snapshot.tc_secs_at(P + light_latency) − 
 | TC goes backward continuously (reverse play) | position follows backwards; clip content is evaluated at the earlier time (graph content is a function of clip time); event lanes and marker actions do **not** fire in reverse |
 | TC before song 0 (pre-roll TC) | position < 0: tracks silent, transport "waiting" |
 
+**Active-source selection (ERRATA E20):** Render reads `tc_io` (C19) and `tc_ltc` (C29) exactly once per tick (RT-06-5) and picks the active `TcSnapshot` by `ChaseConfig.sources` priority and lock state. There is no shared timecode channel with two producers.
+
 **Failover:** if the active source is Lost and a lower-priority source is Locked, switch to it. A step occurs only if the two sources disagree by more than the relock threshold, and then a warning is raised.
 
 ### 12.7 FPP multisync
@@ -1462,8 +1553,8 @@ Packet (FPP `MultiSync.h`, UDP **32320**). All multi-byte fields are little-endi
 Transport addressing: multicast group `239.70.80.80` and/or unicast/broadcast to configured remotes (VERIFY group address and the master send cadence. FPP masters are reported to send sync roughly every 1 s with more frequent packets right after start; confirm in `MultiSync.cpp`).
 
 * **Remote (chase FPP):** `TcInput::Fpp { sequence }`. OPEN/START for a matching filename (`sequence` or `ProjectSettings.fpp_sequence_name`, case-insensitive, with or without `.fseq`) → Acquiring. SYNC packets feed the PLL with `x = secondsElapsed`. FPP sync cadence is sparse, so lock uses `min_lock_frames = 2` packets, and the PLL bandwidth is reduced to about 0.1 Hz. Between packets the map extrapolates (the engine clock is stable to ppm). STOP → Lost, applying `on_loss`.
-* **Master (we drive FPP players):** the IO thread sends OPEN at Play (if the FSEQ was exported with a known name), START, SYNC every `fpp_sync_interval` (default 0.5 s; plus 4 packets in the first second after start/locate), and STOP. Values are computed from `TransportClock` (`frameNumber = floor(secs × 1000 / step_ms)`, `secondsElapsed = secs`). Remotes must have our exported FSEQ (§13.6). This turns LuxGraph into an FPP show master for FPP-driven props.
-* **Discovery:** PING packets (pktType 4) list FPP instances. 04 lists them (04 §13.2); ownership of multisync behaviour is ours.
+* **Master (we drive FPP players):** an Output `TcGen` job of kind `FppMultisync` (04 §8.9, §10; ERRATA E12; Output is the only writer of output sockets, 01 T2) sends OPEN at Play (if the FSEQ was exported with a known name), START, SYNC every `fpp_sync_interval` (default 0.5 s; plus 4 packets in the first second after start/locate), and STOP. Values are computed from `TransportClock` (`frameNumber = floor(secs × 1000 / step_ms)`, `secondsElapsed = secs`). Remotes must have our exported FSEQ (§13.6). This turns LuxGraph into an FPP show master for FPP-driven props.
+* **Discovery:** PING packets (pktType 4) list FPP instances. 04 lists them (04 discovery); ownership of multisync *behaviour* is ours (SC-04-7), while every packet we send goes through Output (SC-04-5). 06 specifies what is sent and when; the encoders live in `lux-output::tc`, pinned by golden tests shared with our decoder.
 
 ### 12.8 Timecode cue mode (theatre)
 
@@ -1485,10 +1576,12 @@ pub enum StillMode { Silent, RepeatFrame }
 |---|---|---|
 | LTC | Audio-out callback (same device as audio ref, or dedicated stream) | sample-exact from `TransportClock` + the output latency inverse: we generate so that the TC frame boundary reaches the DAC at the song time (bit cells computed per sample; rise time 25 µs ±5 per ST 12-1 via a one-pole filter) |
 | MTC | IO thread, scheduled QFs every `1/(4·fps)` s via `sleep_until` | ±1 ms jitter (acceptable per common practice); full frame on locate/stop |
-| Art-Net TC | IO thread, one packet per TC frame | ±1 ms |
-| FPP | IO thread | §12.7 |
+| Art-Net TC | **Output** thread, `TcGen` job (kind Art-Net timecode, 04 §8.9) reading `transport_clock` (C22): one packet per TC frame on the frame-rate grid, encoder in `lux-output::tc` | ±1 ms (Output `TimerQueue` precision) |
+| FPP | **Output** thread, `TcGen` job (kind `FppMultisync`) | §12.7 |
 
-TC value = `offset + song_secs` (negative → not sent). A `TransportClock.generation` change → MTC full frame plus an immediate Art-Net packet.
+TC value = `offset + song_secs` (negative → not sent). A `TransportClock.generation` change → MTC full frame plus an immediate Art-Net packet (the `TcGen` job checks the generation each run).
+
+**Thread placement (ERRATA E12):** MTC (MIDI out, IO) and LTC (audio-out callback) stay where this table puts them. Network timecode (Art-Net Timecode, FPP multisync) is never sent from IO: Control compiles `TimecodeSettings.generate` into 04's `OutputPlan.tc_gens` (`TcGenPlan`), and Output runs them as periodic `TcGen` jobs.
 
 ---
 
@@ -1748,7 +1841,7 @@ Worker thread (priority low; never the live Render thread):
   transport: source = Internal, pos = range.0, playing
   for i in 0..N:
       t = i / fps; clock.set(t)
-      tick_core(&show, &mut rt, frame_time = t)           // the same `RenderCore::tick` used by the live Render thread (01 §8.1 steps 1–7)
+      tick_core(&show, &mut rt, frame_time = t)           // the same `RenderCore::tick` used by the live Render thread (01 §8.1 steps 0–7, incl. 1a–1c)
       audio features: from analysis asset at song time (interpolated) → AudioFeatures
       for target: emit (FSEQ channel bytes via channel map; video frame via surface/canvas/splat; frames)
       progress every 1 %; cancellation flag checked per frame
@@ -1764,27 +1857,43 @@ Worker thread (priority low; never the live Render thread):
 
 ## 16. Project file format
 
-### 16.1 Directory layout (refines spine §12; SC-06-5)
+### 16.1 Directory layout (refines spine §12; SC-06-5 as amended by ERRATA E18)
+
+This section is the **single authority** for project files and their schema tags (ERRATA E18). Other specs (03 §19, 04, 05 §23) supply the content and version of their kinds and adopt the tags listed here. A tag written `@1` below is shorthand for `@1.x.y`. Files always carry the full `MAJOR.MINOR.PATCH` (F-1).
 
 ```
 show.lux/
   project.json                          luxgraph/project@1        identity, metadata, settings, extensions
-  stage/                                (03 §19 owns the split; 04 adds three files)
-    stage.json props.json fixtures.json groups.json canvases.json surfaces.json controllers.json scenery.json
-    power.json color_profiles.json ic_overrides.json            (04 schemas)
+  stage/                                (03 §19 owns the content split; 04 owns three schemas)
+    stage.json                          luxgraph/stage@1          settings, emitter_order, canvas_order, controller_order, assemblies, views
+    props.json                          luxgraph/props@1
+    fixtures.json                       luxgraph/fixtures@1
+    groups.json                         luxgraph/groups@1
+    canvases.json                       luxgraph/canvases@1
+    surfaces.json                       luxgraph/surfaces@1
+    controllers.json                    luxgraph/controllers@1    controllers, ports, runs, embedded output_doc ControllerOutput/PortOutput (04 field schemas)
+    scenery.json                        luxgraph/scenery@1
+    power.json                          luxgraph/power@1          (04 schema: PowerModel)
+    color_profiles.json                 luxgraph/color-profiles@1 (04 schema)
+    ic_overrides.json                   luxgraph/ic-db@1          (04 schema, merged by id over the built-in IC database)
   content/
     graphs/<GraphId>.json               luxgraph/graph@1          (02) one file per graph
-    library/<LibraryGraphId>/<semver>.json                        (02) pinned copies of linked library graphs (portable projects)
+    library/<LibraryGraphId>/<semver>.json   luxgraph/graph@1     (02) pinned copies of linked library graphs (portable projects)
   performance/
-    mixer.json                          luxgraph/mixer@1          (05) tracks, track_order, buses, master, crossfader assignment
+    mixer.json                          luxgraph/mixer@1          (05) tracks, track_order, buses, master, crossfader assignment, session settings
     clips/<ClipId>.json                 luxgraph/clip@1           (05 + 06 envelopes) one file per clip
     scenes.json                         luxgraph/scenes@1         (05)
+    cues.json                           luxgraph/cues@1           (05) cue lists (SC-05-5)
     arrangement/
       arrangement.json                  luxgraph/arrangement@1    tempo, meters, markers, regions, end, timecode, record settings, audio ref
       tracks/<TrackId>.json             luxgraph/track-lane@1     TlClips + automation lanes of one track
       groups/<LaneGroupId>.json         luxgraph/lane-group@1     global automation (master, buses, macros, outputs, …)
   mappings/
-    modulators.json  macros.json  mappings.json                   (05)
+    modulators.json                     luxgraph/modulators@1     (05)
+    macros.json                         luxgraph/macros@1         (05)
+    mappings.json                       luxgraph/mappings@1       (05) input mappings
+    routes.json                         luxgraph/routes@1         (05) modulation routes (SC-05-5)
+    profiles/<name>.json                luxgraph/controller-profile@1   (05) user-overridden controller profiles
   assets/
     index.json                          luxgraph/assets@1         AssetId → AssetRef (sha256, kind, name, size, storage, meta)
     blobs/sha256/<h[0..2]>/<h>.<ext>    immutable, write-once content-addressed files
@@ -1792,9 +1901,13 @@ show.lux/
   .cache/                               regenerable: waveform peaks, thumbnails, decoded automation, compiled shader cache  (gitignored)
   .autosave/                            snapshots, journal, takes, runtime.json, clean marker, saving marker  (gitignored)
   .backup/                              pre-migration backups (gitignored by default)
-  .user/                                per-user UI state (view zoom, open panels, selection) (gitignored; 07 owns content)
+  .user/                                OPTIONAL, never part of the Document (see below; gitignored)
   .gitignore  .gitattributes            generated on first save when `settings.vcs_files = true` (default true)
 ```
+
+There is no single `luxgraph/performance` or `luxgraph/mappings` umbrella kind: every file above carries its own per-file tag.
+
+**`.user/` (ERRATA E18, SC-07-2):** the directory is optional and is not part of the Document. The engine never loads it, never journals it, never compiles from it and excludes it from zips, templates and digests. Per-user presentation state (panel layout, viewport, camera, zoom) is client-local by default (07 SC-07-2). 07 decides whether a client stores anything in `.user/`; the engine only reserves the name and preserves the directory untouched.
 
 **Rules**
 
@@ -1826,7 +1939,7 @@ show.lux/
 | `luxgraph/package` | `package.json` inside `.luxpkg` | 1.0.0 |
 | `luxgraph/lxauto` (binary) | `.lxauto` assets | 1 (magic version byte) |
 
-Other kinds (stage, graph, mixer, clip, scenes, mappings, …) are versioned by their owning spec and migrated through our framework (§17).
+Other kinds (the `stage/` kinds, graph, mixer, clip, scenes, cues, modulators, macros, mappings, routes, controller-profile, power, color-profiles, ic-db) are versioned by their owning spec, use the tags of §16.1, and are migrated through our framework (§17).
 
 ### 16.3 `project.json`
 
@@ -1974,7 +2087,7 @@ pub trait AssetStore: Send + Sync {
 
 **GC policy:** a blob is deletable only if it is not referenced by (a) the current Document, (b) any undo/redo entry (`UndoLog::referenced_hashes()`), (c) any of the retained autosave snapshots or journals, and (d) it is older than 7 days. Deletion is explicit (`project.collect_garbage`) or runs at save with `gc_on_save = true`. Deleted blobs go to the OS trash when available.
 
-**Hash choice:** sha256 everywhere a content hash is persisted (01 §5.1, 03 `.lxpts`). 02's `LibraryVersion.content_hash: Blake3` should become `Sha256` for consistency (SC-06-6). Blake3 remains fine for in-memory caches.
+**Hash choice (SC-06-6, extended by ERRATA E17):** sha256 everywhere a content hash is persisted (01 §5.1, 03 `.lxpts`, 02 `LibraryVersion.content_hash: Sha256`). This includes **user node type names** stored in graph JSON: they are named after the asset's sha256 `AssetRef` (`user.shader:<sha256>`, 02 §5.1), not a blake3 hash. Blake3 is allowed only for non-persisted cache keys (pipeline cache, wasm module cache, in-memory caches) and for deterministically derived IDs that are never stored as content hashes (02's derived inner `NodeId`s, migration-derived entity IDs in §17.2).
 
 ### 16.8 Dense automation: `.lxauto` binary
 
@@ -2336,18 +2449,23 @@ Goal: two people (or a person plus an AI branch, 01 §13.5) can work on copies a
 
 ## 22. Real-time constraints summary
 
-### 22.1 New lock-free channels (extend 01 §9; numbering proposed, SC-06-3)
+### 22.1 Lock-free channels used by 06 (registered in 01 §9's single channel table; SC-06-3, ERRATA E20)
+
+01 §9 is the single channel table for all specs; the rows below restate 06's channels with their final numbers. Every channel has exactly one producer (explicit latest-wins atomics excepted).
 
 | # | Name | Type | Producer → Consumer | Payload | Capacity | Full policy |
 |---|---|---|---|---|---|---|
-| C22 | `transport_clock` | `triple_buffer` | Render → IO, Audio-out, API | `TransportClock` (Copy) | 3 | n/a (latest wins) |
-| C23 | `capture_ring` | `rtrb` SPSC | Render → Control (Recorder) | `AutoCapture { slot: SlotId, epoch: Epoch, secs: f64, value: [f32;4], flags: u8 }` (32 B) | 65,536 | drop newest + `capture_dropped` counter; lane marked lossy |
+| C19 | `tc_io` | `triple_buffer` | IO (MTC, Art-Net TC, FPP decoders) → Render | `TcSnapshot` (§12.2) | 3 | n/a (latest wins) |
+| C22 | `transport_clock` | `triple_buffer` | Render → IO (MTC, MIDI clock out), Output (`TcGen` jobs), Audio-out, API | `TransportClock` (Copy) | 3 | n/a (latest wins) |
+| C23 | `capture_ring` | `rtrb` SPSC | Render → Control (Recorder) | `AutoCapture { slot: SlotId, epoch: Epoch, secs: f64, value: [f32;4], flags: u8 /* touch/trigger bits + SourceTag */ }` (32 B) | 65,536 | drop newest + `capture_dropped` counter; lane marked lossy |
 | C24 | `audio_clock` | `triple_buffer` | Audio-out callback → Render | `AudioClockSnapshot` | 3 | n/a |
 | C25 | `audio_pcm` | `rtrb` SPSC | AudioFeeder (Worker) → Audio-out callback | f32 samples | 4 s @ device rate | feeder waits (non-RT); consumer underrun → silence + counter |
-| C26 | `audio_seek` | atomic `u64` pair (target sample, generation) | Control/Render → AudioFeeder | seek request | 1 (latest wins) | overwrite |
+| C26 | `audio_seek` | atomic `u64` pair (target sample, generation) | Control or Render → AudioFeeder | seek request | 1 (latest wins) | overwrite (atomic) |
 | C27 | `seq_frames` | per active sequence: fixed slot ring + atomic head/tail | SeqPrefetch (Worker) → Render | decoded stored-channel frames | 2.5 s of frames (allocated at compile/arm) | producer stops; RT `on_lost` |
 | C28 | `seq_req` | atomic `u64` (frame, generation) per sequence | Render → SeqPrefetch | seek | 1 | overwrite |
-| C19 (01) | `timecode` | `triple_buffer` | IO / Audio (LTC) → Render | `TcSnapshot` (§12.2; extends 01's `{pos, arrival, locked}`) | 3 | n/a |
+| C29 | `tc_ltc` | `triple_buffer` | Audio analysis (LTC decoder) → Render | `TcSnapshot` | 3 | n/a |
+
+Also read by the transport at step 1b (owned by 05/01): `link_state` (C18), `midi_clock` (C36) and `audio_features` (C13, AudioFollow). The Lead-policy tempo/phase publication of §7.7 goes over 05's `link_cmd_rt` (C33, Render → Link thread). Control-side Link requests use `link_cmd_ctl` (C34), so each Link ring has one producer.
 
 ### 22.2 Rules
 
@@ -2360,6 +2478,7 @@ Goal: two people (or a person plus an AI branch, 01 §13.5) can work on copies a
 | RT-06-5 | Render reads timecode, audio clock and Link snapshots exactly once per tick (consistent view). |
 | RT-06-6 | No file I/O on Control for persistence. Control only clones (O(1)) and hands snapshots and journal lines to Workers (01 §16.6). |
 | RT-06-7 | The Render-side cost of the arrangement fits within the §8.5 budgets. Telemetry: `FrameStats.arr_ns` (new field). |
+| RT-06-8 | No 06 code writes to an output network socket. Art-Net Timecode and FPP multisync are encoded and sent by Output `TcGen` jobs, which read `transport_clock` (Copy, no allocation) (01 T2, ERRATA E12). |
 
 ---
 
@@ -2452,6 +2571,7 @@ Goal: two people (or a person plus an AI branch, 01 §13.5) can work on copies a
 |---|---|
 | Tempo map | constant tempo `beats↔secs`; Step change at tick 3840; LinearBeats ramp 120→180 over 16 beats: closed-form vs numeric integration (1e-9 rel); `ln_1p` path for k = 1e-9; bar/beat display across 4/4 → 7/8 → 3/4; T-1…T-5 validation errors |
 | `TlPos` resolution | Beats and Time lanes; rounding ties-to-even in `SetLaneTimeBase` |
+| Transport (single struct) | `beat_at`/`set_bpm_at`/`bpm_eff` match 05 §8.1 reference semantics; per-tick re-anchoring under map following keeps `snapshot.beat_at()` within 1e-4 beat of `pos.beats` across a 120→180 ramp; invariant T1 (beat continuity) under tap, nudge and Link slew (shared with 05 §19.3); stop table rows (§7.4) for session vs arrangement tracks; `set_bpm_at` while following the map writes only `session_bpm` |
 | Curves | Hold/Linear/Power(k=±2)/Bezier(ease, linear-equivalent (0,0,1,1), overshoot y=1.5)/Smooth monotonicity (Fritsch–Carlson: no overshoot on monotone data); vertical jumps (two points same t); before-first/after-last hold; colour in OkLab midpoint red→blue matches reference |
 | Lane eval cursor | forward stepping, backward jump, random access → same values as stateless binary search |
 | Content mapping | Warp::Beats across tempo ramp; Warp::Free; Markers; loop wrap exactly at loop.end; negative offset rejection |
@@ -2460,9 +2580,10 @@ Goal: two people (or a person plus an AI branch, 01 §13.5) can work on copies a
 | DF timecode | 00:00:59;29 → +1 frame = 00:01:00;02; 00:09:59;29 → 00:10:00;00; round trip all frames for 24 h |
 | LTC decoder | synthesized LTC (our generator and libltc-generated WAVs) at 24/25/29.97DF/30, 44.1/48/96 kHz, ±10 % varispeed, reverse, −40 dBFS, white noise SNR 10 dB, polarity inverted, DC offset → correct frames; decode latency constant |
 | MTC | QF assembly forward/reverse; missing piece resets; full-frame locate; rate bits |
-| Art-Net TC | parse/emit golden bytes (19 bytes) for each Type; reject wrong ProtVer/opcode |
-| FPP | parse/emit SYNC/START/STOP/OPEN golden packets; filename matching rules |
+| Art-Net TC | parse golden bytes (19 bytes) for each Type; reject wrong ProtVer/opcode; the same goldens pin 04's `lux-output::tc` encoder used by the Output `TcGen` job |
+| FPP | parse SYNC/START/STOP/OPEN golden packets (shared with 04's `TcGen` encoder tests); filename matching rules |
 | PLL | step response, 50 ppm drift tracked with < 0.2 ms error, jitter σ = 2 ms → output σ < 0.5 ms; relock on jump; freewheel → Lost timing |
+| TC source selection | `tc_io` and `tc_ltc` both live: priority, failover on Lost, warning on disagreement; each channel has one producer |
 | FSEQ | writer→reader round trip for None/Zstd/Zlib; 1 and 300 blocks; V2_0 block cap forcing larger blocks; sparse ranges merge; variable header len interpretation both ways; v1 file read |
 | Canonical JSON | f32 0.1/0.3/1e-7/-0.0; key order; HashMap lint test; pretty-print wrapping at 120 cols; trailing newline |
 | Migrations | registry path resolution; refuse newer major; newer minor preserves unknown fields through load/save |
@@ -2519,28 +2640,28 @@ Targets: FSEQ reader, `.xsq` parser, project loader (directory as a tar of files
 
 ## 26. Milestone breakdown
 
-### M0 — First light (minimal, concrete)
+### M0 — First light (unified M0 scope, ERRATA-review-1 / E15)
 
-Only what the M0 headless demo needs. No arrangement, no recording, no timecode.
+Only what the unified M0 headless demo needs. 06 contributes the **transport-only** part of `lux-show` and the **read-only loader** in `lux-model`. No arrangement, recording, timecode, audio, commands, undo, save, canonical writer, migrations framework, assets or zip.
 
-1. `lux-core::time` additions: `Tick`, `Micros`, `TimeBase`, `SongTime`, `PPQ`.
-2. `TransportState` with source `Internal` only, a constant BPM (single-point tempo map), Play/Stop/Locate(secs) via CLI flags (`--bpm 128 --play`), and `TransportSnapshot` → 02 `TimeInfo.beat/bpm/beat_phase`.
-3. `lux-model::canon` canonical JSON writer + `SchemaTag` parser + an empty `MigrationRegistry` skeleton (with one dummy migration and test, so the framework exists).
-4. **Read-only** loading of a hand-written directory project subset (`project.json`, `stage/props.json`, `stage/controllers.json`, `content/graphs/*.json`, `performance/mixer.json`) for `lux-engine --project demo.lux`. No save, no assets beyond inline data, no zip.
-5. Tests: canonical JSON unit tests, SchemaTag parsing, load of the bundled demo project.
+1. **Transport (single owner, `lux-show::transport`)**: the M0 subset of the §7.2 `TransportState`: `state` ∈ {Stopped, Playing}, `source = Internal` only, the beat anchor (`anchor_beat`, `anchor_mono`), a constant `bpm` (no tempo map, no nudge, no tap), `time_sig` fixed at 4/4, and the accessors `is_playing()`, `beat_at(t)`, `bpm_eff()`. Play/Stop come only from CLI flags (`lux-engine run --bpm 128 --play`). There is no `Locate`, no `TransportOp` over an API and no `transport_clock`. Render runs the transport at steps 1a–1b of 01 §8.1 and publishes a `TransportSnapshot` feeding 02 `TimeInfo` (`beat`, `bpm`, `beat_phase`). Later milestones add fields to the same struct without changing these semantics. 05 has no M0 transport item.
+2. **Read-only loader (`lux-model::project`)**: a hand-written directory project subset: `project.json`, `stage/stage.json` (emitter_order and controller_order for 03), `stage/props.json`, `stage/controllers.json`, `content/graphs/*.json`, `performance/mixer.json`. Each file is deserialized **directly into the imbl `Document`** (no create commands, no undo) by the Control thread before the synchronous full compile (01). The only versioning logic is a **`SchemaTag` major-version check** per file: the tag is parsed, a newer major version is refused with `E0822` and the file kind is checked against the §16.1 layout. Used by `lux-engine run --project demo.lux`.
+3. **Tests:** loading the bundled demo project (including the two-track `mixer.json` and its two graphs); `SchemaTag` parsing and refusal of a newer major version; `beat_at` continuity and `TimeInfo` beat/bpm/beat_phase values at fixed `VirtualClock` times (used by `render-frames`); the transport advance runs inside the blocking CI steady-state zero-allocation test (01).
+
+Moved out of M0 (ERRATA E15): the canonical JSON writer and the `MigrationRegistry` skeleton (M1, with save); the `Tick`/`Micros`/`TimeBase`/`SongTime` units and `Locate` (M2, with the full transport).
 
 ### M1 — Studio
 
-* Full `ProjectStore`: open/save/save-as for directory and zip, atomic per-file save, torn-save marker, project lock, load repairs and report.
+* `lux-model::canon` canonical JSON writer (§16.6) and the migration framework (`SchemaTag`, `FileMigration`, `ProjectMigration`, `MigrationRegistry`) live with the first real kinds (1.0.0 for all kinds); fixture project for the M1 release.
+* Full `ProjectStore`: open/save/save-as for directory and zip, atomic per-file save, torn-save marker, project lock, load repairs and report. The loader now goes through migrations and the full §16.1 layout.
 * AssetStore (Embedded only, import, dedupe, verify), `assets/index.json`.
 * Autosave snapshots + journal + recovery (with 01), untitled project autosave.
-* Migration framework live with the first real kinds (1.0.0 for all kinds); fixture project for the M1 release.
 * `ProjectCommand`, `AssetCommand`. Generated `.gitignore`/`.gitattributes`.
 * Built-in templates `Blank`. `project check` / `project fmt` CLI.
 
 ### M2 — Live
 
-* Transport refactored to the full `TransportState`/`TransportClock`; 05 Link integration (inputs); `TransportOp` full enum (arrangement parts stubbed).
+* Transport extended to the full §7.2 `TransportState`/`TransportSnapshot`/`TransportClock` (`transport_clock`, C22) with `pos: SongTime` and the `lux-core::time` units (`Tick`, `Micros`, `TimeBase`, `SongTime`, `PPQ`). 05's tempo inputs (tap, nudge, Link via `link_state`/`link_cmd_rt`/`link_cmd_ctl`, flywheel) write 06's state through its accessors. The full `TransportOp` enum is wired (arrangement parts stubbed), and the session rows of the §7.4 stop table (`stop_stops_clips`, `launch_starts_transport`) are implemented.
 * Runtime-state persistence fields for session (with 01).
 * Library: node/clip presets, library graphs (02 linked), `.luxpkg` install; templates "Deck A/B".
 * Optional undo history persistence (§19.7).
@@ -2557,7 +2678,7 @@ Only what the M0 headless demo needs. No arrangement, no recording, no timecode.
 * Automation lanes (all curves), clip envelopes, override/Back-to-Arrangement semantics with 05.
 * Recording: clips + automation, Touch/Latch/Write, Replace/Overdub, punch, pre-roll/count-in, take checkpoints.
 * Audio reference: decode, waveform, playback, clock master, latency compensation, sync calibration hooks.
-* Timecode: LTC/MTC/Art-Net chase with freewheel/jam-sync/failover/cue mode; generators MTC/Art-Net/LTC; FPP multisync master + remote.
+* Timecode: LTC/MTC/Art-Net chase with freewheel/jam-sync/failover/cue mode (`tc_io` C19 on IO, `tc_ltc` C29 on Audio analysis, Render-side source selection); generators MTC (IO) and LTC (audio-out); Art-Net Timecode and FPP multisync master as Output `TcGen` jobs (with 04 §8.9); FPP remote chase. MIDI clock source (05) on the same transport.
 * FSEQ writer + offline render (FSEQ, PNG sequence); `.xsq` import (bake + timing tracks + media + tempo fit).
 * `.lxauto` dense lanes. Show mode support data (show lock interplay with 01/07).
 
@@ -2582,11 +2703,11 @@ Only what the M0 headless demo needs. No arrangement, no recording, no timecode.
 
 | To | Item (type names) | Crate |
 |---|---|---|
-| **01** | `Arrangement` (Document field); `ArrangementCommand`, `ProjectCommand`, `AssetCommand` + `CommandHandler`s; `ArrDirtyDetail`; `compile_arrangement(...) -> ArrangementProgram`; `ArrangementRt` + swap carry (`arr_carry`); `TransportState`, `TransportSnapshot`, `TransportClock`, `TransportOp` (full enum), `TransportEvent` (Copy); `ProjectStore::{open, save, save_as, write_snapshot, read_snapshot, recovery_candidates}`, `LoadedProject`, `LoadReport`, `LoadError`, `SaveError`; journal line format + CRC (`JournalLine`), take checkpoint format; `RuntimeStateFile` arrangement extension (`ArrangementRuntimePersist`); `AssetStore`, `AssetRef`, `AssetStorage`, `Sha256`; `MigrationRegistry`, `FileMigration`, `ProjectMigration`, `SchemaTag`; `canon::to_writer`, `ProjectDigest`; `TimecodePos`, `TcRate` semantics, `TcSnapshot`, decoders (`LtcDecoder`, `MtcDecoder`, `ArtNetTcDecoder`, `FppSyncDecoder`) and generators; diagnostics `0600–0899` | lux-show, lux-model, lux-core |
-| **02** | `TransportSnapshot` → `TimeInfo` (beat, bpm, phases, `discontinuity`); `TimelinePlay` content-time values (`clip_t`, `clip_beat`, `progress`, `launch_offset_secs`) via 05's player; `lux.media.seq@1` node implementation (`SeqPlayerNode`, `SeqChannelMap`); `AssetStore`/`AssetRef` for shaders, WASM, ISF, media and library graphs; graph-kind migrations hosted by our framework (02 supplies the steps); `OfflineRenderJob` driving `RenderCore::tick` | lux-show, lux-seq, lux-model |
+| **01** | `Arrangement` (Document field); `ArrangementCommand`, `ProjectCommand`, `AssetCommand` + `CommandHandler`s; `ArrDirtyDetail`; `compile_arrangement(...) -> ArrangementProgram`; `ArrangementRt` + swap carry (`arr_carry`); the single `TransportState`, `TransportSnapshot`, `TransportSource`, `TransportClock`, `TransportOp` (full enum; 01 §5.4 references it), `TransportEvent` (Copy); channels C19/C22–C29 for 01 §9's single table; `ProjectStore::{open, save, save_as, write_snapshot, read_snapshot, recovery_candidates}`, `LoadedProject`, `LoadReport`, `LoadError`, `SaveError`; journal line format + CRC (`JournalLine`), take checkpoint format; `RuntimeStateFile` arrangement extension (`ArrangementRuntimePersist`); `AssetStore`, `AssetRef`, `AssetStorage`, `Sha256`; `MigrationRegistry`, `FileMigration`, `ProjectMigration`, `SchemaTag`; `canon::to_writer`, `ProjectDigest`; `TimecodePos`, `TcRate` semantics, `TcSnapshot`, decoders (`LtcDecoder`, `MtcDecoder`, `ArtNetTcDecoder`, `FppSyncDecoder`) and generators; diagnostics `0600–0899` | lux-show, lux-model, lux-core |
+| **02** | `TransportSnapshot` → `TimeInfo` (beat, bpm, phases, `discontinuity`); timeline placements as `GraphOwner::Clip { track, clip, voice }` instances (§6.3) and `NodeEvent::{ClipLaunch, ClipRetrigger}` triggers; `TimelinePlay` content-time values (`clip_t`, `clip_beat`, `progress`, `launch_offset_secs`) via 05's player; `lux.media.seq@1` node implementation (`SeqPlayerNode`, `SeqChannelMap`); `AssetStore`/`AssetRef` for shaders, WASM, ISF, media and library graphs; graph-kind migrations hosted by our framework (02 supplies the steps); `OfflineRenderJob` driving `RenderCore::tick` | lux-show, lux-seq, lux-model |
 | **03** | File layout for stage kinds; migration hosting; `AssetStore` (points, meshes, GDTF); FSEQ channel export coordination (`ChannelSpace`, consumer of `fpp_channel_outputs`) | lux-model, lux-seq |
-| **04** | File layout for `power.json`, `color_profiles.json`, `ic_overrides.json`; migration hosting; FPP multisync ownership (discovery list consumer); FSEQ export uses `OutputPlan::channel_map()` and `ColorPipeline::run` offline | lux-model, lux-seq |
-| **05** | `ArrangementOutput` / `TrackTimeline` / `TimelinePlay` per tick (what each track plays in Arrangement mode); `TrackMode` + Back-to-Arrangement semantics (§9); arrangement layer of slots (`arr_value`, `arr_active`, `arr_overridden`) written at step 1b, before 05's modulation step 3; `ClipEnvelope`, `EnvMode`, `eval_lane` evaluator (shared for clip envelopes); `TransportSnapshot` (bar grid for quantization); `cascade_remove_clip`; recording consumes `RtEvent::ClipStarted/Stopped/SceneLaunched` | lux-show |
+| **04** | File layout and tags for `power.json`, `color_profiles.json`, `ic_overrides.json`; migration hosting; FPP multisync semantics (discovery list consumer); `TimecodeSettings.generate` (`TcGenerator`) config compiled into `OutputPlan.tc_gens`, plus `TransportClock` (C22) for Output `TcGen` jobs (ERRATA E12); FSEQ export uses `OutputPlan::channel_map()` and `ColorPipeline::run` offline | lux-model, lux-seq, lux-show |
+| **05** | The single `TransportState` with the beat-anchor fields, `TapState`/`LinkRt`/`MidiClockRt`/`SourceState` embedding and accessors (`beat_at`, `set_bpm_at`, `bpm_eff`, `time_sig`, `is_playing`), `TransportSnapshot`, `TransportSource`, the §7.4 stop table (ERRATA E1); `ArrangementOutput` / `TrackTimeline` / `TimelinePlay` per tick (what each track plays in Arrangement mode); `TrackMode` + Back-to-Arrangement semantics (§9); arrangement layer of slots (`arr_value`, `arr_active`, `arr_overridden`) written at step 1c, before 05's modulation step 3; `ClipEnvelope`, `EnvMode`, `eval_lane` evaluator (shared for clip envelopes); `cascade_remove_clip`; file layout and per-file tags for `performance/` and `mappings/` (§16.1, ERRATA E18); recording consumes `RtEvent::ClipStarted/Stopped/SceneLaunched` | lux-show |
 | **07** | Query/notification payloads: `arrangement.recording` (live take overlay: ghost clips/points, non-document), transport/chase status (`ChaseStatus`), waveform binary stream (`Waveform` stream kind, `.lxpeaks`), `LoadReport`/`MigrationReport`/`RecoveryCandidate` dialogs, import plans (`XsqImportPlan`, `FseqImportPlan`), offline render progress; Back-to-Arrangement indicator (`bta_needed` in Readback) | lux-show, lux-model |
 | **08** | Commands for auto-arrangement (`PlaceClip`, `SetPoints`, `AddMarker`, `SetTempoPoints`) usable in transactions; tempo-map fitting (`fit_tempo_map(beats, downbeats) -> TempoMap`); `OfflineRenderJob` (`LayoutFrames`) for evaluation; `AudioReference.analysis` slot for 08's analysis asset | lux-show, lux-seq |
 
@@ -2594,32 +2715,34 @@ Only what the M0 headless demo needs. No arrangement, no recording, no timecode.
 
 | From | Item (type names) | Used for |
 |---|---|---|
-| **01** | `Id<T>`, `IdGen`, `IdMap`, `Document`, `DocPath`, `ParamPath`, `ParamMeta`, `Value`, `ParamRegistry`; `Command`, `CommandHandler`, `ApplyCx`, `Applied`, `Change`, `CommandEnvelope`, `UndoLog`/`UndoEntry` (for persistence and GC roots), `CoalesceKey`, `GroupRef`; `DirtyClass::ARRANGEMENT`, `DirtySet`; `CompiledShow.arrangement`, `ParamTable` (path → `SlotId`), `ShowSwap` (`slot_carry`), `Epoch`; `RtState`, `SlotState` (with SC-06-2 fields), `ControlEvent`, `RtEvent`, `Readback`; `MonoNs`, `ClockMap`, `VirtualClock`, `sleep_until`; Worker pool, Graveyard; `rt_section!`, allocation guard; `OutputOverrides` (marker blackout); journal hooks, recovery orchestration, `RuntimeStateFile`; `LuxError` | everything |
-| **02** | `Graph` + JSON schema + `migrate::graph::*` steps; `NodeRegistry` (param migrations); `GraphOwner` (+ proposed `TimelineAlt`); `ClipEvent::{Launch, Retrigger}`; `TimeInfo` fields; `RenderCore`/`RenderBackend` for offline rendering with a `deterministic` flag; `OfflineEvaluator`; media node SDK for `lux.media.seq@1`; `LibraryGraph`, `LibraryVersion` | clip content, offline render, library |
+| **01** | `Id<T>`, `IdGen`, `IdMap`, `Document`, `DocPath`, `ParamPath`, `ParamMeta`, `Value`, `ParamRegistry`; `Command`, `CommandHandler`, `ApplyCx`, `Applied`, `Change`, `CommandEnvelope`, `UndoLog`/`UndoEntry` (for persistence and GC roots), `CoalesceKey`, `GroupRef`; `DirtyClass::ARRANGEMENT`, `DirtySet`; `CompiledShow.arrangement`, `ParamTable` (path → `SlotId`), `ShowSwap` (`slot_carry`), `Epoch`; `RtState`, `SlotState` (with SC-06-2 fields), `ControlEvent`, `RtEvent`, `Readback`; `SourceTag` and `ClientKind` (01 §5.3/§6.5, ERRATA E11; used for record modes); Render tick order (01 §8.1 steps 1a–1c, ERRATA E19); single channel table (01 §9); `MonoNs`, `ClockMap`, `VirtualClock`, `sleep_until`; Worker pool, Graveyard; `rt_section!`, allocation guard; `OutputOverrides` (marker blackout); journal hooks, recovery orchestration, `RuntimeStateFile`; `LuxError` | everything |
+| **02** | `Graph` + JSON schema + `migrate::graph::*` steps; `NodeRegistry` (param migrations); `GraphOwner::Clip { track, clip, voice }` (02 owns the enum, ERRATA E9); `NodeEvent::{ClipLaunch, ClipRetrigger, ClipStop}` (ERRATA E10); `TimeInfo` fields; `RenderCore`/`RenderBackend` for offline rendering with a `deterministic` flag; `OfflineEvaluator`; media node SDK for `lux.media.seq@1`; `LibraryGraph`, `LibraryVersion` | clip content, offline render, library |
 | **03** | `Stage` kinds + schemas; `ModelNameMap`; **`XlightsChannelMap`** (requested); `PixelTable` (pixel indices for `SeqChannelMap`); `SelectionExpr` (export selection, xsq group masks); `fpp_channel_outputs` exporter; importers for xLights layout (prerequisite of `.xsq` import) | FSEQ/xsq mapping, persistence |
-| **04** | `OutputPlan::channel_map() -> ChannelMap`; `ColorPipeline::run` (offline, `dither = off`); JSON Schemas for 04 payloads; FPP discovery listing (`DiscoveredDevice` kind FPP); `ChannelOverlay` (M6, requested) | FSEQ export/raw replay |
-| **05** **(not yet written; to confirm)** | `Track`, `Clip` (fields `graph`, `ref_bpm`, `length`, `loop`, `envelopes: IdMap<EnvelopeId, ClipEnvelope>`, end behaviour), `Scene`, `MixerProgram.track_order`, track player consuming `ArrangementOutput`; `SessionCommand::RemoveClip` calling `cascade_remove_clip`; `RtEvent::ClipStarted { track_idx, clip_idx, song_secs, content_offset }`, `ClipStopped`, `SceneLaunched`; quantizer (`Quant`) for Back-to-Arrangement; `LinkSnapshot`, Link writer for Lead policy; MIDI clock input; `AudioFeatures` offline format for the reference analysis; modulation stack accepting Modulate-mode clip envelopes as sources; `SourceTag` (touch vs MIDI) for record modes | playback, recording, interplay |
+| **04** | `OutputPlan::channel_map() -> ChannelMap`; `ColorPipeline::run` (offline, `dither = off`); JSON Schemas for 04 payloads; FPP discovery listing (`DiscoveredDevice` kind FPP); `TcGen` jobs and `lux-output::tc` encoders for Art-Net Timecode/FPP multisync (04 §8.9); `ChannelOverlay` (M6, requested) | FSEQ export/raw replay, network TC generation |
+| **05** | `Track`, `Clip` (fields `graph`, `ref_bpm`, `length`, `loop`, `envelopes: IdMap<EnvelopeId, ClipEnvelope>`, end behaviour; ERRATA E10), `Scene`, `TimeSig`, `MixerProgram.track_order`, track player consuming `ArrangementOutput` (05 §11 R1–R9); `SessionCommand::RemoveClip` calling `cascade_remove_clip` **(05 to confirm)**; `RtEvent::ClipStarted/ClipStopped { track, clip, at_beat, song_secs, content_offset, transition, … }`, `SceneLaunched` (05 §21.1 names); `Quantize` for Back-to-Arrangement; tempo-input semantics and sub-state types (`TapState`, `LinkRt`, `MidiClockRt`, `SourceState`; `LinkSnapshot` on C18, `MidiClockSnapshot` on C36, Link writer via `link_cmd_rt` for the Lead policy); `AudioFeatures` (AudioFollow; offline format for the reference analysis); modulation stack accepting Modulate-mode clip envelopes as sources (offsets via 02 `ModSink`) | transport inputs, playback, recording, interplay |
 | **07** | Requirements: arrangement editor gestures map to our commands with coalescing keys; sync calibration UX; recovery/migration dialogs; show mode | — |
 | **08** | Music analysis asset (beats, downbeats, sections, energy) referenced by `AudioReference.analysis`; generated arrangements via commands; branch merge usage (M6) | tempo fit, auto-arrangement |
 
 ---
 
-## 28. Spine changes proposed
+## 28. Spine changes (resolved)
 
-| ID | Spine § | Change | Rationale |
+All of 06's proposed spine changes were **accepted** by `ERRATA-review-1.md`, several with mandatory amendments. They are **folded into the spine** and the affected specs, and this spec has been rewritten to the accepted form. The table is kept as history.
+
+| ID | Spine § | Change (as accepted) | Status |
 |---|---|---|---|
-| SC-06-1 | §9, §13 (and 01 §25.2) | **Transport ownership:** `TransportState`, song position, tempo map following, loop/punch, and external clock sources (timecode, FPP, audio reference) are owned by **06**. 05 owns Link, MIDI clock, tap/nudge, launch quantization and the session engine, and feeds tempo/phase inputs into the transport. | 01 lists `TransportState` under 05 while the spine places timecode and tempo maps in 06. One owner avoids two position authorities. The arrangement must be the authority when it plays (§7.7). |
-| SC-06-2 | §5.2 (01 §5.3 `SlotState`) | Add `arr_value: [f32;4]`, `arr_active: bool`, `arr_overridden: bool` (or an equivalent parallel array in `ArrangementRt`) and `env_value/env_abs_active` for Absolute clip envelopes. Readback gains an `arr_mask` bitset and a `bta_needed` flag. | 01's base resolution already references `arrangement_value`, but `SlotState` has no field for it. Override indication (Back to Arrangement) needs per-slot state. |
-| SC-06-3 | §5.1 thread table, 01 §9 | Add the **Audio-out** callback context (cpal output: audio reference playback, LTC generation) and channels C22–C28 (§22.1). LTC *decoding* runs on the Audio analysis thread. | The spine's Audio thread covers capture only. Playback and LTC must run in the device callback for sample-accurate timing. |
-| SC-06-4 | 01 §7.2 | Extend `DirtySet` with `arrangement: ArrDirtyDetail` (tempo, lanes, groups, auto_lanes, markers). | Incremental per-lane arrangement compile. |
-| SC-06-5 | §12 | Refine the project layout as in §16.1: `performance/` split (`mixer.json`, `clips/`, `scenes.json`, `arrangement/{arrangement.json, tracks/, groups/}`), `assets/index.json` + `assets/blobs/sha256/…`, plus `.cache/`, `.backup/`, `.user/` (all unversioned). `project.json` carries no modified timestamp. Autosave for zip/read-only/untitled projects lives in `<data_dir>/autosave/<project_id>/`. | Git-friendliness and diff stability. Defines what the spine leaves open. |
-| SC-06-6 | §12, 02 §17.3 | All persisted content hashes are **sha256** (02's `LibraryVersion.content_hash` changes from Blake3 to sha256). Blake3 stays allowed for in-memory caches and derived IDs. | One hash family in files simplifies verification and tooling (`sha256sum`). |
-| SC-06-7 | §6 / 02 §15 catalogue | Add node `lux.media.seq@1` (FSEQ playback, Frame output; implemented in `lux-seq`) and `GraphOwner::TimelineAlt { track, clip }` for self-crossfades. | FSEQ import (spine §2.9, M4) needs a playback path. |
-| SC-06-8 | §12 "Migrations are pure functions vN → vN+1" | Extend with **project-level migrations** (`ProjectMigration`) for cross-file restructurings, semver semantics (major refuses, minor preserves unknown fields), and pre-migration backups as a zip of the JSON tree (refines 01 E27). | Some migrations move data between files. Single-file migrations cannot express that. |
-| SC-06-9 | 01 §5.4 `LiveOp` / §9 `ControlEvent` | `TransportOp` gains `SetLoop`, `SetPunch`, `Record`, `SetSource`, `SetChase` and `BackToArrangement`. `LiveOp::Transport` carries the full enum (§7.3). Transport `ControlEvent`s are drained at the start of step 1 (before `transport_advance`) rather than step 2, so a `Locate` takes effect in the same tick. | Same-tick locate semantics; no extra frame of latency for transport commands. |
-| SC-06-10 | §14 milestones | Pull the **FSEQ reader + `lux.media.seq@1` node** forward to M3 (with the xLights layout import). | Lets M3 users audition xLights shows on the imported stage. Low risk, high value. |
+| SC-06-1 | §9, §13 (and 01 §25.2) | **Single transport owner: 06.** 06 §7.2 defines the one `TransportState`/`TransportSnapshot`, which absorbs 05's beat anchor (`anchor_beat`/`anchor_mono`), `time_sig`, `nudge`, `beat_at(t)`, `beat_at_wire`, `TapState`, `LinkRt`, `MidiClockRt` and `source_state` (flywheel). There is one `TransportSource` = {Internal, AudioFollow, AudioRef, Link, MidiClock, Timecode(kind)}, one `TransportOp` (§7.3) and one stop table (§7.4). 05 keeps the input semantics (tap, nudge, Link, MIDI clock, AudioFollow, arbitration, flywheel), launch quantization and the session engine. | **Folded into spine** with the mandatory merge (ERRATA E1). |
+| SC-06-2 | §5.2 (01 §5.3 `SlotState`) | `arr_value`, `arr_active`, `arr_overridden`, `env_value`, `env_abs_active` in `SlotState`; Readback `arr_mask` and `bta_needed`. | **Folded into spine** (01 §5.3). Watch the SlotState size budget (≤ 128 B); 06 may move the fields into a parallel array if needed. |
+| SC-06-3 | §5.1 thread table, 01 §9 | Audio-out callback context (reference playback, LTC generation); channels C22–C28; LTC decoding on the Audio analysis thread. | **Folded into spine.** Amended: 01 §9 is the single channel table, and the old C19 is split so each channel has one producer: `tc_io` (C19, IO) and `tc_ltc` (C29, Audio analysis) (ERRATA E20). |
+| SC-06-4 | 01 §7.2 | `DirtySet.arrangement: ArrDirtyDetail` (tempo, lanes, groups, auto_lanes, markers). | **Folded into spine.** |
+| SC-06-5 | §12 | Refined project layout (§16.1). | **Folded into spine** with amendments (ERRATA E18): §16.1 also lists 05's `performance/cues.json`, `mappings/routes.json` and `mappings/profiles/`, and is the single authority for files and per-file tags, which every spec uses. `.user/` is optional and non-Document; 07 decides whether to use it (SC-07-2). |
+| SC-06-6 | §12, 02 §17.3 | sha256 for every persisted content hash. | **Folded into spine**, extended (ERRATA E17): user node type names persisted in graph JSON use the sha256 `AssetRef`. Blake3 is limited to non-persisted cache keys and derived IDs. |
+| SC-06-7 | §6 / 02 §15 catalogue | Node `lux.media.seq@1`. | **Folded into spine** for the node. The proposed `GraphOwner::TimelineAlt` was **replaced** by 02's unified `GraphOwner::Clip { track, clip, voice }` (voice 1 for self-crossfades; ERRATA E9, §6.3). |
+| SC-06-8 | §12 "Migrations are pure functions vN → vN+1" | Project-level migrations, semver rules (major refuses, minor preserves unknown fields), pre-migration backup zip. | **Folded into spine.** |
+| SC-06-9 | 01 §5.4 `LiveOp` / §9 `ControlEvent`, 01 §8.1 | Extended `TransportOp` (single definition in §7.3); transport events drained before the transport advance. | **Folded into spine.** 01 §8.1 now defines the order explicitly (ERRATA E19): 0 swap; 1a drain transport events; 1b transport advance; 1c arrangement process; 2 remaining events + 05 launch scheduling; 3 modulation; … |
+| SC-06-10 | §14 milestones | FSEQ reader + `lux.media.seq@1` node in M3. | **Folded into spine.** Export and `.xsq` stay in M4. |
 
----
+Related errata applied to this spec beyond its own SCs: E6 (slot-only addressing of the arrangement layer), E10 (05's `RtEvent`/`Quantize`/`Clip` names, `NodeEvent::ClipLaunch`), E11 (`SourceTag` from 01), E12 (network timecode generation on Output `TcGen` jobs) and E15 (unified M0).
 
 ## 29. Open questions
 
@@ -2643,3 +2766,7 @@ Only what the M0 headless demo needs. No arrangement, no recording, no timecode.
 | Q-06-16 | Arrangement automation during a session override (SA-5) | keep playing (Ableton) / suspend for the overridden track | **Keep playing** (default) with a per-project toggle `automation_follows_override`. |
 | Q-06-17 | Tempo-map edit while playing: re-anchor by beats or seconds (X13) | beats / seconds / user choice | **Beats** for Musical projects, **seconds** for Absolute projects and under TC/audio chase (the authority's axis). |
 | Q-06-18 | FPP master sync cadence and multicast address | follow FPP defaults (VERIFY) / configurable | Configurable, defaulting to the values verified against FPP `MultiSync.cpp`. Pin with I-06-4. |
+
+---
+
+Reconciled with ERRATA-review-1 (E-items: E1, E6, E9, E10, E11, E12, E15, E17, E18, E19, E20; spine verdicts SC-06-1 to SC-06-10).

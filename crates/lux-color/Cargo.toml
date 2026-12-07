@@ -1,0 +1,22 @@
+[package]
+name = "lux-color"
+description = "LuxGraph colour pipeline: ColorProgram compile and CPU kernels (linear frame -> wire bytes)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lux-core.workspace = true
+lux-ic.workspace = true
+lux-model.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+smallvec.workspace = true
+
+[lints]
+workspace = true

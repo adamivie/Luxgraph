@@ -1,0 +1,8 @@
+# Workspace clippy configuration (Foundation-owned).
+# RT-module disallowed-method lists (01 §19.2) arrive in M1; M0 relies on the allocation guard.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+too-many-arguments-threshold = 9
+type-complexity-threshold = 300

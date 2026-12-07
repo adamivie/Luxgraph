@@ -1,0 +1,118 @@
+{
+  "$id": "https://luxgraph.dev/schema/project/1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "project",
+  "description": "`project.json` (06 §16.3).",
+  "type": "object",
+  "properties": {
+    "app": {
+      "description": "App compatibility.",
+      "$ref": "#/$defs/AppInfo",
+      "default": {
+        "min_version": "",
+        "name": "",
+        "saved_by": ""
+      }
+    },
+    "author": {
+      "description": "Author.",
+      "type": "string",
+      "default": ""
+    },
+    "created": {
+      "description": "Creation time (RFC 3339 text, informational).",
+      "type": "string",
+      "default": ""
+    },
+    "description": {
+      "description": "Description.",
+      "type": "string",
+      "default": ""
+    },
+    "extensions": {
+      "description": "Extension data.",
+      "default": null
+    },
+    "id": {
+      "description": "Project id.",
+      "$ref": "#/$defs/Ulid"
+    },
+    "kinds": {
+      "description": "Kind versions written (informational).",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "name": {
+      "description": "Name.",
+      "type": "string",
+      "default": ""
+    },
+    "schema": {
+      "description": "Schema tag, `luxgraph/project@1.<minor>.<patch>`; must be the first key",
+      "type": "string",
+      "pattern": "^luxgraph/project@1(\\.[0-9]+){0,2}$"
+    },
+    "settings": {
+      "description": "Settings.",
+      "$ref": "#/$defs/ProjectSettings",
+      "default": {
+        "bpm": 120.0,
+        "render_hz": 60.0
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "id"
+  ],
+  "$defs": {
+    "AppInfo": {
+      "description": "Application compatibility info in `project.json`.",
+      "type": "object",
+      "properties": {
+        "min_version": {
+          "description": "Oldest app version that can open the project.",
+          "type": "string",
+          "default": ""
+        },
+        "name": {
+          "description": "`\"luxgraph\"`.",
+          "type": "string",
+          "default": ""
+        },
+        "saved_by": {
+          "description": "App version that last saved.",
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "ProjectSettings": {
+      "description": "Project settings (06 §16.3). Unknown keys are preserved in `other`.",
+      "type": "object",
+      "properties": {
+        "bpm": {
+          "description": "Session tempo when no tempo map (M0 transport), default 120.",
+          "type": "number",
+          "format": "double",
+          "default": 120.0
+        },
+        "render_hz": {
+          "description": "Render rate (Hz), default 60.",
+          "type": "number",
+          "format": "float",
+          "default": 60.0
+        }
+      },
+      "additionalProperties": true
+    },
+    "Ulid": {
+      "description": "ULID, 26 characters of Crockford base32",
+      "type": "string",
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$"
+    }
+  }
+}

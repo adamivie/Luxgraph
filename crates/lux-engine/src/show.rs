@@ -1,0 +1,107 @@
+//! `CompiledShow` and `ShowSwap` (01 §7.4, §7.6), M0 subset.
+//!
+//! A compile produces two things:
+//!
+//! * the immutable [`CompiledShow`], shared through `Arc` (the engine's `ArcSwap`, the swap
+//!   package, every `FrameOut` via its output plan), and
+//! * the [`ShowSwap`] package: everything Render needs to switch epochs, allocated on Control and
+//!   moved through the swap ring (C1). Render moves pointers only (tick step 0) and sends the
+//!   emptied box back, refilled with the previous epoch's parts, through the retired ring (C2)
+//!   so that nothing is dropped on the RT thread (01 S3).
+
+use std::sync::Arc;
+
+use lux_core::Diagnostic;
+use lux_core::id::TrackId;
+use lux_core::rt::SlotState;
+use lux_core::time::Epoch;
+use lux_graph::{GraphInstanceId, GraphOwner, GraphProgram, StateObj, StatePlan};
+use lux_mixer::{MixerProgram, MixerRt};
+use lux_model::ParamTable;
+use lux_output::{EncodedBuffers, OutputPlan};
+use lux_render::GraphRuntime;
+use lux_stage::{CompiledStage, LayoutJson};
+
+/// A live graph instance of the show (M0: one fixed clip per content track).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgramInstance {
+    /// Owner (`Clip { track, clip, voice: 0 }` in M0).
+    pub owner: GraphOwner,
+    /// `hash(owner)`.
+    pub id: GraphInstanceId,
+    /// Track the instance plays on.
+    pub track: TrackId,
+    /// Index into `CompiledShow.graphs`.
+    pub program: u32,
+    /// First index of this instance's state in the `StateStore`.
+    pub state_base: u32,
+}
+
+/// Immutable compile product, published via `ArcSwap` (01 §7.4). Invariant S1: fully
+/// preallocated; Render never allocates to execute it.
+#[derive(Debug)]
+pub struct CompiledShow {
+    /// Epoch.
+    pub epoch: Epoch,
+    /// Render rate the show was compiled for (Hz).
+    pub render_hz: f32,
+    /// Stage (PixelTable + PatchTable in M0).
+    pub stage: Arc<CompiledStage>,
+    /// Graph programs (index = instance index in M0: one program per instance).
+    pub graphs: Arc<[Arc<GraphProgram>]>,
+    /// Graph instances.
+    pub instances: Arc<[ProgramInstance]>,
+    /// Mixer program.
+    pub mixer: Arc<MixerProgram>,
+    /// Path ↔ slot table.
+    pub params: Arc<ParamTable>,
+    /// Output plan.
+    pub output_plan: Arc<OutputPlan>,
+    /// `layout_json` for receivers (03 §19), with wire addresses resolved by the output plan.
+    pub layout: Arc<LayoutJson>,
+    /// All diagnostics of this compile (stage, graphs, mixer, output plan).
+    pub diagnostics: Arc<[Diagnostic]>,
+}
+
+impl CompiledShow {
+    /// Number of pixels of the stage.
+    #[must_use]
+    pub fn pixel_count(&self) -> usize {
+        self.stage.table().len as usize
+    }
+
+    /// True if any diagnostic is an error.
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        lux_core::diag::has_errors(&self.diagnostics)
+    }
+}
+
+/// Everything Render needs to switch epochs, moved through the swap ring (01 §7.6).
+///
+/// Built (allocated) on Control in M0. At tick step 0 Render *exchanges* each field with its
+/// own copy, so after the swap the box holds the previous epoch's parts (old slots, old
+/// runtimes, old mixer, old state objects) and travels back to Control through the retired
+/// ring to be dropped there.
+#[derive(Debug)]
+pub struct ShowSwap {
+    /// The show.
+    pub show: Arc<CompiledShow>,
+    /// State plan (02 §8.5 plugged into 01 §7.6, errata E2).
+    pub state_plan: StatePlan,
+    /// Fresh state objects (len = keys.len(); `None` for carried). After the swap: the
+    /// previous store's leftovers.
+    pub new_states: Box<[Option<StateObj>]>,
+    /// `(old, new)` state migrations (always empty in M0: no `migrate_into`).
+    pub migrations: Box<[(u32, u32)]>,
+    /// New slot storage (doc values filled in). After the swap: the previous slots.
+    pub new_slots: Box<[SlotState]>,
+    /// `(old slot, new slot)` carry by path hash.
+    pub slot_carry: Box<[(u32, u32)]>,
+    /// Graph runtimes, index = instance index. After the swap: the previous runtimes.
+    pub runtimes: Box<[GraphRuntime]>,
+    /// Mixer runtime (`Some` when built; after the swap: the previous mixer, if any).
+    pub mixer: Option<MixerRt>,
+    /// Replacement encoded buffers when the plan grew (three, for the triple buffer, 01 §8.2).
+    pub encoded: Option<Box<[EncodedBuffers; 3]>>,
+}

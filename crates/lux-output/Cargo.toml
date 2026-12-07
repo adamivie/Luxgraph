@@ -1,0 +1,32 @@
+[package]
+name = "lux-output"
+description = "LuxGraph output: plan compile, colour pass orchestration, Art-Net/sACN/DDP encoders and decoders, frame bus, output scheduler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lux-core.workspace = true
+lux-ic.workspace = true
+lux-color.workspace = true
+lux-model.workspace = true
+lux-stage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+triple_buffer.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

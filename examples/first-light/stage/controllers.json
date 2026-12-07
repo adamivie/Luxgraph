@@ -1,0 +1,57 @@
+{
+  "schema": "luxgraph/controllers@1.0.0",
+  "controllers": [
+    {
+      "id": "01JFG000000000000000CT0001",
+      "name": "Roofline sACN",
+      "transport": { "Udp": { "ip": "127.0.0.1" } },
+      "output": { "protocol": { "type": "Sacn", "transport": "Unicast" } },
+      "ports": [
+        {
+          "index": 0,
+          "addressing": { "Absolute": { "universe": 1, "start_channel": 1 } },
+          "ic": "ws2811",
+          "runs": [
+            { "String": { "emitter": { "Prop": "01JFG000000000000000PR0001" }, "string": 0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "01JFG000000000000000CT0002",
+      "name": "Matrix top Art-Net",
+      "transport": { "Udp": { "ip": "127.0.0.1" } },
+      "output": {
+        "protocol": { "type": "ArtNet", "sync": true },
+        "interface": { "ByIp": "127.0.0.2" }
+      },
+      "ports": [
+        {
+          "index": 0,
+          "addressing": { "Absolute": { "universe": 10, "start_channel": 1 } },
+          "ic": "ws2812b",
+          "color_order": "Grb",
+          "runs": [
+            { "String": { "emitter": { "Prop": "01JFG000000000000000PR0002" }, "string": 1 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "01JFG000000000000000CT0003",
+      "name": "Matrix bottom DDP",
+      "transport": { "Udp": { "ip": "127.0.0.1" } },
+      "output": { "protocol": { "type": "Ddp" } },
+      "ports": [
+        {
+          "index": 0,
+          "addressing": "PortNative",
+          "ic": "ws2812b",
+          "runs": [
+            { "String": { "emitter": { "Prop": "01JFG000000000000000PR0002" }, "string": 0 } }
+          ]
+        }
+      ]
+    }
+  ]
+}

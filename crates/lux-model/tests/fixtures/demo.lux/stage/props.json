@@ -1,0 +1,60 @@
+{
+  "schema": "luxgraph/props@1.0.0",
+  "props": [
+    {
+      "id": "01JDA00000000000000000PR01",
+      "name": "Matrix Garage",
+      "model": {
+        "type": "Matrix",
+        "layout": { "strings": 4, "nodes_per_string": 32, "strands_per_string": 2 },
+        "orientation": "Horizontal",
+        "start": "BottomLeft",
+        "zigzag": true,
+        "size_m": [1.6, 0.8]
+      },
+      "transform": { "translation": [2.0, 1.2, 0.0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+      "color_model": "Rgb",
+      "tags": ["garage", "matrix"]
+    },
+    {
+      "id": "01JDA00000000000000000PR02",
+      "name": "Matrix Door",
+      "model": {
+        "type": "Matrix",
+        "layout": { "strings": 1, "nodes_per_string": 64, "strands_per_string": 8 },
+        "orientation": "Vertical",
+        "start": "TopRight",
+        "zigzag": true,
+        "pitch_m": [0.05, 0.05]
+      },
+      "transform": { "translation": [-1.0, 1.0, 0.0] },
+      "tags": ["matrix", "door"]
+    },
+    {
+      "id": "01JDA00000000000000000PR03",
+      "name": "Roof Left",
+      "model": { "type": "Line", "nodes": 50, "length_m": 3.0 },
+      "transform": { "translation": [-1.5, 3.0, 0.0] },
+      "tags": ["roof/left"]
+    },
+    {
+      "id": "01JDA00000000000000000PR04",
+      "name": "Roof Right",
+      "model": { "type": "Line", "nodes": 50, "length_m": 3.0, "spacing": "Endpoints" },
+      "transform": { "translation": [1.5, 3.0, 0.0] },
+      "reverse": true,
+      "tags": ["roof/right"]
+    },
+    {
+      "id": "01JDA00000000000000000PR05",
+      "name": "Path",
+      "model": { "type": "Line", "nodes": 60, "strings": 2, "length_m": 6.0 },
+      "transform": {
+        "translation": [0.0, 0.0, 2.0],
+        "rotation": [0.0, 0.7071068, 0.0, 0.7071068]
+      },
+      "color_model": { "Rgbw": { "white": { "cct_k": 4000.0 } } },
+      "tags": ["ground"]
+    }
+  ]
+}

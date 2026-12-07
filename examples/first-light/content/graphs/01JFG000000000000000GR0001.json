@@ -1,0 +1,59 @@
+{
+  "schema": "luxgraph/graph@1.0.0",
+  "id": "01JFG000000000000000GR0001",
+  "name": "Rainbow chase",
+  "nodes": {
+    "01JFG000000000000000ND0001": {
+      "id": "01JFG000000000000000ND0001",
+      "ty": "lux.gen.rainbow@1",
+      "label": "Rainbow",
+      "params": { "mode": "x", "spread": 1.0, "speed": 0.1, "intensity": 0.6 },
+      "pos": [0, 0]
+    },
+    "01JFG000000000000000ND0002": {
+      "id": "01JFG000000000000000ND0002",
+      "ty": "lux.gen.chase@1",
+      "label": "Chase",
+      "params": {
+        "scope": "strand",
+        "width": 6.0,
+        "gap": 30.0,
+        "softness": 3.0,
+        "speed": 40.0,
+        "color": [1.0, 0.85, 0.6]
+      },
+      "pos": [0, 160]
+    },
+    "01JFG000000000000000ND0003": {
+      "id": "01JFG000000000000000ND0003",
+      "ty": "lux.comp.blend@1",
+      "label": "Chase over rainbow",
+      "params": { "mode": "screen", "opacity": 0.8 },
+      "pos": [240, 80]
+    },
+    "01JFG000000000000000ND0004": {
+      "id": "01JFG000000000000000ND0004",
+      "ty": "lux.struct.graph_output@1",
+      "label": "Out",
+      "pos": [480, 80]
+    }
+  },
+  "edges": {
+    "01JFG000000000000000ED0001": {
+      "id": "01JFG000000000000000ED0001",
+      "from": { "node": "01JFG000000000000000ND0001", "port": { "Out": "out" } },
+      "to": { "node": "01JFG000000000000000ND0003", "port": { "In": "a" } }
+    },
+    "01JFG000000000000000ED0002": {
+      "id": "01JFG000000000000000ED0002",
+      "from": { "node": "01JFG000000000000000ND0002", "port": { "Out": "out" } },
+      "to": { "node": "01JFG000000000000000ND0003", "port": { "In": "b" } }
+    },
+    "01JFG000000000000000ED0003": {
+      "id": "01JFG000000000000000ED0003",
+      "from": { "node": "01JFG000000000000000ND0003", "port": { "Out": "out" } },
+      "to": { "node": "01JFG000000000000000ND0004", "port": { "In": "in" } }
+    }
+  },
+  "settings": { "seed": 1 }
+}

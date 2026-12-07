@@ -1,7 +1,7 @@
 # 04 — Output, Protocols, ICs & Colour
 
-> **Status:** v0.1 draft. **Agrees with:** `00-architecture.md` v0.1, `01-engine-runtime-api.md` (threads, `FrameOut`, `OutputOverrides`, `OutputCmd`, epoch rules S1–S3), `02-node-graph.md` (Frame semantics, W-channel contract §22.4).
-> Deviations are listed in §18 **Spine changes proposed**.
+> **Status:** v0.2 draft, reconciled with `ERRATA-review-1.md` (normative; it overrides this file where they conflict). **Agrees with:** `00-architecture.md`, `01-engine-runtime-api.md` (threads §3.1, `FrameOut`, `OutputOverrides`, `OutputCmd`, epoch rules S1–S3, single channel table §9), `02-node-graph.md` (Frame semantics, W-channel contract §22.4), `03-stage-mapping.md` (`Controller`/`Port` document shape, `PatchTable`, `ChannelTable`, `CompiledStage`, `lux-stage::output_doc`), `05-mixer-performance.md` (master Frame arrives intensity-scaled and strobe-limited), `06-arrangement-persistence.md` (`TransportClock`, timecode generator semantics).
+> The former deviations in §18 **Spine changes proposed** are resolved: all SC-04 items were accepted and are folded into the spine.
 > **Conventions:** `VERIFY:` marks an external fact (byte layout, timing, chip parameter) that must be checked against the primary document or real hardware before implementation. Multi-byte fields are tagged **BE** (big-endian, network order) or **LE** (little-endian). Offsets are zero-based byte offsets from the start of the UDP payload. "RT thread" means Render or Output. "Must not allocate" means no heap allocation/free and no blocking syscalls in steady state (01 Invariant T1).
 
 ---
@@ -26,7 +26,7 @@
 15. IC database (`lux-ic`)
 16. Live-show edge cases and failure modes
 17. Testing strategy
-18. Spine changes proposed
+18. Spine changes proposed (resolved)
 19. Milestone breakdown
 20. Interfaces with other subsystems
 21. Open questions
@@ -37,12 +37,12 @@
 
 04 turns the mixer's linear-light `Frame` into bytes on wires, on time, without ever blocking.
 
-1. **Compile, don't interpret.** `compile_output_plan` turns the Stage's controllers and ports, the `PixelTable` and the IC database into an immutable `OutputPlan`. It contains channel segments (pixel range → byte range), a per-port `ColorProgram` (matrices, LUTs, extraction plan), a power model, packet header templates and every buffer size. The Render and Output threads only execute it.
+1. **Compile, don't interpret.** `compile_output_plan` turns the Stage's controllers and ports (with their embedded 04 payloads), 03's compiled `PatchTable` and `ChannelTable` (from `CompiledStage`) and the IC database into an immutable `OutputPlan`. It contains channel segments (pixel range → byte range), a per-port `ColorProgram` (matrices, LUTs, extraction plan), a power model, packet header templates and every buffer size. The Render and Output threads only execute it.
 2. **The colour pipeline runs in Render** (confirms 01 Q14). It is a two-pass kernel. Pass A runs brightness, calibration, gamut handling, white/extra-emitter extraction and the device response; it writes duty values and per-zone current sums. Pass B applies the power limiter, the output encoding curve, dithering, quantization and channel order, and writes **wire-layout payload bytes** into `EncodedBuffers`.
 3. **Output only latches, patches headers and sends.** Each device copies its payload out of the triple buffer when its frame is due (*latch*). It then sends packets as scatter/gather `(header template, payload slice)` pairs: `sendmmsg` on Linux, `WSASendTo` with buffer arrays on Windows, and `sendmsg` loops on macOS. All sockets are non-blocking and preallocated.
-4. **One scheduler for everything that transmits.** Data packets, sync packets (ArtSync, E1.31 sync), periodic discovery (ArtPoll, E1.31 universe discovery, DDP status queries) and keep-alives are all jobs in a fixed-capacity timer queue on the Output thread. This keeps 01 Invariant T2 strict: Output is the only thread that writes to sockets. The IO thread does all *receiving* (replies, input universes) on shared socket handles.
+4. **One scheduler for everything that transmits.** Data packets, sync packets (ArtSync, E1.31 sync), periodic discovery (ArtPoll, E1.31 universe discovery, DDP status queries), keep-alives and generated timecode/multisync packets (`TcGen` jobs: Art-Net Timecode, FPP multisync master; ERRATA E12) are all jobs in a fixed-capacity timer queue on the Output thread. This keeps 01 Invariant T2 strict: Output is the only thread that writes to sockets. The IO thread does all *receiving* (replies, input universes) on shared socket handles.
 5. **Protocols and ICs are data plus encoders** (spine principle 6). Adding a protocol means one `EncoderKind` variant with a template builder and a header patcher. Adding a chip means one JSON entry in `lux-ic/data/ics.json`.
-6. **Linear light all the way to the PWM.** LED PWM duty is linear in emitted light, and internal values are linear. So the default output curve is **identity**. The only curves applied are a device-response linearization and a compensation for receivers that apply their own gamma. A "look" curve is optional and explicit (§5.7). This sharpens spine §10's ordering (§18 SC-04-1).
+6. **Linear light all the way to the PWM.** LED PWM duty is linear in emitted light, and internal values are linear. So the default output curve is **identity**. The only curves applied are a device-response linearization and a compensation for receivers that apply their own gamma. A "look" curve is optional and explicit (§5.7). This sharpens spine §10's ordering (SC-04-1, accepted and folded into the spine).
 7. **Show safety:** black templates, hold-last-frame, stream-terminated on disarm, PSU-aware power limiting with instant attack and slow release, per-channel duty caps, a global send budget, and health that degrades per device and never globally.
 
 ---
@@ -64,7 +64,7 @@
 ### 1.2 Non-goals
 
 * Video outputs (display windows, NDI/Spout/Syphon, LED-processor HDMI). Their protocol layer is in **03** (`SurfacePlan`). 04 only reserves the scheduler hooks (§10.9).
-* Fixture definitions (GDTF/OFL parsing) are **03**. 04 consumes resolved channel layouts.
+* Fixture definitions (GDTF/OFL parsing) are **03**. 04 consumes resolved channel layouts (03 `PatchSegment::Dmx` slot layouts and the `ChannelTable`).
 * DMX/Art-Net/sACN *input as control* (mapping to parameters) is **05**. 04 owns only input **merge for passthrough** (§14) and the shared packet decoders.
 * Vendor configuration push (Falcon, FPP, Advatek, WLED JSON) is M6. Its interfaces are sketched in §13.6.
 * RDM (E1.20 over Art-Net/sACN) is not in M0–M5 (Q-04-10).
@@ -92,22 +92,23 @@
 | Crate | Content | Depends on |
 |---|---|---|
 | `lux-ic` | `IcSpec`, `IcDb`, embedded `data/ics.json`, timing/refresh calculators | `lux-core` |
-| `lux-color` | `ColorProfile` (doc), `ColorProgram` (compiled), CPU SIMD kernels, WGSL kernel source, CCT/primaries math, power limiter, dither | `lux-core`, `lux-ic` |
-| `lux-output` | Document settings types, `compile_output_plan`, `OutputPlan`, encoders, packet templates, decoders (shared with IO input and the virtual receiver), `OutputScheduler`, `NetHub`, health aggregation, discovery parsers, serial writers | `lux-core`, `lux-ic`, `lux-color` |
-| `tools/lux-recv` | Virtual receiver (M0): binds Art-Net/sACN/DDP, decodes with `lux-output::decode`, renders terminal/PNG | `lux-output` |
+| `lux-stage::output_doc` (module in 03's crate; may be split into a tiny `lux-output-doc` crate) | **Data-only output document types** whose fields are specified by 04 (§3): `ControllerOutput`, `PortOutput`, `ProtocolSettings`, `UniverseLayout`, `ColorProfile`, `Calibration`, `LookCurve`, `EncodeCurve`, `PowerModel`, `Psu`, `InjectionZone`, `SafetyCaps` and their leaf enums. serde + JsonSchema + specta only, no runtime code | `lux-core`, `lux-ic` only |
+| `lux-color` | `ColorProgram` (compiled from `output_doc::ColorProfile`), CPU SIMD kernels, WGSL kernel source, CCT/primaries math, power limiter, dither | `lux-core`, `lux-ic`, `lux-stage` (for `output_doc`) |
+| `lux-output` | Validation of the `output_doc` payloads, `compile_output_plan`, `OutputPlan`, encoders (incl. timecode/multisync generators for `TcGen` jobs), packet templates, decoders (shared with IO input and the virtual receiver), `OutputScheduler`, `NetHub`, health aggregation, discovery parsers, serial writers | `lux-core`, `lux-ic`, `lux-stage` (`output_doc`, `PatchTable`, `ChannelTable`, `PixelTable`), `lux-color` |
+| `tools/lux-recv` | Virtual receiver (M0; the only receiver, ERRATA E15): binds Art-Net/sACN/DDP, decodes with `lux-output::decode`, renders terminal and spatial PNG output via 03's `layout_json` | `lux-output` |
 
-Dependency direction follows spine §13: `core ← ic ← color ← output`. `lux-output` and `lux-color` never depend on tokio. mDNS and HTTP discovery live in `lux-engine` glue (tokio side) and push results through the same `DeviceEvent` channel (§13).
+Dependency direction follows spine §13 as amended by ERRATA E3: `core ← ic ← stage(output_doc) ← color ← output`. `lux-stage` embeds the `output_doc` types in its `Controller`/`Port` and **never** depends on `lux-color` or `lux-output`, so there is no crate cycle (this replaces the rejected SC-03-6). `lux-output` and `lux-color` never depend on tokio. mDNS and HTTP discovery live in `lux-engine` glue (tokio side) and push results through the same `DeviceEvent` channel (§13).
 
 ### 2.2 Thread responsibilities
 
 | Thread (01 §3.1) | 04 work | May block | May allocate |
 |---|---|---|---|
-| Compiler | `compile_output_plan`, build `ColorProgram`s, LUTs, header templates; prebuild `OutputRtPackage` (§10.7) | yes | yes |
+| Compiler (M0: Control, synchronous full compile; there is no Compiler thread in M0) | `compile_output_plan`, build `ColorProgram`s, LUTs, header templates; prebuild `OutputRtPackage` (§10.7) | yes | yes |
 | Control | Creates/rebinds sockets through `NetHub` (§11); pushes `OutputCmd`s; aggregates `OutputStats` and `DeviceEvent`s into `DeviceHealth`; emits the `devices` topic | yes | yes |
 | Render (+ pool) | Colour pipeline pass A/B into `FrameOut.encoded` (§5, §7) | **no** | **no** |
-| **Output** | Latch, merge (§14), overrides, header patch, scatter send, sync, periodic discovery transmit, stats | **no** (non-blocking sockets only) | **no** |
+| **Output** | Latch, merge (§14), overrides, header patch, scatter send, sync, periodic discovery transmit, `TcGen` timecode/multisync transmit (§10.6), stats | **no** (non-blocking sockets only) | **no** |
 | IO | Receives on shared sockets: ArtPollReply, DDP replies, sACN discovery, input universes (writes `InputUniverseBank`) and ICMP-derived errors | yes (poll with timeout) | outside fast path |
-| **Serial writer** (new, one per serial device; §9, SC-04-3) | Blocking writes to the TTY/FTDI handle from an SPSC frame ring fed by Output | yes (its own thread only) | no (steady state) |
+| **Serial writer** (one per serial device, M3; §9, SC-04-3, 01 §3.1) | Blocking writes to the TTY/FTDI handle from the `serial_slots` latest-wins ring (01 C32) fed by Output | yes (its own thread only) | no (steady state) |
 | Workers / tokio | mDNS browse, WLED `/json/info` HTTP, vendor APIs (M6) | yes | yes |
 
 ### 2.3 End-to-end flow
@@ -115,19 +116,22 @@ Dependency direction follows spine §13: `core ← ic ← color ← output`. `lu
 ```
 Render tick k
   mixer → master Frame (linear RGBW f16/f32, premultiplied α — 02 §3.8)
+  mixer has already applied /master/intensity and 05's strobe limiter (ERRATA E8)
   ColorPass A  (per port segment, parallel chunks on render pool / GPU compute)
-     brightness → explicit-W merge → calibration matrix → gamut map → extraction
-     → device response LUT → duty[] scratch + zone current partial sums
+     brightness (output · port · prop) → look curve → calibration matrix → gamut map
+     → explicit-W merge + extraction → device response LUT → safety caps
+     → duty[] scratch + zone current partial sums                     (order = §5.1, ERRATA E16)
   reduce zone sums → PowerLimiter.update(dt) → per-(zone,class) scale
   ColorPass B
      duty·scale → safety caps → encode curve → dither → quantize 8/16 → order → wire bytes
-  frame_bus.publish(FrameOut{ encoded, epoch, show })
+  frame_bus.publish(FrameOut{ encoded, epoch, show })   // epoch/show = the epoch that produced `encoded` (01 S2)
 Output thread
   for each due job: latch(device) ← copy payload slice from latest FrameOut (or hold/black)
      apply passthrough merge, blackout/dim/stall overrides
      for each packet: patch header (seq, push flag) → SendBatch.push(iov[hdr, payload])
   flush SendBatch (sendmmsg) → stats
   sync jobs: after the last slice of a sync group, + guard → sync packet
+  TcGen jobs (M4): Art-Net Timecode / FPP multisync from transport_clock (01 C22)
 IO thread
   recv replies/input → DeviceEvent / InputUniverseBank
 Control
@@ -138,16 +142,21 @@ Control
 
 ## 3. Document model owned by 04 (embedded in 03's Stage)
 
-03 owns `Controller`, `Port` and their placement in `stage/`. 04 defines the **protocol settings, colour, power and IC-override payloads** embedded in them, and their validation. Commands are 03's `StageCommand::Controller(...)`/`Port(...)` variants carrying these payloads. Handlers declare `DirtyClass::OUTPUT_PLAN` with the controller id (01 §7.2).
+03 owns `Controller`, `Port` and their placement in `stage/`. Per ERRATA E3 the split is:
+
+* **03 `Controller`** keeps identity (`id`, `name`, vendor model), the **transport endpoint** (`Transport::Udp { ip, port }` / `Serial { path, baud }` / `Usb` / `Virtual`), `ports` and their `runs`, `enabled` (the only enable flag), `tags` and the discovery binding. **03 `Port`** keeps the physical port number `index`, `kind`, the single addressing description `PortAddressing` (`Sequential` | `Absolute { universe, start_channel }` | `PortNative`), `ic: Option<IcRef>`, `color_order`, `null_pixels_start`/`null_pixels_end`, `reverse`, `grouping` (type `Grouping`, defined here, §4.6), `max_pixels` and `runs`.
+* **04** specifies everything protocol-, timing-, colour- and power-related, as the payloads `ControllerOutput` (embedded as `Controller.output`) and `PortOutput` (embedded as `Port.output`). The former 03 fields `rate_hz`, `universe_size`, `Transport::Udp.iface`, `Port.gamma`, `Port.brightness` and `Port.max_current_ma` do not exist; their meaning is carried only by `DeviceTiming::FreeRun{hz}`, `UniverseLayout.channels_per_universe`, `ControllerOutput.interface`, `EncodeCurve`/`LookCurve` (SC-04-1 look/encode split), `PortOutput.brightness` and `PortOutput.max_current_a`. Conversely, 04's earlier `ControllerOutput.enabled` and `PortOutput.{ic, color_order, start, null_pixels, end_null_pixels, reverse}` are gone: 04 reads those from 03's `Controller`/`Port`/`PatchPort`.
+* The types below are **data-only** and live in `lux-stage::output_doc` (serde + JsonSchema + specta; depends only on `lux-core` and `lux-ic`). Their field specs are owned here; `lux-output`/`lux-color` interpret and validate them. There is one name for the protocol payload: `ProtocolSettings`.
+
+Commands are 03's `StageCommand::Controller(...)`/`Port(...)` variants carrying these payloads. Handlers declare `DirtyClass::OUTPUT_PLAN` with the controller id (01 §7.2). (No commands exist in M0: the M0 loader deserializes `stage/controllers.json` directly into the Document.)
 
 ```rust
-// lux-output::doc  (serde + JsonSchema + specta)
+// lux-stage::output_doc  (data-only; serde + JsonSchema + specta; field specs owned by 04)
 
-pub struct ControllerOutput {                  // embedded in 03 Controller
+pub struct ControllerOutput {                  // embedded in 03 Controller (as `output`)
     pub protocol: ProtocolSettings,
-    pub enabled: bool,
-    pub interface: InterfaceSel,               // which NIC (§11)
-    pub timing: DeviceTiming,
+    pub interface: InterfaceSel,               // which NIC (§11); replaces 03's former `Transport::Udp.iface`
+    pub timing: DeviceTiming,                  // replaces 03's former `rate_hz`
     pub pacing: Pacing,
     pub sync: SyncSel,
     pub color_default: ColorProfileRef,        // ports inherit unless overridden
@@ -155,8 +164,9 @@ pub struct ControllerOutput {                  // embedded in 03 Controller
     pub passthrough: Vec<PassthroughRule>,     // §14
     pub health: HealthSettings,
 }
+// `enabled` lives only on 03's Controller (live at /outputs/{controllerId}/enabled).
 
-pub enum InterfaceSel { Auto, ByName(String), ByIp(IpAddr), ByMac([u8;6]) }
+pub enum InterfaceSel { Auto, ByName(String), ByIp(IpAddr), ByMac([u8;6]) }   // M0: ByIp (static) only
 
 pub enum DeviceTiming {
     FrameLocked { offset: OffsetSel },         // 01 §4.5
@@ -186,9 +196,18 @@ pub enum ProtocolSettings {
     OpenDmx(SerialSettings),
 }
 
+/// How a unicast-capable protocol reaches its receiver. The IP and port come from 03's transport
+/// endpoint (`Transport::Udp { ip, port }`); 04 never stores a second copy of them.
+pub enum Destination {
+    Endpoint,                                  // unicast to Controller.transport ip:port (port default per protocol)
+    DirectedBroadcast,                         // subnet broadcast of the selected interface
+    LimitedBroadcast,                          // 255.255.255.255
+    Unicast(IpAddr),                           // only for senders that are not controllers (e.g. 06 TcGenerator targets)
+}
+
+/// Packing conventions only (ERRATA E3). Start universe / start channel are 03's `PortAddressing`.
 pub struct UniverseLayout {
-    pub start_universe: u16,                   // Art-Net: 15-bit port-address; sACN: 1..63999
-    pub channels_per_universe: u16,            // default 512 (≤512)
+    pub channels_per_universe: u16,            // default 510 for RGB pixels, 512 for RGBW/DMX (≤512); replaces 03's former `universe_size`
     pub split_pixels: bool,                    // default false (§4.5)
     pub rgb_pixels_per_universe: Option<u16>,  // convention override; default 170
     pub rgbw_pixels_per_universe: Option<u16>, // default 128
@@ -196,7 +215,7 @@ pub struct UniverseLayout {
 }
 
 pub struct ArtNetSettings {
-    pub dest: Destination,                     // Unicast(ip) | DirectedBroadcast | LimitedBroadcast
+    pub dest: Destination,                     // Endpoint (default) | DirectedBroadcast | LimitedBroadcast
     pub layout: UniverseLayout,
     pub sequence: bool,                        // default true
     pub sync: bool,                            // send ArtSync; default false (Q-04-6)
@@ -204,7 +223,7 @@ pub struct ArtNetSettings {
 }
 
 pub struct SacnSettings {
-    pub transport: SacnTransport,              // Multicast | Unicast(ip)
+    pub transport: SacnTransport,              // Multicast | Unicast (to the 03 transport endpoint ip)
     pub layout: UniverseLayout,
     pub priority: u8,                          // 0..=200, default 100
     pub source_name: Option<String>,           // default "LuxGraph <engine name>"
@@ -216,7 +235,7 @@ pub struct SacnSettings {
 }
 
 pub struct DdpSettings {
-    pub dest: Destination, pub port: u16 /*4048*/,
+    pub dest: Destination,                     // port from the 03 endpoint, default 4048
     pub max_payload: u16 /*1440*/,
     pub data_type: DdpTypeSel,                 // Auto | Legacy0x01 | Explicit(u8)
     pub dest_id: u8 /*1*/,
@@ -224,40 +243,38 @@ pub struct DdpSettings {
     pub push: PushMode,                        // LastPacket (default) | BroadcastPush (§8.3b)
 }
 
-pub struct KinetSettings { pub ip: IpAddr, pub ports: u8 }
+pub struct KinetSettings { pub ports: u8 }                         // ip from the 03 endpoint
 pub struct Tpm2NetSettings { pub dest: Destination, pub max_payload: u16 /*1490*/ }
-pub struct OpcSettings { pub host: String, pub port: u16 /*7890*/, pub channel: u8 }
-pub struct WledUdpSettings { pub dest: Destination, pub port: u16 /*21324*/, pub mode: WledMode, pub timeout_s: u8 }
+pub struct OpcSettings { pub channel: u8 }                         // host/port from the 03 endpoint (default 7890)
+pub struct WledUdpSettings { pub dest: Destination, pub mode: WledMode, pub timeout_s: u8 } // port default 21324
 pub enum WledMode { Auto, Warls, Drgb, Drgbw, Dnrgb }
 
-pub struct SerialSettings { pub path: String, pub baud: u32, pub led_count_hint: Option<u32> }
+pub struct SerialSettings { pub led_count_hint: Option<u32> }      // path/baud from 03 `Transport::Serial`
 
 pub struct HealthSettings { pub expect_reply: ReplyExpect, pub offline_after_ms: u32, pub alert: bool }
 pub enum ReplyExpect { Auto, None, ArtPollReply, DdpStatus, TcpConnected }
 ```
 
 ```rust
-// embedded in 03 Port (pixel port) — the pixels it carries are 03's concern
+// embedded in 03 Port (as `output`) — which pixels it carries, its addressing, IC, colour order,
+// nulls, reverse and grouping are 03's Port fields (ERRATA E3)
 pub struct PortOutput {
-    pub ic: IcRef,                             // "ws2812b" etc.; resolved in IcDb (§15)
-    pub ic_override: Option<IcOverride>,       // channel order, current, depth...
-    pub color_order: Option<ColorOrder>,       // overrides IC default (e.g. strips wired BRG)
-    pub start: StartAddress,                   // Universe{u, ch} | Absolute(ch) | ByteOffset(u32) | AfterPrevious
-    pub null_pixels: u16,                      // leading dummy pixels (zero bytes)
-    pub end_null_pixels: u16,
-    pub grouping: Grouping,                    // §4.6
-    pub reverse: bool,                         // stream order reversed vs 03 pixel order
-    pub brightness: f32,                       // 0..1 linear, default 1
-    pub color: Option<ColorProfileRef>,
-    pub max_current_a: Option<f32>,            // port fuse; feeds power model
+    pub ic_override: Option<IcOverride>,       // channel order/current/depth overrides of 03 `Port.ic` (resolved in IcDb, §15)
+    pub bit_depth: BitDepthSel,                // Auto (from IC/profile) | B8 | B16
+    pub group_sample: GroupSample,             // for Grouping::ControllerGroups (§4.6): Average (default) | First
+    pub brightness: f32,                       // 0..1 linear, default 1 (replaces 03's former `Port.brightness`)
+    pub color: Option<ColorProfileRef>,        // else ControllerOutput.color_default
+    pub max_current_a: Option<f32>,            // port fuse; feeds power model (replaces 03's former `Port.max_current_ma`)
     pub zone: Option<InjectionZoneId>,         // power injection mapping (§6)
     pub priority_class: u8,                    // 0 (lowest)..7, for priority power limiting
 }
 
+/// Type of 03 `Port.grouping` (output_doc, semantics §4.6).
 pub enum Grouping { None, ControllerGroups(u16), ReplicateInStream(u16) }
+pub enum GroupSample { Average, First }
 ```
 
-Power and colour profiles are top-level stage entities (files `stage/power.json`, `stage/color_profiles.json`; schemas owned here, the file layout owned by 06):
+Power and colour profiles are top-level stage entities (files `stage/power.json`, `stage/color_profiles.json`; schemas owned here, the file layout owned by 06 §16.1). They are also `output_doc` types:
 
 ```rust
 pub struct ColorProfile {                      // §5
@@ -282,19 +299,21 @@ pub struct PowerModel {                        // §6
 }
 ```
 
-**Parameter paths** (spine §7). The following are registered with `ParamRegistry` and are modulatable, MIDI-mappable and automatable:
+**Parameter paths** (spine §7). The following are registered with `ParamRegistry` and are modulatable, MIDI-mappable and automatable. Ports are addressed by their **physical port number** (03 `Port.index`), which is stable by definition (SC-03-5 as amended, ERRATA E4); there is no port id.
 
 | Path | Type | Range | Notes |
 |---|---|---|---|
 | `/outputs/{controllerId}/brightness` | Scalar | 0..1 | linear multiplier |
-| `/outputs/{controllerId}/enabled` | Bool | | live toggle; disabled → device sends black, then stops (§10.8) |
+| `/outputs/{controllerId}/enabled` | Bool | | live toggle of 03 `Controller.enabled`; disabled → device sends black, then stops (§10.8) |
 | `/outputs/{controllerId}/cct` | Scalar | 1800..12000 K | only when `white_point = Cct{..}` |
 | `/outputs/{controllerId}/white_amount` | Scalar | 0..1 | extraction amount |
-| `/outputs/{controllerId}/ports/{portId}/brightness` | Scalar | 0..1 | |
+| `/outputs/{controllerId}/ports/{portIndex}/brightness` | Scalar | 0..1 | `{portIndex}` = physical port number |
 | `/power/psus/{psuId}/limit_a` | Scalar | 0..rated | live derating |
 | `/power/global_cap_a` | Scalar | | |
 
-Master brightness stays at `/master/brightness` (05). The colour pass reads it as an input slot.
+There is **no** `/master/brightness` input and no limiter-multiplier input (ERRATA E8, SC-05-2, SC-05-9). 05 applies `/master/intensity` linearly in the mixer and applies its strobe limiter to the master Frame before the colour pipeline, so the Frame 04 receives is already intensity-scaled and strobe-limited. 04 keeps only the per-output/per-port brightness and power limiting.
+
+`SafetyCaps` and `PowerModel` edits (and the PSU/global-cap params when written from outside the document) require the `safety.config` permission, which is never grantable to agents (SC-08-1, 01 §15.2, ERRATA E22).
 
 ---
 
@@ -304,19 +323,30 @@ Master brightness stays at `/master/brightness` (05). The colour pass reads it a
 
 ```rust
 pub fn compile_output_plan(
-    stage: &Stage,                     // 03 document part (controllers, ports, power, profiles)
-    pixels: &PixelTable,               // 03 compiled
-    port_pixels: &PortPixelMap,        // 03: per port → ordered list of PixelTable index runs
-    fixtures: &FixtureChannelMaps,     // 03: per DMX fixture → channel layout (M6 movers; pixel bars early)
+    stage: &Stage,                     // 03 document part: controllers + ports with embedded ControllerOutput/PortOutput,
+                                       //   power model, colour profiles (output_doc types)
+    patch: &PatchTable,                // 03 §12.3 (CompiledStage.patch): per controller → ports → PatchSegments in wire order
+    channels: &ChannelTable,           // 03 §11.4 (CompiledStage.channels): non-pixel DMX attributes referenced by DmxSlot::Attr
+    pixels: &PixelTable,               // 03 compiled (len, emitter classes; validation and I0440 only)
     ics: &IcDb,
-    prev: Option<&OutputPlan>,         // reuse unchanged devices by pointer (incremental)
+    prev: Option<&OutputPlan>,         // reuse unchanged devices by pointer (incremental, M1+)
     dirty: &SmallSet<ControllerId>,
     net: &NetSnapshot,                 // interfaces known at compile time (for validation only)
     cx: &CompileCx,                    // render_hz, settings, cancel flag
 ) -> Result<OutputPlan, Vec<Diagnostic>>;
 ```
 
-Compile is **per device**. Unchanged devices are carried by `Arc` from `prev` (dirty propagation per 01 §7.2: `OUTPUT_PLAN(c)` recompiles only `c`). A stage change that alters PixelTable indices recompiles devices whose ports reference changed props. 03 reports this via `PortPixelMap` versioning.
+The caller (Compiler thread; Control in M0) passes `&show.stage.patch` and `&show.stage.channels` from the `CompiledStage` it just built (01 §7.4, 01 §25 `StageCompiler::compile`). The former `PortPixelMap` and `FixtureChannelMaps` inputs no longer exist (ERRATA E4): 03's `PatchTable` already contains the pixel ranges per port in wire order (after `reverse`, nulls and gaps), and its `PatchSegment::Dmx` slot layouts plus the `ChannelTable` replace the fixture channel maps.
+
+Compile is **per device**. Unchanged devices are carried by `Arc` from `prev` (dirty propagation per 01 §7.2: `OUTPUT_PLAN(c)` recompiles only `c`). A stage change that alters PixelTable indices makes 03 recompile the affected `PatchController`s (03 recompiles the PatchTable only for dirty controllers or on a topology change); 04 recompiles exactly the devices whose `PatchController` changed. Change detection is **per `PatchController`** (pointer identity of the shared entry, or its version when 03 publishes one), not per port map.
+
+**Mapping of 03 patch segments to 04 segments** (per `PatchPort`, in wire order):
+
+| 03 `PatchSegment` | 04 result |
+|---|---|
+| `Pixels { first, len, step, emitter }` | one or more pixel `Segment`s (`pix_start = first`, `pix_step = step` (±1), split by universe/packet placement §4.5, grouping §4.6) |
+| `Dark { nodes }` | no segment: `nodes · bytes_per_px` zero bytes in the stream (cursor advance); the bytes stay zero from the black template |
+| `Dmx { fixture, address, footprint, layout }` | one DMX `Segment` per fixture with a per-fixture `ChannelLayout` built from `layout: [DmxSlot]`: `Cell{pixel, emitter, byte}` → colour slot fed by the colour pass (coarse/fine for 16-bit), `Attr{entry, byte}` → slot read from Render's `ChannelValues` for `ChannelTable` entry `entry`, `Const(v)` → `Emitter::Fixed(v)`, `Unused` → 0. Footprint overlap is already rejected by 03 (S0805); 04 still checks E0401 across ports. |
 
 ### 4.2 OutputPlan
 
@@ -329,6 +359,7 @@ pub struct OutputPlan {
     pub power: Arc<PowerPlan>,
     pub sync_groups: Arc<[SyncGroupPlan]>,
     pub periodic: Arc<[PeriodicJobPlan]>,         // ArtPoll, sACN discovery, DDP status query
+    pub tc_gens: Arc<[TcGenPlan]>,                // Art-Net Timecode / FPP multisync generators (§8.9, M4; empty before)
     pub arena_bytes: u32,                         // EncodedBuffers payload arena size (64-B aligned regions)
     pub scratch_duty_len: u32,                    // f32 duty scratch length (channels)
     pub dither_state_len: u32,                    // channels with dithering
@@ -368,35 +399,35 @@ pub struct PacketPlan {
 ### 4.3 Compile algorithm (per device)
 
 ```text
-fn compile_device(c: &Controller, ...) -> Result<DevicePlan, Diags>:
-  enc   = EncoderKind::from(c.output.protocol)             // validate static settings
+fn compile_device(c: &Controller, pc: &PatchController, ...) -> Result<DevicePlan, Diags>:
+  enc   = EncoderKind::from(c.output.protocol, c.transport) // validate static settings; dest from 03 endpoint
   space = enc.address_space()                               // Universes{first,last,max_ch} | Bytes{max} | Pixels{max}
   cursor = space.origin()
   segs = []
-  for port in c.ports (in configured order):
-      ic   = ics.resolve(port.ic, port.ic_override)?        // E0410 unknown IC
+  for pp in pc.ports (03 wire/port order):                  // PatchPort; pp.index = physical port number
+      port = c.ports[pp.index]                              // 03 Port + embedded PortOutput
+      ic   = ics.resolve(port.ic, port.output.ic_override)? // E0410 unknown IC
       lay  = ChannelLayout::from(ic, port.color_order, bit_depth(port, ic, enc))
              // e.g. GRB 8-bit: bytes_per_px=3, slots=[G,R,B]; RGBW16: 8 bytes [R_hi,R_lo,...]
-      start = resolve_start(port.start, cursor, space)      // AfterPrevious uses cursor
-      // leading nulls
-      start = emit_zero(start, port.null_pixels * lay.bytes_per_px, space)
-      runs = port_pixels[port.id]                            // ordered PixelTable index runs (03)
-      if port.reverse: runs = reverse(runs)
-      runs = apply_grouping(runs, port.grouping)            // §4.6
-      for run in runs:
-          for piece in place_run(run, lay, start, space):   // §4.5 split policy
-              segs.push(Segment{ pix: piece.pix, dst: piece.dst, layout: lay.id,
-                                 color: color_prog_idx(port), zone: zone_idx(port),
-                                 class: port.priority_class, port: port_idx })
-          start = advanced
-      start = emit_zero(start, port.end_null_pixels * lay.bytes_per_px, space)
+      start = resolve_start(pp.addressing, cursor, space)   // 03 PortAddressing: Sequential → cursor;
+                                                            //   Absolute{universe, start_channel}; PortNative → encoder rule
+                                                            //   (DDP: byte offset = running sum of previous ports)
+      for seg in apply_grouping(pp.segments, port.grouping, port.output.group_sample):   // §4.6
+          match seg:
+            Dark{nodes}  => start = emit_zero(start, nodes * lay.bytes_per_px, space)  // nulls, gaps, hidden nodes
+            Pixels{..}   => for piece in place_run(seg, lay, start, space):            // §4.5 split policy
+                               segs.push(Segment{ pix: piece.pix, dst: piece.dst, layout: lay.id,
+                                                  color: color_prog_idx(port), zone: zone_idx(port),
+                                                  class: port.output.priority_class, port: port_idx })
+                            start = advanced
+            Dmx{..}      => segs.push(dmx_segment(seg, channels)); start = advanced     // DmxSlot layout
       cursor = max(cursor, start)
-      validate_port_refresh(ic, pixel_count, cx.render_hz) // W0420 if IC chain can't refresh at rate
+      validate_port_refresh(ic, pp.wire_nodes, cx.render_hz) // W0420 if IC chain can't refresh at rate
   validate_overlaps(segs)                                   // E0401 overlapping channels
   universes = space.used_units(segs)                        // set of universes / byte extent
   payload_layout = layout_payload(enc, universes)           // per packet payload ranges in device region
   packets = enc.build_packets(payload_layout)               // §8: header templates + PacketPlan
-  black = build_black(c.black_template, fixtures, payload_layout)
+  black = build_black(c.output.black_template, pc /* Dmx safe values */, payload_layout)
   max_hz = min(protocol_limit(enc), min(port_refresh_limits), dmx_limit if physical DMX)
   return DevicePlan{...}
 ```
@@ -430,7 +461,7 @@ pub struct ChannelLayout {
 pub enum Emitter { R, G, B, W, Ww, Cw, A, Uv, Lime, Fixed(u8) /* constant byte, e.g. dimmer=255 */ }
 ```
 
-Fixture pixel bars (03 `FixtureChannelMaps`) compile to segments with `Fixed` slots for non-colour channels (e.g. dimmer = 255, strobe = 0) and colour slots for each cell. Movers' pan/tilt are out of scope until M6.
+Fixture pixel bars (03 `PatchSegment::Dmx` with its `DmxSlot` layout) compile to segments with colour slots for each cell (`DmxSlot::Cell`), `Fixed` slots for constants (`DmxSlot::Const`, e.g. strobe = 0) and attribute slots whose bytes Render copies from `ChannelValues` (`DmxSlot::Attr`, e.g. a master dimmer from the `ChannelTable`, 03 §11.4–§11.5). Movers' pan/tilt are out of scope until M6.
 
 ### 4.5 Universe placement and pixel splitting
 
@@ -441,7 +472,7 @@ Policy for universe address spaces:
 | `split_pixels = false` (default) | A pixel never straddles universes. Pixels per universe = `floor(channels_per_universe / bytes_per_px)`, or the convention override. Defaults: RGB 8-bit → **170** px (510 ch); RGBW 8-bit → **128** (512); RGBWW 8-bit → 102 (510); RGB 16-bit → 85 (510); RGBW 16-bit → 64 (512). Remaining channels in the universe are zero (and not sent unless `always_full_universe`). |
 | `split_pixels = true` | The channel stream is continuous. A pixel may straddle universes, and every universe is fully used (512). Needed for controllers configured this way (some xLights setups). |
 | Conventions override | `rgb_pixels_per_universe` / `rgbw_pixels_per_universe` force e.g. 170/128, or other values such as 168 used by some controllers. |
-| Multiple ports in one universe | Allowed with `StartAddress::Universe{u, ch}`; overlap → E0401. |
+| Multiple ports in one universe | Allowed with 03 `PortAddressing::Absolute{universe, start_channel}`; overlap → E0401. |
 
 ```text
 fn place_run(run, lay, start, space):  // Universes space, no split
@@ -465,9 +496,11 @@ Address limits: Art-Net port-address 0..=32767 (E0402 if exceeded). sACN univers
 
 ### 4.6 Grouping
 
+The mode is 03's `Port.grouping: Grouping` (type defined in `output_doc`, §3); `PatchPort.wire_nodes` counts logical nodes before grouping.
+
 | Mode | Meaning | Plan effect |
 |---|---|---|
-| `ControllerGroups(g)` | The controller repeats each received pixel *g* times (the controller's "grouping" setting) | The stream carries `ceil(n/g)` pixels. The colour pass uses the **linear average** of each group of g pixels (default), or the first pixel (`group_sample = first`). The power model multiplies current by g. |
+| `ControllerGroups(g)` | The controller repeats each received pixel *g* times (the controller's "grouping" setting) | The stream carries `ceil(n/g)` pixels. The colour pass uses the **linear average** of each group of g pixels (default), or the first pixel (`PortOutput.group_sample = First`). The power model multiplies current by g. |
 | `ReplicateInStream(g)` | We write each logical pixel g times | `replicate = g`; Pass B writes the same bytes g times. Power × g. |
 | 12 V WS2811 "1 IC = 3 LEDs" | Not grouping. It is IC data (`pixels_per_ic`, `leds_per_channel`) used only for power | — |
 
@@ -479,7 +512,7 @@ Address limits: Art-Net port-address 0..=32767 (E0402 if exceeded). sACN univers
 | E0402 | error | Art-Net port-address > 32767 |
 | E0403 | error | sACN universe ∉ 1..=63999 |
 | E0404 | error | DMX-limited protocol (WLED WARLS: 255 px; serial DMX: 512 ch) exceeded |
-| E0405 | error | Port without pixels map / unknown port reference |
+| E0405 | error | `PatchPort.index` with no matching 03 `Port` / unknown port reference |
 | E0410 | error | Unknown IC or invalid override (channel count mismatch with order) |
 | W0420 | warn | IC refresh limit: `ic.frame_time(n_px) > 1/rate` (§15.4) |
 | W0421 | warn | DMX output at > 44 Hz on a physical-DMX node (wasted, may cause flicker on some nodes) |
@@ -492,7 +525,7 @@ Address limits: Art-Net port-address 0..=32767 (E0402 if exceeded). sACN univers
 
 ### 4.8 Incremental behaviour
 
-* `DevicePlan` is reused (same `Arc`) if its controller is not dirty and its `PortPixelMap` version is unchanged.
+* `DevicePlan` is reused (same `Arc`) if its controller is not dirty and its `PatchController` is unchanged (incremental versioning per `PatchController`, ERRATA E4). M0 has no incremental compile: the plan is compiled once, in full, at load.
 * The arena layout is recomputed (cheap prefix sums). If device regions only shift, `EncodedBuffers` capacity is unchanged when it still fits. Otherwise 01 §8.2 replacement buffers are sent via `ShowSwap`.
 * `ColorProgram`s are deduplicated by `hash(profile, layout, IC)`. LUT building (4096×channels) is memoized across compiles.
 
@@ -505,7 +538,7 @@ Address limits: Art-Net port-address 0..=32767 (E0402 if exceeded). sACN univers
 | # | Stage | Domain | Purpose |
 |---|---|---|---|
 | 0 | Un-premultiply? **No** | — | Frame colour is premultiplied by coverage α. For output, a pixel's light *is* the premultiplied colour (composited over black). α is ignored. |
-| 1 | Brightness | linear 709 | `c *= master · output · port · prop_brightness` |
+| 1 | Brightness | linear 709 | `c *= output · port · prop_brightness` (no master term: 05's master Frame arrives already scaled by `/master/intensity` and strobe-limited, ERRATA E8) |
 | 2 | Look curve (optional) | linear 709 | per-channel or luminance-preserving power/contrast (§5.7); default identity |
 | 3 | Calibration + white balance | 709 → device RGB (linear) | 3×3 matrix `M` (§5.3) |
 | 4 | Gamut/over-range map | device RGB | negatives → desaturate toward luminance; > 1 → hue-preserving scale or knee (§5.4) |
@@ -518,7 +551,7 @@ Address limits: Art-Net port-address 0..=32767 (E0402 if exceeded). sACN univers
 | 11 | Dither + quantize | code → u8/u16 | temporal error diffusion when enabled (§5.8) |
 | 12 | Order + pack | → wire bytes | layout slots, 16-bit MSB first, replicate |
 
-Stage 6 runs *before* power estimation because current is proportional to duty, not to light. The encode curve runs *after* the limiter because it describes what the receiver does to our code values.
+§2.3's flow summary follows this table (ERRATA E16). Stage 6 runs *before* power estimation because current is proportional to duty, not to light. The encode curve runs *after* the limiter because it describes what the receiver does to our code values.
 
 ### 5.2 Compiled program
 
@@ -723,7 +756,7 @@ emit q
 
 **CPU (default M0–M2, and always on the CPU backend).** Two passes over segments, chunked into 4096-pixel tasks on the render pool. Each task writes disjoint duty scratch ranges and its own zone partial sums (`[f32; MAX_ZONES_PER_TASK]` on a fixed-size stack, spilled into a preallocated per-task row). The reduce step is a fixed-order sum, so results are deterministic regardless of thread scheduling. SIMD: 8-lane `wide::f32x8` over SoA planes (02's CPU Frame layout). Pass B packs scalar per pixel, since byte layout is irregular.
 
-**GPU (M3+, when the GPU backend is active and pixels > `color.gpu_threshold` = 200k).** Pass A runs as a compute kernel over segments. Zone sums use workgroup reduction, then `atomicAdd` on fixed-point u32 (mA × 16) in a storage buffer. Pass B runs as a compute kernel; each invocation handles one pixel and writes bytes with `atomicOr` into a zero-cleared u32 arena. That is deterministic, because the bit ranges are disjoint. The limiter update between passes needs the zone sums. To avoid a GPU→CPU round trip mid-frame, the GPU path runs the limiter **on the GPU** (a single-workgroup kernel with the same math as §6.3; limiter state lives in a storage buffer). The arena is read back through 01 §8.4 staging (+1–2 frames latency).
+**GPU (M3+, when the GPU backend is active and pixels > `color.gpu_threshold` = 200k).** Pass A runs as a compute kernel over segments. Zone sums use workgroup reduction, then `atomicAdd` on fixed-point u32 (mA × 16) in a storage buffer. Pass B runs as a compute kernel; each invocation handles one pixel and writes bytes with `atomicOr` into a zero-cleared u32 arena. That is deterministic, because the bit ranges are disjoint. The limiter update between passes needs the zone sums. To avoid a GPU→CPU round trip mid-frame, the GPU path runs the limiter **on the GPU** (a single-workgroup kernel with the same math as §6.3; limiter state lives in a storage buffer). The arena is read back through 01 §8.4 staging (+1–2 frames latency). **Epoch consistency (ERRATA E7, 01 S2):** Render tracks in-flight readbacks in a fixed ring, each tagged with the producing epoch and a clone of that epoch's `Arc<CompiledShow>`, and publishes a `FrameOut` only when its bytes are mapped, carrying *that* epoch and Arc. A `FrameOut` therefore never pairs the new epoch's show/plan with bytes encoded in the old epoch's layout, even across a swap. The readback latency is part of the input-to-photon budget (01 SC-11, §4.5): the GPU colour path adds it; the CPU colour path below the threshold does not.
 
 Below the threshold on the GPU backend, Render reads back the linear Frame (8 B/px) and runs the CPU kernels. This is simpler and matches CPU semantics bit for bit.
 
@@ -733,10 +766,10 @@ Below the threshold on the GPU backend, Render reads back the linear Frame (8 B/
 
 | Input | Source | Read how |
 |---|---|---|
-| Master Frame | 05 mixer output | Render-local buffer |
-| Master brightness, output/port brightness, CCT, white amount, PSU limits | slots (`ParamTable`) | `RtState.slots[slot]` (resolved by Compiler into `ColorProgram` slot ids) |
-| Output-safe limiter (05 master) | slot | multiplies stage 1 |
-| Limiter state, dither state | `StateStore` objects keyed `StateKey{instance: Output(DeviceKey), slot}` | carried across epochs (01 §7.6) |
+| Master Frame | 05 mixer output, already `/master/intensity`-scaled and strobe-limited (ERRATA E8) | Render-local buffer |
+| Output/port brightness, CCT, white amount, PSU limits | slots (`ParamTable`) | `RtState.slots[slot]` (resolved by the Compiler into `ColorProgram` slot ids) |
+| `ChannelValues` (DMX attributes of `ChannelTable` entries) | Render step 7, evaluated next to the colour pass (03 §11.4) | copied into `DmxSlot::Attr` bytes in pass B |
+| Limiter state, dither state | Render `StateStore` objects (01 §7.6 indexed array) keyed `StateKey{instance, node: 0, slot: 0 limiter / 1 dither, signature: zone/channel-layout hash}`, with `instance` = a reserved `GraphInstanceId` hashed from `("output", DeviceKey)` (Q-04-16) | carried across epochs only through 01 §7.6: `StatePlan` carry pairs, fresh objects built by the Compiler and moved in `ShowSwap`, retired objects dropped by the Graveyard |
 
 ---
 
@@ -847,7 +880,8 @@ pub struct SafetyCaps {
 
 * Caps are applied as pixel-uniform scaling (hue-preserving), except `max_duty`, which clamps per channel.
 * Caps cannot be overridden by modulation. They are document-only values (non-modulatable params).
-* Flash/strobe limiting is **05**'s master "output-safe limiter". 04 only exposes the multiplier input (§5.11).
+* Flash/strobe limiting is **05**'s strobe limiter, applied to the master Frame before the colour pipeline (SC-05-9). 04 has no limiter-multiplier input (ERRATA E8); 04 owns only per-output brightness, safety caps and power limiting.
+* Editing `SafetyCaps` or the `PowerModel` requires the `safety.config` permission (never grantable to agents; SC-08-1, ERRATA E22).
 
 ---
 
@@ -858,7 +892,7 @@ pub struct SafetyCaps {
 ```rust
 pub struct EncodedBuffers {
     pub arena: AlignedBytes,               // len = plan.arena_bytes, 64-B aligned device regions
-    pub plan_epoch: Epoch,                 // must equal FrameOut.epoch (S2)
+    pub plan_epoch: Epoch,                 // epoch whose plan layout produced these bytes; equals FrameOut.epoch (01 S2, ERRATA E7)
     pub written: FixedBitSet,              // per device: written this frame (devices with no pixels are static black)
     pub device_flags: Box<[DevFrameFlags]>,// e.g. ALL_BLACK (fast path), LIMITED (power limiting active)
 }
@@ -875,9 +909,11 @@ At its frame job, a device takes a consistent snapshot of its payload:
 ```text
 fn latch(dev):
    fo = frame_bus.latest()            // read once per Output wake, shared by all devices due in the wake
-   if fo.epoch != dev.plan_epoch: 
-        if pending_package(fo.epoch): install (§10.7) else: hold (send previous latch)
-   src = &fo.encoded.arena[dev.payload]
+   // maybe_install_pending(fo.epoch) already ran for this wake (§10.2): the pending package is
+   // activated exactly when fo.epoch == pending.epoch (ERRATA E7), so pkg.epoch == fo.epoch here
+   if fo.epoch != pkg.epoch:          // frame from an epoch with no package yet (should not happen: InstallPlan precedes ShowSwap)
+        hold (send previous latch); count `epoch_mismatch`; return
+   src = &fo.encoded.arena[dev.payload]   // layout from pkg (== fo.show.output_plan, used for lookups only)
    if overrides.blackout || !armed_dev: memcpy(dev.latch, dev.black)
    else: memcpy(dev.latch, src)       // ≤ payload size; 1M px RGB ≈ 3 MB/frame → ~180 MB/s at 60 Hz
    apply passthrough merge (§14) in place
@@ -898,7 +934,7 @@ The copy decouples packet spreading (which may span several ms) from the triple 
 
 ### 7.4 Black templates
 
-`BlackTemplateSel = Zero | FromFixtures | Custom(Vec<(u32 ch, u8)>)`. For pixel outputs it is all zeros. For DMX fixtures (03 `FixtureChannelMaps`) it is each channel's *safe* value: dimmer 0, shutter closed, inverted dimmers at 255, pan/tilt hold their last value (M6: "hold" channels copy from the last latch instead of the template, so movers don't swing on blackout). Built at compile time; immutable on RT.
+`BlackTemplateSel = Zero | FromFixtures | Custom(Vec<(u32 ch, u8)>)`. For pixel outputs it is all zeros. For DMX fixtures (03 `PatchSegment::Dmx` slot layouts and `ChannelTable` defaults) it is each channel's *safe* value: dimmer 0, shutter closed, inverted dimmers at 255, pan/tilt hold their last value (M6: "hold" channels copy from the last latch instead of the template, so movers don't swing on blackout). Built at compile time; immutable on RT.
 
 ---
 
@@ -1148,7 +1184,7 @@ UDP port **4048**. Primary source: 3waylabs DDP specification page (VERIFY all f
 * **Push:** P = 1 on the **last** packet of a frame for that device. The receiver displays on push. `PushMode::BroadcastPush` (multi-device sync): data packets carry P = 0. After all devices have been sent, one packet with P = 1, length 0 and ID 255? is sent to the subnet broadcast (VERIFY the spec's recommended form of a sync push; WLED behaviour on zero-length push must be tested).
 * **Sequence:** we increment once per **frame** and use the same value for all packets of that frame. This lets receivers detect frame mixing (VERIFY spec intent: per packet or per frame; both are tolerated by WLED). The value cycles 1..=15.
 * **Query/discovery:** a packet with Flags = 0x40 | Q (0x02), ID 251 (status) and length 0, sent to the broadcast address, makes devices reply (R flag set) with a JSON body, e.g. `{"status":{"man":"…","mod":"…","ver":"…","mac":"…","push":true}}` (VERIFY schema). ID 250 queries configuration (`{"config":{"ip":…,"nm":…,"gw":…,"ports":[{"port":0,"ts":0,"l":…,"ss":…}]}}`, VERIFY).
-* Address space: bytes. A device's ports concatenate into one stream: port order defines the offsets. Ports with explicit `ByteOffset` place themselves.
+* Address space: bytes. A device's ports (03 `PortAddressing::PortNative`) concatenate into one stream: the physical port order defines the offsets (byte offset = running sum of the previous ports' wire bytes, including `Dark` nodes). There is no separate byte-offset addressing field; addressing is described only by 03's `PortAddressing` (ERRATA E3).
 
 ### 8.4 KiNET (Color Kinetics / Signify)
 
@@ -1247,11 +1283,46 @@ UDP port **21324** (WLED "UDP realtime" port, configurable on the device). VERIF
 * No packet exceeds the interface MTU minus 28 bytes (IPv4 + UDP). The plan validates this against `NetSnapshot` MTU (jumbo frames are not assumed). Max sizes: Art-Net 530, sACN 638, DDP 10+1440, KiNET 536, TPM2.net 1497, WLED 2+1470ish.
 * All encoders have `decode` counterparts in `lux-output::decode`. These serve the virtual receiver, golden round-trip tests and IO input.
 
+### 8.9 Timecode and multisync generators (`TcGen` jobs, M4; ERRATA E12)
+
+06 §12.9 decides *what* is generated (`TcGenerator::ArtNet { .. }`, `TcGenerator::Fpp { .. }`, offsets, still mode, behaviour on locate) and owns FPP multisync semantics (06 §12.7, SC-04-7). Because Output is the only writer of output sockets (01 T2, SC-04-5), the **packets are encoded and sent by Output** as `TcGen` periodic jobs (§10.6); the encoders live in `lux-output::tc` next to the decoders that IO uses for chasing (06 §12.5, §12.7). MTC (MIDI out, IO thread) and LTC (audio-out callback) are not network output and stay where 06 places them.
+
+```rust
+pub enum TcGenKind {
+    ArtNetTimecode { stream_id: u8, fps: TcRate },   // ArtTimeCode, OpCode 0x9700
+    FppMultisync,                                     // FPP sync packets (OPEN/START/SYNC/STOP), layout per 06 §12.7
+}
+pub struct TcGenPlan {                                // compiled into OutputPlan.tc_gens from 06's TcGenerator config
+    pub kind: TcGenKind,
+    pub socket: SocketKey, pub dest: SocketAddr,      // resolved like any device (§11); broadcast/unicast per 06 `Destination`
+    pub header_template: Box<[u8]>,
+    pub period: TcPeriod,                             // ArtNet: one packet per TC frame; FPP: 06 `fpp_sync_interval` (+ burst after start/locate)
+}
+```
+
+**ArtTimeCode (OpCode 0x9700)**, 19 bytes (VERIFY against the Art-Net 4 text):
+
+| Off | Size | Field | Value |
+|---|---|---|---|
+| 0 | 8 | ID | "Art-Net\0" |
+| 8 | 2 | OpCode | 0x9700 **LE** → `00 97` |
+| 10 | 1 | ProtVerHi | 0 |
+| 11 | 1 | ProtVerLo | 14 |
+| 12 | 1 | Filler1 | 0 |
+| 13 | 1 | StreamId | 0 = master (Art-Net 4; was Filler2) |
+| 14 | 1 | Frames | 0..fps−1 |
+| 15 | 1 | Seconds | 0..59 |
+| 16 | 1 | Minutes | 0..59 |
+| 17 | 1 | Hours | 0..23 |
+| 18 | 1 | Type | 0 = Film 24, 1 = EBU 25, 2 = DF 29.97, 3 = SMPTE 30 |
+
+The job reads `transport_clock` (01 C22, 06 `TransportClock`, Copy, triple buffer; reading does not allocate), computes `tc = offset + secs_at(now)` on the 06 frame-rate grid, skips negative values, and patches the five time bytes into its header copy. A `TransportClock.generation` change triggers an immediate extra packet (06 §12.9). FPP multisync packets are built from the same clock (`frameNumber`, `secondsElapsed`, 06 §12.7); their byte layout is pinned by golden tests shared with 06's decoder.
+
 ---
 
 ## 9. Serial and USB outputs
 
-Serial writes can block (driver buffers, USB scheduling). They therefore run on a **dedicated serial writer thread per serial device** (SC-04-3), class `NormalHigh` (01 §3.2). Output treats a serial device like any other device: at its frame job it latches and encodes into a preallocated frame slot, then pushes a slot index into an SPSC ring (capacity 2, latest-wins: if full, Output overwrites the pending slot). The writer thread blocks on the ring (a futex-free park/unpark from Output is an atomic store plus `Thread::unpark`, which does not block Output), then performs the write. Writer stats come back through an atomic counter block.
+Serial writes can block (driver buffers, USB scheduling). They therefore run on a **dedicated serial writer thread per serial device** (SC-04-3, folded into 01 §3.1), class `NormalHigh` (01 §3.2). Output treats a serial device like any other device: at its frame job it latches and encodes into a preallocated frame slot, then pushes a slot index into the `serial_slots` ring (01 C32; SPSC, capacity 2, latest-wins: if full, Output overwrites the pending slot). The writer thread blocks on the ring (a futex-free park/unpark from Output is an atomic store plus `Thread::unpark`, which does not block Output), then performs the write. Writer stats come back through an atomic counter block.
 
 ```rust
 pub struct SerialRt {
@@ -1325,7 +1396,7 @@ pub struct OutputRt {                      // owned by the Output thread
     queue: TimerQueue,                     // fixed-capacity binary heap of Job (capacity from package)
     batch: SendBatch,                      // preallocated mmsghdr/iovec arrays (cap 1024 packets)
     budget: TokenBucket,                   // global packets/ms and bytes/ms budget
-    stats: OutputStatsAccum,               // flushed every 100 ms into output_stats_ring
+    stats: OutputStatsAccum,               // flushed every 100 ms into output_stats_ring (01 C11)
     dim_lut: [[u8; 256]; MAX_CURVE_CLASSES], // rebuilt when master_dim changes (≤ 8 classes × 256)
     stall: StallFader,                     // 01 §16.1 fade_to_black policy executor
     clock: SystemClock,
@@ -1361,11 +1432,12 @@ pub enum Job {
     DeviceSlice { dev: u32 },              // continue Spread pacing
     Sync { group: u16, frame: FrameIndex },
     Periodic { idx: u16 },                 // ArtPoll, sACN discovery, DDP query
+    TcGen { idx: u16 },                    // Art-Net Timecode / FPP multisync generator (§8.9; ERRATA E12)
     Flush,                                 // retry EAGAIN leftovers
 }
 ```
 
-`TimerQueue` is a binary heap over `(MonoNs, seq, Job)` with fixed capacity = devices + sync groups + periodic + slack. It is allocated in the package, so it never grows.
+`TimerQueue` is a binary heap over `(MonoNs, seq, Job)` with fixed capacity = devices + sync groups + periodic + TcGen generators + slack. It is allocated in the package, so it never grows.
 
 ### 10.2 Main loop
 
@@ -1373,19 +1445,20 @@ pub enum Job {
 fn run(out: &mut OutputRt):
   loop:
     rt_section!({
-      drain output_cmd_ring (≤ 64 cmds)                   // Install plan, arm, identify, socket replace...
+      drain output_cmd_ring (C14, ≤ 64 cmds)              // Install plan, arm, identify, socket replace, scan bookkeeping...
       t = queue.peek_time().min(now + 10ms)               // wake at least every 10 ms (heartbeat, cmd drain)
       sleep_until(t)                                       // 01 §4.4 hybrid
       now = clock.now()
       ovr = overrides.snapshot()                           // armed, blackout, freeze, dim, stall
       fo = if !ovr.freeze { frame_bus.read_latest() } else { held }  // one read per wake
-      maybe_install_pending(fo.epoch)                      // §10.7
+      maybe_install_pending(fo)                            // §10.7: activates pending_pkg iff fo.epoch == pkg.epoch
       while let Some(job) = queue.pop_due(now + 50µs):     // coalesce jobs due within 50 µs
           match job:
             DeviceFrame{dev}  => frame_job(dev, fo, ovr, now)
             DeviceSlice{dev}  => slice_job(dev, now)
             Sync{group,frame} => sync_job(group, frame, now)
             Periodic{idx}     => periodic_job(idx, now)
+            TcGen{idx}        => tc_gen_job(idx, transport_clock.read(), now)   // §8.9
             Flush             => {}
       batch.flush(&sockets, &mut stats)                    // sendmmsg per socket run
       heartbeat.output.store(now)
@@ -1458,40 +1531,74 @@ fn sync_job(g, frame, now): send sync packet (ArtSync or E1.31 sync) to group de
 | sACN universe discovery | 10 s per interface with sACN multicast devices | 239.255.250.214:5568 |
 | DDP status query | 5 s per DDP device (unicast), plus broadcast when discovery is enabled | :4048 |
 | Keep-alive (`Keepalive::ChangeOnly{max_gap_ms}`) | resend unchanged universes after `max_gap_ms` (Art-Net 1,000; sACN 800) | — |
+| `TcGen` Art-Net Timecode (M4) | one packet per TC frame of the 06 frame-rate grid, plus one immediately on `TransportClock.generation` change | per 06 generator: broadcast or unicast list, :6454 from the interface's Art-Net socket |
+| `TcGen` FPP multisync (M4) | 06 `fpp_sync_interval` (default 0.5 s; 4 packets in the first second after start/locate), plus OPEN/START/STOP on transport changes | per 06 generator (FPP multisync port, VERIFY 32320) |
 
 Change detection: per universe/packet `xxh3_64(payload)` compared to the last sent hash (≈ 0.1 ns/byte). It is used only in `ChangeOnly` mode. The default mode is `Continuous`, which sends every frame. Continuous is the most robust choice for live shows; WiFi deployments may choose ChangeOnly.
 
 ### 10.7 Plan installation and carry-over
 
+**Rule (ERRATA E7, 01 S2):** `pending_pkg` is activated **exactly** when Output latches the first `FrameOut` with `FrameOut.epoch == pkg.epoch`. `FrameOut.epoch`/`.show` identify the epoch that produced the bytes in `FrameOut.encoded` (on the GPU colour path too, §5.10). `FrameOut.show` is used only for plan lookups; all runtime mutable state (sequence counters, mutable header copies, latches, schedules, change detection, sockets) comes from the package. There is no second mechanism: Output never switches layouts on any other signal.
+
 ```text
-Control, after compile (01 §7.6):
-   pkg = build_output_rt_package(new_plan, old_pkg_mirror)   // allocations here, on Compiler
-   output_cmd_ring.push(OutputCmd::InstallPlan(pkg))         // BEFORE pushing ShowSwap to Render
+Compiler, after compile (01 §7.6; Control publishes):
+   pkg = build_output_rt_package(new_plan, old_pkg_mirror)   // allocations here, on the Compiler
+   output_cmd_ring.push(OutputCmd::InstallPlan(pkg))         // BEFORE the ShowSwap is pushed to Render
    swap_ring.push(ShowSwap{..})
 
 Output:
-   on InstallPlan(pkg): pending_pkg = Some(pkg)
-   maybe_install_pending(fo_epoch):
-     if pending.epoch == fo_epoch:
+   on InstallPlan(pkg): pending_pkg = Some(pkg)              // a newer InstallPlan replaces an older pending one
+                                                             //   (the older one is retired via output_retired_ring)
+   maybe_install_pending(fo):                                // once per wake, before any latch (§10.2)
+     if let Some(p) = pending and fo.epoch == p.epoch:
         new = pending.take()
         for (o, n) in new.carry: new.devices[n].seq = take(old.devices[o].seq) ;   // sequence continuity
                                  copy latch if same payload len ; keep next_frame_at (no phase jump)
         old = replace(&mut pkg, new)
         rebuild queue from new devices' next_frame_at (heap of ≤ N, no alloc: capacity in package)
-        output_retired_ring.push(old)                         // Graveyard drops (sockets closed there)
-        output_epoch_ack.store(new.epoch)
-     else if fo_epoch > pkg.epoch and no pending: devices whose plan differs hold their last latch
+        output_retired_ring.push(old)                         // C30 → Graveyard drops (sockets closed there)
+        output_epoch_ack.store(new.epoch)                     // C35
+     // fo.epoch < pending.epoch (frames of the old epoch still arriving, e.g. GPU readbacks in flight):
+     //   keep using the current package — its layout matches those bytes.
 ```
 
 * **Unaffected devices see no glitch:** their `DevicePlan` Arc is identical, so seq, latch and phase carry over, and the next frame job happens exactly on schedule.
 * **Removed devices:** sACN universes get 3 stream-terminated packets (sent from the old package before it is dropped: Output performs termination for devices absent from the new carry list). Others stop. Devices receive no blackout on removal: removal is an edit, and the receiver holds its last data (configurable `on_remove = black | hold`, default black for one frame).
-* A new channel `output_retired_ring` (SPSC Output → Graveyard, capacity 8) is added to 01's channel inventory (SC-04-4).
+* `output_retired_ring` (SPSC Output → Graveyard, capacity 8) is 01 channel **C30**; `output_epoch_ack` is **C35** (SC-04-4, folded into 01 §9).
+* **M0:** there is no recompile in M0 (no commands, no Compiler thread, no Graveyard thread). Control compiles the plan once at load and sends one `InstallPlan` before Render's first non-empty `ShowSwap`; carry-over and retirement are not exercised.
 
 ### 10.8 Device enable/disable and identify
 
-* `OutputCmd::EnableDevice{dev, on}` (live, from `/outputs/{id}/enabled`): disable → one black frame (or sACN terminate), then `Disabled`.
-* `OutputCmd::Identify{dev, port: Option<u16>, pattern}` makes Output overlay an identify pattern at `identify_max` brightness. Patterns are prebuilt in the package: blink all, chase first 10 pixels, port number in binary. This works even when Render is stalled.
-* `OutputCmd::TestPattern{dev, pattern, frame_exact: bool}` is used by 08 camera auto-mapping (M5). Output substitutes the payload with pattern frames whose identity is reported back with send timestamps (`OutputStats.pattern_sent{id, mono_ns}`), so the camera pipeline can align capture frames to emitted frames.
+* `OutputCmd::EnableDevice{dev, on}` (live, from `/outputs/{controllerId}/enabled`, i.e. 03 `Controller.enabled`): disable → one black frame (or sACN terminate), then `Disabled`.
+* `OutputCmd::Identify{dev, port: Option<u16>}` is the **emergency identify** that works even when Render is stalled: Output overlays a byte-level whole-device or whole-port blink on the latch at `identify_max` (black/full codes from the package; no pixel identity is needed). Everything that needs pixel identity is a test pattern (below).
+
+#### 10.8.1 Test patterns and scan mode (ERRATA E13, SC-08-5)
+
+Output has only wire bytes (after colour order, W extraction and encode curve) and no pixel identity, so **patterns are generated on Render** as a master-Frame override, where bits map to PixelTable indices. The override replaces the mixer's master Frame for the covered devices' pixels and passes through a dedicated *scan* `ColorProgram` (calibration and dither off, fixed W policy, brightness capped by `SafetyCaps.identify_max`), then pass B encodes it normally. 04 defines the shared types (`lux-output`, mirrored in `lux-api::proto`; used by 07 R10 `output.test_pattern` and 08 §13.3):
+
+```rust
+pub enum TestPattern {                       // shared with 07 R10 (one enum, one shape)
+    SolidR, SolidG, SolidB, SolidW,
+    ColorOrder,                              // R,G,B,W on pixels 1–4, then repeat
+    Chase { speed_hz: f32 },
+    SingleNode { k: u32 },
+    GradientRamp,                            // gamma check (O25)
+    Count,                                   // port/pixel numbering
+    FullWhite,                               // power test; requires a confirm token, shows estimated amps first
+}
+pub struct TestPatternRequest { pub controller: ControllerId, pub port: Option<u16 /* physical port number */>,
+                                pub pattern: TestPattern, pub on: bool, pub confirm: Option<String> }
+
+pub struct ScanMode {                        // exclusive takeover for 08 camera mapping
+    pub program: Arc<ScanProgram>,           // Gray-code frame sequence over PixelTable indices (built off-RT by 08/Compiler)
+    pub devices: SmallVec<[ControllerId; 8]>,
+}
+```
+
+* `ScanMode` is **exclusive** over its devices (normal content is suppressed on them; other devices keep running), **refused while show lock is on**, and **cleared by blackout and panic** (SC-08-5). Starting it requires the `scan.run` permission (SC-08-1).
+* Scan programs are installed into Render through the ShowSwap-like path and **retired via the Graveyard**; no `Arc` to a program is ever last-dropped on Render or Output (01 S3).
+* `OutputCmd::TestPattern` carries **bookkeeping only** (which devices are under an overlay, pattern frame ids to watch). Output records `pattern_sent { id, mono_ns }` per device in `OutputStats` (C11) when it sends the first packet of a frame carrying that pattern frame id, so the camera pipeline can align capture frames to emitted frames. Output never does per-pixel bit tests.
+* Test-pattern frames are ordinary `FrameOut`s, so pacing, sync and epoch rules (§10.7) apply unchanged. `engine.status` lists active overlays (01 §5.4.1).
 
 ### 10.9 Hooks reserved for video outputs
 
@@ -1663,7 +1770,7 @@ pub struct DiscoveredDevice {
 | sACN universe discovery | Output (our list) every 10 s | IO joins 239.255.250.214 on sACN interfaces | other sources (CID, name, universes) → conflict detection: another source on our universes with ≥ our priority → `SourceConflict` warning |
 | DDP query | Output (broadcast, 5 s while the discovery panel is open, else 30 s) | IO on UDP unicast socket | DDP devices (status JSON: manufacturer, model, version, MAC, push support) |
 | mDNS | tokio (`mdns-sd` crate) | browse `_wled._tcp.local.` and `_ddp._udp.local.` (VERIFY whether any device advertises `_ddp._udp`) | WLED devices → HTTP `GET /json/info` (`leds.count`, `leds.rgbw`/`lc`, `name`, `ver`, `mac`, `udpport`) → suggestion: DDP with pixel count |
-| FPP | tokio: `_fpp._udp`? / FPP multisync discovery (UDP 32320, VERIFY) | | Falcon Player instances: ownership is 06 (FSEQ/multisync, M4). 04 lists them only |
+| FPP | tokio: `_fpp._udp`? / FPP multisync discovery (UDP 32320, VERIFY) | | Falcon Player instances: multisync semantics are owned by 06 (FSEQ/multisync, M4); 04 lists them, and Output sends any multisync master packets as `TcGen` jobs (§8.9) |
 | Vendor (M6) | tokio | Advatek (VERIFY its UDP discovery protocol/port), Falcon (HTTP), Kulp/FPP HTTP API | config push targets (§13.6) |
 
 ### 13.3 Loop and conflict detection
@@ -1968,13 +2075,15 @@ impl IcDb {
 
 | Test | Setup | Assert |
 |---|---|---|
-| Virtual receiver loopback | engine + `lux-recv` in-process over loopback (Art-Net, sACN unicast, DDP) | decoded frames match golden pixel dumps (end to end with 03/05, per 02 §20) |
+| Virtual receiver loopback | engine + `tools/lux-recv` over loopback (Art-Net, sACN unicast and multicast join, DDP) | decoded frames match golden pixel dumps; M0: the two-track golden frame end to end (03 patch → 02 graphs → 05 mixer → 04 colour/output → `lux-recv`) |
 | Network namespace (Linux CI) | `ip netns` + veth pairs + `tc netem` (delay 1 ms, jitter 0.2 ms, loss 1 %) | pacing lateness p99 < 1 ms on sender; health transitions (loss → Degraded); stream continues |
 | Interface flap | `ip link set down/up` in netns | `Offline` → recovery < 2 s after link-up; no Output stall (heartbeat continuous) |
 | Multicast | two netns receivers joined to 239.255.0.1 | both receive; TTL 1 respected; discovery packets on 239.255.250.214 every 10 s ± 50 ms |
 | Sync | 20 universes + sync universe | sync packet after the last data packet of each frame, guard ≥ 300 µs, same frame index in all |
-| Plan hot swap | edit one controller while streaming 50 devices | unaffected devices: no seq discontinuity, no extra/missing frames; edited device switches at epoch |
-| Allocation guard | 10 s steady state with all encoders + colour pipeline + power limiting + merge | zero allocs in Render colour pass and Output loop |
+| Plan hot swap (M1) | edit one controller while streaming 50 devices | unaffected devices: no seq discontinuity, no extra/missing frames; edited device switches exactly at the first FrameOut of its epoch (also with GPU readbacks in flight, M3) |
+| Scan mode (M5) | `ScanMode` on 2 of 4 devices, then blackout | pattern frames decoded by `lux-recv` map to the expected PixelTable indices; other devices unaffected; blackout clears the mode; `pattern_sent` timestamps present |
+| TcGen (M4) | transport playing at 25 fps, Art-Net TC generator | ArtTimeCode packets decoded by 06's decoder match `TransportClock` within one frame; generation change → immediate packet |
+| Allocation guard | 10 s steady state with all encoders + colour pipeline + power limiting + merge (M0: the blocking CI steady-state test covering render, mixer, colour and output) | zero allocs in Render colour pass and Output loop |
 | OS matrix | Linux/macOS/Windows runners | socket binding scheme (§11.1) receives ArtPollReply and broadcast input; sendmmsg/WSASendTo paths |
 | Serial | pseudo-TTY pair (`socat`) on Linux | TPM2/Adalight/ENTTEC framing received; writer thread blocking does not affect Output heartbeat |
 | Hardware-in-the-loop (nightly, lab) | ESP32 WLED (DDP, realtime UDP), a commercial pixel controller (Art-Net + sACN, e.g. Falcon/Advatek), ENTTEC DMX USB Pro, Open DMX + DMX analyzer | visual + analyzer timing (break/MAB), ArtPollReply decode on real nodes, KiNET supply if available |
@@ -1995,47 +2104,62 @@ Synthetic: generate device primaries; render 709 test colours; simulate emission
 
 ---
 
-## 18. Spine changes proposed
+## 18. Spine changes proposed (resolved)
 
-| ID | Spine § | Change | Rationale |
+All SC-04 items were **accepted** in `ERRATA-review-1.md` and are **folded into the spine** (00 §18) and into 01's thread/channel tables. The table is kept as history; the "Resolution" column states how each was folded in and which amendments the review attached. Related verdicts on other specs that bind 04 are listed below it.
+
+| ID | Spine § | Change | Resolution |
 |---|---|---|---|
-| SC-04-1 | §10 (colour pipeline order), §5.4 step 7 | Replace "calibration → white balance → extraction → transfer curve → brightness → power limiting → dithering → quantize" with: **brightness → (look curve) → calibration incl. white balance → gamut map → explicit-W merge + extraction → device response → safety caps → power estimate/limit → encode curve → dither → quantize/pack** (§5.1). | Brightness must be applied in linear light (after an encode curve it is non-linear). Power limiting must act on linear duty (current ∝ duty). The receiver-facing encode curve must be last before quantization. "Gamma" is split into an optional artistic *look* curve and a *receiver-compensation* encode curve. Defaults are identity, consistent with spine principle 5. |
-| SC-04-2 | §10 | Clarify that the colour pipeline runs in **Render** as a two-pass kernel and writes wire-layout bytes into `FrameOut.encoded`. Output only latches, merges passthrough input, applies emergency overrides, patches headers and sends. | Closes 01 Q14 / 01 §8.2 VERIFY. Keeps Output cheap and deterministic, and lets the colour pass use the render pool/GPU. |
-| SC-04-3 | §5.1 thread table | Add **Serial writer** threads (one per serial device, NormalHigh), fed by Output through an SPSC latest-wins ring. 01 §3.1 currently lists "+1 IO thread per serial device"; this moves ownership to 04/Output. | Serial writes and break generation can block; Output must never block (T1). |
-| SC-04-4 | 01 §9 channel inventory | Add `output_retired_ring` (Output → Graveyard, SPSC, cap 8), `InputUniverseBank` triple buffers (IO → Output), serial slot rings (Output → serial writers), and `OutputCmd::{InstallPlan(Box<OutputRtPackage>), ReplaceSocket, EnableDevice, Identify, TestPattern}`. Output acks plan epochs via `output_epoch_ack` (already referenced in 01 S3). | Output-side plan swap needs the same ownership-transfer discipline as Render's ShowSwap. |
-| SC-04-5 | §5.1 / 01 T2 | Clarify T2: Output sends **all** packets on output sockets, including discovery and poll packets (scheduled as periodic jobs). The IO thread *receives* on cloned handles of the same sockets. | Single writer per socket, replies arrive on the right socket (Art-Net 6454, DDP ephemeral port). |
-| SC-04-6 | §6 Frame | Confirm 02's W contract (explicit additive calibrated white) and 02 SC-8 (premultiplied α). 04 treats premultiplied colour as emitted light and ignores α at output. | Closes 02 Q9. |
-| SC-04-7 | §10 Discovery | sACN discovery means both *sending* our universe list (universe 64214) and *listening* for other sources (conflict detection). DDP discovery uses status queries (ID 251). FPP multisync discovery is listed but owned by 06 (M4). | Precision. |
+| SC-04-1 | §10 (colour pipeline order), §5.4 step 7 | **brightness → (look curve) → calibration incl. white balance → gamut map → explicit-W merge + extraction → device response → safety caps → power estimate/limit → encode curve → dither → quantize/pack** (§5.1); "gamma" split into an optional artistic *look* curve and a *receiver-compensation* encode curve, both identity by default. | **Folded into spine.** §2.3 now matches §5.1 (ERRATA E16). 03's per-port `gamma` is removed (ERRATA E3). |
+| SC-04-2 | §10 | The colour pipeline runs in **Render** as a two-pass kernel writing wire-layout bytes into `FrameOut.encoded`; Output only latches, merges passthrough input, applies emergency overrides, patches headers and sends. | **Folded into spine** (closes 01 Q14). Amendment: the GPU path keeps `FrameOut.epoch` equal to the epoch of the encoded bytes (§5.10, 01 S2, ERRATA E7). |
+| SC-04-3 | §5.1 thread table | **Serial writer** threads (one per serial device, NormalHigh), fed by Output through an SPSC latest-wins ring. | **Folded into spine** and 01 §3.1 (ring = 01 C32). |
+| SC-04-4 | 01 §9 channel inventory | `output_retired_ring`, `InputUniverseBank` triple buffers, serial slot rings, `OutputCmd::{InstallPlan, ReplaceSocket, EnableDevice, Identify, TestPattern}`, `output_epoch_ack`. | **Folded into 01 §9** (C30 `output_retired_ring`, C31 `input_universes`, C32 `serial_slots`, C35 `output_epoch_ack`; C14 carries the `OutputCmd` variants). Amendment: the package activates on the first `FrameOut` of its epoch (§10.7, ERRATA E7); `TestPattern` is bookkeeping only (§10.8.1, ERRATA E13). |
+| SC-04-5 | §5.1 / 01 T2 | Output sends **all** packets on output sockets, including discovery and poll packets; IO only receives on cloned handles. | **Folded into spine** and 01 T2. Consequence: 06's Art-Net Timecode and FPP multisync generation are Output `TcGen` jobs (§8.9, §10.6; ERRATA E12). |
+| SC-04-6 | §6 Frame | Confirm 02's W contract (explicit additive calibrated white) and premultiplied α; α ignored at output. | **Folded into spine** (closes 02 Q9). |
+| SC-04-7 | §10 Discovery | sACN discovery = send our list + listen for conflicts; DDP discovery via status queries; FPP multisync owned by 06. | **Folded into spine.** Sending of any FPP multisync packets still goes through Output (SC-04-5, §8.9). |
+
+Verdicts on other specs that change 04:
+
+| Verdict | Effect in 04 |
+|---|---|
+| SC-03-6 **rejected** (crate cycle), replaced per ERRATA E3 | Output document types are data-only in `lux-stage::output_doc` (fields owned here, §3); `lux-output`/`lux-color` → `lux-stage` (§2.1). Fields merged with 03's `Controller`/`Port`; one name `ProtocolSettings`. |
+| SC-03-1 accepted (ERRATA E4) | `compile_output_plan` consumes `&PatchTable` + `&ChannelTable` from `CompiledShow.stage: Arc<CompiledStage>`; `PortPixelMap`/`FixtureChannelMaps` deleted (§4.1, §4.8). |
+| SC-03-5 accepted as amended | Port params use `/outputs/{controllerId}/ports/{portIndex}/{param}` with the physical port number; `{portId}` dropped (§3). |
+| SC-05-2, SC-05-9 accepted (ERRATA E8) | No `/master/brightness` and no limiter-multiplier input; colour stage 1 = `output · port · prop_brightness` (§3, §5.1, §5.11, §6.6). |
+| SC-08-1, SC-08-5 accepted (ERRATA E13, E22) | `ScanMode`/`TestPattern` generated on Render (§10.8.1); `scan.run` and `safety.config` permissions guard scan mode and `SafetyCaps`/`PowerModel` edits. |
 
 ---
 
 ## 19. Milestone breakdown
 
-### M0 — First light (minimal, concrete)
+### M0 — First light (unified M0 scope, ERRATA E15)
 
-| Item | In M0 | Not in M0 |
+M0 threads are Control (load plus synchronous full compile, including `compile_output_plan`), Render (+ rayon pool, which runs the colour pass), Output and Supervisor. There is no Compiler, IO, API or Graveyard thread, no network API, no commands and no recompile: the plan is compiled once at load and installed once.
+
+| Item | In M0 | Not in M0 (milestone) |
 |---|---|---|
-| Encoders | **Art-Net ArtDmx + ArtSync**, **sACN data packet** (multicast + unicast, priority, seq, stream-terminated on shutdown) + **sync packet encoder**, **DDP** data with push | ArtPoll/Reply, sACN discovery, KiNET, TPM2.net, OPC, WLED, serial |
-| Decoders | ArtDmx, sACN data, DDP (for `lux-recv` and golden round trips) | ArtPollReply, DDP JSON |
-| Golden tests | Art-Net/sACN/DDP golden packets + tshark check (spine M0 exit) | |
-| Plan compile | Line/matrix props → ports with IC `ws2811`, `ws2812b`, `sk6812_rgbw`, `generic_rgb8`, `generic_rgbw8`; 8-bit RGB/RGBW layouts; colour order; start universe/byte offset; 170/128 conventions; no split; reverse; null pixels; E0401–E0403, E0410 | grouping, split pixels, 16-bit, fixtures, incremental per-device compile (full compile only) |
-| Colour | CPU pass: brightness (master + output) → Native calibration → `Preserve` gamut → explicit-W merge + **Accurate greedy W extraction** with uncalibrated W=(1,1,1) → `EncodeCurve::{Linear, ReceiverGamma}` → quantize 8-bit → order/pack | calibration matrices, CCT, dual white, Lut3d, response curves, dithering, 16-bit, GPU kernels |
-| Power | none (meters show est. amps only if a PSU is configured — optional) | limiting |
-| Scheduler | Output thread with `TimerQueue`, `FreeRun` and `FrameLocked{fixed offset}`, `Burst` pacing, latch copy, blackout/armed overrides, sync jobs for ArtSync/E1.31 sync, Linux `sendmmsg` + portable `send_to` fallback, EAGAIN counting | Spread pacing, budget, dim LUT, stall fader, ChangeOnly keep-alive, periodic jobs, plan hot-swap carry-over (M0 swaps the whole package; seq resets allowed) |
-| Sockets | Static interface selection by IP; Art-Net bound to iface:6454; sACN multicast socket; unicast socket; SO_SNDBUF request + warning | NetHub watcher, interface change handling, shared recv handles to IO |
-| Health | Counters (packets, bytes, errors) printed in the 5 s status log | state machine, discovery |
-| IC db | JSON schema + loader + the 5 entries above + `max_hz` calc | full list |
-| Virtual receiver | `lux-engine receiver` / `tools/lux-recv`: Art-Net, sACN (multicast join), DDP; terminal (truecolor blocks) + PNG dump per frame | |
+| Encoders | **Art-Net ArtDmx + ArtSync**; **sACN data packet** (multicast + unicast, priority, seq), **sACN sync packet**, **stream-terminated ×3** on shutdown; **DDP** data with push | ArtPoll/Reply, sACN discovery (M3); KiNET, TPM2.net, OPC, WLED, serial (M3); `TcGen` timecode/multisync (M4) |
+| Decoders | ArtDmx, sACN data, DDP in `lux-output::decode` (for `tools/lux-recv` and round-trip tests) | ArtPollReply, DDP JSON (M3) |
+| Plan compile | From 03's `PatchTable` (Art-Net/sACN/DDP controllers, `Sequential`/`Absolute`/`PortNative` addressing, `null_pixels_start`, `reverse`, `Gap` → `Dark`) for ports with IC `ws2811`, `ws2812b`, `sk6812_rgbw`, `generic_rgb8`, `generic_rgbw8`; 8-bit RGB/RGBW layouts; colour order; 170/128 conventions; no split; reverse; nulls; diagnostics E0401–E0403, E0410; full (non-incremental) compile on Control | grouping, split pixels, 16-bit, DMX fixtures/`ChannelTable` (M3); incremental per-device compile and package hot-swap (M1) |
+| Colour | CPU pass into `FrameOut.encoded`: **output brightness** → `Native` calibration → `Preserve` gamut → explicit-W merge + **greedy W extraction** (RGBW; uncalibrated W = (1,1,1)) → `EncodeCurve::{Linear, ReceiverGamma}` → 8-bit quantize and pack, with colour order | look curve, `Gains` (M1); calibration matrices, CCT, dual white, response curves, dithering, 16-bit (M3); GPU kernels (M3); Lut3d (M3+) |
+| Power | none | meters, PSUs, zones, limiting (M3) |
+| Scheduler | Output thread with `TimerQueue`; `FreeRun` and `FrameLocked{FixedUs}` offset; `Burst` pacing; latch copy; `armed`/`blackout` override atomics; sync jobs for ArtSync/E1.31 sync; Linux `sendmmsg` with portable `send_to` fallback; one `InstallPlan` + `output_epoch_ack` for the initial plan | adaptive offset, dim LUT, stall fader (M1); Spread pacing, send budget, ChangeOnly keep-alive (M2); periodic discovery jobs (M3); `TcGen` (M4) |
+| Sockets | Static interface selection by IP (`InterfaceSel::ByIp`); Art-Net socket bound to iface:6454; sACN multicast socket; unicast socket | W0424 send-buffer warning, NetHub watcher (M1); interface-change handling, shared recv handles to IO (M3) |
+| Shutdown / CLI | SIGINT/SIGTERM: black frame plus sACN stream-terminated; SIGUSR1 toggles blackout; `--arm` arms output | — |
+| Health | Output counters (packets, bytes, errors, EAGAIN) logged every 5 s with `FrameStats` | `devices` topic (M1); state machine, discovery (M3) |
+| IC db | JSON schema + loader + the 5 entries above + `max_hz` calculator | full list (M3) |
+| Virtual receiver | `tools/lux-recv` only: Art-Net, sACN (multicast join), DDP via `lux-output::decode`; terminal output and spatial PNG output via 03's `layout_json` | — |
+| Tests | Golden packets (Art-Net/sACN/DDP, tshark-checked); decoder round trips; patch→plan unit tests; two-track golden frame end to end through `lux-recv`; blocking CI steady-state zero-allocation test covering colour and output (with 01/02/05 for render and mixer) | netns/pacing, OS matrix, hot swap (M1+) |
 
-M0 exit: a fixture project streams a gradient to a real Art-Net or sACN node and to a WLED via DDP, and to `lux-recv`. The allocation guard is green and pacing lateness p99 is logged.
+M0 exit: the demo project streams a two-track mix to `tools/lux-recv` (and optionally a real Art-Net/sACN node and a WLED via DDP), the golden-frame and golden-packet tests pass, the allocation guard is green, and output counters plus pacing lateness are logged.
 
 ### M1 — Studio
 
 * `devices` topic with counters; diagnostics surfaced in the UI; plan summary query (`output.plan` read API for 07/08).
-* Identify and test patterns via `OutputCmd::Identify`.
-* Incremental per-device compile and package hot-swap with seq carry-over (§10.7); `output_retired_ring`.
-* Colour profile editing: `Gains`, `LookCurve`, `EncodeCurve` with live params (`/outputs/*/brightness`, `/white_amount`).
-* Dim LUT + stall fader (01 M1 stall policy).
+* Emergency identify via `OutputCmd::Identify`; Render-side `TestPattern` overlays for 07 R10 `output.test_pattern` (§10.8.1).
+* Incremental per-device compile (per `PatchController`) on the Compiler thread and package hot-swap with seq carry-over (§10.7); `output_retired_ring` (C30) to the Graveyard.
+* Colour profile editing: `Gains`, `LookCurve`, `EncodeCurve` with live params (`/outputs/*/brightness`, `/outputs/*/ports/{portIndex}/brightness`, `/white_amount`).
+* Dim LUT + stall fader (01 M1 stall policy); adaptive FrameLocked offset; SO_SNDBUF read-back and W0424.
 
 ### M2 — Live
 
@@ -2048,8 +2172,8 @@ M0 exit: a fixture project streams a gradient to a real Art-Net or sACN node and
 
 * All remaining protocols: KiNET v1/v2, TPM2.net, OPC, WLED realtime (WARLS/DRGB/DRGBW/DNRGB), serial TPM2, Adalight, ENTTEC DMX USB Pro, Open DMX (serial writer threads).
 * Discovery: ArtPoll/Reply, sACN discovery (send + listen + conflicts), DDP query, mDNS WLED + `/json/info`, adoption flow.
-* Health state machine with all inputs (§12), NIC watcher, ARP warm-up, interface changes, sleep/resume handling.
-* Full colour pipeline: `Primaries` calibration with Bradford adaptation, CCT (live, interpolated), dual-white and RGBAW extraction, response curves, temporal dithering, 16-bit layouts, split pixels, grouping, fixture pixel bars.
+* Health state machine with all inputs (§12), ARP warm-up, interface changes (socket replacement, shared recv handles to IO), sleep/resume handling.
+* Full colour pipeline: `Primaries` calibration with Bradford adaptation, CCT (live, interpolated), dual-white and RGBAW extraction, response curves, temporal dithering, 16-bit layouts, split pixels, grouping, fixture pixel bars (`PatchSegment::Dmx` + `ChannelTable` attribute slots).
 * Power: PSUs, injection zones, proportional + priority policies, meters, `PowerLimiting` health, measurement wizard data.
 * GPU colour pass above threshold; CPU/GPU parity tests.
 * Full IC list (§15.2), with VERIFY items resolved against datasheets and lab hardware.
@@ -2057,11 +2181,12 @@ M0 exit: a fixture project streams a gradient to a real Art-Net or sACN node and
 ### M4 — Arrangement
 
 * Absolute channel map export for FSEQ (06): `OutputPlan::channel_map()` gives FPP-compatible absolute channel numbering (start channel per controller, per universe).
+* `TcGen` Output jobs (§8.9, §10.6; ERRATA E12): Art-Net Timecode and FPP multisync master packets from `transport_clock` (C22) for 06's generators.
 * Show-mode hardening: `offline_throttle`, quirks table, `on_remove` policies, merge release fades.
 
 ### M5 — AI
 
-* `TestPattern` with frame-exact emission timestamps for camera auto-mapping (08); latency calibration (engine → photon) helpers.
+* `ScanMode` (exclusive, refused under show lock, cleared by blackout/panic; Render-generated patterns through the scan `ColorProgram`) with per-device `pattern_sent` timestamps for 08 camera auto-mapping (§10.8.1, ERRATA E13); latency calibration (engine → photon) helpers.
 * Agent-friendly plan queries (which pixels map to which universe/channel) and validated adoption commands.
 
 ### M6 — Scale
@@ -2079,28 +2204,29 @@ M0 exit: a fixture project streams a gradient to a real Art-Net or sACN node and
 | **01** | `MonoNs`, `FrameIndex`, `Clock`, `SystemClock`, `sleep_until`, `ThreadClass`/`promote_current_thread` (Output = RtHighest; serial writers = NormalHigh), `rt_section!`, `RtGuardAlloc`, `rt_log!` | RT loops |
 | 01 | `FrameOut` (fields `frame`, `frame_time`, `epoch`, `show`, `encoded: EncodedBuffers`, `flags`), `frame_bus` (C7), `FrameFlags` | handoff |
 | 01 | `OutputOverrides` (armed, blackout, freeze, master_dim, stall_dim), stall policy config `watchdog.render_stall` | overrides (§10.5) |
-| 01 | `output_cmd_ring` (C14) + `OutputCmd` framework variants (Arm/Disarm/Identify/Enable), `output_stats_ring` (C11), `output_epoch_ack`, heartbeats (C17), Graveyard | control/telemetry |
-| 01 | `CompiledShow.output_plan: Arc<OutputPlan>`, `ShowSwap` (replacement `EncodedBuffers`), `StateKey`/`StateObj` (limiter + dither state carry-over), `DirtyClass::OUTPUT_PLAN`, `DirtySet.controllers`, `Diagnostic`, `Epoch` | compile & swap |
+| 01 | `output_cmd_ring` (C14) + `OutputCmd` framework variants (Arm/Disarm/Identify/Enable), `output_stats_ring` (C11), `output_retired_ring` (C30), `input_universes` (C31), `serial_slots` (C32), `output_epoch_ack` (C35), heartbeats (C17), `transport_clock` (C22, read by `TcGen`), Graveyard; thread inventory §3.1 (Serial writers, Output `TcGen`) — 01 §9 is the single channel table | control/telemetry |
+| 01 | `CompiledShow.stage: Arc<CompiledStage>` (we read `patch`, `channels`, `pixel_table`), `CompiledShow.output_plan: Arc<OutputPlan>`, `ShowSwap` (replacement `EncodedBuffers`), `StateKey`/`StateObj`/`StatePlan` (limiter + dither state carry-over), `DirtyClass::OUTPUT_PLAN`, `DirtySet.controllers`, `Diagnostic`, `Epoch`; invariants S2 (FrameOut epoch = epoch of the encoded bytes) and S3 | compile & swap |
+| 01 | `LiveOp::Output(OutputOp)` incl. `TestPattern(TestPatternRequest)` and `Scan(ScanModeOp)` (01 §5.4.1); permissions `scan.run`, `safety.config` (§15.2) | test patterns, scan, safety |
 | 01 | `RtState.slots` / `SlotId` (brightness, CCT, white amount, PSU limits), `ParamRegistry` registration | live params |
 | 01 | `Readback.meters: MeterBlock` (we fill `power`), `HealthIssue`, metrics registry, `devices` topic emitter | UI/health |
 | **02** | `Frame` semantics: linear, premultiplied α, ≥ 0, ≤ `FRAME_MAX`, `WSemantics::AdditiveCalibratedWhite`; CPU SoA plane layout (`AlignedBuf<f32>` r,g,b,w) and GPU packed `rgbw: array<vec2<u32>>`; `RenderBackend` hook to schedule the colour compute pass after the mixer (`ColorPassGpu` registration) | colour pass input |
-| **03** | `Stage` (controllers, ports, power entities and profiles as Document parts), `StageCommand` handler hosting our payloads; `PixelTable` (len, order); `PortPixelMap { port → [IndexRun] , version }`; `FixtureChannelMaps` (channel layouts, safe/black values); `SurfacePlan` (video outs, reference only); `PropId` brightness (if per-prop brightness exists) | plan compile |
-| **05** | Master brightness slot `/master/brightness`, output-safe limiter multiplier slot, Art-Net/sACN **input decoders running on IO** (shared `lux-output::decode`) writing `InputUniverseBank`, input source identity (`SourceId`) | colour pass & merge |
-| **06** | File layout for `stage/power.json`, `stage/color_profiles.json`, `stage/ic_overrides.json` (schemas from us); migrations; FPP multisync (M4) | persistence |
-| **07** | Requirements: device list, health and discovery adoption UI; calibration wizard; power meters; plan diagnostics; identify/test-pattern buttons | — |
-| **08** | Requirement: plan/health queries and adoption commands accessible to agents through 01's MCP surface; `TestPattern` for camera mapping | — |
+| **03** | `Stage` (`Controller` with transport endpoint, `enabled`, embedded `ControllerOutput`; `Port` with `index`, `PortAddressing`, `ic`, `color_order`, nulls, `reverse`, `grouping`, embedded `PortOutput`; power entities and profiles as Document parts), `StageCommand` handler hosting our payloads; the `lux-stage::output_doc` module that hosts our data-only types; `CompiledStage` products `PatchTable` (`PatchController` with per-controller version, `PatchPort`, `PatchSegment::{Pixels, Dark, Dmx}`, `DmxSlot`), `ChannelTable` (+ Render's `ChannelValues`), `PixelTable` (len, emitter classes); `layout_json` exporter (for `lux-recv`); `SurfacePlan` (video outs, reference only); `PropId` brightness (if per-prop brightness exists) | plan compile |
+| **05** | The master Frame, already scaled by `/master/intensity` and strobe-limited (no master or limiter input to 04, ERRATA E8); Art-Net/sACN **input decoders running on IO** (shared `lux-output::decode`) writing `InputUniverseBank`, input source identity (`SourceId`) | colour pass & merge |
+| **06** | File layout (06 §16.1) for `stage/power.json`, `stage/color_profiles.json`, `stage/ic_overrides.json` (schemas from us); migrations; `TransportClock` (C22) and `TcGenerator` config + FPP multisync semantics (06 §12.7, §12.9) for `TcGen` jobs (M4) | persistence, timecode generation |
+| **07** | Requirements: device list, health and discovery adoption UI; calibration wizard; power meters; plan diagnostics; identify and `output.test_pattern` (R10, shared `TestPattern` enum) | — |
+| **08** | Requirement: plan/health queries and adoption commands accessible to agents through 01's MCP surface; `ScanMode { program, devices }` + `pattern_sent` timestamps for camera mapping (08 §13.3) | — |
 
 ### 20.2 Provided
 
 | To | Item (type names) | Crate |
 |---|---|---|
-| **01** | `compile_output_plan(...) -> Result<OutputPlan, Vec<Diagnostic>>`, `OutputPlan`, `DevicePlan`, `EncodedBuffers` (layout, capacity rule), `ColorPipeline::run(&OutputPlan, &Frame, &RtState, &mut ColorState, &mut EncodedBuffers)` (called in Render step 7), `OutputScheduler`/`OutputRt::run_once`, `OutputRtPackage`, `OutputCmd` 04 variants (`InstallPlan`, `ReplaceSocket`, `EnableDevice`, `Identify`, `TestPattern`), `OutputStats`, `DeviceHealth`, `DeviceEvent`, `HealthReason`, black templates, `NetHub` | lux-output, lux-color |
+| **01** | `compile_output_plan(...) -> Result<OutputPlan, Vec<Diagnostic>>`, `OutputPlan`, `DevicePlan`, `EncodedBuffers` (layout, capacity rule), `ColorPipeline::run(&OutputPlan, &Frame, &ChannelValues, &RtState, &mut ColorState, &mut EncodedBuffers)` (called in Render step 7), `OutputScheduler`/`OutputRt::run_once`, `OutputRtPackage`, `OutputCmd` 04 variants (`InstallPlan`, `ReplaceSocket`, `EnableDevice`, `Identify`, `TestPattern` bookkeeping), `TestPattern`/`TestPatternRequest`/`ScanMode` types and the scan `ColorProgram`, `TcGen` job kind and timecode encoders, `OutputStats` (incl. `pattern_sent`), `DeviceHealth`, `DeviceEvent`, `HealthReason`, black templates, `NetHub` | lux-output, lux-color |
 | **02** | `ColorPassGpu` WGSL kernels (M3) registered as a post-mixer pass; confirmation of the W contract | lux-color |
-| **03** | Payload types embedded in Stage: `ControllerOutput`, `PortOutput`, `ProtocolSettings`, `UniverseLayout`, `ColorProfile`, `PowerModel`, `Psu`, `InjectionZone`, `IcRef`, `IcOverride`; validation fns `validate_controller_output`, `IcDb::layout`, `IcDb::max_hz`; `DiscoveredDevice`/`SuggestedController` for importers (WLED import uses the same suggestion builder) | lux-output, lux-ic |
+| **03** | Field specs of the data-only payload types hosted in `lux-stage::output_doc` and embedded in Stage (ERRATA E3): `ControllerOutput`, `PortOutput`, `ProtocolSettings`, `UniverseLayout`, `ColorProfile`, `Calibration`, `LookCurve`, `EncodeCurve`, `PowerModel`, `Psu`, `InjectionZone`, `SafetyCaps`, `Grouping`, `InterfaceSel`, `Destination`; `IcRef`, `IcOverride` (lux-ic); validation fns `validate_controller_output`, `IcDb::layout`, `IcDb::max_hz`; `DiscoveredDevice`/`SuggestedController` for importers (WLED import uses the same suggestion builder) | lux-stage::output_doc (types), lux-output (validation), lux-ic |
 | **05** | `InputUniverseBank`, `InputFrame`, `SourceId`; shared decoders `decode::{artdmx, sacn_data, ddp}`; `PsuMeter` in `MeterBlock` | lux-output |
 | **06** | `OutputPlan::channel_map() -> ChannelMap` (absolute channel numbering per controller for FSEQ/FPP export); JSON Schemas of 04-owned payloads | lux-output |
-| **07** | `DeviceHealth`, `DeviceEvent`, `PlanSummary` (universes, packets/frame, bytes/s per NIC), diagnostics codes E04xx/W04xx/I04xx, `IcDb::search`, calibration math helpers (`primaries_to_matrix`, `cct_to_xy`) for wizard previews | lux-output, lux-color, lux-ic |
-| **08** | Read models `PlanSummary`, `DeviceHealth`, `DiscoveredDevice` (as MCP resources via 01); `Adopt` command payload; `TestPattern` timestamps (`OutputStats.pattern_sent`) | lux-output |
+| **07** | `TestPattern`/`TestPatternRequest` (R10), `DeviceHealth`, `DeviceEvent`, `PlanSummary` (universes, packets/frame, bytes/s per NIC), diagnostics codes E04xx/W04xx/I04xx, `IcDb::search`, calibration math helpers (`primaries_to_matrix`, `cct_to_xy`) for wizard previews | lux-output, lux-color, lux-ic |
+| **08** | Read models `PlanSummary`, `DeviceHealth`, `DiscoveredDevice` (as MCP resources via 01); `Adopt` command payload; `ScanMode` (exclusive, refused under show lock, cleared by blackout/panic) and `pattern_sent` timestamps (`OutputStats.pattern_sent`) | lux-output |
 
 ---
 
@@ -2123,3 +2249,8 @@ M0 exit: a fixture project streams a gradient to a real Art-Net or sACN node and
 | Q-04-13 | Universe-change keep-alive default | Continuous vs ChangeOnly | **Continuous** on wired networks (robust, predictable); suggest ChangeOnly for WiFi devices at adoption. |
 | Q-04-14 | ESTA manufacturer ID for ArtPoll/ArtPollReply and future firmware | register vs prototype range | Register an ESTA manufacturer code before M3 public release (VERIFY process and cost). Use the prototype range until then. |
 | Q-04-15 | DDP sequence semantics | per packet vs per frame | **Per frame** (VERIFY against spec; WLED tolerates both). Pin with a hardware test and make it a quirk-table option. |
+| Q-04-16 | `StateKey.instance` for output-side state (limiter, dither) | (a) reserved `GraphInstanceId` hash domain `("output", DeviceKey)`; (b) a `GraphOwner::Output` variant in 02 | **(a)**: no change to 02's `GraphOwner` enum (ERRATA E9 keeps it to Clip/Transition/Insert/Modulator/Preview); 02 to document the reserved hash domain. |
+
+---
+
+Reconciled with ERRATA-review-1 (E-items: E3, E4, E7, E8, E9, E12, E13, E15, E16, E20, E22; spine verdicts SC-04-1–SC-04-7 folded in, SC-03-1, SC-03-5 (amended), SC-03-6 (rejected, replaced by `lux-stage::output_doc`), SC-05-2, SC-05-9, SC-08-1, SC-08-5 applied).

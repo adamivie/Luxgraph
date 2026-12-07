@@ -1,0 +1,19 @@
+{
+  "schema": "luxgraph/mixer@1.0.0",
+  "tracks": {
+    "01JDA00000000000000000TR01": {
+      "id": "01JDA00000000000000000TR01",
+      "name": "A",
+      "mixer": { "opacity": 1.0, "intensity": 1.0, "blend": "Add" },
+      "fixed_clip": { "clip": "01JDA00000000000000000CP01", "graph": "01JDA00000000000000000GR01" }
+    },
+    "01JDA00000000000000000TR02": {
+      "id": "01JDA00000000000000000TR02",
+      "name": "B",
+      "mixer": { "opacity": 0.5, "intensity": 1.0, "blend": "Screen" },
+      "fixed_clip": { "clip": "01JDA00000000000000000CP02", "graph": "01JDA00000000000000000GR02" }
+    }
+  },
+  "track_order": ["01JDA00000000000000000TR01", "01JDA00000000000000000TR02"],
+  "master": { "intensity": 1.0 }
+}

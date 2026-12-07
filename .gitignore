@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.pending-snap
+*.snap.new
+.DS_Store
+/out
+# project runtime state (06 §16.1)
+**/.autosave/
+**/.cache/
+**/.backup/
+**/.user/

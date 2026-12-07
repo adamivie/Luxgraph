@@ -1,0 +1,7 @@
+[alias]
+# `cargo lint` = what CI runs for clippy.
+lint = "clippy --workspace --all-targets -- -D warnings"
+
+[env]
+# Deterministic proptest case counts in CI can be raised with PROPTEST_CASES.
+RUST_BACKTRACE = "1"

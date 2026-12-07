@@ -1,0 +1,5 @@
+[toolchain]
+# Stable Rust, edition 2024. MSRV is declared as `rust-version` in Cargo.toml.
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

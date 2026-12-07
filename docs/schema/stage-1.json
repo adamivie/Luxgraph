@@ -1,0 +1,98 @@
+{
+  "$id": "https://luxgraph.dev/schema/stage/1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "stage",
+  "description": "`stage/stage.json`: global stage settings and the two order lists (03 §19).",
+  "type": "object",
+  "properties": {
+    "controller_order": {
+      "description": "Patch precedence / send order of controllers. Controllers missing from the list are\nappended in `controllers.json` order by the loader.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Ulid"
+      }
+    },
+    "emitter_order": {
+      "description": "PixelTable order (03 K3). Props missing from the list are appended in `props.json`\norder by the loader.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/EmitterId"
+      }
+    },
+    "schema": {
+      "description": "Schema tag, `luxgraph/stage@1.<minor>.<patch>`; must be the first key",
+      "type": "string",
+      "pattern": "^luxgraph/stage@1(\\.[0-9]+){0,2}$"
+    },
+    "settings": {
+      "description": "Stage settings.",
+      "$ref": "#/$defs/StageSettings",
+      "default": {
+        "floor_y": 0.0,
+        "max_pixels": 2000000
+      }
+    }
+  },
+  "required": [
+    "schema"
+  ],
+  "$defs": {
+    "EmitterId": {
+      "description": "Anything that emits light and owns PixelTable rows.",
+      "oneOf": [
+        {
+          "description": "A prop.",
+          "type": "object",
+          "properties": {
+            "Prop": {
+              "$ref": "#/$defs/Ulid"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Prop"
+          ]
+        },
+        {
+          "description": "A DMX fixture (M3).",
+          "type": "object",
+          "properties": {
+            "Fixture": {
+              "$ref": "#/$defs/Ulid"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Fixture"
+          ]
+        }
+      ]
+    },
+    "StageSettings": {
+      "description": "Stage settings.",
+      "type": "object",
+      "properties": {
+        "floor_y": {
+          "description": "Floor height (preview only).",
+          "type": "number",
+          "format": "float",
+          "default": 0.0
+        },
+        "max_pixels": {
+          "description": "Soft pixel limit (warning above, error above 2×).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 2000000,
+          "minimum": 0
+        }
+      }
+    },
+    "Ulid": {
+      "description": "ULID, 26 characters of Crockford base32",
+      "type": "string",
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$"
+    }
+  }
+}

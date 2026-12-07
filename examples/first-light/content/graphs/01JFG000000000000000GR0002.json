@@ -1,0 +1,51 @@
+{
+  "schema": "luxgraph/graph@1.0.0",
+  "id": "01JFG000000000000000GR0002",
+  "name": "Matrix sparkle",
+  "nodes": {
+    "01JFG000000000000000ND0011": {
+      "id": "01JFG000000000000000ND0011",
+      "ty": "lux.gen.sparkle@1",
+      "label": "Sparkle",
+      "params": { "density": 0.8, "decay": 0.25, "color": [0.7, 0.8, 1.0] },
+      "pos": [0, 0]
+    },
+    "01JFG000000000000000ND0012": {
+      "id": "01JFG000000000000000ND0012",
+      "ty": "lux.sel.by_tag@1",
+      "label": "Matrix pixels",
+      "params": { "tag": "matrix" },
+      "pos": [0, 160]
+    },
+    "01JFG000000000000000ND0013": {
+      "id": "01JFG000000000000000ND0013",
+      "ty": "lux.comp.selection_mask@1",
+      "label": "Mask to matrix",
+      "pos": [240, 80]
+    },
+    "01JFG000000000000000ND0014": {
+      "id": "01JFG000000000000000ND0014",
+      "ty": "lux.struct.graph_output@1",
+      "label": "Out",
+      "pos": [480, 80]
+    }
+  },
+  "edges": {
+    "01JFG000000000000000ED0011": {
+      "id": "01JFG000000000000000ED0011",
+      "from": { "node": "01JFG000000000000000ND0011", "port": { "Out": "out" } },
+      "to": { "node": "01JFG000000000000000ND0013", "port": { "In": "in" } }
+    },
+    "01JFG000000000000000ED0012": {
+      "id": "01JFG000000000000000ED0012",
+      "from": { "node": "01JFG000000000000000ND0012", "port": { "Out": "out" } },
+      "to": { "node": "01JFG000000000000000ND0013", "port": { "In": "selection" } }
+    },
+    "01JFG000000000000000ED0013": {
+      "id": "01JFG000000000000000ED0013",
+      "from": { "node": "01JFG000000000000000ND0013", "port": { "Out": "out" } },
+      "to": { "node": "01JFG000000000000000ND0014", "port": { "In": "in" } }
+    }
+  },
+  "settings": { "seed": 2 }
+}

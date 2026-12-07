@@ -1,0 +1,16 @@
+{
+  "schema": "luxgraph/stage@1.0.0",
+  "settings": { "max_pixels": 100000, "floor_y": 0.0 },
+  "emitter_order": [
+    { "Prop": "01JDA00000000000000000PR01" },
+    { "Prop": "01JDA00000000000000000PR02" },
+    { "Prop": "01JDA00000000000000000PR03" },
+    { "Prop": "01JDA00000000000000000PR04" },
+    { "Prop": "01JDA00000000000000000PR05" }
+  ],
+  "controller_order": [
+    "01JDA00000000000000000CT01",
+    "01JDA00000000000000000CT02",
+    "01JDA00000000000000000CT03"
+  ]
+}

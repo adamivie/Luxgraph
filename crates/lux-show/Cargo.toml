@@ -1,0 +1,20 @@
+[package]
+name = "lux-show"
+description = "LuxGraph show layer: the single transport (M0: internal source, constant BPM, play/stop)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lux-core.workspace = true
+lux-graph.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

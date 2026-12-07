@@ -1,20 +1,20 @@
 # 02 — Node Graph System
 
 > **Status:** v0.1 draft. **Crates:** `lux-graph` (types, data model, registry, compiler, Pixel IR, SDK traits) and `lux-render` (wgpu + CPU backends, built-in nodes, shader/ISF/Shadertoy/WASM nodes, media sources).
-> **Agrees with:** `00-architecture.md` v0.1. Any deviation is listed in §23 **Spine changes proposed**.
+> **Agrees with:** `00-architecture.md` v0.1 and `ERRATA-review-1.md` (normative; it overrides this file wherever they conflict). The spine changes this spec originally proposed were all accepted and are recorded in §23 as folded into the spine.
 > **Conventions:** `VERIFY:` marks external facts that must be checked before implementation. "RT thread" means the Render thread (spine §5.1). "Must not allocate" means no heap allocation or deallocation and no blocking syscalls in steady state.
 
 ---
 
 ## 0. Summary
 
-A LuxGraph *graph* is a typed dataflow document. The Control thread compiles it into an immutable `GraphProgram`. The Render thread executes that program every tick with no allocation. Its central features are:
+A LuxGraph *graph* is a typed dataflow document. The Compiler thread (01 §7, SC-2; in M0 the Control thread, synchronously at load) compiles it into an immutable `GraphProgram`. The Render thread executes that program every tick with no allocation. Its central features are:
 
 1. **A rate-aware type system.** Every value has a type (`Frame`, `Texture`, `Field`, …) and a rate (`Compile < Control < Render`, plus `Event`). Lower rates flow into higher ones for free. Going from a higher rate to a lower one requires an explicit reduction node.
 2. **Implicit conversions.** When the user wires compatible but different types, the compiler inserts converter nodes automatically, ComfyUI-style. Converters get deterministic IDs so their state survives recompiles.
 3. **One per-pixel IR for everything pointwise.** `Field`, `PixelSignal`, pointwise `Frame` filters and `Texture → Frame` projection all lower to a single **Pixel IR**. The compiler fuses chains of these into one GPU compute kernel (WGSL codegen) or one CPU SIMD VM program. A node author writes a pointwise node once and gets both backends.
-4. **Changing a parameter value never recompiles.** Values live in a flat `ParamBlock` (a uniform buffer on the GPU). Only *structural* edits recompile, and the old program keeps running until the new one is ready.
-5. **The Render thread owns node state, not the program.** State is keyed by a stable `StateKey` and migrates across recompiles, including remapping per-pixel state when the PixelTable changes.
+4. **Changing a parameter value never recompiles.** Each param has a `SlotId` in 01's `RtState.slots`; values are composed from those slots into a flat `ParamBlock` (a uniform buffer on the GPU). Only *structural* edits recompile, and the old program keeps running until the new one is ready.
+5. **The Render thread owns node state, not the program.** State is keyed by 01's stable `StateKey` and is carried across recompiles through 01's `ShowSwap` protocol (§8.5), including remapping per-pixel state when the PixelTable's `TopologyVersion` changes.
 6. **Faults are isolated per node.** On an error a node outputs Black, LastGood or Bypass. A fault state machine retries and quarantines the node, and the rest of the graph keeps running.
 7. **Extension points:** Rust built-ins via the SDK, WGSL shader nodes (Field, Image and Compute flavours, with params reflected from directive comments), ISF and Shadertoy importers, and sandboxed WASM CPU nodes with fuel and memory limits.
 
@@ -91,7 +91,7 @@ Dependency direction follows spine §13: `lux-graph` depends on `lux-core` and `
 
 `E` (the element type) ranges over `Elem = { Scalar, Vec2, Vec3, Color }`. The UI shows `Field` ports as `Field·Color` or `Field·Scalar`. When `E` is omitted it means `Color`.
 
-`Int` and `Bool` are additions to spine §6. They are control-rate refinements of `Scalar` and implicitly convertible to and from it. This is listed as a clarification in §23.4.
+`Int` and `Bool` are additions to spine §6. They are control-rate refinements of `Scalar` and implicitly convertible to and from it. This clarification was accepted and folded into the spine (§23.4).
 
 ### 3.2 Rates
 
@@ -255,15 +255,18 @@ pub enum ConverterKind {
 
 Every modulatable param of a node is also a **param input port**: `PortKey::Param(ParamKey)`. Its type comes from `ParamKind` (§5.2), and it is shown collapsed in the UI until wired.
 
-Value resolution for a param slot, each frame:
+**Live parameter storage is 01's** (ERRATA E6). Every param slot of a graph instance has one 01 `SlotId`, allocated by the Compiler from the show's `ParamTable` and recorded in `ParamLayout.slot_ids` (§8.1). The value store is `RtState.slots: [SlotState]` (01 §5.3). Its base-value resolution (live value, then arrangement value, then clip-envelope value, then document value, then dezipper) is owned by 01/05/06 and produces `SlotState.smoothed`. 02 has no live-parameter table of its own.
+
+Value resolution for a param slot, each frame (normative composition per ERRATA E6 and 01 §5.3):
 ```
-base   = LiveParamTable[slot] if a live value exists (ControlState, 05/01) else ParamLayout.defaults[slot]
+base   = slots[ParamLayout.slot_ids[p]].smoothed        // 01 SlotState: doc value, live, arrangement and envelope layers already resolved
 base   = in-graph connection value if the param port is wired (replaces base; UI shows "driven")
-value  = base + Σ modulation offsets from 05 (depth, polarity, curve applied by 05)
+value  = base + ModBlock[p]                              // modulation offset written by 05 through ModSink (depth, polarity, curve applied by 05)
 value  = clamp(value, range) unless descriptor.allow_overrange
-ParamBlock[slot] = value
+ParamBlock[p] = value
 ```
-* The ordering is fixed: `05` writes modulation offsets into a separate `ModBlock` during spine §5.4 step 3. In-graph control steps run in step 4, and the final `ParamBlock` is composed just before the graph's render steps (§8.2). The result is that 05 modulation and in-graph wiring compose without either knowing about the other.
+* 02 owns `ModSink`/`ModBlock` (the per-instance offset buffer). `05` writes offsets through `ModSink::add(slot, value)`. 06's arrangement layer and 02's live recall/morph (§16.2) write `SlotState` fields only, never the `ParamBlock` or `ModBlock` directly.
+* The ordering is fixed by 01 §8.1 (ERRATA E19): `05` writes modulation offsets into `ModBlock` during tick step 3. In-graph control steps run in step 4, and the final `ParamBlock` is composed just before the graph's render steps (§8.2). The result is that 05 modulation and in-graph wiring compose without either knowing about the other.
 * A param port can also take a **Render-rate** input (e.g. a `Field·Scalar` into `Brightness.amount`) if the param is declared `pixel_varying: true`. The param then becomes a per-pixel IR input. Only kernel nodes allow this.
 
 ### 3.8 Frame semantics
@@ -319,11 +322,11 @@ pub struct Graph {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct NodeInstance {
     pub id: NodeId,
-    pub ty: NodeTypeRef,                   // "lux.gen.plasma@1", "lux.subgraph", "user.shader:<asset-hash>"
+    pub ty: NodeTypeRef,                   // "lux.gen.plasma@1", "lux.subgraph", "user.shader:<sha256 AssetRef>"
     pub label: Option<String>,
     pub params: BTreeMap<ParamKey, ParamValue>,  // only non-default values are stored
     pub dynamic_ports: Vec<DynPort>,       // variadic inputs (LayerStack N inputs), stable PortKeys
-    pub bypass: bool,                      // default bypass (live bypass is ControlState)
+    pub bypass: bool,                      // default bypass (live bypass is a live slot in 01 RtState.slots)
     pub on_error: Option<ErrorPolicy>,     // None = descriptor default
     pub backend_pref: BackendPref,         // Auto | PreferCpu | PreferGpu
     pub subgraph: Option<SubgraphRef>,     // for lux.subgraph nodes
@@ -373,17 +376,27 @@ pub struct GraphSettings {
 
 ### 4.2 Graph instances
 
-A graph *document* can be used in several places (clips, inserts). Each use is a **graph instance**, and instances never share runtime state:
+A graph *document* can be used in several places (clips, inserts). Each use is a **graph instance**, and instances never share runtime state. 02 is the single owner of this enum (ERRATA E9); 05, 06 and 01 reference it and never extend it themselves:
 
 ```rust
 pub enum GraphOwner {
-    Clip   { track: TrackId, clip: ClipId },
-    Insert { owner: InsertOwner, insert: InsertId },   // InsertOwner = Track(TrackId) | Bus(BusId) | Master
+    /// Clip content. `voice` distinguishes concurrent instances of the same clip on one track:
+    ///   voice 0 = the shared instance, used by the session slot and by every timeline placement
+    ///             of that clip on the track (06 §6.3);
+    ///   voice 1 = the second instance, used for overlaps: retrigger/crossfade of the same clip (05)
+    ///             or overlapping placements of the same clip, i.e. self-crossfades (06).
+    Clip   { track: TrackId, clip: ClipId, voice: u8 },
+    Transition { track: TrackId },                      // clip/scene transition graph instance (05 SC-05-6)
+    Insert { owner: InsertOwner, insert: InsertId },   // InsertOwner = Track(TrackId) | Bus(BusId) | Master; stable InsertId
     Modulator { id: ModulatorId },                      // Control graphs used by 05
     Preview  { session: Ulid },                         // UI-only preview instance (§8.9)
 }
-pub struct GraphInstanceId(pub u64); // = hash(GraphOwner); stable across renames and recompiles
+/// = hash(GraphOwner); stable across renames and recompiles. This is the `instance` field of 01's
+/// `StateKey` (01 §7.6). One name only: 01's former `InstanceKey` is this type, and 02 owns the hash definition.
+pub struct GraphInstanceId(pub u64);
 ```
+
+There is no `TimelineAlt` variant (ERRATA E9 replaces it with `Clip { voice: 1 }`). Because the voice is part of the hash, an A→A crossfade never makes two live instances collide on the same `StateKey`s.
 
 ### 4.3 Subgraphs
 
@@ -396,7 +409,7 @@ pub enum SubgraphRef {
 }
 ```
 
-* **Expansion.** At compile time, subgraph nodes are expanded (inlined) recursively. Inner node IDs become `NodeId::derive(outer_id, inner_id)` = ULID-shaped `blake3(outer‖inner)[..16]`. This is deterministic, so inner state keys are stable.
+* **Expansion.** At compile time, subgraph nodes are expanded (inlined) recursively. Inner node IDs become `NodeId::derive(outer_id, inner_id)` = ULID-shaped `blake3(outer‖inner)[..16]`. This is deterministic, so inner state keys are stable. (Derived inner IDs are recomputed on every load and never stored as content hashes, so blake3 is allowed here; every *persisted* content hash is sha256, per SC-06-6 and ERRATA E17.)
 * **Recursion guard.** Depth ≤ 16, and a linked graph may not (transitively) contain itself → `E0102 recursive subgraph`.
 * **Exposed params.** `ExposedParam` maps one outer param to one or more inner targets:
 
@@ -423,11 +436,11 @@ pub enum MapCurve { Linear { lo: f32, hi: f32 }, Exp { lo: f32, hi: f32, k: f32 
 | Exposed param of a subgraph node | `/…/graph/nodes/{subgraphNodeId}/params/{exposedKey}` |
 | Inner param of an *inline* subgraph | `/…/graph/nodes/{subgraphNodeId}/graph/nodes/{innerId}/params/{param}` (recursive) |
 | Edge conversion param | `/…/graph/edges/{edgeId}/conv/{param}` |
-| Insert effect graph (exposed params) | `/tracks/{trackId}/inserts/{insertId}/params/{exposedKey}`, `/buses/{busId}/inserts/{insertId}/params/{…}`, `/master/inserts/{insertId}/params/{…}` — see §23.1 |
-| Node live bypass | `/…/graph/nodes/{nodeId}/bypass` (Bool, ControlState) |
+| Insert effect graph (exposed params) | `/tracks/{trackId}/inserts/{insertId}/params/{exposedKey}`, `/buses/{busId}/inserts/{insertId}/params/{…}`, `/master/inserts/{insertId}/params/{…}` — stable `insertId`, see §23.1 (accepted with SC-05-1) |
+| Node live bypass | `/…/graph/nodes/{nodeId}/bypass` (Bool, live slot in 01 `RtState.slots`) |
 | Graph-level preset morph | `/…/graph/presets/morph` (Scalar 0..1 between `morph_a` and `morph_b`) |
 
-Paths are resolved by the Control thread to `ParamSlotId` at compile time (`ParamLayout.by_path`). The RT thread never parses paths.
+Paths are resolved at compile time by the Compiler: each path gets a 01 `SlotId` from the show's `ParamTable` (01 §7.4), and `ParamLayout` records, per graph param slot (`ParamSlotId`, the index into the instance's `ParamBlock`), that `SlotId`. `ParamLayout.by_path` is a Compiler/Control-side convenience. The RT thread never parses paths.
 
 ### 4.5 Presets (summary; full detail in §16)
 * `NodePreset`: values for one node type (library-level, shared across graphs).
@@ -448,7 +461,7 @@ Paths are resolved by the Control thread to `ParamSlotId` at compile time (`Para
     "01J9Z6R0A1": { "ty": "lux.field.plasma@1", "params": { "scale": 2.5, "speed": 0.3 }, "pos": [0, 0] },
     "01J9Z6R0A2": { "ty": "lux.ctl.lfo@1",      "params": { "shape": "Sine", "rate": { "beats": 4.0 } }, "pos": [-220, 120] },
     "01J9Z6R0A3": { "ty": "lux.fx.hue_shift@1", "params": {}, "pos": [220, 0] },
-    "01J9Z6R0A4": { "ty": "lux.io.graph_output@1", "params": { "key": "out" }, "pos": [440, 0] }
+    "01J9Z6R0A4": { "ty": "lux.struct.graph_output@1", "params": { "key": "out" }, "pos": [440, 0] }
   },
   "edges": {
     "01J9Z6S001": { "from": ["01J9Z6R0A2", {"Out": "value"}], "to": ["01J9Z6R0A3", {"Param": "amount"}] },
@@ -465,7 +478,7 @@ Paths are resolved by the Control thread to `ParamSlotId` at compile time (`Para
 
 ### 4.7 Graph edit commands
 
-These are `Command` variants owned by `lux-model` and applied on the Control thread with undo (`01`). Each produces a `GraphPatch` for clients and marks the graph dirty with a `DirtyKind`:
+These are `Command` variants owned by `lux-model` and applied on the Control thread with undo (`01`; handlers receive 01's `ApplyCx`). They are not part of M0: the M0 loader deserializes hand-written graph JSON directly into the Document and there are no commands or undo (ERRATA E15, §21). Each produces a `GraphPatch` for clients and marks the graph dirty with a `DirtyKind`:
 
 | Command | Fields | DirtyKind |
 |---|---|---|
@@ -489,7 +502,7 @@ These are `Command` variants owned by `lux-model` and applied on the Control thr
 | `ReplaceNodeType` | node, new NodeTypeRef (with param carry-over by key/type) | Structural |
 | `PasteGraphFragment` | graph, fragment (IDs re-minted, map returned) | Structural |
 
-`Value` edits do not recompile: the Control thread writes the new default into the program's shadow defaults via `ParamDefaultsUpdate` (an `ArcSwap` of a small defaults array, §8.3). Live performance tweaks never go through `SetParam`. They go to `LiveParamTable` (ControlState, `05`/`01`).
+`Value` edits do not recompile. They use 01's value-only fast path (01 §7.3, ERRATA E5): after apply, Control pushes `ControlEvent::SetDocValue { slot, value, epoch }` for each changed param path that exists in the current `ParamTable`, and Render writes it into `SlotState.doc_value`. ParamBlock composition reads slots (§3.7), so the edit is visible on the next tick. There is no 02-side defaults array and no `ArcSwap` read by Render. Live performance tweaks never go through `SetParam`. They are LiveOps that reach Render as `ControlEvent::SetSlot { slot, value, source: SourceTag, … }` and write the slot's live layer (`SlotState.live_value`, 01 §5.3). In M0 the only live writes come from the CLI (`lux-engine run --set path=value`), which Control turns into `ControlEvent::SetSlot`.
 
 ---
 
@@ -499,8 +512,9 @@ These are `Command` variants owned by `lux-model` and applied on the Control thr
 
 ```rust
 pub struct NodeTypeRef { pub ns: SmolStr, pub name: SmolStr, pub major: u16 }  // "lux.gen.plasma@1"
-// User nodes: ns = "user.shader" | "user.wasm" | "user.isf" | "user.shadertoy", name = asset content hash (blake3, hex 32)
+// User nodes: ns = "user.shader" | "user.wasm" | "user.isf" | "user.shadertoy", name = the asset's sha256 AssetRef (hex 64)
 ```
+* User node type names are persisted in graph JSON, so they use the sha256 `AssetRef` of 06 (SC-06-6, extended by ERRATA E17). blake3 is used only for non-persisted cache keys (pipeline cache §6.14, wasm module cache §13.1) and for derived inner NodeIds (§4.3).
 * The major version changes when ports or params change incompatibly. The registry keeps every major version a project might reference (old versions stay available, or are kept as migration shims, §17.2).
 * Minor changes (new optional param with default, new output) do not bump the major version.
 
@@ -577,7 +591,8 @@ pub trait NodeType: Send + Sync + 'static {
     /// Called by the compiler when the node needs a concrete descriptor for its resolved types
     /// (e.g. variadic count, shader-reflected params). Default: static descriptor.
     fn resolve_descriptor(&self, inst: &NodeInstance, ctx: &ResolveCtx) -> Result<Cow<NodeDescriptor>, Diagnostic> { Ok(Cow::Borrowed(self.descriptor())) }
-    /// Build backend implementation(s) for the resolved types. Called on Control/Worker threads; may allocate.
+    /// Build backend implementation(s) for the resolved types. Called on the Compiler thread or Workers
+    /// (on Control in M0, where Control runs the one synchronous compile); may allocate.
     fn build(&self, req: &BuildRequest) -> Result<BuiltNode, Diagnostic>;
     /// Param migration from older minor/major (pure).
     fn migrate_params(&self, from: (u16, u16), params: &mut BTreeMap<ParamKey, ParamValue>) -> Result<(), Diagnostic> { Ok(()) }
@@ -593,7 +608,7 @@ pub enum BuiltNode {
 }
 ```
 
-User nodes (WGSL, ISF, Shadertoy, WASM) register lazily: the registry looks up `UserNodeCache` by asset hash, and reflection or compilation runs on a Worker. Until a user node is ready, the compiler treats it as `Pending`: the old program stays live (§6.12).
+User nodes (WGSL, ISF, Shadertoy, WASM) register lazily: the registry looks up `UserNodeCache` by sha256 `AssetRef`, and reflection or compilation runs on a Worker. Until a user node is ready, the compiler treats it as `Pending`: the old program stays live (§6.12).
 
 ---
 ## 6. Compiler
@@ -617,11 +632,11 @@ Graph (Document) + Registry + StageView(PixelTable, Selections, Canvases) + Engi
    ├─12 schedule       : Control steps → CPU steps → GPU passes; deterministic topo order
    ├─13 allocate       : liveness → transient slot assignment; pinned/persistent resources
    ├─14 codegen        : WGSL modules / VM bytecode; pipeline creation (Workers, cached)
-   ├─15 state plan     : StateKeys, migrations, fresh state construction
+   ├─15 state plan     : StateKeys (01 §7.6), signatures, migrations; contribution to 01 StatePlan + fresh objects
    └─16 emit           : GraphProgram + Diagnostics
 ```
 
-Phases 1–13 and 15 are pure functions of their inputs (deterministic, and testable without a GPU). Phase 14 is the only phase that touches the device. It runs on Workers and is cached.
+Phases 1–13 and 15 are pure functions of their inputs (deterministic, and testable without a GPU), apart from the construction of fresh state objects at the end of phase 15. Phase 14 is the only phase that touches the device. The whole pipeline runs inside the Compiler thread's job (01 §7.1). The Compiler fans out per-graph work and phase 14 (codegen, shader and pipeline compiles) to Workers and gathers the results, and phase 14 is cached. In M0 there is no Compiler thread: Control runs one synchronous full compile at load, with fusion off and CPU VM bytecode only (§21).
 
 ### 6.2 Resolve and validate
 
@@ -724,7 +739,7 @@ Feedback semantics:
 
 ### 6.8 Dead-code elimination
 
-Roots are: `GraphOutput` nodes, *active* preview taps (§8.9), and side-effect sinks (`TriggerOut`, `ClipSignalOut`, `FeedbackWrite` whose `FeedbackRead` is live). Nodes not reachable backwards from the roots are dropped from the schedule. They are *still type-checked* so the UI shows errors, but they cost nothing at runtime. A node with `on_error`-relevant state that is temporarily disconnected keeps its state in the `StateStore` for `STATE_GRACE = 60 s` (§8.5), so reconnecting during a show does not reset it.
+Roots are: `GraphOutput` nodes, *active* preview taps (§8.9), and side-effect sinks (`TriggerOut`, `ClipSignalOut`, `FeedbackWrite` whose `FeedbackRead` is live). Nodes not reachable backwards from the roots are dropped from the schedule. They are *still type-checked* so the UI shows errors, but they cost nothing at runtime. When a stateful node is temporarily disconnected, its state keys drop out of the `StatePlan`. The objects are retired to the Graveyard's state grace pool and kept for `STATE_GRACE = 60 s` (01 §7.6, §8.5 here), so reconnecting during a show re-injects them and does not reset the effect. Render never keeps orphans.
 
 ### 6.9 Backend selection
 
@@ -851,7 +866,7 @@ for iv in intervals:
     slot = free[iv.desc].pop() or new VSlot(iv.desc)
     assign iv → slot; active.push(slot with last = iv.last)
 ```
-* **Virtual slots → arena.** A `GraphProgram` lists its `TransientRequirements` (a count per `ResourceDesc`). The show-level `TransientArena` (owned by `lux-render`, sized by `01` at `CompiledShow` assembly) holds `max` over all graphs that are evaluated *sequentially* (all graphs, because the RT thread evaluates graph instances one after another). Exported slots are separate: one per evaluated instance (`05` tells us the maximum concurrent clip instances, including transitions).
+* **Virtual slots → arena.** A `GraphProgram` lists its `TransientRequirements` (a count per `ResourceDesc`). The show-level `TransientArena` (owned by `lux-render`, sized by the Compiler when it assembles the `CompiledShow`, 01 §7.4) holds `max` over all graphs that are evaluated *sequentially* (all graphs, because the RT thread evaluates graph instances one after another). Exported slots are separate: one per evaluated instance (`05` tells us the maximum concurrent clip instances, including transitions).
 * **Textures.** Pooling is keyed by exact `(w,h,fmt,mips)`. Sizes from `TexSize::Canvas` are resolved at compile time from `03` canvases. Changing a canvas resolution is a structural change.
 * **Memory budget.** If `arena + persistent` exceeds `EngineCaps.mem_budget`, compilation fails for the *new* program only (`E0601 memory budget`). The old program keeps running.
 * **Invariant A1:** two values assigned the same slot have disjoint `[first,last]` intervals. This is property-tested (§20.3).
@@ -859,7 +874,7 @@ for iv in intervals:
 ### 6.14 Codegen and pipeline creation
 
 * WGSL text is generated per kernel (§7.4). Its key is `blake3(wgsl_text ‖ bind_layout ‖ caps)`, looked up in a `PipelineCache` (an in-memory LRU plus an on-disk wgpu `PipelineCache` where the backend supports it — VERIFY: wgpu `PipelineCache` availability is backend-dependent, Vulkan only at time of writing).
-* Pipelines are created on Worker threads. `wgpu::Device` is `Send + Sync`, and `create_compute_pipeline` blocks only the calling Worker. Validation errors are captured with `device.push_error_scope(ErrorFilter::Validation)` / `pop_error_scope()` around creation, and surfaced as `E0701 shader compile error` mapped back to node IDs through a WGSL source map (kernel line ranges → node ID).
+* Pipelines are created on Worker threads, fanned out by the Compiler job. `wgpu::Device` is `Send + Sync`, and `create_compute_pipeline` blocks only the calling Worker. Validation errors are captured with `device.push_error_scope(ErrorFilter::Validation)` / `pop_error_scope()` around creation, and surfaced as `E0701 shader compile error` mapped back to node IDs through a WGSL source map (kernel line ranges → node ID).
 * CPU VM bytecode is generated synchronously (fast, a few µs per kernel).
 
 ### 6.15 Incremental compilation
@@ -877,15 +892,20 @@ A structural edit to a single node typically recompiles one kernel (≈ 1–30 m
 
 ### 6.16 Compile coalescing and swap policy
 
+Normative per ERRATA E5 and SC-2: there is one serial Compiler thread doing latest-wins whole-show compiles (01 §7.1, §7.5). Per-graph generation coalescing runs **inside** the Compiler thread's job. Only the Compiler assembles the `CompiledShow`; Control only publishes it.
+
 ```
 Control thread:
-  on Structural edit to graph instance G: dirty[G] = generation++ ; request compile(G, generation)
-Worker:
-  compile(G, gen): if gen < latest_requested[G]: abandon (stale)   // coalesces slider drags on structural params
-                   build program P; send (G, gen, P) to Control
+  on apply: DirtySet (GRAPH(g) for structural edits) → CompileJob { doc snapshot, dirty, prev, prev_plan } to the Compiler
+            (latest-wins: newer dirt accumulates while a job runs; intermediate snapshots are never compiled)
+Compiler thread (one job at a time):
+  for each dirty graph instance G: gen[G] = latest generation in this snapshot   // coalesces slider drags on structural params
+  fan out per-graph phases (§6.1) and phase 14 codegen / shader / pipeline compiles to Workers; gather results
+  if newer dirt for G has already arrived (pending gen > gen[G]), G's Worker jobs may be abandoned early; G keeps its
+    previous program in this outcome and is compiled in the next job. Superseded results are dropped on the Compiler.
+  reuse unchanged GraphPrograms from prev by Arc; assemble CompiledShow + StatePlan + new_states → CompileOutcome
 Control thread:
-  on result: if gen == latest_requested[G]: install P into next CompiledShow; publish via ArcSwap
-             else drop P (on Control thread)
+  publish only: ArcSwap::store(show); swap_ring.push(ShowSwap); retire the previous show after the epoch ack (01 §7.6)
 ```
 * While a compile is pending, the old program keeps rendering, and the UI shows a "compiling" badge (patch event `GraphCompileState::Pending`).
 * On compile **failure**, the old program keeps running and diagnostics are published. If there is no previous program (a new clip), the instance renders Black and is marked `Failed`.
@@ -951,7 +971,7 @@ pub enum PixelAttr {
 }
 ```
 
-Topology attributes come from `03`'s `PixelTable` extended columns (`TopoColumns`). They are uploaded once per PixelTable version as storage buffers and shared by all programs. A Pixel IR function that reads an attribute the domain cannot provide (e.g. `StrandIndex` in the Texels domain) fails with `E0204`.
+Topology attributes come from `03`'s `TopoColumns`, which is 03's view over `PixelTable.topo` plus the active `BufferColumns` set (03 §8–§9; there is no separate `TopoColumns` table). Topology columns are uploaded once per `TopologyVersion`, and positions, normals and UVs once per `GeometryVersion` (a geometry-only change is a uniform/buffer update, never a recompile). Both are storage buffers shared by all programs. A Pixel IR function that reads an attribute the domain cannot provide (e.g. `StrandIndex` in the Texels domain) fails with `E0204`.
 
 ### 7.2 IR
 
@@ -992,7 +1012,7 @@ pub enum TopoNeighbor { StrandPrev(u8), StrandNext(u8), GridOffset(i8, i8), Spat
 ```
 * Strand prev/next are computed arithmetically within a strand range (with clamp, wrap or zero at ends, per filter param).
 * Grid offsets use a per-prop `grid → pixel index` map (`-1` for holes).
-* `SpatialKnn` uses a precomputed k-nearest-neighbour table (k ≤ 8, built by `03` or lazily by us on a Worker on the first request, keyed by PixelTable version).
+* `SpatialKnn` uses a precomputed k-nearest-neighbour table (k ≤ 8, built by `03` or lazily by us on a Worker on the first request, keyed by `GeometryVersion`; not in M0).
 
 Neighbour loads force materialization of the producer (fusion rule M5).
 
@@ -1049,7 +1069,7 @@ pub struct VmInsn { op: VmOpcode, dst: u16, a: u16, b: u16, c: u16, imm: u32 }
 ```
 
 * **SoA lanes.** Registers are `wide::f32x8` (vec3 values take 3 registers). The VM processes **chunks of 8 domain pixels** and loops over the program for each chunk. To amortize dispatch overhead, it processes *blocks* of 256 pixels per instruction (32 chunks in an inner loop), so `match op` costs roughly once per 256 pixels per instruction.
-* **Register file.** `n_regs × 32 chunks × 8 lanes × 4 B` per worker, preallocated per rayon worker thread at program install (on the Control thread) and stored in the `GraphRuntime`.
+* **Register file.** `n_regs × 32 chunks × 8 lanes × 4 B` per worker, preallocated per rayon worker thread by the Compiler (Control in M0) when it builds the program, moved to Render through `ShowSwap`, and stored in the `GraphRuntime`.
 * **Parallelism.** Blocks are distributed via rayon on the dedicated render pool (spine §4). On a Pi 5 (4 cores), use 3 workers plus the RT thread.
 * **Transcendentals.** Polynomial approximations (sin/cos/exp/log with ≤ 2 ulp in [−π, π] after range reduction) are shared with the WGSL prelude. GPU builtins are not bit-identical to these, so parity tests use tolerances.
 * **Noise.** One reference implementation (simplex/perlin/worley with a fixed permutation-free hash, e.g. PCG-hash based) is written twice, in WGSL and Rust. Golden tests pin outputs.
@@ -1068,7 +1088,7 @@ pub struct VmInsn { op: VmOpcode, dst: u16, a: u16, b: u16, c: u16, imm: u32 }
 ### 8.1 Program and runtime split
 
 ```rust
-/// Immutable, produced on Control/Workers, shared via Arc inside CompiledShow. No interior mutability.
+/// Immutable, produced by the Compiler (with Workers), shared via Arc inside CompiledShow. No interior mutability.
 pub struct GraphProgram {
     pub instance: GraphInstanceId,
     pub generation: u64,
@@ -1090,9 +1110,9 @@ pub struct GraphProgram {
 pub struct GraphRuntime {
     program: Arc<GraphProgram>,
     param_block: AlignedBuf<f32>,             // composed values (§3.7)
-    mod_block: AlignedBuf<f32>,               // written by 05 modulation step
+    mod_block: AlignedBuf<f32>,               // ModBlock: offsets written by 05 through ModSink (tick step 3); owned by 02
     derived: AlignedBuf<f32>,                 // kernel control parts' derived uniforms
-    node_impls: Box<[NodeImplBox]>,           // CPU/GPU/Control impl objects (moved in at install)
+    node_impls: Box<[NodeImplBox]>,           // CPU/GPU/Control impl objects (built by the Compiler, moved in through ShowSwap)
     faults: Box<[FaultState]>,                // per NodeSlot
     readbacks: Box<[ReadbackRing]>,
     vm_scratch: Box<[VmScratch]>,             // per worker (CPU backend)
@@ -1106,11 +1126,11 @@ pub struct GraphRuntime {
 pub struct ParamLayout {
     pub n_slots: u32,
     pub slots: Box<[ParamSlotInfo]>,          // per slot: node, key, kind, range, offset, len, wired_from: Option<ControlValueId>
-    pub defaults: ArcSwap<Box<[f32]>>,        // updated by Value-dirty doc edits without recompile
-    pub by_path: HashMap<ParamPathHash, ParamSlotId>, // used by Control/05 only, never by RT
-    pub live_binding: LiveBindingId,          // index into LiveParamTable (05/01) for this instance
+    pub slot_ids: Box<[SlotId]>,              // per ParamSlotId: the 01 SlotId in RtState.slots, allocated by the Compiler from ParamTable
+    pub by_path: HashMap<ParamPathHash, ParamSlotId>, // used by Compiler/Control/05 only, never by RT
 }
 ```
+Per ERRATA E5/E6 there is no `defaults` array, `ParamDefaultsUpdate`, `LiveParamTable` or `LiveBindingId`: document values live in `SlotState.doc_value` (written by `ControlEvent::SetDocValue`) and live values in the other `SlotState` layers (01 §5.3).
 
 ### 8.2 Per-frame evaluation (RT thread)
 
@@ -1127,7 +1147,7 @@ fn eval_instance(rt: &mut GraphRuntime, fx: &FrameCtx, enc: Option<&mut wgpu::Co
         guard(rt, step.node, || rt.node_impls[step.node].control().eval(&ControlCtx{fx, params:&rt.param_block, …}))
 
     // (3) compose params
-    compose(&mut rt.param_block, &p.params.defaults.load(), fx.live_params(p.params.live_binding), &rt.mod_block, wired values)
+    compose(&mut rt.param_block, fx.slots /* 01 RtState.slots, .smoothed */, &p.params.slot_ids, wired values, &rt.mod_block)  // §3.7
     for k in kernel nodes with control part: guard(rt, k, || k.prepare(&PrepareCtx{fx, params, derived:&mut rt.derived}))
     if gpu: queue.write_buffer(uniform_buf(p), 0, bytes(param_block ‖ derived ‖ frame_uniforms))
 
@@ -1160,11 +1180,11 @@ pub struct TimeInfo {
     pub dt: f32,              // seconds since previous tick, clamped to [0, 0.1] for state integration
     pub raw_dt: f32,          // unclamped (for diagnostics)
     pub frame: u64,
-    pub beat: f64,            // transport beat position (05)
+    pub beat: f64,            // transport beat position, from 06's TransportSnapshot (single transport owner, ERRATA E1)
     pub bpm: f32,
     pub beat_phase: f32,      // fract(beat)
     pub bar_phase: f32,
-    pub clip_t: f64,          // seconds since this clip instance launched (or arrangement-relative)
+    pub clip_t: f64,          // seconds since this clip instance launched (or arrangement-relative content time; 05/06 players)
     pub clip_beat: f64,
     pub clip_progress: Option<f32>, // 0..1 for finite-length clips
     pub playing: bool,        // transport running
@@ -1174,8 +1194,8 @@ pub struct TimeInfo {
 pub struct FrameCtx<'a> {
     pub time: TimeInfo,
     pub audio: &'a AudioFeatures,                 // from 05/lux-io (lock-free snapshot)
-    pub stage: &'a StageRt,                       // PixelTable GPU/CPU views, topo columns, version
-    pub live: &'a LiveParamTable,                 // ControlState live values (05/01)
+    pub stage: &'a StageRt,                       // from CompiledShow.stage (03 CompiledStage): PixelTable GPU/CPU views, TopoColumns, TopologyVersion/GeometryVersion
+    pub slots: &'a [SlotState],                   // 01 RtState.slots: the single live-parameter store (ERRATA E6)
     pub triggers_in: &'a ExternalTriggers,        // triggers routed into graph Trigger params this frame
     pub pool: &'a rayon::ThreadPool,              // dedicated render pool
     pub gpu: Option<&'a GpuFrame>,                // device, queue, shared bind groups, uniform ring
@@ -1199,7 +1219,7 @@ pub trait KernelNode: Send + 'static {
 
 /// Explicit GPU node (texture ops, particles, ISF passes).
 pub trait GpuNodeFactory: Send + Sync {
-    /// Control/Worker thread: create pipelines, bind group layouts, persistent resource descs. May allocate.
+    /// Compiler/Worker thread: create pipelines, bind group layouts, persistent resource descs. May allocate.
     fn create(&self, cx: &GpuCreateCtx) -> Result<Box<dyn GpuNode>, Diagnostic>;
     fn resources(&self) -> SmallVec<[ResourceRequest; 4]>;
 }
@@ -1227,7 +1247,8 @@ pub trait ControlNode: Send + 'static {
     fn on_event(&mut self, ev: &NodeEvent, state: &mut dyn NodeState) {}
 }
 
-pub enum NodeEvent { Launch, Retrigger, Stop, Discontinuity, PixelTableChanged, Rebind(RebindPayloadId) }
+/// Clip lifecycle variants are named ClipLaunch/ClipRetrigger/ClipStop (ERRATA E10); `ClipEvent` is 05's control payload, not a NodeEvent.
+pub enum NodeEvent { ClipLaunch, ClipRetrigger, ClipStop, Discontinuity, PixelTableChanged, Rebind(RebindPayloadId) }
 
 #[derive(Debug, Clone, Copy)]
 pub enum NodeError {
@@ -1250,46 +1271,66 @@ pub enum NodeError {
 
 ### 8.5 State: keys, store, migration
 
+Normative per ERRATA E2, E14 and E21. **01 §7.6 owns the transport and ownership of node state**: the `ShowSwap` ring, fresh objects built by the Compiler, the Graveyard (and its state grace pool) and the epoch ack. This section only says how 02 plugs into that protocol: which keys a graph declares, what a signature means, how fresh objects are built and how `migrate_into` and the per-pixel remap run. There is no second install path. In particular there is no `InstallPackage` published inside the immutable, Arc-shared `CompiledShow`, no Render-side `HashMap`, and Render never retains orphans.
+
 ```rust
-#[derive(Hash, Eq, PartialEq, Clone, Copy)]
-pub struct StateKey { pub instance: GraphInstanceId, pub node: NodeId /* derived for subgraphs/converters */, pub slot: u32 /* hash of slot name */ }
+/// 01's StateKey (01 §7.6), restated for reference. 02 fills the fields:
+pub struct StateKey {
+    pub instance: GraphInstanceId, // hash(GraphOwner), §4.2 (01's former `InstanceKey` is this type)
+    pub node: NodeId,              // derived NodeId for subgraph-inner and converter nodes (§3.6, §4.3)
+    pub slot: u16,                 // node-declared state slot index
+    pub signature: u64,            // = StateDesc::fingerprint below
+}
 
 pub struct StateDesc {
-    pub fingerprint: u64,                    // hash(type id, major, state layout version, resolved types)
-    pub cpu: Option<fn() -> Box<dyn NodeState>>,   // fresh-state constructor (called on Control thread)
+    /// Becomes StateKey.signature: hash(type id, major, state layout version, resolved types, capacity, resolution, format).
+    pub fingerprint: u64,
+    pub cpu: Option<fn() -> Box<dyn NodeState>>,   // fresh-state constructor (called by the Compiler; Control in M0)
     pub per_pixel: SmallVec<[PerPixelState; 2]>,   // persistent buffers sized N × elem (GPU or CPU)
     pub per_prop: Option<PerPropState>,      // e.g. meteors per prop: capacity per prop
-    pub migrate: Option<fn(old: &mut dyn NodeState, old_fp: u64) -> Option<Box<dyn NodeState>>>,
+    /// Optional migration when the signature changed. Runs on Render, must not allocate: it writes into the
+    /// fresh object that the Compiler pre-built and shipped in ShowSwap.new_states (01 `StateMigrate`).
+    pub migrate_into: Option<fn(old: &mut dyn NodeState, old_fp: u64, fresh: &mut dyn NodeState)>,
     pub reset_on_launch: bool,
 }
 pub trait NodeState: Any + Send { fn reset(&mut self); fn as_any_mut(&mut self) -> &mut dyn Any; }
-
-/// Owned by the Render thread. Never inside CompiledShow.
-pub struct StateStore {
-    entries: HashMap<StateKey, StateEntry>,  // capacity reserved; inserts happen only during install (see below)
-    graveyard: rtrb::Producer<Graveyard>,    // to Control thread for deallocation
-}
-pub struct StateEntry { fp: u64, cpu: Option<Box<dyn NodeState>>, gpu: SmallVec<[PersistentGpuRes; 2]>, cpu_bufs: SmallVec<[AlignedBuf<f32>; 2]>, last_used_frame: u64 }
 ```
 
-**Install protocol** for a new program `P'` replacing `P` for instance `I`. It runs at a frame boundary on the RT thread and is bounded work with no allocation:
-1. The Control thread builds `InstallPackage { program: Arc<P'>, fresh: Vec<(StateKey, StateEntry)>, plan: StatePlan, store_reserve: usize }`. It pre-constructs fresh state entries for *every* key in `P'` that might be needed: new keys, plus keys whose fingerprint changed and have no migration. It also prebuilds GPU copy commands for per-pixel remaps (below).
-2. The package is published inside the new `CompiledShow`. When the RT thread observes the new show:
-   * For each key in `plan.keep`: the existing entry stays (same fingerprint). Nothing moves.
-   * For each key in `plan.migrate`: call `migrate(old, old_fp)`. The migrate fn must not allocate. If it needs to allocate, it must use the fresh entry supplied in the package (signature: `migrate_into(old, &mut fresh)`).
-   * For each key in `plan.fresh`: take the prebuilt entry from the package (a pointer move).
-   * Replaced or orphaned entries are pushed to the graveyard ring, **except** orphans younger than `STATE_GRACE` (60 s), which are kept so that an undo or reconnect restores them. The Control thread sweeps aged orphans by sending `EvictState(keys)` commands.
-   * The `HashMap` has capacity reserved by the Control thread via `store_reserve`. If the reserve is insufficient, the RT thread defers the install by one frame and requests a resize. The resize is done by swapping in a pre-grown map built on Control (a full-map swap message), never by growing on the RT thread.
-3. **Per-pixel state and PixelTable changes.** If the stage changed (new `PixelTable.version`), `03` provides `PixelRemap { old_to_new: Box<[u32]> /* u32::MAX = gone */ }`, built from `(prop_id, prop_index)` identity. The Control thread prepares new persistent buffers. On the GPU backend, the RT thread encodes one remap compute pass per per-pixel state (`new[i] = old[inv[i]]`, or zero where absent) in the first frame. On the CPU backend, the gather happens on the Control thread *before* publication from a snapshot. The state may be up to one frame stale, which is acceptable. The old buffers then go to the graveyard.
-4. **StateRename.** For `GroupIntoSubgraph`, `ExplodeSubgraph`, `Link`/`Unlink`, the plan contains `(old_key → new_key)` moves, so state follows the node.
+Concrete state objects are 01 `StateObj` variants (`GpuTexture`, `GpuBuffer`, `CpuBuf`, `Wasm`, `Custom(Box<dyn NodeState>)`). 02 defines which variant each `StateDesc` produces.
 
-**Clip lifecycle** (driven by `05`, delivered as `NodeEvent`s):
+**Store.** Render's `StateStore` is the indexed array of 01 §7.6 (`Box<[Option<StateObj>]>`, index = position in the epoch's `StatePlan.keys`), not a `HashMap`. A `GraphProgram` refers to its state by index (an instance's state base, from `CompiledShow.instances`, plus a per-program offset), so lookups on the RT thread are array indexing.
+
+**Compile side (Compiler thread; Control in M0).** Phase 15 (§6.1) produces, for every instance in the new show, its list of `StateKey`s. The Compiler merges them into the show-wide `StatePlan` and compares it with its mirror of the previous epoch's plan:
+* Same key (instance, node, slot, signature): `carry` entry (old index → new index). Nothing is built.
+* Same identity, different signature: a fresh object is pre-built. If the node declares `migrate_into`, a `migrations` entry is added, otherwise the old object is simply retired.
+* New key: fresh object pre-built (GPU resources are created on the Compiler thread; `wgpu::Device` is `Send + Sync`). If the key is in the Graveyard's grace pool, the pooled object is re-injected instead, as a "fresh" entry.
+* Key disappeared: the old object is retired to the Graveyard.
+
+The result travels in 01's `ShowSwap { show, state_plan, new_states, migrations, pixel_remap, … }`, never inside `CompiledShow`. (02's former `InstallPackage { program, fresh, plan, store_reserve }` maps onto `StatePlan` plus `new_states`, and is deleted.)
+
+**Render side** (tick step 0, `apply_swap` in 01 §7.6; bounded and allocation-free):
+1. Carried objects are moved from the old array to their new index. Fresh objects are taken from `new_states` (a pointer move).
+2. `migrations` are queued in a fixed-capacity list. `migrate_into(old, old_fp, &mut fresh)` runs on Render as a one-shot GPU or CPU step at step 4 of the first tick of the epoch (for example, resampling an old feedback texture into a new resolution). The old object is retired after that step.
+3. The old array, with everything not carried, goes to the Graveyard through the retired ring. Drops happen on the Graveyard thread, never on Render (01 S3).
+
+**STATE_GRACE (60 s), off the RT thread.** Orphans (keys that disappeared, for example a deleted or disconnected node) are retired to the Graveyard, which keeps them for `STATE_GRACE = 60 s` in a pool keyed by `StateKey`. When the Compiler's next `StatePlan` references a pooled key (an undo of a deletion, a reconnect, a quick A→B→A edit), the Graveyard moves the object into that compile's `new_states` and it is re-injected through `ShowSwap` as a fresh entry. Expired entries are dropped by the Graveyard. This pool is a Graveyard responsibility defined in 01 §7.6. Render keeps nothing.
+
+**Per-pixel state and stage changes** (ERRATA E14, E21):
+* A `GeometryVersion`-only change (positions, normals) needs no state remap. Positions and UVs are re-uploaded and programs keep running (uniform/buffer update only).
+* A `TopologyVersion` change (pixel count, identity or order) comes with 03's `PixelRemap { old_to_new, new_to_old }`, built from pixel identity `(emitter, wire node)` as defined in 03 §8.5.
+* **CPU backend:** the remap happens **on Render at swap time**. The Compiler pre-allocates fresh destination buffers and ships them in `ShowSwap.new_states`, together with a `PixelRemapJob` (01 §7.6) that names the source and target state indices. Render gathers `new[i] = old[new_to_old[i]]` (zero where there is no old pixel) into the fresh buffers, split across the render pool and bounded by pixel count. The old buffers are then retired to the Graveyard. No other thread ever reads Render-owned buffers (Invariant T2).
+* **GPU backend:** the fresh buffers are likewise pre-built by the Compiler. Render encodes one gather compute pass per per-pixel state (`new[i] = old[new_to_old[i]]`, or zero where absent) in the first frame of the epoch. The old buffers are retired after the submit that reads them.
+
+**StateRename.** For `GroupIntoSubgraph`, `ExplodeSubgraph`, `Link`/`Unlink`, the Compiler emits `carry` entries from the old key to the new key, so state follows the node.
+
+**Clip lifecycle** (driven by `05`'s session player and `06`'s arrangement player, delivered as `NodeEvent`s; ERRATA E10):
 | Event | Effect |
 |---|---|
-| Launch | `reset()` on states with `reset_on_launch`; `clip_t = 0`; phase accumulators reset to the param's `phase_offset` |
-| Retrigger (launch while playing) | Same as Launch, unless the node param `retrigger: Continue` |
-| Stop | Instance no longer evaluated. State kept (for fast relaunch) until clip unload or memory pressure |
-| Discontinuity (seek) | Nodes with time-integrated state (particles, trails, feedback) reset or fast-forward according to `seek_policy` param: `Reset` (default) or `Simulate(max 2 s at 30 Hz)` (Control thread warm-up; M4) |
+| `ClipLaunch` | `reset()` on states with `reset_on_launch`; `clip_t = 0`; phase accumulators reset to the param's `phase_offset` |
+| `ClipRetrigger` (launch while playing) | Same as `ClipLaunch`, unless the node param `retrigger: Continue` |
+| `ClipStop` | Instance no longer evaluated. State kept (for fast relaunch) until clip unload or memory pressure |
+| `Discontinuity` (seek, locate, loop wrap) | Nodes with time-integrated state (particles, trails, feedback) reset or fast-forward according to `seek_policy` param: `Reset` (default) or `Simulate(max 2 s at 30 Hz)` (M4; the warm-up mechanism must respect Invariant T2: no thread other than Render reads Render-owned state) |
+
 
 ### 8.6 Error isolation
 
@@ -1299,7 +1340,7 @@ pub enum FaultState {
     Healthy,
     Faulted { since_frame: u64, count: u16 },            // still retried every frame
     Quarantined { until_frame: u64, backoff_s: u16 },    // not executed; outputs substituted
-    Panicked { awaiting_fresh_state: bool },             // state may be corrupt; needs Control-built fresh state
+    Panicked { awaiting_fresh_state: bool },             // state may be corrupt; needs a Compiler-built fresh object via ShowSwap
 }
 ```
 
@@ -1309,9 +1350,11 @@ Healthy --err--> Faulted{count=1}
 Faulted --err--> Faulted{count+1}; if count >= 3 within 60 frames: --> Quarantined{until = now + backoff(1s)}
 Faulted --ok for 60 frames--> Healthy
 Quarantined --until reached--> Faulted{count=0} (one probe execution); ok → Healthy after 60 frames; err → Quarantined{backoff*2, max 30 s}
-any --panic caught--> Panicked{awaiting_fresh_state=true}; push FaultEvent::Panic; Control replies with fresh state → Faulted{0}
-any --user ResetNode command--> Healthy (with fresh state)
-WASM trap: as panic, but the instance is re-instantiated on Control (§13)
+any --panic caught--> Panicked{awaiting_fresh_state=true}; push FaultEvent::Panic; Control asks the Compiler for a recompile with that
+                      key forced fresh; the fresh object arrives through ShowSwap (old one retired to the Graveyard) → Faulted{0}
+any --user ResetNode command--> Healthy (with fresh state, same ShowSwap path)
+WASM trap: as panic, but the fresh object is a re-instantiated WASM Store, built by the Compiler on a Worker (§13)
+M0: no fresh-state recovery. A panicking node stays on its Black substitution for the rest of the epoch (01 §8.1)
 ```
 
 **Output substitution** on a faulted or quarantined node:
@@ -1327,28 +1370,29 @@ Defaults: generators and media → `LastGood` for media (hold the last video fra
 
 **Panics.** The engine is built with `panic = "unwind"`. Every RT-thread call into node code is wrapped in `std::panic::catch_unwind(AssertUnwindSafe(..))`. The panic hook used on the RT thread is a non-allocating hook that writes `(node slot, frame)` into a preallocated buffer. The default hook allocates for the message, which is acceptable as an exceptional path but is flagged in metrics.
 
-**Fault reporting.** The RT thread pushes `FaultEvent { instance, node, kind: NodeError, frame }` into an SPSC ring (capacity 256) to Control. If the ring is full, `dropped_faults` is incremented. Control converts events into `Diagnostic`s and client patches, rate-limited per node at 2 Hz.
+**Fault reporting.** The RT thread pushes `FaultEvent { instance, node, kind: NodeError, frame }` (surfaced by 01 as `RtEvent::NodeFault`) into the Render→Control event ring (capacity 256). If the ring is full, `dropped_faults` is incremented. Control converts events into `Diagnostic`s and client patches, rate-limited per node at 2 Hz.
 
 ### 8.7 Real-time constraints summary
 
 | Activity | Thread | Allocation | Blocking |
 |---|---|---|---|
-| Compile phases 1–13, 15 | Control / Workers | yes | yes |
-| Pipeline creation, WGSL/ISF/WASM compile | Workers | yes | yes |
-| State fresh-construction, remap prep | Control | yes | yes |
-| Install (state moves) | RT, at frame boundary | **no** | **no** |
+| Compile phases 1–13, 15; `CompiledShow` assembly | Compiler (Control in M0, synchronous at load) / Workers | yes | yes |
+| Pipeline creation, WGSL/ISF/WASM compile | Workers (fanned out by the Compiler) | yes | yes |
+| Fresh state objects, remap destination buffers | Compiler (Control in M0) | yes | yes |
+| Publication (`ArcSwap::store`, `swap_ring.push`) | Control | yes | no |
+| Install (`apply_swap`: state moves, CPU per-pixel remap gather) | RT + render pool, tick step 0 | **no** | **no** |
 | `eval_instance` | RT | **no** (CPU backend: strictly; GPU backend: no Rust-side allocation in our code, see §23.6) | **no** |
 | VM blocks | RT + render rayon pool | no | no (pool is dedicated; no `install` from other pools) |
 | Readback map polling | RT (`device.poll(Maintain::Poll)`, non-blocking) | no | no |
 | Media decode, text raster, font load | Workers | yes | yes |
-| Deallocation of old programs/state | Control (graveyard) | yes | yes |
+| Deallocation of old programs/state; state grace pool | Graveyard thread (01 §7.6) | yes | yes |
 | Timing/metrics publication | RT → ring → Control | no | no |
 
 Per-node time budget: `node_budget = frame_budget × 0.5` by default. Exceeding it for 30 consecutive frames emits `W0901`. Only WASM nodes are forcibly limited (fuel); built-in and GPU nodes are not interrupted.
 
 ### 8.8 Bypass at runtime
 
-Live bypass is a `ControlState` bool per node (`/…/nodes/{id}/bypass`). It does not recompile:
+Live bypass is a Bool live slot per node in 01's `RtState.slots` (`/…/nodes/{id}/bypass`). It does not recompile:
 * Explicit CPU/GPU nodes: the step is skipped and a `Bypass` copy runs instead (the same mechanism as fault substitution).
 * Kernel nodes: the compiler emits `select(bypass_uniform, input, node_result)` at the node's output inside the fused kernel. The cost is a uniform branch, which is coherent across the dispatch.
 * Nodes without a `bypass_route`: bypass outputs Black/default.
@@ -1360,7 +1404,7 @@ The UI (`07`) can request a preview of any output port: `SetPreviewTaps { instan
 * `PreviewKind::Frame` exports the pixel buffer.
 * `PreviewKind::Scalar` reports a control value history.
 
-Adding or removing taps is a *structural* change, but a cheap one: taps are materialization roots (§6.8), so they can split a fused kernel. To avoid churning shader compiles while the user hovers around, taps are **debounced by 150 ms**. Up to 8 active taps are allowed per instance. Tap data streams to the UI through `01`'s preview channel: readback ring → API thread, at ≤ 15 Hz.
+Adding or removing taps is a *structural* change, but a cheap one: taps are materialization roots (§6.8), so they can split a fused kernel. To avoid churning shader compiles while the user hovers around, taps are **debounced by 150 ms**. Up to 8 active taps are allowed per instance. Tap data streams to the UI through `01`'s `PreviewChannel` (readback ring → Preview thread, SC-2 → API), at ≤ 15 Hz. Not in M0 (no Preview or API threads).
 
 ---
 
@@ -1634,7 +1678,7 @@ Guest exports:
 |---|---|---|
 | `lux_abi_version` | `() -> i32` (must return 1) | load |
 | `lux_describe` | `() -> i64` (packed `ptr<<32 \| len`) → UTF-8 JSON `NodeDescriptor` subset (ports, params) | load (Worker) |
-| `lux_init` | `(cfg_ptr: i32, cfg_len: i32) -> i32` (0 = ok) | instantiate (Control/Worker); guest may allocate here |
+| `lux_init` | `(cfg_ptr: i32, cfg_len: i32) -> i32` (0 = ok) | instantiate (Worker, fanned out by the Compiler); guest may allocate here |
 | `lux_io_layout` | `() -> i32` → ptr to `IoLayout` struct in guest memory | after init |
 | `lux_process` | `() -> i32` (0 = ok, else error code) | every frame (RT) |
 | `lux_event` | `(kind: i32) -> ()` | launch/stop/discontinuity |
@@ -1660,7 +1704,7 @@ struct LuxFrameCtx { double show_t, clip_t, beat; float dt, bpm, beat_phase; uin
 4. Call `lux_process` through a pre-resolved `TypedFunc<(), i32>`.
 5. Read outputs back into arena buffers. Validate `len ≤ cap` and sanitize floats (NaN → 0).
 
-**Static data at init.** Geometry (positions and topology for the node's domain) is written once at `lux_init` through the cfg blob, so per-frame copies are only inputs and outputs. The guest gets `n_pixels` and domain order. If the PixelTable changes, the instance is re-initialized on a Worker and swapped in.
+**Static data at init.** Geometry (positions and topology for the node's domain) is written once at `lux_init` through the cfg blob, so per-frame copies are only inputs and outputs. The guest gets `n_pixels` and domain order. If the PixelTable's `TopologyVersion` changes (or its `GeometryVersion`, when the node reads positions), the instance is re-initialized on a Worker and swapped in through `ShowSwap`.
 
 ### 13.3 Limits
 
@@ -1673,7 +1717,7 @@ struct LuxFrameCtx { double show_t, clip_t, beat; float dt, bpm, beat_phase; uin
 | Fuel per `lux_init` | 10× process budget | — | as above (runs on Worker) |
 | Log output | 16 messages/s, 256 B each | — | host function rate limiter |
 
-On trap: `NodeError::Trap(code)` → fault state machine (§8.6). After a trap, the `Store` may hold inconsistent guest state, so the node goes to `Panicked`. The Control thread instantiates a fresh `Store`, re-runs `lux_init`, and installs it.
+On trap: `NodeError::Trap(code)` → fault state machine (§8.6). After a trap, the `Store` may hold inconsistent guest state, so the node goes to `Panicked`. The Compiler builds a fresh `Store` on a Worker, re-runs `lux_init`, and installs it as a fresh state object through `ShowSwap` (§8.5); the trapped `Store` is retired to the Graveyard.
 
 VERIFY: confirm that `TypedFunc::call` on a pre-instantiated store performs no host heap allocation in steady state (wasmtime may allocate on trap paths only). Measure with the counting allocator in CI (§20.4).
 
@@ -1751,7 +1795,7 @@ pub enum MediaStatus { Ok, Eof, Stalled, Lost(&'static str) }
 | `gen.chase` | PixelSignal·Color | width, gap, softness, direction (fwd/rev/ping-pong/center-out/out-center), colors (palette), count | K | N | M0 |
 | `gen.sparkle` | Field·Color | density (per second per pixel), decay (s), color/palette, peak | K | P (per-pixel energy, `StateLoad/Store` inline) | M0 |
 | `gen.noise` | Field·Color | type (simplex/perlin/value/worley), scale, octaves (structural), lacunarity, gain, speed (time axis), gradient | K | N | M0 (CPU), M1 (GPU) |
-| `gen.plasma` | Field·Color | scale, complexity (1–4 terms, structural), speed, palette | K | N | M0 |
+| `gen.plasma` | Field·Color | scale, complexity (1–4 terms, structural), speed, palette | K | N | M1 |
 | `gen.fire` | Texture (canvas) or PixelSignal (per-strand, "upward along strand") | cooling, sparking, height, palette (fire default), wind | G/C (heat diffusion on a grid, Texels domain or per-strand array) | P/T | M1 |
 | `gen.bars` | Field·Color | count, direction (axis or angle), width, softness, palette, motion (scroll/bounce/compress) | K | N | M1 |
 | `gen.strobe_gen` | Field·Color | rate (beats), duty, color | K | N | M1 |
@@ -1763,8 +1807,9 @@ pub enum MediaStatus { Ok, Eof, Stalled, Lost(&'static str) }
 | `gen.particles` | Frame (+ optional Texture) | emitter (point/line/sphere/selection surface), rate, burst (Trigger), lifetime, velocity + spread, gravity, drag, turbulence (curl noise), size (m), color over life (gradient), max particles (structural; capacity) | G (compute sim + binned splat) / C (≤ 20k particles) | P (particle buffers) | M2 |
 | `gen.test_pattern` | Frame | pattern: walk (one pixel at a time, index readout), strand-ID colours, prop-ID colours, RGBW channel check, colour bars, gradient ramp (gamma check), all-on level | K / C | N | M0 |
 | `gen.color_wash` | Field·Color | palette, cycle time, mode (smooth/step), shimmer | K | N | M1 |
+| `media.seq` (`lux.media.seq@1`) | Frame | FSEQ asset, channel map (`SeqChannelMap`), sync to content time | C (implemented by 06 in `lux-seq` as `SeqPlayerNode`, registered through the node SDK; SC-06-7) | — | M3 (SC-06-10) |
 
-**Particles splat algorithm.** Pixel positions are binned into a uniform 3D grid at install time (Control thread; cell = 2× max particle size). Each frame, a compute pass bins live particles into cells (counting sort with atomics). A second pass, per pixel, iterates the 27 neighbouring cells and accumulates `color × kernel(d/size)`. Complexity: `O(N + P + N·k̄)`, where k̄ is the mean number of particles near a pixel, capped at 64 per pixel. The CPU fallback is identical, with rayon over pixel blocks.
+**Particles splat algorithm.** Pixel positions are binned into a uniform 3D grid at compile time (Compiler thread, rebuilt on `GeometryVersion` change; cell = 2× max particle size). Each frame, a compute pass bins live particles into cells (counting sort with atomics). A second pass, per pixel, iterates the 27 neighbouring cells and accumulates `color × kernel(d/size)`. Complexity: `O(N + P + N·k̄)`, where k̄ is the mean number of particles near a pixel, capped at 64 per pixel. The CPU fallback is identical, with rayon over pixel blocks.
 
 ### 15.2 Spatial fields (output `Field`)
 
@@ -1835,7 +1880,7 @@ These run in topology coordinates (`StrandU`, `GridXY`, `PropIndex`, `PolarProp`
 | ID | Types (resolved T) | Key params | Impl by T | State | M |
 |---|---|---|---|---|---|
 | `fx.brightness` | Pointwise | amount (pixel_varying), gamma-like curve (creative) | K | — | M0 |
-| `fx.hue_shift` | Pointwise | amount (turns), mode (HSV / OKLCh) | K | — | M0 |
+| `fx.hue_shift` | Pointwise | amount (turns), mode (HSV / OKLCh) | K | — | M1 |
 | `fx.saturation` | Pointwise | amount | K | — | M1 |
 | `fx.contrast` / `fx.levels` | Pointwise | contrast, pivot / in-black, in-white, gamma, out range | K | — | M1 |
 | `fx.invert` | Pointwise | amount | K | — | M1 |
@@ -1858,7 +1903,7 @@ These run in topology coordinates (`StrandU`, `GridXY`, `PropIndex`, `PolarProp`
 | `fx.chroma_split` | Texture / Field | offset, angle | G / K | — | M2 |
 | `fx.noise_grain` | Pointwise | amount, size, animated | K | — | M2 |
 | `fx.vignette` | Field / Texture | radius, softness, center | K / G | — | M1 |
-| `fx.fade` | Pointwise | to (black/white/color), amount | K | — | M0 |
+| `fx.fade` | Pointwise | to (black/white/color), amount | K | — | M1 |
 | `fx.shift_strand` | Frame / PixelSignal | offset pixels (float, interpolated), wrap | PixelSignal: K (`WithCtx` topo); Frame: K neighbour load (barrier) | — | M1 |
 | `fx.time_offset` | Field / PixelSignal (upstream time-varying) | offset (s/beats), per-prop stagger | K (`WithCtx` time phase) | — | M2 |
 | `fx.lut3d` | Pointwise | asset (.cube), amount | K (3D texture sample) | — | M3 |
@@ -1868,7 +1913,7 @@ These run in topology coordinates (`StrandU`, `GridXY`, `PropIndex`, `PolarProp`
 
 | ID | Inputs → Output | Key params | Impl | M |
 |---|---|---|---|---|
-| `comp.blend` | a: T, b: T → T (T ∈ Pointwise or Texture) | mode (BlendMode, shared with mixer), opacity (pixel_varying) | K (Pointwise) / G (Texture) | M0 (normal, add, multiply, screen, max) |
+| `comp.blend` | a: T, b: T → T (T ∈ Pointwise or Texture) | mode (BlendMode, shared with mixer), opacity (pixel_varying) | K (Pointwise) / G (Texture) | M0 (Normal, Add, Multiply, Screen, Max via `lux-render::blend`) |
 | `comp.layer_stack` | variadic n ≥ 2 → T | per-layer mode + opacity + enable (dynamic params) | K / G | M1 |
 | `comp.crossfade` | a, b, mix → T | curve (linear / equal-power / cut) | K / G | M1 |
 | `comp.switch` | variadic n, index (Int) → T | crossfade time on change | K (select per uniform) / G | M1 |
@@ -1876,7 +1921,7 @@ These run in topology coordinates (`StrandU`, `GridXY`, `PropIndex`, `PolarProp`
 | `comp.selection_mask` | in, selection → same | invert, feather (m, spatial distance to selection boundary; distance precomputed per pixel at compile) | K | M0 |
 | `comp.route` | variadic (input_i, selection_i) → Frame | first-match / blend overlaps | K | M1 |
 | `comp.alpha` | in → same | op: set α / luma→α / premultiply / unpremultiply / α threshold | K | M1 |
-| `comp.over` | fg, bg → same | Porter-Duff over (premultiplied) | K | M0 |
+| `comp.over` | fg, bg → same | Porter-Duff over (premultiplied) | K | M1 |
 | `comp.key` | Texture → Texture | luma/chroma key, tolerance, softness | G | M3 |
 | `comp.transition` | a, b, progress → T | wipe (direction, softness), dissolve (noise), iris, push; also hosts ISF transitions | K / G | M2 |
 | `sel.by_tag` / `sel.by_group` / `sel.by_region` (box/sphere) / `sel.query` | → Selection | tag expr, region, query string (03 query language) | compile-time (folded) | M0 (tag), M1 |
@@ -1909,8 +1954,8 @@ All modes operate in linear light on premultiplied values. Formulas that are def
 | `ctl.lfo` | (reset: Trigger) → value: Scalar | shape (sine/tri/saw up/saw down/square/pulse(duty)/S&H random/smooth random/custom curve), rate (Hz/beats), phase, bipolar, min/max, swing | Ctl | N | M0 |
 | `ctl.envelope` | gate/trigger → Scalar | ADSR (s or beats), curve per segment, retrigger mode (restart/legato), velocity sensitivity | Ctl | N | M2 |
 | `ctl.ar_follower` | in: Scalar → Scalar | attack, release | Ctl | N | M2 |
-| `ctl.math` | a, b → out (Lifted) | op: add, sub, mul, div (safe), mod (floored), pow, min, max, atan2, abs, neg, sign, floor, ceil, round, fract, sqrt (safe), exp, log (safe), sin, cos, tan, step, smoothstep | Ctl / K | — | M0 |
-| `ctl.map_range` | in → out (Lifted) | in range, out range, clamp, curve | Ctl / K | — | M0 |
+| `ctl.math` | a, b → out (Lifted) | op: add, sub, mul, div (safe), mod (floored), pow, min, max, atan2, abs, neg, sign, floor, ceil, round, fract, sqrt (safe), exp, log (safe), sin, cos, tan, step, smoothstep | Ctl / K | — | M1 |
+| `ctl.map_range` | in → out (Lifted) | in range, out range, clamp, curve | Ctl / K | — | M1 |
 | `ctl.clamp` / `ctl.mix` / `ctl.curve` | Lifted | curve LUT | Ctl / K | — | M1 |
 | `ctl.expression` | variadic a..h → out (Lifted) | expression text (structural), e.g. `sin(a*tau + t) * b` — compiled to IR (§24 Q7) | Ctl / K | — | M2 |
 | `ctl.compare` | a, b → Bool (Lifted to Field·Scalar 0/1) | op (<, ≤, ==ε, ≥, >, ≠), epsilon | Ctl / K | — | M1 |
@@ -1934,7 +1979,7 @@ All modes operate in linear light on premultiplied values. Formulas that are def
 | `ctl.color_split` | Color → components | space | Ctl / K | — | M1 |
 | `ctl.palette` | index or t → Color | palette (project palette ref), interpolation (step/linear/OKLab) | Ctl / K | — | M1 |
 | `ctl.vec_compose` / `ctl.vec_split` | Scalars ↔ Vec | — | Ctl / K | — | M1 |
-| `ctl.param_in` | → value | external param path binding (read-only view of another parameter, e.g. `/master/brightness`) | Ctl | — | M2 |
+| `ctl.param_in` | → value | external param path binding (read-only view of another parameter, e.g. `/master/intensity`; there is no `/master/brightness`, SC-05-2) | Ctl | — | M2 |
 | `ctl.macro_in` | → value | macro id (`/macros/{id}`) | Ctl | — | M2 |
 | `ctl.average` / `ctl.probe` | Frame/Texture/Field → Color/Scalar (reduction, latency 1 on GPU) | region/pixel index, mode (mean/max/luma) | G+readback / C | — | M2 |
 
@@ -1957,10 +2002,10 @@ All modes operate in linear light on premultiplied values. Formulas that are def
 | ID | Purpose | Impl | M |
 |---|---|---|---|
 | `conv.project` | Texture → Frame via canvas (filter: bilinear / mip by footprint / area) | K (SampleTex with LOD from `UvFootprint`) | M1 |
-| `conv.rasterize` | Field/PixelSignal → Frame (domain = selection ∩ scope) | K | M0 |
+| `conv.rasterize` | Field/PixelSignal → Frame (domain = selection ∩ scope) | K | M0 (the only auto-converter in M0) |
 | `conv.splat` | Frame → Texture (canvas, radius, hole fill via jump-flood) | G / C | M2 |
 | `conv.field_to_tex` | Field → Texture (canvas inverse projection) | K (Texels domain) | M1 |
-| `conv.fill` / `conv.gray` / `conv.vec_to_color` / `conv.pulse` / `conv.edge` / `conv.selection_mask` / `conv.selection_field` | auto-converters (§3.6) | K / Ctl | M0–M1 |
+| `conv.fill` / `conv.gray` / `conv.vec_to_color` / `conv.pulse` / `conv.edge` / `conv.selection_mask` / `conv.selection_field` | auto-converters (§3.6) | K / Ctl | M1 |
 | `struct.graph_input` / `struct.graph_output` | interface ports | — | M0 |
 | `struct.subgraph` | subgraph host | expand | M1 |
 | `struct.feedback` | feedback pair (§6.7) | — | M1 |
@@ -1968,7 +2013,7 @@ All modes operate in linear light on premultiplied values. Formulas that are def
 | `struct.trigger_out` / `struct.signal_out` | export Trigger/Scalar to `05` (clip signals: e.g. "clip finished", "drop detected") | Ctl | M2 |
 | `struct.constant_*` | Scalar/Vec/Color/Gradient constants (folded) | — | M0 |
 | `debug.probe_view` | shows a value overlay (UI only, a tap) | tap | M1 |
-| `debug.index_view` | colours pixels by index/strand/prop for mapping checks | K | M0 |
+| `debug.index_view` | colours pixels by index/strand/prop for mapping checks | K | M1 |
 | `debug.nan_highlight` | highlights pixels that were sanitized (debug builds) | K | M2 |
 | `debug.timer` | shows per-node timings on the graph (UI overlay via taps) | — | M1 |
 
@@ -1993,17 +2038,17 @@ pub struct Preset {                  // graph-level (clip param snapshot)
     pub scope: PresetScope,          // Exposed (default) | AllParams | Nodes(Vec<NodeId>)
     pub values: BTreeMap<ParamAddr, ParamValue>,   // ParamAddr = (NodeId path, ParamKey) | Exposed(ExposedKey)
     pub color: Option<[u8; 3]>,      // UI pad colour
-    pub quantize: Option<LaunchQuantize>, // optional: recall quantized to the beat grid (05)
+    pub quantize: Option<Quantize>,  // optional: recall quantized to the beat grid (05 `Quantize`; ERRATA E10 naming)
 }
 
-pub struct MorphState { pub a: PresetId, pub b: PresetId, pub x: f32 }  // ControlState (live)
+pub struct MorphState { pub a: PresetId, pub b: PresetId, pub x: f32 }  // live: x is the morph param's slot in 01 RtState.slots
 ```
 
 ### 16.2 Recall semantics
 | Mode | Who | Effect | Undo |
 |---|---|---|---|
 | **Edit recall** | `RecallPreset { commit: true }` command | Writes values into the document defaults (Value-dirty) | yes |
-| **Live recall** | `05` performance action / MIDI pad / API | Writes values into `LiveParamTable` with optional `morph_time` (s/beats); the document is unchanged | no (it is a performance gesture; "Capture" in `05` commits it) |
+| **Live recall** | `05` performance action / MIDI pad / API | Writes values into the live layer of the params' slots (`SlotState.live_value`/`live_active` in 01 `RtState.slots`) with optional `morph_time` (s/beats); the document is unchanged | no (it is a performance gesture; "Capture" in `05` commits it) |
 | **Morph** | `/…/graph/presets/morph` Scalar 0..1 | Per param `v = interp(a[p], b[p], x)` | no |
 
 Interpolation per `ParamKind`:
@@ -2014,7 +2059,7 @@ Interpolation per `ParamKind`:
 * Rate: in log space if the units match; otherwise switch.
 * Structural params (asset, text, selection) are **excluded** from morphs. They switch at the end of a timed recall, or immediately for a commit recall (which triggers a rebind or recompile; the UI marks presets containing structural params with a ⚠).
 
-Morph and timed recalls are executed by `05`'s modulation step, which writes `LiveParamTable` entries at control rate. The graph runtime just sees live values. **Missing params** (a preset saved before a node was deleted) are ignored and reported once. A preset value outside a param's (possibly narrowed) range is clamped.
+Morph and timed recalls are executed by `05`'s modulation step, which writes `SlotState` fields only (the live layer, ERRATA E6) at control rate. The graph runtime just sees `SlotState.smoothed` (§3.7). **Missing params** (a preset saved before a node was deleted) are ignored and reported once. A preset value outside a param's (possibly narrowed) range is clamped.
 
 ---
 
@@ -2034,7 +2079,7 @@ There are three independent version axes:
 ### 17.3 Library graph content versions
 ```rust
 pub struct LibraryGraph { pub id: LibraryGraphId, pub versions: Vec<LibraryVersion> }
-pub struct LibraryVersion { pub version: GraphVersion /* semver */, pub content_hash: Blake3, pub graph: AssetRef, pub notes: String, pub interface_hash: u64 }
+pub struct LibraryVersion { pub version: GraphVersion /* semver */, pub content_hash: Sha256 /* persisted: sha256 per SC-06-6 / ERRATA E17 */, pub graph: AssetRef, pub notes: String, pub interface_hash: u64 }
 ```
 * `Linked` subgraph instances pin `version` (`FollowPolicy::Pinned`) or follow `LatestMinor`/`Latest`.
 * **Interface compatibility rule:** a minor version may add exposed params (with defaults) and outputs. It may not remove or retype exposed params or inputs; that requires a major version. `interface_hash` detects violations at publish time.
@@ -2056,14 +2101,14 @@ pub struct LibraryVersion { pub version: GraphVersion /* semver */, pub content_
 | F7 | WASM infinite loop / OOM | Fuel/epoch trap or memory limit → Panicked → fresh instance; after 3 traps in 10 s → Quarantined with backoff |
 | F8 | Media file missing / corrupt | `on_lost` policy (Hold/Black/Fallback). Missing asset at load → node error E-diag, outputs Black; does not block project load |
 | F9 | Camera/NDI source disappears | Hold last frame up to `timeout`, then `on_lost`. Reconnects automatically (Worker polls) |
-| F10 | Stage edited live (pixels added/removed) | New PixelTable version → all programs recompile (cheap: kernels take N as a uniform and buffers by binding; pipelines are reused). Per-pixel state remapped by `(prop_id, prop_index)` |
-| F11 | Undo of a node deletion during a show | State kept in grace period (60 s) → restored exactly |
-| F12 | User drags a structural param slider (e.g. octaves) | Compiles coalesced (latest generation wins); old program continues; at most one compile in flight per instance + one queued |
+| F10 | Stage edited live (pixels added/removed) | New `TopologyVersion` → all programs recompile (cheap: kernels take N as a uniform and buffers by binding; pipelines are reused). Per-pixel state is remapped on Render at swap time by pixel identity `(emitter, wire node)` (03 §8.5, §8.5 here). A `GeometryVersion`-only change (props moved) re-uploads positions/UVs with no recompile and no remap |
+| F11 | Undo of a node deletion during a show | State kept in the Graveyard's grace pool (60 s, 01 §7.6) and re-injected through `ShowSwap` → restored exactly |
+| F12 | User drags a structural param slider (e.g. octaves) | Compiles coalesced inside the Compiler job (latest generation wins, §6.16); old program continues; at most one whole-show compile in flight + the newest pending snapshot |
 | F13 | Tempo jump / Link resync / transport seek | `discontinuity` flag; beat-synced phases re-lock instantly (derived from beat position, not integrated); free-running phases continue |
 | F14 | Very long uptime (weeks) | f64 time on CPU, wrapped phases to GPU (§7.6); counters u64; noise time recentring |
 | F15 | Huge dt after a stall (e.g. 2 s debugger pause / system sleep) | `dt` clamped to 0.1 s for integration; `discontinuity` set when raw_dt > 1 s; particle sims don't explode |
 | F16 | Runaway feedback | Values saturate at FRAME_MAX; sanitize prevents NaN; feedback `decay` default < 1 |
-| F17 | Photosensitivity: strobe effects | `fx.strobe` and `gen.strobe_gen` default to a **safe mode**: flash frequency limited to ≤ 3 Hz and large-area luminance changes limited (VERIFY against WCAG 2.3.1 / Harding test guidance). Show-level override in `05`/`07` with an explicit warning; engine-level flash limiter on master is `05`/`04`'s concern |
+| F17 | Photosensitivity: strobe effects | `fx.strobe` and `gen.strobe_gen` default to a **safe mode**: flash frequency limited to ≤ 3 Hz and large-area luminance changes limited (VERIFY against WCAG 2.3.1 / Harding test guidance). Show-level override in `05`/`07` with an explicit warning; the engine-level strobe limiter on the master Frame is `05`'s (SC-05-9, applied at tick step 6 before the colour pipeline); `04` only does per-output brightness and power limiting |
 | F18 | Missing node type (older engine / missing plugin) | `MissingNode` placeholder keeps params & edges intact (round-trips), outputs Black |
 | F19 | Transient arena exhausted by a new graph | Compile of that graph fails E0601; old program stays; UI suggests lowering texture resolutions |
 | F20 | Two clips using the same library graph | Separate instances, separate state; shared pipelines (cache) |
@@ -2151,8 +2196,8 @@ Optimization levers, in order: fusion (fewer passes), skipping alpha planes when
 * **WGSL shader nodes:** a reflection test set covering every param type and directive.
 
 ### 20.7 Integration tests
-* **Headless engine:** load a sample show → render 120 frames via the virtual receiver (`tools/`) → compare decoded output to a golden pixel dump (end to end with `03`/`04`/`05`).
-* **API:** build a graph via commands only (as the MCP agent would) → validate-only compile → diagnostics are as expected → commit → render.
+* **Headless engine:** load a sample show → render 120 frames via the virtual receiver (`tools/lux-recv`, the only receiver; ERRATA E15) → compare decoded output to a golden pixel dump (end to end with `03`/`04`/`05`). In M0 this is the two-track golden frame test (§21).
+* **API (M1+):** build a graph via commands only (as the MCP agent would) → validate-only compile → diagnostics are as expected → commit → render.
 * **Fuzzing:** `cargo-fuzz` targets for the graph JSON loader, the ISF JSON header parser, the WGSL directive parser and the expression parser.
 
 ---
@@ -2161,10 +2206,10 @@ Optimization levers, in order: fusion (fewer passes), skipping alpha planes when
 
 | M | Node-graph deliverables | Exit tests |
 |---|---|---|
-| **M0 First light** | `lux-graph` crate: `PortType` (Frame, Field·Color, PixelSignal·Color, Scalar, Color, Selection; others defined but unused), `Graph`/`NodeInstance`/`Edge` model + JSON (schema 1.0.0), registry with `register_node!`, compiler phases 1–8, 12, 13, 15 (no fusion, no auto-conversion except `Rasterize`, which is required at Frame boundaries), CPU backend only. Pixel IR + **CPU VM** with ops needed by the M0 nodes (arith, sin/cos, fract, hsv2rgb, lut, noise3, hash) — fusion disabled (each kernel node materializes, "fusion off" path). Built-ins: `gen.solid`, `gen.gradient`, `gen.rainbow`, `gen.chase`, `gen.sparkle`, `gen.plasma`, `gen.noise`, `gen.test_pattern`, `topo.chase_strand`, `fx.brightness`, `fx.hue_shift`, `fx.fade`, `comp.blend` (5 modes), `comp.over`, `comp.selection_mask`, `sel.by_tag`, `ctl.lfo`, `ctl.math`, `ctl.map_range`, `ctl.time`, `struct.graph_input/output`, `struct.constant_*`, `debug.index_view`. ParamBlock + live param writes (API sets values). StateStore with keep/fresh (no migration fns yet). Error isolation for CPU nodes (catch_unwind, Black policy). Graphs authored as JSON files (no UI). | Golden tests for all M0 nodes on canonical stage; zero-alloc test; fault-injection (panic/error) test; property test "compiler never panics"; an M0 demo graph streams via headless engine to virtual receiver |
-| **M1 Studio** | wgpu backend; WGSL codegen; **fusion** enabled (GPU and CPU); full type inference with Lifted/Spatial polymorphism; all auto-converters except Splat; `Texture` type + `conv.project` (mip LOD) + `conv.field_to_tex`; subgraphs (Inline + Linked) and exposed params; Feedback pairs; incremental compile + caches + coalescing; preview taps; diagnostics with quick-fixes for the UI; node descriptors exported to TS (`07`); WGSL shader nodes (Field/Pixel/Image flavours) with directive reflection and hot reload; NodePresets and graph Presets (edit recall); catalogue: §15 items marked M1 | GPU/CPU parity suite; fused==unfused property; install swap tests; WGSL reflection tests; edit-storm test |
-| **M2 Live** | Triggers end-to-end; full control catalogue (envelope, sequencer, S&H, counters, beat clock, trigger ops); audio nodes; ModBlock integration with `05` modulation; live recall + morph; clip lifecycle events; live bypass; reductions with async readback; particles; trails/echo/feedback on Frame; `conv.splat`; `ctl.expression`; text node; WASM nodes (ABI v1, fuel/memory limits, Rust guest SDK); per-node timing and W0901 | Trigger/sequence golden tests (frame-exact event timing); WASM limit tests; morph properties; allocation test incl. WASM |
-| **M3 Stage** | ISF importer (multipass, persistent, audio textures); Shadertoy importer; media nodes (image seq, video, camera, NDI/Spout/Syphon in); full xLights-like `topo.*` catalogue; buffer-style override requests to `03`; PixelRemap state migration for stage edits; transitions (incl. ISF transitions) for `05`; 3D LUT; GLSL fallback path decision (§24 Q2) | ISF corpus ≥ 80%; Shadertoy reference set; stage-edit-while-running test (state remap) |
+| **M0 First light** (unified M0 scope, ERRATA-review-1) | `lux-graph` crate and the CPU part of `lux-render`. **Types:** `PortType` subset `Frame`, `Field·Color`, `PixelSignal·Color`, `Scalar`, `Color`, `Selection` (the other types are defined but unused). **Model:** `Graph`/`NodeInstance`/`Edge` + JSON schema `luxgraph/graph@1.0.0`; graphs are hand-written JSON under `content/graphs/*.json`, deserialized directly into the imbl Document by the read-only M0 loader (SchemaTag major check). No `GraphCommand`s, undo, save or migrations. **Registry:** `NodeRegistry` with `register_node!`. **Minimal compiler**, run by the Control thread as one synchronous full (non-incremental) compile at load (no Compiler thread in M0): resolve, validate, infer, rate check, cycle error (E0401; no Feedback nodes), DCE, schedule, linear-scan allocation, keep/fresh state plan. No constant folding (constants run as control steps), no incremental caches, no coalescing. `Rasterize` is the only auto-converter (required at Frame boundaries). **Backend:** CPU only: Pixel IR lowering + **CPU Pixel VM** with the ops needed by the M0 nodes (arith, sin/cos, fract, hsv2rgb, lut, noise3, hash), fusion off (each kernel node materializes); no wgpu, no WGSL. **Params:** `ParamLayout.slot_ids` → `ParamBlock` composed from 01 `RtState.slots` (§3.7; no `ModBlock` writers yet). Live writes come only from the CLI: `lux-engine run --set path=value` → Control → `ControlEvent::SetSlot` (no network API in M0, SC-10). **State:** `StateStore` (indexed array) initial install through `ShowSwap` (01 §7.6); keep/fresh only (no migrate_into, no per-pixel remap, no grace pool). **Faults:** `catch_unwind` around every node call with the Black policy (no fresh-state recovery). **Instances:** two graph programs (one fixed graph per content track from `performance/mixer.json`, owner `GraphOwner::Clip { track, clip, voice: 0 }`), evaluated on Render and the rayon render pool. **Built-ins (about 15):** `gen.solid`, `gen.gradient`, `gen.rainbow`, `gen.chase`, `gen.sparkle`, `gen.noise`, `gen.test_pattern`, `topo.chase_strand`, `fx.brightness`, `comp.blend` (Normal/Add/Multiply/Screen/Max via `lux-render::blend`), `comp.selection_mask` + `sel.by_tag`, `ctl.lfo`, `ctl.time`, `struct.graph_input`/`struct.graph_output`, `struct.constant_*` (plus the built-in `conv.rasterize` converter). `TimeInfo` beat/bpm/beat_phase from 06's M0 `TransportSnapshot`. | Golden tests for all M0 nodes on the canonical stage; §5.5 blend golden values (shared with 05); node panic fault-injection test (Black substitution, rest of the graph unaffected); proptest "compiler never panics"; blocking CI steady-state zero-allocation test covering graph evaluation (with 01/04/05 for mixer, colour and output); demo project load; two-track golden frame end to end through `tools/lux-recv` |
+| **M1 Studio** | Compiler-thread compiles with per-graph generation coalescing and Worker fan-out (§6.16); graph edit commands (`GraphCommand`, §4.7) with undo via 01 and the `SetDocValue` value fast path; live writes from the network API; constant folding; remaining port types (`Int`, `Bool`, `Vec*`, `Texture`, …) in use; wgpu backend; WGSL codegen; **fusion** enabled (GPU and CPU); full type inference with Lifted/Spatial polymorphism; all auto-converters except Splat; `Texture` type + `conv.project` (mip LOD) + `conv.field_to_tex`; subgraphs (Inline + Linked) and exposed params; Feedback pairs; incremental compile + caches; state `migrate_into`, Graveyard state grace pool and fresh-state panic recovery (§8.5–§8.6); preview taps; diagnostics with quick-fixes for the UI; node descriptors exported to TS (`07`); WGSL shader nodes (Field/Pixel/Image flavours) with directive reflection and hot reload; NodePresets and graph Presets (edit recall); catalogue: §15 items marked M1 (including the former M0 candidates `gen.plasma`, `fx.hue_shift`, `fx.fade`, `comp.over`, `ctl.math`, `ctl.map_range`, `debug.index_view`, and the remaining auto-converters) | GPU/CPU parity suite; fused==unfused property; install swap tests; WGSL reflection tests; edit-storm test |
+| **M2 Live** | Triggers end-to-end; full control catalogue (envelope, sequencer, S&H, counters, beat clock, trigger ops); audio nodes; ModBlock integration with `05` modulation; live recall + morph (writing `SlotState` live layer); clip lifecycle events (`NodeEvent::{ClipLaunch, ClipRetrigger, ClipStop}`) and `GraphOwner::Clip { voice: 1 }` / `Transition { track }` instances; live bypass; reductions with async readback; particles; trails/echo/feedback on Frame; `conv.splat`; `ctl.expression`; text node; WASM nodes (ABI v1, fuel/memory limits, Rust guest SDK); per-node timing and W0901 | Trigger/sequence golden tests (frame-exact event timing); WASM limit tests; morph properties; allocation test incl. WASM |
+| **M3 Stage** | ISF importer (multipass, persistent, audio textures); Shadertoy importer; media nodes (image seq, video, camera, NDI/Spout/Syphon in); full xLights-like `topo.*` catalogue; buffer-style override requests to `03`; PixelRemap state migration for stage edits (Render-side gather at swap, §8.5); `lux.media.seq@1` node hosted for 06 (SC-06-10); transitions (incl. ISF transitions) for `05`; 3D LUT; GLSL fallback path decision (§24 Q2) | ISF corpus ≥ 80%; Shadertoy reference set; stage-edit-while-running test (state remap) |
 | **M4 Arrangement** | Deterministic offline evaluation mode (fixed dt, no wall-clock nodes or flagged) for FSEQ export/bake (`06`); `seek_policy: Simulate` warm-up; library graph versioning UI support (`UpdateLinkedVersion`, interface hash checks); show-mode structural lock | Offline render reproducibility test (bit-identical CPU across runs); FSEQ bake golden |
 | **M5 AI** | `ValidateGraph` (dry-run compile) and `ExplainDiagnostics` endpoints for agents; shader generation loop support (compile diagnostics as structured data); `NodeCatalogExport` with docs/examples; generative video `MediaSource`; stem audio nodes; custom ISF vertex shaders | Agent-built graph integration tests (`08`); catalogue export schema test |
 | **M6 Scale** | naga-IR → Pixel VM translator (CPU fallback for WGSL Field shaders and simple ISF at low res); optional Cranelift JIT for the VM if benchmarks justify (§24 Q1); deterministic cross-engine evaluation for clustering (same seed/time → same output; partitioned PixelTable domains); `topo.liquid` | Cross-engine determinism test; translator parity suite |
@@ -2176,27 +2221,31 @@ Optimization levers, in order: fusion (fewer passes), skipping alpha planes when
 ### 22.1 With `01-engine-runtime-api.md`
 | Direction | Item | Type names |
 |---|---|---|
-| Consume | Command plumbing, undo, dirty tracking | `Command`, `CommandCtx`, `UndoEntry`, `DirtySet` |
-| Consume | Worker pool for compile/pipeline/decode jobs | `WorkerPool`, `JobHandle` |
-| Consume | `CompiledShow` assembly & `ArcSwap` publication; frame loop calling us | `CompiledShow`, `RenderLoop`, `FrameCtx` (we define the graph-relevant fields; `01` constructs it) |
-| Consume | Engine capabilities, GPU device ownership, device-loss handling | `EngineCaps`, `GpuContext`, `DeviceLostEvent` |
-| Consume | Preview streaming channel | `PreviewChannel`, `PreviewFrame` |
-| Consume | Watchdog / frame-late policy | `Watchdog` |
+| Consume | Command plumbing, undo, dirty tracking (M1+) | `Command`, `ApplyCx` (formerly referred to here as `CommandCtx`, ERRATA E21), `UndoEntry`, `DirtySet` |
+| Consume | Worker pool for compile/pipeline/decode jobs (engine-service types in 01 §25) | `WorkerPool`, `JobHandle` |
+| Consume | Compiler thread running our compile pipeline; `CompiledShow` assembly by the Compiler only; publication by Control (`ArcSwap` + `ShowSwap` ring + epoch ack); frame loop calling us | `CompiledShow`, `CompileJob`/`CompileOutcome`, `ShowSwap`, `FrameCtx` (we define the graph-relevant fields; `01` constructs it) |
+| Consume | Node-state transport and ownership (01 §7.6) | `StateKey`, `StatePlan`, `StateObj`, `ShowSwap.new_states`/`migrations`/`pixel_remap`, `PixelRemapJob`, Graveyard + state grace pool |
+| Consume | Live parameter store and value events (ERRATA E5/E6) | `SlotId`, `SlotState`, `RtState.slots`, `ParamTable`, `ControlEvent::SetDocValue`, `ControlEvent::SetSlot`, `SourceTag` |
+| Consume | Engine capabilities, GPU device ownership, device-loss handling (01 §25) | `EngineCaps`, `GpuContext`, `DeviceLostEvent` |
+| Consume | Preview streaming channel (01 §25) | `PreviewChannel`, `PreviewFrame` |
+| Consume | Frame-late policy and heartbeat supervision | 01 §16.1 (Supervisor, SC-1); no 02-specific type |
 | Provide | Graph edit commands | `GraphCommand` (§4.7), `GraphPatch` |
-| Provide | Compile service | `GraphCompiler::compile(&CompileRequest) -> Result<GraphProgram, Vec<Diagnostic>>`, `CompileRequest { doc: GraphSnapshot, owner: GraphOwner, stage: StageView, caps: EngineCaps, registry: Arc<NodeRegistry> }` |
-| Provide | Runtime pieces owned by the RT thread | `GraphRuntime`, `StateStore`, `InstallPackage`, `TransientArena`, `TransientRequirements` |
+| Provide | Compile service (called inside the Compiler job; by Control in M0) | `GraphCompiler::compile(&CompileRequest) -> Result<GraphProgram, Vec<Diagnostic>>`, `CompileRequest { doc: GraphSnapshot, owner: GraphOwner, stage: StageView, caps: EngineCaps, registry: Arc<NodeRegistry> }` |
+| Provide | Instance identity (01's `StateKey.instance`; one name only) | `GraphOwner` (§4.2), `GraphInstanceId` |
+| Provide | State declarations plugged into 01 §7.6 | `StateDesc` (fingerprint = `StateKey.signature`), `migrate_into`, per-graph `StateKey` lists for the `StatePlan`, concrete `StateObj` variants |
+| Provide | Runtime pieces owned by the RT thread | `GraphRuntime`, `StateStore` (indexed array per 01 §7.6), `ModBlock`/`ModSink`, `TransientArena`, `TransientRequirements` |
 | Provide | Events to Control | `FaultEvent`, `NodeTimingReport`, `GraphCompileState` |
 | Provide | Persistable runtime state (for crash recovery of e.g. counters/sequencer positions) | `StateSnapshot` (opt-in per node: `NodeState::snapshot() -> Option<Vec<u8>>`, taken on Control thread from a copy pushed at 1 Hz) |
 
 ### 22.2 With `03-stage-mapping.md`
 | Direction | Item | Type names |
 |---|---|---|
-| Consume | Pixel index space, positions, per-canvas UVs, UV footprint | `PixelTable`, `PixelTableView`, `PixelTable.version` |
-| Consume | Topology columns (strand id/index/len, prop index/local index, grid xy/size per buffer style, polar) | `TopoColumns`, `BufferStyle`, `BufferStyleRequest` |
+| Consume | Pixel index space, positions, per-canvas UVs, UV footprint (via `CompiledShow.stage: Arc<CompiledStage>`) | `CompiledStage`, `PixelTable`, `PixelTableView`, `TopologyVersion` (state remap, recompile), `GeometryVersion` (uniform/buffer-only updates) |
+| Consume | Topology columns (strand id/index/len, prop index/local index, grid xy/size per buffer style, polar) | `TopoColumns` (03's view over `PixelTable.topo` + `BufferColumns`), `BufferStyle`, `BufferTables`, `BufferStyleRequest` |
 | Consume | Selections resolved to pixel sets; selection query language | `Selection`, `SelectionKey`, `PixelSet`, `resolve_selection()` |
 | Consume | Canvases: resolution, projection kind, **IR/WGSL emitter for forward and inverse projection** | `Canvas`, `CanvasId`, `CanvasProjection { fn emit_wgsl_forward(), fn emit_wgsl_inverse() -> Option<..>, fn emit_ir(..), fn eval_cpu(..) }` |
 | Consume | Geometry views (bounds, normals), neighbour tables (strand/grid/kNN) | `GeometryView`, `NeighborTables` |
-| Consume | Pixel remap on stage edits | `PixelRemap { old_to_new: Box<[u32]> }` |
+| Consume | Pixel remap on stage edits (identity `(emitter, wire node)`, 03 §8.5) | `PixelRemap { old_to_new, new_to_old }` |
 | Consume | Surfaces referenced by Frames | `SurfaceId` |
 | Provide | Requests for extra topo columns / kNN | `BufferStyleRequest`, `NeighborRequest { k }` |
 
@@ -2204,24 +2253,24 @@ Optimization levers, in order: fusion (fewer passes), skipping alpha planes when
 | Direction | Item | Type names |
 |---|---|---|
 | Provide (via `05` mixer) | Frame semantics: linear, premultiplied, ≥0, ≤FRAME_MAX, explicit W channel meaning | `Frame`, `FRAME_MAX`, `WSemantics::AdditiveCalibratedWhite` |
-| Consume | Nothing directly. (Graph output never touches encoders.) Strobe safety limiter coordination is via `05` master | — |
+| Consume | Nothing directly. (Graph output never touches encoders.) The strobe limiter is `05`'s and is applied to the master Frame before 04's colour pipeline (SC-05-9); 04 keeps only per-output brightness and power limiting | — |
 
-### 22.4 W-channel contract (to be confirmed by `04`)
-The graph's W is an *explicit white request*. `04` computes `final = extract(RGB) ⊕ W`: for RGBW fixtures it adds W to the extracted white; for RGB-only fixtures it adds `W × calibrated_white_rgb`. Generators write W = 0 unless asked. This needs agreement from `04` (§24 Q9).
+### 22.4 W-channel contract (confirmed by `04`, SC-04-6)
+The graph's W is an *explicit white request*. `04` computes `final = extract(RGB) ⊕ W` (explicit-W merge and W extraction in its colour pass): for RGBW fixtures it adds W to the extracted white; for RGB-only fixtures it adds `W × calibrated_white_rgb`. Generators write W = 0 unless asked. Alpha is ignored at output. 04 confirmed this contract (SC-04-6, accepted), which closes §24 Q9.
 
 ### 22.5 With `05-mixer-performance.md`
 | Direction | Item | Type names |
 |---|---|---|
-| Consume | Graph owners: clips, inserts (with stable `InsertId`), modulators | `TrackId`, `ClipId`, `InsertId`, `BusId`, `ModulatorId` |
-| Consume | Transport/clock values | `TransportSnapshot` → our `TimeInfo` |
+| Consume | Graph owners: clips (with `voice`), transitions, inserts (with stable `InsertId`), modulators; 02 owns the `GraphOwner` enum (ERRATA E9) | `TrackId`, `ClipId`, `InsertId`, `BusId`, `ModulatorId`; `max_instances_per_track = 2` (voices 0/1) + 1 transition instance per track |
+| Consume | Clip content-time values and launch scheduling (session player) | `TimeInfo.clip_t/clip_beat/clip_progress/discontinuity` |
 | Consume | Audio analysis results | `AudioFeatures` (bands, rms, peak, onset, beat_phase, bpm, stems) |
-| Consume | Live param values, modulation offsets | `LiveParamTable` (indexed by `LiveBindingId` + `ParamSlotId`), `ModBlock` writes via `ModSink { fn add(slot, value) }` |
-| Consume | Clip lifecycle events, track scope (Selection), default canvas per track | `ClipEvent { Launch, Retrigger, Stop }`, `TrackScope` |
+| Consume | Modulation offsets (live values themselves live in 01 `SlotState`, ERRATA E6) | `ModBlock` writes via `ModSink { fn add(slot, value) }` (02 owns both) |
+| Consume | Clip lifecycle events, track scope (Selection), default canvas per track | `NodeEvent::{ClipLaunch, ClipRetrigger, ClipStop}` (ERRATA E10; `ClipEvent` stays 05's control payload), `TrackScope` |
 | Consume | Trigger routing into graph Trigger params (MIDI notes, cue go) | `ExternalTriggers` |
 | Provide | Program outputs per instance (exported Frame slot), clip signals | `InstanceResult`, `ClipSignal` |
 | Provide | Blend kernels and mode enum | `BlendMode`, `blend::wgsl_fn(mode)`, `blend::cpu_blend(mode, a, b, opacity)` |
 | Provide | Transition nodes for clip/scene transitions | `TransitionNode` capability (`comp.transition`, ISF transitions) |
-| Provide | Param metadata & slot binding for modulation/mapping | `ParamLayout`, `ParamSlotInfo`, `ParamDescriptor` |
+| Provide | Param metadata & slot binding for modulation/mapping | `ParamLayout` (with `slot_ids: [SlotId]`), `ParamSlotInfo`, `ParamDescriptor`, `ModSink`/`ModBlock` |
 | Provide | Control-node implementations reusable in `05`'s modulation graph (LFO, envelope, S&H, sequencer) | `ControlNode`, `ControlNodeFactory`, `GraphKind::Control` programs |
 | Provide | Readiness for launch quantization | `GraphCompileState::{Ready, Pending, Failed}` per instance |
 
@@ -2230,8 +2279,11 @@ The graph's W is an *explicit white request*. `04` computes `final = extract(RGB
 |---|---|---|
 | Provide | Graph JSON schema + JSON Schema export, migrations | `Graph` (`luxgraph/graph@1.x`), `migrate::graph::*`, `schemars` schema |
 | Provide | Offline deterministic evaluation for bakes | `OfflineEvaluator { fn render(t, dt) -> FrameCpu }` |
-| Consume | Asset storage (content-addressed) for shaders/WASM/ISF/media/library graphs | `AssetRef`, `AssetStore` |
-| Consume | Automation lanes → param slots (through `05`/`06` writing `LiveParamTable`) | `ParamPath` |
+| Consume | Asset storage (content-addressed, sha256) for shaders/WASM/ISF/media/library graphs; user node type names are sha256 `AssetRef`s (ERRATA E17) | `AssetRef`, `AssetStore` |
+| Consume | Transport (single owner, ERRATA E1) | `TransportSnapshot` (`lux-show::transport`, 06 §7.2) → our `TimeInfo` (beat, bpm, beat_phase, bar_phase, playing, discontinuity) |
+| Consume | Arrangement automation → param slots: 06 writes `SlotState.arr_value`/`arr_active`/`env_*` (SC-06-2), never 02 structures | `ParamPath`, `SlotId` |
+| Consume | Timeline clip playback: arrangement player content time and lifecycle events; all placements of a clip on a track share `GraphOwner::Clip { voice: 0 }`, overlaps use `voice: 1` (06 §6.3) | `TimeInfo` content-time fields, `NodeEvent::{ClipLaunch, ClipRetrigger}` |
+| Provide | `lux.media.seq@1` node hosting (SC-06-7, M3 per SC-06-10) | node SDK; implementation `SeqPlayerNode` in `lux-seq` |
 
 ### 22.7 With `07-studio-ux.md`
 | Direction | Item | Type names |
@@ -2254,16 +2306,18 @@ The graph's W is an *explicit white request*. `04` computes `final = extract(RGB
 
 ---
 
-## 23. Spine changes proposed
+## 23. Spine changes (all accepted, folded into spine)
 
-1. **Insert addressing uses stable IDs, not indices.** Spine §7 has `/buses/{busId}/inserts/{i}/params/{param}`. An index changes when inserts are reordered, which silently breaks MIDI/OSC mappings and automation. Proposal: `/buses/{busId}/inserts/{insertId}/params/{exposedKey}` with ULID `insertId`, plus the analogous `/tracks/{trackId}/inserts/{insertId}/…` and `/master/inserts/{insertId}/…` (track inserts are missing from the spine's path list). OSC may still offer an index alias resolved at mapping time. Coordinate with `05`.
-2. **Nested graph paths.** Add `/…/graph/nodes/{subgraphNodeId}/params/{exposedKey}`, `/…/graph/nodes/{subgraphNodeId}/graph/nodes/{innerId}/params/{p}` (inline subgraphs only), `/…/graph/edges/{edgeId}/conv/{p}`, `/…/graph/nodes/{id}/bypass` and `/…/graph/presets/morph`. These are additive.
-3. **CPU Frame precision.** The spine says Frames are "linear f16". Proposal: "f16 *or better*". The GPU stores packed f16. The CPU backend uses f32 SoA planes, which avoids conversion cost on SBCs and simplifies SIMD. The mixer boundary format is backend-defined, and the output pipeline accepts both.
-4. **Additional control types and element generics.** Add `Int` and `Bool` as control-rate refinements of `Scalar`. `Field` and `PixelSignal` are parameterized by element type (`Color` default, `Scalar`, `Vec2`, `Vec3`). Both are additive to spine §6.
-5. **GPU→CPU dependencies cost one frame.** Principle 2 forbids blocking, so any Render→Control reduction or GPU→CPU node edge is delivered one frame late on the GPU backend. Proposal: state this in spine §5.4/§6.
-6. **Zero-allocation scope on the GPU backend.** The CI allocation test is enforced strictly for the CPU backend (GPU-less CI). For the GPU backend, our code performs no allocation per frame, but wgpu internals (command encoder/buffer creation, `write_buffer` staging) may allocate. VERIFY the extent. The spine target should read: "zero allocations in steady state for the CPU backend; bounded, non-growing allocations attributable only to the graphics driver/wgpu for the GPU backend, measured on GPU CI runners".
-7. **Blend kernels live in `lux-render`.** The mixer (`lux-mixer`) depends on `lux-render`, so the `BlendMode` enum and kernels are defined in `lux-render::blend` and used by both the `comp.blend` node and the mixer. This is a placement clarification, not a dependency change.
-8. **Frame alpha is premultiplied.** The spine says "optional per-pixel alpha" without saying whether it is premultiplied. Proposal: premultiplied everywhere, mixer included.
+Every change this spec proposed was accepted in ERRATA-review-1 ("Spine change verdicts"). The items are kept here, with their original numbering (other sections cite §23.n), as a record of what the spine now says. None is pending.
+
+1. **Insert addressing uses stable IDs, not indices.** Folded into spine (accepted together with 05 SC-05-1). Spine §7's `/buses/{busId}/inserts/{i}/params/{param}` becomes `/buses/{busId}/inserts/{insertId}/params/{exposedKey}` with ULID `insertId`, plus `/tracks/{trackId}/inserts/{insertId}/…` and `/master/inserts/{insertId}/…`. Reason: an index changes when inserts are reordered, which silently breaks MIDI/OSC mappings and automation. OSC may still offer an index alias resolved at mapping time.
+2. **Nested graph paths.** Folded into spine (additive). `/…/graph/nodes/{subgraphNodeId}/params/{exposedKey}`, `/…/graph/nodes/{subgraphNodeId}/graph/nodes/{innerId}/params/{p}` (inline subgraphs only), `/…/graph/edges/{edgeId}/conv/{p}`, `/…/graph/nodes/{id}/bypass` and `/…/graph/presets/morph`.
+3. **Frame precision "f16 or better".** Folded into spine. The GPU stores packed f16. The CPU backend uses f32 SoA planes, which avoids conversion cost on SBCs and simplifies SIMD. The mixer boundary format is backend-defined, and the output pipeline accepts both. Semantics are unchanged.
+4. **Additional control types and element generics.** Folded into spine (additive to spine §6). `Int` and `Bool` are control-rate refinements of `Scalar`. `Field` and `PixelSignal` are parameterized by element type (`Color` default, `Scalar`, `Vec2`, `Vec3`).
+5. **GPU→CPU dependencies cost one frame.** Folded into spine §5.4/§6 (consistent with 05 SC-05-4). Principle 2 forbids blocking, so any Render→Control reduction or GPU→CPU node edge is delivered one frame late on the GPU backend.
+6. **Zero-allocation scope on the GPU backend.** Folded into spine §15: "zero allocations in steady state for the CPU backend; bounded, non-growing allocations attributable only to the graphics driver/wgpu for the GPU backend, measured on GPU CI runners". Our own code performs no allocation per frame on either backend; wgpu internals (command encoder/buffer creation, `write_buffer` staging) may allocate. VERIFY the extent on GPU CI.
+7. **Blend kernels live in `lux-render::blend`.** Folded into spine (placement clarification; matches the crate direction render ← mixer). The `BlendMode` enum and kernels are defined in `lux-render::blend` and used by both the `comp.blend` node and `lux-mixer`.
+8. **Frame alpha is premultiplied everywhere**, mixer included. Folded into spine (confirmed by 04 SC-04-6 and 05 SC-05-3).
 
 ---
 
@@ -2279,9 +2333,13 @@ The graph's W is an *explicit white request*. `04` computes `final = extract(RGB
 | Q6 | Compile all clips' graphs at load, or lazily? | (a) all at load; (b) on first launch; (c) all, with persistent state allocated lazily on arm | **(c)**: programs are small, so compile everything at load. Allocate persistent state (particles, feedback) when a clip is armed or visible in the active scene range, within a memory budget. `05` signals "arm" ahead of quantized launches |
 | Q7 | Expression node language | (a) own minimal language → IR; (b) embed Rhai/Lua; (c) WGSL snippet | **(a)**: a tiny math-expression grammar (operators, functions, variables a–h, t, beat) compiled to IR, so it fuses and runs on both backends. Anything larger → WGSL or WASM node |
 | Q8 | Dynamic selections (per-frame pixel sets from thresholds) | (a) Selection stays compile-rate, dynamic masks are `Field·Scalar`; (b) a runtime Selection type | **(a)**. It keeps kernel domains static. Masks cover the use cases |
-| Q9 | W-channel meaning in graphs | (a) explicit additive white (§22.4); (b) graphs are RGB-only, W only from extraction; (c) full spectral | **(a)**. It enables "add white" looks on RGBW props and needs only agreement from `04` |
+| Q9 | W-channel meaning in graphs | (a) explicit additive white (§22.4); (b) graphs are RGB-only, W only from extraction; (c) full spectral | **Resolved: (a).** 04 confirmed the contract (SC-04-6, accepted in ERRATA-review-1); see §22.4 |
 | Q10 | Video codec strategy | (a) FFmpeg only; (b) platform decoders; (c) also HAP/DXV GPU codecs | **(a)+(c)**: FFmpeg (optional dynamic) for breadth, plus HAP (Snappy + BC textures) for VJ-grade performance on desktop GPUs. Platform decoders later if licensing demands it |
 | Q11 | Native (dylib) Rust plugins | allow / disallow | **Disallow**: ABI instability and no sandbox. Third-party code is WGSL or WASM. Built-in nodes ship in-tree |
 | Q12 | Should Frame→Texture splat be auto-inserted (it is lossy)? | auto + warning / explicit only | **Auto + W0203 warning**, matching ComfyUI-style ergonomics. The wire glyph shows a "lossy" marker |
 | Q13 | Per-node GPU timing granularity inside fused kernels | per kernel only / instrumented builds | **Per kernel** in release builds, attributed proportionally by IR op cost. A "profile mode" recompiles with fusion off for exact per-node GPU timings |
-| Q14 | Strobe safety defaults | on / off by default | **On** (≤ 3 Hz) with an explicit, logged show-level override. Final policy is shared with `05`/`07` |
+| Q14 | Strobe safety defaults | on / off by default | **On** (≤ 3 Hz) at node level, with an explicit, logged show-level override. The engine-level strobe limiter on the master Frame is owned by `05` (SC-05-9); `07` exposes the override |
+
+---
+
+Reconciled with ERRATA-review-1 (E-items: E1, E2, E5, E6, E8, E9, E10, E14, E15, E17, E19, E21; plus the spine-change verdicts SC-2, SC-4, SC-10, the eight 02 changes, SC-03-2, SC-04-6, SC-05-1, SC-05-6, SC-05-9, SC-06-6, SC-06-7, SC-06-10, and the unified M0 scope).

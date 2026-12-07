@@ -1,0 +1,25 @@
+[package]
+name = "lux-graph"
+description = "LuxGraph node graph: types, node SDK and registry, built-in nodes, graph compiler, GraphProgram, state keys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lux-core.workspace = true
+lux-model.workspace = true
+lux-stage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

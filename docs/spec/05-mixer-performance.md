@@ -1,7 +1,7 @@
 # 05 — Mixer & Live Performance
 
-> **Status:** v0.1 draft. **Crates:** `lux-mixer` (mixer program, blend/composite execution, crossfader, safety limiter), `lux-show` (clock, transport, Link, session, launch scheduling, follow actions, auto-pilot, cue lists, modulation), `lux-io` (MIDI/OSC/HID decoding, mapping engine, controller profiles, LED feedback, audio capture and analysis).
-> This spec agrees with `00-architecture.md` (the spine) and plugs into the frameworks of `01-engine-runtime-api.md` (threads, `RtState`, slots, `ControlEvent`, `LiveOp`, `CompiledShow`, swap), `02-node-graph.md` (graph programs, `BlendMode` kernels, `ModBlock`, presets, transitions) and `03-stage-mapping.md` (`SelectionExpr`, `PixelSet`, `ChannelTable`). Deviations are listed in §22 **Spine changes proposed**.
+> **Status:** v0.2 draft, reconciled with `ERRATA-review-1.md` (normative; it overrides this file wherever they conflict). **Crates:** `lux-mixer` (mixer program, blend/composite execution, crossfader, safety limiter), `lux-show` (tempo-input semantics — tap, nudge, Link, MIDI clock, AudioFollow arbitration and flywheel — session, launch scheduling, follow actions, auto-pilot, cue lists, modulation; the transport state itself is owned by `06` §7, `lux-show::transport`, ERRATA E1), `lux-io` (MIDI/OSC/HID decoding, mapping engine, controller profiles, LED feedback, audio capture and analysis).
+> This spec agrees with `00-architecture.md` (the spine) and plugs into the frameworks of `01-engine-runtime-api.md` (threads, `RtState`, slots, `SourceTag`, `ControlEvent`, `LiveOp`, `CompiledShow`, swap), `02-node-graph.md` (graph programs, `GraphOwner`, `BlendMode` kernels, `ModSink`/`ModBlock`, presets, transitions), `03-stage-mapping.md` (`SelectionExpr`, `PixelSet`, `ChannelTable`) and `06-arrangement-persistence.md` (`TransportState`/`TransportSnapshot`/`TransportOp`, project file layout and schema tags). The spine changes this spec originally proposed have all been accepted and folded into the spine (§22).
 
 ## Table of contents
 
@@ -12,7 +12,7 @@
 5. Frame mixing math: opacity, intensity, alpha, blend modes
 6. Scope/masks, inserts, sends & returns, solo/mute, metering
 7. Crossfader, decks, auto-change / auto-pilot
-8. Transport, tempo, tap tempo, Ableton Link, MIDI clock
+8. Tempo inputs: tap tempo, nudge, Ableton Link, MIDI clock, AudioFollow (transport state owned by 06)
 9. Session view: clips, slots, scenes, launch scheduling
 10. Launch modes, legato, follow actions, transitions, stop
 11. Session ↔ Arrangement ("Back to Arrangement")
@@ -26,7 +26,7 @@
 19. Testing strategy
 20. Milestone breakdown
 21. Interfaces with other subsystems
-22. Spine changes proposed
+22. Spine changes (folded into spine)
 23. Open questions
 
 ---
@@ -86,7 +86,8 @@ lux-mixer/
   safety/       strobe/flash limiter (CPU + WGSL), flash layer
   meter/        luminance meters (reductions)
 lux-show/
-  transport/    TransportState, tempo sources, tap tempo, nudge, MIDI clock in/out
+  transport/    (06 owns TransportState/TransportSnapshot/TransportOp, 06 §7) — 05 part: tempo-input semantics:
+                TapState, nudge, MidiClockRt, AudioFollow arbitration, flywheel (source_state); calls 06's accessors
   link/         Link thread (rusty_link) + LinkSnapshot
   session/      Clip, Scene, SessionCommand handlers; LaunchScheduler; follow actions; transitions
   autopilot/    auto-change state machine
@@ -104,13 +105,15 @@ lux-io/
 | Component | Thread (01 §3.1) | May block / allocate? |
 |---|---|---|
 | Command handlers (Mixer/Session/Modulation/Mapping/Cue) | Control | yes |
-| `MixerProgram`, `ModulationProgram`, `MappingTable`, `CueProgram` compile | Compiler | yes |
-| Transport advance, launch scheduler, follow actions, auto-pilot, cue player, modulation eval, mixer exec, safety limiter, meters | **Render** | **no** |
-| Link session polling, tempo/phase requests | Link thread (01 C18) | yes (non-RT) |
+| `MixerProgram`, `ModulationProgram`, `MappingTable`, `CueProgram` compile | Compiler (M0: Control, one synchronous full compile at load; there is no Compiler thread in M0) | yes |
+| Tempo-input processing inside 06's transport advance (step 1b: tap, nudge, Link extrapolation/slew, MIDI clock, AudioFollow, flywheel), launch scheduler, follow actions, auto-pilot, cue player, modulation eval, mixer exec, safety limiter, meters | **Render** | **no** |
+| Link session polling, tempo/phase requests | Link thread (publishes `link_state` C18; consumes `link_cmd_rt` C33 and `link_cmd_ctl` C34; M2) | yes (non-RT) |
 | MIDI/OSC/HID decode, mapping fast path, takeover, learn capture, LED feedback | IO | yes (but bounded latency) |
 | Audio capture callback | cpal callback | **no** (copies into C12 ring only) |
-| Audio analysis | Audio analysis thread | **no** (preallocated FFT plans) |
+| Audio analysis | Audio analysis thread (M2) | **no** (preallocated FFT plans) |
 | Controller profile loading, MIDI port enumeration/hotplug | IO (setup) / Workers | yes |
+
+In M0 only the Control, Render (+ rayon render pool), Output and Supervisor threads exist (ERRATA unified M0 scope): 05's M0 work is the mixer compile on Control and `MixerExec` on Render. The IO, Audio analysis, Link and Compiler placements above apply from M1/M2.
 
 ---
 
@@ -246,10 +249,14 @@ pub struct Clip {
     pub launch: LaunchSettings,
     pub follow: FollowActions,
     pub fades: ClipFades,
+    pub ref_bpm: Option<f64>,                 // authored reference tempo; 06 §6 `Warp::Beats` uses it for clip_t (None = current tempo)
+    pub envelopes: IdMap<EnvelopeId, ClipEnvelope>, // clip envelopes; types and evaluator owned by 06 (ERRATA E10)
     pub tags: SmallVec<[CompactString; 4]>,   // for auto-pilot candidate sets / AI
     pub energy: Option<f32>,                  // 0..1 hint for auto-pilot/co-pilot (08)
     pub thumbnail: Option<AssetId>,           // 07
 }
+
+// Persisted one file per clip as performance/clips/<ClipId>.json with 06's tag `luxgraph/clip@1` (06 §16.1, ERRATA E18).
 
 pub enum GraphRef {
     /// The clip owns a private graph (created with the clip, deleted with it).
@@ -752,7 +759,7 @@ pub struct AutoChangeSpec {
 pub enum AudioTrigger { EnergyChange { threshold: f32 }, Break { min_beats: f32 } /* low energy for N beats */ }
 ```
 
-Runs **on Render** (step 2.5, after transport, before modulation): cheap decisions, exact beat timing, survives a busy Control thread. Randomness from a per-project seeded `SplitMix64` (deterministic in tests).
+Runs **on Render** at the end of step 2 (01 §8.1 normative order: after the transport events/advance and arrangement steps 1a–1c and after launch scheduling, before step 3 modulation): cheap decisions, exact beat timing, survives a busy Control thread. Randomness from a per-project seeded `SplitMix64` (deterministic in tests).
 
 ```
              toggle on                                  boundary reached
@@ -765,95 +772,99 @@ Runs **on Render** (step 2.5, after transport, before modulation): cheap decisio
     │                                                                            SourceTag::AutoPilot)
 ```
 
-* **Manual touch detection:** any `SetSlot` on the crossfader slot with source ≠ `AutoPilot`, or a manual clip launch on either deck ⇒ `Suspended{until = now + manual_hold}`. During `Fading`, a manual crossfader touch cancels the fade and leaves the crossfader where the performer put it.
+* **Manual touch detection:** any `SetSlot` on the crossfader slot with source ≠ `SourceTag::AutoPilot` (`SourceTag` is defined once in 01 §5.3, ERRATA E11), or a manual clip launch on either deck ⇒ `Suspended{until = now + manual_hold}`. During `Fading`, a manual crossfader touch cancels the fade and leaves the crossfader where the performer put it.
 * **Loading readiness:** if the candidate's graph is not `Ready` (02 `GraphCompileState`) at the boundary, pick the next candidate; after 3 failures, skip this change (`RtEvent::AutoPilotSkipped`).
 * `EnergyMatch`: choose the candidate whose `Clip.energy` is closest to the current smoothed audio energy (`AudioFeatures.energy`, §14). The M5 co-pilot (08) replaces/extends this policy by issuing launches via the API; auto-pilot then just stays `Suspended` while co-pilot is active.
 * `Phrase{bars}` boundaries are multiples of `bars × beats_per_bar` on the transport beat timeline (aligned with Link quantum if Link is on).
 
 ---
 
-## 8. Transport, tempo, tap tempo, Ableton Link, MIDI clock
+## 8. Tempo inputs: tap tempo, nudge, Ableton Link, MIDI clock, AudioFollow
 
-### 8.1 Time model
+### 8.0 Ownership (ERRATA E1, SC-06-1)
+
+There is **one** transport. `06` §7.2 defines the single `TransportState` (in `RtState`, single writer Render) and `TransportSnapshot`, the single `TransportSource` enum, and §7.3 the full `TransportOp`; 06 §7.4 holds the one stop-semantics table for session and arrangement tracks. Transport events are drained at 01 §8.1 step 1a and the advance runs at step 1b, so a `Locate`/`Play` lands in the same tick (ERRATA E19).
+
+05 owns only the **input semantics** that feed that state: tap tempo, nudge, Ableton Link, MIDI clock in/out, AudioFollow, source arbitration and the flywheel. 05 code calls 06's accessors (`beat_at(t)`, `set_bpm_at(t, bpm)`, `bpm_eff()`, `time_sig`, …) and never declares a second transport struct. This section is the normative behaviour of those inputs; the field layout is 06's.
+
+### 8.1 Time model and the fields 06's `TransportState` absorbs from 05
 
 * **Show time** (`fx.time.show_t`) always runs (engine monotonic, 01 §4). Clips with `TimeBase::Seconds` and free-running modulators use it.
 * **Beat time** (`Beats`, quarter notes, f64) advances only while the transport plays (or always, in install mode: `transport.always_play = true`).
-* Beat time is defined by an **anchor** (piecewise linear), so tempo changes never make it jump:
+* Beat time is defined by an **anchor** (piecewise linear), so tempo changes never make it jump.
+
+Per ERRATA E1, 06 §7.2 `TransportState` carries the following fields with the semantics given here (05 specifies the sub-state types `TapState`, `LinkRt`, `MidiClockRt` and `SourceState`; 06 embeds them):
+
+| Field / accessor (in 06 `TransportState`) | 05 semantics |
+|---|---|
+| `anchor_beat: f64`, `anchor_mono: MonoNs` | beat anchor: `beat(t) = anchor_beat + (t − anchor_mono)·bpm_eff/60e9` while playing; `anchor_beat` while stopped |
+| `bpm` (nominal, [20, 999]) and `nudge: f32` | `bpm_eff() = bpm · (1 + nudge)`; nudge is a temporary rate offset (e.g. ±0.04 while a nudge button is held) and never changes `bpm` |
+| `time_sig: TimeSig` (05 §3.4 type) | bar length for quantization and the Link quantum |
+| `beat_at(t: MonoNs) -> f64` | the formula above; used by tap alignment and by the launch scheduler (§9.3) through `TransportSnapshot::beat_at()` |
+| `set_bpm_at(t, bpm)` | re-anchor at `t` (`anchor_beat = beat_at(t)`, `anchor_mono = t`), then apply the clamped tempo — beat stays continuous |
+| `beat_at_wire: f64` | beat at `frame_time + output_latency` (for beat-locked looks, §14.6) |
+| `tap: TapState` | §8.4 |
+| `link: LinkRt` | last `LinkSnapshot`, `ClockMap`, slew state (§8.5) |
+| `midi_clock: MidiClockRt` | last `MidiClockSnapshot`, lock state (§8.6) |
+| `source_state: SourceState` | `Locked | Flywheel { since } | Unavailable` (§8.2) |
+
+Reference semantics of the beat accessors (normative; the implementation lives in 06's `impl TransportState`):
 
 ```rust
-#[derive(Copy, Clone)]
-pub struct TransportState {                    // lives in RtState (01 §5.3)
-    pub playing: bool,
-    pub anchor_mono: MonoNs,                   // beat(t) = anchor_beat + (t − anchor_mono)·bpm_eff/60e9
-    pub anchor_beat: f64,
-    pub bpm: f64,                              // nominal tempo [20, 999]
-    pub nudge: f32,                            // temporary rate offset, e.g. ±0.04 while a nudge button is held
-    pub time_sig: TimeSig,
-    pub source: TempoSource,
-    pub source_state: TempoSourceState,
-    pub beat: f64,                             // beat at the current frame's presentation time (cached)
-    pub beat_at_wire: f64,                     // beat at frame_time + output_latency (for beat-locked looks, §14.6)
-    pub discontinuity: bool,                   // set on locate/loop/relock this frame
-    pub tap: TapState,
-    pub link: LinkRt,
-    pub midi_clock: MidiClockRt,
+// semantics only — 06 §7.2 owns the struct and the impl
+#[inline] fn bpm_eff(&self) -> f64 { self.bpm * (1.0 + self.nudge as f64) }
+#[inline] fn beat_at(&self, t: MonoNs) -> f64 {
+    if !self.is_playing() { return self.anchor_beat; }
+    self.anchor_beat + (t.0 as f64 - self.anchor_mono.0 as f64) * self.bpm_eff() / 60e9
 }
-impl TransportState {
-    #[inline] pub fn bpm_eff(&self) -> f64 { self.bpm * (1.0 + self.nudge as f64) }
-    #[inline] pub fn beat_at(&self, t: MonoNs) -> f64 {
-        if !self.playing { return self.anchor_beat; }
-        self.anchor_beat + (t.0 as f64 - self.anchor_mono.0 as f64) * self.bpm_eff() / 60e9
-    }
-    /// Re-anchor at time t (keeps beat continuous), then apply the new tempo.
-    pub fn set_bpm_at(&mut self, t: MonoNs, bpm: f64) {
-        self.anchor_beat = self.beat_at(t); self.anchor_mono = t; self.bpm = bpm.clamp(20.0, 999.0);
-    }
+fn set_bpm_at(&mut self, t: MonoNs, bpm: f64) {
+    self.anchor_beat = self.beat_at(t); self.anchor_mono = t; self.bpm = bpm.clamp(20.0, 999.0);
 }
 ```
 
-**Invariant T1:** while `playing` and no explicit relocate/loop jump, `beat` at successive frames is non-decreasing and continuous (|Δbeat − dt·bpm/60| < 1e-9 except during slew corrections, bounded by `max_slew`). Property-tested (§19.3).
+**Invariant T1:** while playing and with no explicit relocate/loop jump, `beat` at successive frames is non-decreasing and continuous (|Δbeat − dt·bpm/60| < 1e-9 except during slew corrections, bounded by `max_slew`). Property-tested (§19.3) against 06's implementation.
 
 ### 8.2 Tempo sources and arbitration
 
-```rust
-pub enum TempoSource {
-    Internal,          // manual BPM / tap / scene tempo
-    Link,              // Ableton Link session
-    MidiClock,         // external MIDI clock (24 ppqn) — follower
-    AudioFollow,       // BPM + phase from audio beat tracker (§14)
-    Timecode,          // 06: arrangement chases LTC/MTC/Art-Net TC through the tempo map
-}
-```
+The source enum is 06's single `TransportSource` = {`Internal`, `AudioFollow`, `AudioRef`, `Link`, `MidiClock`, `Timecode(kind)`} (ERRATA E1). 05 defines the behaviour of the tempo-input sources:
 
-Exactly one source is active (`/transport/tempo_source`, live enum; default Internal). Priority when the configured source is unavailable:
+| `TransportSource` | Meaning | Owner of semantics |
+|---|---|---|
+| `Internal` | manual BPM / tap / scene tempo (or the 06 tempo map when following it) | 05 (session tempo), 06 (tempo map) |
+| `Link` | Ableton Link session | 05 |
+| `MidiClock` | external MIDI clock (24 ppqn) — follower | 05 |
+| `AudioFollow` | BPM + phase from the audio beat tracker (§14) | 05 |
+| `AudioRef` | audio-reference playback clock | 06 |
+| `Timecode(kind)` | arrangement chases LTC/MTC/Art-Net TC/FPP through the tempo map | 06 |
+
+Exactly one source is active (`/transport/tempo_source`, live enum; default Internal). Behaviour when the configured source is unavailable:
 
 | Configured | Unavailable when | Fallback behaviour |
 |---|---|---|
 | Link | Link disabled or zero peers | **Keep running** at last tempo (Link itself is fine with zero peers: it is still the session timeline; we stay on Link) |
 | MidiClock | no clock pulses for 500 ms | **Flywheel**: continue at last measured tempo, `source_state = Flywheel`; resume locking when pulses return (phase slewed) |
 | AudioFollow | beat confidence < `follow.min_conf` (default 0.5) for 4 s, or audio stale | Flywheel at last confident tempo; phase held |
-| Timecode | TC lost | 06 rule (freewheel N frames, then stop or continue) |
+| Timecode / AudioRef | TC lost / audio stopped | 06 rule (§12.6: freewheel N frames, then stop or continue) |
 
 Flywheel is a first-class state because a light show must never stop just because a cable fell out.
 
-### 8.3 Transport operations
+### 8.3 Transport operations — 05's part
 
-Implementation of 01's `TransportOp` (`Play, Stop, Continue, Locate(Beats|Tc), SetBpm, TapTempo, Nudge`):
+`TransportOp` is defined once in 06 §7.3 (01 §5.4 references it). 06 defines `Play{from}`, `Stop`, `Continue`, `Locate(LocateTarget)`, loop/punch/record/source/chase ops and the state machine; 05 owns the semantics of `SetBpm`, `TapTempo` and `Nudge`, the Link-specific behaviour of `Play`/`Stop`/`Locate`, and the rules for **session tracks** that 06 §7.4's stop table includes:
 
-| Op | Semantics |
+| Op | 05 semantics |
 |---|---|
-| `Play` | If stopped: start at beat 0 (or the arrangement start marker, 06) at the next frame; with Link start/stop sync on, request `is_playing = true` at the next quantum boundary (Link semantics). Session clips that are playing keep their *relative* phase (they are re-based: `clip.launch_beat -= old_beat` so clip_beat continues). |
-| `Stop` | Beat time freezes. Session clips **keep running in show time** (lights never freeze because the transport stopped) unless `transport.stop_stops_clips = true` (default false; Ableton-like behaviour for arrangement work). Pending quantized launches stay pending until play, unless `launch_starts_transport`. |
-| `Continue` | Resume from frozen beat. |
-| `Locate(b)` | Re-anchor: `anchor_beat = b`; sets `discontinuity` (02 nodes reset accumulators per `seek_policy`). In Link mode, locate is a local phase offset request: `request_beat_at_time(b, t, quantum)` (VERIFY rusty_link name) which Link honours only if no peers are playing; otherwise we keep the shared phase and only shift the *arrangement* offset. |
-| `SetBpm(v)` | Internal: `set_bpm_at(frame_time, v)`. Link: request tempo change on the Link session (propagates to peers). MidiClock/AudioFollow: rejected with `E05-TEMPO-SLAVED` (UI shows "tempo follows <source>"). |
-| `Nudge{dir, held}` | While held: `nudge = ±nudge_amount` (default 4 %). On release: 0. Nudge does not change `bpm`. In Link mode nudge is local only (VERIFY that local rate deviations re-converge with Link; we instead implement nudge in Link mode as a series of small `request_beat_at_time` phase shifts). |
+| `Play` (session part) | Session clips that are playing keep their *relative* phase (they are re-based: `clip.launch_beat -= old_beat` so clip_beat continues). With Link start/stop sync on, `is_playing = true` is requested on the Link session and applied at the next quantum boundary (Link semantics). |
+| `Stop` (session part) | Beat time freezes (06). Session clips **keep running in show time** (lights never freeze because the transport stopped) unless `transport.stop_stops_clips = true` (default false; Ableton-like behaviour for arrangement work). Pending quantized launches stay pending until play, unless `launch_starts_transport`. Arrangement tracks follow 06's `arrangement_stop` policy; both rules are tabulated in 06 §7.4. |
+| `Locate` (Link mode) | 06 re-anchors and sets `discontinuity` (02 nodes reset accumulators per `seek_policy`). In Link mode, a locate is a local phase offset request: `RequestBeatAt{beat, at, quantum}` on `link_cmd_rt` (VERIFY rusty_link name for `request_beat_at_time`), which Link honours only if no peers are playing; otherwise we keep the shared phase and only shift the *arrangement* offset. |
+| `SetBpm(v)` | Internal: `set_bpm_at(frame_time, v)`. Link: request a tempo change on the Link session (`link_cmd_ctl` `SetTempo`, propagates to peers). MidiClock/AudioFollow: rejected with `E05-TEMPO-SLAVED` (UI shows "tempo follows <source>"). |
+| `Nudge{dir, amount}` | While held: `nudge = ±amount` (default 4 %). On release: 0. Nudge does not change `bpm`. In Link mode nudge is local only (VERIFY that local rate deviations re-converge with Link; we instead implement nudge in Link mode as a series of small `RequestBeatAt` phase shifts). |
 | `TapTempo` | §8.4 |
 
 ### 8.4 Tap tempo
 
 ```text
-TapState { taps: [MonoNs; 8], n: u8, last: MonoNs }
+TapState { taps: [MonoNs; 8], n: u8, last: MonoNs }      // embedded in 06 TransportState.tap
 
 on tap(t):                                  // t = input timestamp from IO (MIDI/OSC/key), not frame time
     if n > 0 and (t − last > 2.0 s  or  t − last > 2.5 × current_interval): n = 0      // reset
@@ -868,16 +879,16 @@ on tap(t):                                  // t = input timestamp from IO (MIDI
     if tap.align_phase (default true) and n ≥ 4:
         // the last tap is a beat: shift phase so that beat_at(t) is an integer
         err = round(beat_at(t)) − beat_at(t)              // ∈ [−0.5, 0.5]
-        schedule phase slew of err beats over 1 beat (no discontinuity) — or Link request_beat_at_time
+        schedule phase slew of err beats over 1 beat (no discontinuity) — or Link RequestBeatAt
     if tap.downbeat_mode and this is the first tap of a new sequence: mark it bar start (err to next bar multiple)
 ```
 
-Timestamps come from the IO thread's arrival `MonoNs` (MIDI: `midir` timestamp mapped to mono), not frame times, so tap accuracy is not limited to the 16.7 ms frame grid.
+Timestamps come from the IO thread's arrival `MonoNs` (MIDI: `midir` timestamp mapped to mono), not frame times, so tap accuracy is not limited to the 16.7 ms frame grid. Tap events arrive as `ControlEvent::Transport` and are applied at step 1a (01 §8.1).
 
-### 8.5 Ableton Link
+### 8.5 Ableton Link (M2)
 
 * Library: `rusty_link` (Rust bindings to Link's C extension `abl_link`). VERIFY exact crate API names; the semantics used below are Link's documented model: a shared **timeline** (tempo + beat↔time mapping), **phase** relative to a **quantum**, and optional **start/stop sync**.
-* **Link thread** (01 C18): owns the `AblLink` instance. Every 2 ms (500 Hz) it captures the *app* session state (not RT-safe; fine on this thread) and publishes:
+* **Link thread** (01 §3.1, SC-05-10): owns the `AblLink` instance. Every 2 ms (500 Hz) it captures the *app* session state (not RT-safe; fine on this thread) and publishes on `link_state` (C18):
 
 ```rust
 #[derive(Copy, Clone)]
@@ -894,17 +905,18 @@ pub struct LinkSnapshot {
 ```
 
 * **Clock mapping:** Link's clock (`clock_micros`) is monotonic but may not equal our `MonoNs` source (01 §4.2 VERIFY). The Link thread maintains a `ClockMap` from paired samples `(link_micros, MonoNs)` taken back-to-back (min-RTT filtering over the last 32 pairs).
-* **Render use:** `beat_at(t) = snap.beat_at_capture + (map(t) − snap.link_micros)·tempo/60e6`, i.e. linear extrapolation from the latest snapshot (tempo is piecewise constant). When a new snapshot differs from extrapolation by > 0.002 beats (tempo change by a peer), Render **slews** to it over `link.slew_beats` (default 0.25 beats) unless the error exceeds 0.25 beats (then it steps and sets `discontinuity`).
-* **Requests from Render/Control → Link thread** (SPSC ring `link_cmd`, capacity 64): `SetTempo{bpm, at}`, `RequestBeatAt{beat, at, quantum}`, `SetPlaying{bool, at}`, `Enable(bool)`, `StartStopSync(bool)`. The Link thread commits via app session state.
+* **Render use** (inside 06's step-1b advance, state in `TransportState.link: LinkRt`): `beat_at(t) = snap.beat_at_capture + (map(t) − snap.link_micros)·tempo/60e6`, i.e. linear extrapolation from the latest snapshot (tempo is piecewise constant). When a new snapshot differs from extrapolation by > 0.002 beats (tempo change by a peer), Render **slews** to it over `link.slew_beats` (default 0.25 beats) unless the error exceeds 0.25 beats (then it steps and sets `discontinuity`).
+* **Requests to the Link thread** go over two SPSC rings, one per producer (ERRATA E20): `link_cmd_rt` (C33, Render → Link: `RequestBeatAt{beat, at, quantum}`, `SetPlaying{bool, at}`, and the Lead-policy tempo/phase publication of 06 §7.7) and `link_cmd_ctl` (C34, Control → Link: `SetTempo{bpm, at}`, `Enable(bool)`, `StartStopSync(bool)`), capacity 64 each. The Link thread commits via app session state.
 * **Quantum:** `quantum = time_sig.num · 4 / time_sig.den` (bar length). Launch quantization uses the Link-aligned beat timeline, so a `Bars(1)` launch lands on the same downbeat as Ableton Live peers with the same quantum. Quantization grids larger than the quantum (2/4/8 bars) are aligned to multiples of `n·quantum` on the *session beat timeline* — Link only guarantees phase within one quantum, so two apps may disagree about "which bar of 4" unless their beat counts agree (they do when both joined with the same beat origin; VERIFY in Live interop testing). Option `link.big_quantum = 4 bars` uses `quantum = 16` for phase alignment when all peers are LuxGraph or set equally.
 * **Start/stop sync** (`link.start_stop_sync`, default **off** for lighting — a DJ stopping Live should not stop lights): when on, `Play/Stop` are proposed to the session and applied at the next quantum boundary when observed.
 * **Latency compensation:** we evaluate the Link beat at the frame's *wire* time (`frame_time + output_latency`, §14.6) for `beat_at_wire`, so beat-locked looks hit when Live's audio hits (Live already compensates its own output latency against the Link timeline; VERIFY).
-* Link disabled ⇒ `TempoSource::Internal` continues seamlessly from the last tempo/phase.
+* Link disabled ⇒ `TransportSource::Internal` continues seamlessly from the last tempo/phase.
+* Interaction with the arrangement tempo map (Lead/Follow policy) is 06 §7.7.
 
 ### 8.6 MIDI clock in/out (M4)
 
-* **In:** 0xF8 timing clock (24 PPQN), 0xFA Start, 0xFB Continue, 0xFC Stop, 0xF2 Song Position Pointer (14-bit, in MIDI beats = 16th notes = 6 clocks). The IO thread timestamps each 0xF8, fits tempo with a 2nd-order PLL over the last 48 pulses (2 beats), jitter-robust (median of 24-pulse intervals for lock-in), and publishes `MidiClockSnapshot { bpm, beat_at, locked }` like Link.
-* **Out:** a dedicated timer on the IO thread sends 0xF8 at `bpm·24/60` Hz from the transport anchor (published by Render via readback at 30 Hz plus extrapolation), with `midi_clock_out.offset_ms` latency compensation. Start/Stop/SPP follow transport. VERIFY achievable jitter on each OS (target < 1 ms).
+* **In:** 0xF8 timing clock (24 PPQN), 0xFA Start, 0xFB Continue, 0xFC Stop, 0xF2 Song Position Pointer (14-bit, in MIDI beats = 16th notes = 6 clocks). The IO thread timestamps each 0xF8, fits tempo with a 2nd-order PLL over the last 48 pulses (2 beats), jitter-robust (median of 24-pulse intervals for lock-in), and publishes `MidiClockSnapshot { bpm, beat_at, locked }` on `midi_clock` (C36), consumed in 06's step-1b advance (`TransportState.midi_clock: MidiClockRt`).
+* **Out:** a dedicated timer on the IO thread sends 0xF8 at `bpm·24/60` Hz extrapolated from 06's `TransportClock` (`transport_clock`, C22, published by Render each tick), with `midi_clock_out.offset_ms` latency compensation. Start/Stop/SPP follow transport. MIDI is not an output socket, so this stays on IO (01 T2 / SC-04-5 concern UDP output sockets only). VERIFY achievable jitter on each OS (target < 1 ms).
 
 ---
 
@@ -934,6 +946,9 @@ pub struct TrackPlay {
 pub struct ClipInstance {
     pub clip: u32,                         // dense clip idx in this epoch
     pub program_instance: u32,             // 02 ProgramInstance idx
+    pub voice: u8,                         // 02 GraphOwner::Clip{track, clip, voice} (ERRATA E9): 0 normally; 1 when the
+                                           // other instance on this track (or a timeline placement, 06 §6.3) already uses
+                                           // voice 0 of the same clip (A→A retrigger/crossfade)
     pub launch_beat: f64,                  // beat of the (quantized) launch boundary
     pub launch_mono: MonoNs,               // engine time of the boundary
     pub offset: f64,                       // start offset (legato/start_offset), in clip time base
@@ -948,7 +963,7 @@ pub struct PendingLaunch {
     pub kind: PendingKind,                 // Launch{clip, velocity} | Stop | StopAndBackToArr
     pub at_beat: f64,                      // NaN when Quantize::None (next frame)
     pub requested_mono: MonoNs,
-    pub source: SourceTag,
+    pub source: SourceTag,                 // 01 §5.3 (single definition, ERRATA E11)
     pub legato: bool,
     pub transition: Option<TransitionRef>, // scene override
 }
@@ -965,7 +980,9 @@ API clip.launch ─► Control: resolve ids → indices (current epoch) ──�
 
 ```rust
 #[derive(Copy, Clone)]
-pub struct ClipEvent {                     // concrete definition of 01's ControlEvent::Clip payload
+pub struct ClipEvent {                     // concrete definition of 01's ControlEvent::Clip payload. `ClipEvent` names
+                                           // only this control payload; 02's graph lifecycle events are
+                                           // NodeEvent::{ClipLaunch, ClipRetrigger, ClipStop} (ERRATA E10)
     pub kind: ClipEventKind,
     pub track: u16, pub slot: u16,         // dense indices in `epoch`
     pub quant: QuantOverride,              // UseClip | Force(Quantize) | Now
@@ -983,12 +1000,13 @@ The API's `clip.launch` returns `scheduled_at_beats` computed by Control from th
 ### 9.3 Quantized scheduling algorithm
 
 ```text
-fn schedule(ev, tp: &TransportState, settings) -> f64 /* at_beat or NaN */:
+fn schedule(ev, snapshot: &TransportSnapshot /* 06 §7.2 */, settings) -> f64 /* at_beat or NaN */:
     q = effective_quantize(ev.quant, clip.launch.quantize, track.launch_quantize, settings.global_quantize)
-    if q == None or !tp.playing && !settings.launch_starts_transport && !install_mode: return NaN  // next frame
-    if !tp.playing: start transport now (Play), beat origin 0 → boundary = 0 → launch this frame
-    g = q.grid_beats(tp.time_sig)
-    b_in = tp.beat_at(ev.ts)                       // beat when the performer pressed, not when we processed it
+    playing = snapshot.is_playing()                // 06 accessor (PlayState Playing or Chasing)
+    if q == None or !playing && !settings.launch_starts_transport && !install_mode: return NaN  // next frame
+    if !playing: start transport now (Play, applied through 06), beat origin 0 → boundary = 0 → launch this frame
+    g = q.grid_beats(snapshot.time_sig)
+    b_in = snapshot.beat_at(ev.ts)                 // beat when the performer pressed, not when we processed it
     prev = floor(b_in / g) * g
     if b_in − prev <= settings.late_grace and prev >= last_boundary_consumed[track]:
         return prev                                // late hit: launch "on the beat that just passed"
@@ -996,7 +1014,7 @@ fn schedule(ev, tp: &TransportState, settings) -> f64 /* at_beat or NaN */:
 ```
 
 * **Late grace** (default 1/16 beat ≈ 117 ms at 128 BPM): a pad hit slightly after the downbeat launches *as if* on the downbeat; the clip starts with `clip_beat = beat_now − prev` (phase-correct, no visible lag apart from the first frame). Set to 0 for strict Ableton behaviour.
-* **Execution:** at step 2 of each tick, for each track with `pending.at_beat ≤ beat_at_frame_end` (the frame interval `[beat(t_k), beat(t_{k+1}))` contains the boundary) the launch executes in this frame. Sub-frame offset: the instance's `clip_beat` at this frame is `beat_frame − at_beat` (may be slightly positive) — clip animation is exactly phase-locked to the grid even though the visual start is quantized to the frame grid.
+* **Execution:** at step 2 of each tick (after 06's transport steps 1a–1b and arrangement step 1c, 01 §8.1), for each track with `pending.at_beat ≤ beat_at_frame_end` (the frame interval `[beat(t_k), beat(t_{k+1}))` contains the boundary) the launch executes in this frame. Sub-frame offset: the instance's `clip_beat` at this frame is `beat_frame − at_beat` (may be slightly positive) — clip animation is exactly phase-locked to the grid even though the visual start is quantized to the frame grid.
 * **Tempo changes while pending:** the boundary is stored in *beats*, so it moves with tempo automatically.
 * **Re-press while pending:** replaces the pending launch (latest wins). Pressing the *same* pending clip again with `quant = Now` (double-tap within 300 ms, configurable) forces an immediate launch ("launch now" for long quantization such as 8 bars).
 * **Countdown:** readback exposes `pending.at_beat − beat` per track so UI/controllers can blink in time (07; controller LED blink rate = quantization grid).
@@ -1037,13 +1055,13 @@ Launching scene `s` (`ClipEventKind::LaunchScene`):
 
 VERIFY Repeat release behaviour against Ableton (we stop on release; Ableton documentation describes repeated triggering "as long as the mouse switch/key is held"). Gate/Repeat track the physical control by `gate_id`; if the input device disconnects, all its gates release (§18).
 
-`retrigger` (Trigger mode, press on the playing clip): `Restart` (default: relaunch quantized; 02 Retrigger event), `Continue` (no-op), `Ignore`.
+`retrigger` (Trigger mode, press on the playing clip): `Restart` (default: relaunch quantized; 02 `NodeEvent::ClipRetrigger`), `Continue` (no-op), `Ignore`.
 
 Velocity: `gain = 1 − velocity_amount · (1 − velocity)` multiplies the instance's intensity.
 
 ### 10.2 Legato
 
-If the launched clip has `legato = true` and another clip is playing on the track, the new instance starts at the **same clip position** as the outgoing instance (`offset = outgoing.clip_pos mod new.loop_len`), not at its start offset, and still waits for quantization (Ableton behaviour). Useful for switching between variations of the same pattern without losing phase. Legato also suppresses the 02 `Launch` reset (sent as `Retrigger{continue_phase}`), so stateful nodes continue.
+If the launched clip has `legato = true` and another clip is playing on the track, the new instance starts at the **same clip position** as the outgoing instance (`offset = outgoing.clip_pos mod new.loop_len`), not at its start offset, and still waits for quantization (Ableton behaviour). Useful for switching between variations of the same pattern without losing phase. Legato also suppresses the 02 `NodeEvent::ClipLaunch` reset (sent as `NodeEvent::ClipRetrigger{continue_phase}`), so stateful nodes continue.
 
 ### 10.3 Clip time and looping
 
@@ -1096,7 +1114,7 @@ pub enum TransitionKind {
 pub enum FadeCurve { Linear, Smooth /* smoothstep */, EqualPower, ExpIn, ExpOut }
 ```
 
-Instances per track: **2** (current + outgoing) plus one **held frame** buffer per track:
+Instances per track: **2** (current + outgoing) plus one **held frame** buffer per track. Instance identity is 02's `GraphOwner::Clip { track, clip, voice }` (02 owns the enum, ERRATA E9): different clips on the two instances both use `voice: 0`; when the incoming and outgoing instance are the **same clip** (retrigger or A→A crossfade, from the session or from overlapping timeline placements in 06), the incoming one takes the voice not in use (0 ↔ 1), so their `StateKey`s never collide. Voice 0 is shared by a clip's session slot and all its timeline placements (06 §6.3).
 
 ```text
 fn produce_track_frame(t):                       // MixOp::EvalTrack
@@ -1109,12 +1127,12 @@ fn produce_track_frame(t):                       // MixOp::EvalTrack
         (None, Some(b))      → frame = b · fade_in_gain(cur)
         (Some(a), None)      → frame = a · fade_out_gain        (track stopping)
         (Some(a), Some(b))   → frame = transition_kernel(kind, a, b, p)   // Graph: run transition instance
-    when p reaches 1: retire `out` (02 Stop event), held.active = false
+    when p reaches 1: retire `out` (02 NodeEvent::ClipStop), held.active = false
 ```
 
 * **Interrupted transition** (launch C while A→B is in progress): render the current transition output into `held.buf` (one copy, already computed this frame), retire A, make B the outgoing instance? — No: B is replaced as well. Rule: `held ← current composite`; outgoing = none; current = C; transition runs `held → C`. The held frame is static (frozen) during the new transition; with typical transition lengths (≤ 2 beats) this is visually acceptable and bounds the instance count to 2. Alternative designs: §23 Q5.
-* **Retrigger of the playing clip with a non-Cut transition:** same mechanism: `held ← current frame`, restart instance, transition `held → restarted`.
-* Transition graph instances: one per (track, transition graph) pair in use (`GraphOwner::Transition { track }`, §22 SC-05-6 / 02 addition). The progress value is fed through the graph's `progress` interface port; `a`/`b` exported slots are bound as inputs.
+* **Retrigger of the playing clip with a non-Cut transition:** same mechanism: `held ← current frame`, restart instance (on the other voice, so the restarted instance gets fresh state while the old one is retired), transition `held → restarted`.
+* Transition graph instances: one per (track, transition graph) pair in use (`GraphOwner::Transition { track }`, 02 §4.2; SC-05-6 folded into spine). The progress value is fed through the graph's `progress` interface port; `a`/`b` exported slots are bound as inputs.
 * Stopping a track: outgoing = current with `FadingOut` using `fade_out` (or Cut). Stop with transition kind `Graph` uses black as `b`.
 
 ### 10.6 Stop buttons
@@ -1146,9 +1164,9 @@ Shared rules with 06 (06 owns the timeline, recording and automation lanes; 05 o
 | R3 | Moving a live param that has an **automation lane** (06) sets `live_active` on that slot (01 base-value resolution: live value beats arrangement value) ⇒ "automation overridden" for that param. |
 | R4 | **Back to Arrangement** (`/transport/back_to_arrangement` action; button lit while any track is in Session or any automated param is overridden): all tracks → `Arrangement`, and `ReleaseSlot` for every slot that has an automation lane and is `live_active`. Non-automated live overrides are kept (a performer's master intensity setting is not reset). |
 | R5 | Back to Arrangement is immediate by default; option `back_to_arr_quantize` (default None) schedules it at the next grid boundary. The transition from session clip to arrangement clip uses the track's transition spec. |
-| R6 | Transport `Stop` does not change sources. `Locate` does not change sources. |
+| R6 | Transport `Stop` does not change sources. `Locate` does not change sources. (What session and arrangement tracks render while stopped is the single stop table in 06 §7.4.) |
 | R7 | Scene launch switches only tracks whose scene slot launches a clip or has a stop button. |
-| R8 | Arrangement recording (06) captures session launches as arrangement clips and live param changes as automation; while recording, R2 does **not** silence the arrangement for tracks being recorded (Ableton-like: recording overwrites). 06 defines the details; 05 emits `RtEvent::ClipStarted/ClipStopped{track, clip, at_beat}` and param changes come from readback. |
+| R8 | Arrangement recording (06) captures session launches as arrangement clips and live param changes as automation; while recording, R2 does **not** silence the arrangement for tracks being recorded (Ableton-like: recording overwrites). 06 defines the details; 05 emits `RtEvent::ClipStarted/ClipStopped{track, clip, at_beat, song_secs, content_offset, transition, …}` (§21.1; 06 §10 uses these names, ERRATA E10) and param changes come from readback. |
 | R9 | At project load, every track starts in `playback_default` (default `Arrangement`). |
 
 ### 11.2 Arrangement clips evaluation
@@ -1244,7 +1262,7 @@ for each target slot T (routes grouped by target at compile):
     T.resolved = from_norm(n)
 ```
 
-* Graph params: `resolved − smoothed` (the offset, in native units) is written through 02's `ModSink::add(slot, offset)` into `ModBlock`, because 02 composes `value = base + Σ offsets` (02 §3.7) after in-graph wiring. For graph params that are **wired in-graph** (02 "driven"), modulation still applies as an offset to the wired value (documented). Mixer/transport/output params (not in a graph) use `SlotState.resolved` directly.
+* Graph params: live storage is 01's `RtState.slots: [SlotState]` addressed by `SlotId` — the only live-value store (ERRATA E6; there is no `LiveParamTable`/`LiveBindingId`). 02's `ParamLayout` holds, per param slot, the 01 `SlotId` allocated by the Compiler from `ParamTable`, and 02 composes the `ParamBlock` as base = `slots[id].smoothed` → in-graph wiring → `ModBlock` offset → clamp (02 §3.7). 05 therefore writes `resolved − smoothed` (the offset, in native units) through 02's `ModSink::add(slot, offset)` into `ModBlock` (02 owns `ModSink`/`ModBlock`), and never writes graph params any other way. For graph params that are **wired in-graph** (02 "driven"), modulation still applies as an offset to the wired value (documented). Mixer/transport/output params (not in a graph) use `SlotState.resolved` directly.
 * Enum/bool targets: modulation is applied in normalized space then quantized (`Steps(n)` curve implicit) — e.g. an LFO cycling blend modes. Allowed only if `ParamMeta.modulatable`.
 * Trigger targets: a modulator gate/trigger output can drive a Trigger param (route with `mode = Replace`, edge ⇒ trigger).
 * Colour targets: per-component in OKLCh (hue wraps).
@@ -1404,7 +1422,7 @@ fn on_midi(port, bytes, ts):
         v = assemble(e, msg)            // 14-bit MSB/LSB pairing (LSB within 10 ms window, else MSB-only), NRPN state machine
         match e.target:
             Slot(s, meta)  → norm = transform(e, v); norm = takeover(e, norm)?;   // may swallow
-                             io_to_render.push(SetSlotNorm{slot: s, norm, source: Midi(port), epoch})
+                             io_to_render.push(SetSlotNorm{slot: s, norm, source: SourceTag::Midi, epoch})   // SourceTag: 01 §5.3
                              (coalesced per slot when the ring is congested, 01 C4)
             Action(a)      → dispatch_action(a, msg, ts)      // ClipEvent / Transport / overrides (§13.3)
             Relative(r)    → resolve via ControllerSession then as Slot/Action
@@ -1461,7 +1479,7 @@ fn takeover(e, hw):                                   // hw, param in normalized
 
 ### 13.6 Controller profiles
 
-A profile is a data file (`luxgraph/controller-profile@1.0.0`, JSON; shipped in `assets/controllers/`, user-overridable) describing a device's controls, init messages, LED feedback protocol and default templates.
+A profile is a data file (JSON, schema tag `luxgraph/controller-profile@1` per 06 §16.1, which is the single authority for files and tags — ERRATA E18; shipped in `assets/controllers/`, user-overridable in the project under `mappings/profiles/`) describing a device's controls, init messages, LED feedback protocol and default templates.
 
 ```rust
 pub struct ControllerProfile {
@@ -1533,7 +1551,7 @@ pub enum MappingCommand {
     Bind { m: Mapping }, Unbind { id: MappingId }, Update { id: MappingId, patch: MappingPatch },
     ApplyTemplate { device: DeviceRef, profile: CompactString, template: CompactString, options: TemplateOptions },
     RemoveDeviceMappings { device: DeviceRef },
-    SetProfileOverride { profile: CompactString, json: serde_json::Value },   // user-tweaked profile stored in project
+    SetProfileOverride { profile: CompactString, json: serde_json::Value },   // user-tweaked profile stored in project: mappings/profiles/ (06 §16.1)
 }
 ```
 
@@ -1581,7 +1599,7 @@ Two-stage tracker (in the spirit of autocorrelation tempo estimation + causal be
 2. **Phase:** a cumulative score / phase-locked oscillator: predicted next beat = last beat + period; search window ±20 % around the prediction for the onset-envelope peak weighted by a Gaussian; update phase with gain 0.2 (PLL) and period with gain 0.05.
 3. **Confidence** = normalized ACF peak height × phase consistency (variance of recent beat-error). Downbeat detection is **M5** (08 music intelligence); until then bar phase comes from the transport (`beat mod beats_per_bar`) or from a user "tap downbeat".
 
-Outputs `bpm`, `beat_phase` (0..1, extrapolated to snapshot time), `beat_count` (monotonic), `last_beat_mono`, `confidence`. `TempoSource::AudioFollow` (§8.2) drives the transport from these (slewed; `follow.min_conf`).
+Outputs `bpm`, `beat_phase` (0..1, extrapolated to snapshot time), `beat_count` (monotonic), `last_beat_mono`, `confidence`. `TransportSource::AudioFollow` (06 enum; semantics §8.2) drives the transport from these (slewed; `follow.min_conf`).
 
 ### 14.6 Latency compensation
 
@@ -1632,7 +1650,7 @@ A simpler alternative for operators who think in **cues and GO**, built on the s
 ```rust
 pub type CueListId = Id<CueList>; pub type CueId = Id<Cue>;
 
-pub struct CueList {                          // Document.cue_lists (§22 SC-05-5)
+pub struct CueList {                          // Document.cue_lists (SC-05-5); file performance/cues.json, tag per 06 §16.1
     pub id: CueListId, pub name: CompactString,
     pub cues: imbl::Vector<Cue>,              // ordered; numbering is display-only (1, 1.5, 2 …)
     pub mode: CueListMode,                    // Tracking (default) | NonTracking
@@ -1710,7 +1728,9 @@ pub enum CueOp { Go(CueListId), Back(CueListId), Goto(CueListId, CueId), Release
 | **Flash / bump** | strip gain + master flash layer (§16.4) | 1 frame | momentary (default) | no |
 | **Grand master** | `/master/intensity` (mixer, linear) | 1 frame | — | doc/live |
 | **Strobe limiter** | master epilogue (§16.5) | 0 frames (same-frame) | auto | settings |
-| **Output-safe limits** | 04 colour pipeline (max brightness, power limiting) | — | — | config |
+| **Output-safe limits** | 04 colour pipeline (per-output brightness, power limiting) | — | — | config |
+
+Master level and limiter hand-off to 04 (ERRATA E8, SC-05-9): the master `Frame` leaves 05 **already scaled by `/master/intensity` and strobe-limited**. 04's colour stage 1 is `output · port · prop_brightness` only; there is no `/master/brightness` slot and no limiter-multiplier slot, so master is applied exactly once (here).
 
 ### 16.2 Panic — 05's responsibilities within 01 §16.3
 
@@ -1753,7 +1773,7 @@ pub enum FlashTarget { Track(TrackId), Master, Selection(SelectionKey) }
 
 ### 16.5 Strobe / flash limiter (photosensitivity safety)
 
-**Purpose.** Reduce the risk of photosensitive seizures by limiting large-area luminance flashing above ~3 flashes per second. This is a *risk-reduction* feature, not a compliance certification for any venue regulation. On by default; turning it off requires an explicit, logged acknowledgement and shows a persistent warning (Studio + status). Agrees with 02 §F17/Q14 (node-level strobe defaults) — this limiter is the engine-level backstop.
+**Purpose.** Reduce the risk of photosensitive seizures by limiting large-area luminance flashing above ~3 flashes per second. This is a *risk-reduction* feature, not a compliance certification for any venue regulation. On by default; turning it off requires an explicit, logged acknowledgement and shows a persistent warning (Studio + status). Changing `SafetySettings` requires the `safety.config` permission, which is never grantable to agents or the co-pilot (01 §15.2, SC-08-1). Agrees with 02 §F17/Q14 (node-level strobe defaults) — this limiter is the engine-level backstop.
 
 **Reference criteria** (adapted from WCAG 2.x SC 2.3.1 "Three Flashes or Below Threshold" and its definitions of *general flash* and *red flash* thresholds; VERIFY exact current definitions, especially the WCAG 2.2 red-flash definition, and their applicability to stage lighting):
 
@@ -1797,12 +1817,15 @@ Per frame:
 
 ## 17. Real-time budget and per-thread responsibilities
 
-### 17.1 Render step mapping (spine §5.4, 01 §8.1)
+### 17.1 Render step mapping (spine §5.4, 01 §8.1 — normative order, ERRATA E19)
 
 | Step | 05 work | Budget (desktop GPU, 1 M px) | Budget (Pi 5 CPU, 100 k px, 40 Hz) |
 |---|---|---|---|
-| 1 clocks | transport advance, Link extrapolation/slew, tap/nudge, MIDI clock snapshot | 2 µs | 5 µs |
-| 2 drain | `ControlEvent`s → slots, clip events, cue ops; launch scheduler; follow actions; auto-pilot; cue player; back-to-arr | 20 µs | 60 µs |
+| 0 swap | apply `ShowSwap` (new `MixerProgram`/`ModulationProgram`/`CueProgram`, `SessionRemap`) | — | — |
+| 1a transport events | (06) drain `ControlEvent::Transport`; 05's tap/nudge/SetBpm semantics applied here | — | — |
+| 1b transport advance | (06 owns the advance) 05 tempo inputs: Link extrapolation/slew (C18), MIDI clock snapshot (C36), AudioFollow, flywheel | 2 µs | 5 µs |
+| 1c arrangement | (06) — 05 consumes its per-track output in step 4 | — | — |
+| 2 drain + launch | remaining `ControlEvent`s → slots, clip events, cue ops; launch scheduler (using this frame's `snapshot.beat_at()`/`time_sig`); follow actions; auto-pilot; cue player; back-to-arr | 20 µs | 60 µs |
 | 3 modulation | ModulationProgram (≤ 256 mods, ≤ 4096 routes), morphs | 50 µs | 150 µs |
 | 4–6 | track frames (02 graphs), transitions, scope, inserts (02), composite, sends, buses, master, flash, limiter, meters | mixer-own ≈ 0.1 ms per strip (bandwidth-bound) | ≈ 0.5 ms per strip (8 strips ≈ 4 ms) |
 
@@ -1816,15 +1839,15 @@ Per frame:
 |---|---|---|
 | IO | MIDI/OSC/HID decode, MappingTable lookup, takeover, learn, ControllerSession, LED feedback (30 Hz), MIDI clock in PLL / out timer | MIDI in → `io_to_render` push < 50 µs; no blocking on Control; feedback sends via non-blocking `midir` output (VERIFY midir send is non-blocking on all OSes; else a dedicated MIDI-out thread with an SPSC ring) |
 | Audio analysis | STFT, bands, onsets, tempo/phase | per hop < 0.5 ms (Pi 5); preallocated |
-| Link | session capture (500 Hz), commands | may block briefly; never waited on |
+| Link | session capture (500 Hz), commands from `link_cmd_rt` (C33, Render) and `link_cmd_ctl` (C34, Control) | may block briefly; never waited on |
 | Control | commands, readback-driven API predictions, Capture/RecordCue, learn begin/end | normal |
-| Compiler | MixerProgram, ModulationProgram, MappingTable, CueProgram, SafetyRt zones | normal; incremental per dirty class: `MIXER`, `SESSION`, `MODULATION`, `MAPPING` (01 §7.2 classes) |
+| Compiler | MixerProgram, ModulationProgram, MappingTable, CueProgram, SafetyRt zones | normal; incremental per dirty class: `MIXER`, `SESSION`, `MODULATION`, `MAPPING` (01 §7.2 classes). M0: no Compiler thread — Control compiles the `MixerProgram` once, synchronously, as part of the full show compile at load |
 
 ### 17.3 Recompile and carry-over
 
-* `SessionRemap` (01 §7.6): playing/pending instances carried by `(TrackId, ClipId)`; a removed playing clip fades out using its own `fade_out` (or a 250 ms default); a moved clip (other slot, same track) keeps playing; a clip moved to another track keeps playing on the **new** track (its instance key changes ⇒ 02 state is not carried: documented).
+* `SessionRemap` (01 §7.6): playing/pending instances carried by `(TrackId, ClipId, voice)`; graph state follows 01 §7.6's `StateKey` (instance = 02 `GraphInstanceId` = hash of `GraphOwner::Clip{track, clip, voice}`); a removed playing clip fades out using its own `fade_out` (or a 250 ms default); a moved clip (other slot, same track) keeps playing; a clip moved to another track keeps playing on the **new** track (its instance key changes ⇒ 02 state is not carried: documented).
 * Modulator state carried by `ModulatorId` (phase continuity); route smoothing state by `ModRouteId`.
-* Auto-pilot, cue player, transport carried by value.
+* Auto-pilot and cue player carried by value; the transport (06 `TransportState`, including 05's tap/Link/MIDI-clock sub-state) is carried by 06.
 * IO-side state (takeover, ControllerSession) is keyed by `MappingId` and device, survives MappingTable swaps.
 
 ---
@@ -1916,7 +1939,7 @@ Cases: each launch mode (Gate release before boundary cancels; Toggle stop; Repe
 
 * Allocation guard (01 §19) around 10 000 frames of: 16 tracks, 4 groups, 4 buses, 64 modulators, 512 routes, crossfading auto-pilot, cue list with fades, limiter on — zero allocations (CPU backend).
 * Worst-case timing benchmark (criterion) per op on reference machines; regression gate +15 %.
-* IO latency test: virtual MIDI port (ALSA seq on Linux CI) → note → packet on virtual receiver (tools/); assert p99 < 1 frame + 2 ms (spine §15) with `FrameLocked` outputs.
+* IO latency test: virtual MIDI port (ALSA seq on Linux CI) → note → packet on the virtual receiver (`tools/lux-recv`); assert p99 < 1 frame + 2 ms (spine §15) with `FrameLocked` outputs.
 
 ### 19.6 Decoder and device tests
 
@@ -1939,7 +1962,7 @@ Cases: each launch mode (Gate release before boundary cancels; Toggle stop; Repe
 ### 19.8 Integration tests
 
 * Two engines in one process with Link enabled on loopback: tempo change on one propagates; quantized launches on both land on the same beat (± 1 ms in virtual time). Plus a manual interop checklist with Ableton Live (M2 exit).
-* End-to-end show: load sample project → MIDI script launches scenes/flash/panic → virtual receiver frames compared to golden dump (with 02/03/04).
+* End-to-end show: load sample project → MIDI script launches scenes/flash/panic → `tools/lux-recv` frames compared to golden dump (with 02/03/04).
 * Soak: 12 h auto-pilot run with random launches/recompiles every 30 s; no leaks (RSS stable ±2 %), no dropped frames beyond budget, no stuck gates.
 
 ---
@@ -1948,8 +1971,8 @@ Cases: each launch mode (Gate release before boundary cancels; Toggle stop; Repe
 
 | M | 05 scope | Exit tests |
 |---|---|---|
-| **M0 First light** | **Minimal and concrete:** `Track` (Content only, no groups), `Master`; each track plays **one fixed content graph** (a degenerate single "current clip" set by loader/command — no grid, no quantization); `ChannelStrip` with opacity, intensity, blend ∈ {Normal, Add, Max, Multiply, Screen} (the 02 M0 kernel set), mute; master `intensity`; `MixerProgram` with ops `Clear/EvalTrack/Composite/MasterOut` on the **CPU** backend; transport with fixed internal BPM (so 02 beat-synced generators/`ctl.lfo` have a beat), Play/Stop; blackout/panic via 01 overrides; `MixerCommand::{AddTrack, RemoveTrack}` + `Set` paths `/tracks/{t}/mixer/{opacity,intensity,blend,mute}`, `/master/intensity`. | §5.5 golden values (5 modes); two-track mix golden frame through virtual receiver; zero-alloc test on mixer; serialization round-trip |
-| **M1 Studio** | All blend modes in §5.3 incl. Mask/HTP/LTP (soft light etc. per 02); groups; inserts (track/bus/master) with bypass & dry/wet; buses + sends (pre/post); solo-in-place, solo_safe; track scope (selection, feather, canvas); GPU mixer kernels; meters + `MeterBlock`; undoable mixer commands; tap tempo, BPM edit; simple **clip slots without quantization** (launch = immediate, Cut) so Studio can switch content | solo matrix, property mixer-vs-reference, GPU/CPU parity goldens |
+| **M0 First light** (unified M0 scope, ERRATA-review-1) | **Exactly the unified M0 mixer item:** two content tracks (`Track`, `TrackKind::Content` only, no groups, buses, inserts, sends, scopes or solo), each with **one fixed graph** given in `performance/mixer.json` (one clip per track, owner `GraphOwner::Clip { track, clip, voice: 0 }`, playing from load — no slot grid, scenes, launch scheduling, quantization or transitions); `ChannelStrip` opacity / intensity / mute / blend with 5 modes {Normal, Add, Multiply, Screen, Max} (the 02 M0 `lux-render::blend` set); `Master` with linear `/master/intensity` only (no flash, fade-to-black or strobe limiter); `MixerProgram` with ops `Clear` / `EvalTrack` / `Composite` / `MasterOut` on the **CPU** backend, zero-alloc in steady state. `mixer.json` is deserialized directly into the imbl Document by 06's read-only M0 loader (SchemaTag major check); there are no `MixerCommand`s, undo or save, and the `MixerProgram` is built by Control in the synchronous full compile (no Compiler thread). Live values: `/tracks/{t}/mixer/{opacity,intensity,blend,mute}` and `/master/intensity` slots, set only via `lux-engine run --set path=value` → Control → `ControlEvent::SetSlot` (no network API). **Not in 05's M0:** transport (06 M0 owns it: Internal source, constant BPM, Play/Stop CLI flags, `TransportSnapshot` → `TimeInfo`), tap/Link/MIDI clock/audio, mapping, modulation, panic/flash/limiter, IO/Audio/Link threads. Blackout is 01/04's SIGUSR1 toggle and `OutputOverrides`, not a 05 feature. | §5.5 blend golden values (5 M0 modes, CPU); two-track golden frame end to end through `tools/lux-recv`; blocking CI steady-state zero-allocation test covering the mixer (with render, colour and output); demo project load (`mixer.json` deserialization) |
+| **M1 Studio** | `MixerCommand`s (`AddTrack`, `RemoveTrack`, `MoveTrack`, …) with undo and `Set` paths via the live-ops API; Document serialization round-trip for mixer types; Compiler-thread incremental `MixerProgram` compile; all blend modes in §5.3 incl. Mask/HTP/LTP (soft light etc. per 02); groups; inserts (track/bus/master) with bypass & dry/wet; buses + sends (pre/post); solo-in-place, solo_safe; track scope (selection, feather, canvas); GPU mixer kernels; meters + `MeterBlock`; undoable mixer commands; tap tempo, BPM edit; simple **clip slots without quantization** (launch = immediate, Cut) so Studio can switch content | solo matrix, property mixer-vs-reference, GPU/CPU parity goldens, serialization round-trip |
 | **M2 Live** | Full Session: clips (timing, launch settings, fades), scenes, global/clip quantization with late grace, launch modes, legato, retrigger, follow actions, transitions (Cut/Crossfade/FTB/UseClipFades/Graph), stop buttons, graph readiness; crossfader + curves + XfadeAssign; **deck layout preset** + auto-change/auto-pilot; modulation system (all types except Clip signal/Graph → M2 late), routes, macros, cycles; MIDI/OSC mapping + learn + takeover; controller profiles: APC mini mk2, APC40 mkII, Launchpad X / Mini mk3, TouchOSC; LED feedback; audio analysis (bands, onsets, beat/BPM, AudioFollow) + latency compensation (configured offsets); **Ableton Link** (tempo, phase, quantum; start/stop sync optional); panic/flash/FTB; **strobe limiter (on by default)**; cue mix (preview solo) | §19.4 scenario suite; Link two-engine test + Live interop checklist; audio corpus metrics; limiter goldens; IO latency p99 |
 | **M3 Stage** | Push 2 (no display), MIDI Fighter Twister/3D, generic DJ profile; HID/gamepads; DMX input as mapping source; HTP/LTP `AttrMerge` for fixture attribute params; blend of `Surface` textures per strip (projector content); remaining non-separable blend modes; OSC custom pattern feedback | surface blend goldens; HID tests |
 | **M4 Arrangement** | Back to Arrangement state machine wired to 06; ArrangementProgram-driven track playback; session→arrangement recording events; cue lists + action macros (CueProgram, tracking); show-mode wait_for_ready; MIDI clock in/out; DJ controller profiles (DDJ-FLX4, Hercules); tap-along latency calibration; time signatures & scene time-sig changes fully | R1–R9 tests; cue tests; MIDI clock jitter tests |
@@ -1965,14 +1988,15 @@ Cases: each launch mode (Gate release before boundary cancels; Toggle stop; Repe
 | Type | Crate | Consumers |
 |---|---|---|
 | `Track`, `TrackKind`, `ChannelStrip`, `Insert`, `InsertId`, `Send`, `SendTap`, `TrackScope`, `XfadeAssign`, `Bus`, `BusInputMode`, `Master`, `Slot`, `PlaySource` | lux-mixer | 01 (Document), 06 (file format), 07, 08 |
-| `Clip`, `GraphRef`, `ParamSnapshot`, `ClipTiming`, `LaunchSettings`, `LaunchMode`, `FollowActions`, `FollowAction`, `TransitionSpec`, `TransitionKind`, `Scene`, `Quantize`, `TimeSig`, `SessionSettings` | lux-show | 01, 02 (clip owners), 06, 07, 08 |
+| `Clip` (incl. `ref_bpm`, `envelopes` of 06's `ClipEnvelope` type), `GraphRef`, `ParamSnapshot`, `ClipTiming`, `LaunchSettings`, `LaunchMode`, `FollowActions`, `FollowAction`, `TransitionSpec`, `TransitionKind`, `Scene`, `Quantize` (the one quantizer name; 06 uses it, ERRATA E10), `TimeSig`, `SessionSettings` | lux-show | 01, 02 (clip owners), 06, 07, 08 |
 | `MixerCommand`, `SessionCommand`, `ModulationCommand`, `MappingCommand`, `CueCommand` + handlers | lux-mixer / lux-show / lux-io | 01 (Command enum), 07, 08 |
 | `MixerProgram`, `ModulationProgram`, `MappingTable`, `CueProgram`, `SafetyRt`, `SessionRemap` | lux-mixer / lux-show / lux-io | 01 (`CompiledShow`, `ShowSwap`) |
-| `TransportState`, `TransportSnapshot`, `SessionState`, `SessionSnapshot`, `MeterBlock`, `StripMeter`, `ModState` | lux-show / lux-mixer | 01 (`RtState`, `Readback`), 07 |
-| `TransportOp`, `ClipOp`, `SceneOp`, `ClipEvent`, `TransportEvent`, `SceneEvent`, `CueOp`, `PerfOp` (concrete) | lux-show | 01 (`LiveOp`, `ControlEvent`) |
+| `SessionState`, `SessionSnapshot`, `MeterBlock`, `StripMeter`, `ModState` | lux-show / lux-mixer | 01 (`RtState`, `Readback`), 07 |
+| Tempo-input sub-state embedded in 06's `TransportState`: `TapState`, `LinkRt`, `MidiClockRt`, `SourceState` (§8.1); semantics of `SetBpm`/`TapTempo`/`Nudge` | lux-show (`transport` module, 06 owns the struct) | 06 |
+| `ClipOp`, `SceneOp`, `ClipEvent` (the 01 `ControlEvent::Clip` payload only), `SceneEvent`, `CueOp`, `PerfOp` (concrete) | lux-show | 01 (`LiveOp`, `ControlEvent`) |
 | `RtEvent` 05 variants (below) | lux-show | 01 (C6), 06 (recording), 07 |
 | `AudioFeatures`, `AudioStatus`, `StemFeatures` | lux-io | 01 (C13), 02 (`FrameCtx.audio`), 08 |
-| `LinkSnapshot`, `MidiClockSnapshot` | lux-show / lux-io | 01 (C18) |
+| `LinkSnapshot`, `LinkCmd`, `MidiClockSnapshot` | lux-show / lux-io | 01 (C18 `link_state`, C33 `link_cmd_rt`, C34 `link_cmd_ctl`, C36 `midi_clock`), 06 (step 1b) |
 | `ControllerProfile`, `Mapping`, `InputSource`, `MapTarget`, `Action`, `Takeover` | lux-io | 07 (mapping UX), 08 (MCP tools) |
 | `Modulator`, `ModulatorKind`, `ModRoute`, `ModSource`, `Macro`, `CueList`, `Cue`, `CueAction` | lux-show | 06, 07, 08 |
 | `TimeInfo` population (beat, bpm, phases, clip_t, clip_beat, clip_progress, discontinuity) | lux-show | 02 |
@@ -1981,8 +2005,13 @@ Cases: each launch mode (Gate release before boundary cancels; Toggle stop; Repe
 // 05's RtEvent variants (Render → Control, Copy; 01 C6)
 pub enum SessionRtEvent {
     ClipQueued { track: u16, clip: u32, at_beat: f64 },
-    ClipStarted { track: u16, clip: u32, at_beat: f64, frame: u64 },
-    ClipStopped { track: u16, clip: u32, at_beat: f64, reason: StopReason },
+    // ClipStarted/ClipStopped carry the fields 06 §10 recording needs (ERRATA E10); 06 uses these names.
+    ClipStarted { track: u16, clip: u32, at_beat: f64, frame: u64,
+                  song_secs: f64,          // song position (06 SongTime secs) at the boundary
+                  content_offset: f64,     // clip position at start (legato / start_offset / late-grace phase)
+                  transition: TransitionTag },   // Cut | Crossfade | FadeThroughBlack | UseClipFades | Graph (u8)
+    ClipStopped { track: u16, clip: u32, at_beat: f64, reason: StopReason,
+                  song_secs: f64, content_offset: f64, transition: TransitionTag },
     SceneLaunched { scene: u32, at_beat: f64 },
     FollowActionFired { track: u16, action: u8 },
     LaunchDelayed { track: u16, clip: u32, new_beat: f64 },
@@ -2001,20 +2030,21 @@ pub struct SessionSnapshot {         // in Readback (01 §5.6), fixed capacity
     pub autopilot: Box<[(u8 /*state*/, f64 /*next change beat*/)]>,
     pub cues: Box<[(u16, u16, u8)]>,
 }
-pub struct TransportSnapshot { pub playing: bool, pub beat: f64, pub bpm: f64, pub time_sig: TimeSig, pub source: TempoSource, pub source_state: TempoSourceState, pub link_peers: u32, pub tap_bpm: Option<f32> }
+// TransportSnapshot is 06's (§7.2, single owner, ERRATA E1). It must expose for 05/07: is_playing(), beat, beat_at(t),
+// bpm, time_sig, source, source_state, Link peer count and the current tap BPM.
 ```
 
 ### 21.2 Per spec
 
 | Spec | We consume | We provide |
 |---|---|---|
-| **01 engine-runtime-api** | `Document`, `Id<T>`, `IdMap`; `ParamPath`, `ParamMeta`, `ParamRegistry`, `Value`; `SlotId`, `SlotState`, `RtState`; `ControlEvent` framework (incl. `SetSlot{source: SourceTag}`, epoch tagging), `LiveOp`; `Command` framework, `CommandHandler`, `DirtyClass`/`DirtySet`; `CompiledShow`, `ParamTable`, `ShowSwap`, `SessionRemap` slot; `Readback`; `OutputOverrides` (blackout/freeze/dim); panic protocol §16.3; `MonoNs`, `Beats`, `ClockMap`, `Clock`/`VirtualClock`; rings C3/C4/C6/C12/C13/C18; `RtGuardAlloc`; OSC tree & timer wheel (§12); API methods `clip.*`, `scene.*`, `transport.*` | Concrete `TransportOp`, `ClipOp`, `SceneOp`, `ClipEvent`, `TransportEvent`, `SceneEvent`; `TransportState`, `SessionState`, `ModState`; `MixerProgram`, `ModulationProgram`, `MappingTable`, `SessionRemap`; `MeterBlock`, `SessionSnapshot`, `TransportSnapshot`; `AudioFeatures`, `LinkSnapshot`; command handlers; new API methods: `mapping.learn.begin/end`, `cue.go/back/goto`, `perf.flash`, `autopilot.set`, `input.key` (keyboard source); new `LiveOp` variants (§22 SC-05-7) |
-| **02 node-graph** | `GraphKind::{Content, Effect, Control}`, `GraphOwner::{Clip, Insert, Modulator}`, `GraphRuntime`/`eval_instance` → `InstanceResult` (exported Frame slot, clip signals), `ParamLayout`/`ParamSlotInfo`/`ExposedParam`, `ModSink`/`ModBlock`, `LiveParamTable`, `BlendMode` + `blend::wgsl_fn`/`blend::cpu_blend`, `comp.transition`/`TransitionNode`, `Preset`/`MorphState` and recall semantics, `GraphCompileState`, `ClipEvent{Launch, Retrigger, Stop}` (NodeEvent), `ControlNode` implementations, `TriggerEvent`, `FRAME_MAX`, Frame semantics (premultiplied, sanitize), `TimeInfo`/`FrameCtx` | Clip/insert/transition owners with stable `InsertId`; `TrackScope` (domain + default canvas); `TimeInfo` values; `AudioFeatures`; modulation offsets via `ModSink`; live values; clip lifecycle events; `ExternalTriggers` routing (MIDI notes → graph Trigger params); `max_instances_per_track = 2` (+1 transition instance per track using Graph transitions) for exported-slot sizing; arm requests; **request:** `GraphOwner::Transition { track }` (SC-05-6) |
+| **01 engine-runtime-api** | `Document`, `Id<T>`, `IdMap`; `ParamPath`, `ParamMeta`, `ParamRegistry`, `Value`; `SlotId`, `SlotState`, `RtState` (`slots` is the only live-value store, ERRATA E6); `SourceTag` (01 §5.3) and `ClientKind`/`Origin` (01 §6.5) — referenced, never re-declared (ERRATA E11); `ControlEvent` framework (incl. `SetSlot{source: SourceTag}`, `SetSlotNorm`, `SetRelNorm`, epoch tagging), `LiveOp`; `Command` framework, `CommandHandler`, `DirtyClass`/`DirtySet`; `CompiledShow`, `ParamTable`, `ShowSwap`, `SessionRemap` slot, `StateKey`; `Readback`; `OutputOverrides` (blackout/freeze/dim); panic protocol §16.3; normative Render tick order §8.1 (ERRATA E19); `MonoNs`, `Beats`, `ClockMap`, `Clock`/`VirtualClock`; channels C3/C4/C6/C12/C13/C18/C33/C34/C36 (01 §9 single table); `RtGuardAlloc`; OSC tree & timer wheel (§12); API methods `clip.*`, `scene.*`, `transport.*`; permissions incl. `safety.config` (§15.2) | Concrete `ClipOp`, `SceneOp`, `ClipEvent`, `SceneEvent`, `CueOp`, `PerfOp`; `SessionState`, `ModState`; `MixerProgram`, `ModulationProgram`, `MappingTable`, `CueProgram`, `SessionRemap`; `MeterBlock`, `SessionSnapshot`; `AudioFeatures`, `LinkSnapshot`, `LinkCmd`, `MidiClockSnapshot`; command handlers (`Command::Cue` included); API methods `mapping.learn.begin/end`, `cue.go/back/goto`, `perf.flash`, `autopilot.set`, `input.key` (keyboard source); `LiveOp` variants `Perf`, `Cue` and `ControlEvent` `SetRelNorm`, `Cue` (SC-05-7, folded; ≤ 48 B, `Copy`). `TransportOp` is 06's (01 §5.4 references 06 §7.3). |
+| **02 node-graph** | `GraphKind::{Content, Effect, Control}`; `GraphOwner::{Clip { track, clip, voice }, Transition { track }, Insert, Modulator, Preview}` (02 owns the enum, ERRATA E9) and `GraphInstanceId`; `GraphRuntime`/`eval_instance` → `InstanceResult` (exported Frame slot, clip signals), `ParamLayout` (per param slot: the 01 `SlotId`)/`ParamSlotInfo`/`ExposedParam`, `ModSink`/`ModBlock` (02-owned offset buffer), `BlendMode` + `blend::wgsl_fn`/`blend::cpu_blend`, `comp.transition`/`TransitionNode`, `Preset`/`MorphState` and recall semantics (writing `SlotState` fields only), `GraphCompileState`, `NodeEvent::{ClipLaunch, ClipRetrigger, ClipStop}` (clip lifecycle, ERRATA E10), `ControlNode` implementations, `TriggerEvent`, `FRAME_MAX`, Frame semantics (premultiplied, sanitize), `TimeInfo`/`FrameCtx` | Clip/insert/transition owners with stable `InsertId` and clip `voice` selection (§10.5); `TrackScope` (domain + default canvas); `TimeInfo` clip values (beat/bpm/phases come from 06's `TransportSnapshot`); `AudioFeatures`; modulation offsets via `ModSink`; clip lifecycle triggers; `ExternalTriggers` routing (MIDI notes → graph Trigger params); `max_instances_per_track = 2` (voices 0/1, +1 transition instance per track using Graph transitions) for exported-slot sizing; arm requests |
 | **03 stage-mapping** | `SelectionExpr`, `SelectionKey`, `PixelSet`, selection resolution + boundary distance for feather; `CanvasId`; front-view canvas bounds + pixel positions for limiter zones; `ChannelTable`/`ChannelEntry`/`AttrSource::Param` + attribute class (for `AttrMerge`); `SurfaceId`; per-pixel area weight / `EmitterClass` | Track scopes as selection consumers; live param slots for `/stage/...` attrs participate in modulation/mapping; surface routing per track (M3) |
-| **04 output-protocols** | Per-output latency estimate (`OutputLatency { ns }`) for `L_out`; FrameLocked timing; colour pipeline consumes our master `Frame`; black templates (blackout is 01/04); calibrated white luminance (for `lum`, limiter); DMX input (Art-Net/sACN in) decoded channels for `DmxIn` mappings + own-CID filter | Master output `Frame` (linear, premultiplied, sanitized, safety-limited); `/master/intensity` semantics (linear, pre-pipeline) distinct from per-output brightness; `MeterBlock.psu` slot for 04's power estimate |
-| **06 arrangement-persistence** | `ArrangementProgram::active(track, beat) -> Option<ArrClipRef>`; automation lane presence per slot (for Back-to-Arrangement R3/R4); arrangement start marker; tempo map (Timecode source); recording hooks; file layout for `performance/` and `mappings/` dirs; migrations framework | Back-to-Arrangement rules R1–R9; `SessionRtEvent`s for recording; JSON-serializable doc types (Track…CueList) with `schemars` schemas under `luxgraph/performance@1.0.0`, `luxgraph/mappings@1.0.0`, `luxgraph/controller-profile@1.0.0`; deterministic RNG seeds for offline bake parity |
+| **04 output-protocols** | Per-output latency estimate (`OutputLatency { ns }`) for `L_out`; FrameLocked timing; colour pipeline consumes our master `Frame`; black templates (blackout is 01/04); calibrated white luminance (for `lum`, limiter); DMX input (Art-Net/sACN in) decoded channels for `DmxIn` mappings + own-CID filter | Master output `Frame` (linear, premultiplied, sanitized, **already scaled by `/master/intensity` and strobe-limited**); 04 stage 1 is `output · port · prop_brightness` only — no `/master/brightness` and no limiter-multiplier slot (ERRATA E8, SC-05-2, SC-05-9); `MeterBlock.psu` slot for 04's power estimate |
+| **06 arrangement-persistence** | Single transport (ERRATA E1): `TransportState` (absorbing 05's beat anchor, time_sig, nudge, `beat_at`, `beat_at_wire`, tap/Link/MIDI-clock sub-state, `source_state`), `TransportSnapshot` (`beat_at()`, `time_sig`), `TransportSource`, `TransportOp`/`TransportEvent`, `TransportClock` (C22), stop-semantics table (06 §7.4); `ArrangementProgram::active(track, beat) -> Option<ArrClipRef>`; automation lane presence per slot (for Back-to-Arrangement R3/R4); arrangement start marker; tempo map (Timecode source, Link Lead/Follow §7.7); recording hooks; `ClipEnvelope`/`EnvelopeId`; project files and schema tags (06 §16.1 is the single authority, ERRATA E18): `performance/mixer.json` (`luxgraph/mixer@1`), `performance/clips/<ClipId>.json` (`luxgraph/clip@1`), `performance/scenes.json` (`luxgraph/scenes@1`), `performance/cues.json`, `mappings/{modulators,macros,mappings,routes}.json`, `mappings/profiles/`; read-only M0 loader subset (incl. `performance/mixer.json`); migrations framework (M1+) | Tempo-input semantics (§8) and the session-track stop rule for 06 §7.4; Back-to-Arrangement rules R1–R9; `SessionRtEvent`s for recording (`ClipStarted`/`ClipStopped` with `song_secs`, `content_offset`, `transition`); `Quantize`; `Clip.ref_bpm`/`Clip.envelopes`; JSON-serializable doc types (Track…CueList) with `schemars` schemas under 06's per-file tags; deterministic RNG seeds for offline bake parity |
 | **07 studio-ux** | — (requirements only: mixer/session/deck/cue layouts, learn UX, ghost takeover indicator, limiter/output-dimmed status) | Snapshots (session, transport, meters with `color_avg` for glowing chips), `RtEvent`s, profile/template catalogue, layout hints (`ui.layout = "decks"`), diagnostics (`W05-*`/`E05-*`) |
-| **08 ai** | Co-pilot launches via API (`clip.launch`, `scene.launch`, `autopilot.set`); downbeat/section analysis (M5) → `AudioFeatures.stems` / phrase info | MCP-exposed commands and live ops (mixer, session, modulation, mapping, cue); `Clip.energy`/`tags` for selection; auto-pilot yields to co-pilot; safety: co-pilot cannot disable the strobe limiter or panic-release (requires human role, 01 §15.2) |
+| **08 ai** | Co-pilot launches via API (`clip.launch`, `scene.launch`, `autopilot.set`) with `ClientKind::CoPilot` / `SourceTag::CoPilot` (01); downbeat/section analysis (M5) → `AudioFeatures.stems` / phrase info | MCP-exposed commands and live ops (mixer, session, modulation, mapping, cue); `Clip.energy`/`tags` for selection; auto-pilot yields to co-pilot; safety: co-pilot and agents cannot disable the strobe limiter or change `SafetySettings` (the `safety.config` permission is never grantable to agents, 01 §15.2, SC-08-1) and cannot panic-release (human role) |
 
 ### 21.3 Diagnostics codes (05)
 
@@ -2032,20 +2062,22 @@ pub struct TransportSnapshot { pub playing: bool, pub beat: f64, pub bpm: f64, p
 
 ---
 
-## 22. Spine changes proposed
+## 22. Spine changes (folded into spine)
 
-| ID | Spine § | Change | Rationale |
+All of 05's proposed spine changes were **accepted** in ERRATA-review-1 and are folded into the spine; they are kept here as a record of what this spec relies on, with the amendments the errata attached. None remains a pending proposal.
+
+| ID | Spine § | Folded change (as accepted) | Errata amendment / consequence |
 |---|---|---|---|
-| SC-05-1 | §7 | Insert paths use stable IDs and track inserts are added: `/tracks/{trackId}/inserts/{insertId}/{params/{key}\|bypass\|mix}`, `/buses/{busId}/inserts/{insertId}/…`, `/master/inserts/{insertId}/…`. OSC may offer index aliases. | Same as 02 §23.1 — indices break mappings/automation on reorder. |
-| SC-05-2 | §7 | Additional mixer/perf paths: `/tracks/{t}/mixer/{opacity\|intensity\|blend\|mute\|solo\|cue\|xfade}`, `/tracks/{t}/mixer/send/{busId}`, `/tracks/{t}/flash`, `/tracks/{t}/scope/feather`, `/tracks/{t}/transition/time`, `/buses/{b}/mixer/…`, `/master/{intensity\|crossfader\|xfade_curve\|xfade_sharpness\|flash\|ftb}`, `/transport/{bpm\|play\|tempo_source\|nudge\|back_to_arrangement}`, `/modulators/{id}/params/{p}`, `/mod_routes/{id}/{depth\|enabled}`, `/cue_lists/{id}/{go\|back}`, `/scenes/{sceneId}/launch`. | Spine §7 lists `volume`; lighting uses opacity *and* intensity (§5.2). "volume" is dropped. Modulation depths must be addressable (Bitwig-style). |
-| SC-05-3 | §6 / §9 | Frames are **premultiplied** in the mixer; track output is a premultiplied Frame; **opacity ≠ intensity** semantics (§5.2) are normative. | Agrees with 02 §23.8; makes blend formulas well-defined. |
-| SC-05-4 | §5.4 | Step 3 (modulation) precedes graph evaluation, therefore **graph-produced signals used as modulation sources (clip signals, `ctl.probe`) arrive one frame late**; step 6 includes the master flash layer and **strobe limiter** before step 7. | Makes the ordering explicit (cf. 02 §23.5). |
-| SC-05-5 | §12 / 01 §5.1 | Document gains `mod_routes: IdMap<ModRouteId, ModRoute>`, `cue_lists: IdMap<CueListId, CueList>`, `settings.session: SessionSettings`; `Command` gains `Cue(CueCommand)`. Files: `performance/cues.json`, `mappings/routes.json`. | Routes are first-class addressable entities (depth paths, undo); cue lists are a new operator mode. |
-| SC-05-6 | (02 §4.2) | `GraphOwner::Transition { track: TrackId }` (and transition graphs are Library graphs with interface `a: Frame, b: Frame, progress: Scalar → out: Frame`). | Clip transitions as graphs (scope requirement). |
-| SC-05-7 | (01 §5.4, §9) | `LiveOp` gains `Perf(PerfOp)` (Flash{target, on}, Solo/Mute/Cue toggles as sugar over SetLive, AutoPilot(op), BackToArrangement), `Cue(CueOp)`; `ControlEvent` gains `SetRelNorm { track, exposed_idx, norm, epoch }` (focused-clip relative mapping) and `Cue(CueOpRt)`. | Needed for performance actions that are not plain param sets and for runtime-resolved targets. |
-| SC-05-8 | §9 | Track evaluation order: `track_order[0]` is the **bottom** layer (`LayerOrder::FirstIsBottom`, configurable). Buses composite above all tracks. Default track blend mode is **Add**. | Unambiguous compositing order; LED-friendly default (black is transparent). |
-| SC-05-9 | §9 | Master: "output-safe limiter" is specified as (a) the photosensitivity **strobe limiter** (05, master) and (b) brightness/power limiting (04, per output). The **grand master** (`/master/intensity`) is linear in the mixer; per-output brightness remains 04's. | Clarifies ownership of "limiter" and "brightness". |
-| SC-05-10 | §5.1 thread table | Add the **Link thread** (01 C18 already implies it) and note the **Audio analysis** thread separate from the cpal callback. | Accuracy of the thread inventory. |
+| SC-05-1 | §7 | **Folded into spine.** Insert paths use stable IDs, and track/bus/master inserts exist: `/tracks/{trackId}/inserts/{insertId}/{params/{key}\|bypass\|mix}`, `/buses/{busId}/inserts/{insertId}/…`, `/master/inserts/{insertId}/…`. OSC may offer index aliases. | Same as 02's accepted change. |
+| SC-05-2 | §7 | **Folded into spine.** Mixer/perf paths: `/tracks/{t}/mixer/{opacity\|intensity\|blend\|mute\|solo\|cue\|xfade}`, `/tracks/{t}/mixer/send/{busId}`, `/tracks/{t}/flash`, `/tracks/{t}/scope/feather`, `/tracks/{t}/transition/time`, `/buses/{b}/mixer/…`, `/master/{intensity\|crossfader\|xfade_curve\|xfade_sharpness\|flash\|ftb}`, `/transport/{bpm\|play\|tempo_source\|nudge\|back_to_arrangement}`, `/modulators/{id}/params/{p}`, `/mod_routes/{id}/{depth\|enabled}`, `/cue_lists/{id}/{go\|back}`, `/scenes/{sceneId}/launch`. "volume" is dropped for opacity and intensity. | 04 follows: `/master/intensity`, no `/master/brightness` (ERRATA E8). `/transport/*` slots act on 06's single transport. |
+| SC-05-3 | §6 / §9 | **Folded into spine.** Frames are premultiplied in the mixer; opacity ≠ intensity semantics (§5.2) are normative. | Consistent with 02 and 04 (SC-04-6). |
+| SC-05-4 | §5.4 | **Folded into spine.** Graph-produced modulation sources (clip signals, `ctl.probe`) arrive one frame late; step 6 ends with the master flash layer and strobe limiter before step 7. | Part of 01 §8.1's normative tick order (ERRATA E19). |
+| SC-05-5 | §12 / 01 §5.1 | **Folded into spine.** Document gains `mod_routes: IdMap<ModRouteId, ModRoute>`, `cue_lists: IdMap<CueListId, CueList>`, `settings.session: SessionSettings`; `Command` gains `Cue(CueCommand)`. | Files `performance/cues.json`, `mappings/routes.json` and `mappings/profiles/` are listed in 06 §16.1 with 06's tags (ERRATA E18). |
+| SC-05-6 | (02 §4.2) | **Folded into spine** within 02's unified `GraphOwner`: `Clip { track, clip, voice }` plus `Transition { track }` (transition graphs: `a: Frame, b: Frame, progress: Scalar → out: Frame`). | 02 owns the enum (ERRATA E9); 05 selects voices per §10.5. |
+| SC-05-7 | (01 §5.4, §9) | **Folded into spine.** `LiveOp` gains `Perf(PerfOp)` and `Cue(CueOp)`; `ControlEvent` gains `SetRelNorm { track, exposed_idx, norm, source, epoch }` and `Cue(CueOpRt)`. | `ControlEvent` stays ≤ 48 B and `Copy`. |
+| SC-05-8 | §9 | **Folded into spine.** `track_order[0]` is the bottom layer (`LayerOrder::FirstIsBottom`, configurable); buses composite above tracks; default track blend is Add. | — |
+| SC-05-9 | §9 | **Folded into spine.** "Output-safe limiter" = (a) 05's photosensitivity strobe limiter on the master and (b) 04's per-output brightness/power limiting. The grand master `/master/intensity` is linear in the mixer. | 04 removes its limiter-multiplier and `/master/brightness` inputs (ERRATA E8). |
+| SC-05-10 | §5.1 thread table | **Folded into spine.** Link thread and Audio analysis thread (separate from the cpal callback) are in the thread inventory. | Listed in 01 §3.1; Link requests split into `link_cmd_rt`/`link_cmd_ctl` (ERRATA E20). |
 
 ---
 
@@ -2071,3 +2103,7 @@ pub struct TransportSnapshot { pub playing: bool, pub beat: f64, pub bpm: f64, p
 | Q16 | MIDI output thread | send from IO thread / dedicated MIDI-out thread | **IO thread** if `midir` sends are non-blocking on all OSes (VERIFY); otherwise a dedicated MIDI-out thread with an SPSC ring — decide during M2 bring-up. |
 | Q17 | Track/group clip slots for groups | virtual only / allow group clips (affect all children) | **Virtual only** (Ableton-like). A group "clip" concept would duplicate scenes. |
 | Q18 | Solo/cue persistence across restart | persist / reset | **Reset** cue always; solo reset in show mode, persisted in edit mode. |
+
+---
+
+Reconciled with ERRATA-review-1 (E-items: E1, E6, E8, E9, E10, E11, E15, E18, E19, E20, E22; spine-change verdicts SC-05-1…SC-05-10, SC-06-1, SC-08-1; unified M0 scope).

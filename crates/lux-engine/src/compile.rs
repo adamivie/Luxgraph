@@ -1,0 +1,392 @@
+//! Full, non-incremental show compile (Control thread in M0, 01 §7): stage → graphs → mixer →
+//! output plan → state plan → [`ShowSwap`].
+//!
+//! The compile never fails on content problems (spine principle 3): a graph that does not
+//! compile renders black, a broken device is dropped from the output plan, and every problem
+//! becomes a [`Diagnostic`] in [`CompiledShow::diagnostics`]. The only error is an internal
+//! panic inside a subsystem compiler, which is caught (`catch_unwind` around the compile job,
+//! 01 §19.4) and reported as [`CompileError::Panicked`]; the previous show keeps playing.
+
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use lux_core::Diagnostic;
+use lux_core::id::TrackId;
+use lux_core::time::Epoch;
+use lux_graph::compile::{CompileCx, CompiledInstance, GraphCompiler};
+use lux_graph::state::{StateInit, StateKey, plan_states};
+use lux_graph::{GraphOwner, GraphProgram, NodeRegistry};
+use lux_ic::IcDb;
+use lux_mixer::{MixerRt, compile_mixer};
+use lux_model::{Document, ParamPath, ParamTableBuilder};
+use lux_output::{EncodedBuffers, PlanCx, compile_output_plan, resolve_layout};
+use lux_render::GraphRuntime;
+use lux_stage::{StageCompiler, export_layout};
+
+use crate::show::{CompiledShow, ProgramInstance, ShowSwap};
+
+/// Diagnostic codes raised by the engine's compile orchestration (01 §21 namespace).
+pub mod codes {
+    /// A track's fixed clip references a graph that is not in the project; the track renders
+    /// black.
+    pub const GRAPH_MISSING: &str = "E01-GRAPH-MISSING";
+    /// A subsystem compiler panicked while compiling one graph; the track renders black.
+    pub const GRAPH_COMPILE_PANIC: &str = "E01-GRAPH-PANIC";
+    /// The graph param prefix could not be formed (invalid ids); the track renders black.
+    pub const PARAM_PREFIX: &str = "E01-PARAM-PREFIX";
+    /// The render rate is not usable; the default rate is used instead.
+    pub const RENDER_RATE: &str = "W01-RENDER-RATE";
+}
+
+/// Lowest and highest render rates accepted by the engine (Hz).
+pub const RENDER_HZ_RANGE: (f32, f32) = (1.0, 1000.0);
+
+/// Fallback render rate when the configured one is unusable.
+pub const DEFAULT_RENDER_HZ: f32 = 60.0;
+
+/// Compile failure (internal errors only; content problems are diagnostics).
+#[derive(Debug, thiserror::Error)]
+pub enum CompileError {
+    /// A subsystem compiler panicked; the message is the panic payload if it was a string.
+    #[error("internal error: the show compiler panicked: {0}")]
+    Panicked(String),
+}
+
+/// Compile inputs and the mirror of the last published epoch that outlive one compile.
+///
+/// Every successful [`ShowCompiler::compile`] result **must be published** (pushed through
+/// the swap ring): the compiler computes the next epoch's state carry and slot carry against
+/// it.
+#[derive(Debug)]
+pub struct ShowCompiler {
+    registry: NodeRegistry,
+    ics: IcDb,
+    stage: StageCompiler,
+    prev: Option<Arc<CompiledShow>>,
+    prev_state_keys: Box<[StateKey]>,
+    /// `(arena bytes, devices)` of the frame-bus buffers currently in circulation.
+    encoded_capacity: Option<(usize, usize)>,
+}
+
+impl ShowCompiler {
+    /// New compiler with the given node registry and IC database.
+    #[must_use]
+    pub fn new(registry: NodeRegistry, ics: IcDb) -> Self {
+        Self {
+            registry,
+            ics,
+            stage: StageCompiler::new(),
+            prev: None,
+            prev_state_keys: Box::default(),
+            encoded_capacity: None,
+        }
+    }
+
+    /// The show of the last compile (the one Control publishes next or has published).
+    #[must_use]
+    pub fn previous(&self) -> Option<&Arc<CompiledShow>> {
+        self.prev.as_ref()
+    }
+
+    /// `(arena bytes, devices)` the frame bus must be created with, once the first show has
+    /// been compiled (Control creates the bus from this; later growth travels in
+    /// `ShowSwap.encoded`).
+    #[must_use]
+    pub fn frame_bus_capacity(&self) -> Option<(usize, usize)> {
+        self.encoded_capacity
+    }
+
+    /// Compiles `doc` at `render_hz` into the next epoch's swap package.
+    ///
+    /// # Errors
+    /// [`CompileError::Panicked`] if a subsystem compiler panicked. The compiler's mirror of
+    /// the published epoch is left unchanged in that case.
+    pub fn compile(&mut self, doc: &Document, render_hz: f32) -> Result<ShowSwap, CompileError> {
+        // RT-AUDIT: not an RT path; the catch_unwind scope is the 01 §19.4 compile-job guard.
+        let r = catch_unwind(AssertUnwindSafe(|| self.compile_inner(doc, render_hz)));
+        r.map_err(|payload| CompileError::Panicked(panic_message(payload.as_ref())))
+    }
+
+    fn compile_inner(&mut self, doc: &Document, render_hz: f32) -> ShowSwap {
+        let epoch = self.prev.as_ref().map_or(Epoch::BOOT, |p| p.epoch).next();
+        let mut diagnostics: Vec<Diagnostic> = Vec::new();
+        let render_hz = sanitize_hz(render_hz, &mut diagnostics);
+
+        // Stage (03).
+        let stage = self.stage.compile(&doc.stage);
+        diagnostics.extend(stage.diagnostics.iter().cloned());
+        let pixels = stage.table().len as usize;
+
+        // Graph instances (02): one per content track with a fixed clip, in mixer order.
+        let mut params = ParamTableBuilder::new();
+        let cx = CompileCx {
+            registry: &self.registry,
+            stage: &stage,
+            doc_stage: &doc.stage,
+            render_hz,
+        };
+        let mut programs: Vec<Arc<GraphProgram>> = Vec::new();
+        let mut instances: Vec<ProgramInstance> = Vec::new();
+        let mut impls_per_instance = Vec::new();
+        let mut instance_of: HashMap<TrackId, u32> = HashMap::new();
+        let mut state_entries: Vec<(StateKey, StateInit)> = Vec::new();
+        for track in tracks_in_order(doc) {
+            let Some(fixed) = track.fixed_clip.as_ref() else {
+                continue;
+            };
+            let target = format!("/tracks/{}", track.id);
+            let Some(graph) = doc.graphs.get(&fixed.graph) else {
+                diagnostics.push(
+                    Diagnostic::error(
+                        codes::GRAPH_MISSING,
+                        format!(
+                            "track {:?}: graph {} does not exist; the track renders black",
+                            track.name.as_str(),
+                            fixed.graph
+                        ),
+                    )
+                    .with_target(target)
+                    .with_epoch(epoch),
+                );
+                continue;
+            };
+            let owner = GraphOwner::Clip {
+                track: track.id,
+                clip: fixed.clip,
+                voice: 0,
+            };
+            let prefix = match ParamPath::new(&format!(
+                "/tracks/{}/clips/{}/graph",
+                track.id, fixed.clip
+            )) {
+                Ok(p) => p,
+                Err(e) => {
+                    diagnostics.push(
+                        Diagnostic::error(codes::PARAM_PREFIX, e.to_string())
+                            .with_target(target)
+                            .with_epoch(epoch),
+                    );
+                    continue;
+                }
+            };
+            let compiled = catch_unwind(AssertUnwindSafe(|| {
+                GraphCompiler.compile(graph, owner, &prefix, &mut params, &cx)
+            }));
+            let CompiledInstance { program, impls } = match compiled {
+                Ok(ci) => ci,
+                Err(payload) => {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            codes::GRAPH_COMPILE_PANIC,
+                            format!(
+                                "graph {} panicked in the compiler ({}); the track renders black",
+                                fixed.graph,
+                                panic_message(payload.as_ref())
+                            ),
+                        )
+                        .with_target(format!("/graphs/{}", fixed.graph))
+                        .with_epoch(epoch),
+                    );
+                    continue;
+                }
+            };
+            diagnostics.extend(program.diagnostics.iter().map(|d| {
+                let mut d = d.clone().with_epoch(epoch);
+                if d.target.is_none() {
+                    d.target = Some(format!("/graphs/{}", fixed.graph));
+                }
+                d
+            }));
+            let index = u32::try_from(instances.len()).unwrap_or(u32::MAX);
+            let state_base = u32::try_from(state_entries.len()).unwrap_or(u32::MAX);
+            state_entries.extend(program.state_entries());
+            instance_of.insert(track.id, index);
+            instances.push(ProgramInstance {
+                owner,
+                id: program.instance,
+                track: track.id,
+                program: index,
+                state_base,
+            });
+            programs.push(Arc::new(program));
+            impls_per_instance.push(impls);
+        }
+
+        // Mixer (05).
+        let mixer_out = compile_mixer(&doc.mixer, &mut params, &|t| {
+            instance_of.get(&t).copied()
+        });
+        diagnostics.extend(
+            mixer_out
+                .diagnostics
+                .iter()
+                .map(|d| d.clone().with_epoch(epoch)),
+        );
+        let mixer_program = Arc::new(mixer_out.program);
+
+        // Output plan (04), consuming the PatchTable (errata E4).
+        let plan_cx = PlanCx {
+            sacn_cid: Some(uuid::Uuid::from_u128(doc.project.id.to_u128())),
+            ..PlanCx::new(&self.ics, render_hz, epoch)
+        };
+        let plan = compile_output_plan(
+            &doc.stage,
+            &stage.patch,
+            stage.table(),
+            &mut params,
+            &plan_cx,
+        );
+        diagnostics.extend(plan.diagnostics.iter().cloned());
+        let plan = Arc::new(plan);
+
+        // Receiver layout (03 §19) with resolved wire addresses.
+        let mut layout = export_layout(&doc.stage, stage.table(), &stage.patch);
+        resolve_layout(&plan, &mut layout);
+
+        // Slots and slot carry (01 §5.3, §7.6).
+        let params = Arc::new(params.build());
+        let new_slots = params.initial_slots();
+        let slot_carry = self
+            .prev
+            .as_ref()
+            .map_or_else(Box::default, |p| params.carry_from(&p.params));
+
+        // State plan against the previous published epoch (keep/fresh, 02 §8.5 / 01 §7.6).
+        let planned = plan_states(&self.prev_state_keys, &state_entries);
+
+        // Runtimes (preallocated here; Render only moves them in).
+        let runtimes: Box<[GraphRuntime]> = programs
+            .iter()
+            .zip(impls_per_instance)
+            .zip(&instances)
+            .map(|((program, impls), inst)| {
+                GraphRuntime::new(Arc::clone(program), impls, pixels, inst.state_base)
+            })
+            .collect();
+        let mixer = MixerRt::new(Arc::clone(&mixer_program), pixels);
+
+        // Frame-bus buffers: replacement set only when the plan outgrew the circulating ones.
+        let need = (plan.arena_bytes as usize, plan.devices.len());
+        let encoded = match self.encoded_capacity {
+            None => {
+                self.encoded_capacity = Some(need);
+                None
+            }
+            Some((arena, devices)) if need.0 > arena || need.1 > devices => {
+                // Monotone growth: replacement buffers never shrink, so a partially consumed
+                // set can always be superseded by a newer one (render.rs).
+                let cap = (need.0.max(arena), need.1.max(devices));
+                self.encoded_capacity = Some(cap);
+                Some(Box::new([
+                    EncodedBuffers::new(cap.0, cap.1),
+                    EncodedBuffers::new(cap.0, cap.1),
+                    EncodedBuffers::new(cap.0, cap.1),
+                ]))
+            }
+            Some(_) => None,
+        };
+
+        let show = Arc::new(CompiledShow {
+            epoch,
+            render_hz,
+            stage,
+            graphs: programs.into(),
+            instances: instances.into(),
+            mixer: mixer_program,
+            params,
+            output_plan: plan,
+            layout: Arc::new(layout),
+            diagnostics: diagnostics.into(),
+        });
+        self.prev = Some(Arc::clone(&show));
+        self.prev_state_keys = planned.plan.keys.clone();
+
+        ShowSwap {
+            show,
+            state_plan: planned.plan,
+            new_states: planned.new_states,
+            migrations: Box::default(),
+            new_slots,
+            slot_carry,
+            runtimes,
+            mixer: Some(mixer),
+            encoded,
+        }
+    }
+}
+
+/// Content tracks in mixer layer order (`track_order`), then any tracks missing from it in id
+/// order (the mixer diagnoses order problems itself).
+fn tracks_in_order(doc: &Document) -> Vec<&lux_mixer::model::Track> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(doc.mixer.tracks.len());
+    for id in &doc.mixer.track_order {
+        if let Some(t) = doc.mixer.tracks.get(id)
+            && seen.insert(*id)
+        {
+            out.push(t);
+        }
+    }
+    for (id, t) in &doc.mixer.tracks {
+        if seen.insert(*id) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Clamps the render rate into [`RENDER_HZ_RANGE`], falling back to [`DEFAULT_RENDER_HZ`].
+fn sanitize_hz(hz: f32, diags: &mut Vec<Diagnostic>) -> f32 {
+    let (lo, hi) = RENDER_HZ_RANGE;
+    if hz.is_finite() && (lo..=hi).contains(&hz) {
+        return hz;
+    }
+    let used = if hz.is_finite() {
+        hz.clamp(lo, hi)
+    } else {
+        DEFAULT_RENDER_HZ
+    };
+    diags.push(Diagnostic::warning(
+        codes::RENDER_RATE,
+        format!("render rate {hz} Hz is outside [{lo}, {hi}] Hz; {used} Hz is used"),
+    ));
+    used
+}
+
+/// Text of a panic payload.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hz_sanitizing() {
+        let mut d = Vec::new();
+        assert_eq!(sanitize_hz(40.0, &mut d), 40.0);
+        assert!(d.is_empty());
+        assert_eq!(sanitize_hz(0.0, &mut d), 1.0);
+        assert_eq!(sanitize_hz(f32::NAN, &mut d), DEFAULT_RENDER_HZ);
+        assert_eq!(sanitize_hz(5000.0, &mut d), 1000.0);
+        assert_eq!(d.len(), 3);
+    }
+
+    #[test]
+    fn panic_messages() {
+        let p: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(panic_message(p.as_ref()), "boom");
+        let p: Box<dyn std::any::Any + Send> = Box::new(String::from("bang"));
+        assert_eq!(panic_message(p.as_ref()), "bang");
+        let p: Box<dyn std::any::Any + Send> = Box::new(7u8);
+        assert_eq!(panic_message(p.as_ref()), "non-string panic payload");
+    }
+}
