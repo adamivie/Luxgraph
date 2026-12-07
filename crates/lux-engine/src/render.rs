@@ -39,6 +39,7 @@ use lux_render::{GraphRuntime, StateStore};
 use lux_show::TransportState;
 
 use crate::gpu_show::{GpuShow, GpuTick};
+use crate::node_tap::{NodeTapBinding, TapTick, binding_bit, fill_node_taps, primary_marks};
 use crate::preview_bus::{PreviewInput, PreviewTap};
 use crate::readback::ReadbackInput;
 use crate::show::{CompiledShow, ShowSwap};
@@ -158,10 +159,15 @@ struct Tracks<'a, 'f> {
     store: &'a mut StateStore,
     pool: &'a rayon::ThreadPool,
     fx: &'a FrameCtx<'f>,
+    /// `node_tap` bindings of the show and the bits of those whose primary instance was
+    /// evaluated this tick ([`crate::node_tap::primary_marks`]).
+    taps: &'a [NodeTapBinding],
+    tap_marks: u32,
 }
 
 impl TrackSource for Tracks<'_, '_> {
     fn eval(&mut self, instance: u32) -> Option<FrameRef<'_>> {
+        self.tap_marks |= primary_marks(self.taps, instance);
         let rt = self.runtimes.get_mut(instance as usize)?;
         rt.eval(self.fx, self.store, self.pool)
     }
@@ -169,6 +175,7 @@ impl TrackSource for Tracks<'_, '_> {
     /// Insert effects (05-6): the Effect graph reads the strip frame through its `in` input
     /// and its output replaces `out` (bounded copy into the mixer's preallocated scratch).
     fn eval_insert(&mut self, instance: u32, input: FrameRef<'_>, out: &mut FrameMut<'_>) -> bool {
+        self.tap_marks |= primary_marks(self.taps, instance);
         let Some(rt) = self.runtimes.get_mut(instance as usize) else {
             return false;
         };
@@ -387,6 +394,7 @@ impl Renderer {
                 time_sig_den: snap.time_sig.den,
             }),
         };
+        let mut tap_marks = 0u32;
         let master = match gpu.as_mut() {
             // GPU backend (D7): one encoder, one submit; the master comes back through the
             // readback ring (held while none is ready or the device is lost).
@@ -405,8 +413,12 @@ impl Renderer {
                     store,
                     pool,
                     fx: &fx,
+                    taps: &show.node_taps,
+                    tap_marks: 0,
                 };
-                mixer.run_with(&mix, slots.as_slice(), &mut tracks)
+                let master = mixer.run_with(&mix, slots.as_slice(), &mut tracks);
+                tap_marks = tracks.tap_marks;
+                master
             }
         };
         if let Some(preview) = self.io.preview.as_mut() {
@@ -475,6 +487,34 @@ impl Renderer {
         }
         let t_color = self.clock.now();
         stats.add_phase(Phase::Color, ns_between(t_mix, t_color));
+
+        // 7½. `node_tap` previews (01-10): subscribed taps only, after the master's last use.
+        if !show.node_taps.is_empty()
+            && let Some(preview) = self.io.preview.as_mut()
+        {
+            if let Some(g) = gpu.as_ref() {
+                tap_marks = show
+                    .node_taps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.primary.is_some_and(|p| g.cpu_evaluated(p as usize)))
+                    .fold(0, |m, (i, _)| m | binding_bit(i));
+            }
+            fill_node_taps(
+                &show.node_taps,
+                tap_marks,
+                TapTick {
+                    preview,
+                    runtimes,
+                    store,
+                    fx: &fx,
+                    pool,
+                    epoch: show.epoch,
+                    frame,
+                    frame_time,
+                },
+            );
+        }
 
         // 8. Publish.
         back.frame = frame;

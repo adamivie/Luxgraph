@@ -21,6 +21,7 @@ pub mod engine;
 pub mod gpu_backend;
 pub mod gpu_show;
 pub mod graph_fixes;
+pub mod node_tap;
 pub mod offline;
 pub mod output_thread;
 pub mod params;

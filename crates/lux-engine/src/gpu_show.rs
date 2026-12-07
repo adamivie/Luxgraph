@@ -294,6 +294,15 @@ impl GpuShow {
         &self.instances
     }
 
+    /// `true` if instance `i` was evaluated by its CPU runtime in the last
+    /// [`GpuShow::render`] (an [`GpuInstance::Upload`] instance the mixer needed), so values
+    /// tapped from it are current (`node_tap`, 01-10).
+    #[must_use]
+    pub fn cpu_evaluated(&self, i: usize) -> bool {
+        self.needed.get(i).copied().unwrap_or(false)
+            && matches!(self.instances.get(i), Some(GpuInstance::Upload))
+    }
+
     /// Number of instances whose kernels run on the GPU.
     #[must_use]
     pub fn gpu_instances(&self) -> usize {
@@ -571,6 +580,11 @@ fn stage_instance(g: &mut GpuGraphRuntime, rt: &GraphRuntime) {
 fn gpu_ineligible(program: &GraphProgram, effect_inputs: bool) -> Option<String> {
     if program.output.is_none() {
         return Some("the graph has no output".to_owned());
+    }
+    // A `node_tap` reads the tapped value on the CPU (01-10). Insert effects keep their
+    // kernels (their strip frame lives on the GPU); their taps use the preview instance.
+    if !program.taps.is_empty() && !effect_inputs {
+        return Some("a node_tap preview of it is open".to_owned());
     }
     if !program.textures.is_empty() {
         return Some("texture resources run on the CPU in M1d".to_owned());

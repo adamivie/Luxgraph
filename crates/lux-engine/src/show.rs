@@ -25,6 +25,7 @@ use lux_render::GraphRuntime;
 use lux_stage::{CompiledStage, LayoutJson};
 
 use crate::gpu_show::GpuShow;
+use crate::node_tap::NodeTapBinding;
 use crate::preview_bus::PreviewInput;
 use crate::readback::ReadbackInput;
 
@@ -32,7 +33,8 @@ use crate::readback::ReadbackInput;
 /// an insert effect (05-6, 05-14).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgramInstance {
-    /// Owner (`Clip { track, clip, voice: 0 }` or `Insert { insert }`).
+    /// Owner (`Clip { track, clip, voice: 0 }`, `Insert { insert }`, or the never-mixed
+    /// `Preview { session, graph }` of an open `node_tap`).
     pub owner: GraphOwner,
     /// `hash(owner)`.
     pub id: GraphInstanceId,
@@ -71,6 +73,10 @@ pub struct CompiledShow {
     /// Backend this epoch renders on (owner: gpu). `Gpu` only when the swap carries a
     /// [`GpuShow`]; any fallback is in `diagnostics`.
     pub backend: BackendKind,
+    /// `node_tap` preview bindings (owner: tap, 01-10): slot → tapped value of a primary
+    /// and/or preview instance. Render fills the subscribed ones each tick
+    /// ([`crate::node_tap::fill_node_taps`]).
+    pub node_taps: Arc<[NodeTapBinding]>,
 }
 
 impl CompiledShow {

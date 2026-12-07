@@ -35,6 +35,7 @@ use crate::compiler::graph_cache::{
 };
 use crate::compiler::graveyard::Graveyard;
 use crate::gpu_show::{GpuBuildCx, GpuShow, GpuStatePool, Latency, codes as gpu_codes};
+use crate::node_tap::{NodeTapRequest, TapInstance, TapPlan};
 use crate::show::{CompiledShow, ProgramInstance, ShowSwap};
 use crate::workers::{JobHandle, WorkerPool};
 
@@ -87,8 +88,8 @@ pub struct ShowCompiler {
     generation: u64,
     /// Reuse counters of the last compile.
     reuse: ReuseStats,
-    /// Active `node_tap` previews `(graph, node, port)` (01-10); part of the cache key.
-    taps: Vec<(GraphId, NodeId, String)>,
+    /// Open `node_tap` previews (01-10); each instance's tap set is part of its cache key.
+    node_taps: Vec<NodeTapRequest>,
     /// Fusion mode for every graph (02 §6.11).
     fusion: FusionMode,
     ics: IcDb,
@@ -131,7 +132,7 @@ impl ShowCompiler {
             workers: WorkerPool::for_compile(),
             generation: 0,
             reuse: ReuseStats::default(),
-            taps: Vec::new(),
+            node_taps: Vec::new(),
             fusion: FusionMode::On,
             ics,
             stage: StageCompiler::new(),
@@ -245,16 +246,37 @@ impl ShowCompiler {
         self.reuse
     }
 
-    /// Sets the active `node_tap` previews `(graph, node, output port)`; tapped outputs are
-    /// materialized and readable after `eval` from the next compile on (01-10).
+    /// Compile-only taps `(graph, node, output port)` on **every** instance of the graph,
+    /// without preview slots or preview instances: tapped outputs are materialized and
+    /// readable after `eval` ([`GraphRuntime::tap_frame`]) from the next compile on. Replaces
+    /// the whole tap set (see [`Self::set_node_taps`]).
     pub fn set_taps(&mut self, taps: Vec<(GraphId, NodeId, String)>) {
-        self.taps = taps;
+        self.node_taps = taps
+            .into_iter()
+            .map(|(graph, node, port)| NodeTapRequest {
+                slot: u16::MAX,
+                generation: 0,
+                session: 0,
+                graph,
+                node,
+                port: port.into_boxed_str(),
+                instance: TapInstance::Every,
+            })
+            .collect();
     }
 
-    /// Active `node_tap` previews.
+    /// Sets the open `node_tap` previews (01-10) for subsequent compiles: their outputs are
+    /// materialized in the targeted instances, a [`GraphOwner::Preview`] instance is added
+    /// per `(session, graph)`, and [`CompiledShow::node_taps`] binds each slot. Only the
+    /// instances whose tap set changed recompile (the set is part of their cache key).
+    pub fn set_node_taps(&mut self, taps: Vec<NodeTapRequest>) {
+        self.node_taps = taps;
+    }
+
+    /// The open `node_tap` previews.
     #[must_use]
-    pub fn taps(&self) -> &[(GraphId, NodeId, String)] {
-        &self.taps
+    pub fn node_taps(&self) -> &[NodeTapRequest] {
+        &self.node_taps
     }
 
     /// Fusion on/off for subsequent compiles (debugging aid; `On` by default).
@@ -388,7 +410,21 @@ impl ShowCompiler {
         let registry_gen = self.registry.len() as u64;
         let doc_stage = Arc::new(doc.stage.clone());
         let mut jobs: Vec<TrackJob> = Vec::new();
-        for want in instance_wants(doc) {
+        let mut wants = instance_wants(doc);
+        // `node_tap` (01-10): targets per instance, plus never-mixed preview instances.
+        let node_taps = self.node_taps.clone();
+        let tap_plan = TapPlan::new(&node_taps, wants.iter().map(|w| (w.owner, w.graph)));
+        for (owner, graph, session) in tap_plan.previews() {
+            wants.push(InstanceWant {
+                owner,
+                graph,
+                prefix: crate::node_tap::preview_prefix(session, graph),
+                target: format!("/graphs/{graph}"),
+                track: None,
+                what: format!("node_tap preview of session {session}"),
+            });
+        }
+        for want in wants {
             let InstanceWant {
                 owner,
                 graph: graph_id,
@@ -438,12 +474,7 @@ impl ShowCompiler {
                     .map(|d| d.with_epoch(epoch)),
             );
             let graph = expansion.graph;
-            let taps: Vec<(NodeId, String)> = self
-                .taps
-                .iter()
-                .filter(|(g, _, _)| *g == graph_id)
-                .map(|(_, n, p)| (*n, p.clone()))
-                .collect();
+            let taps: Vec<(NodeId, String)> = tap_plan.instance_taps(owner, graph_id);
             let key = GraphCacheKey {
                 graph: graph_id,
                 instance: owner.instance_id(),
@@ -576,6 +607,9 @@ impl ShowCompiler {
             programs.push(Arc::new(program));
             impls_per_instance.push(impls);
         }
+        let (node_tap_bindings, tap_diags) = tap_plan.bindings(&instances, &programs, epoch);
+        diagnostics.extend(tap_diags);
+        drop(tap_plan);
         stats.total_hits += u64::from(stats.hits);
         self.reuse = stats;
         self.cache.retain_generation(self.generation);
@@ -704,6 +738,7 @@ impl ShowCompiler {
             layout: Arc::new(layout),
             diagnostics: Arc::from([]),
             backend: BackendKind::Cpu,
+            node_taps: node_tap_bindings,
         };
         if cancelled() {
             return None;

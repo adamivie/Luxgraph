@@ -21,6 +21,7 @@ use lux_core::{Diagnostic, DocRev, Epoch};
 use lux_model::{DirtySet, Document};
 
 use crate::compile::{CompileError, ShowCompiler};
+use crate::node_tap::NodeTapRequest;
 use crate::show::{CompiledShow, ShowSwap};
 
 pub use graveyard::{GraceConfig, GraceKey, GracePool, Graveyard, GraveyardStats, Tomb};
@@ -116,6 +117,10 @@ pub struct CompileJob {
     /// Node states to rebuild fresh (02 §8.6: they panicked); see
     /// [`ShowCompiler::force_fresh`].
     pub fresh: Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>,
+    /// The open `node_tap` previews to compile with (01-10); `None` keeps the compiler's
+    /// current set ([`ShowCompiler::set_node_taps`]). Control fills it after
+    /// [`CompileScheduler::poll`].
+    pub taps: Option<Arc<[NodeTapRequest]>>,
 }
 
 /// Result of a job (Compiler → Control).
@@ -276,6 +281,7 @@ impl CompileScheduler {
             reason,
             cancel,
             fresh: Vec::new(),
+            taps: None,
         })
     }
 
@@ -452,6 +458,9 @@ pub fn run_job(compiler: &mut ShowCompiler, job: CompileJob) -> CompileOutcome {
     let started = Instant::now();
     if job.reason.resets() {
         compiler.reset();
+    }
+    if let Some(taps) = &job.taps {
+        compiler.set_node_taps(taps.to_vec());
     }
     for &(instance, node) in &job.fresh {
         compiler.force_fresh(instance, node);

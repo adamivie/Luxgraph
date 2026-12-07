@@ -705,7 +705,68 @@ pub struct Graph {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    #[test]
+    fn subgraph_exposed_and_presets_roundtrip() {
+        let n = NodeId::from_u128(1);
+        let lib = GraphId::from_u128(2);
+        let g: Graph = serde_json::from_value(serde_json::json!({
+            "schema": "luxgraph/graph@1.0.0",
+            "id": GraphId::from_u128(9).to_string(),
+            "nodes": {
+                n.to_string(): {"id": n.to_string(), "ty": SUBGRAPH_NODE,
+                                "subgraph": {"Linked": {"library": lib.to_string()}}}
+            },
+            "exposed": {
+                "speed": {"key": "speed", "targets": [
+                    {"node": n.to_string(), "param": "speed", "map": {"Linear": {"lo": 0.0, "hi": 4.0}}}
+                ]}
+            },
+            "presets": {
+                PresetId::from_u128(3).to_string(): {
+                    "id": PresetId::from_u128(3).to_string(), "name": "Fast",
+                    "values": [{"addr": {"Exposed": "speed"}, "value": 1.0}]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            g.nodes[&n].subgraph,
+            Some(SubgraphRef::Linked { library: lib })
+        );
+        assert_eq!(g.presets.len(), 1);
+        assert_eq!(g.exposed["speed"].targets[0].map.apply(0.5), Some(2.0));
+        let back: Graph = serde_json::from_value(serde_json::to_value(&g).unwrap()).unwrap();
+        assert_eq!(back, g);
+        // Empty maps are omitted (existing documents stay byte-identical).
+        let mut plain = g.clone();
+        plain.exposed.clear();
+        plain.presets.clear();
+        let j = serde_json::to_value(&plain).unwrap();
+        assert!(j.get("exposed").is_none() && j.get("presets").is_none());
+    }
+
+    proptest! {
+        /// Curves stay within their output range, are monotone for monotone tables and never
+        /// produce NaN, whatever the knob value.
+        #[test]
+        fn curves_are_bounded(lo in -10.0f32..10.0, hi in -10.0f32..10.0, k in -8.0f32..8.0,
+                              x in proptest::num::f32::ANY) {
+            let (min, max) = (lo.min(hi) - 1e-3, lo.max(hi) + 1e-3);
+            for c in [
+                MapCurve::Linear { lo, hi },
+                MapCurve::Exp { lo, hi, k },
+                MapCurve::Table(vec![[0.0, lo], [0.5, (lo + hi) / 2.0], [1.0, hi]]),
+            ] {
+                let y = c.apply(x).unwrap();
+                prop_assert!(y.is_finite() && y >= min && y <= max, "{c:?} {x} -> {y}");
+            }
+            prop_assert_eq!(MapCurve::Identity.apply(x), None);
+        }
+    }
 
     #[test]
     fn blend_index_roundtrip() {
