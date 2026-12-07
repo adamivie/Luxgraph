@@ -213,29 +213,12 @@ pub fn runtime_dir() -> PathBuf {
     std::env::temp_dir().join(format!("luxgraph-{user}"))
 }
 
-/// `true` if a process with `pid` exists.
+/// `true` if a process with `pid` exists. Where liveness cannot be determined the file is
+/// treated as live; the bind check (one engine per port) still detects a dead engine when its
+/// port is free.
 #[must_use]
 pub fn pid_alive(pid: u32) -> bool {
-    if pid == std::process::id() {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        let Ok(p) = libc::pid_t::try_from(pid) else {
-            return false;
-        };
-        // SAFETY: `kill` with signal 0 only checks for existence / permission; no signal is
-        // delivered and no memory is touched.
-        let r = unsafe { libc::kill(p, 0) };
-        r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-    #[cfg(not(unix))]
-    {
-        // Without a portable liveness probe, treat the file as live; the bind check (one
-        // engine per port) still detects a dead engine when its port is free.
-        let _ = pid;
-        true
-    }
+    lux_core::process::pid_alive(pid).unwrap_or(true)
 }
 
 /// The JSON line a `--sidecar` engine prints on stdout once listening.

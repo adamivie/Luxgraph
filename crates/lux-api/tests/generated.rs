@@ -115,6 +115,70 @@ fn compat_ts() -> String {
     s
 }
 
+/// Marker that starts the golden-vector JSON in `curves.ts`.
+const CURVE_VECTORS_START: &str = "export const CURVE_VECTORS: readonly CurveVector[] = ";
+
+/// Splits `curves.ts` into the type declarations (compared byte for byte) and the golden
+/// vectors.
+fn split_curves(text: &str) -> Option<(&str, Vec<lux_api::curve::CurveVector>)> {
+    let at = text.find(CURVE_VECTORS_START)?;
+    let json = text[at + CURVE_VECTORS_START.len()..]
+        .trim_end()
+        .strip_suffix(';')?;
+    Some((&text[..at], serde_json::from_str(json).ok()?))
+}
+
+/// `true` if two golden vectors agree: identical inputs, and outputs equal up to a relative
+/// 1e-12. The outputs go through `exp`/`ln`/`powf`, whose last bits differ between platform
+/// math libraries (macOS libm vs glibc), so the printed digits are not portable; the contract
+/// the Studio tests against is 1e-6 (01 §5.2), far coarser than this check.
+fn same_vector(a: &lux_api::curve::CurveVector, b: &lux_api::curve::CurveVector) -> bool {
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-12 * x.abs().max(y.abs()).max(1.0);
+    a.curve == b.curve
+        && a.min.to_bits() == b.min.to_bits()
+        && a.max.to_bits() == b.max.to_bits()
+        && a.n.to_bits() == b.n.to_bits()
+        && close(a.v, b.v)
+        && close(a.n_back, b.n_back)
+}
+
+/// Like [`check`] for `curves.ts`: the declarations must match exactly, the golden vectors
+/// numerically (see [`same_vector`]). When updating, the file is rewritten only if they do
+/// not, so regenerating on another platform does not churn the committed digits.
+fn check_curves(path: &Path, content: &str, stale: &mut Vec<String>) {
+    let fresh = split_curves(content).expect("generator output has the CURVE_VECTORS marker");
+    let current = std::fs::read_to_string(path).ok();
+    let up_to_date = current
+        .as_deref()
+        .and_then(split_curves)
+        .is_some_and(|(decls, vectors)| {
+            decls == fresh.0
+                && vectors.len() == fresh.1.len()
+                && vectors.iter().zip(&fresh.1).all(|(a, b)| same_vector(a, b))
+        });
+    if !up_to_date {
+        check(path, content.as_bytes(), stale);
+    }
+}
+
+#[test]
+fn curve_vector_comparison_tolerates_only_last_bits() {
+    let v = lux_api::curve::golden_vectors();
+    let a = v
+        .iter()
+        .find(|x| x.v > 1.0)
+        .expect("a vector with |v| > 1")
+        .clone();
+    let mut b = a.clone();
+    b.v = f64::from_bits(a.v.to_bits() + 3);
+    assert!(same_vector(&a, &b), "last-bit libm noise is tolerated");
+    b.v = a.v * (1.0 + 1e-9);
+    assert!(!same_vector(&a, &b), "a real change is detected");
+    let mut c = a.clone();
+    c.n = f64::from_bits(a.n.to_bits() + 1);
+    assert!(!same_vector(&a, &c), "inputs must match exactly");
+}
+
 #[test]
 fn typescript_is_up_to_date() {
     let dir = repo_root().join("apps/studio/src/gen");
@@ -124,9 +188,9 @@ fn typescript_is_up_to_date() {
         lux_api::schema::typescript().unwrap().as_bytes(),
         &mut stale,
     );
-    check(
+    check_curves(
         &dir.join("curves.ts"),
-        lux_api::curve::typescript().unwrap().as_bytes(),
+        &lux_api::curve::typescript().unwrap(),
         &mut stale,
     );
     check(&dir.join("compat.ts"), compat_ts().as_bytes(), &mut stale);

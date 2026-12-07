@@ -74,8 +74,9 @@ impl FromStr for Sha256 {
             return Err(Sha256ParseError(s.to_owned()));
         }
         let mut out = [0u8; 32];
-        for (i, pair) in bytes.chunks_exact(2).enumerate() {
-            let (Some(hi), Some(lo)) = (nibble(pair[0]), nibble(pair[1])) else {
+        let (pairs, _) = bytes.as_chunks::<2>();
+        for (i, &[h, l]) in pairs.iter().enumerate() {
+            let (Some(hi), Some(lo)) = (nibble(h), nibble(l)) else {
                 return Err(Sha256ParseError(s.to_owned()));
             };
             out[i] = (hi << 4) | lo;
