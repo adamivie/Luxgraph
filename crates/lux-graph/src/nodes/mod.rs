@@ -19,6 +19,7 @@ pub mod generators;
 pub mod math;
 pub mod strands;
 pub mod structure;
+pub mod texture;
 pub mod topo;
 pub mod utility;
 
@@ -37,4 +38,5 @@ pub fn register_builtin(registry: &mut NodeRegistry) {
     fields::register(registry);
     strands::register(registry);
     utility::register(registry);
+    texture::register(registry);
 }

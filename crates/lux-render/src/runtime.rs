@@ -29,6 +29,7 @@ use lux_stage::PixelSet;
 
 use crate::blend::{self, Frame};
 use crate::state_store::StateStore;
+use crate::texture::CpuImage;
 use crate::vm::{self, KernelEnv, MAX_INPUTS, OutChunk};
 
 /// Frames with at least this many pixels are evaluated in parallel.
@@ -54,6 +55,10 @@ pub struct GraphRuntime {
     state_base: u32,
     pixels: usize,
     domain: PixelSet,
+    /// Texture registers (`program.textures`), mip chains preallocated.
+    textures: Box<[CpuImage]>,
+    /// Per texture register: the texel-domain frame a `TexelKernel` evaluates into.
+    texel_frames: Box<[Frame]>,
 }
 
 impl std::fmt::Debug for GraphRuntime {
@@ -177,6 +182,7 @@ struct KernelRun<'r, 'f> {
     domain: &'r PixelSet,
     fx: &'r FrameCtx<'f>,
     par: bool,
+    textures: &'r [CpuImage],
 }
 
 /// What [`GraphRuntime`] evaluates in one call.
@@ -277,15 +283,19 @@ fn run_kernel(
         return false;
     };
     let mut ins: [Option<FrameRef<'_>>; MAX_INPUTS] = [None; MAX_INPUTS];
+    let mut texs: [Option<&CpuImage>; MAX_INPUTS] = [None; MAX_INPUTS];
     for (i, r) in inputs.iter().enumerate().take(MAX_INPUTS) {
-        if let Some(ValueRef::Frame(f)) = r {
-            ins[i] = others.get(*f);
+        match r {
+            Some(ValueRef::Frame(f)) => ins[i] = others.get(*f),
+            Some(ValueRef::Texture(t)) => texs[i] = k.textures.get(usize::from(*t)),
+            _ => {}
         }
     }
     let env = KernelEnv {
         prog,
         uregs: k.uregs,
         inputs: ins,
+        textures: texs,
         table: &k.fx.stage.table,
         n: u32::try_from(pixels).unwrap_or(u32::MAX),
         state_elems: elems,
@@ -300,6 +310,62 @@ fn run_kernel(
         if let Some(n) = root {
             mark_fault(k.faulted, k.fault_pending, usize::from(n));
         }
+    }
+    r.is_ok()
+}
+
+/// Runs a Texels-domain kernel (`Step::TexelKernel`): prepares its members, runs the uniform
+/// prelude, then the varying body over `table` (one entry per texel) into `out`. Texture
+/// inputs are sampled like in [`run_kernel`]; there are no frame inputs or per-pixel state.
+fn run_texel(
+    k: &mut KernelRun<'_, '_>,
+    prepare: &[u16],
+    kernel: u16,
+    inputs: &[Option<ValueRef>],
+    table: &lux_stage::PixelTable,
+    out: &mut Frame,
+) -> bool {
+    let Some(prog) = k.program.kernels.get(usize::from(kernel)) else {
+        return false;
+    };
+    if !prepare_kernel(k, prepare) {
+        return false;
+    }
+    let controls = k.controls;
+    vm::run_uniform(prog, k.uregs, k.param_block, k.derived, |p, c| {
+        match inputs.get(p as usize).copied().flatten() {
+            Some(ValueRef::Control(r) | ValueRef::ControlGray(r)) => controls
+                .get(usize::from(r))
+                .and_then(|v| v.get(c as usize))
+                .copied()
+                .unwrap_or(0.0),
+            _ => 0.0,
+        }
+    });
+    let mut texs: [Option<&CpuImage>; MAX_INPUTS] = [None; MAX_INPUTS];
+    for (i, r) in inputs.iter().enumerate().take(MAX_INPUTS) {
+        if let Some(ValueRef::Texture(t)) = r {
+            texs[i] = k.textures.get(usize::from(*t));
+        }
+    }
+    let env = KernelEnv {
+        prog,
+        uregs: k.uregs,
+        inputs: [None; MAX_INPUTS],
+        textures: texs,
+        table,
+        n: table.len,
+        state_elems: 0,
+    };
+    let o = chunk(out.view_mut(), &mut []);
+    let par = k.par;
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        vm::run_varying(&env, o, par);
+    }));
+    if r.is_err()
+        && let Some(n) = prepare.last()
+    {
+        mark_fault(k.faulted, k.fault_pending, usize::from(*n));
     }
     r.is_ok()
 }
@@ -381,6 +447,22 @@ impl GraphRuntime {
             .collect();
         let controls = vec![[0.0f32; 4]; usize::from(program.control_regs)].into_boxed_slice();
         let n_nodes = program.nodes.len();
+        let textures = program
+            .textures
+            .iter()
+            .map(|t| {
+                let mut img = CpuImage::new(t.w, t.h);
+                if t.mips {
+                    img.build_mips();
+                }
+                img
+            })
+            .collect();
+        let texel_frames = program
+            .textures
+            .iter()
+            .map(|t| Frame::new((t.w as usize) * (t.h as usize)))
+            .collect();
         Self {
             derived: vec![0.0; program.derived_len as usize].into_boxed_slice(),
             uregs: vec![0.0; n_uregs].into_boxed_slice(),
@@ -396,6 +478,8 @@ impl GraphRuntime {
             domain: PixelSet::All {
                 n: u32::try_from(pixels).unwrap_or(u32::MAX),
             },
+            textures,
+            texel_frames,
             program,
         }
     }
@@ -568,6 +652,8 @@ impl GraphRuntime {
             state_base,
             pixels,
             domain,
+            textures,
+            texel_frames,
         } = self;
         let control_only = mode == RunMode::ControlOnly;
         let program: &GraphProgram = program;
@@ -662,6 +748,7 @@ impl GraphRuntime {
                         domain,
                         fx,
                         par,
+                        textures,
                     };
                     if control_only {
                         let ok = prepare_kernel(&mut run, std::slice::from_ref(node));
@@ -687,6 +774,7 @@ impl GraphRuntime {
                             domain,
                             fx,
                             par,
+                            textures,
                         },
                         std::slice::from_ref(node),
                         Some(*node),
@@ -725,6 +813,7 @@ impl GraphRuntime {
                                     domain,
                                     fx,
                                     par,
+                                    textures,
                                 },
                                 prepare,
                             );
@@ -751,6 +840,7 @@ impl GraphRuntime {
                                 domain,
                                 fx,
                                 par,
+                                textures,
                             },
                             prepare,
                             *state_node,
@@ -760,6 +850,61 @@ impl GraphRuntime {
                         );
                     if !ok && let Some(f) = frames.get_mut(usize::from(*output)) {
                         f.clear();
+                    }
+                }
+                Step::TexelKernel {
+                    kernel,
+                    members,
+                    prepare,
+                    inputs,
+                    texture,
+                } => {
+                    let t = usize::from(*texture);
+                    let ok = !control_only
+                        && members.iter().all(|m| !faulted[usize::from(*m)])
+                        && match (texel_frames.get_mut(t), program.texel_tables.get(t)) {
+                            (Some(out), Some(table)) => run_texel(
+                                &mut KernelRun {
+                                    program,
+                                    param_block,
+                                    derived,
+                                    uregs,
+                                    frames,
+                                    controls,
+                                    impls,
+                                    faulted,
+                                    fault_pending,
+                                    store,
+                                    base,
+                                    pixels: *pixels,
+                                    domain,
+                                    fx,
+                                    par,
+                                    textures,
+                                },
+                                prepare,
+                                *kernel,
+                                inputs,
+                                table,
+                                out,
+                            ),
+                            _ => false,
+                        };
+                    if control_only {
+                        continue;
+                    }
+                    if let Some(img) = textures.get_mut(t) {
+                        match texel_frames.get(t) {
+                            Some(f) if ok => {
+                                let v = f.view();
+                                for (dst, src) in img.planes.iter_mut().zip([v.r, v.g, v.b, v.a]) {
+                                    let n = dst.len().min(src.len());
+                                    dst[..n].copy_from_slice(&src[..n]);
+                                }
+                                img.update_mips();
+                            }
+                            _ => img.clear(),
+                        }
                     }
                 }
                 Step::Cpu {
