@@ -19,7 +19,7 @@ use lux_graph::caps::BackendKind;
 use lux_graph::compile::{CompileCx, CompiledInstance, GraphCompiler};
 use lux_graph::fusion::FusionMode;
 use lux_graph::state::{StateInit, StateKey, plan_states_with};
-use lux_graph::{GraphOwner, GraphProgram, NodeRegistry, StateObj};
+use lux_graph::{GraphInstanceId, GraphOwner, GraphProgram, NodeRegistry, StateObj};
 use lux_ic::IcDb;
 use lux_mixer::{
     DefaultScopes, InstanceLookup, MixerCompileCx, MixerRt, StageScopesProvider, compile_mixer_with,
@@ -100,7 +100,7 @@ pub struct ShowCompiler {
     prev: Option<Arc<CompiledShow>>,
     prev_state_keys: Box<[StateKey]>,
     /// Nodes whose state the next compile rebuilds fresh (02 §8.6 panic recovery).
-    force_fresh: std::collections::HashSet<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>,
+    force_fresh: HashSet<(GraphInstanceId, NodeId)>,
     /// Epoch below which no new epoch is assigned (survives [`Self::reset`]).
     epoch_floor: Epoch,
     /// `(arena bytes, devices)` of the frame-bus buffers currently in circulation.
@@ -139,7 +139,7 @@ impl ShowCompiler {
             graveyard: None,
             prev: None,
             prev_state_keys: Box::default(),
-            force_fresh: std::collections::HashSet::new(),
+            force_fresh: HashSet::new(),
             epoch_floor: Epoch::BOOT,
             encoded_capacity: None,
             gpu: None,
@@ -328,14 +328,14 @@ impl ShowCompiler {
         self.output.last_stats()
     }
 
-    /// Forgets every incremental cache and the published-epoch mirror (Render lost its state,
-    /// e.g. after a restart): the next compile carries nothing.
     /// Rebuilds the state of `node` in `instance` fresh at the next compile instead of
     /// carrying or migrating it (02 §8.6: the node panicked, its state may be corrupt).
-    pub fn force_fresh(&mut self, instance: lux_graph::GraphInstanceId, node: lux_core::id::NodeId) {
+    pub fn force_fresh(&mut self, instance: GraphInstanceId, node: NodeId) {
         self.force_fresh.insert((instance, node));
     }
 
+    /// Forgets every incremental cache and the published-epoch mirror (Render lost its state,
+    /// e.g. after a restart): the next compile carries nothing.
     pub fn reset(&mut self) {
         self.output.clear();
         self.prev_state_keys = Box::default();
@@ -719,9 +719,9 @@ impl ShowCompiler {
 
         Some(ShowSwap {
             show,
+            migrations: planned.plan.migrate.clone(),
             state_plan: planned.plan,
             new_states: planned.new_states,
-            migrations: planned.plan.migrate.clone(),
             new_slots,
             slot_carry,
             runtimes,

@@ -113,6 +113,9 @@ pub struct CompileJob {
     pub reason: CompileReason,
     /// Cooperative cancel flag (set by Control after `cancel_after`).
     pub cancel: Arc<AtomicBool>,
+    /// Node states to rebuild fresh (02 §8.6: they panicked); see
+    /// [`ShowCompiler::force_fresh`].
+    pub fresh: Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>,
 }
 
 /// Result of a job (Compiler → Control).
@@ -272,6 +275,7 @@ impl CompileScheduler {
             render_hz,
             reason,
             cancel,
+            fresh: Vec::new(),
         })
     }
 
@@ -448,6 +452,9 @@ pub fn run_job(compiler: &mut ShowCompiler, job: CompileJob) -> CompileOutcome {
     let started = Instant::now();
     if job.reason.resets() {
         compiler.reset();
+    }
+    for &(instance, node) in &job.fresh {
+        compiler.force_fresh(instance, node);
     }
     let result = compiler
         .compile_with(&job.doc, job.render_hz, Some(job.epoch), &job.cancel)

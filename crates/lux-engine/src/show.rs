@@ -102,7 +102,7 @@ pub struct ShowSwap {
     /// Fresh state objects (len = keys.len(); `None` for carried). After the swap: the
     /// previous store's leftovers.
     pub new_states: Box<[Option<StateObj>]>,
-    /// `(old, new)` state migrations (always empty in M0: no `migrate_into`).
+    /// `(old, new)` state migrations (02 §8.5; the same pairs as `state_plan.migrate`).
     pub migrations: Box<[(u32, u32)]>,
     /// New slot storage (doc values filled in). After the swap: the previous slots.
     pub new_slots: Box<[SlotState]>,

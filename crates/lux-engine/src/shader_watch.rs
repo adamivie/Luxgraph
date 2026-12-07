@@ -74,7 +74,7 @@ pub fn watched_of(doc: &Document) -> Vec<Watched> {
 
 /// The current source of a shader node, if any.
 #[must_use]
-pub fn current_source<'d>(doc: &'d Document, graph: GraphId, node: NodeId) -> Option<&'d str> {
+pub fn current_source(doc: &Document, graph: GraphId, node: NodeId) -> Option<&str> {
     doc.graphs
         .get(&graph)?
         .nodes
@@ -246,7 +246,10 @@ mod tests {
         // A different length always changes the stamp, whatever the mtime granularity.
         std::fs::write(&path, "second version").unwrap();
         let second = wait_for(&w, Duration::from_secs(5));
-        assert_eq!(second.first().map(|r| r.source.as_str()), Some("second version"));
+        assert_eq!(
+            second.first().map(|r| r.source.as_str()),
+            Some("second version")
+        );
         w.current.clear();
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);
@@ -273,9 +276,6 @@ mod tests {
         let w = watched_of(&doc);
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].node, NodeId::from_u128(4));
-        assert_eq!(
-            current_source(&doc, gid, NodeId::from_u128(4)),
-            Some("x")
-        );
+        assert_eq!(current_source(&doc, gid, NodeId::from_u128(4)), Some("x"));
     }
 }

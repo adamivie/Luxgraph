@@ -119,7 +119,10 @@ mod migrate_tests {
         let b = plan_states(&a.plan.keys, &[(key(2), StateInit::PixelBuf { len: 4 })]);
         assert_eq!(&*b.plan.migrate, &[(0, 0)]);
         let retired = store.install(&b.plan, b.new_states);
-        assert!(retired[0].is_some(), "the old object is retired, not dropped");
+        assert!(
+            retired[0].is_some(),
+            "the old object is retired, not dropped"
+        );
         let Some(StateObj::CpuBuf(buf)) = store.get_mut(0) else {
             panic!("migrated buffer")
         };
@@ -171,10 +174,10 @@ mod tests {
         // The dropped object is handed back for off-RT retirement.
         assert_eq!(retired.iter().filter(|o| o.is_some()).count(), 1);
 
-        // Signature change = fresh.
+        // Signature change = fresh object with the old contents migrated (02 §8.5).
         let c = plan_states(&b.plan.keys, &[(key(2, 2), init)]);
         store.install(&c.plan, c.new_states);
-        assert_eq!(buf(&mut store, 0)[0], 0.0);
+        assert_eq!(buf(&mut store, 0)[0], 6.0);
 
         store.reset([0]);
         assert_eq!(buf(&mut store, 0)[0], 0.0);

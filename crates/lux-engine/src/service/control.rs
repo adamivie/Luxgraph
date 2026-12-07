@@ -356,13 +356,10 @@ impl ControlService {
                 base_rev: None,
                 dry_run: false,
             };
-            match self.processor.apply(
-                env,
-                &Origin::system(),
-                self.catalog.as_ref(),
-                false,
-                now,
-            ) {
+            match self
+                .processor
+                .apply(env, &Origin::system(), self.catalog.as_ref(), false, now)
+            {
                 Ok(o) => self.publish_outcome(&o),
                 Err(e) => tracing::warn!("shader reload of node {} rejected: {e}", r.node),
             }

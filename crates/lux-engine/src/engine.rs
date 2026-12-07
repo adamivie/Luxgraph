@@ -689,6 +689,9 @@ pub struct Engine {
     /// A device loss was observed: the owner of the compiler must recompile for the CPU
     /// ([`Engine::take_device_lost`]).
     device_lost: bool,
+    /// Node states to rebuild fresh after a panic (02 §8.6), for the owner of the compiler
+    /// ([`Engine::take_fresh_requests`]).
+    fresh_requests: Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -926,6 +929,7 @@ impl Engine {
             describe: show,
             backend,
             device_lost: false,
+            fresh_requests: Vec::new(),
         })
     }
 
@@ -1283,9 +1287,18 @@ impl Engine {
             self.telemetry.on_stats(&s);
         }
         let show = self.show().unwrap_or_else(|| Arc::clone(&self.describe));
+        let mut fresh = Vec::new();
         while let Ok(ev) = self.rt_events.pop() {
             self.telemetry
                 .on_rt_event(&ev, |instance, node| describe_node(&show, instance, node));
+            if let RtEvent::NodeFault { instance, node } = ev
+                && let Some(key) = fault_state_key(&show, instance, node)
+            {
+                fresh.push(key);
+            }
+        }
+        if !fresh.is_empty() {
+            self.recover_fresh(fresh);
         }
         self.sweep_graveyard();
         let blackout = self.overrides.blackout();
@@ -1315,6 +1328,36 @@ impl Engine {
     /// the lost device itself (01 §8.4). Render holds the last good frame meanwhile.
     pub fn take_device_lost(&mut self) -> bool {
         std::mem::take(&mut self.device_lost)
+    }
+
+    /// Takes the node states to rebuild fresh (external-compiler mode, 02 §8.6): the owner of
+    /// the Compiler thread schedules a compile with them in [`CompileJob::fresh`]
+    /// (`crate::compiler::CompileJob`).
+    pub fn take_fresh_requests(
+        &mut self,
+    ) -> Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)> {
+        std::mem::take(&mut self.fresh_requests)
+    }
+
+    /// Fresh-state panic recovery (02 §8.6): a panicked node's state may be corrupt, so the
+    /// next compile rebuilds it fresh (directly when this engine owns the compiler, else
+    /// through [`Engine::take_fresh_requests`]). The new epoch also clears the quarantine.
+    fn recover_fresh(&mut self, keys: Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>) {
+        let Some(compiler) = self.compiler.as_mut() else {
+            self.fresh_requests.extend(keys);
+            return;
+        };
+        for (instance, node) in keys {
+            compiler.force_fresh(instance, node);
+        }
+        match compiler.compile(&self.document, self.render_hz) {
+            Ok(swap) => {
+                if let Err(e) = self.install(Box::new(swap)) {
+                    tracing::error!(error = %e, "fresh-state recompile not installed");
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "fresh-state recompile failed"),
+        }
     }
 
     /// Observes a GPU device loss (01 §8.4): switches the backend to the CPU and recompiles
@@ -1731,6 +1774,18 @@ impl Drop for Engine {
 }
 
 /// Human-readable name of node `node` of instance `instance`.
+/// The state identity of node slot `node` of runtime `instance` (the `RtEvent::NodeFault`
+/// indices: runtime index = instance index).
+fn fault_state_key(
+    show: &CompiledShow,
+    instance: u32,
+    node: u32,
+) -> Option<(lux_graph::GraphInstanceId, lux_core::id::NodeId)> {
+    let inst = show.instances.get(instance as usize)?;
+    let program = show.graphs.get(inst.program as usize)?;
+    Some((inst.id, program.nodes.get(node as usize)?.id))
+}
+
 fn describe_node(show: &CompiledShow, instance: u32, node: u32) -> String {
     show.graphs
         .get(instance as usize)

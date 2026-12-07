@@ -399,3 +399,38 @@ fn graveyard_drains_retired_output_packages() {
     drop(graveyard);
     handle.join().unwrap();
 }
+
+/// Fresh-state panic recovery (02 §8.6): a forced node's state is rebuilt, the rest carried.
+#[test]
+fn forced_fresh_state_is_rebuilt_and_the_rest_carried() {
+    let cap = Capture::start();
+    let dir = TempDir::new("cs-fresh");
+    let mut p = prepared(&demo_project(dir.path(), cap.ports));
+    let (mut compiler, doc) = split(&mut p);
+    let first = compiler.compile(&doc, 60.0).unwrap();
+    let keys = first.state_plan.keys.clone();
+    let Some(victim) = keys.first().copied() else {
+        // No stateful node in the demo: nothing to recover.
+        return;
+    };
+    compiler.force_fresh(victim.instance, victim.node);
+    let second = compiler.compile(&doc, 60.0).unwrap();
+    let fresh: Vec<_> = second
+        .state_plan
+        .reset
+        .iter()
+        .map(|&i| second.state_plan.keys[i as usize])
+        .collect();
+    assert!(
+        fresh
+            .iter()
+            .all(|k| k.instance == victim.instance && k.node == victim.node),
+        "only the forced node is rebuilt: {fresh:?}"
+    );
+    assert!(fresh.contains(&victim));
+    assert_eq!(second.state_plan.carry.len(), keys.len() - fresh.len());
+    assert!(second.migrations.is_empty());
+    // The request is consumed: the next compile carries everything again.
+    let third = compiler.compile(&doc, 60.0).unwrap();
+    assert!(third.state_plan.reset.is_empty());
+}

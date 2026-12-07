@@ -34,8 +34,8 @@ use std::borrow::Cow;
 
 use lux_core::Diagnostic;
 use lux_model::doc::graph::{
-    Elem, ErrorPolicy, Graph, ParamKey, PortType, PortTypeSpec, SHADER_FILE_PARAM, SHADER_SOURCE_PARAM,
-    SHADER_TYPE_PREFIX,
+    Elem, ErrorPolicy, Graph, ParamKey, PortType, PortTypeSpec, SHADER_FILE_PARAM,
+    SHADER_SOURCE_PARAM, SHADER_TYPE_PREFIX,
 };
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -501,7 +501,7 @@ pub fn shader_type_ref(src: &str) -> String {
     let digest = <sha2::Sha256 as sha2::Digest>::digest(src.as_bytes());
     let mut out = String::with_capacity(SHADER_TYPE_PREFIX.len() + 64);
     out.push_str(SHADER_TYPE_PREFIX);
-    for b in digest.iter() {
+    for b in &digest {
         // Writing to a String cannot fail.
         let _ = write!(out, "{b:02x}");
     }

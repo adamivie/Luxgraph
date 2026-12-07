@@ -70,7 +70,9 @@ pub fn fix_commands(graph: &Graph, fix: &QuickFix, registry: &NodeRegistry) -> O
                 _ => [0.0, 0.0],
             };
             Some(vec![
-                graph_cmd(json!({"op": "add_node", "graph": g, "node": {"id": id, "ty": ty.0, "pos": pos}})),
+                graph_cmd(
+                    json!({"op": "add_node", "graph": g, "node": {"id": id, "ty": ty.0, "pos": pos}}),
+                ),
                 graph_cmd(json!({"op": "connect", "graph": g, "edge": {
                     "from": {"node": edge.from.node, "port": port_json(&edge.from.port)},
                     "to": {"node": id, "port": {"In": input}},
@@ -164,8 +166,7 @@ mod tests {
     use std::time::Instant;
 
     use lux_commands::{
-        ClientId, Command, CommandEnvelope, CommandProcessor, Origin, ProcessorConfig,
-        UndoPolicy,
+        ClientId, Command, CommandEnvelope, CommandProcessor, Origin, ProcessorConfig, UndoPolicy,
     };
     use lux_core::IdGen;
 
@@ -189,9 +190,7 @@ mod tests {
         // Misspell the rainbow node's type.
         let g = std::sync::Arc::make_mut(d.graphs.get_mut(&gid).unwrap());
         g.nodes.get_mut(&nid).unwrap().ty = NodeTypeRef("lux.gen.rainbo@1".into());
-        let p = GraphDiagnosticsParams {
-            graph: G1.into(),
-        };
+        let p = GraphDiagnosticsParams { graph: G1.into() };
         let r: GraphDiagnosticsResult =
             serde_json::from_value(graph_diagnostics(&d, &p).unwrap()).unwrap();
         let e = r
@@ -233,7 +232,10 @@ mod tests {
         let after: GraphDiagnosticsResult =
             serde_json::from_value(graph_diagnostics(p2.doc(), &p).unwrap()).unwrap();
         assert!(
-            after.diagnostics.iter().all(|x| x.diagnostic.code != "E0101"),
+            after
+                .diagnostics
+                .iter()
+                .all(|x| x.diagnostic.code != "E0101"),
             "{:?}",
             after.diagnostics
         );

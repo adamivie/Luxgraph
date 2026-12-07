@@ -133,6 +133,8 @@ struct Core {
     scheduler: CompileScheduler,
     /// Reason of the in-flight compile job.
     in_flight: Option<CompileReason>,
+    /// Node states the next compile job rebuilds fresh (02 §8.6).
+    pending_fresh: Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>,
     /// A compiled epoch waiting for ring room: `(swap, compiled rev, reason)`.
     pending_install: Option<(Box<ShowSwap>, DocRev, CompileReason)>,
     /// Rev the installed show was compiled from.
@@ -274,12 +276,20 @@ impl Core {
             // The compiler sees the lost device and targets the CPU (01 §8.4).
             self.scheduler.request(CompileReason::Full, now);
         }
+        // Fresh-state panic recovery (02 §8.6): recompile with the panicked nodes' state
+        // rebuilt.
+        let fresh = self.engine.take_fresh_requests();
+        if !fresh.is_empty() {
+            self.pending_fresh.extend(fresh);
+            self.scheduler.request(CompileReason::Full, now);
+        }
         while let Ok(outcome) = self.compiler.outcomes().try_recv() {
             self.on_compiled(outcome);
         }
         self.install_pending();
         self.compiling = self.scheduler.tick(now);
-        if let Some(job) = self.scheduler.poll(&self.doc, self.engine.render_hz(), now) {
+        if let Some(mut job) = self.scheduler.poll(&self.doc, self.engine.render_hz(), now) {
+            job.fresh = std::mem::take(&mut self.pending_fresh);
             let reason = job.reason;
             let id = job.id;
             let rev = job.rev;
@@ -1420,6 +1430,7 @@ impl Backend {
             compiler,
             scheduler,
             in_flight: None,
+            pending_fresh: Vec::new(),
             pending_install: None,
             installed_rev: rev,
             values_since_compile: Vec::new(),

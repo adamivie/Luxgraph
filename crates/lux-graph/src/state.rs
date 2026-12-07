@@ -337,11 +337,9 @@ mod tests {
     fn forced_keys_are_rebuilt_fresh() {
         let init = StateInit::PixelBuf { len: 4 };
         let a = plan_states(&[], &[(key(1, 1), init), (key(2, 1), init)]);
-        let b = plan_states_with(
-            &a.plan.keys,
-            &[(key(1, 1), init), (key(2, 2), init)],
-            |k| k.node == Id::from_u128(1) || k.node == Id::from_u128(2),
-        );
+        let b = plan_states_with(&a.plan.keys, &[(key(1, 1), init), (key(2, 2), init)], |k| {
+            k.node == Id::from_u128(1) || k.node == Id::from_u128(2)
+        });
         assert!(b.plan.carry.is_empty());
         assert!(b.plan.migrate.is_empty(), "a forced key is not migrated");
         assert_eq!(&*b.plan.reset, &[0, 1]);

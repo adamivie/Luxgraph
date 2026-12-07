@@ -8,14 +8,15 @@
 //! |---|---|
 //! | Control nodes, param composition, kernel `prepare` | CPU ([`GraphRuntime::eval_controls`]) |
 //! | Kernel bodies (single and fused) | GPU: WGSL emitted from the very `VmProgram` the VM runs ([`lux_graph::wgsl::emit_program`]) |
-//! | Programs with CPU nodes, built-in blends, feedback or textures | CPU ([`GraphRuntime::eval`]), output uploaded into the instance's exported frame |
+//! | Feedback pairs (02 §6.7) | GPU: copies into / out of the executor's persistent feedback stores |
+//! | Programs with CPU nodes, built-in blends or textures | CPU ([`GraphRuntime::eval`]), output uploaded into the instance's exported frame |
 //! | Mixer control (solo, launches, fade) | CPU ([`MixerRt::update`]) |
 //! | Mixer pixels and the master epilogue (no limiter, 09 D7) | GPU ([`MixerGpu`]) |
 //! | Insert effects (05-6) | GPU: the effect instance's kernels, recorded by the mixer at its chain position, reading the strip frame through `InputFrame` |
 //! | Strip and master meters (05-11) | GPU reduction, downloaded through a second [`ReadbackRing`] |
 //! | Colour pass and output encode | CPU, from the downloaded master frame |
 //!
-//! An insert effect whose graph needs the CPU (CPU nodes, feedback, textures) cannot read the
+//! An insert effect whose graph needs the CPU (CPU nodes, textures) cannot read the
 //! GPU strip frame, so such a show compiles for the CPU as a whole (a [`codes::GPU_BUILD`]
 //! warning names the insert). Every other fallback is per instance and reported as a
 //! [`codes::GPU_FALLBACK`] info diagnostic, never silently.
@@ -582,12 +583,15 @@ fn gpu_ineligible(program: &GraphProgram, effect_inputs: bool) -> Option<String>
             | Step::Fill { .. }
             | Step::Rasterize { .. }
             | Step::Clear { .. }
-            | Step::Sanitize { .. } => continue,
+            | Step::Sanitize { .. }
+            // Feedback pairs are frame copies into / out of the executor's persistent stores
+            // (02 §6.7, 02-16).
+            | Step::FeedbackRead { .. }
+            | Step::FeedbackWrite { .. } => continue,
             Step::InputFrame { .. } if effect_inputs => continue,
             Step::InputFrame { .. } => "an effect input outside an insert chain".to_owned(),
             Step::Cpu { node, .. } => format!("CPU node #{node}"),
             Step::Builtin { node, .. } => format!("built-in node #{node} (blend)"),
-            Step::FeedbackRead { .. } | Step::FeedbackWrite { .. } => "feedback".to_owned(),
             _ => "a step kind without a GPU lowering".to_owned(),
         };
         return Some(format!("{why} runs on the CPU"));
