@@ -229,12 +229,57 @@ pub fn pid_alive(pid: u32) -> bool {
         let r = unsafe { libc::kill(p, 0) };
         r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Without a portable liveness probe, treat the file as live; the bind check (one
-        // engine per port) still detects a dead engine when its port is free.
+        win::pid_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // Without a liveness probe on this platform, treat the file as live; the bind check
+        // (one engine per port) still detects a dead engine when its port is free.
         let _ = pid;
         true
+    }
+}
+
+/// Windows process liveness: open the process and test whether its handle is signalled
+/// (a process handle becomes signalled when the process exits, so this is exact even for
+/// processes whose exit code happens to equal `STILL_ACTIVE`).
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x0000_1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: Bool, pid: u32) -> Handle;
+        fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
+        fn CloseHandle(handle: Handle) -> Bool;
+        fn GetLastError() -> u32;
+    }
+
+    pub(super) fn pid_alive(pid: u32) -> bool {
+        // SAFETY: OpenProcess takes plain values and returns null on failure.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+        if h.is_null() {
+            // A process we may not open (another user's, protected) still exists; any other
+            // failure (ERROR_INVALID_PARAMETER) means there is no such process.
+            // SAFETY: no preconditions.
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        // SAFETY: `h` is a valid process handle opened above with SYNCHRONIZE access; a zero
+        // timeout only polls its state.
+        let alive = unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT;
+        // SAFETY: `h` was opened above and is closed exactly once.
+        unsafe { CloseHandle(h) };
+        alive
     }
 }
 
@@ -378,6 +423,40 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         let f = RuntimeFile::new(SocketAddr::from(([127, 0, 0, 1], 7701)), "tok", None);
         assert!(f.write(&link).is_err());
+    }
+
+    /// Child-process helper for [`pid_liveness_probe`]: blocks until its stdin closes. Ignored
+    /// so it only runs when that test starts it explicitly.
+    #[test]
+    #[ignore = "helper process for pid_liveness_probe"]
+    fn helper_block_until_stdin_closes() {
+        let mut sink = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut sink).unwrap();
+    }
+
+    #[test]
+    fn pid_liveness_probe() {
+        use std::process::{Command, Stdio};
+        assert!(pid_alive(std::process::id()));
+        // A child (this test binary, running the blocking helper) is alive until its stdin
+        // closes, and gone once it has exited and been reaped.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "discovery::tests::helper_block_until_stdin_closes",
+                "--ignored",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(pid_alive(pid), "a running child is alive");
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(!pid_alive(pid), "an exited, reaped child is gone");
+        assert!(!pid_alive(u32::MAX - 7));
     }
 
     #[test]
