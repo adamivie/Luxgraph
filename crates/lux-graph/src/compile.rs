@@ -1981,7 +1981,7 @@ impl<'a> Builder<'a> {
                             .filter(|n| prepared.insert(**n))
                             .map(|n| *n as u16)
                             .collect();
-                        for n in g.nodes.iter() {
+                        for n in &g.nodes {
                             if *n != root {
                                 removed.insert(*n);
                             }
@@ -2006,7 +2006,7 @@ impl<'a> Builder<'a> {
             }
             match failed {
                 Some(nodes) => {
-                    for n in nodes.iter() {
+                    for n in &nodes {
                         if let Some(v) = vertex_of(*n, &vertices) {
                             vertices[v].forced = Some(MaterializeReason::WarpDuplication);
                         }

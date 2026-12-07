@@ -345,13 +345,14 @@ pub fn allocate(resources: &mut [PlannedResource]) -> Box<[(ResourceDesc, u32)]>
             resources[i].slot = slot;
             active.push((last, slot));
         }
-        let mut next = n_slots;
-        for r in resources
+        // Non-transient values get unique slots after the transient ones; they are owned
+        // outside the transient pool (persistent state / exported buffers) and are not part
+        // of the pool requirement.
+        let others = resources
             .iter_mut()
-            .filter(|r| r.desc == class && !matches!(r.lifetime, Lifetime::Transient { .. }))
-        {
-            r.slot = next;
-            next += 1;
+            .filter(|r| r.desc == class && !matches!(r.lifetime, Lifetime::Transient { .. }));
+        for (r, slot) in others.zip(n_slots..) {
+            r.slot = slot;
         }
         if n_slots > 0 {
             req.push((class, n_slots));

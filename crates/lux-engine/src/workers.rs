@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(pool.threads(), 4);
         let handles: Vec<_> = (0..32u64).map(|i| pool.spawn(move || i * i)).collect();
         let sum: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
-        assert_eq!(sum, (0..32u64).map(|i| i * i).sum());
+        assert_eq!(sum, (0..32u64).map(|i| i * i).sum::<u64>());
     }
 
     #[test]

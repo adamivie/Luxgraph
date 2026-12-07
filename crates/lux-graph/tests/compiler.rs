@@ -108,8 +108,12 @@ fn builtin_catalogue_is_complete() {
             "lux.sel.by_tag@1",
             "lux.struct.constant_color@1",
             "lux.struct.constant_scalar@1",
+            "lux.struct.feedback@1",
+            "lux.struct.feedback_read@1",
+            "lux.struct.feedback_write@1",
             "lux.struct.graph_input@1",
             "lux.struct.graph_output@1",
+            "lux.struct.subgraph@1",
             "lux.topo.chase_strand@1",
         ]
     );

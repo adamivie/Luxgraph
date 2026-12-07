@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4ceab8b82fe39189b1a6d0ae2c387b1d189ecd3545d45368f52d371160eb054a # shrinks to (nodes, buses, gm) = ([NodeSpec { group: false, parent_pick: 0, strip: StripSpec { mode: 0, opacity: 0.53365225, intensity: 1.0, mute: false }, px: [[0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0]], sends: [] }, NodeSpec { group: true, parent_pick: 0, strip: StripSpec { mode: 0, opacity: 1.0, intensity: 1.0, mute: false }, px: [[0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0]], sends: [] }, NodeSpec { group: true, parent_pick: 9468316854177290485, strip: StripSpec { mode: 12, opacity: 0.009825032, intensity: 1.0, mute: false }, px: [[0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0]], sends: [] }, NodeSpec { group: true, parent_pick: 0, strip: StripSpec { mode: 0, opacity: 1.0, intensity: 1.0, mute: false }, px: [[0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0]], sends: [] }, NodeSpec { group: false, parent_pick: 1313796314371401009, strip: StripSpec { mode: 0, opacity: 0.0, intensity: 1.0, mute: false }, px: [[0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0]], sends: [] }], [], 1.0)

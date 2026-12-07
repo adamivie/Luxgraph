@@ -75,7 +75,7 @@ pub fn fold_bypass(graph: &mut Graph, registry: &NodeRegistry) -> u32 {
         let pass = desc.and_then(|d| {
             let i = d.inputs.first()?;
             let o = d.outputs.first()?;
-            (i.ty == o.ty).then(|| (i.key, o.key))
+            (i.ty == o.ty).then_some((i.key, o.key))
         });
         let source: Option<PortRef> = pass.and_then(|(ik, _)| {
             graph

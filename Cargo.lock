@@ -1251,10 +1251,12 @@ dependencies = [
 name = "lux-mixer"
 version = "0.1.0"
 dependencies = [
+ "imbl",
  "lux-core",
  "lux-graph",
  "lux-model",
  "lux-render",
+ "lux-stage",
  "proptest",
  "thiserror",
 ]

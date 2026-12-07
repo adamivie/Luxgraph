@@ -13,7 +13,9 @@ lux-core.workspace = true
 lux-model.workspace = true
 lux-graph.workspace = true
 lux-render.workspace = true
+lux-stage.workspace = true
 thiserror.workspace = true
+imbl.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

@@ -46,7 +46,7 @@ pub fn classify(
         return PresetEffect::Structural;
     };
     let desc = ty.descriptor();
-    for (k, v) in preset.values.iter() {
+    for (k, v) in &preset.values {
         let Some(pd) = desc.params.iter().find(|p| p.key == k.0.as_str()) else {
             return PresetEffect::Structural;
         };

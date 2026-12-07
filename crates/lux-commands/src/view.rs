@@ -21,12 +21,13 @@
 use std::sync::Arc;
 
 use lux_core::id::{
-    AssetId, ColorProfileId, ControllerId, EdgeId, GraphId, NodeId, PropId, SelectionId, TrackId,
+    AssetId, BusId, ColorProfileId, ControllerId, EdgeId, GraphId, NodeId, PropId, SelectionId,
+    TrackId,
 };
 use lux_model::Document;
 use lux_model::doc::asset::AssetRef;
 use lux_model::doc::graph::{Edge, Graph, GraphInterface, GraphKind, GraphSettings, NodeInstance};
-use lux_model::doc::mixer::{Master, Track};
+use lux_model::doc::mixer::{Bus, Master, SessionSettings, Track};
 use lux_model::doc::output::{ColorProfile, PowerModel};
 use lux_model::doc::stage::{Controller, EmitterId, NamedSelection, Prop, StageSettings};
 use serde::Serialize;
@@ -59,6 +60,8 @@ pub(crate) enum MixerField {
     TrackOrder,
     /// `/mixer/master`.
     Master,
+    /// `/mixer/session` (session view settings, 05 §7).
+    Session,
 }
 
 /// Plain fields of `/graphs/{id}` (nodes and edges are anchors of their own).
@@ -107,6 +110,8 @@ pub(crate) enum Anchor {
     Mixer(MixerField),
     /// `/mixer/tracks/{id}`.
     Track(TrackId),
+    /// `/mixer/buses/{id}`.
+    Bus(BusId),
     /// `/assets/{id}`.
     Asset(AssetId),
 }
@@ -143,6 +148,7 @@ enum Section {
     GraphEdges(GraphId),
     Mixer,
     MixerTracks,
+    MixerBuses,
     Assets,
 }
 
@@ -256,6 +262,13 @@ fn locate(path: &DocPath) -> Result<Where<'_>, ValidationReason> {
                 Some("schema") => anchored(Anchor::Mixer(MixerField::Schema), 2),
                 Some("track_order") => anchored(Anchor::Mixer(MixerField::TrackOrder), 2),
                 Some("master") => anchored(Anchor::Mixer(MixerField::Master), 2),
+                Some("session") => anchored(Anchor::Mixer(MixerField::Session), 2),
+                Some("buses") => {
+                    if s.len() == 2 {
+                        return Ok(Where::Section(Section::MixerBuses));
+                    }
+                    anchored(Anchor::Bus(id_seg(s.get(2), path)?), 3)
+                }
                 Some("tracks") => {
                     if s.len() == 2 {
                         return Ok(Where::Section(Section::MixerTracks));
@@ -366,6 +379,8 @@ pub(crate) fn read_anchor(
         Anchor::Mixer(MixerField::TrackOrder) => to_json(&doc.mixer.track_order, path),
         Anchor::Mixer(MixerField::Master) => to_json(&doc.mixer.master, path),
         Anchor::Track(id) => to_json(doc.mixer.tracks.get(&id).ok_or_else(missing)?, path),
+        Anchor::Mixer(MixerField::Session) => to_json(&doc.mixer.session, path),
+        Anchor::Bus(id) => to_json(doc.mixer.buses.get(&id).ok_or_else(missing)?, path),
         Anchor::Asset(id) => to_json(doc.assets.get(&id).ok_or_else(missing)?, path),
     }
 }
@@ -419,6 +434,8 @@ pub(crate) enum Decoded {
     TrackOrder(imbl::Vector<TrackId>),
     Master(Box<Master>),
     Track(Box<Track>),
+    Session(Box<SessionSettings>),
+    Bus(Box<Bus>),
     Asset(Box<AssetRef>),
 }
 
@@ -534,6 +551,16 @@ pub(crate) fn decode_anchor(
             check_id(t.id, id, path)?;
             (Decoded::Track(Box::new(t)), s)
         }
+        Anchor::Mixer(MixerField::Session) => {
+            let (t, s) = decode(v, path)?;
+            (Decoded::Session(Box::new(t)), s)
+        }
+        Anchor::Bus(id) => {
+            doc.mixer.buses.get(&id).ok_or_else(missing)?;
+            let (t, s): (Bus, _) = decode(v, path)?;
+            check_id(t.id, id, path)?;
+            (Decoded::Bus(Box::new(t)), s)
+        }
         Anchor::Asset(id) => {
             doc.assets.get(&id).ok_or_else(missing)?;
             let (t, s): (AssetRef, _) = decode(v, path)?;
@@ -603,6 +630,10 @@ pub(crate) fn store_anchor(
         (Anchor::Track(id), Decoded::Track(t)) => {
             *doc.mixer.tracks.get_mut(&id).ok_or_else(missing)? = *t;
         }
+        (Anchor::Mixer(MixerField::Session), Decoded::Session(t)) => doc.mixer.session = *t,
+        (Anchor::Bus(id), Decoded::Bus(t)) => {
+            *doc.mixer.buses.get_mut(&id).ok_or_else(missing)? = *t;
+        }
         (Anchor::Asset(id), Decoded::Asset(t)) => {
             *doc.assets.get_mut(&id).ok_or_else(missing)? = *t;
         }
@@ -620,9 +651,11 @@ pub(crate) fn is_read_only(anchor: Anchor, rest: &[Seg]) -> bool {
     }
     match anchor {
         Anchor::Project => matches!(first, Some("id" | "schema")),
-        Anchor::Prop(_) | Anchor::Selection(_) | Anchor::Controller(_) | Anchor::Track(_) => {
-            first == Some("id")
-        }
+        Anchor::Prop(_)
+        | Anchor::Selection(_)
+        | Anchor::Controller(_)
+        | Anchor::Track(_)
+        | Anchor::Bus(_) => first == Some("id"),
         Anchor::ColorProfile(_) => matches!(first, Some("id")),
         Anchor::Node(..) => matches!(first, Some("id" | "ty")),
         // Edge endpoints change only through Connect/Disconnect (one edge per input).
@@ -653,6 +686,7 @@ fn section_value(
         Section::GraphEdges(g) => to_json(&graph(doc, g, path)?.edges, path),
         Section::Mixer => to_json(&doc.mixer, path),
         Section::MixerTracks => to_json(&doc.mixer.tracks, path),
+        Section::MixerBuses => to_json(&doc.mixer.buses, path),
         Section::Assets => to_json(&doc.assets, path),
     }
 }

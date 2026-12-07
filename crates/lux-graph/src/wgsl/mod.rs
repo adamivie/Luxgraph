@@ -369,12 +369,12 @@ pub fn emit_program(
     for r in 0..prog.n_vregs {
         let _ = writeln!(w, "    var vr{r}: f32 = 0.0;");
     }
-    for insn in prog.uniform.iter() {
+    for insn in &prog.uniform {
         if let Some(e) = insn_expr(insn, prog.state_elems)? {
             let _ = writeln!(w, "    ur{} = {e};", insn.dst);
         }
     }
-    for insn in prog.varying.iter() {
+    for insn in &prog.varying {
         match insn_expr(insn, prog.state_elems)? {
             Some(e) => {
                 let _ = writeln!(w, "    vr{} = {e};", insn.dst);

@@ -333,6 +333,32 @@ impl TransportState {
         self.song_anchor_mono = t;
     }
 
+    /// Sets the nominal tempo at `now` (tap tempo, 05 §8.4; tempo edits): the beat timeline is
+    /// re-anchored first, so the beat position is continuous across the change. The tempo is
+    /// clamped with [`clamp_bpm`] and becomes the session tempo too. Returns
+    /// [`ApplyOutcome::NoChange`] when the clamped tempo equals the current one, and
+    /// [`ApplyOutcome::Unsupported`] while a tempo map owns the tempo. RT-safe.
+    pub fn set_bpm(&mut self, bpm: f64, now: MonoNs) -> ApplyOutcome {
+        if self.follow_tempo_map {
+            return ApplyOutcome::Unsupported;
+        }
+        let bpm = clamp_bpm(bpm);
+        if bpm == self.bpm {
+            return ApplyOutcome::NoChange;
+        }
+        self.reanchor(now);
+        self.bpm = bpm;
+        self.session_bpm = bpm;
+        ApplyOutcome::Applied
+    }
+
+    /// Feeds a tap at `now` to `tap` and applies the resulting estimate with
+    /// [`set_bpm`](Self::set_bpm). Returns the new tempo when one was applied.
+    pub fn tap_tempo(&mut self, tap: &mut crate::tap_tempo::TapTempo, now: MonoNs) -> Option<f64> {
+        let bpm = tap.tap(now)?;
+        (self.set_bpm(bpm, now) == ApplyOutcome::Applied).then_some(self.bpm)
+    }
+
     /// Applies a transport event (tick step 1a, errata E19). `now` is the presentation time of
     /// the frame being rendered, so a `Play` lands in this tick. RT-safe.
     ///
@@ -651,6 +677,23 @@ mod tests {
             ts.apply(&ev(TransportOpTag::Stop), MonoNs(3 * SEC)),
             ApplyOutcome::NoChange
         );
+    }
+
+    #[test]
+    fn set_bpm_keeps_the_beat_continuous() {
+        let mut ts = TransportState::new(120.0);
+        tick(&mut ts, MonoNs(0), &[TransportOpTag::Play]);
+        let t1 = MonoNs(2 * SEC);
+        let before = ts.beat_at(t1);
+        assert_eq!(ts.set_bpm(60.0, t1), ApplyOutcome::Applied);
+        assert!((ts.beat_at(t1) - before).abs() < 1e-9);
+        assert!((ts.beat_at(MonoNs(3 * SEC)) - (before + 1.0)).abs() < 1e-9);
+        assert_eq!(ts.set_bpm(60.0, t1), ApplyOutcome::NoChange);
+        assert_eq!(ts.session_bpm, 60.0);
+        let mut tap = crate::tap_tempo::TapTempo::new();
+        assert_eq!(ts.tap_tempo(&mut tap, MonoNs(4 * SEC)), None);
+        assert_eq!(ts.tap_tempo(&mut tap, MonoNs(4 * SEC + SEC / 2)), Some(120.0));
+        assert_eq!(ts.bpm, 120.0);
     }
 
     #[test]

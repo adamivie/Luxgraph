@@ -240,7 +240,7 @@ fn parse_param(args: &str) -> Result<ParamDescriptor, String> {
                 _ => return Err("range must be [min, max]".into()),
             };
             let default = def
-                .map(|d| d.parse::<f32>())
+                .map(str::parse::<f32>)
                 .transpose()
                 .map_err(|_| "bad default")?;
             ParamKind::Float {
@@ -257,7 +257,7 @@ fn parse_param(args: &str) -> Result<ParamDescriptor, String> {
                 _ => return Err("range must be [min, max]".into()),
             };
             let default = def
-                .map(|d| d.parse::<i32>())
+                .map(str::parse::<i32>)
                 .transpose()
                 .map_err(|_| "bad default")?;
             ParamKind::Int {
