@@ -1258,7 +1258,12 @@ impl ProjectStore {
                 }
             }
             SaveFormat::Zip => {
-                if path.is_dir() {
+                // Never clobber a directory, or a file that is not a LuxGraph zip project
+                // (same rule as the directory branch below: only projects are overwritten).
+                if path.is_dir()
+                    || (path.exists()
+                        && container::read_project_json(path, &self.config.limits).is_err())
+                {
                     return Err(SaveError::TargetExists {
                         path: path.display().to_string(),
                     });

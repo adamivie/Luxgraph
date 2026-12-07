@@ -378,6 +378,23 @@ fn zip_round_trip_and_save_as() {
         .save_as(&back.doc, None, &junk, &SaveOpts::default())
         .unwrap_err();
     assert!(matches!(err, SaveError::TargetExists { .. }));
+
+    // Zip save-as refuses to clobber an existing file that is not a LuxGraph zip project,
+    // and leaves it untouched.
+    let precious = tmp.path().join("notes.txt");
+    fs::write(&precious, b"do not overwrite").unwrap();
+    let zip_opts = SaveOpts {
+        format: SaveFormat::Zip,
+        ..SaveOpts::default()
+    };
+    let err = st
+        .save_as(&back.doc, None, &precious, &zip_opts)
+        .unwrap_err();
+    assert!(matches!(err, SaveError::TargetExists { .. }));
+    assert_eq!(fs::read(&precious).unwrap(), b"do not overwrite");
+    // ...but overwriting an existing zip project is allowed.
+    st.save_as(&back.doc, Some(&back.location), &zip, &zip_opts)
+        .unwrap();
 }
 
 #[test]
