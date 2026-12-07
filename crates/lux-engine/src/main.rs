@@ -19,6 +19,7 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Command::Run(args) => lux_engine::control::run(args),
         Command::RenderFrames(args) => lux_engine::control::render_frames(args),
+        Command::Validate(args) => lux_engine::control::validate(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

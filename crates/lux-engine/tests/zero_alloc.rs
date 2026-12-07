@@ -1,0 +1,191 @@
+//! Blocking CI gate (01 §4, errata M0 tests): the steady state of render, mixer, colour pass
+//! and output encode/send performs **zero heap allocations**.
+//!
+//! The test binary installs [`RtGuardAlloc`] as its global allocator. Two checks:
+//!
+//! 1. **Single-threaded, exact:** the engine's Render tick (graphs, mixer, colour pass into the
+//!    frame bus) and the Output scheduler (header patching, sequence numbers, sends, sync) run
+//!    frame by frame on this thread inside an `RtSection`, with live parameter changes every
+//!    frame, for the demo project and for the two-track golden project with RGBW extraction and
+//!    `ReceiverGamma` encode.
+//! 2. **Live threads:** the full engine (Render inside the rayon pool, Output, Supervisor) runs
+//!    on the system clock; the RT sections of the Render and Output threads must count no
+//!    allocation.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use common::{Capture, TempDir, demo_project, golden_project};
+use lux_core::rt::{ControlEvent, OutputOverrides, RtGuardAlloc, RtSection, SlotId, SourceTag};
+use lux_core::time::MonoNs;
+use lux_core::{SystemClock, VirtualClock};
+use lux_engine::cli::SetArg;
+use lux_engine::{Engine, EngineOptions, Offline, prepare};
+use lux_model::ParamPath;
+use lux_output::scheduler::OutputCounters;
+use lux_output::{OutputRtPackage, OutputScheduler};
+
+#[global_allocator]
+static GLOBAL: RtGuardAlloc = RtGuardAlloc::system();
+
+/// Frames run before measuring (first touch, swap, package activation).
+const WARMUP: usize = 32;
+/// Measured frames.
+const FRAMES: usize = 600;
+
+fn slot(show: &lux_engine::CompiledShow, path: &str) -> SlotId {
+    show.params
+        .slot(&ParamPath::new(path).unwrap())
+        .unwrap_or_else(|| panic!("no slot {path}"))
+}
+
+/// Runs the Render tick and the Output scheduler on this thread and returns the allocation
+/// count of the measured frames.
+fn steady_state(project: &Path) -> u64 {
+    assert!(lux_core::rt::alloc::guard_is_installed());
+    let mut opts = EngineOptions::new(project);
+    opts.play = true;
+    opts.arm = true;
+    let prepared = prepare(&opts).unwrap();
+    assert_eq!(prepared.counts().0, 0, "project has errors");
+    let show = Arc::clone(prepared.show());
+    let devices = show.output_plan.devices.len() as u64;
+    assert!(devices > 0);
+
+    // Live-changing parameters: master intensity and every track's opacity.
+    let master = slot(&show, "/master/intensity");
+    let opacities: Vec<SlotId> = show
+        .instances
+        .iter()
+        .map(|i| slot(&show, &format!("/tracks/{}/mixer/opacity", i.track)))
+        .collect();
+
+    let clock = Arc::new(VirtualClock::auto_advancing(MonoNs(1_000_000_000)));
+    let (mut off, reader) = Offline::with_clock(prepared, 2, Arc::clone(&clock)).unwrap();
+    let overrides = Arc::new(OutputOverrides::new(true));
+    let counters = Arc::new(OutputCounters::default());
+    let mut sched = OutputScheduler::new(reader, overrides, Arc::clone(&counters))
+        .with_frame_grid(*off.grid())
+        .with_spin_window(Duration::ZERO);
+    let pkg = OutputRtPackage::build(Arc::clone(&show.output_plan));
+    assert!(pkg.diagnostics().is_empty(), "{:?}", pkg.diagnostics());
+    sched.install(Box::new(pkg));
+
+    let mut violations = 0u64;
+    for i in 0..WARMUP + FRAMES {
+        let measured = i >= WARMUP;
+        let section = measured.then(RtSection::enter);
+        let v = (i % 100) as f32 / 100.0;
+        off.send(ControlEvent::SetSlot {
+            slot: master,
+            value: [0.5 + 0.5 * v, 0.0, 0.0, 0.0],
+            smoothing_ms: 20.0,
+            source: SourceTag::Script,
+            epoch: show.epoch,
+        })
+        .unwrap();
+        for &s in &opacities {
+            off.send(ControlEvent::SetSlot {
+                slot: s,
+                value: [1.0 - v, 0.0, 0.0, 0.0],
+                smoothing_ms: 0.0,
+                source: SourceTag::Ui,
+                epoch: show.epoch,
+            })
+            .unwrap();
+        }
+        off.tick();
+        // Output: run jobs until this frame went out on every device.
+        let target = counters.device_frames.load(Ordering::Relaxed) + devices;
+        for _ in 0..256 {
+            assert!(sched.run_once(&*clock));
+            if counters.device_frames.load(Ordering::Relaxed) >= target {
+                break;
+            }
+        }
+        if let Some(s) = section {
+            violations += s.violations();
+        }
+        // Control-side housekeeping (drops retired parts) stays outside the RT section.
+        off.housekeeping();
+    }
+    let snap = counters.snapshot_full();
+    assert!(
+        snap.device_frames >= devices * FRAMES as u64,
+        "output did not keep up: {snap:?}"
+    );
+    assert!(snap.packets > 0 && snap.bytes > 0);
+    assert_eq!(off.node_faults(), 0);
+    assert_eq!(off.counters().events_discarded, 0);
+    sched.shutdown(&*clock);
+    violations
+}
+
+#[test]
+fn demo_project_steady_state_is_allocation_free() {
+    let cap = Capture::start();
+    let dir = TempDir::new("za-demo");
+    let project = demo_project(dir.path(), cap.ports);
+    assert_eq!(steady_state(&project), 0);
+}
+
+#[test]
+fn golden_rgbw_gamma_steady_state_is_allocation_free() {
+    let cap = Capture::start();
+    let dir = TempDir::new("za-golden");
+    let project = golden_project(dir.path(), cap.ports, true);
+    assert_eq!(steady_state(&project), 0);
+}
+
+#[test]
+fn live_engine_threads_are_allocation_free() {
+    let cap = Capture::start();
+    let dir = TempDir::new("za-live");
+    let project = demo_project(dir.path(), cap.ports);
+    let mut opts = EngineOptions::new(&project);
+    opts.arm = true;
+    opts.play = true;
+    opts.threads = 2;
+    opts.sets = vec![SetArg {
+        path: "/master/intensity".into(),
+        value: serde_json::json!(0.8),
+    }];
+    let prepared = prepare(&opts).unwrap();
+    let epoch = prepared.show().epoch;
+    let mut engine = Engine::start(prepared, &opts, Arc::new(SystemClock::new())).unwrap();
+    assert!(engine.wait_for_epoch(epoch, Duration::from_secs(5)));
+    // Live changes from Control while running.
+    for i in 0..60 {
+        let v = f64::from(i % 10) / 10.0;
+        engine
+            .set(&SetArg {
+                path: "/master/intensity".into(),
+                value: serde_json::json!(v),
+            })
+            .unwrap();
+        engine.poll();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let report = engine.shutdown().unwrap();
+    drop(cap);
+    assert!(report.totals.frames > 20, "{report:?}");
+    assert!(report.output.packets > 0, "{report:?}");
+    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
+    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+}
+
+/// The measurement is not vacuous: an allocation inside a section is counted.
+#[test]
+fn guard_counts_allocations_in_sections() {
+    let section = RtSection::enter();
+    let v = std::hint::black_box(vec![1u8; 64]);
+    let n = section.violations();
+    drop(section);
+    drop(v);
+    assert!(n > 0, "the allocation guard did not see an allocation");
+}

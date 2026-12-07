@@ -658,7 +658,7 @@ fn prepare_noise(c: &NoiseCfg, cx: &EvalCtx<'_>, d: &mut [f32], state: Option<&m
     } as f32;
     let seed_p = c.seed.map_or(0.0, |o| cx.params.f32(o as usize));
     let s = seed_f32(cx.seed, seed_p) as u32;
-    for (k, pair) in d.chunks_exact_mut(2).enumerate() {
+    for (k, pair) in d.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let h = crate::ir::math::pcg(s ^ (k as u32).wrapping_mul(0x9e37_79b9));
         pair[0] = z + 37.0 * k as f32;
         // Per-octave lattice offset (integer part keeps precision; < 4096 cells).
