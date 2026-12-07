@@ -11,17 +11,22 @@
 
 pub mod cli;
 pub mod compile;
+pub mod compiler;
 pub mod control;
 pub mod engine;
 pub mod offline;
 pub mod output_thread;
 pub mod params;
 pub mod preview;
+pub mod preview_bus;
+pub mod readback;
 pub mod render;
+pub mod service;
 pub mod show;
 pub mod signals;
 pub mod supervisor;
 pub mod telemetry;
+pub mod watchdog;
 
 pub use engine::{Engine, EngineError, EngineOptions, Prepared, RunReport, prepare};
 pub use offline::Offline;

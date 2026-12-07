@@ -12,7 +12,9 @@ use serde_json::Value;
 
 use crate::envelope::ClientId;
 use crate::handler::Change;
-use crate::path::DocPath;
+use crate::json;
+use crate::path::{DocPath, Seg};
+use crate::view;
 
 /// One RFC 6902 operation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -106,6 +108,32 @@ pub struct DocPatch {
     pub filtered: bool,
 }
 
+/// Drop the newest earlier `replace` at `path` if every op after it is a `replace`/`test` of
+/// an unrelated path (then the later `replace` fully determines the value at `path`).
+fn supersede(ops: &mut Vec<PatchOp>, path: &DocPath) {
+    for i in (0..ops.len()).rev() {
+        match &ops[i] {
+            PatchOp::Replace { path: p, .. } if p == path => {
+                ops.remove(i);
+                return;
+            }
+            PatchOp::Replace { path: p, .. } | PatchOp::Test { path: p, .. }
+                if !related(p, path) => {}
+            _ => return,
+        }
+    }
+}
+
+/// Apply ops all-or-nothing.
+fn apply_ops(target: &mut Value, ops: &[PatchOp]) -> Result<(), PatchError> {
+    let mut scratch = target.clone();
+    for op in ops {
+        apply_op(&mut scratch, op)?;
+    }
+    *target = scratch;
+    Ok(())
+}
+
 /// Patch application / generation failure.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -121,9 +149,149 @@ pub enum PatchError {
     OutOfBounds(DocPath),
 }
 
+/// Append the RFC 6902 ops of `changes` to `ops`, reading values from `doc` (the document
+/// right after the command that produced the changes; the processor calls this per command so
+/// later commands of the same batch cannot invalidate earlier values).
+///
+/// # Errors
+/// [`PatchError::NoSuchPath`] if an `Upsert`/`Add`/`ListInsert` path does not resolve in
+/// `doc` (a handler bug).
+pub fn append_ops(doc: &Document, changes: &[Change], ops: &mut Vec<PatchOp>) -> Result<(), PatchError> {
+    let value = |p: &DocPath| view::get(doc, p, None).map_err(|_| PatchError::NoSuchPath(p.clone()));
+    for c in changes {
+        ops.push(match c {
+            Change::Upsert { path } => {
+                // Replacing the root is the only way to express "everything changed".
+                PatchOp::Replace {
+                    path: path.clone(),
+                    value: value(path)?,
+                }
+            }
+            Change::Add { path } => PatchOp::Add {
+                path: path.clone(),
+                value: value(path)?,
+            },
+            Change::Remove { path } => PatchOp::Remove { path: path.clone() },
+            Change::ListInsert { list, index } => {
+                let path = list.clone().index(*index);
+                PatchOp::Add {
+                    value: value(&path)?,
+                    path,
+                }
+            }
+            Change::ListRemove { list, index } => PatchOp::Remove {
+                path: list.clone().index(*index),
+            },
+            Change::ListMove { list, from, to } => PatchOp::Move {
+                from: list.clone().index(*from),
+                path: list.clone().index(*to),
+            },
+        });
+    }
+    Ok(())
+}
+
+fn parent_and_last(path: &DocPath) -> Result<(&[Seg], &Seg), PatchError> {
+    path.segs()
+        .split_last()
+        .map(|(last, parent)| (parent, last))
+        .ok_or_else(|| PatchError::NoSuchPath(path.clone()))
+}
+
+/// RFC 6902 `add`.
+fn op_add(target: &mut Value, path: &DocPath, value: Value) -> Result<(), PatchError> {
+    if path.is_root() {
+        *target = value;
+        return Ok(());
+    }
+    let (parent, last) = parent_and_last(path)?;
+    match json::get_mut(target, parent) {
+        Some(Value::Object(m)) => {
+            m.insert(last.as_key().to_string(), value);
+            Ok(())
+        }
+        Some(Value::Array(a)) => {
+            let i = json::array_index(last, a.len(), true)
+                .ok_or_else(|| PatchError::OutOfBounds(path.clone()))?;
+            if i > a.len() {
+                return Err(PatchError::OutOfBounds(path.clone()));
+            }
+            a.insert(i, value);
+            Ok(())
+        }
+        _ => Err(PatchError::NoSuchPath(path.clone())),
+    }
+}
+
+/// RFC 6902 `remove`; returns the removed value.
+fn op_remove(target: &mut Value, path: &DocPath) -> Result<Value, PatchError> {
+    if path.is_root() {
+        return Ok(std::mem::take(target));
+    }
+    let (parent, last) = parent_and_last(path)?;
+    match json::get_mut(target, parent) {
+        Some(Value::Object(m)) => m
+            .remove(last.as_key().as_str())
+            .ok_or_else(|| PatchError::NoSuchPath(path.clone())),
+        Some(Value::Array(a)) => {
+            let i = json::array_index(last, a.len(), false)
+                .filter(|i| *i < a.len())
+                .ok_or_else(|| PatchError::OutOfBounds(path.clone()))?;
+            Ok(a.remove(i))
+        }
+        _ => Err(PatchError::NoSuchPath(path.clone())),
+    }
+}
+
+fn op_get<'v>(target: &'v Value, path: &DocPath) -> Result<&'v Value, PatchError> {
+    json::get(target, path.segs()).ok_or_else(|| PatchError::NoSuchPath(path.clone()))
+}
+
+fn apply_op(target: &mut Value, op: &PatchOp) -> Result<(), PatchError> {
+    match op {
+        PatchOp::Add { path, value } => op_add(target, path, value.clone()),
+        PatchOp::Remove { path } => op_remove(target, path).map(drop),
+        PatchOp::Replace { path, value } => {
+            let slot = json::get_mut(target, path.segs())
+                .ok_or_else(|| PatchError::NoSuchPath(path.clone()))?;
+            *slot = value.clone();
+            Ok(())
+        }
+        PatchOp::Move { from, path } => {
+            if from == path {
+                return op_get(target, from).map(drop);
+            }
+            // RFC 6902 §4.4: `from` must not be a proper prefix of `path`.
+            if path.starts_with(from) {
+                return Err(PatchError::NoSuchPath(path.clone()));
+            }
+            let v = op_remove(target, from)?;
+            op_add(target, path, v)
+        }
+        PatchOp::Copy { from, path } => {
+            let v = op_get(target, from)?.clone();
+            op_add(target, path, v)
+        }
+        PatchOp::Test { path, value } => {
+            if op_get(target, path)? == value {
+                Ok(())
+            } else {
+                Err(PatchError::TestFailed(path.clone()))
+            }
+        }
+    }
+}
+
+/// `true` if `a` lies strictly below `b` or vice versa, or they are equal.
+fn related(a: &DocPath, b: &DocPath) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 impl DocPatch {
     /// Build the patch for one applied batch from its change records, reading current values
-    /// from `doc` through the canonical view.
+    /// from `doc` through the canonical view. All changes must come from a single command (or
+    /// from commands whose later changes do not invalidate earlier paths); the processor uses
+    /// [`append_ops`] per command instead.
     ///
     /// # Errors
     /// [`PatchError::NoSuchPath`] if an `Upsert` path does not resolve in `doc` (handler bug).
@@ -133,8 +301,15 @@ impl DocPatch {
         origin: PatchOrigin,
         changes: &[Change],
     ) -> Result<Self, PatchError> {
-        let _ = (doc, base_rev, origin, changes);
-        unimplemented!("owner: commands agent")
+        let mut ops = Vec::with_capacity(changes.len());
+        append_ops(doc, changes, &mut ops)?;
+        Ok(Self {
+            rev: doc.rev,
+            base_rev,
+            origin,
+            ops,
+            filtered: false,
+        })
     }
 
     /// Apply to a canonical JSON tree in place (RFC 6902 semantics; all-or-nothing).
@@ -142,17 +317,33 @@ impl DocPatch {
     /// # Errors
     /// [`PatchError`] if any op fails; `target` is then unchanged.
     pub fn apply(&self, target: &mut Value) -> Result<(), PatchError> {
-        let _ = target;
-        unimplemented!("owner: commands agent")
+        apply_ops(target, &self.ops)
     }
 
     /// Server-side coalescing of two queued patches (01 §10.5): `next.base_rev` must equal
-    /// `self.rev`; ops are concatenated and a later `replace` supersedes an earlier op on the
-    /// same path.
+    /// `self.rev`; ops are concatenated and a later `replace` supersedes an earlier one on the
+    /// same path when only value replacements of unrelated paths lie between them (so the
+    /// merged patch applies exactly like the two in sequence).
+    ///
+    /// The merged patch carries `next`'s origin (its label and, for the originating client,
+    /// its `seq`); a hub must not merge across a patch whose `seq` a client still has to see.
     #[must_use]
     pub fn merge(self, next: Self) -> Self {
-        let _ = next;
-        unimplemented!("owner: commands agent")
+        debug_assert_eq!(next.base_rev, self.rev, "merged patches must be consecutive");
+        let mut ops = self.ops;
+        for op in next.ops {
+            if let PatchOp::Replace { path, .. } = &op {
+                supersede(&mut ops, path);
+            }
+            ops.push(op);
+        }
+        Self {
+            rev: next.rev.max(self.rev),
+            base_rev: self.base_rev,
+            origin: next.origin,
+            ops,
+            filtered: self.filtered || next.filtered,
+        }
     }
 
     /// Keep only ops under one of `prefixes`, setting [`DocPatch::filtered`] if any were dropped.

@@ -30,17 +30,22 @@ pub mod envelope;
 pub mod gesture;
 pub mod handler;
 pub mod handlers;
+mod json;
 pub mod live;
 pub mod patch;
 pub mod path;
 pub mod processor;
+mod schema;
 pub mod txn;
 pub mod undo;
 pub mod view;
 
+#[cfg(test)]
+mod testutil;
+
 pub use command::{
-    AssetCommand, Command, GraphCommand, ListOp, MixerCommand, ProjectCommand, SetProperty,
-    StageCommand,
+    AssetCommand, Command, GraphCommand, ListOp, MixerCommand, NodeMove, ProjectCommand,
+    SetProperty, StageCommand,
 };
 pub use envelope::{
     AnyId, ApplyResult, ClientId, CommandEnvelope, GestureId, GroupRef, Origin, TxnId, UndoEntryId,
@@ -48,7 +53,8 @@ pub use envelope::{
 };
 pub use gesture::{GestureBegin, GestureBeginResult, GestureEnd, GestureFinish, GestureTable};
 pub use handler::{
-    Applied, ApplyCx, Change, CmdError, CommandHandler, DocLimits, NodeCatalog, ValidationReason,
+    Applied, ApplyCx, Change, CmdError, CommandHandler, DocLimits, NodeCatalog, ParamCheck,
+    ParamCheckError, ValidationReason,
 };
 pub use live::{LiveOp, OutputOp, SlotResolver, TransportOp};
 pub use patch::{DocPatch, PatchError, PatchOp, PatchOrigin};

@@ -26,6 +26,12 @@ lux-mixer.workspace = true
 lux-show.workspace = true
 lux-color.workspace = true
 lux-output.workspace = true
+lux-commands.workspace = true
+lux-persist.workspace = true
+lux-api.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 arc-swap.workspace = true
 clap.workspace = true
 png.workspace = true

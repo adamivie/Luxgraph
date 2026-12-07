@@ -19,6 +19,65 @@ pub trait NodeCatalog: Send + Sync {
     fn has_type(&self, type_id: &str) -> bool;
     /// Canonical JSON default of parameter `param` of node type `type_id`, if it exists.
     fn param_default(&self, type_id: &str, param: &str) -> Option<serde_json::Value>;
+
+    /// Validate a parameter value against the param's declaration (02 §5.2; validation layers
+    /// L2 type/shape and L3 range) and classify the edit (02 §4.7 `SetParam` dirt).
+    ///
+    /// The default implementation knows only existence (via [`NodeCatalog::has_type`] and
+    /// [`NodeCatalog::param_default`]): it stores the value as given and classifies every edit
+    /// as structural, which is always correct (a recompile) but never takes the value-only
+    /// fast path.
+    ///
+    /// # Errors
+    /// [`ParamCheckError`].
+    fn check_param(
+        &self,
+        type_id: &str,
+        param: &str,
+        value: &serde_json::Value,
+    ) -> Result<ParamCheck, ParamCheckError> {
+        if !self.has_type(type_id) {
+            return Err(ParamCheckError::UnknownType);
+        }
+        if self.param_default(type_id, param).is_none() {
+            return Err(ParamCheckError::UnknownParam);
+        }
+        Ok(ParamCheck {
+            stored: value.clone(),
+            clamped: false,
+            live: None,
+        })
+    }
+}
+
+/// Outcome of [`NodeCatalog::check_param`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamCheck {
+    /// The value to store in the Document (the request, clamped to the param's range when
+    /// `clamped`).
+    pub stored: serde_json::Value,
+    /// The request was out of range and has been clamped (L3: warning, or rejection in
+    /// strict mode).
+    pub clamped: bool,
+    /// For live (slot-backed) params: the value in the slot encoding accepted by
+    /// `ParamMetaRt::encode_json` (a number or an array of numbers), used for the value-only
+    /// fast path (01 §7.3). `None` for structural / compile-rate params, whose edits
+    /// recompile the graph.
+    pub live: Option<serde_json::Value>,
+}
+
+/// Why [`NodeCatalog::check_param`] rejected a value.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ParamCheckError {
+    /// The node type is unknown.
+    #[error("unknown node type")]
+    UnknownType,
+    /// The node type has no such parameter.
+    #[error("unknown parameter")]
+    UnknownParam,
+    /// The value does not have the parameter's type or shape.
+    #[error("{0}")]
+    Invalid(String),
 }
 
 /// Document size limits checked by handlers (validation layer L4, 01 §6.4).
@@ -58,6 +117,11 @@ pub struct ApplyCx<'a> {
     pub limits: &'a DocLimits,
     /// Reject (instead of clamp + warn) out-of-range values (validation L3; `session.set {strict}`).
     pub strict: bool,
+    /// The commands are recorded history being replayed (undo inverses, redo forwards, txn
+    /// abort). Policy checks that could reject content the document already held (L3 clamping,
+    /// string limits, name uniqueness, unknown node types or params) are skipped; structural
+    /// checks (existence, duplicate ids, references) still run.
+    pub replay: bool,
     /// Warnings collected during apply (clamped values …).
     pub warnings: Vec<lux_core::Diagnostic>,
 }
@@ -68,6 +132,7 @@ impl std::fmt::Debug for ApplyCx<'_> {
             .field("origin", self.origin)
             .field("limits", self.limits)
             .field("strict", &self.strict)
+            .field("replay", &self.replay)
             .field("warnings", &self.warnings.len())
             .finish_non_exhaustive()
     }
@@ -76,6 +141,9 @@ impl std::fmt::Debug for ApplyCx<'_> {
 /// What a successful command apply produced (01 §6.2).
 #[derive(Clone, Debug, Default)]
 pub struct Applied {
+    /// The command as applied, when it differs from the request (server-generated ids filled
+    /// in, 01 §6.5 `UndoEntry.forward`). `None`: the request itself is the applied form.
+    pub forward: Option<Command>,
     /// Applying these (in order) restores the pre-state exactly.
     pub inverse: SmallVec<[Command; 1]>,
     /// Dirty classes / ids for the compiler (01 §7.2).
@@ -93,8 +161,15 @@ pub struct Applied {
 /// A change record (01 §6.2) → one RFC 6902 op.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// Entity or property replaced/created; the patch serializes the current value at `path`.
+    /// Existing entity or property replaced; the patch serializes the current value at `path`
+    /// (RFC 6902 `replace`).
     Upsert {
+        /// Path.
+        path: DocPath,
+    },
+    /// Object member created (entity added to a map, param stored for the first time); the
+    /// patch serializes the current value at `path` (RFC 6902 `add`).
+    Add {
         /// Path.
         path: DocPath,
     },
@@ -167,6 +242,14 @@ pub enum ValidationReason {
     DuplicateId {
         /// Id.
         id: AnyId,
+    },
+    /// A name that must be unique (case-insensitive) is already used.
+    #[error("name at {path} is already used by {other}")]
+    DuplicateName {
+        /// Path of the name.
+        path: DocPath,
+        /// The entity already using it.
+        other: AnyId,
     },
     /// List index out of range.
     #[error("index {index} out of range (len {len})")]

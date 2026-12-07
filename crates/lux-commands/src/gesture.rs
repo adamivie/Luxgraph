@@ -14,6 +14,9 @@ use serde_json::Value;
 use crate::command::{Command, SetProperty};
 use crate::envelope::{ClientId, GestureId};
 use crate::handler::CmdError;
+use crate::path::DocPath;
+use crate::schema::{self, LiveToDoc};
+use crate::view;
 
 /// `gesture.begin` params.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -55,9 +58,16 @@ pub struct GestureFinish {
 }
 
 #[derive(Clone, Debug)]
+struct Driven {
+    live: ParamPath,
+    doc: DocPath,
+    conv: LiveToDoc,
+    begin: Value,
+}
+
+#[derive(Clone, Debug)]
 struct OpenGesture {
-    client: ClientId,
-    begin_values: Vec<(ParamPath, Value)>,
+    paths: Vec<Driven>,
     disconnected_at: Option<Instant>,
 }
 
@@ -80,28 +90,96 @@ impl GestureTable {
         }
     }
 
-    /// Begin: record doc values of `paths` and take ownership (latest gesture wins).
+    /// Begin: record doc values of `paths` and take ownership (latest gesture wins). Beginning
+    /// an already open gesture adds paths to it (begin values of known paths are kept).
     ///
     /// # Errors
-    /// [`CmdError::NotLive`] if a path is not a live-capable doc param.
+    /// [`CmdError::NotLive`] if a path is not a live-capable doc param; nothing changes then.
     pub fn begin(
         &mut self,
         client: ClientId,
         req: GestureBegin,
         doc: &Document,
     ) -> Result<GestureBeginResult, CmdError> {
-        let _ = (client, req, doc, &mut self.open, &mut self.owner);
-        unimplemented!("owner: commands agent")
+        let mut driven = Vec::with_capacity(req.paths.len());
+        for p in &req.paths {
+            let (dp, conv) =
+                schema::doc_path_for_param(doc, p).ok_or_else(|| CmdError::NotLive(p.clone()))?;
+            let begin = view::get(doc, &dp, None).map_err(|_| CmdError::NotLive(p.clone()))?;
+            driven.push(Driven {
+                live: p.clone(),
+                doc: dp,
+                conv,
+                begin,
+            });
+        }
+        let me = (client, req.gesture);
+        let mut result = GestureBeginResult::default();
+        for d in &driven {
+            if let Some(prev) = self.owner.insert(d.live.clone(), me)
+                && prev != me
+            {
+                if let Some(g) = self.open.get_mut(&prev) {
+                    g.paths.retain(|x| x.live != d.live);
+                }
+                if prev.0 != client && !result.preempted.contains(&prev.0) {
+                    result.preempted.push(prev.0);
+                }
+            }
+            result.owned.push(true);
+        }
+        let g = self.open.entry(me).or_insert_with(|| OpenGesture {
+            paths: Vec::new(),
+            disconnected_at: None,
+        });
+        for d in driven {
+            if !g.paths.iter().any(|x| x.live == d.live) {
+                g.paths.push(d);
+            }
+        }
+        Ok(result)
     }
 
-    /// End a gesture.
+    /// End a gesture: with `commit`, one [`Command::Set`] per still-owned path whose final
+    /// value differs from its begin value; every still-owned path is released.
     ///
     /// # Errors
-    /// [`CmdError::UnknownGroup`].
+    /// [`CmdError::UnknownGroup`] if `client` has no such open gesture.
     pub fn end(&mut self, client: ClientId, req: GestureEnd) -> Result<GestureFinish, CmdError> {
-        let _ = (client, req);
-        let _: Option<SetProperty> = None;
-        unimplemented!("owner: commands agent")
+        let key = (client, req.gesture);
+        let g = self.open.remove(&key).ok_or(CmdError::UnknownGroup)?;
+        let mut finish = GestureFinish::default();
+        for d in g.paths {
+            if self.owner.get(&d.live) != Some(&key) {
+                continue;
+            }
+            self.owner.remove(&d.live);
+            if req.commit
+                && let Some(v) = req.final_values.get(&d.live).and_then(|v| d.conv.convert(v))
+                && v != d.begin
+            {
+                finish.commands.push(Command::Set(SetProperty {
+                    path: d.doc,
+                    value: v,
+                    expect: None,
+                }));
+            }
+            finish.release.push(d.live);
+        }
+        Ok(finish)
+    }
+
+    /// Ids of `client`'s open gestures.
+    #[must_use]
+    pub fn open_of(&self, client: ClientId) -> Vec<GestureId> {
+        let mut v: Vec<GestureId> = self
+            .open
+            .keys()
+            .filter(|k| k.0 == client)
+            .map(|k| k.1)
+            .collect();
+        v.sort_unstable();
+        v
     }
 
     /// Mark a client's gestures disconnected.
@@ -114,18 +192,32 @@ impl GestureTable {
     }
 
     /// Gestures whose disconnect grace expired: finish them as `commit: false`.
-    pub fn expire(&mut self, now: Instant) -> Vec<GestureFinish> {
-        let _ = (now, self.disconnect_grace);
-        unimplemented!("owner: commands agent")
+    pub fn expire(&mut self, now: Instant) -> Vec<(ClientId, GestureId, GestureFinish)> {
+        let mut due: Vec<(ClientId, GestureId)> = self
+            .open
+            .iter()
+            .filter(|(_, g)| {
+                g.disconnected_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= self.disconnect_grace)
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        due.sort_unstable();
+        due.into_iter()
+            .filter_map(|(client, gesture)| {
+                let end = GestureEnd {
+                    gesture,
+                    commit: false,
+                    final_values: HashMap::new(),
+                };
+                self.end(client, end).ok().map(|f| (client, gesture, f))
+            })
+            .collect()
     }
 
     /// `true` if `path` is currently owned by a gesture of another client.
     #[must_use]
     pub fn owned_by_other(&self, path: &ParamPath, client: ClientId) -> bool {
         self.owner.get(path).is_some_and(|(c, _)| *c != client)
-            && self
-                .open
-                .values()
-                .any(|g| g.client != client && !g.begin_values.is_empty())
     }
 }

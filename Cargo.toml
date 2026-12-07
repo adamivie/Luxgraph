@@ -111,6 +111,7 @@ lz4_flex = "0.14.2"
 base64 = "0.23.1"
 subtle = "2.6.1"
 tempfile = "3"
+ryu = "1.0.23"
 
 # ---- testing ----
 proptest = "1.12.0"

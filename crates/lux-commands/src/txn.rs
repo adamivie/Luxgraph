@@ -38,6 +38,13 @@ pub struct OpenTxn {
     pub entry: Option<UndoEntryId>,
     /// Last activity.
     pub last_activity: Instant,
+    /// Inverse of everything applied in the txn so far, newest first (abort path).
+    pub inverse: Vec<Command>,
+    /// Number of commands applied in the txn.
+    pub applied: u32,
+    /// Another client changed the document while the txn was open (the snapshot restore
+    /// fast path would discard their work, so abort must revert by inverse).
+    pub interleaved: bool,
 }
 
 /// Open transactions, keyed by id.
@@ -67,8 +74,23 @@ impl TxnTable {
         doc: &Document,
         now: Instant,
     ) -> TxnId {
-        let _ = (client, label, doc, now, &mut self.open, self.next);
-        unimplemented!("owner: commands agent")
+        let id = TxnId(self.next);
+        self.next += 1;
+        self.open.insert(
+            id,
+            OpenTxn {
+                client,
+                label,
+                snapshot: doc.clone(),
+                rev_at_begin: doc.rev,
+                entry: None,
+                last_activity: now,
+                inverse: Vec::new(),
+                applied: 0,
+                interleaved: false,
+            },
+        );
+        id
     }
 
     /// Look up an open txn owned by `client`.
@@ -94,7 +116,44 @@ impl TxnTable {
     /// Txns idle longer than the timeout, or owned by `disconnected` (to auto-commit).
     #[must_use]
     pub fn expired(&self, now: Instant, disconnected: Option<ClientId>) -> Vec<TxnId> {
-        let _ = (now, disconnected, self.idle_timeout);
-        unimplemented!("owner: commands agent")
+        let mut ids: Vec<TxnId> = self
+            .open
+            .iter()
+            .filter(|(_, t)| {
+                Some(t.client) == disconnected
+                    || now.saturating_duration_since(t.last_activity) >= self.idle_timeout
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A batch of `client` changed the document: every open txn of another client is now
+    /// interleaved.
+    pub fn note_change(&mut self, client: ClientId) {
+        for t in self.open.values_mut() {
+            if t.client != client {
+                t.interleaved = true;
+            }
+        }
+    }
+
+    /// Owner of an open txn.
+    #[must_use]
+    pub fn owner(&self, id: TxnId) -> Option<ClientId> {
+        self.open.get(&id).map(|t| t.client)
+    }
+
+    /// Number of open transactions.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.open.len()
+    }
+
+    /// `true` if no transaction is open.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty()
     }
 }
