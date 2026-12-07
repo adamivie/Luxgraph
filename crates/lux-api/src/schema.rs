@@ -138,6 +138,17 @@ macro_rules! for_each_type {
         $m!(crate::proto::UploadEndResult);
         $m!(crate::proto::ParamPutBody);
         $m!(crate::proto::ParamWriteMode);
+        $m!(crate::proto::PairRequest);
+        $m!(crate::proto::PairLocalRequest);
+        $m!(crate::proto::PairResult);
+        $m!(crate::proto::PairingStartParams);
+        $m!(crate::proto::PairingStartResult);
+        $m!(crate::proto::DeviceHealthState);
+        $m!(crate::proto::DeviceHealthReason);
+        $m!(crate::proto::DeviceHealthInfo);
+        $m!(crate::proto::DevicesMsg);
+        $m!(crate::proto::RecentProject);
+        $m!(crate::proto::ProjectListRecentResult);
         $m!(crate::proto::RpcErrorObject);
     };
 }

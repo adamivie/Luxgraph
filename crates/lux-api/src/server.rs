@@ -89,6 +89,11 @@ pub struct ServerConfig {
     pub max_upload: u64,
     /// Engine version reported in `session.hello`.
     pub version: String,
+    /// The Studio web build served at `/` (07 §2.3); `None` serves the API only.
+    #[serde(skip)]
+    pub studio: Option<crate::studio::StudioSource>,
+    /// Who gets a local browser session without a pairing code (`POST /api/v1/pair/local`).
+    pub local_pairing: crate::pairing::LocalPairing,
 }
 
 impl Default for ServerConfig {
@@ -119,6 +124,8 @@ impl Default for ServerConfig {
             upload_dir: None,
             max_upload: 4 << 30,
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            studio: None,
+            local_pairing: crate::pairing::LocalPairing::default(),
         }
     }
 }
@@ -191,6 +198,9 @@ pub(crate) struct Ctx {
     pub started: Instant,
     pub shutdown: watch::Receiver<bool>,
     pub idempotency: crate::rest::IdempotencyCache,
+    pub pairing: crate::pairing::PairingCodes,
+    /// The bound address (port 0 resolved).
+    pub local_addr: SocketAddr,
     /// Replies in flight from a dispatched request to its client's outbox; a graceful stop
     /// waits for them before closing sessions.
     pub replies: Arc<InFlight>,
@@ -263,6 +273,8 @@ impl Drop for InFlightGuard {
         *n = n.saturating_sub(1);
         if *n == 0 {
             self.0.idle.notify_all();
+            // Async waiters register (`enable`) before checking the count, so this wakes them.
+            self.0.idle_async.notify_waiters();
         }
     }
 }
@@ -346,6 +358,8 @@ impl ApiServer {
             started: Instant::now(),
             shutdown: shutdown_rx,
             idempotency: crate::rest::IdempotencyCache::default(),
+            pairing: crate::pairing::PairingCodes::new(),
+            local_addr,
             replies: Arc::default(),
         });
         let app = router(ctx.clone());
@@ -385,6 +399,28 @@ impl ApiServer {
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Creates a pairing code (01 §15.3) for `role`, e.g. for the launch link printed by
+    /// `lux-engine studio`. The code is redeemed with `POST /api/v1/pair`.
+    ///
+    /// # Errors
+    /// [`crate::pairing::PairingError::Random`].
+    pub fn start_pairing(
+        &self,
+        role: crate::Role,
+        name: &str,
+        ttl: Duration,
+    ) -> Result<crate::pairing::IssuedCode, crate::pairing::PairingError> {
+        self.ctx
+            .pairing
+            .start(role.name(), name, ttl, Instant::now())
+    }
+
+    /// The Studio source served at `/`, if any.
+    #[must_use]
+    pub fn studio(&self) -> Option<&crate::studio::StudioSource> {
+        self.ctx.config.studio.as_ref()
     }
 
     /// Connected WebSocket clients.
@@ -448,7 +484,25 @@ fn router(ctx: Arc<Ctx>) -> Router {
     Router::new()
         .route("/ws", get(ws_upgrade))
         .merge(crate::rest::routes())
+        .fallback(static_files)
         .with_state(ctx)
+}
+
+/// Everything no API route matched: the Studio web build (07 §2.3), behind the `Host`
+/// check (DNS rebinding); static files need no token (01 §11).
+async fn static_files(
+    State(ctx): State<Arc<Ctx>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    if !ctx.origins.host_allowed(header_str(&headers, header::HOST)) {
+        ctx.metrics
+            .rejected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return (StatusCode::FORBIDDEN, "host not allowed").into_response();
+    }
+    crate::studio::serve(ctx.config.studio.as_ref(), &method, uri.path(), &headers).await
 }
 
 fn header_str(h: &HeaderMap, name: header::HeaderName) -> Option<&str> {
@@ -457,16 +511,21 @@ fn header_str(h: &HeaderMap, name: header::HeaderName) -> Option<&str> {
 
 /// `Host` / `Origin` checks shared by `/ws` and REST.
 pub(crate) fn check_host_origin(ctx: &Ctx, headers: &HeaderMap) -> Result<(), Response> {
-    if !ctx.origins.host_allowed(header_str(headers, header::HOST)) {
+    let host = header_str(headers, header::HOST);
+    if !ctx.origins.host_allowed(host) {
         return Err((StatusCode::FORBIDDEN, "host not allowed").into_response());
     }
     if !ctx
         .origins
-        .origin_allowed(header_str(headers, header::ORIGIN))
+        .request_allowed(host, header_str(headers, header::ORIGIN))
     {
         return Err((StatusCode::FORBIDDEN, "origin not allowed").into_response());
     }
     Ok(())
+}
+
+pub(crate) fn header_value<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(name).and_then(|v| v.to_str().ok())
 }
 
 async fn ws_upgrade(

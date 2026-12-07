@@ -16,9 +16,9 @@ function setup() {
   bus.setSlots({
     epoch: 1,
     slots: [
-      { slot: 0, path: '/a' },
-      { slot: 1, path: '/b' },
-      { slot: 40, path: '/c' },
+      { slot: 0, path: '/a', len: 1 },
+      { slot: 1, path: '/b', len: 1 },
+      { slot: 40, path: '/c', len: 1 },
     ],
   });
   raf.step();
@@ -151,7 +151,7 @@ describe('LiveBus', () => {
     bus.setLocal('/a', 0.6, 7);
     raf.step();
     n = 0;
-    bus.setSlots({ epoch: 2, slots: [{ slot: 5, path: '/a' }] });
+    bus.setSlots({ epoch: 2, slots: [{ slot: 5, path: '/a', len: 1 }] });
     raf.step();
     expect(n).toBe(1);
     expect(bus.slotOf('/a')).toBe(5);

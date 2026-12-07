@@ -31,7 +31,7 @@ const controller: ControllerView = {
   name: 'Stage left',
   enabled: true,
   endpoint: '10.0.0.21:6454',
-  protocol: 'ArtNet',
+  protocol: 'Art-Net',
   ports: 2,
 };
 

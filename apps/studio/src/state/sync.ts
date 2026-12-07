@@ -23,14 +23,15 @@ import {
   type EngineClient,
   isCtlSlotsMsg,
   isDiagMsg,
-  isDocPatchMsg,
+  isDocPatch,
   isEngineStatus,
   isGesturePreemptedMsg,
   isHistoryChangedMsg,
-  isRecord,
-  isTransportSnap,
+  isClientErrorMsg,
+  isLiveStateMsg,
+  type ClientErrorMsg,
   LuxRpcError,
-  type DocPatchMsg,
+  type DocPatch,
   type StreamFrameMsg,
   type StreamLease,
   type SubSpec,
@@ -51,6 +52,8 @@ export const DEFAULT_TOPICS: readonly SubSpec[] = [
   { topic: 'diag' },
   { topic: 'ctl.slots' },
   { topic: 'live.state' },
+  // Not pushed without a subscription (`hub.rs` broadcasts by topic); delivered at once on subscribe.
+  { topic: 'engine.status' },
 ];
 
 export const VALUES_STREAM_RATE_HZ = 30;
@@ -91,6 +94,17 @@ export interface EngineSyncOptions {
   readonly acceptFilteredJumps?: boolean;
 }
 
+/** One line for a `client.error` notification (`engine refused live.set /tracks/x/mixer/opacity: NotFound`). */
+export function clientErrorText(msg: ClientErrorMsg): string {
+  const e = msg.error;
+  const variant =
+    typeof e === 'object' && e !== null && typeof (e as { code?: unknown }).code === 'string'
+      ? (e as { code: string }).code
+      : 'error';
+  const where = msg.path === undefined || msg.path === null ? msg.method : `${msg.method} ${msg.path}`;
+  return `engine refused ${where}: ${variant}`;
+}
+
 export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
   const { client, store, scheduler } = opts;
   const now = opts.now ?? (() => performance.now());
@@ -128,7 +142,7 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
   );
 
   // --- document
-  let patchQueue: DocPatchMsg[] = [];
+  let patchQueue: DocPatch[] = [];
   const flushPatches = (): void => {
     const msgs = patchQueue;
     patchQueue = [];
@@ -157,7 +171,7 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
       const st = store.getState();
       switch (method) {
         case 'doc.patch':
-          if (isDocPatchMsg(params)) {
+          if (isDocPatch(params)) {
             patchQueue.push(params);
             scheduler.schedule('sync', flushPatches);
           } else {
@@ -178,25 +192,17 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
           if (isCtlSlotsMsg(params)) bus.setSlots(params);
           return;
         case 'live.state':
-          if (isRecord(params)) {
-            const t = params['transport'];
-            if (isTransportSnap(t)) bus.transport.onSnapshot(t, client.clock, now());
-            // `lux-api` `LiveStateMsg { epoch, transport, live_slots: u32[] }`.
-            const epoch = params['epoch'];
-            const liveSlots = params['live_slots'];
-            if (typeof epoch === 'number' && Array.isArray(liveSlots)) {
-              bus.setLiveSlots(
-                epoch,
-                liveSlots.filter((s): s is number => typeof s === 'number'),
-              );
-            }
+          if (isLiveStateMsg(params)) {
+            bus.transport.onSnapshot(params.transport, client.clock, now());
+            bus.setLiveSlots(params.epoch, params.live_slots);
           }
           return;
         case 'gesture.preempted':
           if (isGesturePreemptedMsg(params)) gestures.onPreempted(params.gesture, params.path, params.by);
           return;
         case 'client.error':
-          st.setConnError(`engine reported: ${JSON.stringify(params)}`);
+          // Failures of notification-style requests (`live.set` on an unknown path, …).
+          st.setConnError(isClientErrorMsg(params) ? clientErrorText(params) : 'client.error: malformed params');
           return;
         default:
           return;
@@ -249,7 +255,7 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
   const overdueMs = (): number => Math.max(2000, 10 * (client.clock.rttMs || 0));
   const submit = (edit: EditRequest): Promise<ApplyResult> => {
     const { seq, result } = client.apply({
-      commands: edit.commands,
+      commands: [...edit.commands],
       label: edit.label,
       ...(edit.undo === undefined ? {} : { undo: edit.undo }),
     });

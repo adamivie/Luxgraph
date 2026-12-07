@@ -21,6 +21,8 @@
 //! | [`curve`] | normalized-control curve formulas and golden vectors |
 //! | [`lxpg`] | LXPG pixel-geometry blob codec |
 //! | [`discovery`] | runtime discovery file and sidecar announcement |
+//! | [`pairing`] | pairing codes and local browser sessions (01 §15.3) |
+//! | [`studio`] | the Studio web build served at `/` (07 §2.3) |
 //! | [`wire`] | wire mirrors of command / document types for schema generation |
 //!
 //! `lux-api` does **not** depend on `lux-engine`: the engine implements [`EngineHandle`] and
@@ -36,6 +38,7 @@ pub mod hub;
 pub mod lxpg;
 pub mod metrics;
 pub mod outbox;
+pub mod pairing;
 pub mod proto;
 pub mod rest;
 pub mod rpc;
@@ -43,6 +46,7 @@ pub mod schema;
 pub mod server;
 pub mod session;
 pub mod stream;
+pub mod studio;
 pub mod wire;
 
 pub use auth::{Permission, Role, RoleGrant};

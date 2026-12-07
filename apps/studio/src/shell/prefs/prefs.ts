@@ -211,6 +211,8 @@ export const PREF_KEYS = {
   fxMode: 'view.fx',
   lastMode: 'view.lastMode',
   layout: (projectKey: string) => `layout:${projectKey}`,
+  /** Recently used project paths on one engine (paths are engine-side). */
+  recentProjects: (engineKey: string) => `projects.recent:${engineKey}`,
 } as const;
 
 export function parseString(raw: unknown): string | undefined {

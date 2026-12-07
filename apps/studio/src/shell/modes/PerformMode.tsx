@@ -5,16 +5,18 @@
  * toggles and the blend menu are document edits with optimistic prediction.
  */
 
-import { type RefObject, useLayoutEffect, useRef, useState } from 'react';
+import { type RefObject, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useStore } from 'zustand';
 
-import { Fader, GlowChip, Knob, Toggle } from '@/design';
+import { Fader, GlowChip, type GlowSource, Knob, parseColor, rgbToLinear, Toggle } from '@/design';
+import { type ParamPath } from '@/net';
 
 import { submitSet } from '../engine/edits';
 import { BLEND_MODES, paths, type TrackView } from '../engine/docModel';
 import { useHasDocument, useMasterIntensity, useTracks } from '../engine/useDoc';
 import { useLiveParam } from '../engine/useLiveParam';
 import { MenuButton, useContextMenu } from '../menus/Menu';
-import { useServices, useShellUi } from '../services';
+import { useServices, useShellUi, useSync } from '../services';
 import { EmptyState } from './EmptyState';
 import * as css from './modes.css';
 
@@ -54,12 +56,42 @@ function useFaderLength(): [RefObject<HTMLDivElement | null>, number] {
   return [ref, length];
 }
 
+/**
+ * The strip chip glows with what the engine mixes (07 §7.4: glow is engine
+ * data): the LiveBus readback of the strip's opacity × intensity × the master
+ * intensity, sampled every frame, so another client's fader or a live
+ * override shows as it happens. Falls back to the document values before the
+ * engine has published a slot; dark while muted; hatched (stale) when the
+ * connection is not live.
+ */
+function useStripGlow(track: TrackView, masterDoc: number): GlowSource {
+  const sync = useSync();
+  const live = useStore(useServices().store, (s) => s.conn.state.kind === 'live');
+  const color = useMemo(() => rgbToLinear(parseColor(track.color).rgb), [track.color]);
+  const opacityParam = paths.trackMixerParam(track.id, 'opacity');
+  const intensityParam = paths.trackMixerParam(track.id, 'intensity');
+  const { mute, opacity, intensity } = track.mixer;
+  return useCallback<GlowSource>(() => {
+    const read = (p: ParamPath, fallback: number): number => {
+      const v = sync === null ? Number.NaN : sync.bus.readPath(p);
+      return Number.isFinite(v) ? v : fallback;
+    };
+    const g = mute
+      ? 0
+      : read(opacityParam, opacity) *
+        Math.min(1, read(intensityParam, intensity)) *
+        read(paths.masterIntensityParam, masterDoc);
+    return { color, intensity: Math.min(1, Math.max(0, g)), stale: !live };
+  }, [sync, live, color, opacityParam, intensityParam, mute, opacity, intensity, masterDoc]);
+}
+
 function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }) {
   const services = useServices();
   const { ui: shellUi } = services;
   const opacity = useLiveParam(paths.trackMixerParam(track.id, 'opacity'), track.mixer.opacity);
   const intensity = useLiveParam(paths.trackMixerParam(track.id, 'intensity'), track.mixer.intensity);
   const [faderSlot, faderLength] = useFaderLength();
+  const glow = useStripGlow(track, useMasterIntensity());
   const select = (): void => {
     shellUi.getState().select({ k: 'track', id: track.id });
   };
@@ -99,17 +131,13 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
       onFocusCapture={select}
       {...menu}
     >
-      <GlowChip
-        color={track.color}
-        intensity={track.mixer.mute ? 0 : track.mixer.opacity}
-        shape="bar"
-        className={css.stripChip}
-      />
+      <GlowChip color={track.color} source={glow} shape="bar" className={css.stripChip} />
       <button type="button" className={css.stripHead} aria-label={`Select track ${track.name}`} onClick={select}>
         <span className={css.stripName}>{track.name}</span>
       </button>
       <Knob
         label={`${track.name} intensity`}
+        caption="Intensity"
         value={intensity.value}
         min={0}
         max={4}
@@ -127,6 +155,7 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
       >
         <Fader
           label={`${track.name} opacity`}
+          caption="Opacity"
           value={opacity.value}
           min={0}
           max={1}
@@ -193,6 +222,7 @@ function MasterStrip() {
       <div ref={faderSlot} className={css.faderSlot}>
         <Fader
           label="Master intensity"
+          caption="Intensity"
           value={binding.value}
           min={0}
           max={1}

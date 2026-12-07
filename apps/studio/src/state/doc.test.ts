@@ -1,7 +1,7 @@
 import { type Draft } from 'immer';
 import { describe, expect, it } from 'vitest';
 
-import { type DocPatchMsg, LuxRpcError, type PatchOp } from '@/net';
+import { type DocPatch, LuxRpcError, type PatchOp } from '@/net';
 
 import {
   addPending,
@@ -22,7 +22,7 @@ import {
 const ME = 7;
 const opts = { me: ME, acceptFilteredJumps: false };
 
-function patch(rev: number, ops: PatchOp[], origin: Partial<DocPatchMsg['origin']> = {}, base = rev - 1): DocPatchMsg {
+function patch(rev: number, ops: PatchOp[], origin: Partial<DocPatch['origin']> = {}, base = rev - 1): DocPatch {
   return { rev, base_rev: base, ops, origin: { client: 999, kind: 'script', ...origin } };
 }
 
@@ -71,7 +71,7 @@ describe('document mirror', () => {
   });
 
   it('accepts filtered rev jumps only when allowed', () => {
-    const jump: DocPatchMsg = { ...patch(20, [{ op: 'replace', path: '/x', value: 2 }], {}, 15), filtered: true };
+    const jump: DocPatch = { ...patch(20, [{ op: 'replace', path: '/x', value: 2 }], {}, 15), filtered: true };
     expect(applyPatchMessages(snap(), [jump], opts).outcome.kind).toBe('gap');
     const r = applyPatchMessages(snap(), [jump], { me: ME, acceptFilteredJumps: true });
     expect(r.outcome.kind).toBe('ok');

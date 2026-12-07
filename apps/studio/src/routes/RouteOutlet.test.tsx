@@ -44,6 +44,10 @@ describe('RouteOutlet', () => {
         <RouteOutlet />
       </RouterProvider>,
     );
-    expect(await screen.findByRole('heading', { level: 1, name: 'Design system' })).toBeInTheDocument();
+    // The lazy chunk is compiled on first import; under a full parallel run that can exceed
+    // findBy's default 1 s.
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Design system' }, { timeout: 10_000 }),
+    ).toBeInTheDocument();
   });
 });

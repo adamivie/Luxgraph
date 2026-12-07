@@ -18,14 +18,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossbeam_channel::Receiver;
+use lux_api::auth::TokenRegistry;
 use lux_api::discovery::{RuntimeFile, SidecarAnnounce, runtime_dir};
+use lux_api::pairing::{IssuedCode, LocalPairing, PairingError};
 use lux_api::server::{ApiServer, ServerConfig};
+use lux_api::studio::StudioSource;
 use lux_api::{ControlRequest, LuxError, Outbound};
 use lux_core::rt::OutputOverrides;
 
 use crate::engine::EngineError;
 use crate::service::EngineLink;
-use crate::tokens::{TokenStore, default_tokens_path};
+use crate::tokens::{TokenFileSink, TokenStore, default_tokens_path};
 
 /// Where and how to serve.
 #[derive(Clone, Debug)]
@@ -42,6 +45,14 @@ pub struct ServeOptions {
     pub tokens: Option<PathBuf>,
     /// Runtime directory (`None` = the platform default).
     pub runtime_dir: Option<PathBuf>,
+    /// Extra allowed `Host` names (`--allow-host`).
+    pub allowed_hosts: Vec<String>,
+    /// Extra allowed browser origins (`--allow-origin`).
+    pub allowed_origins: Vec<String>,
+    /// The Studio web build served at `/` (`None` = API only).
+    pub studio: Option<StudioSource>,
+    /// Local browser sessions without a pairing code.
+    pub local_pairing: LocalPairing,
 }
 
 impl ServeOptions {
@@ -55,6 +66,10 @@ impl ServeOptions {
             project: None,
             tokens: None,
             runtime_dir: None,
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            studio: None,
+            local_pairing: LocalPairing::default(),
         }
     }
 }
@@ -106,12 +121,21 @@ impl Served {
         let (link, requests, outbound) = EngineLink::new(overrides);
         let config = ServerConfig {
             bind: opts.bind,
+            allowed_hosts: opts.allowed_hosts.clone(),
+            allowed_origins: opts.allowed_origins.clone(),
+            studio: opts.studio.clone(),
+            local_pairing: opts.local_pairing,
             ..ServerConfig::default()
         };
+        // Paired devices are added to the token file; local browser sessions stay in memory.
+        let registry = TokenRegistry::new(
+            verifier,
+            Some(Box::new(TokenFileSink::new(tokens_path.clone()))),
+        );
         let server = ApiServer::start(
             config,
             Arc::clone(&link) as Arc<dyn lux_api::EngineHandle>,
-            Arc::new(verifier),
+            Arc::new(registry),
         )?;
         let addr = server.local_addr();
         let file = RuntimeFile::new(addr, &token, opts.project.as_deref());
@@ -151,6 +175,22 @@ impl Served {
     #[must_use]
     pub const fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Creates a pairing code (01 §15.3) on the running server.
+    ///
+    /// # Errors
+    /// [`PairingError`]; `Rejected` once the server is stopped.
+    pub fn start_pairing(
+        &self,
+        role: lux_api::Role,
+        name: &str,
+        ttl: std::time::Duration,
+    ) -> Result<IssuedCode, PairingError> {
+        self.server
+            .as_ref()
+            .ok_or(PairingError::Rejected)?
+            .start_pairing(role, name, ttl)
     }
 
     /// The local owner token (role `admin`).
@@ -227,7 +267,8 @@ fn request_name(req: &ControlRequest) -> String {
     text.get(..end).unwrap_or_default().to_owned()
 }
 
-fn print_stdout(s: &str) {
+/// Writes `s` to stdout and flushes (announce lines, tokens, URLs).
+pub(crate) fn print_stdout(s: &str) {
     let mut out = std::io::stdout().lock();
     if out
         .write_all(s.as_bytes())

@@ -9,7 +9,7 @@ import { type StateCreator } from 'zustand/vanilla';
 import {
   type ConnState,
   type Diagnostic,
-  type DocPatchMsg,
+  type DocPatch,
   type DocRev,
   type EngineStatus,
   type HelloResult,
@@ -48,7 +48,7 @@ export interface ConnSlice {
 export interface DocSlice {
   readonly doc: DocState;
   /** Applies one frame's batch of patches in ONE commit (07 §4.4). */
-  readonly applyServerPatches: (msgs: readonly DocPatchMsg[], opts: ApplyOptions) => PatchOutcome;
+  readonly applyServerPatches: (msgs: readonly DocPatch[], opts: ApplyOptions) => PatchOutcome;
   readonly resetFromSnapshot: (rev: DocRev, doc: unknown) => void;
   readonly addPending: (op: PendingOp) => void;
   readonly markApplied: (seq: number, rev: DocRev) => void;

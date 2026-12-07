@@ -24,6 +24,10 @@ fn main() -> ExitCode {
     lux_engine::watchdog::install_panic_hook();
 
     let result = match &cli.command {
+        Command::Studio(args) => {
+            let _ = lux_core::rt::process_rt_setup();
+            lux_engine::control::studio(args)
+        }
         Command::Run(args) => {
             // Process-wide RT measures before any RT thread exists (01 §3.3).
             let _ = lux_core::rt::process_rt_setup();
@@ -33,6 +37,7 @@ fn main() -> ExitCode {
         Command::Validate(args) => lux_engine::control::validate(args),
         Command::Check(args) => lux_engine::control::check(args),
         Command::Ctl(args) => lux_engine::control::ctl(args),
+        Command::Pair(args) => lux_engine::control::pair(args),
         Command::Doctor(args) => lux_engine::control::doctor(args),
         Command::Token(args) => lux_engine::control::token(args),
         Command::Project(args) => lux_engine::control::project(args),

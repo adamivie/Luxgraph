@@ -6,5 +6,13 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": ["node"]
   },
-  "include": ["playwright.config.ts", "tests/e2e", "tests/visual"]
+  "include": [
+    "playwright.config.ts",
+    "tests/e2e",
+    "tests/visual",
+    "tests/real",
+    "src/preview/lxb1.ts",
+    "src/preview/lz4.ts",
+    "src/preview/pixelDecoder.ts"
+  ]
 }

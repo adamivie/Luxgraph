@@ -6,6 +6,7 @@
  * Owner: engine agent (docs/dev/M1b-frontend.md).
  */
 export {
+  browserDeviceName,
   createEngineConnection,
   defaultEngineUrl,
   type EngineConnection,

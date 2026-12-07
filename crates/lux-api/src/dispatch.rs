@@ -27,7 +27,7 @@ pub fn method_permission(method: &str) -> Option<&'static str> {
         "session.hello" | "session.set" | "session.bye" | "sys.ping" | "presence.set" => {
             return None;
         }
-        "sys.shutdown" | "sys.config.set" => P::SYS_ADMIN,
+        "sys.shutdown" | "sys.config.set" | "auth.pairing.start" => P::SYS_ADMIN,
         "cmd.apply" | "txn.begin" | "txn.commit" | "txn.abort" | "undo" | "redo"
         | "history.jump" | "live.capture" | "asset.upload.begin" | "asset.upload.end" => {
             P::DOC_EDIT
@@ -37,7 +37,11 @@ pub fn method_permission(method: &str) -> Option<&'static str> {
         m if m.starts_with("transport.") => P::LIVE_TRANSPORT,
         "output.blackout" => P::OUTPUT_BLACKOUT,
         m if m.starts_with("output.") || m == "panic" => P::LIVE_OUTPUT,
-        "project.new" | "project.open" | "project.close" | "project.recover" => P::PROJECT_OPEN,
+        "project.new"
+        | "project.open"
+        | "project.close"
+        | "project.recover"
+        | "project.list_recent" => P::PROJECT_OPEN,
         "project.save" | "project.save_as" => P::PROJECT_SAVE,
         _ => P::READ,
     };

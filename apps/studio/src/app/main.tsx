@@ -3,9 +3,9 @@ import '@/design';
 import { createRoot } from 'react-dom/client';
 
 import { getFxMode, setFxMode, startAutoLowFx } from '@/design';
-import { isRecord } from '@/net';
+import { isRecord, takeLaunchCode } from '@/net';
 import { createBrowserHistory } from '@/router';
-import { createEngineConnection, defaultEngineUrl } from '@/state';
+import { browserDeviceName, createEngineConnection, defaultEngineUrl } from '@/state';
 import { createShellServices, indexedDbPrefsBackend, parseString, PREF_KEYS, Prefs, validateEngineUrl } from '@/shell';
 
 import { App } from './App';
@@ -31,9 +31,23 @@ async function sameOriginEngine(): Promise<boolean> {
   }
 }
 
+/**
+ * The single-use pairing code of a launch link (`lux-engine studio` prints
+ * `http://127.0.0.1:7700/#pair=123456` when it cannot grant a local session).
+ * It is removed from the address bar at once, so it does not stay in the
+ * history or get bookmarked; the fragment never reaches any server.
+ */
+function takeLaunchCodeFromUrl(): string | null {
+  const { code, rest } = takeLaunchCode(location.hash);
+  if (location.hash !== rest) history.replaceState(history.state, '', `${location.pathname}${location.search}${rest}`);
+  return code;
+}
+
 async function start(): Promise<void> {
   const container = document.getElementById('root');
   if (container === null) throw new Error('index.html is missing #root');
+  const launchCode = takeLaunchCodeFromUrl();
+  const pageEngineUrl = defaultEngineUrl();
 
   const prefs = new Prefs(indexedDbPrefsBackend(), {
     onError: (err) => {
@@ -44,9 +58,20 @@ async function start(): Promise<void> {
 
   const services = createShellServices({
     prefs,
-    defaultEngineUrl: defaultEngineUrl(),
-    // Pairing mode keeps one encrypted device token per engine host (07 §2.3).
-    connectionFactory: ({ url }) => createEngineConnection({ url, authMode: 'pairing' }),
+    defaultEngineUrl: pageEngineUrl,
+    // Pairing mode keeps one encrypted device token per engine host (07 §2.3). The engine that
+    // served this page is also asked for a local session (no code on its own machine) and gets
+    // the launch link's code.
+    connectionFactory: ({ url }) =>
+      createEngineConnection({
+        url,
+        authMode: 'pairing',
+        autoAuth: {
+          pageOrigin: location.origin,
+          launchCode: url === pageEngineUrl ? launchCode : null,
+          deviceName: browserDeviceName(),
+        },
+      }),
   });
 
   // Visual settings: the saved FX choice, else automatic low-FX on slow frames (07 §7.5).
@@ -74,11 +99,16 @@ async function start(): Promise<void> {
 
   createRoot(container).render(<App history={createBrowserHistory(import.meta.env.BASE_URL)} services={services} />);
 
-  // Connect to the remembered engine, or to the engine serving this page.
+  // A page served by an engine connects to that engine (`lux-engine studio`: one command, no
+  // address to type). A page from a static server (dev server, preview) connects to the
+  // remembered engine, else shows the connection screen.
+  if (await sameOriginEngine()) {
+    services.host.connect(pageEngineUrl);
+    return;
+  }
   const saved = prefs.get(PREF_KEYS.engineUrl, parseString, '');
   const savedUrl = saved === '' ? null : validateEngineUrl(saved);
   if (savedUrl !== null && 'url' in savedUrl) services.host.connect(savedUrl.url);
-  else if (await sameOriginEngine()) services.host.connect(services.defaultEngineUrl);
 }
 
 void start();

@@ -14,6 +14,8 @@
  * whose decompressed size must be exactly `count × bytesPerPixel(format)`; for
  * `delta` frames the decompressed bytes are XORed with the last keyframe's
  * pixel bytes, which must have the same `first_pixel`, `count` and `format`.
+ * The engine sends a keyframe whenever the epoch changes (01 §10.8): a delta
+ * whose epoch differs from its keyframe's is discarded like one after a gap.
  */
 
 import {
@@ -164,6 +166,7 @@ export class PixelStreamDecoder {
   private keyFirst = 0;
   private keyCount = 0;
   private keyFormat = 0;
+  private keyEpoch = 0;
   private keyLen = 0;
   private needKeyframe = false;
   private hasLastSeq = false;
@@ -249,6 +252,8 @@ export class PixelStreamDecoder {
     if (expected > this.maxFrameBytes) return this.fail('too_large', true);
 
     if (isDelta) {
+      // A new epoch restarts the delta chain with a keyframe; never XOR across epochs.
+      if (this.haveKey && frame.epochLo !== this.keyEpoch) this.needKeyframe = true;
       if (!this.haveKey || this.needKeyframe) {
         this.stats.discardedDeltas++;
         this.requestKeyframe(frame.streamId);
@@ -287,6 +292,7 @@ export class PixelStreamDecoder {
       this.keyFirst = sub.firstPixel;
       this.keyCount = sub.count;
       this.keyFormat = sub.format;
+      this.keyEpoch = frame.epochLo;
       this.keyLen = expected;
       this.stats.keyframes++;
     }

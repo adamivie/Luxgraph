@@ -10,7 +10,7 @@
 
 import { type Draft, freeze, produce } from 'immer';
 
-import { type ClientId, type DocPatchMsg, type DocPath, type DocRev, type LuxRpcError } from '@/net';
+import { type ClientId, type DocPatch, type DocPath, type DocRev, type LuxRpcError } from '@/net';
 
 import { applyPatch, PatchError } from './patch';
 
@@ -122,7 +122,7 @@ export interface ApplyOptions {
  */
 export function applyPatchMessages(
   s: DocState,
-  msgs: readonly DocPatchMsg[],
+  msgs: readonly DocPatch[],
   opts: ApplyOptions,
 ): { readonly state: DocState; readonly outcome: PatchOutcome } {
   if (s.rev === null) {

@@ -19,8 +19,8 @@ function setup(mode: SessionMode = 'edit', opts: { live?: boolean; beginReply?: 
   bus.setSlots({
     epoch: 1,
     slots: [
-      { slot: 0, path: '/a' },
-      { slot: 1, path: '/b' },
+      { slot: 0, path: '/a', len: 1 },
+      { slot: 1, path: '/b', len: 1 },
     ],
   });
   const sent: Sent[] = [];

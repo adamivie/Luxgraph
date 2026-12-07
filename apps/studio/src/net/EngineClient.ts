@@ -48,7 +48,7 @@ import {
   isDocSnapshotResult,
   isHelloResult,
   isRecord,
-  isSysPingResult,
+  isPingResult,
   PROTOCOL,
 } from './protocol';
 import { realTimers, type RequestOptions, RpcClient, type TimerHandle, type Timers } from './rpc';
@@ -155,6 +155,10 @@ export class EngineClient {
   private resyncInFlight = false;
   private rttMs = 0;
   private epoch = 0;
+  /** A refused token being forgotten; loads wait for it. */
+  private tokenReset: Promise<void> = Promise.resolve();
+  /** A new credential was acquired after a refusal; reset once a session is established. */
+  private reacquired = false;
 
   constructor(opts: EngineClientOptions) {
     this.opts = opts;
@@ -393,9 +397,13 @@ export class EngineClient {
     this.opts.transport.post({ t: 'connect', url: this.opts.url });
   }
 
+  /** The stored token, else one the store can obtain without the user (`TokenStore.acquire`). */
   private async loadToken(): Promise<string | null> {
     try {
-      return (await this.opts.tokens?.load()) ?? null;
+      await this.tokenReset;
+      const stored = (await this.opts.tokens?.load()) ?? null;
+      if (stored !== null) return stored;
+      return (await this.opts.tokens?.acquire?.()) ?? null;
     } catch (err) {
       this.errorEvents.emit(`token store failed: ${describe(err)}`);
       return null;
@@ -521,8 +529,19 @@ export class EngineClient {
   private onHelloError(err: unknown): void {
     if (err instanceof LuxRpcError) {
       if (err.code === LUX_ERROR_CODES.Unauthorized) {
-        // The stored token was refused (rotated / revoked): forget it so pairing is offered.
-        if (this.opts.authMode === 'pairing') void this.opts.tokens?.clear().catch(() => undefined);
+        // The stored token was refused (rotated / revoked, or a session token of an engine
+        // that restarted): forget it. A store that can obtain a new one without the user gets
+        // one more attempt per refusal streak; otherwise pairing is offered.
+        if (this.opts.authMode === 'pairing') {
+          const tokens = this.opts.tokens;
+          this.tokenReset = (tokens?.clear() ?? Promise.resolve()).catch(() => undefined);
+          if (tokens?.acquire !== undefined && !this.reacquired) {
+            // Close: the reconnect (after the usual backoff) loads → acquires a new token.
+            this.reacquired = true;
+            this.closeSocket(4401, 'credential refused');
+            return;
+          }
+        }
         this.terminal({ kind: 'auth_required', method: this.opts.authMode === 'pairing' ? 'pairing' : 'token' });
         return;
       }
@@ -574,6 +593,7 @@ export class EngineClient {
 
   private goLive(): void {
     this.bufferedPatches = null;
+    this.reacquired = false;
     this.setState({
       kind: 'live',
       rev: this.opts.docRev() ?? this.sessionInfo?.doc_rev ?? 0,
@@ -694,7 +714,7 @@ export class EngineClient {
     } catch {
       return;
     }
-    if (gen !== this.connGen || !isSysPingResult(res)) return;
+    if (gen !== this.connGen || !isPingResult(res)) return;
     const t1 = this.timers.now();
     this.clock.update({ t0, t1, serverNs: res.server_ns });
     this.lastSessionAliveAt = t1;

@@ -12,8 +12,8 @@ import {
   tracksOf,
   writeAtPointer,
 } from './docModel';
-import { errorMessage, parseDeviceHealth, parseHistory, parseSaveReport } from './requests';
-import { LuxRpcError } from '@/net';
+import { errorMessage, parseDeviceHealth } from './requests';
+import { isHistoryList, isSaveReport, LuxRpcError } from '@/net';
 
 describe('document model (M1a canonical document)', () => {
   const doc = demoDocument();
@@ -41,9 +41,21 @@ describe('document model (M1a canonical document)', () => {
 
   it('reads controllers with endpoint and protocol', () => {
     expect(controllersOf(doc['stage'])).toEqual([
-      { id: 'c1', name: 'Stage left', enabled: true, endpoint: '10.0.0.21:6454', protocol: 'ArtNet', ports: 2 },
-      { id: 'c2', name: 'Backdrop', enabled: false, endpoint: 'Virtual', protocol: 'Ddp', ports: 1 },
+      { id: 'c1', name: 'Stage left', enabled: true, endpoint: '10.0.0.21:6454', protocol: 'Art-Net', ports: 2 },
+      { id: 'c2', name: 'Backdrop', enabled: false, endpoint: 'Virtual', protocol: 'DDP', ports: 1 },
     ]);
+  });
+
+  it('reads the internally tagged protocol settings the engine sends', () => {
+    const one = (protocol: unknown) =>
+      controllersOf({ controllers: { c: { output: { protocol } } }, controller_order: ['c'] })[0]?.protocol;
+    expect(one({ type: 'Sacn', cid: '00000000-0000-0000-0000-000000000000', transport: 'Unicast' })).toBe('sACN');
+    expect(one({ type: 'ArtNet', dest: 'Endpoint', sync: true })).toBe('Art-Net');
+    expect(one({ type: 'Ddp', data_type: 'Rgb8' })).toBe('DDP');
+    expect(one({ type: 'Kinet' })).toBe('Kinet');
+    expect(one({ ArtNet: {} })).toBe('—');
+    expect(one('Ddp')).toBe('—');
+    expect(one(undefined)).toBe('—');
   });
 
   it('summarizes and lists graphs', () => {
@@ -77,18 +89,26 @@ describe('document model (M1a canonical document)', () => {
 describe('request results', () => {
   it('parses history items', () => {
     expect(
-      parseHistory([
+      isHistoryList([
         { id: 1, label: 'Mute', origin: { client: 3, kind: 'studio-web', user: 'ana' }, at_ms: 5, redo: false },
-        { id: 'bad' },
       ]),
-    ).toEqual([{ id: 1, label: 'Mute', origin: { client: 3, kind: 'studio-web', user: 'ana' }, atMs: 5, redo: false }]);
+    ).toBe(true);
+    expect(isHistoryList([{ id: 'bad' }])).toBe(false);
   });
 
   it('parses save reports and device health payloads', () => {
-    expect(parseSaveReport({ save_id: 's', rev: 4, files_written: 2, files_deleted: 0, bytes: 10 })).toMatchObject({
-      rev: 4,
-    });
-    expect(parseSaveReport(null)).toBeNull();
+    expect(
+      isSaveReport({
+        save_id: 's',
+        rev: 4,
+        files_written: 2,
+        files_deleted: 0,
+        bytes: 10,
+        duration: { secs: 0, nanos: 5 },
+      }),
+    ).toBe(true);
+    expect(isSaveReport({ save_id: 's', rev: 4 })).toBe(false);
+    expect(isSaveReport(null)).toBe(false);
     expect(parseDeviceHealth({ Health: { device: 'c1', state: 'Online', reasons: [], fps: 40 } })).toEqual([
       { device: 'c1', state: 'Online', reasons: [], fps: 40, rttMs: null },
     ]);

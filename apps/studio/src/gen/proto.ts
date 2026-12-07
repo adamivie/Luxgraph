@@ -128,6 +128,77 @@ export type CtlSlotsMsg = {
 	slots: SlotInfo[],
 };
 
+/**  One device in the `devices` topic. */
+export type DeviceHealthInfo = {
+	/**  Controller id. */
+	device: string,
+	/**  Controller name. */
+	name: string,
+	/**  Protocol (`artnet`, `sacn`, `ddp`). */
+	protocol: string,
+	/**  Destination `ip:port`. */
+	dest: string,
+	/**  State. */
+	state: DeviceHealthState,
+	/**  Reasons for `Degraded` / `Offline`. */
+	reasons: DeviceHealthReason[],
+	/**  Packets per second. */
+	pps: number | null,
+	/**  Bytes per second. */
+	bps: number | null,
+	/**  Device frames per second. */
+	fps: number | null,
+	/**  Hard send errors per second. */
+	errors_per_s: number | null,
+	/**  Would-block drops since start. */
+	eagain_drops: number,
+	/**  Late frame sends since start. */
+	late_frames: number,
+	/**  Packets sent since start. */
+	packets: number,
+	/**  Round trip time, if the protocol replies (none in M1). */
+	rtt_ms?: number | null,
+	/**  Milliseconds since the last successful send. */
+	last_send_ms_ago?: number | null,
+};
+
+/**  Why a device is not healthy (04 §12.2 `HealthReason`). */
+export type DeviceHealthReason = 
+/**  Sends fail; the text is the last OS error. */
+{ SendErrors: string } | 
+/**  The socket buffer was full (would-block drops) or frames went out late. */
+"Overrun";
+
+/**  Health state of an output device (04 §12.2). */
+export type DeviceHealthState = 
+/**  The controller is disabled. */
+"Disabled" | 
+/**  Nothing known yet (outputs disarmed, nothing sent). */
+"Unknown" | 
+/**  Confirmed by the device (replies). */
+"Online" | 
+/**  Sending with problems (errors, drops, late frames). */
+"Degraded" | 
+/**  Sends keep failing. */
+"Offline" | 
+/**  Interface change or resume; re-warming. */
+"Stale" | 
+/**  Sending without errors; the protocol gives no confirmation. */
+"SendOnly";
+
+/**
+ *  `devices` topic payload: the health of every output device. Sent when a state changes
+ *  and at most once a second while counters move; a new subscriber gets the latest one.
+ */
+export type DevicesMsg = {
+	/**  Epoch of the output plan the devices belong to. */
+	epoch: number,
+	/**  Outputs armed. */
+	armed: boolean,
+	/**  Devices, in plan order. */
+	devices: DeviceHealthInfo[],
+};
+
 /**  `diag` notification (full replace per epoch). */
 export type DiagMsg = {
 	/**  Epoch. */
@@ -633,6 +704,53 @@ export type Origin = {
 	session?: string | null,
 };
 
+/**  `POST /api/v1/pair/local` body: a session token for a browser on the engine's machine. */
+export type PairLocalRequest = {
+	/**  Name of the browser (`"Chrome on studio-pc"`), for the token list. */
+	device_name?: string,
+};
+
+/**  `POST /api/v1/pair` body: exchange a pairing code for a device token. */
+export type PairRequest = {
+	/**  The 6-digit code. */
+	code: string,
+	/**  Name of the new device (`"iPad FOH"`), stored with its token. */
+	device_name?: string,
+};
+
+/**  Result of `POST /api/v1/pair` and `POST /api/v1/pair/local`. The token is shown once. */
+export type PairResult = {
+	/**  Bearer token for `session.hello` / REST. */
+	token: string,
+	/**  Role the token grants. */
+	role: string,
+	/**
+	 *  `true` for a session token (valid until the engine stops; pair again after a
+	 *  restart), `false` for a stored device token.
+	 */
+	session: boolean,
+};
+
+/**  `auth.pairing.start` params (admin). */
+export type PairingStartParams = {
+	/**  Role of the device token (default `operator`). */
+	role?: Role,
+	/**  Display name for the device (default: the name sent with `POST /api/v1/pair`). */
+	name?: string,
+	/**  Code lifetime in seconds (default 120, 10 … 3600). */
+	ttl_s?: number | null,
+};
+
+/**  `auth.pairing.start` result. */
+export type PairingStartResult = {
+	/**  The 6 digits to type on the new device. */
+	code: string,
+	/**  Role the redeemed token gets. */
+	role: string,
+	/**  Seconds until the code expires. */
+	expires_in_s: number,
+};
+
 /**  `PUT /api/v1/params/{*path}` body. */
 export type ParamPutBody = {
 	/**  Value. */
@@ -824,6 +942,12 @@ export type PredicateOp =
 /**  Glob (`*`, `?`) on strings. */
 "matches";
 
+/**  `project.list_recent` result, newest first. */
+export type ProjectListRecentResult = {
+	/**  Entries. */
+	items: RecentProject[],
+};
+
 /**  `project.new` params. */
 export type ProjectNewParams = {
 	/**  Where to create it. */
@@ -906,6 +1030,16 @@ export type RateLimits = {
 	cmd_per_s: number,
 	/**  Live ops per second (burst ×2); excess is coalesced per path. */
 	live_per_s: number,
+};
+
+/**  One entry of `project.list_recent`. */
+export type RecentProject = {
+	/**  Project path (directory or zip). */
+	path: string,
+	/**  Project name when it was last open. */
+	name: string,
+	/**  When it was last opened or saved (Unix ms). */
+	opened_ms: number,
 };
 
 /**  Mirror of `lux_persist::recovery::RecoveryChoice`. */

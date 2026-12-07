@@ -4,7 +4,7 @@
  * stack at the top of the main view.
  */
 
-import { type ConnState, type EngineStatus, isRecord } from '@/net';
+import { type ConnState, type EngineStatus, type SafeModeReason } from '@/net';
 
 export type BannerKind =
   'reconnecting' | 'connecting' | 'resyncing' | 'auth' | 'incompatible' | 'safe_mode' | 'render_stalled' | 'blackout';
@@ -24,18 +24,16 @@ export interface BannerInput {
   readonly status: EngineStatus | null;
 }
 
-function safeModeReason(v: unknown): string {
-  if (typeof v === 'string') return v;
-  if (isRecord(v)) {
-    const [kind] = Object.keys(v);
-    if (kind === 'CrashLoop') {
-      const body = v[kind];
-      const sig = isRecord(body) && typeof body['signature'] === 'string' ? ` (crash ${body['signature']})` : '';
-      return `crash loop${sig}`;
-    }
-    return kind ?? 'unknown reason';
+/** `SafeModeReason` (01 §16.5; internally tagged `{kind, …}`). */
+function safeModeReason(r: SafeModeReason): string {
+  switch (r.kind) {
+    case 'crash_loop':
+      return `crash loop${r.signature === undefined || r.signature === null ? '' : ` (crash ${r.signature})`}`;
+    case 'requested':
+      return 'requested at start';
+    case 'render_unstable':
+      return 'the render thread kept failing';
   }
-  return 'unknown reason';
 }
 
 export function deriveBanners({ conn, everLive, status }: BannerInput): BannerModel[] {
