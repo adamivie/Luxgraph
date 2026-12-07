@@ -14,7 +14,7 @@ use lux_core::Diagnostic;
 use lux_core::id::NodeId;
 use lux_core::rt::SlotId;
 use lux_model::doc::graph::{
-    Graph, GraphKind, NodeInstance, ParamKey, PortKey, PortType, PortTypeSpec, TypeClass,
+    Elem, Graph, GraphKind, NodeInstance, ParamKey, PortKey, PortType, PortTypeSpec,
 };
 use lux_model::schema::kinds;
 use lux_model::{ParamPath, ParamTableBuilder};
@@ -33,10 +33,7 @@ use crate::program::{
 };
 use crate::registry::{BuildRequest, BuiltNode, BuiltinOp, NodeDescriptor, NodeRegistry, NodeType};
 use crate::state::{SLOT_CUSTOM, SLOT_PIXELS, StateDecl, StateInit};
-use crate::types::{
-    Conversion, Rate, class_contains, class_default, conversion, domain_join, is_control,
-    is_pointwise, rate_of,
-};
+use crate::types::{Rate, class_default, is_control, is_pointwise, rate_of};
 
 /// Maximum frame or control registers of one program.
 const MAX_REGS: usize = u16::MAX as usize;
@@ -250,23 +247,8 @@ impl GraphCompiler {
         cx: &CompileCx<'_>,
         taps: &[(NodeId, smol_str::SmolStr)],
     ) -> CompiledInstance {
-        let split;
-        let has_fb = graph
-            .nodes
-            .values()
-            .any(|n| n.ty.0 == crate::feedback::FEEDBACK);
-        let has_bypass = graph.nodes.values().any(|n| n.bypass);
-        let graph = if has_fb || has_bypass {
-            let mut g = graph.clone();
-            if has_bypass {
-                crate::fold::fold_bypass(&mut g, cx.registry);
-            }
-            crate::feedback::split_feedback(&mut g);
-            split = g;
-            &split
-        } else {
-            graph
-        };
+        let prepared = prepare_graph(graph, cx.registry);
+        let graph = prepared.as_ref().unwrap_or(graph);
         let mut a = Analysis::run(graph, cx);
         let pixels = cx.stage.table().len;
         if a.fatal {
@@ -296,8 +278,28 @@ impl GraphCompiler {
     /// Validation only (no build, no param allocation), for diagnostics.
     #[must_use]
     pub fn validate(&self, graph: &Graph, cx: &CompileCx<'_>) -> Vec<Diagnostic> {
-        Analysis::run(graph, cx).diags
+        let prepared = prepare_graph(graph, cx.registry);
+        Analysis::run(prepared.as_ref().unwrap_or(graph), cx).diags
     }
+}
+
+/// The compiler's private rewrite of `graph` (bypass folding, feedback splitting, inserted
+/// converters, `crate::autoconv`), or `None` when the graph needs none.
+fn prepare_graph(graph: &Graph, registry: &NodeRegistry) -> Option<Graph> {
+    let has_fb = graph
+        .nodes
+        .values()
+        .any(|n| n.ty.0 == crate::feedback::FEEDBACK);
+    let has_bypass = graph.nodes.values().any(|n| n.bypass);
+    let mut g = graph.clone();
+    if has_bypass {
+        crate::fold::fold_bypass(&mut g, registry);
+    }
+    if has_fb {
+        crate::feedback::split_feedback(&mut g);
+    }
+    let converted = crate::autoconv::insert_converters(&mut g, registry);
+    (has_fb || has_bypass || converted).then_some(g)
 }
 
 fn black_instance(
@@ -812,51 +814,14 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 .iter()
                 .map(|e| e.and_then(|e| self.nodes[e.src].out_types.get(e.port).copied()))
                 .collect();
-            // Var bindings.
-            let mut bindings: SmallVec<[(u8, PortType); 2]> = SmallVec::new();
-            let mut var_ids: SmallVec<[(u8, TypeClass); 2]> = SmallVec::new();
-            for p in desc.inputs.iter().chain(desc.outputs.iter()) {
-                if let PortTypeSpec::Var { id, class }
-                | PortTypeSpec::Lifted {
-                    id,
-                    elem_class: class,
-                } = p.ty
-                    && !var_ids.iter().any(|(i, _)| *i == id.0)
-                {
-                    var_ids.push((id.0, class));
-                }
-            }
-            for &(var, class) in &var_ids {
-                let pointwise_class = matches!(class, TypeClass::Pointwise | TypeClass::Spatial);
-                let mut bound: Option<PortType> = None;
-                for (i, p) in desc.inputs.iter().enumerate() {
-                    let pv = match p.ty {
-                        PortTypeSpec::Var { id, .. } | PortTypeSpec::Lifted { id, .. } => id.0,
-                        PortTypeSpec::Exact(_) => continue,
-                    };
-                    if pv != var {
-                        continue;
-                    }
-                    let Some(t) = src_types.get(i).copied().flatten() else {
-                        continue;
-                    };
-                    if pointwise_class && !is_pointwise(t) {
-                        continue; // control sources promote later
-                    }
-                    bound = match bound {
-                        None => Some(t),
-                        Some(b) => match domain_join(b, t) {
-                            Some(j) => Some(j),
-                            None => Some(b), // reported as a mismatch on that edge below
-                        },
-                    };
-                }
-                let t = match bound {
-                    Some(t) if class_contains(class, t) => t,
-                    _ => class_default(class),
-                };
-                bindings.push((var, t));
-            }
+            // Var bindings (shared with `infer_types`: domain join, `Lifted` element join and
+            // per-pixel lifting).
+            let bindings = crate::infer::resolve_vars(desc, |k| {
+                desc.inputs
+                    .iter()
+                    .position(|p| p.key == k)
+                    .and_then(|i| src_types.get(i).copied().flatten())
+            });
             let resolve = |spec: PortTypeSpec| -> PortType {
                 match spec {
                     PortTypeSpec::Exact(t) => t,
@@ -864,10 +829,7 @@ impl<'g, 'c> Analysis<'g, 'c> {
                     | PortTypeSpec::Lifted {
                         id,
                         elem_class: class,
-                    } => bindings
-                        .iter()
-                        .find(|(i, _)| *i == id.0)
-                        .map_or(class_default(class), |(_, t)| *t),
+                    } => bindings.get(&id.0).copied().unwrap_or(class_default(class)),
                 }
             };
             // Input conversions.
@@ -965,28 +927,34 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 ),
             ));
         }
-        match conversion(src, dst) {
-            Conversion::Same => Ok(Conv::Direct),
-            Conversion::Rasterize => Ok(Conv::Rasterize),
-            Conversion::Promote => {
-                let gray = src == PortType::Scalar
-                    && matches!(
-                        dst,
-                        PortType::Color | PortType::Field(_) | PortType::PixelSignal(_)
-                    );
-                Ok(if gray {
-                    Conv::Gray
-                } else if is_control(src) && is_pointwise(dst) {
-                    Conv::ControlToPixels
-                } else {
-                    Conv::Direct
-                })
-            }
-            Conversion::Incompatible => Err(Diagnostic::error(
+        // Driven by the full conversion matrix (02 §3.6): converters that need a node were
+        // inserted by `crate::autoconv` before analysis; the rest are binding details.
+        use crate::convert::{AutoConverter as A, plan_conversion};
+        let plan =
+            plan_conversion(src, dst).map_err(|e| Diagnostic::error(e.code(), e.to_string()))?;
+        let broadcast_gray = src == PortType::Scalar
+            && matches!(
+                dst,
+                PortType::Color
+                    | PortType::Vec2
+                    | PortType::Vec3
+                    | PortType::Vec4
+                    | PortType::Field(Elem::Color | Elem::Vec2 | Elem::Vec3)
+                    | PortType::PixelSignal(Elem::Color | Elem::Vec2 | Elem::Vec3)
+            );
+        match plan.chain.as_slice() {
+            [] | [A::Gray | A::VecToColor] if is_control(src) => Ok(if broadcast_gray {
+                Conv::Gray
+            } else if is_pointwise(dst) {
+                Conv::ControlToPixels
+            } else {
+                Conv::Direct
+            }),
+            [] => Ok(Conv::Direct),
+            [A::Rasterize] => Ok(Conv::Rasterize),
+            chain => Err(Diagnostic::error(
                 "E0201",
-                format!(
-                    "type mismatch: {src} cannot connect to {dst} (no implicit conversion in M0)"
-                ),
+                format!("{src} cannot connect to {dst} without converters {chain:?}"),
             )),
         }
     }
@@ -1711,9 +1679,9 @@ impl<'a> Builder<'a> {
                         if is_pointwise(*t) {
                             if let Some(f) = self.new_frame() {
                                 match effect_input {
-                                    Some(index) if port == 0 => self
-                                        .render_steps
-                                        .push(VStep::Input { index, frame: f }),
+                                    Some(index) if port == 0 => {
+                                        self.render_steps.push(VStep::Input { index, frame: f })
+                                    }
                                     _ => self.render_steps.push(VStep::Clear { frame: f }),
                                 }
                                 self.values.insert((v, port), Value::Frame(f));

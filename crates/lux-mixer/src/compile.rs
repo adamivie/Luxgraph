@@ -11,7 +11,6 @@
 //! insert scratch frame. Content strips without scope and inserts alias their instance output.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use lux_core::Diagnostic;
 use lux_core::id::{BusId, ClipId, IdMap, InsertId, TrackId};

@@ -184,10 +184,10 @@ fn diagnostics_for_invalid_graphs() {
     );
     let ci = compile(&g, &reg, &doc, &st);
     assert!(codes(&ci).contains(&"E0401".to_owned()), "{:?}", codes(&ci));
-    // Type mismatch: a Selection into a pointwise input.
+    // Type mismatch: a Trigger into a pointwise input (a Selection converts since M1).
     let g = graph(
         &[
-            (1, "lux.sel.by_tag@1", json!({"tag": "garage"})),
+            (1, "lux.ctl.edge@1", json!({})),
             (2, "lux.fx.brightness@1", json!({})),
         ],
         &[(1, json!({"Out": "out"}), 2, json!({"In": "in"}))],

@@ -10,8 +10,12 @@ use std::sync::Arc;
 
 use common::*;
 use lux_core::rt::SlotState;
-use lux_mixer::model::{BusInputMode, MixerDoc, ScopeStage, Send, SendTap, TrackScope};
-use lux_mixer::{MixCx, MixerGpu, MixerRt, StageScopes, SourcePlanes};
+use lux_core::id::{GraphId, InsertId};
+use lux_mixer::gpu::{InsertRecorder, MixerFrames};
+use lux_mixer::model::{
+    BusInputMode, Insert, MixerDoc, ScopeStage, Send, SendTap, TrackScope,
+};
+use lux_mixer::{MeterBlock, MixCx, MixerGpu, MixerRt, SourcePlanes, StageScopes, StripMeter};
 use lux_model::doc::stage::SelectionExpr;
 use lux_render::blend::{GOLDEN_CASES, GOLDEN_DST, GOLDEN_OPACITY, GOLDEN_SRC};
 use lux_render::gpu::frame::{f16_bits_to_f32, f32_to_f16_bits};
@@ -212,5 +216,225 @@ fn routed_show_matches_the_cpu_mixer() {
         let cpu = h.run_with(&cx, &mut src);
         let slots = h.slots.clone();
         close(&cpu, &gpu_frame(&gpu, &h, &src, &cx, &slots), &path);
+    }
+}
+
+/// Test effects the GPU can run without a graph: `Black` writes transparent black, `Dry`
+/// copies its input (the strip frame the insert processes).
+#[derive(Copy, Clone, Debug)]
+enum TestFx {
+    Black,
+    Dry,
+}
+
+impl TestFx {
+    fn cpu(self) -> Effect {
+        match self {
+            Self::Black => |_| [0.0; 5],
+            Self::Dry => |p| p,
+        }
+    }
+}
+
+/// [`InsertRecorder`] running [`TestFx`] into each effect instance's exported frame.
+struct TestInserts {
+    /// instance → (effect, exported frame, input = the mixer frame the chain processes).
+    fx: std::collections::HashMap<u32, (TestFx, SourcePlanes, SourcePlanes)>,
+    recorded: Vec<u32>,
+}
+
+impl InsertRecorder for TestInserts {
+    fn record_insert(&mut self, instance: u32, enc: &mut FrameEncoder<'_>) -> bool {
+        let Some((fx, out, input)) = self.fx.get(&instance) else {
+            return false;
+        };
+        self.recorded.push(instance);
+        match fx {
+            TestFx::Black => {
+                enc.clear_buffer(&out.rgbw);
+                enc.clear_buffer(&out.alpha);
+            }
+            TestFx::Dry => {
+                enc.copy_buffer(&input.rgbw, &out.rgbw, out.rgbw.size());
+                enc.copy_buffer(&input.alpha, &out.alpha, out.alpha.size());
+            }
+        }
+        true
+    }
+}
+
+/// Reads a GPU buffer back (test helper; blocking).
+fn read_buffer(gpu: &GpuContext, src: &wgpu::Buffer) -> Vec<u8> {
+    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test.readback"),
+        size: src.size(),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(src, 0, &staging, 0, src.size());
+    gpu.queue.submit([enc.finish()]);
+    let slice = staging.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+    let bytes = slice.get_mapped_range().expect("mapped").to_vec();
+    staging.unmap();
+    bytes
+}
+
+/// One GPU frame with insert effects; returns the master and the decoded meters.
+fn gpu_frame_fx(
+    gpu: &GpuContext,
+    h: &Harness,
+    src: &Sources,
+    fx: &[(u32, TestFx)],
+    slots: &[SlotState],
+) -> (Vec<Px>, MeterBlock, Vec<u32>) {
+    let program = Arc::clone(h.rt.program());
+    let pixels = h.rt.pixels();
+    let n_inst = src
+        .frames
+        .keys()
+        .chain(fx.iter().map(|(i, _)| i))
+        .max()
+        .map_or(0, |m| *m as usize + 1);
+    let mut keep = Vec::new();
+    let mut planes = vec![None; n_inst];
+    for i in 0..n_inst {
+        let g = GpuFrame::new(&gpu.device, pixels as u32);
+        if let Some(f) = src.frames.get(&(i as u32)) {
+            g.upload(&gpu.queue, f);
+        }
+        planes[i] = Some(SourcePlanes::from(&g));
+        keep.push(g);
+    }
+    let frames = MixerFrames::new(&gpu.device, &program, pixels as u32);
+    let mut rec = TestInserts {
+        fx: fx
+            .iter()
+            .map(|&(i, f)| {
+                let io = program.insert_io(i).expect("insert io");
+                let input = SourcePlanes::from(frames.get(io).expect("io frame"));
+                (i, (f, planes[i as usize].clone().expect("plane"), input))
+            })
+            .collect(),
+        recorded: Vec::new(),
+    };
+    let mut mixer = MixerGpu::with_frames(
+        &gpu.device,
+        Arc::clone(&program),
+        pixels as u32,
+        planes,
+        frames,
+    )
+    .expect("mixer gpu");
+    let mut control = MixerRt::new(program, pixels);
+    let cx = MixCx::default();
+    control.update(&cx, slots);
+    mixer.prepare(&gpu.queue, &control, slots);
+    let mut enc = FrameEncoder::new(&gpu.device);
+    mixer.record_with(&mut enc, &mut rec);
+    enc.submit(&gpu.queue);
+    let mut out = Frame::new(pixels);
+    mixer
+        .output()
+        .expect("output")
+        .download_blocking(&gpu.device, &gpu.queue, &mut out)
+        .expect("download");
+    let mut meters = MeterBlock::new(h.rt.program().strips.len());
+    let bytes = read_buffer(gpu, mixer.meter_buffer().expect("meters on"));
+    mixer.decode_meters(&bytes, &mut meters);
+    (
+        (0..pixels).map(|i| pixel(out.view(), i)).collect(),
+        meters,
+        rec.recorded,
+    )
+}
+
+fn close_meter(cpu: &StripMeter, gpu: &StripMeter, ctx: &str) {
+    // f16 planes (≤ 2^-11 relative per pixel) plus f32 summation: well inside 4e-3.
+    let ok = |c: f32, g: f32| (c - g).abs() <= 4e-3 * (1.0 + c.abs());
+    assert!(
+        ok(cpu.mean, gpu.mean)
+            && ok(cpu.peak, gpu.peak)
+            && (0..3).all(|k| ok(cpu.color_avg[k], gpu.color_avg[k])),
+        "{ctx}: cpu {cpu:?} gpu {gpu:?}"
+    );
+}
+
+fn fx_insert(n: u128, mix: f32) -> Insert {
+    Insert {
+        id: InsertId::from_u128(0x1_0000 + n),
+        name: "fx".into(),
+        graph: GraphId::from_u128(0x2_0000 + n),
+        bypass: false,
+        mix,
+    }
+}
+
+#[test]
+fn inserts_and_meters_match_the_cpu_mixer() {
+    let Some(gpu) = gpu_or_skip("inserts_and_meters_match_the_cpu_mixer") else {
+        return;
+    };
+    let weights: Arc<[f32]> = (0..PIXELS).map(|i| (i % 7) as f32 / 6.0).collect();
+    let ramp = Ramp(weights);
+    let mut d = routed_doc(BlendMode::Screen);
+    // Track 1: black at 25 % then the dry copy (a no-op) → ×0.75; group 10 (post-scope):
+    // black at 50 %; bus 1: black fully wet but bypassed below; master: dry copy at 30 %.
+    let t1 = d.tracks.get_mut(&tid(1)).expect("t1");
+    t1.inserts.push_back(fx_insert(1, 0.25));
+    t1.inserts.push_back(fx_insert(2, 1.0));
+    d.tracks
+        .get_mut(&tid(10))
+        .expect("group")
+        .inserts
+        .push_back(fx_insert(3, 0.5));
+    d.buses
+        .get_mut(&bid(1))
+        .expect("bus")
+        .inserts
+        .push_back(fx_insert(4, 1.0));
+    d.master.inserts.push_back(fx_insert(5, 0.3));
+    let mut h = Harness::with_scopes(&d, PIXELS, Some(&ramp));
+    assert!(h.diagnostics.is_empty(), "{:?}", h.diagnostics);
+    let fx: Vec<(u32, TestFx)> = [
+        (1, TestFx::Black),
+        (2, TestFx::Dry),
+        (3, TestFx::Black),
+        (4, TestFx::Black),
+        (5, TestFx::Dry),
+    ]
+    .into_iter()
+    .map(|(n, f)| (h.lookup.inserts[&InsertId::from_u128(0x1_0000 + n)], f))
+    .collect();
+    let mut src = routed_sources(&h);
+    for (i, f) in &fx {
+        src.effects.insert(*i, f.cpu());
+    }
+    let bypass = format!("/buses/{}/inserts/{}/bypass", bid(1), InsertId::from_u128(0x1_0004));
+    for (step, bypassed) in [(0, false), (1, true)] {
+        h.set(&bypass, f32::from(u8::from(bypassed)));
+        src.inserts_run.clear();
+        let cpu = h.run_with(&MixCx::default(), &mut src);
+        let slots = h.slots.clone();
+        let (got, meters, recorded) = gpu_frame_fx(&gpu, &h, &src, &fx, &slots);
+        close(&cpu, &got, &format!("step {step}"));
+        let mut cpu_run = src.inserts_run.clone();
+        let mut gpu_run = recorded;
+        cpu_run.sort_unstable();
+        gpu_run.sort_unstable();
+        assert_eq!(cpu_run, gpu_run, "step {step}: the same effects run");
+        let want = h.rt.meters();
+        assert!(want.master_post.mean > 0.0, "step {step}: the show is lit");
+        for (s, (c, g)) in want.strips.iter().zip(meters.strips.iter()).enumerate() {
+            close_meter(c, g, &format!("step {step} strip {s}"));
+        }
+        close_meter(&want.master_pre, &meters.master_pre, "master pre");
+        close_meter(&want.master_post, &meters.master_post, "master post");
     }
 }

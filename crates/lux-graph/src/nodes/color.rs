@@ -16,12 +16,14 @@ use lux_model::doc::graph::TypeClass;
 
 use crate::ir::{IrBuilder, Op, Val};
 use crate::params::ParamRefs;
-use crate::registry::{BuildRequest, BuiltNode, Category, NodeDescriptor, NodeRegistry,
-    ParamDescriptor, PortDescriptor, Unit};
+use crate::registry::{
+    BuildRequest, BuiltNode, Category, NodeDescriptor, NodeRegistry, ParamDescriptor,
+    PortDescriptor, Unit,
+};
 
 use super::common::{
-    Def, Kern, PAL_1, PAL_2, PAL_3, PAL_4, PAL_STOPS, color, desc, emit_premul, enumeration, float, luma, mix4, palette,
-    palette_stops, pcolor, pv, straight, var_port,
+    Def, Kern, PAL_1, PAL_2, PAL_3, PAL_4, PAL_STOPS, color, desc, emit_premul, enumeration, float,
+    luma, mix4, palette, palette_stops, pcolor, pv, straight, var_port,
 };
 
 /// `fx.hue_shift` type ref.
@@ -50,8 +52,7 @@ pub const FADE: &str = "lux.fx.fade@1";
 /// The common `Pointwise → Pointwise` port pair.
 pub(crate) const PW_IN: &[PortDescriptor] = &[var_port("in", "In", TypeClass::Pointwise, true)];
 /// Output of [`PW_IN`] nodes (same type as the input).
-pub(crate) const PW_OUT: &[PortDescriptor] =
-    &[var_port("out", "Out", TypeClass::Pointwise, false)];
+pub(crate) const PW_OUT: &[PortDescriptor] = &[var_port("out", "Out", TypeClass::Pointwise, false)];
 
 const fn filter(
     ty: &'static str,
@@ -510,9 +511,7 @@ fn lower_colorize(b: &mut IrBuilder, p: &ParamRefs, _: &()) -> Result<(), Diagno
 // ---------------------------------------------------------------------------------------------
 // fx.gradient_map
 
-const GMAP_PARAMS: &[ParamDescriptor] = &[
-    PAL_STOPS, PAL_1, PAL_2, PAL_3, PAL_4, AMOUNT_UNIT,
-];
+const GMAP_PARAMS: &[ParamDescriptor] = &[PAL_STOPS, PAL_1, PAL_2, PAL_3, PAL_4, AMOUNT_UNIT];
 
 static GMAP_DESC: NodeDescriptor = filter(
     GRADIENT_MAP,

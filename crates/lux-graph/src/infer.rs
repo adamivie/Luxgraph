@@ -157,7 +157,7 @@ pub fn infer_types(graph: &Graph, registry: &NodeRegistry) -> ResolvedTypes {
 }
 
 /// Binds every type variable of `desc` from the source types of its inputs.
-fn resolve_vars(
+pub(crate) fn resolve_vars(
     desc: &NodeDescriptor,
     src: impl Fn(&str) -> Option<PortType>,
 ) -> BTreeMap<u8, PortType> {
@@ -192,6 +192,8 @@ fn resolve_vars(
                 let (e, px) = match t {
                     PortType::Field(e) | PortType::PixelSignal(e) => (Some(e), true),
                     PortType::Frame => (Some(Elem::Color), true),
+                    // A selection lifts to its 0/1 field (`conv.selection_field`).
+                    PortType::Selection => (Some(Elem::Scalar), true),
                     other => (crate::convert::control_elem(other), false),
                 };
                 per_pixel |= px;

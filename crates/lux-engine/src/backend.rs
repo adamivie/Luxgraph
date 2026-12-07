@@ -506,6 +506,10 @@ impl Core {
         base.compiling = self.compiling;
         base.render_hz = self.engine.render_hz();
         base.epoch = self.engine.acked_epoch();
+        base.backend = Some(render_backend_info(
+            self.engine.backend(),
+            self.engine.show().as_deref(),
+        ));
         base
     }
 
@@ -843,6 +847,39 @@ const fn slot_len(kind: ParamValueKind) -> u8 {
         ParamValueKind::Vec3 => 3,
         ParamValueKind::Vec2 => 2,
         _ => 1,
+    }
+}
+
+/// The `engine.status` backend report: the installed epoch's backend, the adapter when it is
+/// the GPU, or why it is the CPU (no or lost adapter, or this epoch's GPU build warning).
+#[must_use]
+pub fn render_backend_info(
+    state: &crate::gpu_backend::BackendState,
+    show: Option<&CompiledShow>,
+) -> lux_api::proto::RenderBackendInfo {
+    use crate::gpu_backend::BackendState;
+    use lux_api::proto::{RenderBackendInfo, RenderBackendKind};
+    match (state, show.map(|s| s.backend)) {
+        (BackendState::Gpu(ctx), Some(lux_graph::caps::BackendKind::Gpu)) => RenderBackendInfo {
+            kind: RenderBackendKind::Gpu,
+            adapter: Some(ctx.describe()),
+            reason: None,
+        },
+        (BackendState::Cpu { reason }, _) => RenderBackendInfo {
+            kind: RenderBackendKind::Cpu,
+            adapter: None,
+            reason: Some(reason.clone()),
+        },
+        (BackendState::Gpu(ctx), _) => RenderBackendInfo {
+            kind: RenderBackendKind::Cpu,
+            adapter: Some(ctx.describe()),
+            reason: show.and_then(|s| {
+                s.diagnostics
+                    .iter()
+                    .find(|d| d.code == crate::gpu_show::codes::GPU_BUILD)
+                    .map(|d| d.message.to_string())
+            }),
+        },
     }
 }
 

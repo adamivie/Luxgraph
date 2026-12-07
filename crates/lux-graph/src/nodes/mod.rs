@@ -7,12 +7,15 @@
 
 use crate::registry::NodeRegistry;
 
-pub(crate) mod common;
 pub mod color;
+pub(crate) mod common;
 pub mod comp;
+pub mod compose;
+pub mod conv;
 pub mod ctl;
 pub mod fx;
 pub mod generators;
+pub mod math;
 pub mod structure;
 pub mod topo;
 
@@ -24,5 +27,8 @@ pub fn register_builtin(registry: &mut NodeRegistry) {
     fx::register(registry);
     color::register(registry);
     comp::register(registry);
+    compose::register(registry);
     ctl::register(registry);
+    math::register(registry);
+    conv::register(registry);
 }

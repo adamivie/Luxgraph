@@ -631,7 +631,7 @@ impl MixerGpu {
         }
         let frames = frames.0;
         let built = capture(device, || {
-            Self::build(device, &program, pixels, &sources, &frames)
+            Self::build(device, &program, &sources, &frames)
         })?;
         let n_frames = frames.len();
         let strips = program.strips.len();
@@ -735,7 +735,6 @@ impl MixerGpu {
     fn build(
         device: &wgpu::Device,
         program: &MixerProgram,
-        pixels: u32,
         sources: &[Option<SourcePlanes>],
         frames: &[GpuFrame],
     ) -> Built {

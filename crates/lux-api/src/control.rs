@@ -442,6 +442,8 @@ pub struct ReadbackSnapshot {
     pub arr_mask: Arc<[u64]>,
     /// Transport.
     pub transport: TransportView,
+    /// Strip and master meters of the readback frame (05-11), when the engine meters.
+    pub meters: Option<Arc<crate::proto::MetersMsg>>,
 }
 
 /// What the server needs from the engine. Implemented by `lux-engine::service`.

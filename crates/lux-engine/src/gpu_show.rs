@@ -11,11 +11,18 @@
 //! | Programs with CPU nodes, built-in blends, feedback or textures | CPU ([`GraphRuntime::eval`]), output uploaded into the instance's exported frame |
 //! | Mixer control (solo, launches, fade) | CPU ([`MixerRt::update`]) |
 //! | Mixer pixels and the master epilogue (no limiter, 09 D7) | GPU ([`MixerGpu`]) |
+//! | Insert effects (05-6) | GPU: the effect instance's kernels, recorded by the mixer at its chain position, reading the strip frame through `InputFrame` |
+//! | Strip and master meters (05-11) | GPU reduction, downloaded through a second [`ReadbackRing`] |
 //! | Colour pass and output encode | CPU, from the downloaded master frame |
 //!
-//! A show whose mixer uses insert chains compiles for the CPU (the GPU mixer passes inserts
-//! through, deviation V17); every fallback is reported as a [`codes::GPU_FALLBACK`] info
-//! diagnostic, never silently.
+//! An insert effect whose graph needs the CPU (CPU nodes, feedback, textures) cannot read the
+//! GPU strip frame, so such a show compiles for the CPU as a whole (a [`codes::GPU_BUILD`]
+//! warning names the insert). Every other fallback is per instance and reported as a
+//! [`codes::GPU_FALLBACK`] info diagnostic, never silently.
+//!
+//! The controls of a running insert instance are evaluated even when its strip frame turns
+//! out empty on the GPU (the CPU mixer skips the chain then); this affects only stateful
+//! control nodes of effect graphs on silent strips.
 //!
 //! # Latency and determinism
 //!
@@ -47,10 +54,9 @@ use lux_graph::plan::{KernelArg, KernelOut, PlanInput, RenderPlan};
 use lux_graph::program::{Step, ValueRef};
 use lux_graph::state::StateKey;
 use lux_graph::wgsl::{EmitCx, abi::IoBinding, emit_program};
-use lux_graph::{FrameCtx, FrameRef, GraphProgram};
-use lux_mixer::gpu::{MixerGpu, SourcePlanes};
-use lux_mixer::program::MixOp;
-use lux_mixer::{MixCx, MixerRt};
+use lux_graph::{FrameCtx, FrameRef, GraphOwner, GraphProgram};
+use lux_mixer::gpu::{InsertRecorder, MixerFrames, MixerGpu, SourcePlanes};
+use lux_mixer::{MeterBlock, MixCx, MixerRt};
 use lux_render::blend::Frame;
 use lux_render::gpu::arena::merge_requirements;
 use lux_render::gpu::executor::{
@@ -227,6 +233,13 @@ pub struct GpuShow {
     have_master: bool,
     latency: Latency,
     needed: Box<[bool]>,
+    /// Instance `i` is an insert effect (recorded by the mixer, never on its own).
+    is_insert: Box<[bool]>,
+    /// Meter downloads (`None` when the program has no meters).
+    meter_ring: Option<ReadbackRing>,
+    meter_scratch: Box<[u8]>,
+    meters: MeterBlock,
+    have_meters: bool,
     stats: GpuTickStats,
     /// Kept alive with the bind groups that reference them.
     _columns: PixelColumns,
@@ -306,6 +319,13 @@ impl GpuShow {
         self.latency = latency;
     }
 
+    /// The newest downloaded strip and master meters (05-11), `None` before the first meter
+    /// download of this epoch. They lag the master frame like the download does.
+    #[must_use]
+    pub fn meters(&self) -> Option<&MeterBlock> {
+        self.have_meters.then_some(&self.meters)
+    }
+
     /// The CPU copy of the newest downloaded master frame (transparent black before the
     /// first download of the first GPU epoch).
     #[must_use]
@@ -352,9 +372,16 @@ impl GpuShow {
             pool,
         } = t;
 
-        // Mixer control step: which instances play this tick.
+        // Mixer control step: which instances play this tick, and the mixer uniforms.
         mixer.update(mix, slots);
+        let queue = &self.ctx.queue;
+        self.mixer.prepare(queue, mixer, slots);
         self.needed.fill(false);
+        for i in self.mixer.running_inserts() {
+            if let Some(n) = self.needed.get_mut(i as usize) {
+                *n = true;
+            }
+        }
         {
             let masks = mixer.masks();
             for s in 0..mixer.program().strips.len() {
@@ -376,7 +403,6 @@ impl GpuShow {
             frame_idx: fx.time.frame as u32,
             ..FrameUniform::default()
         };
-        let queue = &self.ctx.queue;
         for (i, inst) in self.instances.iter_mut().enumerate() {
             if !self.needed.get(i).copied().unwrap_or(false) {
                 continue;
@@ -405,11 +431,13 @@ impl GpuShow {
                 }
             }
         }
-        self.mixer.prepare(queue, mixer, slots);
 
-        // One encoder: graphs, mixer + epilogue, master download (D7).
+        // One encoder: graphs, mixer (with its inserts) + epilogue, downloads (D7).
         let mut enc = FrameEncoder::new(&self.ctx.device);
         for (i, inst) in self.instances.iter_mut().enumerate() {
+            if self.is_insert.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             let needed = self.needed.get(i).copied().unwrap_or(false);
             match inst {
                 GpuInstance::Kernels(g) if needed => g.record(&mut enc),
@@ -422,9 +450,18 @@ impl GpuShow {
                 }
             }
         }
-        self.mixer.record(&mut enc);
+        self.mixer.record_with(
+            &mut enc,
+            &mut InsertKernels {
+                instances: &mut self.instances,
+                needed: &self.needed,
+            },
+        );
         if let Some(out) = self.mixer.output() {
             self.ring.issue_frame(&mut enc.encoder, out, self.epoch);
+        }
+        if let (Some(ring), Some(buf)) = (self.meter_ring.as_mut(), self.mixer.meter_buffer()) {
+            ring.issue(&mut enc.encoder, buf, self.epoch);
         }
         enc.submit(queue);
         self.stats.submitted += 1;
@@ -463,7 +500,46 @@ impl GpuShow {
         } else {
             self.stats.held += 1;
         }
+        if let Some(ring) = self.meter_ring.as_mut()
+            && ring.try_consume(self.epoch, &mut self.meter_scratch)
+        {
+            self.mixer
+                .decode_meters(&self.meter_scratch, &mut self.meters);
+            self.have_meters = true;
+        }
         self.master.view()
+    }
+}
+
+/// Records insert effect instances for the mixer (their kernels write the instance's
+/// exported frame, which the mixer's dry/wet pass reads).
+struct InsertKernels<'a> {
+    instances: &'a mut [GpuInstance],
+    needed: &'a [bool],
+}
+
+impl InsertRecorder for InsertKernels<'_> {
+    fn record_insert(&mut self, instance: u32, enc: &mut FrameEncoder<'_>) -> bool {
+        let i = instance as usize;
+        if !self.needed.get(i).copied().unwrap_or(false) {
+            return false;
+        }
+        match self.instances.get_mut(i) {
+            Some(GpuInstance::Kernels(g)) => {
+                g.record(enc);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Short description of an instance owner for diagnostics.
+fn owner_label(owner: &GraphOwner) -> String {
+    match owner {
+        GraphOwner::Clip { track, .. } => format!("track {track}"),
+        GraphOwner::Insert { insert } => format!("insert {insert}"),
+        other => format!("{other:?}"),
     }
 }
 
@@ -489,8 +565,9 @@ fn stage_instance(g: &mut GpuGraphRuntime, rt: &GraphRuntime) {
     }
 }
 
-/// Why a program cannot run its pixel work on the GPU (`None`: it can).
-fn gpu_ineligible(program: &GraphProgram) -> Option<String> {
+/// Why a program cannot run its pixel work on the GPU (`None`: it can). `effect_inputs`:
+/// the instance is an insert whose `InputFrame` steps are bound to the strip frame.
+fn gpu_ineligible(program: &GraphProgram, effect_inputs: bool) -> Option<String> {
     if program.output.is_none() {
         return Some("the graph has no output".to_owned());
     }
@@ -506,6 +583,8 @@ fn gpu_ineligible(program: &GraphProgram) -> Option<String> {
             | Step::Rasterize { .. }
             | Step::Clear { .. }
             | Step::Sanitize { .. } => continue,
+            Step::InputFrame { .. } if effect_inputs => continue,
+            Step::InputFrame { .. } => "an effect input outside an insert chain".to_owned(),
             Step::Cpu { node, .. } => format!("CPU node #{node}"),
             Step::Builtin { node, .. } => format!("built-in node #{node} (blend)"),
             Step::FeedbackRead { .. } | Step::FeedbackWrite { .. } => "feedback".to_owned(),
@@ -745,16 +824,17 @@ pub fn build(
     if pixels == 0 {
         return Err(GpuShowError::NoPixels);
     }
-    if show
-        .mixer
-        .ops
-        .iter()
-        .any(|op| matches!(op, MixOp::Inserts { .. }))
-    {
-        return Err(GpuShowError::Mixer(
-            "insert chains run on the CPU mixer in M1d (deviation V17)".to_owned(),
-        ));
-    }
+    // The mixer's intermediate frames exist before the instances: insert effects read
+    // their strip frame through `InputFrame`.
+    let frames = MixerFrames::new(&cx.ctx.device, &show.mixer, pixels);
+    let insert_io: Vec<Option<_>> = (0..show.instances.len())
+        .map(|i| {
+            u32::try_from(i)
+                .ok()
+                .and_then(|i| show.mixer.insert_io(i))
+                .and_then(|slot| frames.get(slot))
+        })
+        .collect();
     let gpu_caps = cx.ctx.caps;
     let system = cx.ctx.system_kernels()?;
     let columns = pixel_columns(cx.ctx, &show.stage.rt.table);
@@ -762,12 +842,13 @@ pub fn build(
 
     // Kernels per instance (CPU fallback per instance with a reason).
     let mut per: Vec<Option<InstanceKernels>> = Vec::with_capacity(show.instances.len());
-    for inst in show.instances.iter() {
+    for (i, inst) in show.instances.iter().enumerate() {
         let Some(program) = show.graphs.get(inst.program as usize) else {
             per.push(None);
             continue;
         };
-        let reason = match gpu_ineligible(program) {
+        let is_insert = insert_io.get(i).is_some_and(Option::is_some);
+        let reason = match gpu_ineligible(program, is_insert) {
             Some(r) => Some(r),
             None => match instance_kernels(cx, &gpu_caps, program, pixels) {
                 Ok(k) => {
@@ -778,13 +859,23 @@ pub fn build(
             },
         };
         if let Some(reason) = reason {
+            if is_insert {
+                // The strip frame lives on the GPU; a CPU effect cannot read it.
+                cx.states.retain_used();
+                return Err(GpuShowError::Mixer(format!(
+                    "insert effect graph {} ({}) needs the CPU: {reason}",
+                    program.graph,
+                    owner_label(&inst.owner)
+                )));
+            }
             per.push(None);
             diags.push(
                 Diagnostic::info(
                     codes::GPU_FALLBACK,
                     format!(
-                        "graph {} (track {}) runs on the CPU: {reason}",
-                        program.graph, inst.track
+                        "graph {} ({}) runs on the CPU: {reason}",
+                        program.graph,
+                        owner_label(&inst.owner)
                     ),
                 )
                 .with_target(format!("/graphs/{}", program.graph))
@@ -810,6 +901,8 @@ pub fn build(
             .as_ref()
             .map_or((0, 0), |p| (p.params.defaults.len(), p.control_regs));
         masks.extend(k.buffers.iter().cloned());
+        let input: Vec<&lux_render::gpu::GpuFrame> =
+            insert_io.get(i).copied().flatten().into_iter().collect();
         let rt = GpuGraphRuntime::build(
             cx.ctx,
             GpuGraphDesc {
@@ -822,7 +915,7 @@ pub fn build(
                 columns: &columns,
                 arena: &arena,
                 swap_pairs: &[],
-                inputs: &[],
+                inputs: &input,
                 buffers: k.buffers,
                 passes: Vec::new(),
                 carried: k.carried,
@@ -844,7 +937,18 @@ pub fn build(
         .iter()
         .map(|f| Some(SourcePlanes::from(f)))
         .collect();
-    let mixer = MixerGpu::new(&cx.ctx.device, Arc::clone(&show.mixer), pixels, sources)?;
+    let is_insert: Box<[bool]> = insert_io.iter().map(Option::is_some).collect();
+    drop(insert_io);
+    let mixer = MixerGpu::with_frames(
+        &cx.ctx.device,
+        Arc::clone(&show.mixer),
+        pixels,
+        sources,
+        frames,
+    )?;
+    let meter_bytes = mixer.meter_bytes();
+    let meter_ring = (meter_bytes > 0).then(|| ReadbackRing::new(&cx.ctx.device, meter_bytes));
+    let meters = MeterBlock::new(show.mixer.strips.len());
     let bytes = u64::from(pixels) * lux_graph::wgsl::abi::FRAME_BYTES_PER_PIXEL;
     let ring = ReadbackRing::new(&cx.ctx.device, bytes);
     let n = instances.len();
@@ -862,6 +966,11 @@ pub fn build(
             have_master: false,
             latency: cx.latency,
             needed: vec![false; n].into_boxed_slice(),
+            is_insert,
+            meter_ring,
+            meter_scratch: vec![0u8; usize::try_from(meter_bytes).unwrap_or(0)].into_boxed_slice(),
+            meters,
+            have_meters: false,
             stats: GpuTickStats::default(),
             _columns: columns,
             _masks: masks.into_boxed_slice(),

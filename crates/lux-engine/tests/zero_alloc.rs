@@ -62,7 +62,8 @@ fn steady_state(project: &Path) -> u64 {
     let opacities: Vec<SlotId> = show
         .instances
         .iter()
-        .map(|i| slot(&show, &format!("/tracks/{}/mixer/opacity", i.track)))
+        .filter_map(|i| i.track)
+        .map(|t| slot(&show, &format!("/tracks/{t}/mixer/opacity")))
         .collect();
 
     let clock = Arc::new(VirtualClock::auto_advancing(MonoNs(1_000_000_000)));

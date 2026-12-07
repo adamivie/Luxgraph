@@ -32,7 +32,7 @@ use lux_core::rt::{
 };
 use lux_core::time::{DeltaNs, Epoch, FrameIndex, MonoNs};
 use lux_core::{Clock, rt_log};
-use lux_graph::{FrameCtx, FrameRef};
+use lux_graph::{FrameCtx, FrameMut, FrameRef};
 use lux_mixer::{MixCx, MixerRt, TrackSource, TransportCx};
 use lux_output::{EncodedBuffers, FrameBusWriter, install_black, run_color_pass};
 use lux_render::{GraphRuntime, StateStore};
@@ -164,6 +164,21 @@ impl TrackSource for Tracks<'_, '_> {
     fn eval(&mut self, instance: u32) -> Option<FrameRef<'_>> {
         let rt = self.runtimes.get_mut(instance as usize)?;
         rt.eval(self.fx, self.store, self.pool)
+    }
+
+    /// Insert effects (05-6): the Effect graph reads the strip frame through its `in` input
+    /// and its output replaces `out` (bounded copy into the mixer's preallocated scratch).
+    fn eval_insert(&mut self, instance: u32, input: FrameRef<'_>, out: &mut FrameMut<'_>) -> bool {
+        let Some(rt) = self.runtimes.get_mut(instance as usize) else {
+            return false;
+        };
+        match rt.eval_with_inputs(self.fx, self.store, self.pool, &[input]) {
+            Some(f) if f.len() == out.len() => {
+                lux_render::blend::copy(out, f);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -478,8 +493,14 @@ impl Renderer {
             .unwrap_or(u16::MAX);
         self.io.frame_bus.publish();
         if let Some(rb) = self.io.readback.as_mut() {
-            rb.input_buffer_mut()
-                .fill(show.epoch, frame, frame_time, slots.as_slice(), snap);
+            let buf = rb.input_buffer_mut();
+            buf.fill(show.epoch, frame, frame_time, slots.as_slice(), snap);
+            // Meters of the backend that rendered (05-11): the GPU's newest download, or the
+            // CPU mixer's reduction.
+            buf.fill_meters(match gpu.as_ref() {
+                Some(g) => g.meters(),
+                None => Some(mixer.meters()),
+            });
             rb.publish();
         }
         if self

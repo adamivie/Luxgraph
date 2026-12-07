@@ -105,6 +105,11 @@ macro_rules! for_each_type {
         $m!(crate::proto::DimParams);
         $m!(crate::proto::TransportSnap);
         $m!(crate::proto::LiveStateMsg);
+        $m!(crate::proto::MeterLevels);
+        $m!(crate::proto::StripMeterMsg);
+        $m!(crate::proto::MetersMsg);
+        $m!(crate::proto::RenderBackendKind);
+        $m!(crate::proto::RenderBackendInfo);
         $m!(crate::proto::SlotInfo);
         $m!(crate::proto::CtlSlotsMsg);
         $m!(crate::proto::StageLayout);

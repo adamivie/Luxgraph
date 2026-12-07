@@ -28,15 +28,16 @@ use crate::gpu_show::GpuShow;
 use crate::preview_bus::PreviewInput;
 use crate::readback::ReadbackInput;
 
-/// A live graph instance of the show (M0: one fixed clip per content track).
+/// A live graph instance of the show: a clip of a track (clip slots or the M0 fixed clip) or
+/// an insert effect (05-6, 05-14).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgramInstance {
-    /// Owner (`Clip { track, clip, voice: 0 }` in M0).
+    /// Owner (`Clip { track, clip, voice: 0 }` or `Insert { insert }`).
     pub owner: GraphOwner,
     /// `hash(owner)`.
     pub id: GraphInstanceId,
-    /// Track the instance plays on.
-    pub track: TrackId,
+    /// Track the instance plays on (`None`: bus and master inserts).
+    pub track: Option<TrackId>,
     /// Index into `CompiledShow.graphs`.
     pub program: u32,
     /// First index of this instance's state in the `StateStore`.

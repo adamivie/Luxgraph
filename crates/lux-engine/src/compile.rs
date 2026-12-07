@@ -7,13 +7,13 @@
 //! panic inside a subsystem compiler, which is caught (`catch_unwind` around the compile job,
 //! 01 §19.4) and reported as [`CompileError::Panicked`]; the previous show keeps playing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lux_core::Diagnostic;
-use lux_core::id::{GraphId, NodeId, TrackId};
+use lux_core::id::{ClipId, GraphId, InsertId, NodeId, TrackId};
 use lux_core::time::Epoch;
 use lux_graph::caps::BackendKind;
 use lux_graph::compile::{CompileCx, CompiledInstance, GraphCompiler};
@@ -21,7 +21,9 @@ use lux_graph::fusion::FusionMode;
 use lux_graph::state::{StateInit, StateKey, plan_states};
 use lux_graph::{GraphOwner, GraphProgram, NodeRegistry, StateObj};
 use lux_ic::IcDb;
-use lux_mixer::{MixerRt, compile_mixer};
+use lux_mixer::{
+    DefaultScopes, InstanceLookup, MixerCompileCx, MixerRt, StageScopesProvider, compile_mixer_with,
+};
 use lux_model::{Document, ParamPath, ParamTableBuilder};
 use lux_output::{EncodedBuffers, OutputPlanner, PlanCx, PlannerStats, resolve_layout};
 use lux_render::GraphRuntime;
@@ -38,8 +40,8 @@ use crate::workers::{JobHandle, WorkerPool};
 
 /// Diagnostic codes raised by the engine's compile orchestration (01 §21 namespace).
 pub mod codes {
-    /// A track's fixed clip references a graph that is not in the project; the track renders
-    /// black.
+    /// A clip references a graph that is not in the project (the clip renders black), or an
+    /// insert does (the insert passes its input through).
     pub const GRAPH_MISSING: &str = "E01-GRAPH-MISSING";
     /// A subsystem compiler panicked while compiling one graph; the track renders black.
     pub const GRAPH_COMPILE_PANIC: &str = "E01-GRAPH-PANIC";
@@ -103,6 +105,8 @@ pub struct ShowCompiler {
     encoded_capacity: Option<(usize, usize)>,
     /// GPU backend (`None`: every epoch renders on the CPU).
     gpu: Option<GpuCompile>,
+    /// Track scope resolution (05-9; [`DefaultScopes`] unless replaced by the stage, M1e).
+    scopes: Arc<dyn StageScopesProvider>,
 }
 
 /// Compile-side state of the GPU backend (01 §8.4): device, pipeline cache and the carried
@@ -136,7 +140,14 @@ impl ShowCompiler {
             epoch_floor: Epoch::BOOT,
             encoded_capacity: None,
             gpu: None,
+            scopes: Arc::new(DefaultScopes),
         }
+    }
+
+    /// Replaces the track-scope resolver of subsequent compiles (05-9: stage canvases plug in
+    /// here; [`DefaultScopes`] resolves stage selections with a spatial feather).
+    pub fn set_scopes(&mut self, scopes: Arc<dyn StageScopesProvider>) {
+        self.scopes = scopes;
     }
 
     /// Selects the backend of subsequent compiles: `Some(device)` renders on the GPU (with
@@ -355,55 +366,54 @@ impl ShowCompiler {
         diagnostics.extend(stage.diagnostics.iter().cloned());
         let pixels = stage.table().len as usize;
 
-        // Graph instances (02): one per content track with a fixed clip, in mixer order.
+        // Graph instances (02): every playable clip of every track (clip slots, or the M0 fixed
+        // clip), then every insert effect (tracks, buses, master), in mixer order (05-6, 05-14).
         let mut params = ParamTableBuilder::new();
         let mut programs: Vec<Arc<GraphProgram>> = Vec::new();
         let mut instances: Vec<ProgramInstance> = Vec::new();
         let mut impls_per_instance = Vec::new();
-        let mut instance_of: HashMap<TrackId, u32> = HashMap::new();
+        let mut lookup = Instances::default();
         let mut state_entries: Vec<(StateKey, StateInit)> = Vec::new();
-        // Phase 1 (02 §6.16): resolve every content track to a cache hit or a worker job.
+        // Phase 1 (02 §6.16): resolve every instance to a cache hit or a worker job.
         let topology = stage_topology(&doc.stage);
         let registry_gen = self.registry.len() as u64;
         let doc_stage = Arc::new(doc.stage.clone());
         let mut jobs: Vec<TrackJob> = Vec::new();
-        for track in tracks_in_order(doc) {
-            let Some(fixed) = track.fixed_clip.as_ref() else {
-                continue;
-            };
-            let target = format!("/tracks/{}", track.id);
-            let Some(graph) = doc.graphs.get(&fixed.graph) else {
+        for want in instance_wants(doc) {
+            let InstanceWant {
+                owner,
+                graph: graph_id,
+                prefix,
+                target,
+                track,
+                what,
+            } = want;
+            let Some(graph) = doc.graphs.get(&graph_id) else {
+                let effect = match owner {
+                    GraphOwner::Insert { .. } => "passes its input through",
+                    _ => "renders black",
+                };
                 diagnostics.push(
                     Diagnostic::error(
                         codes::GRAPH_MISSING,
-                        format!(
-                            "track {:?}: graph {} does not exist; the track renders black",
-                            track.name.as_str(),
-                            fixed.graph
-                        ),
+                        format!("{what}: graph {graph_id} does not exist; the {effect}"),
                     )
                     .with_target(target)
                     .with_epoch(epoch),
                 );
                 continue;
             };
-            let owner = GraphOwner::Clip {
-                track: track.id,
-                clip: fixed.clip,
-                voice: 0,
+            let prefix = match ParamPath::new(&prefix) {
+                Ok(p) => p,
+                Err(e) => {
+                    diagnostics.push(
+                        Diagnostic::error(codes::PARAM_PREFIX, e.to_string())
+                            .with_target(target)
+                            .with_epoch(epoch),
+                    );
+                    continue;
+                }
             };
-            let prefix =
-                match ParamPath::new(&format!("/tracks/{}/clips/{}/graph", track.id, fixed.clip)) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        diagnostics.push(
-                            Diagnostic::error(codes::PARAM_PREFIX, e.to_string())
-                                .with_target(target)
-                                .with_epoch(epoch),
-                        );
-                        continue;
-                    }
-                };
             // Subgraphs are expanded against the document's graph library (02 §9).
             let graph = match lux_graph::subgraph::expand_subgraphs(graph, &|name: &str| {
                 name.parse::<GraphId>()
@@ -420,11 +430,11 @@ impl ShowCompiler {
             let taps: Vec<(NodeId, String)> = self
                 .taps
                 .iter()
-                .filter(|(g, _, _)| *g == fixed.graph)
+                .filter(|(g, _, _)| *g == graph_id)
                 .map(|(_, n, p)| (*n, p.clone()))
                 .collect();
             let key = GraphCacheKey {
-                graph: fixed.graph,
+                graph: graph_id,
                 instance: owner.instance_id(),
                 structure: GraphCache::structure_hash(&graph, &self.registry),
                 registry: registry_gen,
@@ -462,8 +472,8 @@ impl ShowCompiler {
                 }
             };
             jobs.push(TrackJob {
-                track: track.id,
-                graph_id: fixed.graph,
+                track,
+                graph_id,
                 graph,
                 owner,
                 key,
@@ -544,7 +554,7 @@ impl ShowCompiler {
             let index = u32::try_from(instances.len()).unwrap_or(u32::MAX);
             let state_base = u32::try_from(state_entries.len()).unwrap_or(u32::MAX);
             state_entries.extend(program.state_entries());
-            instance_of.insert(job.track, index);
+            lookup.add(job.owner, index);
             instances.push(ProgramInstance {
                 owner: job.owner,
                 id: program.instance,
@@ -565,7 +575,17 @@ impl ShowCompiler {
         }
 
         // Mixer (05).
-        let mixer_out = compile_mixer(&doc.mixer, &mut params, &|t| instance_of.get(&t).copied());
+        let scopes = self.scopes.scopes(&doc.stage, &stage);
+        let mixer_out = compile_mixer_with(
+            &doc.mixer,
+            &mut params,
+            MixerCompileCx {
+                instances: &lookup,
+                scopes: Some(scopes.as_ref()),
+                pixels: Some(pixels),
+            },
+        );
+        drop(scopes);
         diagnostics.extend(
             mixer_out
                 .diagnostics
@@ -710,7 +730,7 @@ enum Work {
 }
 
 struct TrackJob {
-    track: TrackId,
+    track: Option<TrackId>,
     graph_id: GraphId,
     /// The (subgraph-expanded) graph, for relinking live params with current values.
     graph: lux_model::doc::graph::Graph,
@@ -747,8 +767,117 @@ fn compatible(fresh: Option<&StateObj>, revived: &StateObj) -> bool {
 
 /// Content tracks in mixer layer order (`track_order`), then any tracks missing from it in id
 /// order (the mixer diagnoses order problems itself).
+/// Graph instances by owner, for the mixer compile.
+#[derive(Debug, Default)]
+struct Instances {
+    clips: HashMap<(TrackId, ClipId), u32>,
+    inserts: HashMap<InsertId, u32>,
+}
+
+impl Instances {
+    fn add(&mut self, owner: GraphOwner, index: u32) {
+        match owner {
+            GraphOwner::Clip { track, clip, .. } => {
+                self.clips.insert((track, clip), index);
+            }
+            GraphOwner::Insert { insert } => {
+                self.inserts.insert(insert, index);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl InstanceLookup for Instances {
+    fn clip(&self, track: TrackId, clip: ClipId) -> Option<u32> {
+        self.clips.get(&(track, clip)).copied()
+    }
+
+    fn insert(&self, insert: InsertId) -> Option<u32> {
+        self.inserts.get(&insert).copied()
+    }
+}
+
+/// One graph instance the show needs.
+struct InstanceWant {
+    owner: GraphOwner,
+    graph: GraphId,
+    /// Param prefix of the instance's live graph params.
+    prefix: String,
+    /// Diagnostic target.
+    target: String,
+    /// Track the instance plays on (`None`: bus and master inserts).
+    track: Option<TrackId>,
+    /// Human-readable owner, for diagnostics.
+    what: String,
+}
+
+/// Every graph instance of `doc` in mixer order: per track its playable clips (slot order)
+/// then its inserts; then bus inserts (bus order) and master inserts. An owner listed twice
+/// (a clip id in two slots, an insert id in two chains) gets one instance.
+fn instance_wants(doc: &Document) -> Vec<InstanceWant> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |w: InstanceWant| {
+        if seen.insert(w.owner) {
+            out.push(w);
+        }
+    };
+    for track in tracks_in_order(doc) {
+        let base = format!("/tracks/{}", track.id);
+        for (_, clip, graph) in track.playable() {
+            push(InstanceWant {
+                owner: GraphOwner::Clip {
+                    track: track.id,
+                    clip,
+                    voice: 0,
+                },
+                graph,
+                prefix: format!("{base}/clips/{clip}/graph"),
+                target: base.clone(),
+                track: Some(track.id),
+                what: format!("track {:?}", track.name.as_str()),
+            });
+        }
+        insert_wants(&base, &track.inserts, Some(track.id)).for_each(&mut push);
+    }
+    let mut buses: Vec<_> = doc
+        .mixer
+        .master
+        .bus_order
+        .iter()
+        .filter_map(|id| doc.mixer.buses.get(id))
+        .collect();
+    for (id, bus) in &doc.mixer.buses {
+        if !doc.mixer.master.bus_order.contains(id) {
+            buses.push(bus);
+        }
+    }
+    for bus in buses {
+        insert_wants(&format!("/buses/{}", bus.id), &bus.inserts, None).for_each(&mut push);
+    }
+    insert_wants("/master", &doc.mixer.master.inserts, None).for_each(&mut push);
+    out
+}
+
+/// The instances of one insert chain under `base` (`/tracks/{t}`, `/buses/{b}`, `/master`).
+fn insert_wants<'a>(
+    base: &'a str,
+    chain: impl IntoIterator<Item = &'a lux_mixer::model::Insert> + 'a,
+    track: Option<TrackId>,
+) -> impl Iterator<Item = InstanceWant> + 'a {
+    chain.into_iter().map(move |ins| InstanceWant {
+        owner: GraphOwner::Insert { insert: ins.id },
+        graph: ins.graph,
+        prefix: format!("{base}/inserts/{}/graph", ins.id),
+        target: format!("{base}/inserts/{}", ins.id),
+        track,
+        what: format!("insert {:?}", ins.name.as_str()),
+    })
+}
+
 fn tracks_in_order(doc: &Document) -> Vec<&lux_mixer::model::Track> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(doc.mixer.tracks.len());
     for id in &doc.mixer.track_order {
         if let Some(t) = doc.mixer.tracks.get(id)

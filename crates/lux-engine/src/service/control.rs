@@ -360,6 +360,7 @@ impl ControlService {
             render_stalled: o.render_stalled_since.is_some(),
             compiling: false,
             render_hz: 0.0,
+            backend: None,
         })
     }
 

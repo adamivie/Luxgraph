@@ -264,6 +264,33 @@ pub struct EngineStatus {
     pub compiling: bool,
     /// Render rate, Hz.
     pub render_hz: f32,
+    /// Backend the current epoch renders on (absent from engines that do not report it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<RenderBackendInfo>,
+}
+
+/// Render backend kind (01 §8.4).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderBackendKind {
+    /// Pixel work on the CPU.
+    Cpu,
+    /// Pixel work on the GPU (with per-instance CPU fallbacks listed in the diagnostics).
+    Gpu,
+}
+
+/// The active render backend, in `engine.status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct RenderBackendInfo {
+    /// Backend of the installed epoch.
+    pub kind: RenderBackendKind,
+    /// GPU adapter name (GPU only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    /// Why the epoch renders on the CPU although a GPU was requested (lost device, build
+    /// failure), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `GET /api/v1/health` (01 §11).
@@ -339,6 +366,9 @@ pub enum Topic {
     /// `presence` (latest-wins).
     #[serde(rename = "presence")]
     Presence,
+    /// `meters` (latest-wins, ≤ 30/s): strip and master meters (05-11).
+    #[serde(rename = "meters")]
+    Meters,
 }
 
 /// Delivery class of a topic (01 §10.7).
@@ -354,7 +384,7 @@ pub enum Delivery {
 
 impl Topic {
     /// Every topic.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::DocPatch,
         Self::DocReset,
         Self::HistoryChanged,
@@ -370,6 +400,7 @@ impl Topic {
         Self::ProjectSaved,
         Self::Devices,
         Self::Presence,
+        Self::Meters,
     ];
 
     /// Delivery class.
@@ -380,7 +411,8 @@ impl Topic {
             | Self::EngineStatus
             | Self::Health
             | Self::Telemetry
-            | Self::Presence => Delivery::LatestWins,
+            | Self::Presence
+            | Self::Meters => Delivery::LatestWins,
             Self::Log => Delivery::Lossy,
             _ => Delivery::Reliable,
         }
@@ -405,6 +437,7 @@ impl Topic {
             Self::ProjectSaved => "project.saved",
             Self::Devices => "devices",
             Self::Presence => "presence",
+            Self::Meters => "meters",
         }
     }
 
@@ -885,6 +918,41 @@ pub struct LiveStateMsg {
     pub transport: TransportSnap,
     /// Slots with an active live override.
     pub live_slots: Vec<u32>,
+}
+
+/// One meter reading (05 §6.4): luminance of premultiplied linear colour (W included).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct MeterLevels {
+    /// Mean luminance.
+    pub mean: f32,
+    /// Peak luminance.
+    pub peak: f32,
+    /// Average linear RGB.
+    pub color: [f32; 3],
+}
+
+/// One strip's meter in `meters`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct StripMeterMsg {
+    /// Strip document path: `/tracks/{id}`, `/buses/{id}` or `/master`.
+    pub path: String,
+    /// Post-gain levels (silent or skipped strips meter zero).
+    pub levels: MeterLevels,
+}
+
+/// `meters` notification (latest-wins, ≤ 30/s; 05-11). Computed on the backend that renders
+/// (CPU reduction or GPU reduction + readback).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct MetersMsg {
+    /// Epoch of the readback.
+    #[specta(type = Number)]
+    pub epoch: u64,
+    /// Per strip, in mixer evaluation order.
+    pub strips: Vec<StripMeterMsg>,
+    /// Master before the epilogue.
+    pub master_pre: MeterLevels,
+    /// Master after the epilogue (what the outputs receive; no limiter).
+    pub master_post: MeterLevels,
 }
 
 // ---------------------------------------------------------------------------------------------

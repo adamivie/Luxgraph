@@ -227,9 +227,9 @@ fn live_values_match_on_cpu_and_gpu() {
             epoch: show.epoch,
         })
         .unwrap();
-        for inst in show.instances.iter() {
+        for track in show.instances.iter().filter_map(|i| i.track) {
             off.send(ControlEvent::SetSlot {
-                slot: slot(&format!("/tracks/{}/mixer/opacity", inst.track)),
+                slot: slot(&format!("/tracks/{track}/mixer/opacity")),
                 value: [1.0 - 0.5 * v, 0.0, 0.0, 0.0],
                 smoothing_ms: 0.0,
                 source: SourceTag::Ui,
