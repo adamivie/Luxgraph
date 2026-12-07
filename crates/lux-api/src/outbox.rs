@@ -435,7 +435,10 @@ mod tests {
             reliable_count: 3,
         });
         for _ in 0..3 {
-            assert_eq!(o.push_reliable("p".into(), || "reset".into()), Pushed::Queued);
+            assert_eq!(
+                o.push_reliable("p".into(), || "reset".into()),
+                Pushed::Queued
+            );
         }
         assert_eq!(
             o.push_reliable("p".into(), || "reset".into()),

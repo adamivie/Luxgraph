@@ -18,9 +18,9 @@ use std::time::Duration;
 use lux_color::LinearPlanes;
 use lux_core::clock::{Clock, VirtualClock};
 use lux_core::id::{ControllerId, Id, PropId};
+use lux_core::rt::StallPolicyRt;
 use lux_core::rt::overrides::{FrameFlags, OutputOverrides};
 use lux_core::rt::slot::SlotState;
-use lux_core::rt::StallPolicyRt;
 use lux_core::time::{Epoch, FrameIndex, MonoNs};
 use lux_ic::IcDb;
 use lux_model::ParamTableBuilder;
@@ -270,14 +270,20 @@ fn fade_to_black_holds_then_fades_then_recovers() {
         fade.windows(2).all(|w| w[1] <= w[0]),
         "monotone fade: {fade:?}"
     );
-    assert!(fade.iter().any(|&b| b > 50 && b < 205), "mid-fade levels: {fade:?}");
+    assert!(
+        fade.iter().any(|&b| b > 50 && b < 205),
+        "mid-fade levels: {fade:?}"
+    );
     let black = r.run_until(t0.add_ns(800 * MS));
     assert!(black.iter().all(|&b| b == 0), "faded out: {black:?}");
     assert_eq!(r.overrides.stall_dim(), 0.0);
     // Recovery: full level at once.
     r.overrides.set_render_stalled(None);
     let back = r.run_until(t0.add_ns(900 * MS));
-    assert!(!back.is_empty() && back.iter().all(|&b| b == 255), "{back:?}");
+    assert!(
+        !back.is_empty() && back.iter().all(|&b| b == 255),
+        "{back:?}"
+    );
     assert_eq!(r.overrides.stall_dim(), 1.0);
 }
 

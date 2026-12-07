@@ -57,9 +57,7 @@ impl Curve {
         }
         match self {
             Self::Log if min > 0.0 && max > 0.0 => min * (max / min).powf(n),
-            Self::Exp { k } if k.abs() >= EPS => {
-                min + (max - min) * (k * n).exp_m1() / k.exp_m1()
-            }
+            Self::Exp { k } if k.abs() >= EPS => min + (max - min) * (k * n).exp_m1() / k.exp_m1(),
             Self::Steps { n: s } if s >= 2 => {
                 let s = f64::from(s - 1);
                 min + (n * s).round() / s * (max - min)

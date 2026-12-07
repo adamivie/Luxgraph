@@ -152,7 +152,10 @@ pub fn output_op(name: &str, params: &Value) -> Result<(OutputOp, &'static str),
             ));
         }
         "unblackout" => {
-            return Ok((OutputOp::Blackout { on: false }, Permission::OUTPUT_BLACKOUT));
+            return Ok((
+                OutputOp::Blackout { on: false },
+                Permission::OUTPUT_BLACKOUT,
+            ));
         }
         "freeze" => OutputOp::Freeze {
             on: on.unwrap_or(true),
@@ -322,11 +325,23 @@ mod tests {
     fn permissions() {
         assert_eq!(method_permission("sys.ping"), None);
         assert_eq!(method_permission("cmd.apply"), Some(Permission::DOC_EDIT));
-        assert_eq!(method_permission("transport.play"), Some(Permission::LIVE_TRANSPORT));
-        assert_eq!(method_permission("output.blackout"), Some(Permission::OUTPUT_BLACKOUT));
-        assert_eq!(method_permission("output.arm"), Some(Permission::LIVE_OUTPUT));
+        assert_eq!(
+            method_permission("transport.play"),
+            Some(Permission::LIVE_TRANSPORT)
+        );
+        assert_eq!(
+            method_permission("output.blackout"),
+            Some(Permission::OUTPUT_BLACKOUT)
+        );
+        assert_eq!(
+            method_permission("output.arm"),
+            Some(Permission::LIVE_OUTPUT)
+        );
         assert_eq!(method_permission("doc.snapshot"), Some(Permission::READ));
-        assert_eq!(method_permission("project.save_as"), Some(Permission::PROJECT_SAVE));
+        assert_eq!(
+            method_permission("project.save_as"),
+            Some(Permission::PROJECT_SAVE)
+        );
     }
 
     #[test]
@@ -335,7 +350,10 @@ mod tests {
             transport_op("bpm", json!({"bpm": 128.0, "at_ns": 5})).unwrap(),
             TransportOp::SetBpm { bpm: 128.0 }
         );
-        assert_eq!(transport_op("stop", Value::Null).unwrap(), TransportOp::Stop);
+        assert_eq!(
+            transport_op("stop", Value::Null).unwrap(),
+            TransportOp::Stop
+        );
         assert!(transport_op("warp", json!({})).is_err());
         assert!(transport_op("locate", json!({})).is_err());
         assert_eq!(

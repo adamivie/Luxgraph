@@ -898,6 +898,8 @@ dependencies = [
  "arc-swap",
  "clap",
  "crossbeam-channel",
+ "futures-util",
+ "libc",
  "lux-api",
  "lux-color",
  "lux-commands",
@@ -922,8 +924,10 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "triple_buffer",
  "uuid",
 ]
 

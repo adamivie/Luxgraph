@@ -48,16 +48,22 @@ use lux_core::{Clock, Diagnostic, Severity};
 use lux_graph::NodeRegistry;
 use lux_ic::IcDb;
 use lux_model::Document;
-use lux_output::scheduler::{OutputCounters, OutputCountersSnapshot};
+use lux_output::scheduler::{OutputCounters, OutputCountersSnapshot, PackageMirror};
 use lux_output::{
-    FrameOut, OutputCmd, OutputCmdReturn, OutputRtPackage, OutputScheduler, frame_bus,
+    FrameOut, OutputCmd, OutputCmdReturn, OutputRtPackage, OutputScheduler,
+    frame_bus,
 };
 use lux_render::pool::build_render_pool;
 
 use crate::cli::SetArg;
 use crate::compile::{CompileError, ShowCompiler};
+use crate::compiler::{Graveyard, Tomb};
 use crate::output_thread::{OutputIo, output_main};
 use crate::params::{SetError, resolve_set, set_event};
+use crate::preview_bus::{
+    PreviewCmd, PreviewInput, PreviewOutputs, PreviewTaps, preview_bus, preview_bus_with_taps,
+};
+use crate::readback::{Readback, ReadbackInput, ReadbackOutput, readback_buffer};
 use crate::render::{RenderIo, RenderThreadCfg, Renderer, Retired, RtState, render_main};
 use crate::show::{CompiledShow, ShowSwap};
 use crate::supervisor::{OUTPUT_STALL_NS, SupervisorHandle, render_stall_ns};
@@ -86,6 +92,9 @@ pub const OUTPUT_CMD_RING: usize = 64;
 pub const PACKAGE_HANDOVER_TIMEOUT: Duration = Duration::from_secs(2);
 /// Capacity of the `rt_log!` queue.
 pub const RT_LOG_CAPACITY: usize = 4096;
+/// Smallest preview-bus capacity (pixels); the bus grows in powers of two beyond it.
+pub const MIN_PREVIEW_CAPACITY: usize = 256;
+
 /// Render frames that must pass after Output switched to a newer epoch before Control drops
 /// a retired show (the frame bus may still hold its plan in up to three buffers; 01 S3).
 pub const GRAVEYARD_FRAMES: u64 = 4;
@@ -158,6 +167,13 @@ pub enum EngineError {
     /// Invalid command-line usage not caught by the parser (exit code 2).
     #[error("{0}")]
     Usage(String),
+    /// The show compiler was moved to the Compiler thread ([`Engine::take_compiler`]);
+    /// compiles go through the scheduler, not [`Engine::publish`].
+    #[error("the show compiler runs on the compiler thread; publish through the scheduler")]
+    CompilerDetached,
+    /// Persistence failed at startup (project open, autosave setup).
+    #[error(transparent)]
+    Persist(#[from] lux_persist::LoadError),
 }
 
 /// Process exit codes (01 §18.3).
@@ -201,9 +217,10 @@ impl EngineError {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Load(_) | Self::IcDb(_) | Self::Tool(lux_persist::tools::ToolError::Load(_)) => {
-                exit::LOAD_FAILED
-            }
+            Self::Load(_)
+            | Self::IcDb(_)
+            | Self::Persist(_)
+            | Self::Tool(lux_persist::tools::ToolError::Load(_)) => exit::LOAD_FAILED,
             Self::Serve(lux_api::server::ServerError::Bind { .. }) => exit::BIND_FAILED,
             Self::ProjectLocked { .. } => exit::PROJECT_LOCKED,
             Self::Usage(_) => exit::USAGE,
@@ -251,6 +268,9 @@ pub struct EngineOptions {
     pub safe_mode: Option<SafeModeReason>,
     /// `safe_mode.arm_outputs` (installs keep the show visible in safe mode).
     pub safe_mode_arm_outputs: bool,
+    /// Create the preview bus (C9) so `pixels` streams can be served
+    /// ([`Engine::take_preview`]).
+    pub preview: bool,
 }
 
 impl EngineOptions {
@@ -270,6 +290,7 @@ impl EngineOptions {
             watchdog: WatchdogConfig::default(),
             safe_mode: None,
             safe_mode_arm_outputs: false,
+            preview: false,
         }
     }
 
@@ -332,7 +353,19 @@ impl Prepared {
 /// [`EngineError`] on load failures, IC database problems, compiler panics or bad `--set`s.
 pub fn prepare(opts: &EngineOptions) -> Result<Prepared, EngineError> {
     let loaded = lux_model::load_project(&opts.project)?;
-    let document = loaded.document;
+    prepare_document(opts, loaded.document, loaded.diagnostics)
+}
+
+/// Compiles an already loaded `document` (the project service opened it, possibly recovered
+/// from autosave) and resolves the boot events. `load_diagnostics` are kept for reporting.
+///
+/// # Errors
+/// [`EngineError`] on IC database problems, compiler panics or bad `--set`s.
+pub fn prepare_document(
+    opts: &EngineOptions,
+    document: Document,
+    load_diagnostics: Vec<Diagnostic>,
+) -> Result<Prepared, EngineError> {
     let render_hz = opts.hz.unwrap_or(document.project.settings.render_hz);
     let bpm = opts.bpm.unwrap_or(document.project.settings.bpm);
     let mut compiler = ShowCompiler::new(NodeRegistry::builtin(), IcDb::builtin()?);
@@ -357,7 +390,7 @@ pub fn prepare(opts: &EngineOptions) -> Result<Prepared, EngineError> {
         document,
         compiler,
         swap,
-        load_diagnostics: loaded.diagnostics,
+        load_diagnostics,
         render_hz,
         bpm,
         boot_events,
@@ -392,7 +425,7 @@ pub fn write_layout(show: &CompiledShow, path: &Path) -> Result<(), EngineError>
 #[derive(Debug)]
 struct Grave {
     /// Held only to keep the show (and its output plan) alive; dropped by the sweep.
-    _show: Arc<CompiledShow>,
+    show: Arc<CompiledShow>,
     /// The epoch that replaced it.
     replaced_by: Epoch,
     /// Render frame at which Output was first seen on `replaced_by` (or later).
@@ -489,11 +522,47 @@ impl LiveRestore {
     }
 }
 
+/// The preview bus as Control manages it (01 §9 C9).
+#[derive(Debug)]
+struct PreviewState {
+    taps: Arc<PreviewTaps>,
+    /// Pixel capacity of the bus Render currently writes (or will after the next swap).
+    capacity: usize,
+    /// Outputs not yet handed to a Preview thread ([`Engine::take_preview`]).
+    outputs: Option<PreviewOutputs>,
+    /// The Preview thread, once running ([`Engine::set_preview_sender`]).
+    cmds: Option<crossbeam_channel::Sender<PreviewCmd>>,
+}
+
+impl PreviewState {
+    /// A new bus of `capacity` pixels sharing the subscriber mask; the outputs go to the
+    /// Preview thread (or wait for [`Engine::take_preview`]). Returns Render's input.
+    fn replace(&mut self, capacity: usize) -> PreviewInput {
+        let (input, outputs) = preview_bus_with_taps(capacity, &self.taps);
+        self.capacity = capacity;
+        match &self.cmds {
+            Some(tx) => {
+                if tx.send(PreviewCmd::ReplaceOutputs(outputs)).is_err() {
+                    tracing::debug!("preview thread gone; replacement bus dropped");
+                }
+            }
+            None => self.outputs = Some(outputs),
+        }
+        input
+    }
+}
+
+/// Preview-bus capacity for `pixels` pixels.
+fn preview_capacity(pixels: usize) -> usize {
+    pixels.max(MIN_PREVIEW_CAPACITY).next_power_of_two()
+}
+
 /// A running engine. Owns the Control side of every channel; dropping it without
 /// [`Engine::shutdown`] still stops and joins the threads.
 pub struct Engine {
     clock: Arc<dyn Clock>,
-    compiler: ShowCompiler,
+    /// `None` once moved to the Compiler thread ([`Engine::take_compiler`]).
+    compiler: Option<ShowCompiler>,
     current: Arc<ArcSwapOption<CompiledShow>>,
     swaps: rtrb::Producer<Box<ShowSwap>>,
     retired: rtrb::Consumer<Retired>,
@@ -531,7 +600,21 @@ pub struct Engine {
     bpm: f64,
     threads: usize,
     live: LiveRestore,
-    graveyard: Vec<Grave>,
+    graves: Vec<Grave>,
+    /// Retired parts are dropped here when set (else on Control).
+    graveyard: Option<Graveyard>,
+    /// Mirror of the last output package (socket sharing, sequence carry; 04 §10.7).
+    pkg_mirror: Option<PackageMirror>,
+    /// Frame-bus capacity `(arena bytes, devices)` Render's buffers currently have.
+    bus_capacity: (usize, usize),
+    preview: Option<PreviewState>,
+    readback_out: ReadbackOutput,
+    readback_slots: usize,
+    /// External-compiler mode: a Render restart needs a [`CompileReason::Reset`] compile
+    /// (taken with [`Engine::take_reset_request`]).
+    ///
+    /// [`CompileReason::Reset`]: crate::compiler::CompileReason::Reset
+    reset_pending: bool,
     /// Blackout state last reported (SIGUSR1 toggles it from a signal handler).
     blackout_seen: bool,
     telemetry: Telemetry,
@@ -542,7 +625,7 @@ impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
             .field("acked_epoch", &self.acked_epoch())
-            .field("graveyard", &self.graveyard.len())
+            .field("graves", &self.graves.len())
             .finish_non_exhaustive()
     }
 }
@@ -643,10 +726,30 @@ impl Engine {
         let (arena, devices) = compiler.frame_bus_capacity().unwrap_or((0, 0));
         let (bus_w, bus_r) = frame_bus(&FrameOut::empty(arena, devices));
 
+        // Observation buffers: readback always (cheap), the preview bus on request.
+        let readback_slots = show.params.len();
+        let (rb_in, readback_out) = readback_buffer(readback_slots);
+        let (preview_in, preview) = if opts.preview {
+            let capacity = preview_capacity(show.pixel_count());
+            let (input, outputs, taps) = preview_bus(capacity);
+            (
+                Some(input),
+                Some(PreviewState {
+                    taps,
+                    capacity,
+                    outputs: Some(outputs),
+                    cmds: None,
+                }),
+            )
+        } else {
+            (None, None)
+        };
+
         // Output: the package is built here (sockets opened off the RT threads, 04 §10.7) and
         // installed before Render publishes the epoch's first frame.
         let pkg = Box::new(OutputRtPackage::build(Arc::clone(&show.output_plan)));
         log_diagnostics(pkg.diagnostics());
+        let pkg_mirror = Some(pkg.mirror());
         let mut scheduler =
             OutputScheduler::new(bus_r, Arc::clone(&overrides), Arc::clone(&counters))
                 .with_stop(Arc::clone(&output_stop));
@@ -675,6 +778,8 @@ impl Engine {
             epoch_ack: Arc::clone(&epoch_ack),
             heartbeat: Arc::clone(&render_hb),
             rt_violations: Arc::clone(&render_violations),
+            preview: preview_in,
+            readback: Some(rb_in),
         };
         let renderer = Renderer::new(RtState::new(bpm), io, Arc::clone(&clock), render_hz);
         let render = RenderThread::spawn(renderer, pool, render_hz)?;
@@ -697,7 +802,7 @@ impl Engine {
 
         Ok(Self {
             clock,
-            compiler,
+            compiler: Some(compiler),
             current,
             swaps: swap_tx,
             retired: retired_rx,
@@ -732,7 +837,14 @@ impl Engine {
             bpm,
             threads: opts.threads,
             live,
-            graveyard: Vec::new(),
+            graves: Vec::new(),
+            graveyard: None,
+            pkg_mirror,
+            bus_capacity: (arena, devices),
+            preview,
+            readback_out,
+            readback_slots,
+            reset_pending: false,
             blackout_seen: false,
             telemetry: Telemetry::new(opts.summary_interval),
             describe: show,
@@ -846,11 +958,26 @@ impl Engine {
         Ok(())
     }
 
+    /// Records a live value (set through the API, already sent to Render) so a Render restart
+    /// restores it (01 §16.4).
+    pub fn record_live(&mut self, path: &str, value: &serde_json::Value) {
+        self.live.record_set(&SetArg {
+            path: path.to_owned(),
+            value: value.clone(),
+        });
+    }
+
+    /// Forgets recorded live values whose path satisfies `released` (after `live.release*`).
+    pub fn forget_live(&mut self, released: impl Fn(&str) -> bool) {
+        self.live.sets.retain(|s| !released(&s.path));
+    }
+
     /// Recompiles `doc` (full compile) and publishes the new epoch: the output package goes
     /// to Output first, then the swap to Render (04 §10.7, errata E7). Returns the new show.
     ///
     /// # Errors
-    /// [`EngineError::Compile`] (the running show is unaffected) or [`EngineError::RingFull`].
+    /// [`EngineError::Compile`] (the running show is unaffected), [`EngineError::RingFull`],
+    /// or [`EngineError::CompilerDetached`] once the compiler runs on its own thread.
     pub fn publish(
         &mut self,
         doc: &Document,
@@ -859,29 +986,145 @@ impl Engine {
         if self.swaps.slots() == 0 || self.out_packages.slots() == 0 {
             return Err(EngineError::RingFull("swap"));
         }
-        let swap = self.compiler.compile(doc, render_hz)?;
+        let compiler = self
+            .compiler
+            .as_mut()
+            .ok_or(EngineError::CompilerDetached)?;
+        let swap = compiler.compile(doc, render_hz)?;
         self.document = doc.clone();
         self.render_hz = swap.show.render_hz;
-        self.install(swap)
+        self.install(Box::new(swap))
+    }
+
+    /// Moves the show compiler out (to the Compiler thread, 01 §7). From then on epochs are
+    /// published with [`Engine::try_install`], and a Render restart asks for a reset compile
+    /// through [`Engine::take_reset_request`] instead of compiling on Control.
+    pub fn take_compiler(&mut self) -> Option<ShowCompiler> {
+        self.compiler.take()
+    }
+
+    /// Hands retired epoch parts to the Graveyard thread instead of dropping them on Control,
+    /// and parks the state objects of removed nodes in its grace pool (01 §7.6).
+    pub fn set_graveyard(&mut self, graveyard: Graveyard) {
+        self.graveyard = Some(graveyard);
+    }
+
+    /// The preview bus outputs and subscriber mask, for the Preview thread (once; `None`
+    /// unless [`EngineOptions::preview`]).
+    pub fn take_preview(&mut self) -> Option<(PreviewOutputs, Arc<PreviewTaps>)> {
+        let p = self.preview.as_mut()?;
+        let outputs = p.outputs.take()?;
+        Some((outputs, Arc::clone(&p.taps)))
+    }
+
+    /// Connects the running Preview thread: replacement buses (show growth, Render
+    /// replacement) are sent to it.
+    pub fn set_preview_sender(&mut self, tx: crossbeam_channel::Sender<PreviewCmd>) {
+        if let Some(p) = self.preview.as_mut() {
+            if let Some(outputs) = p.outputs.take()
+                && tx.send(PreviewCmd::ReplaceOutputs(outputs)).is_err()
+            {
+                tracing::debug!("preview thread gone");
+            }
+            p.cmds = Some(tx);
+        }
+    }
+
+    /// The newest readback Render published (C8), `None` before the first frame of the
+    /// current buffer.
+    pub fn latest_readback(&mut self) -> Option<&Readback> {
+        self.readback_out.update();
+        let rb = self.readback_out.output_buffer();
+        rb.transport.is_some().then_some(rb)
+    }
+
+    /// The shared cell holding the published show (lock-free reads for other Control-side
+    /// components, e.g. live-value resolution).
+    #[must_use]
+    pub fn show_cell(&self) -> Arc<ArcSwapOption<CompiledShow>> {
+        Arc::clone(&self.current)
+    }
+
+    /// Render tick rate in use.
+    #[must_use]
+    pub const fn render_hz(&self) -> f32 {
+        self.render_hz
+    }
+
+    /// `true` once after a Render restart in external-compiler mode: the caller must request
+    /// a [`CompileReason::Reset`](crate::compiler::CompileReason::Reset) compile, install it
+    /// and then call [`Engine::restore_live`].
+    pub fn take_reset_request(&mut self) -> bool {
+        std::mem::take(&mut self.reset_pending)
+    }
+
+    /// Publishes a compiled epoch (Compiler-thread outcome): the output package first (built
+    /// here against the previous package's mirror so sockets and sequence numbers carry over,
+    /// 04 §10.7), then the `ArcSwap`, then the swap ring (01 §7.1). Replacement preview /
+    /// readback buffers are attached when the epoch outgrew the current ones.
+    ///
+    /// # Errors
+    /// Gives `swap` back untouched if the swap or package ring has no room (Render or Output
+    /// not draining); retry on a later poll.
+    pub fn try_install(
+        &mut self,
+        mut swap: Box<ShowSwap>,
+    ) -> Result<Arc<CompiledShow>, Box<ShowSwap>> {
+        if self.swaps.slots() == 0 || self.out_packages.slots() == 0 {
+            return Err(swap);
+        }
+        let show = Arc::clone(&swap.show);
+        if let Some(p) = self.preview.as_mut()
+            && show.pixel_count() > p.capacity
+            && swap.taps.preview.is_none()
+        {
+            swap.taps.preview = Some(p.replace(preview_capacity(show.pixel_count())));
+        }
+        let slots = show.params.len();
+        if slots != self.readback_slots && swap.taps.readback.is_none() {
+            let (input, output): (ReadbackInput, ReadbackOutput) = readback_buffer(slots);
+            swap.taps.readback = Some(input);
+            self.readback_out = output;
+            self.readback_slots = slots;
+        }
+        if let Some(enc) = swap.encoded.as_ref()
+            && let Some(first) = enc.first()
+        {
+            self.bus_capacity = (first.capacity(), first.written.len());
+        }
+        self.render_hz = show.render_hz;
+        match self.install(swap) {
+            Ok(show) => Ok(show),
+            Err(e) => {
+                // Unreachable: room was checked above and Control is the only producer.
+                tracing::error!(error = %e, "install failed after the capacity check");
+                Ok(show)
+            }
+        }
     }
 
     /// Ships `swap`: the output package to Output first, then the swap to Render.
-    fn install(&mut self, swap: ShowSwap) -> Result<Arc<CompiledShow>, EngineError> {
+    fn install(&mut self, swap: Box<ShowSwap>) -> Result<Arc<CompiledShow>, EngineError> {
         let show = Arc::clone(&swap.show);
         log_diagnostics(show.diagnostics.iter());
-        let pkg = Box::new(OutputRtPackage::build(Arc::clone(&show.output_plan)));
+        let pkg = Box::new(OutputRtPackage::build_with(
+            Arc::clone(&show.output_plan),
+            self.pkg_mirror.as_ref(),
+        ));
         log_diagnostics(pkg.diagnostics());
+        let mirror = pkg.mirror();
         self.out_packages
             .push(pkg)
             .map_err(|_| EngineError::RingFull("output package"))?;
-        // Output must hold the package before Render can publish the epoch's first frame, or
-        // the scheduler would have to build it on its own thread (04 §10.7, errata E7).
+        self.pkg_mirror = Some(mirror);
+        // Output must hold the package before Render can publish the epoch's first frame
+        // (04 §10.7, errata E7): Output never builds packages itself.
         let deadline = std::time::Instant::now() + PACKAGE_HANDOVER_TIMEOUT;
         while self.out_packages.slots() < OUTPUT_PKG_RING {
             if std::time::Instant::now() >= deadline {
                 tracing::warn!(
                     epoch = show.epoch.0,
-                    "output has not taken the new package; it will build it itself"
+                    "output has not taken the new package yet; it activates late"
                 );
                 break;
             }
@@ -889,7 +1132,7 @@ impl Engine {
         }
         self.current.store(Some(Arc::clone(&show)));
         self.swaps
-            .push(Box::new(swap))
+            .push(swap)
             .map_err(|_| EngineError::RingFull("swap"))?;
         Ok(show)
     }
@@ -925,21 +1168,22 @@ impl Engine {
             match item {
                 Retired::Swap { swap, old_show } => {
                     let replaced_by = swap.show.epoch;
-                    // The package now holds the previous epoch's parts; dropped here (01 S3).
-                    drop(swap);
+                    // The package now holds the previous epoch's parts (01 S3): the Graveyard
+                    // drops them and parks removed nodes' state in its grace pool.
+                    self.bury(Tomb::Swap(swap));
                     if let Some(show) = old_show {
-                        self.graveyard.push(Grave {
-                            _show: show,
+                        self.graves.push(Grave {
+                            show,
                             replaced_by,
                             output_switched_at: None,
                         });
                     }
                 }
-                Retired::Encoded(bufs) => drop(bufs),
+                Retired::Encoded(bufs) => self.bury(Tomb::Encoded(bufs)),
             }
         }
         while let Ok(pkg) = self.out_retired.pop() {
-            drop(pkg);
+            self.bury(Tomb::OutputPackage(pkg));
         }
         while let Ok(s) = self.stats.pop() {
             self.telemetry.on_stats(&s);
@@ -966,16 +1210,33 @@ impl Engine {
         );
     }
 
+    /// Drops `tomb` on the Graveyard thread if one is connected, else here (Control).
+    fn bury(&self, tomb: Tomb) {
+        match &self.graveyard {
+            Some(g) => g.bury(tomb),
+            None => drop(tomb),
+        }
+    }
+
     fn sweep_graveyard(&mut self) {
         let active = Epoch(self.counters.active_epoch.load(Ordering::Acquire));
         let frame = self.render_hb.sample().tick;
-        self.graveyard.retain_mut(|g| {
+        let mut released = Vec::new();
+        self.graves.retain_mut(|g| {
             if g.output_switched_at.is_none() && active >= g.replaced_by {
                 g.output_switched_at = Some(frame);
             }
-            !g.output_switched_at
-                .is_some_and(|at| frame >= at + GRAVEYARD_FRAMES)
+            let done = g
+                .output_switched_at
+                .is_some_and(|at| frame >= at + GRAVEYARD_FRAMES);
+            if done {
+                released.push(Arc::clone(&g.show));
+            }
+            !done
         });
+        for show in released {
+            self.bury(Tomb::Show(show));
+        }
     }
 
     /// Handles Supervisor events and a Render thread that died from a panic.
@@ -995,7 +1256,11 @@ impl Engine {
                             "output stalled; nothing else can send packets (health critical)"
                         ),
                         other => {
-                            tracing::warn!(thread = other.name(), stalled_ms = ms, "thread stalled")
+                            tracing::warn!(
+                                thread = other.name(),
+                                stalled_ms = ms,
+                                "thread stalled"
+                            );
                         }
                     }
                 }
@@ -1141,8 +1406,17 @@ impl Engine {
         self.stats = stats_rx;
 
         // A new frame bus; Output switches to it before the new Render publishes.
-        let (arena, devices) = self.compiler.frame_bus_capacity().unwrap_or((0, 0));
+        let (arena, devices) = self
+            .compiler
+            .as_ref()
+            .and_then(ShowCompiler::frame_bus_capacity)
+            .unwrap_or(self.bus_capacity);
         let (bus_w, bus_r) = frame_bus(&FrameOut::empty(arena, devices));
+        self.bus_capacity = (arena, devices);
+        // New observation buffers too: the abandoned thread keeps writing the old ones.
+        let preview = self.preview.as_mut().map(|p| p.replace(p.capacity));
+        let (rb_in, rb_out) = readback_buffer(self.readback_slots);
+        self.readback_out = rb_out;
         self.out_cmds
             .push(OutputCmd::ReplaceBus(Box::new(bus_r)))
             .map_err(|_| EngineError::RingFull("output command"))?;
@@ -1158,6 +1432,8 @@ impl Engine {
             epoch_ack: Arc::clone(&self.epoch_ack),
             heartbeat: Arc::clone(&self.render_hb),
             rt_violations: Arc::clone(&self.render_violations),
+            preview,
+            readback: Some(rb_in),
         };
         let renderer = Renderer::new(
             RtState::new(self.bpm),
@@ -1172,9 +1448,28 @@ impl Engine {
     /// Compiles the current document from scratch for a fresh Render (new epoch, fresh node
     /// state), ships it and replays the live values. Returns the new epoch.
     fn republish_fresh(&mut self) -> Result<Epoch, EngineError> {
-        self.compiler.reset();
-        let swap = self.compiler.compile(&self.document, self.render_hz)?;
-        let show = self.install(swap)?;
+        let Some(compiler) = self.compiler.as_mut() else {
+            // External compiler: the owner of the Compiler thread compiles from scratch and
+            // calls `restore_live` after installing (01 §16.4).
+            self.reset_pending = true;
+            return Ok(self.acked_epoch());
+        };
+        compiler.reset();
+        let swap = compiler.compile(&self.document, self.render_hz)?;
+        let show = self.install(Box::new(swap))?;
+        self.replay_live(&show);
+        Ok(show.epoch)
+    }
+
+    /// Replays the recorded live values and play state into Render against the current show
+    /// (after a reset compile was installed, 01 §16.4 "live values … restored").
+    pub fn restore_live(&mut self) {
+        if let Some(show) = self.show() {
+            self.replay_live(&show);
+        }
+    }
+
+    fn replay_live(&mut self, show: &Arc<CompiledShow>) {
         let restore = self.live.clone();
         for set in &restore.sets {
             match resolve_set(&show, set) {
@@ -1193,15 +1488,25 @@ impl Engine {
                     SourceTag::Script,
                 )));
         }
-        Ok(show.epoch)
     }
 
     /// Runs the Control loop until the stop flag is set (or `duration` elapses, if given),
     /// polling every 10 ms. Returns early when the engine requests a restart.
     pub fn run_until_stopped(&mut self, duration: Option<Duration>) {
+        self.run_until_stopped_with(duration, |_| {});
+    }
+
+    /// [`Engine::run_until_stopped`] with `tick` called after every poll (other Control-thread
+    /// duties: API requests, lock heartbeats).
+    pub fn run_until_stopped_with(
+        &mut self,
+        duration: Option<Duration>,
+        mut tick: impl FnMut(&mut Self),
+    ) {
         let started = self.clock.now();
         while !self.stop.load(Ordering::Acquire) {
             self.poll();
+            tick(self);
             if let Some(d) = duration
                 && self.clock.now().saturating_since(started) >= d
             {
@@ -1223,8 +1528,10 @@ impl Engine {
         self.stop.store(true, Ordering::Release);
         let result = self.join_all();
         self.poll();
-        // Everything retired by the threads is now dropped here; the graveyard goes too.
-        self.graveyard.clear();
+        // Everything retired by the threads is now dropped here; the graves go too.
+        for g in std::mem::take(&mut self.graves) {
+            self.bury(Tomb::Show(g.show));
+        }
         let report = RunReport {
             totals: self.telemetry.totals(),
             output: self.counters.snapshot_full(),

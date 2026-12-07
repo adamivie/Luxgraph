@@ -279,9 +279,7 @@ impl DimLut {
     /// LUT of `class`.
     #[must_use]
     pub fn table(&self, class: u8) -> &[u8; 256] {
-        self.lut
-            .get(usize::from(class))
-            .unwrap_or(&IDENTITY_LUT)
+        self.lut.get(usize::from(class)).unwrap_or(&IDENTITY_LUT)
     }
 }
 
@@ -646,7 +644,9 @@ mod tests {
     fn identify_table_capacity_and_blink() {
         let mut t = IdentifyTable::default();
         assert!(t.is_empty());
-        let ids: Vec<ControllerId> = (0..=MAX_IDENTIFY as u128).map(|i| ControllerId::from_u128(i + 1)).collect();
+        let ids: Vec<ControllerId> = (0..=MAX_IDENTIFY as u128)
+            .map(|i| ControllerId::from_u128(i + 1))
+            .collect();
         for id in &ids[..MAX_IDENTIFY] {
             assert!(t.set(*id, None, true, MonoNs(0)));
         }

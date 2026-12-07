@@ -102,6 +102,8 @@ impl Offline {
             epoch_ack: Arc::clone(&epoch_ack),
             heartbeat: Arc::new(Heartbeat::new()),
             rt_violations: Arc::clone(&violations),
+            preview: None,
+            readback: None,
         };
         let dyn_clock: Arc<dyn Clock> = clock.clone();
         let renderer = Renderer::new(RtState::new(bpm), io, dyn_clock, render_hz);

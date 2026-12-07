@@ -25,12 +25,13 @@ pub mod net;
 pub mod overlay;
 pub mod plan;
 pub mod scheduler;
+pub mod test_pattern;
 
 pub use color_pass::{install_black, run_color_pass};
 pub use frame::{EncodedBuffers, FrameBusReader, FrameBusWriter, FrameOut, frame_bus};
+pub use overlay::{AdaptiveOffset, OffsetEstimator, OutputCmd, OutputCmdReturn};
 pub use plan::{
     DevicePlan, OutputPlan, OutputPlanner, PacketPlan, PlanCx, PlannerStats, Segment,
     compile_output_plan, resolve_layout,
 };
-pub use overlay::{AdaptiveOffset, OffsetEstimator, OutputCmd, OutputCmdReturn};
 pub use scheduler::{DeviceHealth, OutputCounters, OutputRtPackage, OutputScheduler};

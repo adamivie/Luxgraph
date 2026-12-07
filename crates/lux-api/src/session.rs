@@ -23,9 +23,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use lux_commands::undo::UndoScope;
-use lux_commands::{
-    CommandEnvelope, GestureBegin, GestureEnd, LiveOp, Origin, TxnId, UndoEntryId,
-};
+use lux_commands::{CommandEnvelope, GestureBegin, GestureEnd, LiveOp, Origin, TxnId, UndoEntryId};
 use lux_core::rt::event::ClientKind;
 use serde_json::{Value, json};
 use sha2::Digest as _;
@@ -43,16 +41,16 @@ use crate::error::LuxError;
 use crate::hub::{ClientEntry, OpenStream, show_text};
 use crate::outbox::{OutMsg, Outbox};
 use crate::proto::{
-    DocGetParams, DocQueryParams, DocSnapshotParams, GestureEndResult, GraphTypesParams,
-    HelloAuth, HelloParams, HelloResult, HistoryJumpParams, HistoryListParams,
-    LiveCaptureParams, LivePathParams, LiveReleaseParams, LiveSetItem, LiveSetParams,
-    NodeTapParams, PingParams, PingResult, PixelGeometryParams, PixelsStreamParams,
+    DocGetParams, DocQueryParams, DocSnapshotParams, GestureEndResult, GraphTypesParams, HelloAuth,
+    HelloParams, HelloResult, HistoryJumpParams, HistoryListParams, LiveCaptureParams,
+    LivePathParams, LiveReleaseParams, LiveSetItem, LiveSetParams, NodeTapParams, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, PingParams, PingResult, PixelGeometryParams, PixelsStreamParams,
     ProjectNewParams, ProjectOpenParams, ProjectRecoverParams, ProjectSaveAsParams,
     ProjectSaveParams, ProtocolVersion, ResumeOutcome, SERVER_FEATURES, SUPPORTED_MAJORS,
     SchemaParams, ServerInfo, SessionMode, SessionSetParams, StreamCloseParams, StreamOpenParams,
     StreamOpenResult, StreamUpdateParams, SubAddParams, SubRef, Topic, TxnBeginParams, TxnRef,
-    UndoParams, UndoResult, UploadBeginParams, UploadBeginResult, UploadEndParams,
-    UploadEndResult, ValidateParams, ValuesStreamParams, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    UndoParams, UndoResult, UploadBeginParams, UploadBeginResult, UploadEndParams, UploadEndResult,
+    ValidateParams, ValuesStreamParams,
 };
 use crate::rpc::{self, Call, Incoming};
 use crate::server::{AuthMode, Ctx};
@@ -176,10 +174,14 @@ async fn handshake(
     };
     let outbox = Arc::new(Outbox::new(ctx.config.outbox_limits()));
     let resume = hello.resume.as_ref().map(|r| (r.session, r.doc_rev));
-    let attached = ctx
-        .hub
-        .attach(kind, Arc::new(grant), outbox, resume);
-    let conn = Conn::new(ctx.clone(), attached.client, hello.client.clone(), attached.resumed, attached.streams);
+    let attached = ctx.hub.attach(kind, Arc::new(grant), outbox, resume);
+    let conn = Conn::new(
+        ctx.clone(),
+        attached.client,
+        hello.client.clone(),
+        attached.resumed,
+        attached.streams,
+    );
     Some((conn, id, hello))
 }
 
@@ -385,6 +387,8 @@ impl Conn {
             .filter(|f| SERVER_FEATURES.contains(&f.as_str()))
             .cloned()
             .collect();
+        // Lint: `PROTOCOL_MINOR` is 0 today; the min matters once it grows.
+        #[allow(clippy::unnecessary_min_or_max)]
         let minor = if hello.protocol.major == PROTOCOL_MAJOR {
             hello.protocol.minor.min(PROTOCOL_MINOR)
         } else {
@@ -582,8 +586,12 @@ impl Conn {
                     match tokio::time::timeout(timeout, rx).await {
                         Ok(Ok(Ok(r))) => map(r),
                         Ok(Ok(Err(e))) => Err(e),
-                        Ok(Err(_)) => Err(LuxError::internal("the control thread dropped a request")),
-                        Err(_) => Err(LuxError::Busy { retry_after_ms: 1000 }),
+                        Ok(Err(_)) => {
+                            Err(LuxError::internal("the control thread dropped a request"))
+                        }
+                        Err(_) => Err(LuxError::Busy {
+                            retry_after_ms: 1000,
+                        }),
                     }
                 }))
             }
@@ -611,10 +619,10 @@ impl Conn {
 
     fn dispatch(&mut self, call: Call) -> Reply {
         self.ctx.metrics.rpc_calls.fetch_add(1, Ordering::Relaxed);
-        if let Some(p) = method_permission(&call.method) {
-            if let Err(e) = self.client.grant.require(p) {
-                return Reply::Now(Err(e));
-            }
+        if let Some(p) = method_permission(&call.method)
+            && let Err(e) = self.client.grant.require(p)
+        {
+            return Reply::Now(Err(e));
         }
         let want = call.id.is_some();
         match self.dispatch_inner(&call.method, call.params, want) {
@@ -624,7 +632,12 @@ impl Conn {
     }
 
     #[allow(clippy::too_many_lines)] // one arm per method keeps the table greppable
-    fn dispatch_inner(&mut self, method: &str, params: Value, want: bool) -> Result<Reply, LuxError> {
+    fn dispatch_inner(
+        &mut self,
+        method: &str,
+        params: Value,
+        want: bool,
+    ) -> Result<Reply, LuxError> {
         let now = || Reply::Now(Ok(json!({})));
         Ok(match method {
             "session.hello" => {
@@ -701,13 +714,17 @@ impl Conn {
                     .paths
                     .map(|ps| {
                         ps.iter()
-                            .map(|s| lux_commands::DocPath::parse(s).map_err(LuxError::invalid_params))
+                            .map(|s| {
+                                lux_commands::DocPath::parse(s).map_err(LuxError::invalid_params)
+                            })
                             .collect::<Result<Vec<_>, _>>()
                     })
                     .transpose()?;
                 let full = paths.is_none();
                 let reply = self.control(RequestBody::Snapshot { paths }, true, |r| match r {
-                    ControlResponse::Doc { rev, value } => Ok(json!({ "rev": rev.0, "doc": value })),
+                    ControlResponse::Doc { rev, value } => {
+                        Ok(json!({ "rev": rev.0, "doc": value }))
+                    }
                     other => Ok(response_json(other)),
                 });
                 if full {
@@ -718,11 +735,18 @@ impl Conn {
             }
             "doc.get" => {
                 let p: DocGetParams = parse(params)?;
-                let path = lux_commands::DocPath::parse(&p.path).map_err(|e| LuxError::InvalidParams {
-                    message: e.to_string(),
-                    path: Some(p.path.clone()),
-                })?;
-                self.control_default(RequestBody::Get { path, depth: p.depth }, want)
+                let path =
+                    lux_commands::DocPath::parse(&p.path).map_err(|e| LuxError::InvalidParams {
+                        message: e.to_string(),
+                        path: Some(p.path.clone()),
+                    })?;
+                self.control_default(
+                    RequestBody::Get {
+                        path,
+                        depth: p.depth,
+                    },
+                    want,
+                )
             }
             "doc.query" => {
                 let p: DocQueryParams = parse(params)?;
@@ -795,12 +819,16 @@ impl Conn {
             }
             "txn.commit" => {
                 let p: TxnRef = parse(params)?;
-                self.control(RequestBody::TxnCommit { txn: TxnId(p.txn) }, true, |r| match r {
-                    ControlResponse::Applied(a) => {
-                        Ok(json!({ "undo_entry": a.undo_entry.map(|e| e.0) }))
-                    }
-                    other => Ok(response_json(other)),
-                })
+                self.control(
+                    RequestBody::TxnCommit { txn: TxnId(p.txn) },
+                    true,
+                    |r| match r {
+                        ControlResponse::Applied(a) => {
+                            Ok(json!({ "undo_entry": a.undo_entry.map(|e| e.0) }))
+                        }
+                        other => Ok(response_json(other)),
+                    },
+                )
             }
             "txn.abort" => {
                 let p: TxnRef = parse(params)?;
@@ -818,7 +846,9 @@ impl Conn {
             "gesture.end" => {
                 let g: GestureEnd = parse(params)?;
                 if g.commit {
-                    self.client.grant.require(crate::auth::Permission::DOC_EDIT)?;
+                    self.client
+                        .grant
+                        .require(crate::auth::Permission::DOC_EDIT)?;
                 }
                 self.control(RequestBody::GestureEnd(g), true, |r| match r {
                     ControlResponse::Applied(a) => Ok(to_json(&GestureEndResult {
@@ -844,7 +874,9 @@ impl Conn {
                     None => LiveOp::ReleaseAllLive {
                         scope: p
                             .scope
-                            .map(|s| lux_commands::DocPath::parse(&s).map_err(LuxError::invalid_params))
+                            .map(|s| {
+                                lux_commands::DocPath::parse(&s).map_err(LuxError::invalid_params)
+                            })
                             .transpose()?,
                     },
                 };
@@ -963,17 +995,25 @@ impl Conn {
             }
             "stream.close" => {
                 let p: StreamCloseParams = parse(params)?;
-                let s = self.client.remove_stream(p.stream_id).ok_or_else(|| LuxError::NotFound {
-                    what: "stream".to_owned(),
-                    id: p.stream_id.to_string(),
-                })?;
+                let s =
+                    self.client
+                        .remove_stream(p.stream_id)
+                        .ok_or_else(|| LuxError::NotFound {
+                            what: "stream".to_owned(),
+                            id: p.stream_id.to_string(),
+                        })?;
                 self.client.outbox.drop_stream(p.stream_id);
                 if let Some(v) = self.values.remove(&p.stream_id) {
                     v.task.abort();
                     now()
                 } else {
                     let _ = s;
-                    self.control_default(RequestBody::StreamClose { stream_id: p.stream_id }, want)
+                    self.control_default(
+                        RequestBody::StreamClose {
+                            stream_id: p.stream_id,
+                        },
+                        want,
+                    )
                 }
             }
             other => {
@@ -1059,7 +1099,13 @@ impl Conn {
                 } else {
                     parse(spec.params.clone())?
                 };
-                let handle = spawn_values(self.ctx.clone(), self.client.outbox.clone(), stream_id, spec.rate_hz, p.slots);
+                let handle = spawn_values(
+                    self.ctx.clone(),
+                    self.client.outbox.clone(),
+                    stream_id,
+                    spec.rate_hz,
+                    p.slots,
+                );
                 self.values.insert(stream_id, handle);
             }
             StreamKind::Pixels | StreamKind::NodeTap => {
@@ -1095,7 +1141,12 @@ impl Conn {
     }
 
     fn update_stream(&mut self, p: StreamUpdateParams, want: bool) -> Result<Reply, LuxError> {
-        if !self.client.streams().iter().any(|s| s.stream_id == p.stream_id) {
+        if !self
+            .client
+            .streams()
+            .iter()
+            .any(|s| s.stream_id == p.stream_id)
+        {
             return Err(LuxError::NotFound {
                 what: "stream".to_owned(),
                 id: p.stream_id.to_string(),
@@ -1135,10 +1186,14 @@ impl Conn {
             ))));
         }
         if p.sha256.parse::<lux_model::doc::asset::Sha256>().is_err() {
-            return Reply::Now(Err(LuxError::invalid_params("sha256 must be 64 hex digits")));
+            return Reply::Now(Err(LuxError::invalid_params(
+                "sha256 must be 64 hex digits",
+            )));
         }
         if self.uploads.len() >= 4 {
-            return Reply::Now(Err(LuxError::Busy { retry_after_ms: 1000 }));
+            return Reply::Now(Err(LuxError::Busy {
+                retry_after_ms: 1000,
+            }));
         }
         let upload_id = self.next_upload;
         self.next_upload = self.next_upload.checked_add(1).unwrap_or(1);

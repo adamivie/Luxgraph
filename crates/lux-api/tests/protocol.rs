@@ -2,7 +2,7 @@
 //! rejection, commands and patches, batches, rate limits, backpressure, resume, streams, and
 //! the REST routes.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
@@ -216,21 +216,42 @@ async fn slow_client_is_reset_for_lag() {
     let mut a = connect(srv.local_addr(), None).await.unwrap();
     a.hello(None).await;
     a.call("sub.add", json!({"topic": "doc.patch"})).await;
-    // Don't read while ~40 MiB of patches are produced: socket buffers fill, then the
+    // Don't read while ~19 MiB of patches are produced: socket buffers fill, then the
     // reliable queue overflows.
     let base = engine.doc_rev_value();
-    for i in 0..640 {
-        engine.out_tx.send(big_patch(base + i, 64 << 10)).await.unwrap();
+    let n = 600;
+    for i in 0..n {
+        engine
+            .out_tx
+            .send(big_patch(base + i, 32 << 10))
+            .await
+            .unwrap();
     }
     let reset = a.wait_note("doc.reset").await;
     assert_eq!(reset["params"]["reason"], "lag");
-    // A snapshot resynchronizes; patches flow again.
-    a.call("doc.snapshot", json!({})).await;
-    a.notes.clear();
-    engine.out_tx.send(big_patch(base + 640, 8)).await.unwrap();
-    let p = a.wait_note("doc.patch").await;
-    assert!(p["params"]["rev"].as_u64().is_some());
-    srv.stop();
+    // A full snapshot resynchronizes; patches flow again. The hub may still be fanning out
+    // the backlog (and reset the client again), so retry until a marker patch arrives.
+    for marker in (base + n..).take(20) {
+        a.call("doc.snapshot", json!({})).await;
+        a.notes.clear();
+        engine.out_tx.send(big_patch(marker, 8)).await.unwrap();
+        let got = loop {
+            if let Message::Text(t) = a.next().await.expect("socket open") {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                if v["method"] == "doc.reset" {
+                    break None;
+                }
+                if v["method"] == "doc.patch" && v["params"]["rev"] == json!(marker + 1) {
+                    break Some(v);
+                }
+            }
+        };
+        if got.is_some() {
+            srv.stop();
+            return;
+        }
+    }
+    panic!("patches never resumed after the lag reset");
 }
 
 trait RevExt {
@@ -260,19 +281,27 @@ async fn resume_replays_patches_and_streams() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut b = connect(addr, None).await.unwrap();
     let h = b
-        .hello(Some(json!({"session": session, "last_seq": 0, "doc_rev": rev})))
+        .hello(Some(
+            json!({"session": session, "last_seq": 0, "doc_rev": rev}),
+        ))
         .await;
     assert_eq!(h["result"]["resume"], "ok", "{h}");
     assert_eq!(h["result"]["client_id"], client_id);
     let mut revs = Vec::new();
     for _ in 0..3 {
-        revs.push(b.wait_note("doc.patch").await["params"]["rev"].as_u64().unwrap());
+        revs.push(
+            b.wait_note("doc.patch").await["params"]["rev"]
+                .as_u64()
+                .unwrap(),
+        );
     }
     assert_eq!(revs, [rev + 1, rev + 2, rev + 3]);
     // An unknown session resyncs.
     let mut c = connect(addr, None).await.unwrap();
     let h = c
-        .hello(Some(json!({"session": "01JFG000000000000000000000", "last_seq": 0, "doc_rev": 0})))
+        .hello(Some(
+            json!({"session": "01JFG000000000000000000000", "last_seq": 0, "doc_rev": 0}),
+        ))
         .await;
     assert_eq!(h["result"]["resume"], "resync_required");
     srv.stop();
@@ -297,8 +326,16 @@ async fn pixel_and_values_streams() {
     engine.set_show(ShowInfo {
         epoch: Epoch(4),
         slots: vec![
-            SlotInfo { slot: 0, path: "/master/intensity".into(), len: 1 },
-            SlotInfo { slot: 1, path: "/tracks/t/color".into(), len: 4 },
+            SlotInfo {
+                slot: 0,
+                path: "/master/intensity".into(),
+                len: 1,
+            },
+            SlotInfo {
+                slot: 1,
+                path: "/tracks/t/color".into(),
+                len: 4,
+            },
         ],
         ..ShowInfo::default()
     });
@@ -311,7 +348,10 @@ async fn pixel_and_values_streams() {
     a.hello(None).await;
     // Pixels (produced by the engine's preview path into the connection sink).
     let r = a
-        .call("stream.open", json!({"kind": "pixels", "rate_hz": 30, "params": {"format": "rgb8"}}))
+        .call(
+            "stream.open",
+            json!({"kind": "pixels", "rate_hz": 30, "params": {"format": "rgb8"}}),
+        )
         .await;
     let px = r["result"]["stream_id"].as_u64().unwrap();
     let mut re = Reassembler::new();
@@ -336,7 +376,9 @@ async fn pixel_and_values_streams() {
         }
     }
     // Values (encoded by the API from the readback view).
-    let r = a.call("stream.open", json!({"kind": "values", "rate_hz": 60})).await;
+    let r = a
+        .call("stream.open", json!({"kind": "values", "rate_hz": 60}))
+        .await;
     let vs = r["result"]["stream_id"].as_u64().unwrap();
     assert_ne!(vs, px);
     let entries = loop {
@@ -349,17 +391,30 @@ async fn pixel_and_values_streams() {
     assert_eq!(
         entries,
         [
-            ValueEntry::Scalar { slot: 0, value: 0.5 },
-            ValueEntry::Vector { slot: 1, value: [1.0, 0.5, 0.25, 1.0] },
+            ValueEntry::Scalar {
+                slot: 0,
+                value: 0.5
+            },
+            ValueEntry::Vector {
+                slot: 1,
+                value: [1.0, 0.5, 0.25, 1.0]
+            },
         ]
     );
-    let r = a.call("stream.update", json!({"stream_id": vs, "force_keyframe": true})).await;
+    let r = a
+        .call(
+            "stream.update",
+            json!({"stream_id": vs, "force_keyframe": true}),
+        )
+        .await;
     assert!(r.get("result").is_some());
     let r = a.call("stream.close", json!({"stream_id": vs})).await;
     assert!(r.get("result").is_some());
     let r = a.call("stream.close", json!({"stream_id": vs})).await;
     assert_eq!(r["error"]["data"]["code"], "NotFound");
-    let r = a.call("stream.open", json!({"kind": "audio", "rate_hz": 30})).await;
+    let r = a
+        .call("stream.open", json!({"kind": "audio", "rate_hz": 30}))
+        .await;
     assert_eq!(r["error"]["code"], -32602);
     // Show-derived state.
     let r = a.call("ctl.slots", json!({})).await;
@@ -382,7 +437,10 @@ async fn upload_over_websocket() {
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let r = a
-        .call("asset.upload.begin", json!({"name": "a.bin", "size": data.len(), "sha256": sha}))
+        .call(
+            "asset.upload.begin",
+            json!({"name": "a.bin", "size": data.len(), "sha256": sha}),
+        )
         .await;
     let id = u16::try_from(r["result"]["upload_id"].as_u64().unwrap()).unwrap();
     for (i, chunk) in data.chunks(1024).enumerate() {
@@ -399,7 +457,9 @@ async fn upload_over_websocket() {
         };
         let mut msg = h.encode().to_vec();
         msg.extend_from_slice(chunk);
-        futures_util::SinkExt::send(&mut a.ws, Message::Binary(msg.into())).await.unwrap();
+        futures_util::SinkExt::send(&mut a.ws, Message::Binary(msg.into()))
+            .await
+            .unwrap();
     }
     let r = a.call("asset.upload.end", json!({"upload_id": id})).await;
     assert_eq!(r["result"]["hash"], sha, "{r}");
@@ -438,7 +498,10 @@ async fn http(
     s.read_to_end(&mut out).await.unwrap();
     let text = String::from_utf8_lossy(&out).to_string();
     let status = text[9..12].parse().unwrap();
-    let body = text.split_once("\r\n\r\n").map(|x| x.1.to_owned()).unwrap_or_default();
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|x| x.1.to_owned())
+        .unwrap_or_default();
     (status, body)
 }
 
@@ -455,7 +518,15 @@ async fn rest_routes() {
     assert_eq!(s, 401);
     let (s, b) = http(addr, "GET", "/api/v1/status", Some(TOKEN), &[], "").await;
     assert_eq!(s, 200, "{b}");
-    let (s, _) = http(addr, "GET", "/api/v1/status", Some(TOKEN), &[("Host", "evil.example")], "").await;
+    let (s, _) = http(
+        addr,
+        "GET",
+        "/api/v1/status",
+        Some(TOKEN),
+        &[("Host", "evil.example")],
+        "",
+    )
+    .await;
     assert_eq!(s, 403);
     let cmd = r#"{"commands":[{"kind":"set","args":{"path":"/project/name","value":"Rest"}}]}"#;
     let key = [("Idempotency-Key", "k1")];
@@ -463,17 +534,49 @@ async fn rest_routes() {
     let (s2, b2) = http(addr, "POST", "/api/v1/commands", Some(TOKEN), &key, cmd).await;
     assert_eq!((s1, s2), (200, 200), "{b1}");
     assert_eq!(b1, b2);
-    let (s, b) = http(addr, "GET", "/api/v1/doc?path=/project/name", Some(TOKEN), &[], "").await;
+    let (s, b) = http(
+        addr,
+        "GET",
+        "/api/v1/doc?path=/project/name",
+        Some(TOKEN),
+        &[],
+        "",
+    )
+    .await;
     assert_eq!(s, 200);
     assert!(b.contains("Rest"));
-    let (s, _) = http(addr, "POST", "/api/v1/output/blackout", Some(TOKEN), &[], "").await;
+    let (s, _) = http(
+        addr,
+        "POST",
+        "/api/v1/output/blackout",
+        Some(TOKEN),
+        &[],
+        "",
+    )
+    .await;
     assert_eq!(s, 200);
     assert!(engine.blackout_on.load(Ordering::Acquire));
     let (s, _) = http(addr, "POST", "/api/v1/output/arm", Some(TOKEN), &[], "").await;
     assert_eq!(s, 200);
-    let (s, _) = http(addr, "POST", "/api/v1/transport/bpm", Some(TOKEN), &[], r#"{"bpm":120}"#).await;
+    let (s, _) = http(
+        addr,
+        "POST",
+        "/api/v1/transport/bpm",
+        Some(TOKEN),
+        &[],
+        r#"{"bpm":120}"#,
+    )
+    .await;
     assert_eq!(s, 200);
-    let (s, _) = http(addr, "PUT", "/api/v1/params/master/intensity", Some(TOKEN), &[], r#"{"value":0.5}"#).await;
+    let (s, _) = http(
+        addr,
+        "PUT",
+        "/api/v1/params/master/intensity",
+        Some(TOKEN),
+        &[],
+        r#"{"value":0.5}"#,
+    )
+    .await;
     assert_eq!(s, 200);
     let (s, b) = http(addr, "GET", "/metrics", Some(TOKEN), &[], "").await;
     assert_eq!(s, 200);
@@ -481,7 +584,15 @@ async fn rest_routes() {
     let (s, b) = http(addr, "GET", "/api/v1/schema?part=commands", None, &[], "").await;
     assert_eq!(s, 200);
     assert!(b.contains("CommandEnvelope"));
-    let (s, b) = http(addr, "GET", "/api/v1/stage/pixel-geometry", Some(TOKEN), &[], "").await;
+    let (s, b) = http(
+        addr,
+        "GET",
+        "/api/v1/stage/pixel-geometry",
+        Some(TOKEN),
+        &[],
+        "",
+    )
+    .await;
     assert_eq!(s, 200);
     assert!(b.starts_with("LXPG"));
     srv.stop();

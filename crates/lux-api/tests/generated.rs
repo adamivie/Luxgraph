@@ -144,7 +144,12 @@ fn frame_pixels(n: usize, t: usize) -> Vec<[f32; 4]> {
             let x = ((i * 7 + t * 13) % 101) as f32 / 100.0;
             // Only a part of the strip changes per frame, so deltas compress.
             let moving = if (i + t * 3) % 10 < 3 { x } else { 0.25 };
-            [moving, (i % 17) as f32 / 16.0, 1.0 - moving, (i % 5) as f32 / 8.0]
+            [
+                moving,
+                (i % 17) as f32 / 16.0,
+                1.0 - moving,
+                (i % 5) as f32 / 8.0,
+            ]
         })
         .collect()
 }
@@ -172,7 +177,15 @@ fn pixel_fixture(c: &PixelCase) -> (Vec<u8>, Vec<u8>, String) {
     for t in 0..FRAMES {
         let rgbw = frame_pixels(c.pixels, t);
         #[allow(clippy::cast_possible_truncation)]
-        let sub = convert(&rgbw, 0, c.pixels as u32, 1, c.format, PixelTap::Master, &mut conv);
+        let sub = convert(
+            &rgbw,
+            0,
+            c.pixels as u32,
+            1,
+            c.format,
+            PixelTap::Master,
+            &mut conv,
+        );
         expected.extend_from_slice(&conv);
         enc.encode(&sub, &conv, 7, t as u64 * FRAME_NS, false, &mut msgs)
             .unwrap();
@@ -309,12 +322,24 @@ fn lxb1_fixtures_are_up_to_date() {
     for c in &cases {
         let (bin, expected, meta) = pixel_fixture(c);
         check(&dir.join(format!("{}.bin", c.name)), &bin, &mut stale);
-        check(&dir.join(format!("{}.expected.bin", c.name)), &expected, &mut stale);
-        check(&dir.join(format!("{}.json", c.name)), meta.as_bytes(), &mut stale);
+        check(
+            &dir.join(format!("{}.expected.bin", c.name)),
+            &expected,
+            &mut stale,
+        );
+        check(
+            &dir.join(format!("{}.json", c.name)),
+            meta.as_bytes(),
+            &mut stale,
+        );
     }
     let (bin, expected, meta) = values_fixture();
     check(&dir.join("values_mixed.bin"), &bin, &mut stale);
-    check(&dir.join("values_mixed.expected.bin"), &expected, &mut stale);
+    check(
+        &dir.join("values_mixed.expected.bin"),
+        &expected,
+        &mut stale,
+    );
     check(&dir.join("values_mixed.json"), meta.as_bytes(), &mut stale);
     finish(&stale);
 }

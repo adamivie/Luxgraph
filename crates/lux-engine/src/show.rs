@@ -23,6 +23,9 @@ use lux_output::{EncodedBuffers, OutputPlan};
 use lux_render::GraphRuntime;
 use lux_stage::{CompiledStage, LayoutJson};
 
+use crate::preview_bus::PreviewInput;
+use crate::readback::ReadbackInput;
+
 /// A live graph instance of the show (M0: one fixed clip per content track).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgramInstance {
@@ -111,4 +114,18 @@ pub struct ShowSwap {
     /// Set by Render when it applied the package (its fields then hold the previous epoch's
     /// parts).
     pub applied: bool,
+    /// Replacement observation buffers (preview bus, readback) when the epoch outgrew the
+    /// current ones; Control fills this after the compile. After the swap: the replaced ones.
+    pub taps: SwapTaps,
+}
+
+/// Observation buffers Render writes each tick (C8 readback, C9 preview bus), replaced through
+/// the swap like the frame-bus buffers (01 §8.2): Control allocates, Render exchanges pointers,
+/// the old ones travel back in the retired package.
+#[derive(Debug, Default)]
+pub struct SwapTaps {
+    /// New preview-bus input (larger pixel capacity, or after a Render replacement).
+    pub preview: Option<PreviewInput>,
+    /// New readback buffer (sized for the epoch's slot count).
+    pub readback: Option<ReadbackInput>,
 }

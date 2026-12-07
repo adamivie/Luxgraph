@@ -1,4 +1,3 @@
-#![allow(clippy::unimplemented)] // M1a skeleton: owner bodies are `unimplemented!("owner: …")`.
 //! # lux-api
 //!
 //! The engine's control API (01 §10, §11, §15, §21), M1a owner key **api**.
@@ -10,7 +9,19 @@
 //! | [`auth`] | roles, permissions, tokens (01 §15) |
 //! | [`control`] | the API ↔ Control boundary: [`ControlRequest`] over C5, [`Outbound`], [`EngineHandle`], [`ReadbackSnapshot`] (C8 view) |
 //! | [`stream`] | LXB1 binary stream header codec (01 §10.8) and stream frames |
-//! | [`server`] | server configuration; the tokio/axum server is built by the api owner |
+//! | [`server`] | [`server::ApiServer`]: the tokio/axum server (`/ws`, REST, metrics), its configuration and origin/host checks |
+//! | [`session`] | one WebSocket connection: hello/auth, JSON-RPC dispatch, streams, uploads |
+//! | [`hub`] | client registry and fan-out: patch coalescing, resume ring, topics, live state |
+//! | [`outbox`] | per-client prioritized send queue with backpressure (lag reset, latest-wins, stream frames) |
+//! | [`dispatch`] | method table, permissions, parameter parsing, C5 calls with timeouts |
+//! | [`rpc`] | JSON-RPC 2.0 envelopes and batches |
+//! | [`rest`] | REST routes (01 §11) and idempotency |
+//! | [`metrics`] | Prometheus counters |
+//! | [`schema`] | TypeScript (specta) and JSON Schema generation |
+//! | [`curve`] | normalized-control curve formulas and golden vectors |
+//! | [`lxpg`] | LXPG pixel-geometry blob codec |
+//! | [`discovery`] | runtime discovery file and sidecar announcement |
+//! | [`wire`] | wire mirrors of command / document types for schema generation |
 //!
 //! `lux-api` does **not** depend on `lux-engine`: the engine implements [`EngineHandle`] and
 //! passes it to the server, so the dependency points engine → api.
@@ -29,8 +40,8 @@ pub mod proto;
 pub mod rest;
 pub mod rpc;
 pub mod schema;
-pub mod session;
 pub mod server;
+pub mod session;
 pub mod stream;
 pub mod wire;
 

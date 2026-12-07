@@ -415,6 +415,7 @@ impl ShowCompiler {
             encoded,
             prev_state_keys,
             applied: false,
+            taps: crate::show::SwapTaps::default(),
         })
     }
 }

@@ -572,7 +572,8 @@ impl BootJournal {
 }
 
 /// Writes `bytes` to `path` atomically: a temporary sibling is written and fsynced, then
-/// renamed over `path` (and the directory fsynced on Unix).
+/// renamed over `path` (and the directory fsynced on Unix). The file is created user-only
+/// (`0600`) on Unix.
 ///
 /// # Errors
 /// I/O errors.
@@ -587,7 +588,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        // User-only: these files hold crash signatures or token hashes.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);

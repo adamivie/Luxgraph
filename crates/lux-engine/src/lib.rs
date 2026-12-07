@@ -13,6 +13,8 @@ pub mod cli;
 pub mod compile;
 pub mod compiler;
 pub mod control;
+pub mod ctl;
+pub mod doctor;
 pub mod engine;
 pub mod offline;
 pub mod output_thread;
@@ -21,11 +23,13 @@ pub mod preview;
 pub mod preview_bus;
 pub mod readback;
 pub mod render;
+pub mod serve;
 pub mod service;
 pub mod show;
 pub mod signals;
 pub mod supervisor;
 pub mod telemetry;
+pub mod tokens;
 pub mod watchdog;
 
 pub use engine::{

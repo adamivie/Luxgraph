@@ -1,0 +1,1158 @@
+//! [`ControlService`]: the Control-thread loop answering C5 requests (01 §6.3, §9 C5).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender};
+use lux_api::LuxError;
+use lux_api::control::{ControlResponse, ProjectRequest, ReplyTx, RequestBody};
+use lux_api::proto::{
+    EngineStatus, GesturePreemptedMsg, GraphTypesParams, PixelGeometryParams, PixelsStreamParams,
+};
+use lux_api::stream::StreamKind;
+use lux_api::{ControlRequest, EngineHandle as _, Outbound};
+use lux_commands::{
+    BatchOutcome, ClientId, CmdError, CommandEnvelope, CommandProcessor, DocPath, LiveOp,
+    NodeCatalog, Origin, OutputOp,
+};
+use lux_model::Document;
+
+use crate::preview_bus::PreviewCmd;
+use serde_json::Value;
+
+use super::EngineLink;
+
+/// What the Control service needs from the rest of the engine besides the command processor:
+/// compile scheduling, live control into Render (C3), persistence, and show-derived queries.
+/// Every method has a default so the engine can be wired up incrementally; the defaults
+/// answer "not available in this build" (`MethodNotFound`) or do nothing.
+pub trait ControlHost: Send {
+    /// A batch changed the document (forward `outcome.dirty` to the compile scheduler, value
+    /// updates to Render).
+    fn on_batch(&mut self, outcome: &BatchOutcome, doc: &Document) {
+        let _ = (outcome, doc);
+    }
+
+    /// A live op (`live.*`, transport, crossfader, capture) after gesture-ownership
+    /// filtering; resolve it with the installed show's `SlotResolver` and push it to Render.
+    ///
+    /// # Errors
+    /// Resolution / validation errors (reported to the client).
+    fn live(&mut self, origin: &Origin, op: &LiveOp) -> Result<(), LuxError> {
+        let _ = (origin, op);
+        Err(unavailable("live control"))
+    }
+
+    /// Fill in the engine-specific parts of `sys.status` / `engine.status`.
+    fn status(&self, base: EngineStatus) -> EngineStatus {
+        base
+    }
+
+    /// `project.*`. Implementations replace the processor's document on open / new /
+    /// recover (`CommandProcessor::replace_document`) and report it in the result.
+    ///
+    /// # Errors
+    /// Persistence errors.
+    fn project(
+        &mut self,
+        req: ProjectRequest,
+        processor: &mut CommandProcessor,
+    ) -> Result<ProjectDone, LuxError> {
+        let _ = (req, processor);
+        Err(unavailable("project.*"))
+    }
+
+    /// Starts a `project.*` request that may finish later (saves and opens run on the
+    /// persistence thread). The default runs [`ControlHost::project`] synchronously.
+    /// [`ProjectStart::Pending`] parks the reply until [`ControlHost::project_poll`] reports
+    /// the token.
+    ///
+    /// # Errors
+    /// Requests that fail immediately (no project, read-only, busy).
+    fn project_start(
+        &mut self,
+        req: ProjectRequest,
+        processor: &mut CommandProcessor,
+    ) -> Result<ProjectStart, LuxError> {
+        self.project(req, processor).map(ProjectStart::Done)
+    }
+
+    /// Finished deferred `project.*` requests, by the token [`ControlHost::project_start`]
+    /// returned. Called once per service iteration with the processor (an open or recover
+    /// replaces its document here).
+    fn project_poll(
+        &mut self,
+        processor: &mut CommandProcessor,
+    ) -> Vec<(u64, Result<ProjectDone, LuxError>)> {
+        let _ = processor;
+        Vec::new()
+    }
+
+    /// `graph.types` (07 R8).
+    ///
+    /// # Errors
+    /// Unknown graph, or not available.
+    fn graph_types(&self, doc: &Document, p: &GraphTypesParams) -> Result<Value, LuxError> {
+        let _ = (doc, p);
+        Err(unavailable("graph.types"))
+    }
+
+    /// `stage.pixel_geometry`: an LXPG blob (07 R2, [`lux_api::lxpg`]).
+    ///
+    /// # Errors
+    /// Not available.
+    fn pixel_geometry(&self, p: &PixelGeometryParams) -> Result<Vec<u8>, LuxError> {
+        let _ = p;
+        Err(unavailable("stage.pixel_geometry"))
+    }
+
+    /// `params.list`.
+    ///
+    /// # Errors
+    /// Not available.
+    fn params_list(
+        &self,
+        doc: &Document,
+        prefix: Option<&str>,
+        live_only: bool,
+    ) -> Result<Value, LuxError> {
+        let _ = (doc, prefix, live_only);
+        Err(unavailable("params.list"))
+    }
+
+    /// Import a received, hash-verified file into the project's asset store; returns the
+    /// `AssetRef` JSON.
+    ///
+    /// # Errors
+    /// Persistence errors.
+    fn asset_import(
+        &mut self,
+        staged: &std::path::Path,
+        name: &str,
+        sha256: &lux_model::doc::asset::Sha256,
+        mime: Option<&str>,
+    ) -> Result<Value, LuxError> {
+        let _ = (staged, name, sha256, mime);
+        Err(unavailable("asset import"))
+    }
+
+    /// Called once per service iteration (≈ every 10 ms when idle).
+    fn tick(&mut self, now: Instant) {
+        let _ = now;
+    }
+
+    /// `sys.shutdown`: begin an orderly engine shutdown.
+    fn shutdown(&mut self) {}
+}
+
+/// Result of [`ControlHost::project`].
+#[derive(Debug)]
+pub struct ProjectDone {
+    /// Reply to the client.
+    pub response: ControlResponse,
+    /// The processor's document was replaced: clients must re-snapshot.
+    pub doc_replaced: bool,
+    /// The project is now saved (clears the dirty flag).
+    pub saved: Option<lux_persist::SaveReport>,
+}
+
+/// How [`ControlHost::project_start`] answered.
+#[derive(Debug)]
+pub enum ProjectStart {
+    /// Finished now.
+    Done(ProjectDone),
+    /// Running elsewhere; [`ControlHost::project_poll`] reports this token when finished.
+    Pending(u64),
+}
+
+/// A host without engine services (tests, headless tools).
+#[derive(Debug, Default)]
+pub struct NullHost;
+
+impl ControlHost for NullHost {}
+
+fn unavailable(what: &str) -> LuxError {
+    LuxError::MethodNotFound {
+        method: format!("{what} (not available in this engine build)"),
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ClientSession {
+    strict: bool,
+    show_mode: bool,
+}
+
+/// The Control-thread service loop (01 §6.3, §9 C5): owns the [`CommandProcessor`], answers
+/// [`ControlRequest`]s, publishes patches / history / status to the API ([`Outbound`]) and
+/// forwards stream requests to the Preview thread.
+pub struct ControlService {
+    requests: Receiver<ControlRequest>,
+    outbound: tokio::sync::mpsc::Sender<Outbound>,
+    link: Arc<EngineLink>,
+    processor: CommandProcessor,
+    catalog: Arc<dyn NodeCatalog + Send + Sync>,
+    host: Box<dyn ControlHost>,
+    preview: Option<Sender<PreviewCmd>>,
+    clients: HashMap<ClientId, ClientSession>,
+    /// Outbound overflowed: send `doc.reset {reason: "lag"}` once there is room.
+    lagged: bool,
+    dirty: bool,
+    last_status: Option<EngineStatus>,
+    stop: bool,
+    /// Replies of deferred `project.*` requests by host token.
+    pending_projects: HashMap<u64, Option<ReplyTx>>,
+}
+
+impl std::fmt::Debug for ControlService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlService")
+            .field("rev", &self.processor.doc().rev)
+            .field("clients", &self.clients.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ControlService {
+    /// Create the service. `preview` is the Preview thread's command sender
+    /// ([`crate::preview_bus::PreviewThread::sender`]), if previews are enabled.
+    #[must_use]
+    pub fn new(
+        requests: Receiver<ControlRequest>,
+        outbound: tokio::sync::mpsc::Sender<Outbound>,
+        link: Arc<EngineLink>,
+        processor: CommandProcessor,
+        catalog: Arc<dyn NodeCatalog + Send + Sync>,
+        host: Box<dyn ControlHost>,
+        preview: Option<Sender<PreviewCmd>>,
+    ) -> Self {
+        link.publish_rev(processor.doc().rev);
+        Self {
+            requests,
+            outbound,
+            link,
+            processor,
+            catalog,
+            host,
+            preview,
+            clients: HashMap::new(),
+            lagged: false,
+            dirty: false,
+            last_status: None,
+            stop: false,
+            pending_projects: HashMap::new(),
+        }
+    }
+
+    /// The processor (for the engine's own reads).
+    #[must_use]
+    pub const fn processor(&self) -> &CommandProcessor {
+        &self.processor
+    }
+
+    /// Run until `sys.shutdown` or until every C5 sender is gone.
+    pub fn run(mut self) {
+        while self.poll(Duration::from_millis(10)) {}
+    }
+
+    /// Wait up to `timeout` for requests, process everything pending, then run the periodic
+    /// work (txn / gesture expiry, host tick, status publication). Returns `false` once the
+    /// service should stop.
+    pub fn poll(&mut self, timeout: Duration) -> bool {
+        match self.requests.recv_timeout(timeout) {
+            Ok(req) => {
+                self.handle(req);
+                // Bounded drain so periodic work is not starved by a request flood.
+                for _ in 0..1024 {
+                    match self.requests.try_recv() {
+                        Ok(req) => self.handle(req),
+                        Err(_) => break,
+                    }
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => self.stop = true,
+        }
+        let now = Instant::now();
+        for o in self.processor.tick(now) {
+            self.publish_outcome(&o);
+        }
+        self.host.tick(now);
+        for (token, r) in self.host.project_poll(&mut self.processor) {
+            let reply = self.pending_projects.remove(&token).flatten();
+            let r = r.map(|done| self.project_done(done));
+            if let Some(tx) = reply {
+                // The requester may have gone away.
+                let _ = tx.send(r);
+            }
+        }
+        self.publish_status();
+        if self.lagged {
+            let rev = self.processor.doc().rev;
+            if self
+                .outbound
+                .try_send(Outbound::DocReset { rev, reason: "lag" })
+                .is_ok()
+            {
+                self.lagged = false;
+            }
+        }
+        !self.stop
+    }
+
+    fn send(&mut self, msg: Outbound) {
+        match self.outbound.try_send(msg) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => self.lagged = true,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    fn publish_outcome(&mut self, o: &BatchOutcome) {
+        let doc_rev = self.processor.doc().rev;
+        self.link.publish_rev(doc_rev);
+        if let Some(p) = &o.patch {
+            self.dirty = true;
+            self.send(Outbound::Patch(Arc::new(p.clone())));
+        }
+        if o.history_changed {
+            self.send_history();
+        }
+        self.host.on_batch(o, self.processor.doc());
+        for path in &o.release {
+            let _ = self.host.live(
+                &Origin::system(),
+                &LiveOp::ReleaseLive { path: path.clone() },
+            );
+        }
+    }
+
+    fn send_history(&mut self) {
+        let h = self.processor.history();
+        let top = h.top();
+        let msg = Outbound::HistoryChanged {
+            can_undo: h.can_undo(),
+            can_redo: h.can_redo(),
+            top_label: top.map(|e| e.label.clone()),
+            top_origin: top.map(|e| e.origin.clone()),
+        };
+        self.send(msg);
+    }
+
+    fn status(&self) -> EngineStatus {
+        let o = self.link.overrides.load();
+        self.host.status(EngineStatus {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            project: None,
+            doc_rev: self.processor.doc().rev,
+            epoch: self.link.show_info().epoch,
+            dirty: self.dirty,
+            armed: o.armed,
+            blackout: o.blackout,
+            safe_mode: None,
+            render_stalled: o.render_stalled_since.is_some(),
+            compiling: false,
+            render_hz: 0.0,
+        })
+    }
+
+    fn publish_status(&mut self) {
+        let s = self.status();
+        if self.last_status.as_ref() != Some(&s) {
+            self.last_status = Some(s.clone());
+            self.send(Outbound::Status(Arc::new(s)));
+        }
+    }
+
+    fn applied(&mut self, r: Result<BatchOutcome, CmdError>) -> Result<ControlResponse, LuxError> {
+        let o = r?;
+        self.publish_outcome(&o);
+        Ok(ControlResponse::Applied(o.result))
+    }
+
+    #[allow(clippy::too_many_lines)] // one arm per request kind
+    fn handle(&mut self, req: ControlRequest) {
+        let now = Instant::now();
+        let client = req.client;
+        let session = self.clients.get(&client).copied().unwrap_or_default();
+        let fire_and_forget = req.reply.is_none();
+        let catalog = self.catalog.clone();
+        let r: Result<ControlResponse, LuxError> = match &req.body {
+            RequestBody::Connected => {
+                self.clients.insert(client, ClientSession::default());
+                Ok(ControlResponse::Empty)
+            }
+            RequestBody::Disconnected => {
+                self.clients.remove(&client);
+                for o in self.processor.on_disconnect(client, now) {
+                    self.publish_outcome(&o);
+                }
+                if let Some(p) = &self.preview {
+                    let _ = p.try_send(PreviewCmd::CloseClient { client });
+                }
+                Ok(ControlResponse::Empty)
+            }
+            RequestBody::SessionSet { show_mode, strict } => {
+                let s = self.clients.entry(client).or_default();
+                if let Some(v) = show_mode {
+                    s.show_mode = *v;
+                }
+                if let Some(v) = strict {
+                    s.strict = *v;
+                }
+                Ok(ControlResponse::Empty)
+            }
+            RequestBody::Apply(env) => {
+                if let Err(e) = lux_api::auth::authorize_commands(&req.grant, env.commands.iter()) {
+                    req.respond(Err(e));
+                    return;
+                }
+                let mut env = env.clone();
+                env.client = client;
+                let r =
+                    self.processor
+                        .apply(env, &req.origin, catalog.as_ref(), session.strict, now);
+                self.applied(r)
+            }
+            RequestBody::Validate { commands, .. } => {
+                let env = CommandEnvelope {
+                    client,
+                    seq: 0,
+                    commands: commands.clone(),
+                    label: None,
+                    undo: lux_commands::UndoPolicy::default(),
+                    group: None,
+                    base_rev: None,
+                    dry_run: true,
+                };
+                match self
+                    .processor
+                    .apply(env, &req.origin, catalog.as_ref(), true, now)
+                {
+                    Ok(o) => Ok(ControlResponse::Json(serde_json::json!({
+                        "ok": true,
+                        "errors": [],
+                        "diagnostics": o.result.diagnostics,
+                        "dirty": dirty_names(&o.dirty),
+                    }))),
+                    Err(e) => {
+                        let e = LuxError::from(e);
+                        Ok(ControlResponse::Json(serde_json::json!({
+                            "ok": false,
+                            "errors": [e.to_rpc().data],
+                            "diagnostics": [],
+                            "dirty": [],
+                        })))
+                    }
+                }
+            }
+            RequestBody::Undo { scope } => {
+                let r = self
+                    .processor
+                    .undo(*scope, &req.origin, catalog.as_ref(), now);
+                self.applied(r)
+            }
+            RequestBody::Redo => {
+                let r = self.processor.redo(&req.origin, catalog.as_ref(), now);
+                self.applied(r)
+            }
+            RequestBody::HistoryList { limit } => Ok(ControlResponse::History(
+                self.processor.history().list(*limit as usize),
+            )),
+            RequestBody::HistoryJump { entry } => self.history_jump(*entry, &req.origin, now),
+            RequestBody::TxnBegin { label } => Ok(ControlResponse::Txn(self.processor.txn_begin(
+                client,
+                label.clone(),
+                now,
+            ))),
+            RequestBody::TxnCommit { txn } => {
+                let r = self.processor.txn_commit(client, *txn);
+                self.applied(r)
+            }
+            RequestBody::TxnAbort { txn } => self
+                .processor
+                .txn_abort(client, *txn, catalog.as_ref(), now)
+                .map_err(LuxError::from)
+                .map(|(report, o)| {
+                    self.publish_outcome(&o);
+                    ControlResponse::TxnAborted(report)
+                }),
+            RequestBody::GestureBegin(g) => {
+                let contested: Vec<String> = g
+                    .paths
+                    .iter()
+                    .filter(|p| self.processor.live_owned_by_other(p, client))
+                    .map(|p| p.as_str().to_owned())
+                    .collect();
+                self.processor
+                    .gesture_begin(client, g.clone())
+                    .map_err(LuxError::from)
+                    .map(|res| {
+                        for prev in &res.preempted {
+                            for path in &contested {
+                                self.send(Outbound::GesturePreempted {
+                                    client: *prev,
+                                    msg: GesturePreemptedMsg {
+                                        // The preempted gesture's id is not tracked here;
+                                        // clients match on `path`.
+                                        gesture: 0,
+                                        path: path.clone(),
+                                        by: client.0,
+                                    },
+                                });
+                            }
+                        }
+                        ControlResponse::Gesture(res)
+                    })
+            }
+            RequestBody::GestureEnd(g) => {
+                match self
+                    .processor
+                    .gesture_end(&req.origin, g.clone(), catalog.as_ref(), now)
+                {
+                    Ok((outcome, release)) => {
+                        for path in release {
+                            let _ = self.host.live(&req.origin, &LiveOp::ReleaseLive { path });
+                        }
+                        Ok(match outcome {
+                            Some(o) => {
+                                self.publish_outcome(&o);
+                                ControlResponse::Applied(o.result)
+                            }
+                            None => ControlResponse::Empty,
+                        })
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            }
+            RequestBody::Live(op) => self.live(&req.origin, op, fire_and_forget),
+            RequestBody::LiveMany(ops) => {
+                let mut first_err = None;
+                for op in ops {
+                    if let Err(e) = self.live(&req.origin, op, fire_and_forget) {
+                        first_err.get_or_insert(e);
+                    }
+                }
+                first_err.map_or(Ok(ControlResponse::Empty), Err)
+            }
+            RequestBody::Snapshot { paths } => {
+                let doc = self.processor.doc();
+                let value = match paths {
+                    None => lux_commands::view::snapshot(doc),
+                    Some(ps) => {
+                        let mut m = serde_json::Map::new();
+                        for p in ps {
+                            if let Ok(v) = lux_commands::view::get(doc, p, None) {
+                                m.insert(p.to_string(), v);
+                            }
+                        }
+                        Value::Object(m)
+                    }
+                };
+                Ok(ControlResponse::Doc {
+                    rev: doc.rev,
+                    value,
+                })
+            }
+            RequestBody::Get { path, depth } => {
+                let doc = self.processor.doc();
+                lux_commands::view::get(doc, path, *depth)
+                    .map(|value| ControlResponse::Doc {
+                        rev: doc.rev,
+                        value,
+                    })
+                    .map_err(|_| LuxError::NotFound {
+                        what: "path".to_owned(),
+                        id: path.to_string(),
+                    })
+            }
+            RequestBody::Query(q) => query(self.processor.doc(), q).map(ControlResponse::Json),
+            RequestBody::ParamsList { prefix, live_only } => self
+                .host
+                .params_list(self.processor.doc(), prefix.as_deref(), *live_only)
+                .map(ControlResponse::Json),
+            RequestBody::Status => Ok(ControlResponse::Status(Box::new(self.status()))),
+            RequestBody::GraphTypes(p) => self
+                .host
+                .graph_types(self.processor.doc(), p)
+                .map(ControlResponse::Json),
+            RequestBody::PixelGeometry(p) => {
+                self.host.pixel_geometry(p).map(ControlResponse::Bytes)
+            }
+            RequestBody::AssetImport {
+                staged,
+                name,
+                sha256,
+                mime,
+            } => self
+                .host
+                .asset_import(staged, name, sha256, mime.as_deref())
+                .map(ControlResponse::Json),
+            RequestBody::Project(p) => {
+                match self.host.project_start(p.clone(), &mut self.processor) {
+                    Ok(ProjectStart::Done(done)) => Ok(self.project_done(done)),
+                    Ok(ProjectStart::Pending(token)) => {
+                        self.pending_projects.insert(token, req.reply);
+                        return;
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            RequestBody::StreamOpen {
+                stream_id,
+                spec,
+                sink,
+            } => self.stream_open(client, *stream_id, spec, sink.clone()),
+            RequestBody::StreamUpdate {
+                stream_id,
+                force_keyframe,
+                rate_hz,
+                params,
+            } => {
+                let params = params
+                    .clone()
+                    .map(serde_json::from_value::<PixelsStreamParams>)
+                    .transpose()
+                    .map_err(LuxError::invalid_params);
+                params.and_then(|params| {
+                    self.preview_cmd(PreviewCmd::Update {
+                        client,
+                        stream_id: *stream_id,
+                        force_keyframe: *force_keyframe,
+                        rate_hz: *rate_hz,
+                        params,
+                    })
+                })
+            }
+            RequestBody::StreamClose { stream_id } => self.preview_cmd(PreviewCmd::Close {
+                client,
+                stream_id: *stream_id,
+            }),
+            RequestBody::Shutdown => {
+                self.host.shutdown();
+                self.stop = true;
+                Ok(ControlResponse::Empty)
+            }
+            _ => Err(unavailable("request")),
+        };
+        if fire_and_forget && let Err(error) = &r {
+            let (method, path) = describe(&req.body);
+            self.send(Outbound::ClientError {
+                client,
+                method,
+                path,
+                error: error.clone(),
+            });
+        }
+        req.respond(r);
+    }
+
+    fn live(
+        &mut self,
+        origin: &Origin,
+        op: &LiveOp,
+        _fire_and_forget: bool,
+    ) -> Result<ControlResponse, LuxError> {
+        let ov = &self.link.overrides;
+        match op {
+            // A preempted gesture's later values are ignored (01 §14.2).
+            LiveOp::SetLive { path, .. } | LiveOp::SetLiveNormalized { path, .. }
+                if self.processor.live_owned_by_other(path, origin.client) =>
+            {
+                return Ok(ControlResponse::Empty);
+            }
+            LiveOp::Output(o) => {
+                match o {
+                    OutputOp::Arm => ov.set_armed(true),
+                    OutputOp::Disarm => ov.set_armed(false),
+                    OutputOp::Blackout { on } => ov.set_blackout(*on),
+                    OutputOp::Freeze { on } => ov.set_freeze(*on),
+                    OutputOp::MasterDim { level } => ov.set_master_dim(*level),
+                    _ => return Err(unavailable("output op")),
+                }
+                self.publish_status();
+                return Ok(ControlResponse::Empty);
+            }
+            LiveOp::Panic => {
+                // Panic: dark now, and every live override released (01 §16.2).
+                ov.set_blackout(true);
+                self.publish_status();
+                let _ = self
+                    .host
+                    .live(origin, &LiveOp::ReleaseAllLive { scope: None });
+                return Ok(ControlResponse::Empty);
+            }
+            _ => {}
+        }
+        self.host.live(origin, op).map(|()| ControlResponse::Empty)
+    }
+
+    fn history_jump(
+        &mut self,
+        entry: lux_commands::UndoEntryId,
+        origin: &Origin,
+        now: Instant,
+    ) -> Result<ControlResponse, LuxError> {
+        let items = self.processor.history().list(usize::MAX);
+        let Some(target) = items.iter().find(|i| i.id == entry) else {
+            return Err(LuxError::NotFound {
+                what: "history entry".to_owned(),
+                id: entry.0.to_string(),
+            });
+        };
+        let redo = target.redo;
+        let catalog = self.catalog.clone();
+        let mut last = None;
+        for _ in 0..items.len() {
+            if self.processor.history().top().map(|e| e.id) == Some(entry) {
+                break;
+            }
+            let r = if redo {
+                self.processor.redo(origin, catalog.as_ref(), now)
+            } else {
+                self.processor.undo(
+                    lux_commands::undo::UndoScope::Global,
+                    origin,
+                    catalog.as_ref(),
+                    now,
+                )
+            };
+            let o = r?;
+            self.publish_outcome(&o);
+            last = Some(o.result);
+        }
+        Ok(ControlResponse::Applied(last.unwrap_or_else(|| {
+            lux_commands::ApplyResult {
+                rev: self.processor.doc().rev,
+                ..lux_commands::ApplyResult::default()
+            }
+        })))
+    }
+
+    /// Publishes the effects of a finished `project.*` request and returns its reply.
+    fn project_done(&mut self, done: ProjectDone) -> ControlResponse {
+        if done.doc_replaced {
+            let rev = self.processor.doc().rev;
+            self.link.publish_rev(rev);
+            self.dirty = false;
+            self.send(Outbound::DocReset {
+                rev,
+                reason: "project_open",
+            });
+            self.send_history();
+        }
+        if let Some(report) = done.saved {
+            self.dirty = false;
+            self.send(Outbound::Saved(report));
+        }
+        self.publish_status();
+        done.response
+    }
+
+    /// Marks the document as changed since the last save (recovered from autosave).
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn preview_cmd(&self, cmd: PreviewCmd) -> Result<ControlResponse, LuxError> {
+        let p = self
+            .preview
+            .as_ref()
+            .ok_or_else(|| unavailable("pixel preview"))?;
+        p.try_send(cmd)
+            .map_err(|_| LuxError::Busy { retry_after_ms: 50 })?;
+        Ok(ControlResponse::Empty)
+    }
+
+    fn stream_open(
+        &self,
+        client: ClientId,
+        stream_id: u16,
+        spec: &lux_api::control::StreamSpec,
+        sink: lux_api::control::StreamSink,
+    ) -> Result<ControlResponse, LuxError> {
+        match spec.kind {
+            StreamKind::Pixels => {
+                let params: PixelsStreamParams = if spec.params.is_null() {
+                    PixelsStreamParams::default()
+                } else {
+                    serde_json::from_value(spec.params.clone()).map_err(LuxError::invalid_params)?
+                };
+                self.preview_cmd(PreviewCmd::Open {
+                    client,
+                    stream_id,
+                    params,
+                    rate_hz: spec.rate_hz,
+                    sink,
+                })
+            }
+            _ => Err(unavailable(&format!("{:?} streams", spec.kind))),
+        }
+    }
+}
+
+/// `(method, path)` of a fire-and-forget request, for `client.error`.
+fn describe(body: &RequestBody) -> (&'static str, Option<String>) {
+    match body {
+        RequestBody::Live(op) => ("live.set", live_path(op)),
+        RequestBody::LiveMany(ops) => ("live.set", ops.first().and_then(live_path)),
+        RequestBody::StreamOpen { .. } => ("stream.open", None),
+        RequestBody::StreamUpdate { .. } => ("stream.update", None),
+        RequestBody::StreamClose { .. } => ("stream.close", None),
+        _ => ("request", None),
+    }
+}
+
+fn live_path(op: &LiveOp) -> Option<String> {
+    match op {
+        LiveOp::SetLive { path, .. }
+        | LiveOp::SetLiveNormalized { path, .. }
+        | LiveOp::ReleaseLive { path }
+        | LiveOp::Trigger { path } => Some(path.as_str().to_owned()),
+        _ => None,
+    }
+}
+
+fn dirty_names(d: &lux_model::DirtySet) -> Vec<String> {
+    let mut out = Vec::new();
+    if d.needs_compile() {
+        out.push("compile".to_owned());
+    }
+    if !d.value_updates.is_empty() {
+        out.push("values".to_owned());
+    }
+    if !d.graphs.is_empty() {
+        out.push("graphs".to_owned());
+    }
+    if !d.props.is_empty() || !d.controllers.is_empty() {
+        out.push("stage".to_owned());
+    }
+    out
+}
+
+/// `doc.query` (01 §10.6): the items of the collection at `from` (array elements or object
+/// members), optionally filtered by one predicate on a field (a `/`-separated path inside the
+/// item), projected to `fields`, paged by `limit` / `cursor` (an opaque offset).
+fn query(doc: &Document, q: &lux_api::proto::Query) -> Result<Value, LuxError> {
+    use lux_api::proto::PredicateOp as Op;
+    let from = DocPath::parse(&q.from).map_err(LuxError::invalid_params)?;
+    let coll = lux_commands::view::get(doc, &from, None).map_err(|_| LuxError::NotFound {
+        what: "path".to_owned(),
+        id: q.from.clone(),
+    })?;
+    let base = q.from.trim_end_matches('/');
+    let items: Vec<(String, Value)> = match coll {
+        Value::Array(a) => a
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (format!("{base}/{i}"), v))
+            .collect(),
+        Value::Object(m) => m
+            .into_iter()
+            .map(|(k, v)| (format!("{base}/{k}"), v))
+            .collect(),
+        _ => {
+            return Err(LuxError::invalid_params(
+                "`from` must name an array or object",
+            ));
+        }
+    };
+    let field = |v: &Value, f: &str| -> Value {
+        let ptr = format!("/{}", f.trim_start_matches('/'));
+        v.pointer(&ptr).cloned().unwrap_or(Value::Null)
+    };
+    let matches = |v: &Value| -> bool {
+        let Some(p) = &q.filter else { return true };
+        let x = field(v, &p.field);
+        let num = |a: &Value| a.as_f64();
+        match p.op {
+            Op::Eq => x == p.value,
+            Op::Ne => x != p.value,
+            Op::Lt => matches!((num(&x), num(&p.value)), (Some(a), Some(b)) if a < b),
+            Op::Gt => matches!((num(&x), num(&p.value)), (Some(a), Some(b)) if a > b),
+            Op::Contains => match (&x, &p.value) {
+                (Value::String(s), Value::String(t)) => s.contains(t.as_str()),
+                (Value::Array(a), v) => a.contains(v),
+                _ => false,
+            },
+            Op::HasTag => field(v, "tags")
+                .as_array()
+                .is_some_and(|tags| tags.contains(&p.value)),
+            Op::Matches => match (&x, &p.value) {
+                (Value::String(s), Value::String(pat)) => glob_match(pat, s),
+                _ => false,
+            },
+        }
+    };
+    let offset: usize = q
+        .cursor
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| LuxError::invalid_params("bad cursor"))?
+        .unwrap_or(0);
+    let limit = q.limit.map_or(1000, |l| l as usize).min(10_000);
+    let filtered: Vec<(String, Value)> = items.into_iter().filter(|(_, v)| matches(v)).collect();
+    let total = filtered.len();
+    let page: Vec<Value> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(path, v)| {
+            let value = match &q.fields {
+                None => v,
+                Some(fs) => Value::Object(fs.iter().map(|f| (f.clone(), field(&v, f))).collect()),
+            };
+            serde_json::json!({ "path": path, "value": value })
+        })
+        .collect();
+    let next = offset + page.len();
+    let mut out = serde_json::json!({ "rev": doc.rev.0, "items": page });
+    if next < total {
+        out["cursor"] = Value::from(next.to_string());
+    }
+    Ok(out)
+}
+
+/// `*` / `?` glob.
+fn glob_match(pat: &str, s: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
+    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod control_service_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use lux_api::auth::{Role, RoleGrant};
+    use lux_api::control::ReplyTx;
+    use lux_commands::ClientId;
+    use lux_core::rt::event::ClientKind;
+    use serde_json::json;
+
+    use super::*;
+    use crate::service::RegistryCatalog;
+    use lux_graph::NodeRegistry;
+
+    struct Rig {
+        svc: ControlService,
+        link: Arc<EngineLink>,
+        out: tokio::sync::mpsc::Receiver<Outbound>,
+    }
+
+    fn rig() -> Rig {
+        let overrides = Arc::new(lux_core::rt::OutputOverrides::default());
+        let (link, rx, out_tx) = EngineLink::new(overrides);
+        let out = link.take_outbound().unwrap();
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/first-light");
+        let doc = lux_model::load_project(&root).unwrap().document;
+        let processor = CommandProcessor::new(
+            doc,
+            lux_commands::ProcessorConfig::default(),
+            lux_core::IdGen::deterministic(1, 0),
+        );
+        let catalog = Arc::new(RegistryCatalog(Arc::new(NodeRegistry::builtin())));
+        let svc = ControlService::new(
+            rx,
+            out_tx,
+            link.clone(),
+            processor,
+            catalog,
+            Box::new(NullHost),
+            None,
+        );
+        Rig { svc, link, out }
+    }
+
+    fn req(
+        client: u32,
+        body: RequestBody,
+    ) -> (
+        ControlRequest,
+        tokio::sync::oneshot::Receiver<Result<ControlResponse, LuxError>>,
+    ) {
+        let (tx, rx): (ReplyTx, _) = tokio::sync::oneshot::channel();
+        (
+            ControlRequest {
+                client: ClientId(client),
+                origin: Origin {
+                    client: ClientId(client),
+                    kind: ClientKind::Studio,
+                    user: None,
+                    session: None,
+                },
+                grant: Arc::new(RoleGrant::builtin(Role::Editor, ClientKind::Studio)),
+                body,
+                reply: Some(tx),
+            },
+            rx,
+        )
+    }
+
+    fn call(r: &mut Rig, client: u32, body: RequestBody) -> Result<ControlResponse, LuxError> {
+        let (q, mut rx) = req(client, body);
+        r.link.control().try_send(q).unwrap();
+        assert!(r.svc.poll(Duration::from_millis(100)));
+        rx.try_recv().unwrap()
+    }
+
+    #[test]
+    fn apply_publishes_patch_history_and_status() {
+        let mut r = rig();
+        call(&mut r, 2, RequestBody::Connected).unwrap();
+        while r.out.try_recv().is_ok() {}
+        let env: CommandEnvelope = serde_json::from_value(json!({"seq": 1, "commands": [
+            {"kind": "set", "args": {"path": "/project/name", "value": "Svc"}}]}))
+        .unwrap();
+        let ControlResponse::Applied(a) = call(&mut r, 2, RequestBody::Apply(env)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(r.link.doc_rev(), a.rev);
+        let mut kinds = Vec::new();
+        while let Ok(m) = r.out.try_recv() {
+            kinds.push(match m {
+                Outbound::Patch(p) => {
+                    assert_eq!(p.origin.seq, Some(1));
+                    "patch"
+                }
+                Outbound::HistoryChanged { can_undo, .. } => {
+                    assert!(can_undo);
+                    "history"
+                }
+                Outbound::Status(s) => {
+                    assert!(s.dirty);
+                    "status"
+                }
+                _ => "other",
+            });
+        }
+        assert_eq!(kinds, ["patch", "history", "status"]);
+        let ControlResponse::Doc { value, .. } = call(
+            &mut r,
+            2,
+            RequestBody::Get {
+                path: DocPath::parse("/project/name").unwrap(),
+                depth: None,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(value, json!("Svc"));
+        call(
+            &mut r,
+            2,
+            RequestBody::Undo {
+                scope: lux_commands::undo::UndoScope::Global,
+            },
+        )
+        .unwrap();
+        let ControlResponse::History(h) =
+            call(&mut r, 2, RequestBody::HistoryList { limit: 10 }).unwrap()
+        else {
+            panic!()
+        };
+        assert!(h.iter().any(|i| i.redo));
+    }
+
+    #[test]
+    fn output_ops_drive_overrides_and_unavailable_features_say_so() {
+        let mut r = rig();
+        call(
+            &mut r,
+            2,
+            RequestBody::Live(LiveOp::Output(OutputOp::Blackout { on: true })),
+        )
+        .unwrap();
+        assert!(r.link.overrides.load().blackout);
+        r.link.blackout(false);
+        assert!(!r.link.overrides.load().blackout);
+        let e = call(
+            &mut r,
+            2,
+            RequestBody::GraphTypes(GraphTypesParams {
+                graph: "g".into(),
+                instance: None,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(e.rpc_code(), -32601);
+        // Fire-and-forget errors become client.error.
+        let (mut q, _) = req(
+            3,
+            RequestBody::Live(LiveOp::Trigger {
+                path: "/master/intensity".parse().unwrap(),
+            }),
+        );
+        q.reply = None;
+        r.link.control().try_send(q).unwrap();
+        r.svc.poll(Duration::from_millis(100));
+        let mut saw = false;
+        while let Ok(m) = r.out.try_recv() {
+            if let Outbound::ClientError { client, path, .. } = m {
+                assert_eq!(client, ClientId(3));
+                assert_eq!(path.as_deref(), Some("/master/intensity"));
+                saw = true;
+            }
+        }
+        assert!(saw);
+    }
+
+    #[test]
+    fn query_filters_and_pages() {
+        let r = rig();
+        let doc = r.svc.processor().doc();
+        let q: lux_api::proto::Query =
+            serde_json::from_value(json!({"from": "/graphs", "limit": 1})).unwrap();
+        let v = query(doc, &q).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+        assert!(
+            v["items"][0]["path"]
+                .as_str()
+                .unwrap()
+                .starts_with("/graphs/")
+        );
+        let q: lux_api::proto::Query = serde_json::from_value(
+            json!({"from": "/graphs", "where": {"field": "name", "op": "matches", "value": "*"}}),
+        )
+        .unwrap();
+        assert!(
+            !query(doc, &q).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(glob_match("a*c?", "abbbcd"));
+        assert!(!glob_match("a*c", "abd"));
+    }
+
+    #[test]
+    fn shutdown_stops_the_loop() {
+        let mut r = rig();
+        let (q, _rx) = req(2, RequestBody::Shutdown);
+        r.link.control().try_send(q).unwrap();
+        assert!(!r.svc.poll(Duration::from_millis(100)));
+    }
+}

@@ -1,0 +1,26 @@
+# RT crate clippy configuration (01 §19.2). Clippy reads the nearest clippy.toml, so this file
+# repeats the workspace settings and adds the RT disallowed lists for this crate only; the
+# workspace root clippy.toml stays authoritative for the shared keys.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+too-many-arguments-threshold = 9
+type-complexity-threshold = 300
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "no locks on RT threads (01 §19.2); use rtrb / atomics / ArcSwap" },
+    { path = "std::sync::RwLock", reason = "no locks on RT threads (01 §19.2); use ArcSwap / triple buffers" },
+    { path = "std::sync::Condvar", reason = "no blocking on RT threads (01 §19.2)" },
+    { path = "std::net::TcpStream", reason = "no blocking I/O in RT crates (01 §19.2)" },
+    { path = "std::fs::File", reason = "no file I/O in RT crates (01 §19.2); Control loads, RT consumes" },
+]
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "RT pacing uses lux_core::sleep_until / Clock::wait_until (01 §4.4)" },
+    # std::fs::{read, read_to_string, write} are not listed here: this crate's integration
+    # tests build fixture projects with them (clippy.toml cannot exempt tests).
+    { path = "std::fs::File::open", reason = "no file I/O in RT crates (01 §19.2)" },
+    { path = "std::fs::File::create", reason = "no file I/O in RT crates (01 §19.2)" },
+    { path = "std::io::stdin", reason = "no blocking I/O in RT crates (01 §19.2)" },
+    { path = "std::process::Command::new", reason = "no process spawning in RT crates" },
+]

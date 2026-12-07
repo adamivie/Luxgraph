@@ -2,7 +2,13 @@
 //! the C5 boundary, plus test hooks (inject outbound messages, publish readbacks, record live
 //! ops, produce pixel streams).
 
-#![allow(dead_code, unreachable_pub, clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    dead_code,
+    unreachable_pub,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic
+)]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +23,9 @@ use lux_api::server::{ApiServer, ServerConfig};
 use lux_api::stream::pixels::{
     PixelEncoder, PixelEncoderConfig, PixelEncoding, PixelFormat, PixelTap, convert,
 };
-use lux_api::{ControlRequest, ControlTx, EngineHandle, LuxError, Outbound, ReadbackSnapshot, ShowInfo};
+use lux_api::{
+    ControlRequest, ControlTx, EngineHandle, LuxError, Outbound, ReadbackSnapshot, ShowInfo,
+};
 use lux_commands::{CommandProcessor, LiveOp, NodeCatalog, ProcessorConfig};
 use lux_core::{DocRev, IdGen};
 use serde_json::{Value, json};
@@ -91,7 +99,9 @@ impl FakeEngine {
 
 fn demo_doc() -> lux_model::Document {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/first-light");
-    lux_model::load_project(&root).expect("first-light loads").document
+    lux_model::load_project(&root)
+        .expect("first-light loads")
+        .document
 }
 
 /// Start the fake engine's Control thread.
@@ -119,7 +129,9 @@ pub fn fake_engine() -> Arc<FakeEngine> {
         while let Ok(req) = c5_rx.recv() {
             let now = Instant::now();
             let name = format!("{:?}", req.body);
-            seen.lock().unwrap().push(name.split([' ', '(', '{']).next().unwrap_or("").to_owned());
+            seen.lock()
+                .unwrap()
+                .push(name.split([' ', '(', '{']).next().unwrap_or("").to_owned());
             let publish = |o: &lux_commands::BatchOutcome| {
                 if let Some(patch) = &o.patch {
                     let _ = out_tx.try_send(Outbound::Patch(Arc::new(patch.clone())));
@@ -151,14 +163,12 @@ pub fn fake_engine() -> Arc<FakeEngine> {
                     rev: p.doc().rev,
                     value: lux_commands::view::snapshot(p.doc()),
                 }),
-                RequestBody::Get { path, depth } => {
-                    lux_commands::view::get(p.doc(), path, *depth)
-                        .map(|value| ControlResponse::Doc {
-                            rev: p.doc().rev,
-                            value,
-                        })
-                        .map_err(|reason| LuxError::ValidationFailed { index: 0, reason })
-                }
+                RequestBody::Get { path, depth } => lux_commands::view::get(p.doc(), path, *depth)
+                    .map(|value| ControlResponse::Doc {
+                        rev: p.doc().rev,
+                        value,
+                    })
+                    .map_err(|reason| LuxError::ValidationFailed { index: 0, reason }),
                 RequestBody::Status => Ok(ControlResponse::Status(Box::new(EngineStatus {
                     version: "test".into(),
                     doc_rev: p.doc().rev,
@@ -186,7 +196,9 @@ pub fn fake_engine() -> Arc<FakeEngine> {
                     live.lock().unwrap().extend(ops.iter().cloned());
                     Ok(ControlResponse::Empty)
                 }
-                RequestBody::StreamOpen { stream_id, sink, .. } => {
+                RequestBody::StreamOpen {
+                    stream_id, sink, ..
+                } => {
                     spawn_pixels(*stream_id, sink.clone());
                     Ok(ControlResponse::Empty)
                 }
@@ -201,7 +213,12 @@ pub fn fake_engine() -> Arc<FakeEngine> {
                         g.encode(lux_api::lxpg::LxpgFields::parse(None).unwrap()),
                     ))
                 }
-                RequestBody::AssetImport { staged, sha256, name, .. } => {
+                RequestBody::AssetImport {
+                    staged,
+                    sha256,
+                    name,
+                    ..
+                } => {
                     let size = std::fs::metadata(staged).map(|m| m.len()).unwrap_or(0);
                     Ok(ControlResponse::Json(json!({
                         "id": "01JFG00000000000000000AS01",
@@ -222,15 +239,27 @@ pub fn fake_engine() -> Arc<FakeEngine> {
 /// Three rgb8 pixel frames on `stream_id`.
 fn spawn_pixels(stream_id: u16, sink: tokio::sync::mpsc::Sender<StreamFrame>) {
     std::thread::spawn(move || {
-        let mut enc = PixelEncoder::new(PixelEncoderConfig::new(stream_id, PixelEncoding::DeltaLz4));
+        let mut enc =
+            PixelEncoder::new(PixelEncoderConfig::new(stream_id, PixelEncoding::DeltaLz4));
         let mut buf = Vec::new();
         let mut out = Vec::new();
         for t in 0..3u64 {
             #[allow(clippy::cast_precision_loss)]
-            let rgbw: Vec<[f32; 4]> = (0..16).map(|i| [i as f32 / 16.0, t as f32 / 4.0, 0.0, 0.0]).collect();
-            let sub = convert(&rgbw, 0, 16, 1, PixelFormat::Rgb8, PixelTap::Master, &mut buf);
+            let rgbw: Vec<[f32; 4]> = (0..16)
+                .map(|i| [i as f32 / 16.0, t as f32 / 4.0, 0.0, 0.0])
+                .collect();
+            let sub = convert(
+                &rgbw,
+                0,
+                16,
+                1,
+                PixelFormat::Rgb8,
+                PixelTap::Master,
+                &mut buf,
+            );
             out.clear();
-            enc.encode(&sub, &buf, 1, t * 16_000_000, false, &mut out).unwrap();
+            enc.encode(&sub, &buf, 1, t * 16_000_000, false, &mut out)
+                .unwrap();
             for m in &out {
                 let _ = sink.blocking_send(StreamFrame {
                     stream_id,
@@ -302,8 +331,10 @@ impl Client {
     pub async fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
-        self.send_text(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string())
-            .await;
+        self.send_text(
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string(),
+        )
+        .await;
         self.wait_response(id).await
     }
 

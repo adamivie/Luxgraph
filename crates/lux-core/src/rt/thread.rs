@@ -1,9 +1,8 @@
 //! Thread priority classes and promotion (01 §3.2).
 //!
-//! M0 implements Linux only: `SCHED_FIFO` for the RT classes with a nice-value fallback, and
-//! nice values for the normal classes. On other platforms promotion is a no-op that logs a
-//! warning. Promotion **never fails**: the outcome is reported as a [`PromotionResult`].
-//! macOS time-constraint policy, Windows MMCSS and rtkit are M1.
+//! The OS backends live in [`super::os`]: Linux `SCHED_FIFO` → rtkit → nice, macOS
+//! time-constraint policy → QoS, Windows MMCSS → thread priority. Promotion **never fails**:
+//! the outcome is reported as a [`PromotionResult`].
 
 use std::fmt;
 use std::time::Duration;
@@ -55,7 +54,7 @@ impl ThreadClass {
     }
 }
 
-/// Timing hints for time-constraint schedulers (used by macOS in M1; ignored on Linux).
+/// Timing hints for time-constraint schedulers (macOS; ignored elsewhere).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct RtParams {
     /// Nominal period.
@@ -108,91 +107,12 @@ impl fmt::Display for PromotionResult {
 ///
 /// Call once at thread start, outside any RT section (it may allocate for the result text).
 pub fn promote_current_thread(class: ThreadClass, rt: Option<RtParams>) -> PromotionResult {
-    let _ = rt; // used by the macOS backend (M1)
-    let result = imp::promote(class);
+    let result = super::os::promote(class, rt);
     match &result {
         PromotionResult::Full => tracing::debug!(?class, "thread promotion: full"),
         other => tracing::warn!(?class, outcome = %other, "thread promotion not full"),
     }
     result
-}
-
-#[cfg(target_os = "linux")]
-mod imp {
-    use super::{PromotionResult, ThreadClass};
-
-    fn errno_text() -> String {
-        std::io::Error::last_os_error().to_string()
-    }
-
-    /// Sets the nice value of the calling *thread* (Linux: per-thread via tid).
-    fn set_nice(nice: i32) -> Result<(), String> {
-        // SAFETY: `gettid` has no preconditions.
-        let tid = unsafe { libc::gettid() };
-        let Ok(who) = libc::id_t::try_from(tid) else {
-            return Err("invalid tid".to_owned());
-        };
-        // SAFETY: plain syscall wrapper; arguments are valid values.
-        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, who, nice) };
-        if rc == 0 { Ok(()) } else { Err(errno_text()) }
-    }
-
-    fn set_fifo(prio: i32) -> Result<(), String> {
-        let param = libc::sched_param {
-            sched_priority: prio,
-        };
-        // SAFETY: `pthread_self` is always valid for the calling thread; `param` is a valid
-        // pointer for the duration of the call.
-        let rc =
-            unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::from_raw_os_error(rc).to_string())
-        }
-    }
-
-    pub(super) fn promote(class: ThreadClass) -> PromotionResult {
-        match class.fifo_priority() {
-            Some(prio) => match set_fifo(prio) {
-                Ok(()) => PromotionResult::Full,
-                Err(why_fifo) => match set_nice(class.nice()) {
-                    Ok(()) => PromotionResult::Degraded {
-                        got: format!("SCHED_OTHER nice {}", class.nice()),
-                        why: format!("SCHED_FIFO {prio}: {why_fifo}"),
-                    },
-                    Err(why_nice) => {
-                        // Leave the thread at nice 0 (its default); report degraded.
-                        let _ = set_nice(0);
-                        PromotionResult::Degraded {
-                            got: "SCHED_OTHER nice 0".to_owned(),
-                            why: format!(
-                                "SCHED_FIFO {prio}: {why_fifo}; nice {}: {why_nice}",
-                                class.nice()
-                            ),
-                        }
-                    }
-                },
-            },
-            None => match set_nice(class.nice()) {
-                Ok(()) => PromotionResult::Full,
-                Err(why) => PromotionResult::None {
-                    why: format!("nice {}: {why}", class.nice()),
-                },
-            },
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-mod imp {
-    use super::{PromotionResult, ThreadClass};
-
-    pub(super) fn promote(_class: ThreadClass) -> PromotionResult {
-        PromotionResult::None {
-            why: "thread promotion is not implemented on this platform in M0".to_owned(),
-        }
-    }
 }
 
 #[cfg(test)]

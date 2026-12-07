@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use lux_commands::{ClientId, DocPatch, DocPath};
-use lux_core::rt::event::ClientKind;
 use lux_commands::AnyId as Ulid;
+use lux_commands::{ClientId, DocPatch, DocPath};
 use lux_core::DocRev;
+use lux_core::rt::event::ClientKind;
 use serde::Serialize;
 
 use crate::auth::RoleGrant;
@@ -137,7 +137,12 @@ impl ClientEntry {
     }
 
     /// Update a stream's params (for resume).
-    pub fn update_stream(&self, stream_id: u16, rate_hz: Option<f32>, params: Option<serde_json::Value>) {
+    pub fn update_stream(
+        &self,
+        stream_id: u16,
+        rate_hz: Option<f32>,
+        params: Option<serde_json::Value>,
+    ) {
         let mut st = lock(&self.state);
         if let Some(s) = st.streams.iter_mut().find(|o| o.stream_id == stream_id) {
             if let Some(r) = rate_hz {
@@ -214,7 +219,13 @@ impl PatchRing {
             return None;
         }
         let first = self.patches.iter().position(|(p, _)| p.base_rev == rev)?;
-        Some(self.patches.iter().skip(first).map(|(p, _)| p.clone()).collect())
+        Some(
+            self.patches
+                .iter()
+                .skip(first)
+                .map(|(p, _)| p.clone())
+                .collect(),
+        )
     }
 }
 
@@ -336,7 +347,9 @@ impl Hub {
                     self.deliver_patch(&entry, &p, None);
                 }
                 st.clients.insert(entry.id, entry.clone());
-                self.metrics.clients.store(st.clients.len() as u64, Ordering::Relaxed);
+                self.metrics
+                    .clients
+                    .store(st.clients.len() as u64, Ordering::Relaxed);
                 return Attached {
                     client: entry,
                     resumed: Some(true),
@@ -354,7 +367,9 @@ impl Hub {
             state: Mutex::new(ClientState::default()),
         });
         st.clients.insert(id, entry.clone());
-        self.metrics.clients.store(st.clients.len() as u64, Ordering::Relaxed);
+        self.metrics
+            .clients
+            .store(st.clients.len() as u64, Ordering::Relaxed);
         Attached {
             client: entry,
             resumed: resume.map(|_| false),
@@ -377,7 +392,9 @@ impl Hub {
                 },
             );
         }
-        self.metrics.clients.store(st.clients.len() as u64, Ordering::Relaxed);
+        self.metrics
+            .clients
+            .store(st.clients.len() as u64, Ordering::Relaxed);
     }
 
     /// Connected clients.
@@ -677,7 +694,10 @@ impl Hub {
                     }
                     st.last_client_error.insert(key, now);
                 }
-                let data = error.to_rpc().data.unwrap_or(LuxErrorData(serde_json::Value::Null));
+                let data = error
+                    .to_rpc()
+                    .data
+                    .unwrap_or(LuxErrorData(serde_json::Value::Null));
                 c.outbox.push_control(notification_text(
                     "client.error",
                     &ClientErrorMsg {
@@ -822,10 +842,12 @@ mod tests {
                 label: None,
                 seq,
             },
-            ops: vec![serde_json::from_value::<PatchOp>(json!({
-                "op": "replace", "path": path, "value": base
-            }))
-            .unwrap()],
+            ops: vec![
+                serde_json::from_value::<PatchOp>(json!({
+                    "op": "replace", "path": path, "value": base
+                }))
+                .unwrap(),
+            ],
             filtered: false,
         })
     }
@@ -887,7 +909,11 @@ mod tests {
         assert_eq!(ta[0]["params"]["origin"]["seq"], json!(9));
         let tb = texts(&b);
         assert_eq!(tb[0]["method"], "doc.patch");
-        assert!(tb[0]["params"]["origin"].get("seq").is_none_or(serde_json::Value::is_null));
+        assert!(
+            tb[0]["params"]["origin"]
+                .get("seq")
+                .is_none_or(serde_json::Value::is_null)
+        );
         assert!(texts(&c).is_empty());
     }
 

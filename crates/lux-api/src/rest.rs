@@ -32,7 +32,9 @@ use tokio::io::AsyncWriteExt;
 
 use crate::auth::{Permission, RoleGrant, authorize_commands};
 use crate::control::{ControlResponse, ProjectRequest, RequestBody};
-use crate::dispatch::{self, Caller, output_op, param_path, parse, response_json, transport_op, via_json};
+use crate::dispatch::{
+    self, Caller, output_op, param_path, parse, response_json, transport_op, via_json,
+};
 use crate::error::LuxError;
 use crate::hub::REST_CLIENT;
 use crate::proto::{
@@ -66,10 +68,13 @@ impl IdempotencyCache {
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if m.len() >= IDEMPOTENCY_KEYS {
-            if let Some(oldest) = m.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) {
-                m.remove(&oldest);
-            }
+        if m.len() >= IDEMPOTENCY_KEYS
+            && let Some(oldest) = m
+                .iter()
+                .min_by_key(|(_, (t, _, _))| *t)
+                .map(|(k, _)| k.clone())
+        {
+            m.remove(&oldest);
         }
         m.insert(key, (Instant::now(), status, v));
     }
@@ -179,7 +184,9 @@ async fn health(State(ctx): State<Arc<Ctx>>) -> Response {
 
 async fn status(State(ctx): State<Arc<Ctx>>, headers: HeaderMap) -> ApiResult {
     let c = guard(&ctx, &headers, Some(Permission::READ))?;
-    Ok(ok(response_json(call(&ctx, &c, RequestBody::Status).await?)))
+    Ok(ok(response_json(
+        call(&ctx, &c, RequestBody::Status).await?,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -212,9 +219,18 @@ async fn doc_get(
     Query(q): Query<DocQuery>,
 ) -> ApiResult {
     let c = guard(&ctx, &headers, Some(Permission::READ))?;
-    let path = lux_commands::DocPath::parse(&q.path).map_err(|e| err(LuxError::invalid_params(e)))?;
+    let path =
+        lux_commands::DocPath::parse(&q.path).map_err(|e| err(LuxError::invalid_params(e)))?;
     Ok(ok(response_json(
-        call(&ctx, &c, RequestBody::Get { path, depth: q.depth }).await?,
+        call(
+            &ctx,
+            &c,
+            RequestBody::Get {
+                path,
+                depth: q.depth,
+            },
+        )
+        .await?,
     )))
 }
 
@@ -225,7 +241,9 @@ async fn doc_query(
 ) -> ApiResult {
     let c = guard(&ctx, &headers, Some(Permission::READ))?;
     let p: DocQueryParams = parse(body).map_err(err)?;
-    Ok(ok(response_json(call(&ctx, &c, RequestBody::Query(p.select)).await?)))
+    Ok(ok(response_json(
+        call(&ctx, &c, RequestBody::Query(p.select)).await?,
+    )))
 }
 
 static REST_SEQ: AtomicU64 = AtomicU64::new(1 << 40);
@@ -244,16 +262,18 @@ async fn commands(
         let s = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
         return Ok((s, axum::Json(v)).into_response());
     }
-    if let Value::Object(m) = &mut body {
-        if !m.contains_key("seq") {
-            m.insert("seq".to_owned(), json!(REST_SEQ.fetch_add(1, Ordering::Relaxed)));
-        }
+    if let Value::Object(m) = &mut body
+        && !m.contains_key("seq")
+    {
+        m.insert(
+            "seq".to_owned(),
+            json!(REST_SEQ.fetch_add(1, Ordering::Relaxed)),
+        );
     }
     let mut env: CommandEnvelope = parse(body).map_err(err)?;
     env.client = REST_CLIENT;
     authorize_commands(&c.grant, env.commands.iter()).map_err(err)?;
-    let (status, v) = match dispatch::call(ctx.engine.as_ref(), &c, RequestBody::Apply(env)).await
-    {
+    let (status, v) = match dispatch::call(ctx.engine.as_ref(), &c, RequestBody::Apply(env)).await {
         Ok(r) => (200, response_json(r)),
         Err(e) => (e.http_status(), json!({ "error": e.to_rpc() })),
     };
@@ -330,7 +350,9 @@ async fn param_put(
                 value: body.value,
                 smoothing_ms: None,
             };
-            Ok(ok(response_json(call(&ctx, &c, RequestBody::Live(op)).await?)))
+            Ok(ok(response_json(
+                call(&ctx, &c, RequestBody::Live(op)).await?,
+            )))
         }
         ParamWriteMode::Doc => {
             // A one-shot gesture: begin + commit with the final value (one undo entry).
@@ -351,7 +373,9 @@ async fn param_put(
                 "final": { path: body.value },
             }))
             .map_err(err)?;
-            Ok(ok(response_json(call(&ctx, &c, RequestBody::GestureEnd(end)).await?)))
+            Ok(ok(response_json(
+                call(&ctx, &c, RequestBody::GestureEnd(end)).await?,
+            )))
         }
     }
 }
@@ -464,20 +488,29 @@ async fn project(
         }
     };
     let c = guard(&ctx, &headers, Some(perm))?;
-    Ok(ok(response_json(call(&ctx, &c, RequestBody::Project(req)).await?)))
+    Ok(ok(response_json(
+        call(&ctx, &c, RequestBody::Project(req)).await?,
+    )))
 }
 
 /// `POST /api/v1/assets`: raw body, `X-Lux-Sha256` (required), `X-Lux-Name` (default
 /// `upload`), `Content-Type` as MIME. Streamed to a staging file, hash-verified, imported.
 async fn assets(State(ctx): State<Arc<Ctx>>, headers: HeaderMap, body: Body) -> ApiResult {
     let c = guard(&ctx, &headers, Some(Permission::DOC_EDIT))?;
-    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let h = |n: &str| {
+        headers
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
     let want = h("x-lux-sha256")
         .ok_or_else(|| err(LuxError::invalid_params("missing X-Lux-Sha256")))?
         .to_ascii_lowercase();
-    let sha256 = want
-        .parse::<lux_model::doc::asset::Sha256>()
-        .map_err(|_| err(LuxError::invalid_params("X-Lux-Sha256 must be 64 hex digits")))?;
+    let sha256 = want.parse::<lux_model::doc::asset::Sha256>().map_err(|_| {
+        err(LuxError::invalid_params(
+            "X-Lux-Sha256 must be 64 hex digits",
+        ))
+    })?;
     let name = h("x-lux-name").unwrap_or_else(|| "upload".to_owned());
     let mime = h("content-type");
     let dir = ctx.config.upload_dir();
@@ -551,11 +584,9 @@ async fn pixel_geometry(
     crate::lxpg::LxpgFields::parse(q.fields.as_deref())
         .map_err(|f| err(LuxError::invalid_params(format!("unknown field `{f}`"))))?;
     match call(&ctx, &c, RequestBody::PixelGeometry(q)).await? {
-        ControlResponse::Bytes(b) => Ok((
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            b,
-        )
-            .into_response()),
+        ControlResponse::Bytes(b) => {
+            Ok(([(header::CONTENT_TYPE, "application/octet-stream")], b).into_response())
+        }
         other => Ok(ok(response_json(other))),
     }
 }
@@ -566,9 +597,21 @@ async fn metrics(State(ctx): State<Arc<Ctx>>, headers: HeaderMap) -> ApiResult {
     }
     #[allow(clippy::cast_precision_loss)] // gauges
     let extra = [
-        ("lux_engine_doc_rev", "Current document revision", ctx.engine.doc_rev().0 as f64),
-        ("lux_engine_epoch", "Installed show epoch", ctx.engine.show_info().epoch.0 as f64),
-        ("lux_api_uptime_seconds", "API uptime", ctx.started.elapsed().as_secs_f64()),
+        (
+            "lux_engine_doc_rev",
+            "Current document revision",
+            ctx.engine.doc_rev().0 as f64,
+        ),
+        (
+            "lux_engine_epoch",
+            "Installed show epoch",
+            ctx.engine.show_info().epoch.0 as f64,
+        ),
+        (
+            "lux_api_uptime_seconds",
+            "API uptime",
+            ctx.started.elapsed().as_secs_f64(),
+        ),
     ];
     Ok((
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],

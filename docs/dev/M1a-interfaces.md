@@ -175,7 +175,12 @@ entries only. The M1a-interfaces pass has already added `tokio`, `axum`, `specta
 | `auth.rs` | `Permission` (string newtype plus constants); `Role` (with built-in permission sets); `RoleGrant::new` strips `safety.config` for Agent and CoPilot clients (implemented and tested); `command_permissions(&Command)`; `TokenVerifier` | 01 §15 |
 | `control.rs` | `ControlRequest { client, origin, grant, body: RequestBody, reply: Option<oneshot> }`; `RequestBody` (all Control-bound methods); `ControlResponse`; `ProjectRequest`; `StreamSpec`, `StreamSink`, `StreamFrame`; `Outbound`; `ShowInfo`; `ReadbackSnapshot` + `TransportView`; `EngineHandle`; `submit` (try_send → `Busy`); `C5_CAPACITY = 4096` | 01 §9, §10 |
 | `stream.rs` | `Lxb1Header::{encode, decode}`, `StreamKind` (1..7, `0x80` upload), `FrameFlags`, `Lxb1Error`, `HEADER_LEN`, `MAX_CHUNK`. **Implemented**, with a golden-bytes test. | 01 §10.8, §10.10 |
-| `server.rs` | `ServerConfig` (bind `127.0.0.1:7340`, auth mode, origins, limits), `AuthMode`, `ApiServer::{start, local_addr, stop}`, `ServerError` | 01 §10.1, §11, §15 |
+| `server.rs` | `DEFAULT_PORT = 7700`; `ServerConfig` (bind `127.0.0.1:7700`, auth mode, origins, limits, rates, upload dir), `AuthMode`, `ApiServer::{start(config, engine, auth: Arc<dyn TokenVerifier>), local_addr, client_count, stop}`, `ServerError` | 01 §10.1, §11, §15 |
+| `session.rs`, `hub.rs`, `outbox.rs`, `dispatch.rs`, `rpc.rs` | WebSocket connection (hello/auth, dispatch, values streams, uploads, `live.set` coalescing); client registry and fan-out (patch coalescing, resume ring, topics, `live.state` at 30 Hz); per-client prioritized outbox (responses > reliable > latest-wins > lossy > stream frames; overflow sets lagging and sends `doc.reset{reason:"lag"}`); method table and permissions; JSON-RPC envelopes | 01 §10 |
+| `rest.rs`, `metrics.rs` | REST routes and idempotency cache; Prometheus `/metrics` | 01 §11 |
+| `schema.rs`, `wire.rs`, `curve.rs` | specta TS (`apps/studio/src/gen/{proto,compat,curves}.ts`, checked by `tests/generated.rs`, rewrite with `LUX_UPDATE_GEN=1`) and JSON Schema (`schema.get`, `GET /api/v1/schema`); wire mirrors of command/document types; curve formulas with golden vectors | 01 §5.2, §10.11 |
+| `lxpg.rs` | LXPG pixel-geometry blob (`stage.pixel_geometry`) | 07 R2 |
+| `discovery.rs` | `RuntimeFile` (`<runtime_dir>/luxgraph/engine-<port>.json`, mode 0600), `runtime_dir`, `SidecarAnnounce` | 01 §2.3, §18.3 |
 
 ### 3.5 `lux-engine` additions (`crates/lux-engine/src`)
 
@@ -184,8 +189,8 @@ entries only. The M1a-interfaces pass has already added `tokio`, `axum`, `specta
 | `compiler/mod.rs` | compiler | `CompileConfig` (33 ms / 500 ms / 30 s); `CompileJobId`; `CompileReason`; `CompileJob { id, doc: Box<Document>, rev, dirty, epoch, render_hz, reason, cancel }`; `CompileOutcome { id, rev, result: Result<Box<ShowSwap>, CompileError>, duration, cancelled }`; `CompileScheduler::{note_dirty, poll, on_outcome, tick, next_deadline}`; `CompilerThread::{spawn, jobs, outcomes, shutdown}`; `C20_CAPACITY = 1` | 01 §7 |
 | `compiler/graveyard.rs` | compiler | `Graveyard::{spawn, bury}`; `Tomb { Show, Swap }`; `GracePool<S>::{park, revive, expire}`; `GraceKey`; `GraceConfig` (60 s, 256 MiB) | 01 §7.6, C38 |
 | `readback.rs` | compiler | `Readback` (preallocated; `with_capacity`, `to_snapshot`) | 01 §5.6, C8 |
-| `preview_bus.rs` | api | `PreviewTap`, `PreviewTaps` (atomic subscriber mask), `PreviewFrame` (preallocated), `PreviewThread` | 01 §10.8, C9 |
-| `service/mod.rs` | api | `EngineLink` (implements `EngineHandle`, with `ArcSwap` readback/show, atomic rev, outbound receiver); `RegistryCatalog` (implements `NodeCatalog`, owned by commands); `ControlService::{new, run}` | 01 §6.3, C5 |
+| `preview_bus.rs` | api | `preview_bus(capacity) -> (PreviewInput, PreviewOutputs, Arc<PreviewTaps>)`; `PreviewTap`, `PreviewTaps` (atomic subscriber mask), `PreviewFrame` (preallocated, triple-buffered); `PreviewInput::{wants, write}` (Render side, no alloc/locks); `PreviewThread::{spawn(outputs, taps), sender, shutdown}` taking `PreviewCmd { Open, Update, Close, CloseClient, Shutdown }` | 01 §10.8, C9 |
+| `service/mod.rs` | api | `EngineLink` (implements `EngineHandle`, with `ArcSwap` readback/show, atomic rev, outbound receiver); `RegistryCatalog` (implements `NodeCatalog`, owned by commands). `service/control.rs`: `ControlService::{new(requests, outbound, link, processor, catalog, host: Box<dyn ControlHost>, preview: Option<Sender<PreviewCmd>>), poll, run}`; `ControlHost` (engine hooks with defaults: `on_batch`, `live`, `status`, `project`, `graph_types`, `pixel_geometry`, `params_list`, `asset_import`, `tick`, `shutdown`); `NullHost`; `ProjectDone` | 01 §6.3, C5 |
 | `watchdog/mod.rs` | supervisor | `StallPolicy { Hold, FadeToBlack, Blackout }`; `ThreadRole`; `WatchedThread`; `WatchdogConfig`; `SupervisorEvent`; `RestartBudget` (3 per 60 s, implemented and tested); `BootRecord`, `BootJournal` (crash-loop rule implemented and tested; load/store left to the owner) | 01 §16 |
 
 ---
@@ -249,8 +254,8 @@ synchronous, so Control never awaits. The API serializes `ControlResponse` as th
 * `blackout(on)` writes the `OutputOverrides` atomics directly (01 §16.2), so blackout works even
   when Control is stalled.
 
-**Streams.** `RequestBody::StreamOpen { spec, sink }`:
-1. Control allocates the stream id and forwards it to the Preview thread.
+**Streams.** `RequestBody::StreamOpen { stream_id, spec, sink }`:
+1. The API allocates the stream id (per connection); Control forwards the open to the Preview thread.
 2. The Preview thread updates `PreviewTaps`.
 3. The Preview thread encodes frames once per distinct param set (`Lxb1Header` + lz4/delta).
 4. It `try_send`s `StreamFrame`s into each subscribing connection's sink.

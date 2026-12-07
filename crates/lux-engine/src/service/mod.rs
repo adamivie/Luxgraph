@@ -6,7 +6,6 @@
 //! [`lux_commands::CommandProcessor`], the [`CompileScheduler`](crate::compiler::CompileScheduler)
 //! and the persistence worker handle, and implements [`lux_api::EngineHandle`] through
 //! [`EngineLink`].
-#![allow(clippy::unimplemented)] // M1a skeleton: owner bodies are `unimplemented!("owner: …")`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +20,10 @@ use lux_graph::params::ParamVal;
 use lux_graph::registry::{ParamDescriptor, ParamKind};
 use lux_model::doc::graph::NodeTypeRef;
 use serde_json::Value;
+
+mod control;
+
+pub use control::{ControlHost, ControlService, NullHost, ProjectDone, ProjectStart};
 
 /// Shared state between the Control thread and the API.
 #[derive(Debug)]
@@ -95,8 +98,7 @@ impl EngineHandle for EngineLink {
     }
 
     fn blackout(&self, on: bool) {
-        let _ = (on, &self.overrides);
-        unimplemented!("owner: api agent")
+        self.overrides.set_blackout(on);
     }
 }
 
@@ -218,37 +220,6 @@ fn numbers_f32(v: &Value) -> Vec<f32> {
             .map(|k| o.get(*k).and_then(f).unwrap_or(0.0))
             .collect(),
         _ => Vec::new(),
-    }
-}
-
-/// The Control thread's service loop.
-#[derive(Debug)]
-pub struct ControlService {
-    requests: Receiver<ControlRequest>,
-    outbound: tokio::sync::mpsc::Sender<Outbound>,
-    link: Arc<EngineLink>,
-}
-
-impl ControlService {
-    /// Assemble the service (the engine wires processor, scheduler, compiler and persistence
-    /// handles in through further constructor arguments as the owners build them).
-    #[must_use]
-    pub fn new(
-        requests: Receiver<ControlRequest>,
-        outbound: tokio::sync::mpsc::Sender<Outbound>,
-        link: Arc<EngineLink>,
-    ) -> Self {
-        Self {
-            requests,
-            outbound,
-            link,
-        }
-    }
-
-    /// Run until `sys.shutdown` / engine stop.
-    pub fn run(self) {
-        let _ = (&self.requests, &self.outbound, &self.link);
-        unimplemented!("owner: api agent")
     }
 }
 

@@ -36,7 +36,22 @@ pub enum SetError {
 /// [`SetError`].
 pub fn resolve_set(show: &CompiledShow, set: &SetArg) -> Result<(SlotId, [f32; 4]), SetError> {
     let path = ParamPath::new(&set.path).map_err(|e| SetError::BadPath(e.to_string()))?;
-    let slot = show.params.slot(&path).ok_or(SetError::Unknown)?;
+    resolve_value(show, &path, &set.value)
+}
+
+/// Resolves a live value for `path` (canonical document JSON, `live.set` values, document
+/// value-only updates) to `(slot, value)` in the slot encoding, clamped to the parameter's
+/// range. See [`resolve_set`] for the accepted shapes.
+///
+/// # Errors
+/// [`SetError::Unknown`] if the show has no slot for `path`, [`SetError::BadValue`] if the
+/// value does not fit.
+pub fn resolve_value(
+    show: &CompiledShow,
+    path: &ParamPath,
+    value: &serde_json::Value,
+) -> Result<(SlotId, [f32; 4]), SetError> {
+    let slot = show.params.slot(path).ok_or(SetError::Unknown)?;
     let meta = show.params.meta(slot).ok_or(SetError::Unknown)?;
 
     // Graph params know their full kind (enum options, colours).
@@ -44,7 +59,7 @@ pub fn resolve_set(show: &CompiledShow, set: &SetArg) -> Result<(SlotId, [f32; 4
         if let Some(i) = g.params.slot_ids.iter().position(|s| *s == Some(slot))
             && let Some(info) = g.params.slots.get(i)
         {
-            return match info.kind.decode(&set.value) {
+            return match info.kind.decode(value) {
                 Ok(ParamVal::Num(v)) => Ok((slot, meta.clamp(v))),
                 Ok(ParamVal::Text(_)) => Err(SetError::BadValue(
                     "text parameters are structural and cannot be set live".to_owned(),
@@ -54,9 +69,9 @@ pub fn resolve_set(show: &CompiledShow, set: &SetArg) -> Result<(SlotId, [f32; 4
         }
     }
 
-    // Mixer blend mode by name.
+    // Mixer blend mode by name (documents carry the index already).
     if path.as_str().ends_with("/mixer/blend")
-        && let serde_json::Value::String(name) = &set.value
+        && let serde_json::Value::String(name) = value
     {
         let mode = BlendMode::M0
             .iter()
@@ -74,14 +89,12 @@ pub fn resolve_set(show: &CompiledShow, set: &SetArg) -> Result<(SlotId, [f32; 4
         return Ok((slot, meta.clamp([f32::from(mode.index()), 0.0, 0.0, 0.0])));
     }
 
-    meta.encode_json(&set.value)
-        .map(|v| (slot, v))
-        .ok_or_else(|| {
-            SetError::BadValue(format!(
-                "expected a value of kind {:?}, got {}",
-                meta.kind, set.value
-            ))
-        })
+    meta.encode_json(value).map(|v| (slot, v)).ok_or_else(|| {
+        SetError::BadValue(format!(
+            "expected a value of kind {:?}, got {value}",
+            meta.kind
+        ))
+    })
 }
 
 /// The `ControlEvent` for a resolved `--set` (live override from a script, jump, epoch of the

@@ -41,8 +41,8 @@ use lux_core::time::{Epoch, FrameIndex, MonoNs};
 use crate::encode::{EncoderKind, SendCtx, SeqState, artnet};
 use crate::frame::{FrameBusReader, FrameOut};
 use crate::net::{BATCH_MAX, Datagram, SocketConfig, UdpSender};
-use crate::plan::{DevicePlan, DeviceTimingRt, OutputPlan};
 use crate::overlay::DimClasses;
+use crate::plan::{DevicePlan, DeviceTimingRt, OutputPlan};
 
 #[path = "scheduler_fx.rs"]
 mod fx;
@@ -1151,7 +1151,16 @@ fn frame_job(
         (false, Some(dfx)) => {
             fx::send_device_fx(d, sock, frame, now, content_black, counters, h, dfx);
         }
-        _ => send_device(d, sock, black || content_black, frame, now, false, counters, h),
+        _ => send_device(
+            d,
+            sock,
+            black || content_black,
+            frame,
+            now,
+            false,
+            counters,
+            h,
+        ),
     }
     counters.device_frames.fetch_add(1, Ordering::Relaxed);
     if let Some(h) = h {

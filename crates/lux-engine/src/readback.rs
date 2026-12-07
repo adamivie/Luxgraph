@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwapOption;
 use lux_api::ReadbackSnapshot;
 use lux_api::control::TransportView;
+use lux_core::rt::SlotState;
 use lux_core::{Epoch, FrameIndex, MonoNs};
 use lux_show::transport::{PlayStateTag, TransportSnapshot};
 
@@ -53,6 +54,48 @@ impl Readback {
         }
     }
 
+    /// Number of slots this buffer holds.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.resolved.len()
+    }
+
+    /// Fills the buffer from Render's slot table (tick end). Real-time safe: no allocation, no
+    /// lock; slots beyond [`Self::capacity`] are ignored (Control replaces the buffer before
+    /// it installs an epoch with a different slot count).
+    pub fn fill(
+        &mut self,
+        epoch: Epoch,
+        frame: FrameIndex,
+        frame_time: MonoNs,
+        slots: &[SlotState],
+        transport: TransportSnapshot,
+    ) {
+        self.epoch = epoch;
+        self.frame = frame;
+        self.frame_time = frame_time;
+        self.transport = Some(transport);
+        self.live_mask.fill(0);
+        self.arr_mask.fill(0);
+        let mut bta = false;
+        for (i, (s, out)) in slots.iter().zip(self.resolved.iter_mut()).enumerate() {
+            *out = s.resolved;
+            let (word, bit) = (i / 64, 1u64 << (i % 64));
+            if s.live_active
+                && let Some(w) = self.live_mask.get_mut(word)
+            {
+                *w |= bit;
+            }
+            if s.arr_overridden {
+                bta = true;
+                if let Some(w) = self.arr_mask.get_mut(word) {
+                    *w |= bit;
+                }
+            }
+        }
+        self.bta_needed = bta;
+    }
+
     /// Immutable API view (allocates; Control thread only).
     #[must_use]
     pub fn to_snapshot(&self) -> ReadbackSnapshot {
@@ -78,6 +121,17 @@ impl Readback {
             transport,
         }
     }
+}
+
+/// Render's end of the C8 triple buffer.
+pub type ReadbackInput = triple_buffer::Input<Readback>;
+/// Control's end of the C8 triple buffer.
+pub type ReadbackOutput = triple_buffer::Output<Readback>;
+
+/// Creates the C8 triple buffer for an epoch with `slots` slots (Control; allocates).
+#[must_use]
+pub fn readback_buffer(slots: usize) -> (ReadbackInput, ReadbackOutput) {
+    triple_buffer::triple_buffer(&Readback::with_capacity(slots))
 }
 
 /// Control-side republisher of the C8 readback (01 §5.6): turns the newest Render readback

@@ -38,6 +38,8 @@ use lux_output::{EncodedBuffers, FrameBusWriter, install_black, run_color_pass};
 use lux_render::{GraphRuntime, StateStore};
 use lux_show::TransportState;
 
+use crate::preview_bus::{PreviewInput, PreviewTap};
+use crate::readback::ReadbackInput;
 use crate::show::{CompiledShow, ShowSwap};
 
 /// Most control events drained per tick (01 §8.1); the remainder waits for the next tick.
@@ -122,6 +124,10 @@ pub struct RenderIo {
     pub heartbeat: Arc<Heartbeat>,
     /// Allocation-guard violations counted inside the RT sections of the Render thread.
     pub rt_violations: Arc<AtomicU64>,
+    /// Preview bus (C9): written only for taps with subscribers.
+    pub preview: Option<PreviewInput>,
+    /// Readback (C8): resolved slot values, live masks and transport, every tick.
+    pub readback: Option<ReadbackInput>,
 }
 
 /// Counters a [`Renderer`] keeps across ticks (diagnostics; not shared).
@@ -353,6 +359,9 @@ impl Renderer {
             fx: &fx,
         };
         let master = mixer.run(slots.as_slice(), &mut tracks);
+        if let Some(preview) = self.io.preview.as_mut() {
+            publish_master_preview(preview, &master, show.epoch, frame, frame_time);
+        }
         let t_mix = self.clock.now();
         stats.add_phase(Phase::Graphs, ns_between(t_mod, t_mix));
 
@@ -433,6 +442,11 @@ impl Renderer {
         let node_count = u16::try_from(show.graphs.iter().map(|g| g.nodes.len()).sum::<usize>())
             .unwrap_or(u16::MAX);
         self.io.frame_bus.publish();
+        if let Some(rb) = self.io.readback.as_mut() {
+            rb.input_buffer_mut()
+                .fill(show.epoch, frame, frame_time, slots.as_slice(), snap);
+            rb.publish();
+        }
         if self
             .pending_encoded
             .as_ref()
@@ -487,6 +501,14 @@ impl Renderer {
         let old_show = self.state.show.replace(Arc::clone(&sw.show));
         let epoch = sw.show.epoch;
         self.state.epoch = epoch;
+
+        // Replacement observation buffers: exchanged, the old ones ride back in the box.
+        if sw.taps.preview.is_some() {
+            mem::swap(&mut self.io.preview, &mut sw.taps.preview);
+        }
+        if sw.taps.readback.is_some() {
+            mem::swap(&mut self.io.readback, &mut sw.taps.readback);
+        }
 
         // Replacement frame buffers (supersede any partially consumed set).
         if let Some(enc) = sw.encoded.take()
@@ -626,6 +648,34 @@ impl Renderer {
             }
         }
     }
+}
+
+/// Copies the master frame into the preview bus when the master tap has subscribers (tick
+/// step 6½). Real-time safe: bounded copy into the preallocated frame, no allocation.
+fn publish_master_preview(
+    preview: &mut PreviewInput,
+    master: &FrameRef<'_>,
+    epoch: Epoch,
+    frame: FrameIndex,
+    frame_time: MonoNs,
+) {
+    preview.write(PreviewTap::Master, |f| {
+        f.epoch = epoch;
+        f.frame = frame;
+        f.frame_time = frame_time;
+        f.frozen = false;
+        let n = master.r.len().min(f.rgba.len());
+        let at = |plane: &[f32], i: usize| plane.get(i).copied().unwrap_or(0.0);
+        for (i, px) in f.rgba.iter_mut().enumerate().take(n) {
+            *px = [
+                at(master.r, i),
+                at(master.g, i),
+                at(master.b, i),
+                at(master.w, i),
+            ];
+        }
+        f.len = u32::try_from(n).unwrap_or(u32::MAX);
+    });
 }
 
 /// Copies the live part of a slot across epochs (01 §7.6 "live slot values").

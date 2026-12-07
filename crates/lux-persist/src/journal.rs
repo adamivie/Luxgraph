@@ -289,6 +289,18 @@ impl JournalWriter {
             .then(|| self.last_sync + Duration::from_millis(u64::from(self.fsync_every_ms)))
     }
 
+    /// Hands buffered lines to the operating system without an fsync, so they survive a
+    /// process crash (`kill -9`); power loss is still covered only by the fsync policy.
+    ///
+    /// # Errors
+    /// [`JournalError::Io`].
+    pub fn flush(&mut self) -> Result<(), JournalError> {
+        self.out.flush().map_err(|source| JournalError::Io {
+            path: self.path.clone(),
+            source,
+        })
+    }
+
     /// Flush and fsync now.
     ///
     /// # Errors

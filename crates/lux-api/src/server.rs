@@ -364,7 +364,7 @@ fn router(ctx: Arc<Ctx>) -> Router {
         .with_state(ctx)
 }
 
-fn header_str<'a>(h: &'a HeaderMap, name: header::HeaderName) -> Option<&'a str> {
+fn header_str(h: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     h.get(name).and_then(|v| v.to_str().ok())
 }
 
@@ -373,7 +373,10 @@ pub(crate) fn check_host_origin(ctx: &Ctx, headers: &HeaderMap) -> Result<(), Re
     if !ctx.origins.host_allowed(header_str(headers, header::HOST)) {
         return Err((StatusCode::FORBIDDEN, "host not allowed").into_response());
     }
-    if !ctx.origins.origin_allowed(header_str(headers, header::ORIGIN)) {
+    if !ctx
+        .origins
+        .origin_allowed(header_str(headers, header::ORIGIN))
+    {
         return Err((StatusCode::FORBIDDEN, "origin not allowed").into_response());
     }
     Ok(())

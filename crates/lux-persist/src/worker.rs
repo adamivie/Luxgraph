@@ -27,7 +27,7 @@ use lux_model::Document;
 use crate::journal::{JournalHeader, JournalLine, JournalWriter};
 use crate::layout::autosave;
 use crate::lock::{HEARTBEAT_EVERY, LockOutcome, ProjectLock};
-use crate::recovery;
+use crate::recovery::{self, RecoveryCandidate, RecoveryPlan};
 use crate::store::{
     LoadError, LoadedProject, OpenOpts, ProjectDigest, ProjectLocation, ProjectStore, SaveError,
     SaveOpts, SaveReport,
@@ -48,6 +48,16 @@ pub enum PersistJob {
         path: PathBuf,
         /// Options.
         opts: OpenOpts,
+        /// Correlation id echoed in the event.
+        req: u64,
+    },
+    /// Create a new project from the built-in blank template at `path` (directory or `.zip`
+    /// per its extension) and open it; answered with [`PersistEvent::Opened`].
+    Create {
+        /// Path.
+        path: PathBuf,
+        /// Project name.
+        name: String,
         /// Correlation id echoed in the event.
         req: u64,
     },
@@ -94,6 +104,15 @@ pub enum PersistJob {
     },
     /// Append journal lines (batched by Control).
     Journal(Vec<JournalLine>),
+    /// Read an autosave snapshot and its journal ([`ProjectStore::load_recovery`]); answered
+    /// with [`PersistEvent::RecoveryLoaded`]. Replaying it is the caller's job (it owns the
+    /// command processor).
+    LoadRecovery {
+        /// The candidate (from [`LoadedProject::recovery`]).
+        candidate: Box<RecoveryCandidate>,
+        /// Correlation id echoed in the event.
+        req: u64,
+    },
     /// Close the open project: flush the journal, write the clean marker, release the lock.
     Close {
         /// Correlation id.
@@ -101,6 +120,10 @@ pub enum PersistJob {
     },
     /// Clean shutdown: close the open project (if any) and exit.
     Shutdown,
+    /// Unclean stop (the engine restarts itself after a failure): flush and fsync the journal
+    /// and release the lock, but write **no** clean marker, so the next open recovers the
+    /// unsaved edits from the autosave; then exit.
+    Suspend,
 }
 
 /// Results back to Control.
@@ -134,6 +157,13 @@ pub enum PersistEvent {
         rev: DocRev,
         /// Snapshot directory (may be the fallback location).
         dir: PathBuf,
+    },
+    /// A recovery plan was read.
+    RecoveryLoaded {
+        /// Correlation id.
+        req: u64,
+        /// Result.
+        result: Result<Box<RecoveryPlan>, LoadError>,
     },
     /// The project was closed.
     Closed {
@@ -193,6 +223,14 @@ impl PersistWorker {
     /// Send `Shutdown` and join.
     pub fn shutdown(mut self) {
         self.stop();
+    }
+
+    /// Send [`PersistJob::Suspend`] (no clean marker: the next open recovers) and join.
+    pub fn suspend(mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = self.jobs.send(PersistJob::Suspend);
+            let _ = t.join();
+        }
     }
 
     fn stop(&mut self) {
@@ -320,6 +358,7 @@ impl State {
     fn handle(&mut self, job: PersistJob, rx: &Receiver<PersistJob>) -> bool {
         match job {
             PersistJob::Open { path, opts, req } => self.open(&path, &opts, req),
+            PersistJob::Create { path, name, req } => self.create(&path, &name, req),
             PersistJob::Save {
                 doc,
                 target,
@@ -351,12 +390,27 @@ impl State {
             PersistJob::BeginAutosave { dir, project_id } => self.begin_autosave(dir, project_id),
             PersistJob::Snapshot { doc, dir } => self.snapshot(&doc, dir),
             PersistJob::Journal(lines) => self.journal(&lines),
+            PersistJob::LoadRecovery { candidate, req } => {
+                let result = self.store.load_recovery(&candidate).map(Box::new);
+                self.emit(PersistEvent::RecoveryLoaded { req, result });
+            }
             PersistJob::Close { req } => {
                 self.close_project();
                 self.emit(PersistEvent::Closed { req });
             }
             PersistJob::Shutdown => {
                 self.close_project();
+                return false;
+            }
+            PersistJob::Suspend => {
+                self.finish_journal();
+                self.autosave = None;
+                if let Some(lock) = self.lock.take()
+                    && let Err(e) = lock.release()
+                {
+                    self.warn(format!("could not release the project lock: {e}"));
+                }
+                self.location = None;
                 return false;
             }
         }
@@ -371,6 +425,24 @@ impl State {
             self.next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
             Box::new(loaded)
         });
+        self.emit(PersistEvent::Opened { req, result });
+    }
+
+    fn create(&mut self, path: &Path, name: &str, req: u64) {
+        let result = self
+            .store
+            .create(path, name)
+            .map_err(|e| LoadError::Io {
+                path: path.display().to_string(),
+                msg: e.to_string(),
+            })
+            .map(|mut loaded| {
+                self.close_project();
+                self.lock = loaded.lock.take();
+                self.location = Some(loaded.location.clone());
+                self.next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
+                Box::new(loaded)
+            });
         self.emit(PersistEvent::Opened { req, result });
     }
 
@@ -507,6 +579,13 @@ impl State {
                             failure = Some(e.to_string());
                             break;
                         }
+                    }
+                    // One write per batch: a crashed process loses nothing already
+                    // journaled (the fsync policy covers power loss).
+                    if failure.is_none()
+                        && let Err(e) = j.flush()
+                    {
+                        failure = Some(e.to_string());
                     }
                 }
                 None => {

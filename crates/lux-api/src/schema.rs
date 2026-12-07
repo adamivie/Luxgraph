@@ -225,11 +225,19 @@ const METHODS: &[(&str, Option<&str>, Option<&str>)] = &[
     ("schema.get", Some("SchemaParams"), None),
     ("sub.add", Some("SubAddParams"), Some("SubRef")),
     ("sub.remove", Some("SubRef"), None),
-    ("doc.snapshot", Some("DocSnapshotParams"), Some("DocSnapshotResult")),
+    (
+        "doc.snapshot",
+        Some("DocSnapshotParams"),
+        Some("DocSnapshotResult"),
+    ),
     ("doc.get", Some("DocGetParams"), Some("DocGetResult")),
     ("doc.query", Some("DocQueryParams"), Some("QueryResult")),
     ("cmd.apply", Some("CommandEnvelope"), Some("ApplyResult")),
-    ("cmd.validate", Some("ValidateParams"), Some("ValidateResult")),
+    (
+        "cmd.validate",
+        Some("ValidateParams"),
+        Some("ValidateResult"),
+    ),
     ("undo", Some("UndoParams"), Some("UndoResult")),
     ("redo", None, Some("UndoResult")),
     ("history.list", Some("HistoryListParams"), None),
@@ -237,7 +245,11 @@ const METHODS: &[(&str, Option<&str>, Option<&str>)] = &[
     ("txn.begin", Some("TxnBeginParams"), Some("TxnRef")),
     ("txn.commit", Some("TxnRef"), Some("TxnCommitResult")),
     ("txn.abort", Some("TxnRef"), Some("TxnAbortReport")),
-    ("gesture.begin", Some("GestureBegin"), Some("GestureBeginResult")),
+    (
+        "gesture.begin",
+        Some("GestureBegin"),
+        Some("GestureBeginResult"),
+    ),
     ("gesture.update", Some("LiveSetItem"), None),
     ("gesture.end", Some("GestureEnd"), Some("GestureEndResult")),
     ("live.set", Some("LiveSetParams"), None),
@@ -247,22 +259,46 @@ const METHODS: &[(&str, Option<&str>, Option<&str>)] = &[
     ("output.blackout", Some("OnOffParams"), None),
     ("output.freeze", Some("OnOffParams"), None),
     ("output.dim", Some("DimParams"), None),
-    ("graph.types", Some("GraphTypesParams"), Some("GraphTypesResult")),
+    (
+        "graph.types",
+        Some("GraphTypesParams"),
+        Some("GraphTypesResult"),
+    ),
     ("stage.pixel_geometry", Some("PixelGeometryParams"), None),
     ("stage.layout", None, Some("StageLayout")),
     ("telemetry.layout", None, Some("TelemetryLayout")),
     ("ctl.slots", None, Some("CtlSlotsMsg")),
     ("params.list", Some("ParamsListParams"), None),
-    ("stream.open", Some("StreamOpenParams"), Some("StreamOpenResult")),
+    (
+        "stream.open",
+        Some("StreamOpenParams"),
+        Some("StreamOpenResult"),
+    ),
     ("stream.update", Some("StreamUpdateParams"), None),
     ("stream.close", Some("StreamCloseParams"), None),
     ("project.new", Some("ProjectNewParams"), None),
     ("project.open", Some("ProjectOpenParams"), None),
-    ("project.save", Some("ProjectSaveParams"), Some("SaveReport")),
-    ("project.save_as", Some("ProjectSaveAsParams"), Some("SaveReport")),
+    (
+        "project.save",
+        Some("ProjectSaveParams"),
+        Some("SaveReport"),
+    ),
+    (
+        "project.save_as",
+        Some("ProjectSaveAsParams"),
+        Some("SaveReport"),
+    ),
     ("project.recover", Some("ProjectRecoverParams"), None),
-    ("asset.upload.begin", Some("UploadBeginParams"), Some("UploadBeginResult")),
-    ("asset.upload.end", Some("UploadEndParams"), Some("UploadEndResult")),
+    (
+        "asset.upload.begin",
+        Some("UploadBeginParams"),
+        Some("UploadBeginResult"),
+    ),
+    (
+        "asset.upload.end",
+        Some("UploadEndParams"),
+        Some("UploadEndResult"),
+    ),
 ];
 
 /// The JSON Schema of `part` (cached).
@@ -289,7 +325,13 @@ mod tests {
     fn schemas_reference_existing_defs() {
         let s = json_schema(None);
         let defs = s["$defs"].as_object().unwrap();
-        for k in ["HelloParams", "CommandEnvelope", "LuxError", "EngineStatus", "DocPatch"] {
+        for k in [
+            "HelloParams",
+            "CommandEnvelope",
+            "LuxError",
+            "EngineStatus",
+            "DocPatch",
+        ] {
             assert!(defs.contains_key(k), "missing {k}");
         }
         for (m, v) in s["methods"].as_object().unwrap() {
@@ -300,15 +342,30 @@ mod tests {
                 }
             }
         }
-        assert_eq!(json_schema(Some(SchemaPart::Commands))["$ref"], "#/$defs/CommandEnvelope");
-        assert!(json_schema(Some(SchemaPart::Document))["files"].as_object().unwrap().len() >= 4);
+        assert_eq!(
+            json_schema(Some(SchemaPart::Commands))["$ref"],
+            "#/$defs/CommandEnvelope"
+        );
+        assert!(
+            json_schema(Some(SchemaPart::Document))["files"]
+                .as_object()
+                .unwrap()
+                .len()
+                >= 4
+        );
     }
 
     #[test]
     fn typescript_exports() {
         let ts = typescript().unwrap();
         assert!(ts.starts_with("// @generated"));
-        for t in ["HelloParams", "CommandEnvelope", "DocPatch", "LuxError", "PixelFormat"] {
+        for t in [
+            "HelloParams",
+            "CommandEnvelope",
+            "DocPatch",
+            "LuxError",
+            "PixelFormat",
+        ] {
             assert!(ts.contains(&format!("export type {t} ")), "missing {t}");
         }
     }

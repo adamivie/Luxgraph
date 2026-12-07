@@ -167,7 +167,11 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 /// The platform runtime directory for discovery files (`…/luxgraph` or `…/LuxGraph/run`).
 #[must_use]
 pub fn runtime_dir() -> PathBuf {
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
     if cfg!(target_os = "macos") {
         if let Some(home) = env("HOME") {
             return home.join("Library/Application Support/LuxGraph/run");
@@ -312,8 +316,14 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&d).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
         }
         assert_eq!(RuntimeFile::read(&p).unwrap(), f);
         assert_eq!(RuntimeFile::live_in(&d).len(), 1);
