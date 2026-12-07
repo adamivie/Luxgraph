@@ -211,7 +211,12 @@ export function lerpCamera(a: CameraState, b: CameraState, t: number): CameraSta
 }
 
 /** World ray through NDC `(x, y)`: origin on the near plane and unit direction. */
-export function rayAt(m: CameraMatrices, ndcX: number, ndcY: number, depth: DepthRange): { readonly origin: V3; readonly dir: V3 } {
+export function rayAt(
+  m: CameraMatrices,
+  ndcX: number,
+  ndcY: number,
+  depth: DepthRange,
+): { readonly origin: V3; readonly dir: V3 } {
   const near = unproject(m.invViewProj, ndcX, ndcY, depth === 'zero_to_one' ? 0 : -1);
   const far = unproject(m.invViewProj, ndcX, ndcY, 1);
   return { origin: near, dir: normalize(sub(far, near)) };

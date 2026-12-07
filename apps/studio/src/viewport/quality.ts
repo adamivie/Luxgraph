@@ -42,7 +42,10 @@ export interface StreamChoice {
   readonly ranges: readonly (readonly [number, number])[] | null;
 }
 
-export const POINT_BUDGET: Readonly<Record<GpuTier, number>> = { 0: 100_000, 1: 300_000, 2: 1_000_000, /** Frame-time budget (60 fps) and the headroom threshold for stepping back up. */
+export const POINT_BUDGET: Readonly<Record<GpuTier, number>> = { 0: 100_000, 1: 300_000, 2: 1_000_000, 3: 2_000_000 };
+export const HYSTERESIS_MS = 2000;
+
+/** Frame-time budget (60 fps) and the headroom threshold for stepping back up. */
 const FRAME_BUDGET_MS = 16.7;
 const HEADROOM_MS = 12;
 const STEP_DOWN_AFTER_MS = 2000;
@@ -54,7 +57,10 @@ function sameChoice(a: StreamChoice, b: StreamChoice): boolean {
   if (a.rateHz !== b.rateHz || a.decimate !== b.decimate || a.format !== b.format || a.encoding !== b.encoding)
     return false;
   if (a.ranges === null || b.ranges === null) return a.ranges === b.ranges;
-  return a.ranges.length === b.ranges.length && a.ranges.every((r, i) => r[0] === b.ranges?.[i]?.[0] && r[1] === b.ranges[i]?.[1]);
+  return (
+    a.ranges.length === b.ranges.length &&
+    a.ranges.every((r, i) => r[0] === b.ranges?.[i]?.[0] && r[1] === b.ranges[i]?.[1])
+  );
 }
 
 /** Merges ranges to at most `max` by closing the smallest gaps. */

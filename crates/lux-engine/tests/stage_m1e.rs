@@ -240,3 +240,51 @@ fn per_pixel_state_rows_follow_their_identity_through_install_and_gather() {
     }
     drop(leftovers);
 }
+
+/// 03 §17.2 step 5: a node's `buffer_style_override` reaches the stage compile as a
+/// `StageRequests` buffer request and its per-emitter set is published with the show.
+#[test]
+fn buffer_style_override_requests_an_extra_buffer_set() {
+    use lux_engine::compile::{BUFFER_STYLE_OVERRIDE, stage_requests};
+    use lux_model::doc::graph::{ParamKey, ParamValue};
+    use lux_stage::buffer::BufferTarget;
+    use lux_stage::doc::{BufferBase, BufferStyle};
+
+    let (mut compiler, mut doc, _cap, _dir) = setup("m1e-requests");
+    assert!(stage_requests(&doc).is_empty(), "the demo asks for nothing");
+    let before = compiler.compile(&doc, 60.0).unwrap();
+    assert!(before.show.stage.buffers.requested.is_empty());
+
+    let style = BufferStyle {
+        base: BufferBase::Single,
+        ..BufferStyle::default()
+    };
+    let gid = *doc.graphs.keys().next().unwrap();
+    let graph = std::sync::Arc::make_mut(doc.graphs.get_mut(&gid).unwrap());
+    let node = graph.nodes.values_mut().next().unwrap();
+    node.params.insert(
+        ParamKey(BUFFER_STYLE_OVERRIDE.into()),
+        ParamValue(serde_json::to_value(style).unwrap()),
+    );
+    let requests = stage_requests(&doc);
+    assert_eq!(requests.buffers.len(), 1);
+
+    let after = compiler.compile(&doc, 60.0).unwrap();
+    let stage = &after.show.stage;
+    let set = stage
+        .buffers
+        .requested(&requests.buffers[0])
+        .expect("the request is answered");
+    assert_eq!(set.sets.len(), stage.table().emitter_ids.len());
+    for (target, cols) in &set.sets {
+        let BufferTarget::Emitter(e) = target else {
+            panic!("per-emitter targets only")
+        };
+        let i = stage.table().emitter_ids.iter().position(|x| x == e).unwrap();
+        // `Single`: one row, one cell per wire node.
+        assert_eq!(cols.h, 1);
+        assert_eq!(cols.pixels.len(), stage.table().emitters[i].len as usize);
+    }
+    // The default set is unchanged by the request.
+    assert_eq!(before.show.stage.buffers.by_target, stage.buffers.by_target);
+}

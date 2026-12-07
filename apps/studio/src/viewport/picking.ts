@@ -13,7 +13,11 @@ import { type LxpgEmitter } from './lxpg';
 import { project } from './mat4';
 
 export interface EmitterBounds {
-  readonly min: Float32Array;interface Node {
+  readonly min: Float32Array;
+  readonly max: Float32Array;
+}
+
+interface Node {
   readonly min: Float32Array;
   readonly max: Float32Array;
   /** Leaf: emitter indices; inner: null. */
@@ -39,7 +43,12 @@ const HOVER_NDC = 0.02;
 function screenRect(min: Float32Array, max: Float32Array, m: Float32Array): Rect {
   const r: Rect = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
   for (let c = 0; c < 8; c += 1) {
-    const p = project(m, c & 1 ? (max[0] ?? 0) : (min[0] ?? 0), c & 2 ? (max[1] ?? 0) : (min[1] ?? 0), c & 4 ? (max[2] ?? 0) : (min[2] ?? 0));
+    const p = project(
+      m,
+      c & 1 ? (max[0] ?? 0) : (min[0] ?? 0),
+      c & 2 ? (max[1] ?? 0) : (min[1] ?? 0),
+      c & 4 ? (max[2] ?? 0) : (min[2] ?? 0),
+    );
     if (p === null) return { x0: -Infinity, y0: -Infinity, x1: Infinity, y1: Infinity };
     r.x0 = Math.min(r.x0, p[0]);
     r.y0 = Math.min(r.y0, p[1]);

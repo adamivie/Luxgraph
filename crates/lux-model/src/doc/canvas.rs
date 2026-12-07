@@ -8,7 +8,7 @@ use lux_core::id::CanvasId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::stage::SelectionExpr;
+use super::stage::{EmitterId, SelectionExpr};
 use crate::json_schema as js;
 
 /// Base of a per-prop buffer (03 §8.1).
@@ -114,6 +114,13 @@ pub enum CustomUvSource {
     Explicit {
         /// One `[u, v]` per pixel.
         uv: Vec<[f32; 2]>,
+    },
+    /// The texture coordinates of a mesh prop's vertices (03 §5.17, §10.2): each member
+    /// pixel of `emitter` takes its vertex's uv; members of other emitters, and vertices the
+    /// file gives no coordinates, are invalid (sampled as transparent).
+    MeshUv {
+        /// The mesh prop.
+        emitter: EmitterId,
     },
 }
 

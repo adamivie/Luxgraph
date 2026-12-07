@@ -30,20 +30,27 @@
 //! Projection errors (degenerate basis, unsupported mapping) keep the slot with every uv `NaN`
 //! and report `S0603` (error), so slot numbers never depend on parameter validity.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use lux_core::Diagnostic;
 use lux_core::id::CanvasId;
 
 use crate::canvas_wgsl::{CanvasParams, CanvasSamplingDesc, ProjKind, project_cpu, raw_cpu};
 use crate::doc::{
     AspectPolicy, Canvas, CanvasBounds, CanvasProjection, CanvasResolution, CustomUvSource,
-    FootprintMode, ProjFilter, Stage,
+    EmitterId, FootprintMode, ProjFilter, Stage,
 };
+use crate::geometry::PropGeometry;
 use crate::nn2d;
 use crate::pixel_table::PixelTable;
 use crate::selection::resolve;
 
 /// A canvas' texture-array slot.
 pub type CanvasSlot = u32;
+
+/// Generated geometry of the compiled emitters (wire order), for `MeshUv` canvases.
+pub type GeometryMap = HashMap<EmitterId, Arc<PropGeometry>>;
 
 /// Smallest canvas extent in raw units (1 cm for metric projections).
 pub const MIN_EXTENT: f32 = 0.01;
@@ -212,6 +219,7 @@ pub fn compile_canvases(
     stage: &Stage,
     table: &PixelTable,
     history: &CanvasHistory,
+    geometry: &GeometryMap,
     diags: &mut Vec<Diagnostic>,
 ) -> CanvasTables {
     let filter_default = stage.settings.default_projection_filter;
@@ -228,6 +236,7 @@ pub fn compile_canvases(
                 slot,
                 filter_default,
                 history,
+                geometry,
                 diags,
             ))
         })
@@ -250,6 +259,7 @@ fn compile_one(
     slot: u32,
     filter_default: ProjFilter,
     history: &CanvasHistory,
+    geometry: &GeometryMap,
     diags: &mut Vec<Diagnostic>,
 ) -> CanvasSlotData {
     let target = format!("/stage/canvases/{}", c.id);
@@ -301,7 +311,7 @@ fn compile_one(
 
     // 2. Raw projection.
     let raw: Vec<Option<[f32; 2]>> = match &c.projection {
-        CanvasProjection::Custom { source } => custom_raw(table, &pixels, source),
+        CanvasProjection::Custom { source } => custom_raw(table, &pixels, source, geometry),
         _ => pixels
             .iter()
             .map(|&px| {
@@ -485,8 +495,25 @@ fn custom_raw(
     table: &PixelTable,
     pixels: &[u32],
     source: &CustomUvSource,
+    geometry: &GeometryMap,
 ) -> Vec<Option<[f32; 2]>> {
     match source {
+        CustomUvSource::MeshUv { emitter } => {
+            let index = table.emitter_ids.iter().position(|e| e == emitter);
+            let uv = geometry.get(emitter).and_then(|g| g.uv.as_deref());
+            pixels
+                .iter()
+                .map(|&px| {
+                    let id = table.identity.get(px as usize)?;
+                    if Some(id.emitter as usize) != index {
+                        return None;
+                    }
+                    uv?.get(id.wire as usize)
+                        .copied()
+                        .filter(|p| p.iter().all(|c| c.is_finite()))
+                })
+                .collect()
+        }
         CustomUvSource::NativeBuffer => pixels
             .iter()
             .map(|&px| {
@@ -514,8 +541,6 @@ fn custom_raw(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::float_cmp)]
-
-    use std::sync::Arc;
 
     use super::*;
     use crate::StageCompiler;

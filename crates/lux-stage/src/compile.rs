@@ -301,7 +301,8 @@ impl StageCompiler {
                 let grid = build_grid(table, &knn);
                 let mut buffers = build_buffers(stage, table);
                 buffers.requested = build_requests(stage, table, &self.requests, &mut diags);
-                let canvases = compile_canvases(stage, table, &self.canvas_history(), &mut diags);
+                let canvases =
+                    compile_canvases(stage, table, &self.canvas_history(), &geometry, &mut diags);
                 (
                     Arc::new(knn),
                     Arc::new(grid),
