@@ -297,7 +297,11 @@ fn strand_chase_heads_at_strand_start() {
         // Pixels inside [0, len/4) are lit, the head edge is box-filtered over the last pixel
         // (crisp when len/4 is a whole number of pixels).
         let want = 1.0 - smoothstep(0.25 * len - 1.0, 0.25 * len, x);
-        assert!(close(p[0], want), "{i}: x={x} len={len}: {} vs {want}", p[0]);
+        assert!(
+            close(p[0], want),
+            "{i}: x={x} len={len}: {} vs {want}",
+            p[0]
+        );
         if (0.25 * len).fract() == 0.0 {
             assert_eq!(p[0] > 0.5, x < 0.25 * len, "{i}");
         }
@@ -321,9 +325,12 @@ fn strand_chase_is_continuous_at_a_head_on_a_pixel() {
     let len = t.strands[t.topo[i0][2] as usize].len;
     assert!(len >= 16, "fixture strand too short: {len}");
     let x0 = len / 2;
-    let head = (0..t.len as usize)
-        .find(|&i| t.topo[i][2] == t.topo[i0][2] && t.topo[i][3] == x0)
-        .unwrap();
+    let on_strand = |x: u32| {
+        (0..t.len as usize)
+            .find(|&i| t.topo[i][2] == t.topo[i0][2] && t.topo[i][3] == x)
+            .unwrap()
+    };
+    let (head, behind) = (on_strand(x0), on_strand(x0 - 1));
     let mut g = G::default();
     g.node(
         1,
@@ -342,7 +349,11 @@ fn strand_chase_is_continuous_at_a_head_on_a_pixel() {
     let at = frame(phase);
     // Aligned: the pixel on the head is outside the pulse, the one behind it fully inside.
     assert!(at[head][0] < 1.0e-3, "head pixel {}", at[head][0]);
-    assert!(at[head - 1][0] > 0.999, "pixel behind the head {}", at[head - 1][0]);
+    assert!(
+        at[behind][0] > 0.999,
+        "pixel behind the head {}",
+        at[behind][0]
+    );
     for k in [-8, -4, -2, -1, 1, 2, 4, 8] {
         let (d, i) = max_diff(&at, &frame(nudge(phase, k)));
         assert!(

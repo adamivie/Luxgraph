@@ -8,100 +8,23 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+mod gpu_parity;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{Capture, TempDir, copy_dir, demo_project, example_dir, golden_project};
+use gpu_parity::{assert_parity, catalogue_types, chain_project, parity_case, prepared, render};
 use lux_core::rt::{ControlEvent, SourceTag};
-use lux_engine::gpu_show::{GpuInstance, Latency};
-use lux_engine::{EngineOptions, Offline, Prepared, prepare};
+use lux_engine::Offline;
+use lux_engine::gpu_show::GpuInstance;
 use lux_graph::caps::BackendKind;
 use lux_model::ParamPath;
-use lux_render::gpu::GpuContext;
 use lux_render::gpu::testenv::{fresh_gpu_or_skip, gpu_or_skip};
 use serde_json::json;
 
 /// Frames compared per project.
 const FRAMES: usize = 48;
-
-/// GPU frames are stored as f16 (relative precision 2⁻¹¹ per materialization; a kernel output,
-/// the mixer accumulator and the epilogue each round once): 2e-3 relative per stage plus an
-/// absolute floor for values near zero.
-fn tolerance(cpu: f32) -> f32 {
-    4.0e-3 * cpu.abs().max(1.0)
-}
-
-/// Prepares `project` (playing) on the CPU, or on `gpu` with frame-exact (synchronous)
-/// downloads.
-fn prepared(project: &Path, gpu: Option<&Arc<GpuContext>>) -> Prepared {
-    let mut opts = EngineOptions::new(project);
-    opts.play = true;
-    let mut p = prepare(&opts).unwrap();
-    assert_eq!(p.counts().0, 0, "project has errors");
-    if let Some(ctx) = gpu {
-        // Recompile the same document for the GPU from a clean mirror (nothing was published).
-        p.compiler.reset();
-        p.compiler
-            .set_gpu(Some(Arc::clone(ctx)), Latency::Synchronous);
-        p.swap = p.compiler.compile(&p.document, p.render_hz).unwrap();
-    }
-    p
-}
-
-/// Renders `frames` frames and returns every master frame as RGBWA rows.
-fn render(
-    p: Prepared,
-    frames: usize,
-    mut each: impl FnMut(&mut Offline, usize),
-) -> Vec<Vec<[f32; 5]>> {
-    let (mut off, _reader) = Offline::new(p, 2).unwrap();
-    let mut out = Vec::with_capacity(frames);
-    for i in 0..frames {
-        each(&mut off, i);
-        off.step();
-        let m = off.master().expect("master frame");
-        out.push(
-            (0..m.r.len())
-                .map(|k| [m.r[k], m.g[k], m.b[k], m.w[k], m.a[k]])
-                .collect(),
-        );
-    }
-    assert_eq!(off.node_faults(), 0);
-    out
-}
-
-/// Asserts GPU == CPU within [`tolerance`] on every pixel and plane of every frame; returns
-/// the largest difference seen.
-fn assert_parity(name: &str, cpu: &[Vec<[f32; 5]>], gpu: &[Vec<[f32; 5]>]) -> f32 {
-    assert_eq!(cpu.len(), gpu.len());
-    let mut worst = 0.0f32;
-    let mut lit = 0usize;
-    for (f, (c, g)) in cpu.iter().zip(gpu).enumerate() {
-        assert_eq!(c.len(), g.len(), "{name}: frame {f} pixel count");
-        for (p, (a, b)) in c.iter().zip(g).enumerate() {
-            for k in 0..5 {
-                let d = (a[k] - b[k]).abs();
-                worst = worst.max(d);
-                assert!(
-                    d <= tolerance(a[k]),
-                    "{name}: frame {f} pixel {p} plane {k}: cpu {} gpu {} (|Δ| = {d})",
-                    a[k],
-                    b[k]
-                );
-            }
-            if a[..4].iter().any(|v| *v > 1.0e-3) {
-                lit += 1;
-            }
-        }
-    }
-    assert!(lit > 0, "{name}: the comparison is vacuous (all black)");
-    eprintln!(
-        "{name}: GPU == CPU over {} frames, worst |Δ| = {worst:e}",
-        cpu.len()
-    );
-    worst
-}
 
 /// Rewrites graph 1 of the demo copy as a pure kernel chain (noise → brightness, gradient
 /// unused output removed by DCE) so every instance runs its pixel work on the GPU.
@@ -208,90 +131,6 @@ fn demo_project_renders_identically_on_cpu_and_gpu() {
     assert_parity("demo project", &cpu, &gpu);
 }
 
-/// Rewrites graph 1 of a demo copy as `chain[0] → chain[1] → … → graph_output`, each link from
-/// the first output to the first input, with default params (catalogue parity). Other
-/// required inputs (and a first input with nothing upstream) are fed by `gen.gradient`, or
-/// `sel.by_tag` for selections.
-fn chain_project(dir: &Path, tag: &str, chain: &[&str]) -> PathBuf {
-    use lux_model::doc::graph::{PortType, PortTypeSpec};
-    let reg = lux_graph::NodeRegistry::builtin();
-    let p = dir.join(tag);
-    copy_dir(&example_dir(), &p);
-    let nid = |i: usize| lux_core::id::NodeId::from_u128(0xC0DE_0000 + i as u128).to_string();
-    let eid = |i: usize| lux_core::id::EdgeId::from_u128(0xED6E_0000 + i as u128).to_string();
-    let mut nodes = serde_json::Map::new();
-    let mut edges = serde_json::Map::new();
-    let mut next = 0usize;
-    let mut add = |nodes: &mut serde_json::Map<String, serde_json::Value>, ty: &str| {
-        let i = next;
-        next += 1;
-        nodes.insert(
-            nid(i),
-            json!({ "id": nid(i), "ty": ty, "pos": [i as f32 * 200.0, 0.0] }),
-        );
-        i
-    };
-    let link = |edges: &mut serde_json::Map<String, serde_json::Value>,
-                from: usize,
-                out: &str,
-                to: usize,
-                inp: &str| {
-        let e = eid(edges.len());
-        edges.insert(
-            e.clone(),
-            json!({ "id": e,
-                    "from": { "node": nid(from), "port": { "Out": out } },
-                    "to": { "node": nid(to), "port": { "In": inp } } }),
-        );
-    };
-    let desc = |ty: &str| {
-        reg.get(&lux_graph::model::NodeTypeRef(ty.into()))
-            .unwrap_or_else(|| panic!("unknown node type {ty}"))
-            .descriptor()
-            .clone()
-    };
-    let mut prev: Option<(usize, String)> = None;
-    let all = chain
-        .iter()
-        .copied()
-        .chain(std::iter::once("lux.struct.graph_output@1"));
-    for ty in all {
-        let d = desc(ty);
-        let me = add(&mut nodes, ty);
-        for (j, inp) in d.inputs.iter().enumerate() {
-            if j == 0
-                && let Some((from, out)) = prev.take()
-            {
-                link(&mut edges, from, &out, me, inp.key);
-            } else if inp.required {
-                let src = if inp.ty == PortTypeSpec::Exact(PortType::Selection) {
-                    "lux.sel.by_tag@1"
-                } else {
-                    "lux.gen.gradient@1"
-                };
-                let s = add(&mut nodes, src);
-                let out = desc(src).outputs[0].key;
-                link(&mut edges, s, out, me, inp.key);
-            }
-        }
-        prev = d.outputs.first().map(|o| (me, o.key.to_string()));
-    }
-    let graph = json!({
-        "schema": "luxgraph/graph@1.0.0",
-        "id": "01JFG000000000000000GR0001",
-        "name": format!("parity {tag}"),
-        "nodes": nodes,
-        "edges": edges,
-        "settings": { "seed": 7 }
-    });
-    std::fs::write(
-        p.join("content/graphs/01JFG000000000000000GR0001.json"),
-        serde_json::to_string_pretty(&graph).unwrap(),
-    )
-    .unwrap();
-    p
-}
-
 /// GPU/CPU parity over the node catalogue (02-24): every built-in node type whose first
 /// output is a pixel value renders the same on both backends through the engine, alone
 /// (unfused, one kernel per node) and inside a fused chain `rainbow → T → brightness`. Kernel
@@ -300,26 +139,10 @@ fn chain_project(dir: &Path, tag: &str, chain: &[&str]) -> PathBuf {
 #[test]
 fn catalogue_nodes_render_identically_on_cpu_and_gpu_fused_and_unfused() {
     use lux_graph::fusion::FusionMode;
-    use lux_model::doc::graph::{PortType, PortTypeSpec};
     let Some(ctx) = gpu_or_skip("catalogue_nodes_render_identically_on_cpu_and_gpu") else {
         return;
     };
-    let reg = lux_graph::NodeRegistry::builtin();
-    let pixel = |t: &PortTypeSpec| {
-        !matches!(
-            t,
-            PortTypeSpec::Exact(PortType::Selection | PortType::Scalar | PortType::Color)
-        )
-    };
-    let mut types: Vec<&str> = reg
-        .descriptors()
-        .filter(|d| {
-            !d.ty.starts_with("lux.struct.") && d.outputs.first().is_some_and(|o| pixel(&o.ty))
-        })
-        .map(|d| d.ty)
-        .collect();
-    types.sort_unstable();
-    assert!(types.len() >= 8, "catalogue too small: {types:?}");
+    let types = catalogue_types();
     let dir = TempDir::new("gpu-catalogue");
     let mut on_gpu = Vec::new();
     let mut fell_back = Vec::new();
@@ -334,52 +157,12 @@ fn catalogue_nodes_render_identically_on_cpu_and_gpu_fused_and_unfused() {
         ];
         for (c, (fusion, chain)) in cases.iter().enumerate() {
             let name = format!("{ty} {fusion:?} {chain:?}");
-            let project = chain_project(dir.path(), &format!("t{k}c{c}"), chain);
-            let mk = |gpu: Option<&Arc<GpuContext>>| {
-                let mut opts = EngineOptions::new(&project);
-                opts.play = true;
-                let mut p = prepare(&opts).unwrap();
-                let errors: Vec<_> = p
-                    .show()
-                    .diagnostics
-                    .iter()
-                    .chain(&p.load_diagnostics)
-                    .filter(|d| d.severity == lux_core::diag::Severity::Error)
-                    .map(|d| format!("{}: {}", d.code, d.message))
-                    .collect();
-                assert!(errors.is_empty(), "{name}: {errors:?}");
-                p.compiler.reset();
-                p.compiler.set_fusion(*fusion);
-                if let Some(ctx) = gpu {
-                    p.compiler
-                        .set_gpu(Some(Arc::clone(ctx)), Latency::Synchronous);
-                }
-                p.swap = p.compiler.compile(&p.document, p.render_hz).unwrap();
-                p
-            };
-            let gpu = mk(Some(&ctx));
-            assert_eq!(gpu.show().backend, BackendKind::Gpu, "{name}");
-            let g = gpu.swap.gpu.as_ref().expect("GPU half");
-            let fallbacks = gpu
-                .show()
-                .diagnostics
-                .iter()
-                .filter(|d| d.code == lux_engine::gpu_show::codes::GPU_FALLBACK)
-                .count();
-            let uploads = g
-                .instances()
-                .iter()
-                .filter(|i| matches!(i, GpuInstance::Upload))
-                .count();
-            assert_eq!(fallbacks, uploads, "{name}: every fallback is reported");
-            // Graph 1 is instance 0 of the demo (track 1, clip 1).
-            match g.instances().first() {
-                Some(GpuInstance::Kernels(_)) => on_gpu.push(name.clone()),
-                _ => fell_back.push(name.clone()),
+            let project = chain_project(dir.path(), &format!("t{k}c{c}"), chain, &|_| json!({}));
+            if parity_case(&ctx, &name, &project, *fusion, 12) {
+                on_gpu.push(name);
+            } else {
+                fell_back.push(name);
             }
-            let cpu = render(mk(None), 12, |_, _| {});
-            let gpu = render(gpu, 12, |_, _| {});
-            assert_parity(&name, &cpu, &gpu);
         }
     }
     eprintln!(
