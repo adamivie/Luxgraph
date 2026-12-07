@@ -16,7 +16,7 @@ All commands ran with `CARGO_TARGET_DIR=/home/user/luxgraph/target`.
 |---|---|
 | `cargo fmt --all --check` | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
-| `LUX_REQUIRE_GPU=1 cargo test --workspace --no-fail-fast` | __TESTS__ |
+| `LUX_REQUIRE_GPU=1 cargo test --workspace --no-fail-fast` | 76 test binaries, 742 passed, 0 failed, 1 ignored (after the fixes; 739 passed before the added tests) |
 | `cargo test --release -p lux-engine --test zero_alloc` | 6/6 pass (includes the structural + value edit storm on the GPU backend) |
 | `cargo test --release -p lux-render --test zero_alloc`, `-p lux-mixer --test zero_alloc` | pass |
 | `todo!` / `unimplemented!` / `FIXME` / `XXX` in `crates/`, `apps/studio/src` | none |
