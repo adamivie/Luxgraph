@@ -31,7 +31,10 @@ impl Drop for SignalGuard {
 ///
 /// # Errors
 /// OS errors registering handlers.
-pub fn install(stop: Arc<AtomicBool>, overrides: Arc<OutputOverrides>) -> std::io::Result<SignalGuard> {
+pub fn install(
+    stop: Arc<AtomicBool>,
+    overrides: Arc<OutputOverrides>,
+) -> std::io::Result<SignalGuard> {
     use signal_hook::consts::{SIGINT, SIGTERM};
     use signal_hook::flag;
 
@@ -63,4 +66,50 @@ pub fn install(stop: Arc<AtomicBool>, overrides: Arc<OutputOverrides>) -> std::i
     #[cfg(not(unix))]
     let _ = overrides;
     Ok(guard)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn wait_for(cond: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        cond()
+    }
+
+    #[test]
+    fn sigusr1_toggles_blackout_and_sigterm_requests_stop() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let overrides = Arc::new(OutputOverrides::new(true));
+        let guard = install(Arc::clone(&stop), Arc::clone(&overrides)).unwrap();
+
+        signal_hook::low_level::raise(signal_hook::consts::SIGUSR1).unwrap();
+        assert!(
+            wait_for(|| overrides.blackout()),
+            "first SIGUSR1 sets blackout"
+        );
+        signal_hook::low_level::raise(signal_hook::consts::SIGUSR1).unwrap();
+        assert!(
+            wait_for(|| !overrides.blackout()),
+            "second SIGUSR1 clears it"
+        );
+        assert!(overrides.armed(), "blackout does not disarm");
+
+        // One SIGTERM only: a second one while stopping would exit the test process.
+        signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
+        assert!(
+            wait_for(|| stop.load(Ordering::Acquire)),
+            "SIGTERM requests a stop"
+        );
+        drop(guard);
+    }
 }

@@ -234,11 +234,19 @@ impl VirtualClock {
     /// Advances the clock by `d` (saturating).
     pub fn advance(&self, d: Duration) {
         let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-        let _ = self
-            .now
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                Some(v.saturating_add(ns))
-            });
+        // Explicit CAS loop: saturating add has no single atomic instruction.
+        let mut cur = self.now.load(Ordering::Acquire);
+        loop {
+            match self.now.compare_exchange_weak(
+                cur,
+                cur.saturating_add(ns),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Switches between manual and auto-advancing mode.
@@ -598,7 +606,10 @@ mod tests {
         }
 
         #[test]
-        fn grid_deadlines_strictly_increase(hz in 0.1f64..100_000.0, k in 0u64..(1u64 << 40)) {
+        // `k` is bounded so `deadline(k + 1)` stays below `u64::MAX` ns at the slowest rate
+        // (0.1 Hz: 2^30 × 10 s ≈ 1.07e19 ns); beyond that `deadline` saturates by design and
+        // consecutive deadlines compare equal (this made the test flaky with k < 2^40).
+        fn grid_deadlines_strictly_increase(hz in 0.1f64..100_000.0, k in 0u64..(1u64 << 30)) {
             let g = FrameGrid::aligned(hz).unwrap();
             prop_assert!(g.deadline(FrameIndex(k + 1)) > g.deadline(FrameIndex(k)));
         }

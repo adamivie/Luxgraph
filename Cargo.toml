@@ -52,6 +52,7 @@ lux-mixer = { path = "crates/lux-mixer" }
 lux-show = { path = "crates/lux-show" }
 lux-color = { path = "crates/lux-color" }
 lux-output = { path = "crates/lux-output" }
+lux-recv = { path = "tools/lux-recv" }
 
 # ---- serialization / data ----
 serde = { version = "1.0.229", features = ["derive", "rc"] }

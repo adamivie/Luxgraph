@@ -1,5 +1,7 @@
 [toolchain]
-# Stable Rust, edition 2024. MSRV is declared as `rust-version` in Cargo.toml.
-channel = "stable"
+# Pinned stable Rust so local builds, agents and CI use the same compiler.
+# Bump deliberately (and update .github/workflows/ci.yml to match).
+# MSRV is declared as `rust-version` in Cargo.toml.
+channel = "1.97.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

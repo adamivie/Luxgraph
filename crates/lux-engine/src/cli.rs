@@ -23,6 +23,53 @@ pub enum Command {
     Run(RunArgs),
     /// Render frames offline with a virtual clock (no network).
     RenderFrames(RenderFramesArgs),
+    /// Load and compile a project, print its diagnostics, and exit (status 1 on errors).
+    Validate(ValidateArgs),
+}
+
+/// `validate` options.
+#[derive(Debug, Args)]
+pub struct ValidateArgs {
+    /// Project directory.
+    #[arg(long)]
+    pub project: PathBuf,
+    /// Render rate in Hz used for the compile (overrides `project.json`).
+    #[arg(long)]
+    pub hz: Option<f32>,
+    /// Print every live parameter path (usable with `--set`).
+    #[arg(long)]
+    pub list_params: bool,
+    /// Write the receiver `layout_json` (for `lux-recv --layout`) to this file.
+    #[arg(long, value_name = "FILE")]
+    pub export_layout: Option<PathBuf>,
+    /// Treat warnings as errors.
+    #[arg(long)]
+    pub strict: bool,
+}
+
+/// Output files written by `render-frames`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum FrameFormat {
+    /// Spatial PNG preview of the master frame (`frame_NNNNNN.png`).
+    Png,
+    /// Encoded wire bytes of every device (`frame_NNNNNN.bin`, layout in `devices.json`).
+    Raw,
+    /// Both.
+    Both,
+}
+
+impl FrameFormat {
+    /// True if PNGs are written.
+    #[must_use]
+    pub fn png(self) -> bool {
+        matches!(self, Self::Png | Self::Both)
+    }
+
+    /// True if raw wire bytes are written.
+    #[must_use]
+    pub fn raw(self) -> bool {
+        matches!(self, Self::Raw | Self::Both)
+    }
 }
 
 /// Options shared by `run` and `render-frames`.
@@ -43,6 +90,9 @@ pub struct CommonArgs {
     /// Start the transport playing.
     #[arg(long)]
     pub play: bool,
+    /// Render pool worker threads (0 = available parallelism − 2, at least 1).
+    #[arg(long, default_value_t = 0)]
+    pub threads: usize,
 }
 
 /// `run` options.
@@ -54,6 +104,12 @@ pub struct RunArgs {
     /// Arm output at start (otherwise nothing is sent until armed).
     #[arg(long)]
     pub arm: bool,
+    /// Write the receiver `layout_json` (for `lux-recv --layout`) to this file at start.
+    #[arg(long, value_name = "FILE")]
+    pub export_layout: Option<PathBuf>,
+    /// Stop by itself after this many seconds (0 = run until SIGINT/SIGTERM).
+    #[arg(long, default_value_t = 0.0)]
+    pub duration: f64,
 }
 
 /// `render-frames` options.
@@ -65,9 +121,15 @@ pub struct RenderFramesArgs {
     /// Number of frames.
     #[arg(long, default_value_t = 1)]
     pub frames: u64,
-    /// Output directory for per-frame encoded buffers.
+    /// Output directory (created if missing). Also receives `layout.json`.
     #[arg(long)]
     pub out: PathBuf,
+    /// Files written per frame.
+    #[arg(long, value_enum, default_value_t = FrameFormat::Both)]
+    pub format: FrameFormat,
+    /// PNG size in pixels (square).
+    #[arg(long, default_value_t = 512)]
+    pub size: u32,
 }
 
 /// A parsed `--set PATH=VALUE`.
@@ -134,9 +196,36 @@ mod tests {
         assert_eq!(r.common.set[0].value, serde_json::json!(0.5));
         assert_eq!(r.common.set[1].value, serde_json::json!("Add"));
         assert!(parse_set("noequals").is_err());
+        assert!(parse_set("=1").is_err());
         assert_eq!(
             parse_set("/a=word").unwrap().value,
             serde_json::json!("word")
         );
+    }
+
+    #[test]
+    fn parses_render_frames_and_validate() {
+        let cli = Cli::try_parse_from([
+            "lux-engine",
+            "render-frames",
+            "--project",
+            "p",
+            "--frames",
+            "5",
+            "--out",
+            "o",
+            "--format",
+            "raw",
+        ])
+        .unwrap();
+        let Command::RenderFrames(r) = cli.command else {
+            panic!("render-frames")
+        };
+        assert_eq!(r.frames, 5);
+        assert!(r.format.raw() && !r.format.png());
+        let cli =
+            Cli::try_parse_from(["lux-engine", "validate", "--project", "p", "--list-params"])
+                .unwrap();
+        assert!(matches!(cli.command, Command::Validate(ref v) if v.list_params));
     }
 }

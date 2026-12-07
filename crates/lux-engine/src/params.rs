@@ -2,8 +2,8 @@
 //! to `ControlEvent::SetSlot` via Control).
 
 use lux_core::rt::{ControlEvent, SlotId, SourceTag};
-use lux_graph::params::ParamVal;
 use lux_graph::model::BlendMode;
+use lux_graph::params::ParamVal;
 use lux_model::ParamPath;
 
 use crate::cli::SetArg;
