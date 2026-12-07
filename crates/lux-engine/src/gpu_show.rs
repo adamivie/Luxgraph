@@ -76,6 +76,9 @@ pub mod codes {
     pub const GPU_BUILD: &str = "W01-GPU-BUILD";
 }
 
+/// Bound on the extra polls of a [`Latency::Synchronous`] tick waiting for its own download.
+const SYNC_CONSUME_TRIES: u32 = 10_000;
+
 /// When the CPU sees the GPU master frame.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Latency {
@@ -434,7 +437,22 @@ impl GpuShow {
         }
 
         // Newest completed download → CPU master (else hold).
-        if self.ring.try_consume(self.epoch, &mut self.scratch) {
+        let mut consumed = self.ring.try_consume(self.epoch, &mut self.scratch);
+        if self.latency == Latency::Synchronous {
+            // On a shared device another thread's `poll` may be running our map callback when
+            // our wait returns; offline rendering may block, so wait until it has run.
+            let device = &self.ctx.device;
+            let mut tries = 0u32;
+            while !consumed && tries < SYNC_CONSUME_TRIES && !self.ctx.is_lost() {
+                std::thread::yield_now();
+                driver(|| {
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                });
+                consumed = self.ring.try_consume(self.epoch, &mut self.scratch);
+                tries += 1;
+            }
+        }
+        if consumed {
             unpack_frame(
                 &self.scratch,
                 self.pixels as usize,

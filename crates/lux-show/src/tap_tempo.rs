@@ -30,8 +30,8 @@ pub const TAP_BPM_MIN: f64 = 40.0;
 /// Highest tapped tempo.
 pub const TAP_BPM_MAX: f64 = 300.0;
 
-/// Tap tempo estimator.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Tap tempo estimator (fixed size, `Copy`: it lives inside the RT transport state).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct TapTempo {
     /// Tap times, oldest first; `taps[..len]` are valid.
     taps: [MonoNs; TAP_HISTORY],

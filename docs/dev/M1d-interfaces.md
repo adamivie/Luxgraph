@@ -277,6 +277,13 @@ wire them:
 * `ShowSwap.gpu: Option<GpuSwap { arena: TransientArena, graphs: Box<[GpuGraphRuntime]>, mixer:
   MixerGpu }>` (gpu, mixer).
 
+As integrated (V20): `CompiledShow.backend: BackendKind` and `ShowSwap.gpu: Option<Box<GpuShow>>`
+(`gpu_show.rs`, integration owner). `GpuShow` holds the transient arena, one `GpuInstance` per
+graph instance (`Kernels(GpuGraphRuntime)` or `Upload` = CPU evaluation + frame upload), the
+`MixerGpu`, the readback ring and the held master frame. `ShowCompiler::set_gpu(ctx, Latency)`
+selects the backend; `EngineOptions.gpu: GpuMode {Off, Auto, Require}` (`--gpu`) selects it
+at start.
+
 ### 3.5 Documents and commands (`lux-model`, `lux-commands`)
 
 These are not in the skeleton. Serde shapes, JSON Schema and generated TS change together and
@@ -529,3 +536,6 @@ These connect to the M1a compiler thread and `lux-api`.
 | V17 | §7 GPU inserts / meters | `MixerGpu` passes `Inserts` through and does not meter in M1d; the CPU executor is the reference for both | Insert effect graphs need `GpuGraphRuntime` insert instances (engine wiring) |
 | V18 | 05 §4.2 `SoloMasks { audible }` | `SoloMasks { audible, active, contributes }`: `active` = evaluated (feeders of a soloed bus stay active), `contributes` = composited into the parent | Solo-in-place with buses needs all three (see `lux_mixer::solo`) |
 | V19 | Clip launch quantize source | `MixerRt::run_with(&MixCx { dt_s, transport })`; launches adopt immediately on the first frame of an epoch; `run` (no transport) launches immediately | Render passes the frame's transport snapshot; recompiles never delay what plays |
+| V20 | §3.4 `GpuSwap` | `GpuShow` (`lux_engine::gpu_show`): hybrid per instance; the control part of every graph (Control/ComposeParams, `GraphRuntime::eval_controls`) runs on the CPU each tick and is uploaded; kernel steps, `Fill`, `Clear`, `Sanitize` and `Rasterize` (new `PlanStep::Copy`) run on the GPU. Instances with CPU nodes, built-in blend, feedback or textures run on the CPU and are uploaded (`I01-GPU-FALLBACK`). Mixer inserts keep the whole show on the CPU | Kernel parity first; every unsupported construct still renders, reported, never silent |
+| V21 | 02 §7.4 `FrameU` | `{ t, dt, beat, frame_idx, n, pad: vec3<u32> }` (48 bytes), matching the executor's `FrameUniform`; group 0 adds `derived` (b3, storage) and per-kernel `ctl` (b4, storage `vec4` per control port) | Codegen and executor disagreed; one layout now |
+| V22 | 01 §8.4 GPU latency | Live Render uses pipelined readback (LED frame one tick behind the submit, never waits); offline / tests use `Latency::Synchronous` | Render must never block on the GPU |

@@ -208,6 +208,191 @@ fn demo_project_renders_identically_on_cpu_and_gpu() {
     assert_parity("demo project", &cpu, &gpu);
 }
 
+/// Rewrites graph 1 of a demo copy as `chain[0] → chain[1] → … → graph_output`, each link from
+/// the first output to the first input, with default params (catalogue parity). Other
+/// required inputs (and a first input with nothing upstream) are fed by `gen.gradient`, or
+/// `sel.by_tag` for selections.
+fn chain_project(dir: &Path, tag: &str, chain: &[&str]) -> PathBuf {
+    use lux_model::doc::graph::{PortType, PortTypeSpec};
+    let reg = lux_graph::NodeRegistry::builtin();
+    let p = dir.join(tag);
+    copy_dir(&example_dir(), &p);
+    let nid = |i: usize| lux_core::id::NodeId::from_u128(0xC0DE_0000 + i as u128).to_string();
+    let eid = |i: usize| lux_core::id::EdgeId::from_u128(0xED6E_0000 + i as u128).to_string();
+    let mut nodes = serde_json::Map::new();
+    let mut edges = serde_json::Map::new();
+    let mut next = 0usize;
+    let mut add = |nodes: &mut serde_json::Map<String, serde_json::Value>, ty: &str| {
+        let i = next;
+        next += 1;
+        nodes.insert(
+            nid(i),
+            json!({ "id": nid(i), "ty": ty, "pos": [i as f32 * 200.0, 0.0] }),
+        );
+        i
+    };
+    let link = |edges: &mut serde_json::Map<String, serde_json::Value>,
+                from: usize,
+                out: &str,
+                to: usize,
+                inp: &str| {
+        let e = eid(edges.len());
+        edges.insert(
+            e.clone(),
+            json!({ "id": e,
+                    "from": { "node": nid(from), "port": { "Out": out } },
+                    "to": { "node": nid(to), "port": { "In": inp } } }),
+        );
+    };
+    let desc = |ty: &str| {
+        reg.get(&lux_graph::model::NodeTypeRef(ty.into()))
+            .unwrap_or_else(|| panic!("unknown node type {ty}"))
+            .descriptor()
+            .clone()
+    };
+    let mut prev: Option<(usize, String)> = None;
+    let all = chain
+        .iter()
+        .copied()
+        .chain(std::iter::once("lux.struct.graph_output@1"));
+    for ty in all {
+        let d = desc(ty);
+        let me = add(&mut nodes, ty);
+        for (j, inp) in d.inputs.iter().enumerate() {
+            if j == 0
+                && let Some((from, out)) = prev.take()
+            {
+                link(&mut edges, from, &out, me, inp.key);
+            } else if inp.required {
+                let src = if inp.ty == PortTypeSpec::Exact(PortType::Selection) {
+                    "lux.sel.by_tag@1"
+                } else {
+                    "lux.gen.gradient@1"
+                };
+                let s = add(&mut nodes, src);
+                let out = desc(src).outputs[0].key;
+                link(&mut edges, s, out, me, inp.key);
+            }
+        }
+        prev = d.outputs.first().map(|o| (me, o.key.to_string()));
+    }
+    let graph = json!({
+        "schema": "luxgraph/graph@1.0.0",
+        "id": "01JFG000000000000000GR0001",
+        "name": format!("parity {tag}"),
+        "nodes": nodes,
+        "edges": edges,
+        "settings": { "seed": 7 }
+    });
+    std::fs::write(
+        p.join("content/graphs/01JFG000000000000000GR0001.json"),
+        serde_json::to_string_pretty(&graph).unwrap(),
+    )
+    .unwrap();
+    p
+}
+
+/// GPU/CPU parity over the node catalogue (02-24): every built-in node type whose first
+/// output is a pixel value renders the same on both backends through the engine, alone
+/// (unfused, one kernel per node) and inside a fused chain `rainbow → T → brightness`. Kernel
+/// nodes must actually run on the GPU (a silent CPU fallback would make parity vacuous); the
+/// types that fall back must say so with `I01-GPU-FALLBACK`.
+#[test]
+fn catalogue_nodes_render_identically_on_cpu_and_gpu_fused_and_unfused() {
+    use lux_graph::fusion::FusionMode;
+    use lux_model::doc::graph::{PortType, PortTypeSpec};
+    let Some(ctx) = gpu_or_skip("catalogue_nodes_render_identically_on_cpu_and_gpu") else {
+        return;
+    };
+    let reg = lux_graph::NodeRegistry::builtin();
+    let pixel = |t: &PortTypeSpec| {
+        !matches!(
+            t,
+            PortTypeSpec::Exact(PortType::Selection | PortType::Scalar | PortType::Color)
+        )
+    };
+    let mut types: Vec<&str> = reg
+        .descriptors()
+        .filter(|d| {
+            !d.ty.starts_with("lux.struct.") && d.outputs.first().is_some_and(|o| pixel(&o.ty))
+        })
+        .map(|d| d.ty)
+        .collect();
+    types.sort_unstable();
+    assert!(types.len() >= 8, "catalogue too small: {types:?}");
+    let dir = TempDir::new("gpu-catalogue");
+    let mut on_gpu = Vec::new();
+    let mut fell_back = Vec::new();
+    for (k, ty) in types.iter().enumerate() {
+        let cases = [
+            (FusionMode::Off, vec![*ty]),
+            (FusionMode::On, vec![*ty]),
+            (
+                FusionMode::On,
+                vec!["lux.gen.rainbow@1", *ty, "lux.fx.brightness@1"],
+            ),
+        ];
+        for (c, (fusion, chain)) in cases.iter().enumerate() {
+            let name = format!("{ty} {fusion:?} {chain:?}");
+            let project = chain_project(dir.path(), &format!("t{k}c{c}"), chain);
+            let mk = |gpu: Option<&Arc<GpuContext>>| {
+                let mut opts = EngineOptions::new(&project);
+                opts.play = true;
+                let mut p = prepare(&opts).unwrap();
+                let errors: Vec<_> = p
+                    .show()
+                    .diagnostics
+                    .iter()
+                    .chain(&p.load_diagnostics)
+                    .filter(|d| d.severity == lux_core::diag::Severity::Error)
+                    .map(|d| format!("{}: {}", d.code, d.message))
+                    .collect();
+                assert!(errors.is_empty(), "{name}: {errors:?}");
+                p.compiler.reset();
+                p.compiler.set_fusion(*fusion);
+                if let Some(ctx) = gpu {
+                    p.compiler
+                        .set_gpu(Some(Arc::clone(ctx)), Latency::Synchronous);
+                }
+                p.swap = p.compiler.compile(&p.document, p.render_hz).unwrap();
+                p
+            };
+            let gpu = mk(Some(&ctx));
+            assert_eq!(gpu.show().backend, BackendKind::Gpu, "{name}");
+            let g = gpu.swap.gpu.as_ref().expect("GPU half");
+            let fallbacks = gpu
+                .show()
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == lux_engine::gpu_show::codes::GPU_FALLBACK)
+                .count();
+            let uploads = g
+                .instances()
+                .iter()
+                .filter(|i| matches!(i, GpuInstance::Upload))
+                .count();
+            assert_eq!(fallbacks, uploads, "{name}: every fallback is reported");
+            // Graph 1 is instance 0 of the demo (track 1, clip 1).
+            match g.instances().first() {
+                Some(GpuInstance::Kernels(_)) => on_gpu.push(name.clone()),
+                _ => fell_back.push(name.clone()),
+            }
+            let cpu = render(mk(None), 12, |_, _| {});
+            let gpu = render(gpu, 12, |_, _| {});
+            assert_parity(&name, &cpu, &gpu);
+        }
+    }
+    eprintln!(
+        "catalogue parity: {} cases with graph 1 on GPU kernels, {} via CPU fallback: {fell_back:?}",
+        on_gpu.len(),
+        fell_back.len()
+    );
+    assert!(
+        on_gpu.len() >= fell_back.len(),
+        "most catalogue cases must run kernels on the GPU; fell back: {fell_back:?}"
+    );
+}
+
 /// The M0 two-track golden project (solid colours, selection) on the GPU.
 #[test]
 fn golden_project_renders_identically_on_cpu_and_gpu() {
@@ -218,7 +403,22 @@ fn golden_project_renders_identically_on_cpu_and_gpu() {
     let dir = TempDir::new("gpu-golden");
     let project = golden_project(dir.path(), cap.ports, false);
     let cpu = render(prepared(&project, None), 8, |_, _| {});
-    let gpu = render(prepared(&project, Some(&ctx)), 8, |_, _| {});
+    let gpu = prepared(&project, Some(&ctx));
+    assert_eq!(
+        gpu.show().backend,
+        BackendKind::Gpu,
+        "{:?}",
+        gpu.show().diagnostics
+    );
+    assert!(
+        gpu.swap
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.gpu_instances() >= 1),
+        "golden project must run kernels on the GPU: {:?}",
+        gpu.show().diagnostics
+    );
+    let gpu = render(gpu, 8, |_, _| {});
     drop(cap);
     assert_parity("golden project", &cpu, &gpu);
 }

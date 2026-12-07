@@ -317,6 +317,10 @@ fn edit_storm_structural_and_value_edits_are_allocation_free() {
     );
     assert!(report.totals.frames > 20, "{report:?}");
     assert!(report.output.packets > 0, "{report:?}");
+    assert_eq!(
+        report.output.leaked_retirements, 0,
+        "retired output packages must reach the Graveyard, never leak: {report:?}"
+    );
     assert_eq!(report.render_rt_violations, 0, "render thread allocated");
     assert_eq!(report.output_rt_violations, 0, "output thread allocated");
 }
