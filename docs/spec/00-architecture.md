@@ -391,7 +391,7 @@ The Studio must look and feel like a premium instrument. These are **acceptance 
 | `06-arrangement-persistence.md` | Transport (single owner), timeline, automation, recording, tempo map, timecode (generation via Output jobs), FSEQ/xsq, project file format (authoritative layout and tags), migrations, autosave |
 | `07-studio-ux.md` | Studio UI: layout, views, node editor, previews, prop editor, performance layouts, mapping UX, show mode, remote UI |
 | `08-ai.md` | MCP/agent API, text→patch/shader, music intelligence, co-pilot, camera mapping (scan mode), generative video, AI governor, safety and evaluation |
-| `09-decks-displays-patching.md` | **Normative amendment** (wins over 02/03/04/05/07 where they conflict): expandable decks (N decks × N channels × N effect layers, crossfade groups, stack clips), multi-window/multi-display layouts and hot-plug, patching without channel maths (derived addresses, `AddressMap`, lookup both ways, wiring pictures, controller config sync), and removal of the strobe limiter |
+| `09-decks-displays-patching.md` | **Normative amendment** (wins over 02/03/04/05/07 where they conflict): expandable decks (N decks × N channels × N effect layers, crossfade groups, stack clips), multi-window/multi-display layouts and hot-plug, patching without channel maths (derived addresses, `AddressMap`, lookup both ways, wiring pictures, controller config sync), removal of the strobe limiter, and wire-anything camera discovery + visual verify (2D webcam moved to M3) |
 
 ## 18. Spine changes (status)
 

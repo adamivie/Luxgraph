@@ -1,12 +1,13 @@
-# 09 — Expandable decks, multi-display windows, patching without channel maths, uncapped strobe
+# 09 — Expandable decks, multi-display windows, patching without channel maths, uncapped strobe, camera discovery and verification
 
 > **Status:** v0.1 draft, normative amendment. Where this file conflicts with 02, 03, 04, 05 or 07, **this file wins**, as `ERRATA-review-1.md` does. Each amended section is named in the part that changes it. **Depends on:** `00-architecture.md`, `01-engine-runtime-api.md`, `ERRATA-review-1.md`.
 >
-> **Origin:** product direction from the owner after reviewing the design prototype ("Decks", "Displays" and "Patch" boards):
+> **Origin:** product direction from the owner after reviewing the design prototype ("Decks", "Displays", "Patch" and "Scan" boards):
 > * take the deck depth of Jinx! (two effects per channel, two channels per deck, a master section) without inheriting its fixed counts;
 > * run one window per display (deck A, master, deck B);
 > * make LED-to-DMX mapping obvious, because channel maths was the main pain in Jinx!;
-> * do not cap strobe.
+> * do not cap strobe;
+> * let people wire however they like, then map and verify the result with a webcam.
 
 ## Contents
 
@@ -15,10 +16,11 @@
 2. Part B — Multi-window, multi-display (amends 07 §2.1, §8)
 3. Part C — Patching without channel maths (amends 03 §12, 04 §3 and §13, 07 §11)
 4. Part D — Strobe is not capped (amends 00 §5.4, 01 §15.2, 02 F17/Q14, 05 §1.1, §16, §19)
-5. Milestones
-6. New diagnostics, API and permissions
-7. Tests
-8. Open questions
+5. Part E — Wire anything, map and verify with a camera (amends 08 §13, 03 §12 and §14.5, 00 §16 milestones)
+6. Milestones
+7. New diagnostics, API and permissions
+8. Tests
+9. Open questions
 
 ---
 
@@ -33,6 +35,7 @@
 | D5 | **Addresses are derived, never typed** (unless the user pins one). Every pixel resolves to its address and every address to its pixel, both ways, everywhere in the UI. | Removes the Jinx! mapping pain. |
 | D6 | **Controller config is read, compared and, optionally, written.** A mismatch between what LuxGraph sends and what the controller expects is a visible, one-click-fixable state. | The other half of "it doesn't light up". |
 | D7 | **No photosensitivity limiter, no strobe safe mode, no rate cap.** An optional `fx.flash_limit` insert stays in the library, off unless the user adds it. Hardware protection is unchanged: power limiting, `SafetyCaps` and the identify ceilings stay. | Owner decision: "This is not for photosensitivity, cap nothing." |
+| D8 | **The camera discovers the wiring.** Users patch only "this port has up to N pixels". A webcam scan finds pixel count, null pixels, gaps, props (shape and size), matrix wiring, colour order and positions, then proposes the whole patch. A short **verify** pass checks any patch against what the camera sees and names the fault. | People wire however they want; correctness is checked visually, not by reading channel tables. |
 
 ---
 
@@ -365,7 +368,125 @@ Owner decision D7. This removes, everywhere:
 
 ---
 
-## 5. Milestones
+## 5. Part E — Wire anything, map and verify with a camera
+
+Amends 08 §13 (camera auto-mapping), 03 §12 (patch) and §14.5 (scan import), and the milestone table in 00 §16. It reuses 08's emission, codes, capture, alignment and decoding (08 §13.2–§13.6) unchanged. What is new is what gets scanned (wire indices of ports, not props) and what is done with the result (discovery and verification).
+
+### E.1 Flow
+
+```
+Discover:  pick controller(s) + ports ─► "up to N pixels per port" (default: controller DB max_pixels)
+           ─► webcam scan (2D, 08 §13.7) or phone views (3D, 08 §13.8)
+           ─► per wire index: position | unseen ─► analysis (E.3) ─► proposed props + patch (E.4)
+           ─► user reviews, names, merges/splits ─► one undoable batch
+Verify:    any time (setup, doors, after a repair) ─► ≤ 30 s pass (E.5) ─► per-pixel status + named faults + one-click fixes
+```
+
+### E.2 Scan target over wire indices
+
+```rust
+pub enum ScanTarget {                                   // 08 §13.9, extended
+    Existing { emitter: EmitterId },
+    NewProp { name: String, node_count: u32 },
+    Discover { ports: Vec<(ControllerId, u16 /* port */, u32 /* max nodes */)> },   // new
+}
+```
+
+* `Discover` creates one **hidden placeholder emitter per port**: a `PointCloud` prop with `max nodes` nodes, patched alone and in wire order to that port, and excluded from content rendering. This is the mechanism 08 §13.8.6 already uses for new props. 04's `ScanMode` and Render's override (ERRATA E13) apply unchanged, because the placeholders give every wire index a PixelTable index.
+* The placeholders exist only for the scan session. If the scan is cancelled, they are removed and the previous patch is restored exactly (the session holds the inverse command batch).
+* The scan ColorProgram (04 §10.8.1) sends identical bytes on every colour channel, so a wrong colour order cannot hide a pixel.
+
+### E.3 Analysis (per port, after decoding)
+
+1. **Count and nulls.**
+   * Leading never-lit indices become `null_pixels_start`. They are confirmed by a second, longer exposure of only those indices, to tell null pixels from occluded ones.
+   * The last decoded index + 1 is the **actual pixel count**. Trailing indices up to `max nodes` that never light mean "end of strip".
+   * The report reads, for example: "Port 3: 514 wired, 2 null at start, 512 lit".
+2. **Runs.** The lit wire sequence is split where:
+   * (a) consecutive positions jump more than 4× the local median pitch;
+   * (b) 3 or more consecutive indices are unseen with seen neighbours on both sides. If the neighbours are farther apart than the gap's length × pitch, these become a `Gap` run of dark nodes; otherwise they are occluded and their positions are interpolated (confidence 0.4).
+3. **Model fitting per run.** Each candidate is scored by residual + description length, and the lowest total wins.
+   * **Line/polyline:** Douglas–Peucker, tolerance 0.5 pitch.
+   * **Arc/arch:** least-squares circle, ≤ 200° span.
+   * **Ring:** closed circle.
+   * **Matrix:** robust lattice fit. Two principal directions from the nearest-neighbour vectors, positions quantised to the lattice, then W × H.
+     * The wiring is read straight off the index → cell permutation: start corner, rows/columns, serpentine.
+     * If the permutation matches none of the 8 × 2 standard pictures, the prop becomes an exact `CustomGrid` (03 §5.13). Any wiring is representable.
+     * Adjacent runs that share one lattice (a matrix wired as separate rows with jumps) are merged into one matrix.
+   * **Tree:** runs that converge on a common apex.
+   * Otherwise **custom/point cloud** keeps the scanned positions as they are.
+4. **Colour order.**
+   * Bypassing the colour order, three frames light every pixel on wire byte 0 only, then byte 1, then byte 2. For RGBW detection, a fourth frame lights byte 3.
+   * Each blob's camera colour is classified by dominant hue. Majority per run gives the run's order. If runs on one port disagree, they are flagged as a spliced strip type, and a per-run colour order is proposed (03 `PortRun` gains `color_order: Option<ColorOrder>` overriding the port's).
+   * A fourth byte that produces a white or warm-white blob marks an RGBW IC.
+5. **Scale.** Pitch priors (08 §13.8.4) or one known dimension the user enters give metric positions. The 2D webcam result sits on a plane that the user can drag onto the stage.
+
+### E.4 Proposal and review
+
+* The Studio shows the camera frame with the detected runs overlaid, coloured per proposed prop. Each run is labelled with its model, size and wiring picture, for example: "Matrix 32 × 16 · starts bottom-right · columns · serpentine · GRB".
+* Per proposal the user can rename it, change the model type (refit), merge it with the next run, split it at a picked pixel, or mark it ignored (stays dark).
+* **Apply** is one undoable `StageCommand` batch:
+  * create props with scanned geometry (03 `ApplyScan`);
+  * set each port's `PortRun`s in wire order, with `Gap` runs, `null_pixels_start` and colour orders;
+  * remove the placeholders.
+* Addresses are then derived (Part C): the user never sees a channel number unless they ask.
+
+### E.5 Verify (visual validation of any patch)
+
+A fast pass that compares what the camera sees with what the current PixelTable + patch predict. It works for hand-built patches, imported xLights shows and discovered ones alike.
+
+* **Emission** (≤ 30 s for 5 000 pixels, one webcam view):
+  * (a) a short 08-style Gray code over **prop index × run** (few bits, so fast) to identify which prop lights where;
+  * (b) per-prop Gray code over pixel index, using sparse multiplexing only where props are dense;
+  * (c) the three colour-order frames.
+* **Per-pixel status:**
+  * `Ok`;
+  * `Moved` (observed position differs from predicted by more than 1.5 pitch after the per-view similarity fit);
+  * `Dark`;
+  * `WrongProp`;
+  * `WrongColourOrder`;
+  * `Unseen` (out of view, which is not an error).
+* **Fault naming** turns per-pixel results into named faults with one-click fixes:
+
+| Pattern | Fault | Fix |
+|---|---|---|
+| Two whole ports each show the other's props | ports swapped | swap the ports' runs |
+| A run's observed order is the predicted order reversed | run reversed | toggle reverse |
+| A matrix decodes as another of the 8 pictures | wrong wiring picture | set the detected picture |
+| All pixels from index k to the end of a run are dark | data break after pixel k | none (physical); the report names the two pixels either side of the break |
+| Scattered dark pixels | dead LEDs or power | none (physical); counts per prop |
+| Uniform hue mismatch on a run | colour order | set the detected order |
+| Offset of n pixels along a whole port | null pixels or count wrong | set `null_pixels_start` to n |
+
+* Verify results are stored with the show (time, camera, per-prop pass rate), so "last verified" is visible in the Patch view and before entering show mode.
+
+### E.6 Capture and constraints
+
+* **Webcam on the engine host** (08 §13.4) is the primary path for discover and verify, in 2D. Phone upload and stream add 3D (08 §13.8).
+* Desktop Studio webcams are captured by the engine (`nokhwa`), not the webview, so the scan works on a remote engine host as well. The Studio shows the engine's preview frames.
+* Existing rules stay:
+  * needs `scan.run`;
+  * refused under show lock;
+  * cancelled by blackout or panic;
+  * brightness at `SafetyCaps.identify_max` × the user's scan brightness. That is a hardware/power ceiling, unaffected by Part D.
+* Ambient light is handled by complement pairs (08 §13.2). The UI suggests dusk or dimmed rooms only when the decode rate in the first pass is below 80 %.
+
+### E.7 Tests
+
+* **Synthetic generator** (CI, deterministic seeds):
+  * random rigs of lines, arches, rings, matrices with any of the 16 standard wirings plus random permutations, trees, null pixels, gaps, spliced colour orders;
+  * rendered through a simulated camera with projection, defocus blur, noise, auto-exposure drift and 5 % occlusion.
+* **Acceptance:**
+  * prop segmentation ≥ 98 % correct;
+  * matrix wiring recovered exactly whenever ≥ 95 % of the matrix is visible;
+  * colour order 100 %;
+  * null/count exact.
+* **Verify:** injected faults (swap, reverse, wrong picture, break, colour order, offset) detected and named 100 %, with ≤ 1 % false `Moved`/`Dark` on clean rigs.
+* **Rig test:** a real 2 000-pixel test wall, webcam at 3 m, under the 08 G7 accuracy targets.
+
+---
+
+## 6. Milestones
 
 | Item | Milestone | Notes |
 |---|---|---|
@@ -377,13 +498,16 @@ Owner decision D7. This removes, everywhere:
 | A.6 R17 strip taps | M2 | |
 | B.1–B.5 window roles, layouts, hot-plug, global keys | **M2** | Pop-out of the 3D preview already exists in M1 (07 §8). |
 | B.7 web Window Management API | M4 | |
+| E.1–E.5 discover + verify with a **webcam, 2D** | **M3** (moved from 08's M5) | Builds on 08 §13.2–§13.7, which is all 2D, and on M3's controllers and discovery. Pulling it forward replaces 08's 2D camera mapping milestone. |
+| E with phone views, 3D (08 §13.8) | M5 | unchanged |
 
 ---
 
-## 6. New diagnostics, API and permissions
+## 7. New diagnostics, API and permissions
 
-* **Diagnostics:** S0806–S0809 (§C.5); `W09-DECK-BUDGET` (warn: estimated deck render time > 1/(decks+1) of the frame budget); `I09-DISPLAY-MOVED` (info: windows re-homed after a display loss).
+* **Diagnostics:** S0806–S0809 (§C.5); `W09-VERIFY-STALE` (warn: entering show mode when the patch changed since the last passing verify); `W09-DECK-BUDGET` (warn: estimated deck render time > 1/(decks+1) of the frame budget); `I09-DISPLAY-MOVED` (info: windows re-homed after a display loss).
 * **API:**
+  * `ScanTarget::Discover`; `scan.discover.proposal { session }`; `scan.discover.apply { session, edits }`; `scan.verify.start { controllers? }`; `scan.verify.report { session }`.
   * R17 `pixels` tap targets `{bus}` / `{track}`.
   * R18 `patch.lookup`, `patch.find`, `patch.summary`.
   * `controller.config.pull { controller }`, `controller.config.diff { controller }`, `controller.config.push { controller, confirm }`.
@@ -393,7 +517,7 @@ Owner decision D7. This removes, everywhere:
 
 ---
 
-## 7. Tests
+## 8. Tests
 
 * **A.3 no-jump transitions (property test):**
   * For random levels, curves and positions, 2 → 3 → 2 round trips change the output by at most 1/255 per channel.
@@ -419,10 +543,11 @@ Owner decision D7. This removes, everywhere:
 
 ---
 
-## 8. Open questions
+## 9. Open questions
 
 | # | Question | Recommendation |
 |---|---|---|
 | Q9-1 | Should side A/B be a fixed pair, or allow N sides with an XY or multi-point "crossfader"? | Keep A/B/Thru on the main group. Add a **multi-point morph** control later as a separate modulator (05 §12) so there is still one gain path. |
 | Q9-2 | Push to controller: write immediately or stage and reboot? | Per adapter. Default to "write and verify by pulling again". Some firmware needs a reboot, so the adapter reports that and the UI asks before rebooting. |
+| Q9-4 | Auto-apply a discovery when every run fits with high confidence? | No. Always show the proposal. Apply is one click when nothing needs attention. |
 | Q9-3 | Do OS-global shortcuts (B.4) need per-platform consent? | Yes. macOS accessibility permission is requested only when the user enables them. |
