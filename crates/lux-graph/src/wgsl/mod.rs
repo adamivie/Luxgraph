@@ -299,7 +299,7 @@ pub fn emit_program(
         return Err(CodegenError::TooManyBuffers { needed, max });
     }
     let mut w = String::with_capacity(16 * 1024);
-    w.push_str(prelude::source());
+    prelude::write_source(&mut w);
     let g0 = abi::GROUP_UNIFORMS;
     let g1 = abi::GROUP_PIXELS;
     let g2 = abi::GROUP_IO;

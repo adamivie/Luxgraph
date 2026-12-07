@@ -147,6 +147,13 @@ pub enum Op {
     /// `a · b`.
     Mul,
     /// `a / b`, 0 when `b == 0`.
+    ///
+    /// **Accuracy contract.** The CPU VM divides correctly rounded; WGSL only guarantees
+    /// 2.5 ULP (Metal's default fast-math division is approximate). A node must therefore never
+    /// feed a quotient into a discontinuity (hard step, `fract`/`floor` wrap feeding a hard
+    /// edge): a 1-ULP difference would flip a whole pixel between backends. Wrapped positions
+    /// use [`Op::Mod`] (exact for integer operands) and edges are anti-aliased instead (see
+    /// `docs/dev/M1d-VERIFICATION.md`, "conditioning rule").
     Div,
     /// `min(a, b)`.
     Min,
@@ -154,7 +161,9 @@ pub enum Op {
     Max,
     /// `max(a, 0)^b`.
     Pow,
-    /// Floored modulo `a − b·⌊a/b⌋`, 0 when `b == 0`.
+    /// Floored modulo `a − b·⌊a/b⌋` (result in `[0, b)` for `b > 0`, `(b, 0]` for `b < 0`),
+    /// 0 when `b == 0`. Exact for integer-valued operands on every backend even when the
+    /// quotient is not correctly rounded: see [`math::modulo`].
     Mod,
     /// `b ≥ a ? 1 : 0` (GLSL `step(edge = a, x = b)`).
     Step,
@@ -478,6 +487,49 @@ pub mod math {
         x - x.floor()
     }
 
+    /// Floored modulo `a − b·⌊a/b⌋` ([`Op::Mod`]), 0 when `b == 0`.
+    ///
+    /// The quotient only selects the period; the remainder is then corrected into the
+    /// canonical range (`[0, b)` for `b > 0`, `(b, 0]` for `b < 0`). A quotient that is off by
+    /// a few ULP (WGSL allows 2.5 ULP; Metal divides approximately) can make `⌊a/b⌋` off by
+    /// one exactly when `a` is a multiple of `b`; the correction undoes that, so the result is
+    /// identical on every backend whenever `a − b·q` is exact (always for integer-valued
+    /// operands below 2²⁴: pixel indices, lengths, periods in whole pixels). The WGSL twin
+    /// `lx_mod` is the same sequence of operations.
+    #[inline]
+    #[must_use]
+    pub fn modulo(a: f32, b: f32) -> f32 {
+        if b == 0.0 {
+            return 0.0;
+        }
+        modulo_with_quotient(a, b, a / b)
+    }
+
+    /// [`modulo`] from a given (possibly inexact) quotient `quot ≈ a / b`, `b ≠ 0`. Exposed so
+    /// tests can feed the quotient a GPU may compute.
+    #[inline]
+    #[must_use]
+    pub fn modulo_with_quotient(a: f32, b: f32, quot: f32) -> f32 {
+        let q = quot.floor();
+        let mut r = a - b * q;
+        if b > 0.0 {
+            if r < 0.0 {
+                r += b;
+            }
+            if r >= b {
+                r -= b;
+            }
+        } else {
+            if r > 0.0 {
+                r += b;
+            }
+            if r <= b {
+                r -= b;
+            }
+        }
+        r
+    }
+
     /// Evaluates a pure op (see [`Op::is_pure`]); non-pure ops return 0.
     #[inline(always)]
     #[must_use]
@@ -512,13 +564,7 @@ pub mod math {
             Op::Min => a.min(b),
             Op::Max => a.max(b),
             Op::Pow => a.max(0.0).powf(b),
-            Op::Mod => {
-                if b == 0.0 {
-                    0.0
-                } else {
-                    a - b * (a / b).floor()
-                }
-            }
+            Op::Mod => modulo(a, b),
             Op::Step => f32::from(u8::from(b >= a)),
             Op::Lt => f32::from(u8::from(a < b)),
             Op::Hash => hash2(a, b),
@@ -1240,6 +1286,8 @@ mod tests {
     fn math_reference_values() {
         assert_eq!(math::apply(Op::Div, 1.0, 0.0, 0.0, 0), 0.0);
         assert_eq!(math::apply(Op::Mod, -1.0, 3.0, 0.0, 0), 2.0);
+        assert_eq!(math::apply(Op::Mod, 1.0, -3.0, 0.0, 0), -2.0);
+        assert_eq!(math::apply(Op::Mod, 6.0, 3.0, 0.0, 0), 0.0);
         assert_eq!(math::apply(Op::Tri, 0.5, 0.0, 0.0, 0), 1.0);
         assert_eq!(math::apply(Op::Tri, 0.0, 0.0, 0.0, 0), 0.0);
         assert_eq!(math::apply(Op::Step, 0.5, 0.5, 0.0, 0), 1.0);
@@ -1253,6 +1301,30 @@ mod tests {
         assert!(bl[0].abs() < 1e-6 && bl[1].abs() < 1e-6 && (bl[2] - 1.0).abs() < 1e-6);
         // Zero saturation is grey.
         assert_eq!([0, 1, 2].map(|k| math::hsv2rgb(0.3, 0.0, 0.5, k)), [0.5; 3]);
+    }
+
+    /// `Op::Mod` is exact for integer operands even when the quotient is off by a few ULP (the
+    /// accuracy WGSL allows for division), so wrapped pixel positions agree across backends.
+    #[test]
+    fn modulo_is_exact_under_an_inexact_quotient() {
+        let nudge = |x: f32, k: i32| {
+            if x == 0.0 || !x.is_finite() {
+                x
+            } else {
+                f32::from_bits(x.to_bits().wrapping_add_signed(k))
+            }
+        };
+        for b in [1.0f32, 2.0, 3.0, 7.0, 25.0, 300.0, -3.0, -25.0] {
+            for a in -2000..=2000 {
+                let a = a as f32;
+                let exact = a - b * (f64::from(a) / f64::from(b)).floor() as f32;
+                for k in -3..=3 {
+                    let r = math::modulo_with_quotient(a, b, nudge(a / b, k));
+                    assert_eq!(r, exact, "mod({a}, {b}) with quotient {k:+} ulp");
+                }
+                assert_eq!(math::modulo(a, b), exact);
+            }
+        }
     }
 
     #[test]

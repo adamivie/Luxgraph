@@ -5,12 +5,64 @@
 //! `exp`, NaN-to-zero saturate, …); `lx_pcg` / `lx_hash2` are bit-exact with
 //! [`crate::ir::math::pcg`] / [`crate::ir::math::hash2`].
 
+use std::sync::atomic::{AtomicI32, Ordering};
+
 /// WGSL text of the prelude (`hash_u32`, `unit`, `hash2`, `noise3`, `hsv2rgb`, `load_rgbwa`,
 /// `store_rgbwa`, `sanitize`). Must match `ir::math` bit-for-bit on integer hashing and within
 /// 1e-5 on float helpers (golden-tested).
 #[must_use]
 pub fn source() -> &'static str {
     PRELUDE
+}
+
+/// Appends the prelude kernels are generated with to `w`: [`source`], unless a division
+/// perturbation is set ([`set_division_perturbation_ulps`]).
+pub fn write_source(w: &mut String) {
+    let k = DIV_ULPS.load(Ordering::Relaxed);
+    if k == 0 {
+        w.push_str(PRELUDE);
+    } else {
+        w.push_str(&PRELUDE.replace(QUOT_EXACT, &quot_perturbed(k)));
+    }
+}
+
+/// Division perturbation of generated kernels in ULPs (0 = off).
+static DIV_ULPS: AtomicI32 = AtomicI32::new(0);
+
+/// Largest perturbation accepted: WGSL only guarantees `x / y` to 2.5 ULP.
+pub const MAX_DIVISION_PERTURBATION_ULPS: i32 = 2;
+
+/// **Test hook (conformance).** Makes every kernel generated from now on in this process
+/// compute `lx_quot` (the quotient behind [`crate::ir::Op::Div`] and [`crate::ir::Op::Mod`])
+/// `ulps` ULPs away from the GPU's own `a / b` (positive = larger magnitude), clamped to
+/// ±[`MAX_DIVISION_PERTURBATION_ULPS`]. This emulates, on any adapter, a GPU that divides as
+/// inaccurately as WGSL allows (Metal's fast-math division does), so CPU/GPU parity tests
+/// prove that no node lets a division error reach a discontinuity. Process-global: use it
+/// only in a dedicated test binary. Never set in production.
+#[doc(hidden)]
+pub fn set_division_perturbation_ulps(ulps: i32) {
+    DIV_ULPS.store(
+        ulps.clamp(-MAX_DIVISION_PERTURBATION_ULPS, MAX_DIVISION_PERTURBATION_ULPS),
+        Ordering::Relaxed,
+    );
+}
+
+/// The quotient helper of the prelude (exact text, replaced by the perturbation hook).
+const QUOT_EXACT: &str = "fn lx_quot(a: f32, b: f32) -> f32 {
+    return a / b;
+}
+";
+
+fn quot_perturbed(k: i32) -> String {
+    format!(
+        "fn lx_quot(a: f32, b: f32) -> f32 {{
+    // Conformance hook: quotient perturbed by {k} ULP (within WGSL's 2.5 ULP allowance).
+    let q = a / b;
+    if (q == 0.0 || !lx_finite(q)) {{ return q; }}
+    return bitcast<f32>(bitcast<i32>(q) + ({k}));
+}}
+"
+    )
 }
 
 const PRELUDE: &str = r"// ---- LuxGraph prelude (lux_graph::wgsl::prelude) ----
@@ -51,7 +103,8 @@ fn lx_corner(x: i32, y: i32, z: i32) -> u32 {
     return lx_pcg(bitcast<u32>(x) ^ lx_pcg(bitcast<u32>(y) ^ lx_pcg(bitcast<u32>(z))));
 }
 fn lx_wrap(f: f32, p: f32) -> i32 {
-    return i32(f - p * floor(f / p));
+    // `rem_euclid` of an integer-valued f: exact whatever the division accuracy.
+    return i32(lx_mod(f, p));
 }
 fn lx_finite(x: f32) -> bool {
     return abs(x) <= 3.4028235e38;
@@ -96,13 +149,27 @@ fn lx_hsv2rgb(h: f32, s: f32, v: f32, k: u32) -> f32 {
     let c = clamp(abs((t - floor(t)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
     return v * (1.0 + (c - 1.0) * s);
 }
-fn lx_div(a: f32, b: f32) -> f32 {
-    if (b == 0.0) { return 0.0; }
+fn lx_quot(a: f32, b: f32) -> f32 {
     return a / b;
 }
+fn lx_div(a: f32, b: f32) -> f32 {
+    if (b == 0.0) { return 0.0; }
+    return lx_quot(a, b);
+}
+// Floored modulo, corrected into the canonical range so an inexact quotient (WGSL: 2.5 ULP)
+// cannot move the wrap: exact for integer operands (ir::math::modulo, same operations).
 fn lx_mod(a: f32, b: f32) -> f32 {
     if (b == 0.0) { return 0.0; }
-    return a - b * floor(a / b);
+    let q = floor(lx_quot(a, b));
+    var r = a - b * q;
+    if (b > 0.0) {
+        if (r < 0.0) { r += b; }
+        if (r >= b) { r -= b; }
+    } else {
+        if (r > 0.0) { r += b; }
+        if (r <= b) { r -= b; }
+    }
+    return r;
 }
 fn lx_saturate(a: f32) -> f32 {
     if (a != a) { return 0.0; }
