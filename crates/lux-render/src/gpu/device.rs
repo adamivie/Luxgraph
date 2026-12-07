@@ -14,6 +14,14 @@
 //! Everything here is blocking and runs on Control or Worker threads; Render only reads the
 //! atomics.
 
+// The two `Mutex`es below are written by wgpu's device-lost / uncaptured-error callbacks
+// (with `try_lock`, never blocking there) and read by Control. Render only reads the
+// `lost` atomic (M1d-interfaces D10), so no lock is ever taken on an RT thread.
+#![allow(
+    clippy::disallowed_types,
+    reason = "callback-to-Control mailboxes; never touched on Render (D10)"
+)]
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -355,6 +363,14 @@ impl GpuContext {
         }
     }
 
+    /// `true` for software rasterisers (lavapipe, llvmpipe, SwiftShader, WARP). Their queue
+    /// submission serialises with shader compilation on other threads, so render-thread
+    /// timing guarantees only hold for hardware adapters.
+    #[must_use]
+    pub fn is_software(&self) -> bool {
+        looks_software(self.info.device_type, &self.info.name, &self.info.driver)
+    }
+
     /// One-line description for logs and `lux-engine doctor`.
     #[must_use]
     pub fn describe(&self) -> String {
@@ -365,7 +381,11 @@ impl GpuContext {
             self.info.device_type,
             self.info.driver,
             self.info.driver_info,
-            if self.caps.software { " [software]" } else { "" }
+            if self.caps.software {
+                " [software]"
+            } else {
+                ""
+            }
         )
     }
 }
@@ -395,6 +415,9 @@ mod tests {
             disabled: true,
             ..GpuOptions::default()
         };
-        assert!(matches!(GpuContext::new(&opts), Err(GpuInitError::Disabled)));
+        assert!(matches!(
+            GpuContext::new(&opts),
+            Err(GpuInitError::Disabled)
+        ));
     }
 }

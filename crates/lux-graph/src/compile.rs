@@ -88,6 +88,133 @@ pub struct CompiledInstance {
     pub program: GraphProgram,
     /// Built node implementations (index = node slot).
     pub impls: Box<[NodeImpl]>,
+    /// Live params in registration order (replayed by [`relink_params`] on a cache hit).
+    pub live: Box<[LiveParam]>,
+    /// How to rebuild `impls` without recompiling (per node slot; `None` = structural).
+    pub recipes: Arc<[Option<ImplRecipe>]>,
+}
+
+/// One live param registration of a compiled program (per-graph compile reuse, 02 §6.15).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveParam {
+    /// Index into `program.params.slot_ids`.
+    pub index: u32,
+    /// Document node (derived id inside subgraphs).
+    pub node: NodeId,
+    /// Param key.
+    pub key: smol_str::SmolStr,
+    /// Full param path.
+    pub path: ParamPath,
+    /// Slot metadata.
+    pub meta: lux_model::ParamMetaRt,
+    /// Kind (decodes the document value).
+    pub kind: crate::registry::ParamKind,
+}
+
+/// Owned inputs of one `NodeType::build` call, kept so a cached program can get fresh node
+/// implementations (Render owns and mutates the previous ones).
+#[derive(Clone)]
+pub struct ImplRecipe {
+    ty: Arc<dyn NodeType>,
+    instance: NodeInstance,
+    inputs: Vec<Option<PortType>>,
+    outputs: Vec<PortType>,
+    params: ParamRefs,
+    selections: Vec<Option<PixelSet>>,
+    seed: u64,
+}
+
+impl std::fmt::Debug for ImplRecipe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImplRecipe")
+            .field("ty", &self.instance.ty)
+            .field("node", &self.instance.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompiledInstance {
+    /// Fresh node implementations for this program (cache hit). Nodes whose build fails now
+    /// (it succeeded at compile time, so only a non-deterministic type can fail) become
+    /// structural and output black.
+    #[must_use]
+    pub fn rebuild_impls(&self, stage: &CompiledStage, doc_stage: &Stage) -> Box<[NodeImpl]> {
+        rebuild_impls(&self.recipes, stage, doc_stage)
+    }
+}
+
+/// Fresh node implementations from impl recipes (see [`CompiledInstance::rebuild_impls`]).
+#[must_use]
+pub fn rebuild_impls(
+    recipes: &[Option<ImplRecipe>],
+    stage: &CompiledStage,
+    doc_stage: &Stage,
+) -> Box<[NodeImpl]> {
+    {
+        recipes
+            .iter()
+            .map(|r| {
+                let Some(r) = r else {
+                    return NodeImpl::Structural;
+                };
+                let sels: Vec<Option<&PixelSet>> =
+                    r.selections.iter().map(Option::as_ref).collect();
+                let req = BuildRequest {
+                    instance: &r.instance,
+                    inputs: &r.inputs,
+                    outputs: &r.outputs,
+                    params: &r.params,
+                    selections: &sels,
+                    stage,
+                    doc_stage,
+                    seed: r.seed,
+                };
+                match r.ty.build(&req) {
+                    Ok(BuiltNode::Kernel(k)) => NodeImpl::Kernel(k),
+                    Ok(BuiltNode::Cpu(c)) => NodeImpl::Cpu(c),
+                    Ok(BuiltNode::Control(c)) => NodeImpl::Control(c),
+                    _ => NodeImpl::Structural,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Re-registers the live params of a (cached) program in `params`, in compile order, with the
+/// current document values of `graph`, and returns the program rebound to the new slot ids.
+/// Registration failures leave the param non-live and are reported as `W0106`.
+pub fn relink_params(
+    program: &GraphProgram,
+    live: &[LiveParam],
+    graph: &Graph,
+    params: &mut ParamTableBuilder,
+) -> (GraphProgram, Vec<Diagnostic>) {
+    let mut ids: Vec<Option<SlotId>> = vec![None; program.params.slot_ids.len()];
+    let mut diags = Vec::new();
+    for lp in live {
+        let doc = graph
+            .nodes
+            .get(&lp.node)
+            .and_then(|n| n.params.get(&ParamKey(lp.key.clone())))
+            .and_then(|v| lp.kind.decode(&v.0).ok())
+            .unwrap_or_else(|| lp.kind.default_value());
+        let doc = match doc {
+            ParamVal::Num(n) => lp.kind.clamp(n),
+            ParamVal::Text(_) => [0.0; 4],
+        };
+        match params.insert(lp.path.clone(), lp.meta, doc) {
+            Ok(id) => {
+                if let Some(slot) = ids.get_mut(lp.index as usize) {
+                    *slot = Some(id);
+                }
+            }
+            Err(e) => diags.push(
+                Diagnostic::warning("W0106", format!("param {:?} is not live: {e}", lp.key))
+                    .with_target(format!("/graphs/{}/nodes/{}", graph.id, lp.node)),
+            ),
+        }
+    }
+    (program.with_slot_ids(ids.into_boxed_slice()), diags)
 }
 
 /// The graph compiler (stateless in M0; incremental caches arrive in M1).
@@ -107,9 +234,33 @@ impl GraphCompiler {
         params: &mut ParamTableBuilder,
         cx: &CompileCx<'_>,
     ) -> CompiledInstance {
+        self.compile_with_taps(graph, owner, param_prefix, params, cx, &[])
+    }
+
+    /// [`GraphCompiler::compile`] with `node_tap` preview taps (01-10): every tapped output is
+    /// materialized (fusion rule M1) and stays readable after `eval`; the program lists them
+    /// in [`GraphProgram::taps`]. Taps on unknown nodes/ports or non-value ports are ignored.
+    #[must_use]
+    pub fn compile_with_taps(
+        &self,
+        graph: &Graph,
+        owner: GraphOwner,
+        param_prefix: &ParamPath,
+        params: &mut ParamTableBuilder,
+        cx: &CompileCx<'_>,
+        taps: &[(NodeId, smol_str::SmolStr)],
+    ) -> CompiledInstance {
         let split;
-        let graph = if graph.nodes.values().any(|n| n.ty.0 == crate::feedback::FEEDBACK) {
+        let has_fb = graph
+            .nodes
+            .values()
+            .any(|n| n.ty.0 == crate::feedback::FEEDBACK);
+        let has_bypass = graph.nodes.values().any(|n| n.bypass);
+        let graph = if has_fb || has_bypass {
             let mut g = graph.clone();
+            if has_bypass {
+                crate::fold::fold_bypass(&mut g, cx.registry);
+            }
             crate::feedback::split_feedback(&mut g);
             split = g;
             &split
@@ -123,7 +274,23 @@ impl GraphCompiler {
         }
         let mut b = Builder::new(&a, owner, param_prefix, pixels, cx);
         b.build(&mut a, params);
-        b.finish(a.diags)
+        for (node, port) in taps {
+            let Some(v) = a.nodes.iter().position(|n| n.id == *node) else {
+                continue;
+            };
+            let Some(idx) = a.nodes[v].desc().and_then(|d| d.output(port)) else {
+                continue;
+            };
+            let r = match b.values.get(&(v, idx)) {
+                Some(Value::Frame(f)) => VRef::Frame(*f),
+                Some(Value::Control(c)) => VRef::Ctl(ValueRef::Control(*c)),
+                _ => continue,
+            };
+            b.taps.push((*node, port.clone(), r));
+        }
+        let mut ci = b.finish(a.diags);
+        ci.program.types = Arc::new(crate::infer::infer_types(graph, cx.registry));
+        ci
     }
 
     /// Validation only (no build, no param allocation), for diagnostics.
@@ -162,6 +329,8 @@ fn black_instance(
             diagnostics: diags.into(),
         },
         impls: Box::new([]),
+        live: Box::new([]),
+        recipes: Arc::from(Vec::new()),
     }
 }
 
@@ -881,7 +1050,8 @@ impl<'g, 'c> Analysis<'g, 'c> {
             stack.extend(self.nodes.iter().enumerate().filter_map(|(i, n)| {
                 (!n.live
                     && n.inst.ty.0 == crate::feedback::FEEDBACK_WRITE
-                    && crate::feedback::feedback_of(n.inst).is_some_and(|f| live_reads.contains(&f)))
+                    && crate::feedback::feedback_of(n.inst)
+                        .is_some_and(|f| live_reads.contains(&f)))
                 .then_some(i)
             }));
             if stack.is_empty() {
@@ -1113,6 +1283,10 @@ struct Builder<'a> {
     fusion: FusionMode,
     feedback: HashMap<NodeId, u32>,
     feedback_writes: Vec<VStep>,
+    taps: Vec<(NodeId, smol_str::SmolStr, VRef)>,
+    live: Vec<LiveParam>,
+    impl_recipes: Vec<Option<ImplRecipe>>,
+    pending_recipe: Option<ImplRecipe>,
     param_slots: Vec<ParamSlotInfo>,
     slot_ids: Vec<Option<SlotId>>,
     defaults: Vec<f32>,
@@ -1152,6 +1326,10 @@ impl<'a> Builder<'a> {
             fusion: cx.fusion,
             feedback: HashMap::new(),
             feedback_writes: Vec::new(),
+            taps: Vec::new(),
+            live: Vec::new(),
+            impl_recipes: Vec::new(),
+            pending_recipe: None,
             param_slots: Vec::new(),
             slot_ids: Vec::new(),
             defaults: Vec::new(),
@@ -1315,8 +1493,18 @@ impl<'a> Builder<'a> {
                         .and_then(|p| p.join("params"))
                         .and_then(|p| p.join(pd.key));
                     match path {
-                        Ok(path) => match params.insert(path, meta, doc) {
-                            Ok(id) => sid = Some(id),
+                        Ok(path) => match params.insert(path.clone(), meta, doc) {
+                            Ok(id) => {
+                                sid = Some(id);
+                                self.live.push(LiveParam {
+                                    index: self.slot_ids.len() as u32,
+                                    node: node_id,
+                                    key: pd.key.into(),
+                                    path,
+                                    meta,
+                                    kind: pd.kind.clone(),
+                                });
+                            }
                             Err(msg) => {
                                 let d = self.node_diag(
                                     node_id,
@@ -1379,6 +1567,16 @@ impl<'a> Builder<'a> {
                 doc_stage: self.cx.doc_stage,
                 seed: node_seed,
             };
+            let recipe = ImplRecipe {
+                ty: ty.clone(),
+                instance: a.nodes[v].inst.clone(),
+                inputs: in_types.clone(),
+                outputs: out_types.clone(),
+                params: refs.clone(),
+                selections: sels.iter().map(|s| s.cloned()).collect(),
+                seed: node_seed,
+            };
+            self.pending_recipe = Some(recipe);
             match ty.build(&req) {
                 Ok(b) => Some(b),
                 Err(d) => {
@@ -1646,6 +1844,9 @@ impl<'a> Builder<'a> {
         if disabled {
             spec.kind = NodeKind::Structural;
         }
+        let recipe = self.pending_recipe.take();
+        self.impl_recipes
+            .push(recipe.filter(|_| !matches!(imp, NodeImpl::Structural)));
         self.nodes.push(spec);
         self.impls.push(imp);
     }
@@ -1659,7 +1860,9 @@ impl<'a> Builder<'a> {
         let kernel_steps: Vec<usize> = vsteps
             .iter()
             .enumerate()
-            .filter(|(_, s)| matches!(s, VStep::Kernel { node, .. } if self.recipes.contains_key(node)))
+            .filter(
+                |(_, s)| matches!(s, VStep::Kernel { node, .. } if self.recipes.contains_key(node)),
+            )
             .map(|(i, _)| i)
             .collect();
         if kernel_steps.len() < 2 {
@@ -1676,9 +1879,16 @@ impl<'a> Builder<'a> {
         if let Some(o) = self.output {
             external.insert(o, MaterializeReason::Output);
         }
+        for (_, _, r) in &self.taps {
+            if let VRef::Frame(f) = r {
+                external.insert(*f, MaterializeReason::Output);
+            }
+        }
         for s in &vsteps {
             let mut ext = |f: u32| {
-                external.entry(f).or_insert(MaterializeReason::NonKernelConsumer);
+                external
+                    .entry(f)
+                    .or_insert(MaterializeReason::NonKernelConsumer);
             };
             match s {
                 VStep::Cpu { inputs, .. } => {
@@ -1699,7 +1909,13 @@ impl<'a> Builder<'a> {
         let mut vertices: Vec<FusionVertex> = kernel_steps
             .iter()
             .map(|&si| {
-                let VStep::Kernel { node, inputs, output, .. } = &vsteps[si] else {
+                let VStep::Kernel {
+                    node,
+                    inputs,
+                    output,
+                    ..
+                } = &vsteps[si]
+                else {
                     return FusionVertex::default();
                 };
                 let r = &self.recipes[node];
@@ -1738,14 +1954,18 @@ impl<'a> Builder<'a> {
             let mut groups: Vec<&crate::fusion::FusionGroup> = plan.groups.iter().collect();
             groups.sort_by_key(|g| g.nodes.last().and_then(|r| vertex_of(*r, &vertices)));
             for g in groups {
-                let Some(&root) = g.nodes.last() else { continue };
+                let Some(&root) = g.nodes.last() else {
+                    continue;
+                };
                 if g.nodes.len() < 2 {
                     prepared.insert(root);
                     continue;
                 }
                 match self.lower_group(&g.nodes, &vertices, &vertex_of) {
                     Ok((prog, ext_inputs)) => {
-                        let Some(rv) = vertex_of(root, &vertices) else { continue };
+                        let Some(rv) = vertex_of(root, &vertices) else {
+                            continue;
+                        };
                         let VStep::Kernel { output, .. } = &vsteps[kernel_steps[rv]] else {
                             continue;
                         };
@@ -1840,7 +2060,10 @@ impl<'a> Builder<'a> {
                 .get(&slot)
                 .ok_or_else(|| Diagnostic::error("E0403", "fused member without kernel recipe"))?;
             let Some(NodeImpl::Kernel(k)) = self.impls.get(usize::from(slot)) else {
-                return Err(Diagnostic::error("E0403", "fused member is not a kernel node"));
+                return Err(Diagnostic::error(
+                    "E0403",
+                    "fused member is not a kernel node",
+                ));
             };
             let v = vertex_of(n, vertices)
                 .ok_or_else(|| Diagnostic::error("E0403", "fused member has no vertex"))?;
@@ -1960,6 +2183,13 @@ impl<'a> Builder<'a> {
             && (o as usize) < nf
         {
             last[o as usize] = END;
+        }
+        for (_, _, r) in &self.taps {
+            if let VRef::Frame(f) = r
+                && (*f as usize) < nf
+            {
+                last[*f as usize] = END;
+            }
         }
         // Linear scan (02 §6.13): values sorted by definition; a register is reused only when
         // the previous value's last use is strictly before the new definition (no in-place
@@ -2091,17 +2321,39 @@ impl<'a> Builder<'a> {
         if let Some(o) = output {
             steps.push(Step::Sanitize { frame: o });
         }
+        let taps: Box<[crate::program::ProgramTap]> = if overflow {
+            Box::new([])
+        } else {
+            self.taps
+                .iter()
+                .map(|(node, port, r)| crate::program::ProgramTap {
+                    node: *node,
+                    port: port.clone(),
+                    value: vref(*r),
+                })
+                .collect()
+        };
+        let pinned: Vec<u16> = taps
+            .iter()
+            .filter_map(|t| match t.value {
+                ValueRef::Frame(f) => Some(f),
+                _ => None,
+            })
+            .collect();
         let kernels = compact_kernels(&mut steps, self.kernels);
         let frame_regs = if overflow { 0 } else { n_regs as u16 };
-        let state_keys: Vec<crate::state::StateKey> =
-            self.state.iter().map(|d| d.key(self.owner.instance_id())).collect();
+        let state_keys: Vec<crate::state::StateKey> = self
+            .state
+            .iter()
+            .map(|d| d.key(self.owner.instance_id()))
+            .collect();
         let plan = crate::plan::RenderPlan::build(
             &crate::plan::PlanInput {
                 steps: &steps,
                 frame_regs,
                 textures: &[],
                 output,
-                pinned: &[],
+                pinned: &pinned,
                 state_keys: &state_keys,
             },
             crate::fusion::FusionPlan::default(),
@@ -2117,7 +2369,7 @@ impl<'a> Builder<'a> {
             kernels: kernels.into(),
             textures: Box::new([]),
             inputs: Box::new([]),
-            taps: Box::new([]),
+            taps,
             plan: Arc::new(plan),
             types: Arc::new(crate::infer::ResolvedTypes::default()),
             params: ParamLayout {
@@ -2136,6 +2388,8 @@ impl<'a> Builder<'a> {
         CompiledInstance {
             program,
             impls: self.impls.into_boxed_slice(),
+            live: self.live.into_boxed_slice(),
+            recipes: self.impl_recipes.into(),
         }
     }
 }

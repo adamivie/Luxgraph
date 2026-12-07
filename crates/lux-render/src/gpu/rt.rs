@@ -17,6 +17,7 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::time::{Duration, Instant};
 
 use lux_core::rt::RtUnchecked;
 
@@ -25,6 +26,8 @@ thread_local! {
     static DRIVER_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// Number of driver scopes entered on this thread (monotonic).
     static DRIVER_CALLS: Cell<u64> = const { Cell::new(0) };
+    /// Wall time spent inside outermost driver scopes on this thread, in nanoseconds.
+    static DRIVER_NANOS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// RAII marker around a call into wgpu from RT code. `!Send`; nestable.
@@ -34,6 +37,8 @@ thread_local! {
 #[derive(Debug)]
 #[must_use = "the driver scope ends when the guard is dropped"]
 pub struct DriverScope {
+    /// Entry time of an outermost scope (nested scopes do not time themselves).
+    start: Option<Instant>,
     _unchecked: RtUnchecked,
     _not_send: PhantomData<*const ()>,
 }
@@ -42,9 +47,16 @@ impl DriverScope {
     /// Enters a driver scope on the current thread.
     #[inline]
     pub fn enter() -> Self {
-        let _ = DRIVER_DEPTH.try_with(|d| d.set(d.get().saturating_add(1)));
+        let outermost = DRIVER_DEPTH
+            .try_with(|d| {
+                let depth = d.get();
+                d.set(depth.saturating_add(1));
+                depth == 0
+            })
+            .unwrap_or(false);
         let _ = DRIVER_CALLS.try_with(|c| c.set(c.get().wrapping_add(1)));
         Self {
+            start: outermost.then(Instant::now),
             // RT-AUDIT: wgpu owns its command/pass/staging allocations; they are counted
             // separately through `in_driver_scope` (M1d-interfaces §9).
             _unchecked: RtUnchecked::enter(),
@@ -57,6 +69,10 @@ impl Drop for DriverScope {
     #[inline]
     fn drop(&mut self) {
         let _ = DRIVER_DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
+        if let Some(start) = self.start {
+            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let _ = DRIVER_NANOS.try_with(|t| t.set(t.get().saturating_add(ns)));
+        }
     }
 }
 
@@ -71,6 +87,14 @@ pub fn in_driver_scope() -> bool {
 #[must_use]
 pub fn driver_calls() -> u64 {
     DRIVER_CALLS.try_with(Cell::get).unwrap_or(0)
+}
+
+/// Wall time the calling thread has spent inside driver scopes since it started. The
+/// difference across a render tick separates driver time (wgpu, and driver locks such as a
+/// software rasteriser serialising submission with shader compilation) from our own code.
+#[must_use]
+pub fn driver_time() -> Duration {
+    Duration::from_nanos(DRIVER_NANOS.try_with(Cell::get).unwrap_or(0))
 }
 
 /// Runs `f` inside a [`DriverScope`].
@@ -92,8 +116,13 @@ mod tests {
         assert!(in_rt_section());
         assert!(!in_driver_scope());
         let before = driver_calls();
+        let t0 = driver_time();
         {
             let _a = DriverScope::enter();
+            let spin = Instant::now();
+            while spin.elapsed() < Duration::from_millis(2) {
+                std::hint::spin_loop();
+            }
             assert!(in_driver_scope());
             assert!(!in_rt_section());
             {
@@ -105,6 +134,7 @@ mod tests {
         assert!(!in_driver_scope());
         assert!(in_rt_section());
         assert_eq!(driver_calls() - before, 2);
+        assert!(driver_time() - t0 >= Duration::from_millis(2));
         assert_eq!(driver(|| 7), 7);
     }
 }

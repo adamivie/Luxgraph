@@ -543,10 +543,7 @@ mod tests {
         // Selection.
         assert_eq!(&*ok(T::Selection, T::Frame).chain, &[A::SelectionMask]);
         assert_eq!(&*ok(T::Selection, fs).chain, &[A::SelectionField]);
-        assert_eq!(
-            &*ok(T::Selection, fc).chain,
-            &[A::SelectionField, A::Gray]
-        );
+        assert_eq!(&*ok(T::Selection, fc).chain, &[A::SelectionField, A::Gray]);
         assert!(plan_conversion(T::Selection, T::Scalar).is_err());
         // Vec* never pad/truncate.
         assert!(plan_conversion(T::Vec2, T::Vec3).is_err());
@@ -603,8 +600,14 @@ mod tests {
 
     #[test]
     fn lift() {
-        assert_eq!(lift_elem(Elem::Vec3, Elem::Color), Some(AutoConverter::VecToColor));
-        assert_eq!(lift_elem(Elem::Scalar, Elem::Color), Some(AutoConverter::Gray));
+        assert_eq!(
+            lift_elem(Elem::Vec3, Elem::Color),
+            Some(AutoConverter::VecToColor)
+        );
+        assert_eq!(
+            lift_elem(Elem::Scalar, Elem::Color),
+            Some(AutoConverter::Gray)
+        );
         assert_eq!(lift_elem(Elem::Color, Elem::Color), None);
         assert_eq!(lift_elem(Elem::Color, Elem::Scalar), None);
     }

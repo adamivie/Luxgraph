@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lux_core::Diagnostic;
-use lux_core::id::TrackId;
+use lux_core::id::{GraphId, NodeId, TrackId};
 use lux_core::time::Epoch;
 use lux_graph::compile::{CompileCx, CompiledInstance, GraphCompiler};
+use lux_graph::fusion::FusionMode;
 use lux_graph::state::{StateInit, StateKey, plan_states};
 use lux_graph::{GraphOwner, GraphProgram, NodeRegistry, StateObj};
 use lux_ic::IcDb;
@@ -25,8 +26,12 @@ use lux_output::{EncodedBuffers, OutputPlanner, PlanCx, PlannerStats, resolve_la
 use lux_render::GraphRuntime;
 use lux_stage::{StageCompiler, export_layout};
 
+use crate::compiler::graph_cache::{
+    CachedGraph, GraphCache, GraphCacheKey, ReusableCompile, ReuseStats,
+};
 use crate::compiler::graveyard::Graveyard;
 use crate::show::{CompiledShow, ProgramInstance, ShowSwap};
+use crate::workers::{JobHandle, WorkerPool};
 
 /// Diagnostic codes raised by the engine's compile orchestration (01 §21 namespace).
 pub mod codes {
@@ -65,7 +70,19 @@ pub enum CompileError {
 /// it.
 #[derive(Debug)]
 pub struct ShowCompiler {
-    registry: NodeRegistry,
+    registry: Arc<NodeRegistry>,
+    /// Per-graph compile reuse (02 §6.15).
+    cache: GraphCache,
+    /// Worker fan-out for graph compiles (02 §6.16).
+    workers: WorkerPool,
+    /// Compile job counter (cache eviction generation).
+    generation: u64,
+    /// Reuse counters of the last compile.
+    reuse: ReuseStats,
+    /// Active `node_tap` previews `(graph, node, port)` (01-10); part of the cache key.
+    taps: Vec<(GraphId, NodeId, String)>,
+    /// Fusion mode for every graph (02 §6.11).
+    fusion: FusionMode,
     ics: IcDb,
     stage: StageCompiler,
     /// Per-device incremental output planner (04 §10.7): unchanged controllers are reused.
@@ -85,7 +102,13 @@ impl ShowCompiler {
     #[must_use]
     pub fn new(registry: NodeRegistry, ics: IcDb) -> Self {
         Self {
-            registry,
+            registry: Arc::new(registry),
+            cache: GraphCache::default(),
+            workers: WorkerPool::for_compile(),
+            generation: 0,
+            reuse: ReuseStats::default(),
+            taps: Vec::new(),
+            fusion: FusionMode::On,
             ics,
             stage: StageCompiler::new(),
             output: OutputPlanner::new(),
@@ -94,6 +117,32 @@ impl ShowCompiler {
             prev_state_keys: Box::default(),
             epoch_floor: Epoch::BOOT,
             encoded_capacity: None,
+        }
+    }
+
+    /// Hit/miss counters of the per-graph compile reuse in the last compile.
+    #[must_use]
+    pub fn reuse_stats(&self) -> ReuseStats {
+        self.reuse
+    }
+
+    /// Sets the active `node_tap` previews `(graph, node, output port)`; tapped outputs are
+    /// materialized and readable after `eval` from the next compile on (01-10).
+    pub fn set_taps(&mut self, taps: Vec<(GraphId, NodeId, String)>) {
+        self.taps = taps;
+    }
+
+    /// Active `node_tap` previews.
+    #[must_use]
+    pub fn taps(&self) -> &[(GraphId, NodeId, String)] {
+        &self.taps
+    }
+
+    /// Fusion on/off for subsequent compiles (debugging aid; `On` by default).
+    pub fn set_fusion(&mut self, fusion: FusionMode) {
+        if self.fusion != fusion {
+            self.fusion = fusion;
+            self.cache = GraphCache::default();
         }
     }
 
@@ -197,18 +246,16 @@ impl ShowCompiler {
 
         // Graph instances (02): one per content track with a fixed clip, in mixer order.
         let mut params = ParamTableBuilder::new();
-        let cx = CompileCx {
-            registry: &self.registry,
-            stage: &stage,
-            doc_stage: &doc.stage,
-            render_hz,
-            fusion: lux_graph::fusion::FusionMode::On,
-        };
         let mut programs: Vec<Arc<GraphProgram>> = Vec::new();
         let mut instances: Vec<ProgramInstance> = Vec::new();
         let mut impls_per_instance = Vec::new();
         let mut instance_of: HashMap<TrackId, u32> = HashMap::new();
         let mut state_entries: Vec<(StateKey, StateInit)> = Vec::new();
+        // Phase 1 (02 §6.16): resolve every content track to a cache hit or a worker job.
+        let topology = stage_topology(&doc.stage);
+        let registry_gen = self.registry.len() as u64;
+        let doc_stage = Arc::new(doc.stage.clone());
+        let mut jobs: Vec<TrackJob> = Vec::new();
         for track in tracks_in_order(doc) {
             let Some(fixed) = track.fixed_clip.as_ref() else {
                 continue;
@@ -246,48 +293,161 @@ impl ShowCompiler {
                         continue;
                     }
                 };
-            let compiled = catch_unwind(AssertUnwindSafe(|| {
-                GraphCompiler.compile(graph, owner, &prefix, &mut params, &cx)
-            }));
-            let CompiledInstance { program, impls } = match compiled {
-                Ok(ci) => ci,
-                Err(payload) => {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            codes::GRAPH_COMPILE_PANIC,
-                            format!(
-                                "graph {} panicked in the compiler ({}); the track renders black",
-                                fixed.graph,
-                                panic_message(payload.as_ref())
-                            ),
-                        )
-                        .with_target(format!("/graphs/{}", fixed.graph))
-                        .with_epoch(epoch),
-                    );
-                    continue;
+            // Subgraphs are expanded against the document's graph library (02 §9).
+            let graph = match lux_graph::subgraph::expand_subgraphs(graph, &|name: &str| {
+                name.parse::<GraphId>()
+                    .ok()
+                    .and_then(|id| doc.graphs.get(&id))
+                    .map(|g| g.as_ref().clone())
+            }) {
+                Ok(g) => g,
+                Err(ds) => {
+                    diagnostics.extend(ds.into_iter().map(|d| d.with_epoch(epoch)));
+                    graph.as_ref().clone()
                 }
             };
-            diagnostics.extend(program.diagnostics.iter().map(|d| {
-                let mut d = d.clone().with_epoch(epoch);
-                if d.target.is_none() {
-                    d.target = Some(format!("/graphs/{}", fixed.graph));
+            let taps: Vec<(NodeId, String)> = self
+                .taps
+                .iter()
+                .filter(|(g, _, _)| *g == fixed.graph)
+                .map(|(_, n, p)| (*n, p.clone()))
+                .collect();
+            let key = GraphCacheKey {
+                graph: fixed.graph,
+                instance: owner.instance_id(),
+                structure: GraphCache::structure_hash(&graph, &self.registry),
+                registry: registry_gen,
+                caps: render_hz.to_bits().into(),
+                taps: taps_hash(&taps),
+                topology,
+            };
+            let work = match self.cache.get(&key) {
+                Some(hit) => Work::Hit(Arc::clone(&hit.compiled)),
+                None => {
+                    let registry = Arc::clone(&self.registry);
+                    let stage = Arc::clone(&stage);
+                    let doc_stage = Arc::clone(&doc_stage);
+                    let graph = graph.clone();
+                    let prefix = prefix.clone();
+                    let fusion = self.fusion;
+                    Work::Miss(self.workers.spawn(move || {
+                        catch_unwind(AssertUnwindSafe(|| {
+                            let cx = CompileCx {
+                                registry: &registry,
+                                stage: &stage,
+                                doc_stage: &doc_stage,
+                                render_hz,
+                                fusion,
+                            };
+                            // Private builder: slots are re-registered in track order below.
+                            let mut local = ParamTableBuilder::new();
+                            let taps: Vec<_> =
+                                taps.iter().map(|(n, p)| (*n, p.as_str().into())).collect();
+                            GraphCompiler
+                                .compile_with_taps(&graph, owner, &prefix, &mut local, &cx, &taps)
+                        }))
+                        .map_err(|p| panic_message(p.as_ref()))
+                    }))
                 }
-                d
-            }));
+            };
+            jobs.push(TrackJob {
+                track: track.id,
+                graph_id: fixed.graph,
+                graph,
+                owner,
+                key,
+                work,
+            });
+        }
+        // Phase 2: join in track order and assemble (the Compiler thread is the only
+        // assembler, ERRATA E5).
+        let mut stats = ReuseStats {
+            total_hits: self.reuse.total_hits,
+            ..ReuseStats::default()
+        };
+        for job in jobs {
+            let (compiled, impls) = match job.work {
+                Work::Hit(c) => {
+                    stats.hits += 1;
+                    let impls = lux_graph::compile::rebuild_impls(&c.recipes, &stage, &doc.stage);
+                    (c, impls)
+                }
+                Work::Miss(h) => {
+                    stats.misses += 1;
+                    let res = h.join().map_err(|e| e.to_string()).and_then(|r| r);
+                    match res {
+                        Ok(ci) => {
+                            let (ci, impls) = ReusableCompile::split(ci);
+                            let ci = Arc::new(ci);
+                            self.cache.insert(
+                                job.key,
+                                CachedGraph {
+                                    compiled: Arc::clone(&ci),
+                                    types: Arc::clone(&ci.program.types),
+                                    plan: Arc::clone(&ci.program.plan),
+                                    generation: self.generation,
+                                },
+                            );
+                            (ci, impls)
+                        }
+                        Err(msg) => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    codes::GRAPH_COMPILE_PANIC,
+                                    format!(
+                                        "graph {} panicked in the compiler ({msg}); the track renders black",
+                                        job.graph_id
+                                    ),
+                                )
+                                .with_target(format!("/graphs/{}", job.graph_id))
+                                .with_epoch(epoch),
+                            );
+                            continue;
+                        }
+                    }
+                }
+            };
+            if let Some(e) = self.cache.entries_mut(&job.key) {
+                e.generation = self.generation;
+            }
+            let (program, relink_diags) = lux_graph::compile::relink_params(
+                &compiled.program,
+                &compiled.live,
+                &job.graph,
+                &mut params,
+            );
+            diagnostics.extend(
+                program
+                    .diagnostics
+                    .iter()
+                    .cloned()
+                    .chain(relink_diags)
+                    .map(|d| {
+                        let mut d = d.with_epoch(epoch);
+                        if d.target.is_none() {
+                            d.target = Some(format!("/graphs/{}", job.graph_id));
+                        }
+                        d
+                    }),
+            );
             let index = u32::try_from(instances.len()).unwrap_or(u32::MAX);
             let state_base = u32::try_from(state_entries.len()).unwrap_or(u32::MAX);
             state_entries.extend(program.state_entries());
-            instance_of.insert(track.id, index);
+            instance_of.insert(job.track, index);
             instances.push(ProgramInstance {
-                owner,
+                owner: job.owner,
                 id: program.instance,
-                track: track.id,
+                track: job.track,
                 program: index,
                 state_base,
             });
             programs.push(Arc::new(program));
             impls_per_instance.push(impls);
         }
+        stats.total_hits += u64::from(stats.hits);
+        self.reuse = stats;
+        self.cache.retain_generation(self.generation);
+        self.generation += 1;
 
         if cancelled() {
             return None;
@@ -419,6 +579,42 @@ impl ShowCompiler {
             taps: crate::show::SwapTaps::default(),
         })
     }
+}
+
+/// Result of one graph compile job.
+type CompileResult = Result<CompiledInstance, String>;
+
+/// A graph instance being assembled: a cache hit or a pending worker compile.
+enum Work {
+    Hit(Arc<ReusableCompile>),
+    Miss(JobHandle<CompileResult>),
+}
+
+struct TrackJob {
+    track: TrackId,
+    graph_id: GraphId,
+    /// The (subgraph-expanded) graph, for relinking live params with current values.
+    graph: lux_model::doc::graph::Graph,
+    owner: GraphOwner,
+    key: GraphCacheKey,
+    work: Work,
+}
+
+/// Hash of the stage document (selections and pixel domains depend on all of it).
+fn stage_topology(stage: &lux_stage::doc::Stage) -> u64 {
+    let text = serde_json::to_string(stage).unwrap_or_default();
+    text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Order-independent hash of a tap set.
+fn taps_hash(taps: &[(NodeId, String)]) -> u64 {
+    let mut v: Vec<String> = taps.iter().map(|(n, p)| format!("{n}:{p}")).collect();
+    v.sort_unstable();
+    v.join(",").bytes().fold(0x8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// A revived object may replace a fresh one only if it has the same shape.

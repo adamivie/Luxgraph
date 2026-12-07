@@ -1,7 +1,7 @@
 //! Shared fixtures of the GPU integration tests (gpu owner): hand-written kernels that follow
 //! the 02 §7.4 binding ABI exactly as codegen emits it, their CPU references, and helpers to
 //! build plans and runtimes without a graph compile. The CPU side is always the oracle.
-#![allow(dead_code, unreachable_pub)]
+#![allow(dead_code, unreachable_pub, clippy::panic)]
 
 use std::sync::Arc;
 

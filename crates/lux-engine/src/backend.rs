@@ -883,6 +883,61 @@ pub fn pixel_geometry(show: &CompiledShow) -> lux_api::lxpg::PixelGeometry {
     }
 }
 
+/// `graph.types` (07 R8, 01-16) from a compiled show: the resolved port types of the first
+/// instance of `p.graph` (or of the instance whose owner equals `p.instance`).
+///
+/// # Errors
+/// `invalid_params` for an unknown graph / instance.
+pub fn graph_types(
+    show: &CompiledShow,
+    p: &lux_api::proto::GraphTypesParams,
+) -> Result<Value, LuxError> {
+    let owner: Option<lux_graph::GraphOwner> = p
+        .instance
+        .clone()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(LuxError::invalid_params)?;
+    let program = show
+        .instances
+        .iter()
+        .filter(|i| owner.is_none_or(|o| o == i.owner))
+        .filter_map(|i| show.graphs.get(i.program as usize))
+        .find(|g| g.graph.to_string() == p.graph)
+        .ok_or_else(|| {
+            LuxError::invalid_params(format!("graph {} has no running instance", p.graph))
+        })?;
+    let ports: Vec<lux_api::proto::PortTypeInfo> =
+        lux_graph::introspect::port_types(program, &program.types)
+            .into_iter()
+            .map(|r| lux_api::proto::PortTypeInfo {
+                node: r.node.to_string(),
+                port: match &r.port {
+                    lux_graph::model::PortKey::In(k) | lux_graph::model::PortKey::Out(k) => {
+                        k.to_string()
+                    }
+                    lux_graph::model::PortKey::Param(k) => k.0.to_string(),
+                },
+                dir: match r.dir {
+                    lux_graph::introspect::PortDir::In => "in".into(),
+                    lux_graph::introspect::PortDir::Out => "out".into(),
+                },
+                resolved: serde_json::to_value(r.resolved).unwrap_or(Value::Null),
+                rate: match r.rate {
+                    lux_graph::types::Rate::Compile => "compile".into(),
+                    lux_graph::types::Rate::Control => "control".into(),
+                    lux_graph::types::Rate::Render => "render".into(),
+                },
+                latency: u32::from(r.latency),
+            })
+            .collect();
+    serde_json::to_value(lux_api::proto::GraphTypesResult {
+        ports,
+        epoch: show.epoch.0,
+    })
+    .map_err(LuxError::internal)
+}
+
 /// `params.list` of `show`: every live parameter with its slot, kind, range and document
 /// value, in slot order, optionally filtered by path prefix.
 #[must_use]
@@ -970,6 +1025,19 @@ impl ControlHost for EngineHost {
             .show()
             .ok_or_else(|| LuxError::internal("no show installed"))?;
         Ok(pixel_geometry(&show).encode(fields))
+    }
+
+    fn graph_types(
+        &self,
+        _doc: &Document,
+        p: &lux_api::proto::GraphTypesParams,
+    ) -> Result<Value, LuxError> {
+        let show = self
+            .core()
+            .engine
+            .show()
+            .ok_or_else(|| LuxError::internal("no show installed"))?;
+        graph_types(&show, p)
     }
 
     fn params_list(

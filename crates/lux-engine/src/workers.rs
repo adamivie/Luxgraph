@@ -136,10 +136,7 @@ fn worker_loop(shared: &Shared) {
                 if q.shutdown {
                     break None;
                 }
-                q = shared
-                    .ready
-                    .wait(q)
-                    .unwrap_or_else(PoisonError::into_inner);
+                q = shared.ready.wait(q).unwrap_or_else(PoisonError::into_inner);
             }
         };
         match job {

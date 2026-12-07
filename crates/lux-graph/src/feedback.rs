@@ -73,7 +73,9 @@ pub fn split_feedback(graph: &mut Graph) -> Vec<FeedbackPair> {
         graph.nodes.insert(write, half(write, FEEDBACK_WRITE));
         let ids: Vec<_> = graph.edges.keys().copied().collect();
         for id in ids {
-            let Some(e) = graph.edges.get_mut(&id) else { continue };
+            let Some(e) = graph.edges.get_mut(&id) else {
+                continue;
+            };
             if e.to.node == f.id {
                 e.to = PortRef {
                     node: write,
@@ -125,8 +127,11 @@ mod tests {
         let nid = |n: u128| NodeId::from_u128(n).to_string();
         let e = |k: u128, a: u128, b: u128| {
             let id = lux_core::id::EdgeId::from_u128(k).to_string();
-            (id.clone(), json!({"id": id, "from": {"node": nid(a), "port": {"Out": "out"}},
-                                "to": {"node": nid(b), "port": {"In": "in"}}}))
+            (
+                id.clone(),
+                json!({"id": id, "from": {"node": nid(a), "port": {"Out": "out"}},
+                                "to": {"node": nid(b), "port": {"In": "in"}}}),
+            )
         };
         let mut em = serde_json::Map::new();
         for (k, v) in [e(1, 1, 2), e(2, 2, 1), e(3, 2, 3)] {
@@ -148,9 +153,20 @@ mod tests {
         let p = &pairs[0];
         assert!(!g.nodes.contains_key(&NodeId::from_u128(2)));
         assert_eq!(feedback_of(&g.nodes[&p.read]), Some(p.node));
-        assert!(g.edges.values().any(|e| e.from.node == NodeId::from_u128(1) && e.to.node == p.write));
-        assert_eq!(g.edges.values().filter(|e| e.from.node == p.read).count(), 2);
+        assert!(
+            g.edges
+                .values()
+                .any(|e| e.from.node == NodeId::from_u128(1) && e.to.node == p.write)
+        );
+        assert_eq!(
+            g.edges.values().filter(|e| e.from.node == p.read).count(),
+            2
+        );
         // No edge between the halves: the cycle is broken.
-        assert!(!g.edges.values().any(|e| e.from.node == p.read && e.to.node == p.write));
+        assert!(
+            !g.edges
+                .values()
+                .any(|e| e.from.node == p.read && e.to.node == p.write)
+        );
     }
 }

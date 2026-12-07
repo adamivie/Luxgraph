@@ -55,7 +55,7 @@ impl Status {
 /// One check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Check {
-    /// Section (`rt`, `timing`, `network`, `state`, `api`).
+    /// Section (`rt`, `timing`, `network`, `state`, `api`, `gpu`).
     pub section: &'static str,
     /// What was checked.
     pub name: String,
@@ -183,7 +183,21 @@ pub fn run(opts: &DoctorOptions) -> DoctorReport {
     network_checks(&mut r);
     state_checks(&mut r, opts);
     api_checks(&mut r, opts);
+    gpu_checks(&mut r);
     r
+}
+
+/// `gpu` section (owner: gpu agent): the adapter the engine would pick, its limits, or why the
+/// CPU backend is used.
+fn gpu_checks(r: &mut DoctorReport) {
+    for line in crate::gpu_backend::doctor_probe() {
+        let status = if line.warn {
+            Status::Warn
+        } else {
+            Status::Info
+        };
+        r.push("gpu", line.name, status, line.detail);
+    }
 }
 
 fn rt_checks(r: &mut DoctorReport, opts: &DoctorOptions) {
@@ -560,7 +574,7 @@ mod tests {
             runtime_dir: Some(dir.path().join("run")),
         };
         let r = run(&opts);
-        for section in ["system", "rt", "timing", "network", "state", "api"] {
+        for section in ["system", "rt", "timing", "network", "state", "api", "gpu"] {
             assert!(
                 r.checks.iter().any(|c| c.section == section),
                 "missing section {section}"

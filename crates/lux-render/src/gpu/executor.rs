@@ -122,10 +122,8 @@ impl SystemKernels {
     /// # Errors
     /// [`GpuValidationError`].
     pub fn new(device: &wgpu::Device) -> Result<Self, GpuValidationError> {
-        let source = SANITIZE_WGSL.replace(
-            "FRAME_MAX",
-            &format!("{:.1}", lux_graph::params::FRAME_MAX),
-        );
+        let source =
+            SANITIZE_WGSL.replace("FRAME_MAX", &format!("{:.1}", lux_graph::params::FRAME_MAX));
         scope::capture(device, || {
             let entry = |binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -576,7 +574,7 @@ impl GpuGraphRuntime {
 
         // Validate steps against what was provided; size the feedback stores.
         let mut n_feedback = 0usize;
-        for step in plan.steps.iter() {
+        for step in &plan.steps {
             match *step {
                 PlanStep::GpuKernel { kernel } if kernel as usize >= kernels.len() => {
                     return Err(GpuBuildError::MissingKernel(kernel));
@@ -625,7 +623,7 @@ impl GpuGraphRuntime {
         // Kernel state buffers.
         let mut states: Vec<(StateKey, GpuResource)> = Vec::new();
         for k in &kernels {
-            for r in k.refs.iter() {
+            for r in &k.refs {
                 if let IoRef::State { key, bytes } = *r
                     && !states.iter().any(|(k, _)| *k == key)
                 {
@@ -758,9 +756,7 @@ impl GpuGraphRuntime {
                 entries: &g1_entries,
             });
             let g2 = |parity: usize| -> Result<wgpu::BindGroup, GpuBuildError> {
-                Self::io_bind_group(
-                    device, k, &resolver, &states, swap_pairs, parity, &sampler,
-                )
+                Self::io_bind_group(device, k, &resolver, &states, swap_pairs, parity, &sampler)
             };
             let even = g2(0)?;
             let odd = g2(1)?;
@@ -836,7 +832,7 @@ impl GpuGraphRuntime {
         let mut staging: Vec<Option<CpuStaging>> =
             (0..plan.resources.len()).map(|_| None).collect();
         let mut ring_bytes: Vec<u64> = Vec::new();
-        for step in plan.steps.iter() {
+        for step in &plan.steps {
             match *step {
                 PlanStep::Upload { src, dst } => {
                     let pr = resolver.planned(dst)?;
@@ -975,9 +971,10 @@ impl GpuGraphRuntime {
             };
             bound.push(match (io, res) {
                 (IoBinding::FrameIn | IoBinding::FrameOut, Resolved::Frame(f)) => Bound::Frame(f),
-                (IoBinding::FrameIn | IoBinding::FrameOut, Resolved::Res(GpuResource::Frame(f))) => {
-                    Bound::Frame(f)
-                }
+                (
+                    IoBinding::FrameIn | IoBinding::FrameOut,
+                    Resolved::Res(GpuResource::Frame(f)),
+                ) => Bound::Frame(f),
                 (
                     IoBinding::FieldIn | IoBinding::FieldOut | IoBinding::State,
                     Resolved::Res(GpuResource::Buffer(b)),
@@ -1185,7 +1182,7 @@ impl GpuRecorder for GpuGraphRuntime {
     fn record(&mut self, enc: &mut FrameEncoder<'_>) {
         let plan = Arc::clone(&self.plan);
         let mut swapped = false;
-        for step in plan.steps.iter() {
+        for step in &plan.steps {
             match *step {
                 PlanStep::ReadbackConsume { ring, dst } => {
                     let Some(Some(r)) = self.rings.get_mut(usize::from(ring)) else {

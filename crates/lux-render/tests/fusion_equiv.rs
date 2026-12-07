@@ -6,12 +6,12 @@
 
 mod common;
 
-use common::{G, Fixture, fixture};
+use common::{Fixture, G, fixture};
+use lux_graph::NodeRegistry;
 use lux_graph::compile::{CompileCx, CompiledInstance, GraphCompiler};
 use lux_graph::fusion::FusionMode;
 use lux_graph::model::{Graph, PortType, PortTypeSpec};
 use lux_graph::program::Step;
-use lux_graph::NodeRegistry;
 use lux_model::{ParamPath, ParamTable, ParamTableBuilder};
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -35,7 +35,12 @@ fn compile_mode(
     (ci, b.build())
 }
 
-fn render(fx: &Fixture, g: &Graph, reg: &NodeRegistry, mode: FusionMode) -> (Vec<Vec<[f32; 5]>>, usize) {
+fn render(
+    fx: &Fixture,
+    g: &Graph,
+    reg: &NodeRegistry,
+    mode: FusionMode,
+) -> (Vec<Vec<[f32; 5]>>, usize) {
     let (ci, table) = compile_mode(fx, g, reg, mode);
     let kernels = ci.program.kernels.len();
     let mut r = common::instantiate(fx, ci, table);

@@ -105,19 +105,18 @@ pub fn create_resource(
     pixels: u32,
 ) -> Result<GpuResource, GpuValidationError> {
     let n = u64::from(pixels.max(1));
-    let storage = wgpu::BufferUsages::STORAGE
-        | wgpu::BufferUsages::COPY_SRC
-        | wgpu::BufferUsages::COPY_DST;
+    let storage =
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
     Ok(match *desc {
         ResourceDesc::FrameBuf { .. } => GpuResource::Frame(GpuFrame::new(device, pixels)),
-        ResourceDesc::FieldBuf { elem } => GpuResource::Buffer(device.create_buffer(
-            &wgpu::BufferDescriptor {
+        ResourceDesc::FieldBuf { elem } => {
+            GpuResource::Buffer(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("lux.arena.field"),
                 size: n * elem_lanes(elem) * 4,
                 usage: storage,
                 mapped_at_creation: false,
-            },
-        )),
+            }))
+        }
         ResourceDesc::Buffer { bytes, usage } => {
             let usage = match usage {
                 lux_graph::plan::BufUsage::Uniform => {
@@ -137,7 +136,11 @@ pub fn create_resource(
                 GpuValidationError::Layout(format!("texture format {fmt:?} not supported"))
             })?;
             let (w, h) = (w.max(1), h.max(1));
-            let mip_level_count = if mips { 32 - w.max(h).leading_zeros() } else { 1 };
+            let mip_level_count = if mips {
+                32 - w.max(h).leading_zeros()
+            } else {
+                1
+            };
             let allowed = format
                 .guaranteed_format_features(device.features())
                 .allowed_usages;
@@ -298,8 +301,7 @@ impl TransientArena {
                 _ => 0,
             }
         };
-        req.iter().map(|(d, c)| per(d) * u64::from(*c)).sum::<u64>()
-            + u64::from(exported) * frame
+        req.iter().map(|(d, c)| per(d) * u64::from(*c)).sum::<u64>() + u64::from(exported) * frame
     }
 }
 

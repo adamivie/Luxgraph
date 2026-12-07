@@ -15,9 +15,7 @@ use std::collections::BTreeMap;
 
 use lux_core::Diagnostic;
 use lux_core::id::{EdgeId, NodeId};
-use lux_model::doc::graph::{
-    Edge, Graph, NodeInstance, ParamKey, ParamValue, PortKey, PortRef,
-};
+use lux_model::doc::graph::{Edge, Graph, NodeInstance, ParamKey, ParamValue, PortKey, PortRef};
 
 use crate::nodes::structure::{GRAPH_INPUT, GRAPH_OUTPUT};
 
@@ -99,11 +97,14 @@ fn expand_rec(
         .map(|n| n.id)
         .collect();
     for host_id in hosts {
-        let Some(host) = graph.nodes.get(&host_id) else { continue };
+        let Some(host) = graph.nodes.get(&host_id) else {
+            continue;
+        };
         let target = format!("/graphs/{}/nodes/{host_id}", graph.id);
         let Some(name) = text_param(host, "graph") else {
             diags.push(
-                Diagnostic::error("E0206", "subgraph node has no `graph` param").with_target(target),
+                Diagnostic::error("E0206", "subgraph node has no `graph` param")
+                    .with_target(target),
             );
             continue;
         };
@@ -126,7 +127,8 @@ fn expand_rec(
         }
         let Some(inner) = resolve(name) else {
             diags.push(
-                Diagnostic::error("E0206", format!("subgraph {name} not found")).with_target(target),
+                Diagnostic::error("E0206", format!("subgraph {name} not found"))
+                    .with_target(target),
             );
             continue;
         };
@@ -256,7 +258,11 @@ fn inline_one(out: &mut Graph, host: &NodeInstance, inner: &Graph) {
                             port: ie.from.port.clone(),
                         }
                     };
-                    let to = if e.to.node == hid { continue } else { e.to.clone() };
+                    let to = if e.to.node == hid {
+                        continue;
+                    } else {
+                        e.to.clone()
+                    };
                     add(out, from, to, e.id);
                 }
             }
@@ -277,7 +283,11 @@ mod tests {
         NodeId::from_u128(n).to_string()
     }
 
-    fn graph(id: u128, nodes: &[(u128, &str, serde_json::Value)], edges: &[(u128, &str, u128, &str)]) -> Graph {
+    fn graph(
+        id: u128,
+        nodes: &[(u128, &str, serde_json::Value)],
+        edges: &[(u128, &str, u128, &str)],
+    ) -> Graph {
         let mut nm = serde_json::Map::new();
         for (n, ty, p) in nodes {
             nm.insert(nid(*n), json!({"id": nid(*n), "ty": ty, "params": p}));
@@ -338,9 +348,13 @@ mod tests {
         let b = derived_node_id(host, NodeId::from_u128(2));
         assert_eq!(g.nodes.len(), 3);
         assert_eq!(g.nodes[&b].ty.0, "lux.fx.brightness@1");
-        assert_eq!(g.nodes[&b].params[&ParamKey("amount".into())].0, json!(0.25));
+        assert_eq!(
+            g.nodes[&b].params[&ParamKey("amount".into())].0,
+            json!(0.25)
+        );
         // solid → brightness → output.
-        let has = |a: NodeId, c: NodeId| g.edges.values().any(|e| e.from.node == a && e.to.node == c);
+        let has =
+            |a: NodeId, c: NodeId| g.edges.values().any(|e| e.from.node == a && e.to.node == c);
         assert!(has(NodeId::from_u128(10), b));
         assert!(has(b, NodeId::from_u128(12)));
         assert_eq!(g.edges.len(), 2);
@@ -354,8 +368,14 @@ mod tests {
         let kb: Vec<_> = b.nodes.keys().copied().collect();
         assert_eq!(ka, kb);
         let p = NodeId::from_u128(1);
-        assert_ne!(derived_node_id(p, NodeId::from_u128(2)), derived_node_id(p, NodeId::from_u128(3)));
-        assert_ne!(derived_node_id(p, NodeId::from_u128(2)), derived_node_id(NodeId::from_u128(2), p));
+        assert_ne!(
+            derived_node_id(p, NodeId::from_u128(2)),
+            derived_node_id(p, NodeId::from_u128(3))
+        );
+        assert_ne!(
+            derived_node_id(p, NodeId::from_u128(2)),
+            derived_node_id(NodeId::from_u128(2), p)
+        );
     }
 
     #[test]
@@ -371,8 +391,15 @@ mod tests {
     #[test]
     fn too_deep() {
         // Chain level0 → level1 → … each a distinct name.
-        let lvl = |i: u32| graph(100 + u128::from(i), &[(1, SUBGRAPH, json!({"graph": format!("g{}", i + 1)}))], &[]);
-        let e = expand_subgraphs(&lvl(0), &|n: &str| n[1..].parse::<u32>().ok().map(lvl)).unwrap_err();
+        let lvl = |i: u32| {
+            graph(
+                100 + u128::from(i),
+                &[(1, SUBGRAPH, json!({"graph": format!("g{}", i + 1)}))],
+                &[],
+            )
+        };
+        let e =
+            expand_subgraphs(&lvl(0), &|n: &str| n[1..].parse::<u32>().ok().map(lvl)).unwrap_err();
         assert!(e.iter().any(|d| d.code == "E0205"));
     }
 

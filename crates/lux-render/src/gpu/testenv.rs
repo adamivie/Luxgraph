@@ -28,6 +28,10 @@ fn options() -> GpuOptions {
     GpuOptions::default().with_env()
 }
 
+#[allow(
+    clippy::panic,
+    reason = "test harness: with LUX_REQUIRE_GPU=1 a missing adapter must fail the test"
+)]
 fn skip_or_panic(test: &str, why: &str) {
     if required() {
         panic!("{REQUIRE_GPU_ENV}=1 but no GPU adapter is available for `{test}`: {why}");
@@ -46,6 +50,10 @@ fn describe(e: &GpuInitError) -> String {
 
 /// A shared context for tests, or `None` after a loud skip.
 #[must_use]
+#[allow(
+    clippy::panic,
+    reason = "test harness: a destroyed shared device is a test bug that must fail loudly"
+)]
 pub fn gpu_or_skip(test: &str) -> Option<Arc<GpuContext>> {
     let shared = SHARED.get_or_init(|| GpuContext::new(&options()).map_err(|e| describe(&e)));
     match shared {

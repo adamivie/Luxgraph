@@ -90,7 +90,10 @@ fn gpu_frames_do_not_allocate_in_our_code() {
             PlanStep::FeedbackRead { fb: 0, dst: 1 },
             PlanStep::GpuKernel { kernel: 0 },
             PlanStep::GpuKernel { kernel: 1 },
-            PlanStep::FeedbackWrite { fb: 0, src: Some(2) },
+            PlanStep::FeedbackWrite {
+                fb: 0,
+                src: Some(2),
+            },
             PlanStep::Sanitize { res: 2 },
             PlanStep::ReadbackIssue { src: 2, ring: 0 },
         ],
@@ -190,7 +193,10 @@ fn gpu_frames_do_not_allocate_in_our_code() {
     // Bounded: the per-frame driver cost is a small constant (encoder, pass, submission).
     let first = per_frame[0];
     let max = per_frame.iter().copied().fold(0.0, f64::max);
-    assert!(max < 1000.0, "driver allocations per frame unbounded: {per_frame:?}");
+    assert!(
+        max < 1000.0,
+        "driver allocations per frame unbounded: {per_frame:?}"
+    );
     // Not growing: no window is materially above the first (25 % + jitter).
     for (w, &p) in per_frame.iter().enumerate() {
         assert!(

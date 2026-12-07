@@ -224,7 +224,6 @@ impl GpuFrame {
     }
 }
 
-
 /// Uploads `min(src.len(), len)` pixels of `src` into the planes `rgbw` / `alpha` through wgpu
 /// staging memory (no allocation in our code; the wgpu calls run in a driver scope).
 pub fn upload_planes(
@@ -235,23 +234,23 @@ pub fn upload_planes(
     src: FrameRef<'_>,
 ) {
     let n = src.len().min(len as usize);
-        let Some(rgbw_size) = wgpu::BufferSize::new(n as u64 * RGBW_BYTES_PER_PIXEL) else {
-            return;
-        };
-        let Some(alpha_size) = wgpu::BufferSize::new(n as u64 * ALPHA_BYTES_PER_PIXEL) else {
-            return;
-        };
-        driver(|| {
-            if let Some(mut view) = queue.write_buffer_with(rgbw, 0, rgbw_size) {
-                view.slice(..)
-                    .write_iter((0..n).flat_map(|i| rgbw_bytes(&src, i)));
-            }
-            if let Some(mut view) = queue.write_buffer_with(alpha, 0, alpha_size) {
-                view.slice(..)
-                    .write_iter(src.a[..n].iter().flat_map(|a| a.to_le_bytes()));
-            }
-        });
-    }
+    let Some(rgbw_size) = wgpu::BufferSize::new(n as u64 * RGBW_BYTES_PER_PIXEL) else {
+        return;
+    };
+    let Some(alpha_size) = wgpu::BufferSize::new(n as u64 * ALPHA_BYTES_PER_PIXEL) else {
+        return;
+    };
+    driver(|| {
+        if let Some(mut view) = queue.write_buffer_with(rgbw, 0, rgbw_size) {
+            view.slice(..)
+                .write_iter((0..n).flat_map(|i| rgbw_bytes(&src, i)));
+        }
+        if let Some(mut view) = queue.write_buffer_with(alpha, 0, alpha_size) {
+            view.slice(..)
+                .write_iter(src.a[..n].iter().flat_map(|a| a.to_le_bytes()));
+        }
+    });
+}
 
 /// Maps `buffer` for reading, waits, and copies its contents out (tests / diagnostics only).
 ///

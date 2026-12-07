@@ -21,6 +21,12 @@
 //! [`WgslKernel`] metadata, or that uses more storage buffers than the adapter allows. WGSL
 //! errors are reported with line/column and the source-map node before any device call.
 
+#![allow(
+    clippy::disallowed_types,
+    reason = "the pipeline cache lives on Control/Worker/Compiler threads; Render only holds \
+              `Arc<CompiledKernel>`s moved to it in a swap"
+)]
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -270,10 +276,7 @@ pub fn reflect(
         .iter()
         .find(|ep| ep.name == kernel.entry && ep.stage == naga::ShaderStage::Compute)
         .ok_or_else(|| {
-            GpuValidationError::Layout(format!(
-                "no @compute entry point named `{}`",
-                kernel.entry
-            ))
+            GpuValidationError::Layout(format!("no @compute entry point named `{}`", kernel.entry))
         })?;
     if entry.workgroup_size != kernel.workgroup {
         return Err(GpuValidationError::Layout(format!(
@@ -509,15 +512,17 @@ impl CompiledKernel {
             });
             (layouts, pipeline)
         })
-        .map(|([uniform_layout, pixel_layout, io_layout], pipeline)| Self {
-            pipeline,
-            io_layout,
-            uniform_layout,
-            pixel_layout,
-            workgroup: reflection.workgroup,
-            reflection,
-            key,
-        })
+        .map(
+            |([uniform_layout, pixel_layout, io_layout], pipeline)| Self {
+                pipeline,
+                io_layout,
+                uniform_layout,
+                pixel_layout,
+                workgroup: reflection.workgroup,
+                reflection,
+                key,
+            },
+        )
     }
 }
 

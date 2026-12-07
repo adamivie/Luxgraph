@@ -272,7 +272,9 @@ mod tests {
     #[test]
     fn mips_average_and_trilinear() {
         let mut img = CpuImage::new(4, 4);
-        field_to_tex(&mut img, &mut |u, _| if u < 0.5 { [1.0; 4] } else { [0.0; 4] });
+        field_to_tex(&mut img, &mut |u, _| {
+            if u < 0.5 { [1.0; 4] } else { [0.0; 4] }
+        });
         img.build_mips();
         assert_eq!(img.levels(), 3);
         // The 1×1 level is the mean.

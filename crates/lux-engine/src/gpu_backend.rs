@@ -109,33 +109,92 @@ impl BackendState {
         }
     }
 
-    /// `doctor` lines describing the backend.
+    /// `doctor` checks describing the backend (adapter, limits, features, error counters).
     #[must_use]
-    pub fn doctor_lines(&self) -> Vec<String> {
+    pub fn doctor_checks(&self) -> Vec<DoctorLine> {
         match self {
             Self::Gpu(ctx) => {
                 let c = &ctx.caps;
+                let errors = ctx.uncaptured_errors();
                 vec![
-                    format!("gpu: {}", ctx.describe()),
-                    format!(
-                        "gpu limits: {} storage buffers/stage, {} MiB max binding, workgroup x {}, \
-                         {} groups/dim, tex2d {}",
-                        c.max_storage_buffers_per_stage,
-                        c.max_storage_buffer_binding_size >> 20,
-                        c.max_workgroup_size_x,
-                        c.max_workgroups_per_dimension,
-                        c.max_texture_dimension_2d
+                    DoctorLine::info("adapter", ctx.describe()),
+                    DoctorLine::info(
+                        "limits",
+                        format!(
+                            "{} storage buffers/stage, {} MiB max binding, workgroup x {}, \
+                             {} groups/dim, tex2d {}",
+                            c.max_storage_buffers_per_stage,
+                            c.max_storage_buffer_binding_size >> 20,
+                            c.max_workgroup_size_x,
+                            c.max_workgroups_per_dimension,
+                            c.max_texture_dimension_2d
+                        ),
                     ),
-                    format!(
-                        "gpu features: rgba16float storage {}, shader-f16 {}, software {}",
-                        c.storage_rgba16f, c.shader_f16, c.software
+                    DoctorLine::info(
+                        "features",
+                        format!(
+                            "rgba16float storage {}, shader-f16 {}, software {}",
+                            c.storage_rgba16f, c.shader_f16, c.software
+                        ),
                     ),
-                    format!("gpu uncaptured errors: {}", ctx.uncaptured_errors()),
+                    DoctorLine {
+                        name: "uncaptured errors",
+                        detail: match ctx.last_uncaptured_error() {
+                            Some(last) => format!("{errors} (last: {last})"),
+                            None => errors.to_string(),
+                        },
+                        warn: errors > 0,
+                    },
                 ]
             }
-            Self::Cpu { reason } => vec![format!("gpu: not used ({reason}); CPU backend")],
+            Self::Cpu { reason } => vec![DoctorLine::info(
+                "backend",
+                format!("GPU not used ({reason}); CPU backend"),
+            )],
         }
     }
+
+    /// `doctor` lines describing the backend (`name: detail`).
+    #[must_use]
+    pub fn doctor_lines(&self) -> Vec<String> {
+        self.doctor_checks()
+            .into_iter()
+            .map(|l| format!("gpu {}: {}", l.name, l.detail))
+            .collect()
+    }
+}
+
+/// One `lux-engine doctor` line of the `gpu` section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoctorLine {
+    /// What is reported.
+    pub name: &'static str,
+    /// Value / remedy.
+    pub detail: String,
+    /// Worth a warning (otherwise informational: a CPU-only engine is a valid setup).
+    pub warn: bool,
+}
+
+impl DoctorLine {
+    fn info(name: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            name,
+            detail: detail.into(),
+            warn: false,
+        }
+    }
+}
+
+/// Probes the GPU the way the engine would at startup (`LUX_GPU`, `LUX_GPU_BACKENDS`) and
+/// describes the result for `lux-engine doctor`. Blocking; creates and drops a device.
+#[must_use]
+pub fn doctor_probe() -> Vec<DoctorLine> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .try_into()
+        .unwrap_or(u16::MAX);
+    let (state, _) = BackendState::init(&GpuOptions::default().with_env(), threads);
+    state.doctor_checks()
 }
 
 /// Compile-side GPU resources shared by every compile job: the device (if any) and the
@@ -180,6 +239,9 @@ mod tests {
         assert!(caps.gpu.is_none());
         assert_eq!(state.kind(), BackendKind::Cpu);
         assert!(state.doctor_lines()[0].contains("disabled"));
+        let checks = state.doctor_checks();
+        assert_eq!(checks.len(), 1);
+        assert!(!checks[0].warn, "a CPU-only engine is not a warning");
     }
 
     #[test]

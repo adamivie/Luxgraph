@@ -1,13 +1,20 @@
 //! Diagnostics quick-fixes (02 §19): machine-applicable suggestions attached to compile
 //! diagnostics, surfaced in `graph.diagnostics` and applied by Studio as ordinary commands.
 //!
-//! **Owner:** graph agent. M1d skeleton.
-#![allow(clippy::unimplemented)]
+//! Fixes are derived from the diagnostic's code, its `target` / `related` doc paths and the
+//! graph it was reported on. A fix is only offered when the node types it names exist in the
+//! registry, so every suggestion is applicable as-is.
 
 use lux_core::Diagnostic;
-use lux_core::id::NodeId;
-use lux_model::doc::graph::NodeTypeRef;
+use lux_core::id::{EdgeId, NodeId};
+use lux_model::doc::graph::{Graph, NodeTypeRef};
 use smol_str::SmolStr;
+
+use crate::feedback::FEEDBACK;
+use crate::registry::NodeRegistry;
+
+/// Reduction node suggested for render → control edges (`E0301`), when registered.
+pub const READBACK: &str = "lux.node.readback@1";
 
 /// A suggested fix.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,9 +45,182 @@ pub enum QuickFix {
     },
 }
 
-/// Quick-fixes for one diagnostic (empty if none apply).
+/// Last `/nodes/{id}` segment of a doc path.
+fn node_of(path: &str) -> Option<NodeId> {
+    let (_, rest) = path.rsplit_once("/nodes/")?;
+    rest.split('/').next()?.parse().ok()
+}
+
+/// Last `/edges/{id}` segment of a doc path.
+fn edge_of(path: &str) -> Option<EdgeId> {
+    let (_, rest) = path.rsplit_once("/edges/")?;
+    rest.split('/').next()?.parse().ok()
+}
+
+/// Levenshtein distance (small strings only: node type refs).
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != *cb))
+                .min(prev[j + 1] + 1)
+                .min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Quick-fixes for one diagnostic reported on `graph` (empty if none apply).
 #[must_use]
-pub fn quick_fixes(diag: &Diagnostic) -> Vec<QuickFix> {
-    let _ = diag;
-    unimplemented!("owner: graph agent")
+pub fn quick_fixes(diag: &Diagnostic, graph: &Graph, registry: &NodeRegistry) -> Vec<QuickFix> {
+    let target = diag.target.as_deref().unwrap_or("");
+    let has = |ty: &str| registry.get(&NodeTypeRef(ty.into())).is_some();
+    let edge_nodes = || {
+        edge_of(target)
+            .and_then(|e| graph.edges.get(&e))
+            .map(|e| (e.from.node, e.to.node))
+    };
+    let mut out = Vec::new();
+    match &*diag.code {
+        // Unknown node type: the closest registered type (same major family first).
+        "E0101" => {
+            if let Some(node) = node_of(target)
+                && let Some(inst) = graph.nodes.get(&node)
+            {
+                let want = inst.ty.0.as_str();
+                let best = registry
+                    .descriptors()
+                    .map(|d| (distance(want, d.ty), d.ty))
+                    .min();
+                if let Some((dist, ty)) = best
+                    && dist <= want.len() / 2
+                {
+                    out.push(QuickFix::ReplaceNode {
+                        node,
+                        ty: NodeTypeRef(ty.into()),
+                    });
+                }
+            }
+        }
+        // Graph interface key not found on an input/output node.
+        "E0104" => {
+            if let Some(node) = node_of(target)
+                && graph.nodes.get(&node).is_some_and(|n| {
+                    n.ty.0 == crate::nodes::structure::GRAPH_INPUT
+                        || n.ty.0 == crate::nodes::structure::GRAPH_OUTPUT
+                })
+            {
+                out.push(QuickFix::SetParam {
+                    node,
+                    key: "key".into(),
+                });
+            }
+        }
+        // Cycle without a feedback node: break it on its first edge.
+        "E0401" => {
+            let path: Vec<NodeId> = diag.related.iter().filter_map(|p| node_of(p)).collect();
+            if has(FEEDBACK)
+                && let [a, b, ..] = path[..]
+            {
+                out.push(QuickFix::InsertNode {
+                    from: a,
+                    to: b,
+                    ty: NodeTypeRef(FEEDBACK.into()),
+                });
+            }
+        }
+        // Render → control: insert a reduction node.
+        "E0301" => {
+            if has(READBACK)
+                && let Some((from, to)) = edge_nodes()
+            {
+                out.push(QuickFix::InsertNode {
+                    from,
+                    to,
+                    ty: NodeTypeRef(READBACK.into()),
+                });
+            }
+        }
+        // Incompatible edge: a field ↔ texture/frame converter when one bridges the gap.
+        "E0201" => {
+            if let Some((from, to)) = edge_nodes() {
+                for ty in ["lux.conv.rasterize@1", "lux.conv.project@1"] {
+                    if has(ty) {
+                        out.push(QuickFix::InsertNode {
+                            from,
+                            to,
+                            ty: NodeTypeRef(ty.into()),
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn nid(n: u128) -> NodeId {
+        NodeId::from_u128(n)
+    }
+
+    fn g() -> Graph {
+        serde_json::from_value(json!({
+            "schema": "luxgraph/graph@1.0.0",
+            "id": lux_core::id::GraphId::from_u128(1).to_string(),
+            "nodes": {
+                nid(1).to_string(): {"id": nid(1).to_string(), "ty": "lux.gen.slid@1"},
+                nid(2).to_string(): {"id": nid(2).to_string(), "ty": "lux.struct.graph_output@1"},
+            },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn unknown_type_suggests_closest() {
+        let d = Diagnostic::error("E0101", "unknown")
+            .with_target(format!("/graphs/x/nodes/{}", nid(1)));
+        let f = quick_fixes(&d, &g(), &NodeRegistry::builtin());
+        assert_eq!(
+            f,
+            vec![QuickFix::ReplaceNode {
+                node: nid(1),
+                ty: NodeTypeRef("lux.gen.solid@1".into())
+            }]
+        );
+    }
+
+    #[test]
+    fn interface_and_cycle() {
+        let reg = NodeRegistry::builtin();
+        let d =
+            Diagnostic::error("E0104", "no out").with_target(format!("/graphs/x/nodes/{}", nid(2)));
+        assert!(matches!(
+            &quick_fixes(&d, &g(), &reg)[..],
+            [QuickFix::SetParam { .. }]
+        ));
+        let d = Diagnostic::error("E0401", "cycle")
+            .with_related(format!("/graphs/x/nodes/{}", nid(1)))
+            .with_related(format!("/graphs/x/nodes/{}", nid(2)));
+        assert_eq!(
+            quick_fixes(&d, &g(), &reg),
+            vec![QuickFix::InsertNode {
+                from: nid(1),
+                to: nid(2),
+                ty: NodeTypeRef(FEEDBACK.into())
+            }]
+        );
+        assert!(quick_fixes(&Diagnostic::error("E9999", "x"), &g(), &reg).is_empty());
+    }
 }

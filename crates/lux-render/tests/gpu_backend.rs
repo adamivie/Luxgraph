@@ -20,7 +20,7 @@ use lux_render::gpu::frame::unpack_frame;
 use lux_render::gpu::pipeline::{BindingKind, reflect};
 use lux_render::gpu::readback::READBACK_DEPTH;
 use lux_render::gpu::scope::capture;
-use lux_render::gpu::testenv::gpu_or_skip;
+use lux_render::gpu::testenv::{fresh_gpu_or_skip, gpu_or_skip};
 use lux_render::gpu::{
     FrameEncoder, FrameUniform, GpuFrame, GpuRecorder, GpuValidationError, IoRef, PipelineCache,
     PipelineKey, ReadbackRing, TransientArena,
@@ -35,8 +35,14 @@ fn reflection_derives_layouts_from_wgsl() {
     let r = reflect(&k, Some(8), false).expect("trail kernel reflects");
     assert_eq!(r.workgroup, [256, 1, 1]);
     assert_eq!(r.groups[0].len(), 3);
-    assert!(matches!(r.groups[0][0].kind, BindingKind::Uniform { size: 64 }));
-    assert!(matches!(r.groups[0][1].kind, BindingKind::Uniform { size: 48 }));
+    assert!(matches!(
+        r.groups[0][0].kind,
+        BindingKind::Uniform { size: 64 }
+    ));
+    assert!(matches!(
+        r.groups[0][1].kind,
+        BindingKind::Uniform { size: 48 }
+    ));
     assert_eq!(r.groups[0][2].kind, BindingKind::StorageRead);
     assert!(r.groups[1].is_empty());
     let kinds: Vec<_> = r.groups[2].iter().map(|b| b.kind.clone()).collect();
@@ -93,7 +99,9 @@ fn reflection_rejects_abi_mismatch() {
 #[test]
 fn reflection_reports_wgsl_errors_with_position_and_node() {
     let mut k = gain_kernel();
-    k.source = k.source.replace("let p = in_rgbw[i];", "let p = in_rgbw[i] +;");
+    k.source = k
+        .source
+        .replace("let p = in_rgbw[i];", "let p = in_rgbw[i] +;");
     let line = k
         .source
         .lines()
@@ -115,7 +123,9 @@ fn reflection_reports_wgsl_errors_with_position_and_node() {
     }
     // Validation (type) error, not a parse error.
     let mut k = gain_kernel();
-    k.source = k.source.replace("store(i, c, in_a[i]);", "store(i, c, 1u);");
+    k.source = k
+        .source
+        .replace("store(i, c, in_a[i]);", "store(i, c, 1u);");
     assert!(matches!(
         reflect(&k, None, false),
         Err(GpuValidationError::Shader { .. })
@@ -188,19 +198,85 @@ fn error_scopes_capture_instead_of_panicking() {
 }
 
 #[test]
+fn device_loss_is_reported_and_never_blocks_render() {
+    // A private device: losing the shared one would break every other test.
+    let Some(gpu) = fresh_gpu_or_skip("device_loss_is_reported_and_never_blocks_render") else {
+        return;
+    };
+    let n = 256u32;
+    let cache = PipelineCache::new();
+    let pk = plasma_kernel(42);
+    let plasma = compile(&gpu, &cache, &pk);
+    let plan = plan(
+        vec![
+            PlanStep::ComposeParams,
+            PlanStep::GpuKernel { kernel: 0 },
+            PlanStep::ReadbackIssue { src: 0, ring: 0 },
+        ],
+        vec![frame_res(Lifetime::Exported, 0)],
+    );
+    let arena = TransientArena::try_build(&gpu.device, &plan.transient, 1, n).expect("arena");
+    let cols = columns(&gpu, n);
+    let mut rt = Build {
+        gpu: &gpu,
+        plan,
+        kernels: vec![bind(plasma, &pk, &[IoRef::Res(0)])],
+        pixels: n,
+        columns: &cols,
+        arena: &arena,
+        exported: 0,
+        control_regs: 0,
+        epoch: Epoch(7),
+    }
+    .run();
+    gpu.note_epoch(Epoch(7));
+    run_frame(&gpu, &mut rt, 0.0);
+    assert!(!gpu.is_lost());
+    assert!(gpu.take_lost_event().is_none());
+
+    gpu.simulate_loss();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !gpu.is_lost() && Instant::now() < deadline {
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        std::thread::yield_now();
+    }
+    assert!(gpu.is_lost(), "loss not reported");
+    let ev = gpu.take_lost_event().expect("lost event");
+    assert_eq!(ev.epoch, Epoch(7));
+    eprintln!("device lost: {}", ev.reason);
+
+    // Render keeps ticking on a lost device: no panic and no wait.
+    let t = Instant::now();
+    for i in 0..30 {
+        run_frame(&gpu, &mut rt, i as f32);
+    }
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "render blocked on a lost device: {:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
 fn pipeline_cache_hits_misses_and_trims() {
     let Some(gpu) = gpu_or_skip("pipeline_cache_hits_misses_and_trims") else {
         return;
     };
     let cache = PipelineCache::new();
     let caps = caps(&gpu);
-    let a = cache.get_or_create(&gpu.device, &gain_kernel(), &caps).expect("a");
-    let a2 = cache.get_or_create(&gpu.device, &gain_kernel(), &caps).expect("a2");
+    let a = cache
+        .get_or_create(&gpu.device, &gain_kernel(), &caps)
+        .expect("a");
+    let a2 = cache
+        .get_or_create(&gpu.device, &gain_kernel(), &caps)
+        .expect("a2");
     assert!(std::sync::Arc::ptr_eq(&a, &a2));
     let s = cache.stats();
     assert_eq!((s.hits, s.misses, s.entries), (1, 1, 1));
     cache.trim(2); // generation 0 closes; `a` used in it → kept
-    cache.get_or_create(&gpu.device, &plasma_kernel(1), &caps).expect("b");
+    cache
+        .get_or_create(&gpu.device, &plasma_kernel(1), &caps)
+        .expect("b");
     cache.trim(2); // gen 1 closes; a (gen 0) still within 2
     assert_eq!(cache.stats().entries, 2);
     cache.trim(2); // gen 2: a (0) dropped, b (1) kept
@@ -269,7 +345,10 @@ fn readback_ring_never_waits_and_drops_stale_epochs() {
     assert!(tick(1.0, Epoch(1), &mut ring));
     let t = Instant::now();
     let _ = ring.try_consume(Epoch(1), &mut out);
-    assert!(t.elapsed() < Duration::from_millis(50), "try_consume waited");
+    assert!(
+        t.elapsed() < Duration::from_millis(50),
+        "try_consume waited"
+    );
 
     // Drain: wait for the GPU outside the ring, then the next consume delivers the newest.
     for v in [2.0, 3.0] {
@@ -383,7 +462,10 @@ fn executor_kernels_sanitize_and_readback_match_cpu() {
             for (i, p) in positions(n).iter().enumerate() {
                 let c = plasma_ref(p[0], p0, t);
                 let s = |v: f32| (v * gain_k).clamp(0.0, lux_graph::params::FRAME_MAX);
-                m.set(i, [s(c[0]), s(c[1]), s(c[2]), s(c[3]), c[4].clamp(0.0, 1.0)]);
+                m.set(
+                    i,
+                    [s(c[0]), s(c[1]), s(c[2]), s(c[3]), c[4].clamp(0.0, 1.0)],
+                );
             }
         }
         let d = max_abs_diff(&want, &out);
@@ -418,7 +500,10 @@ fn executor_fill_feedback_and_state_follow_cpu_semantics() {
             },
             PlanStep::GpuKernel { kernel: 0 },
             PlanStep::GpuKernel { kernel: 1 },
-            PlanStep::FeedbackWrite { fb: 0, src: Some(2) },
+            PlanStep::FeedbackWrite {
+                fb: 0,
+                src: Some(2),
+            },
         ],
         vec![
             frame_res(Lifetime::Transient { first: 2, last: 3 }, 0),
@@ -473,7 +558,11 @@ fn executor_fill_feedback_and_state_follow_cpu_semantics() {
         let out = download(&gpu, arena.exported(0).expect("exported"));
         let v = out.view();
         for i in [0usize, 150, 299] {
-            assert!((v.r[i] - want).abs() <= F16_TOL, "frame {frame}: r {} vs {want}", v.r[i]);
+            assert!(
+                (v.r[i] - want).abs() <= F16_TOL,
+                "frame {frame}: r {} vs {want}",
+                v.r[i]
+            );
             assert_eq!(v.w[i], 0.0, "ControlGray fills w = 0");
             // α: fill is 1, so max(1, ·) = 1.
             assert_eq!(v.a[i], 1.0);

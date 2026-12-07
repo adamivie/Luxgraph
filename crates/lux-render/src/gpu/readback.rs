@@ -161,9 +161,7 @@ impl ReadbackRing {
         driver(|| {
             let mut offset = 0u64;
             for (src, len) in parts {
-                let len = (*len)
-                    .min(src.size())
-                    .min(bytes.saturating_sub(offset))
+                let len = (*len).min(src.size()).min(bytes.saturating_sub(offset))
                     / wgpu::COPY_BUFFER_ALIGNMENT
                     * wgpu::COPY_BUFFER_ALIGNMENT;
                 if len > 0 {

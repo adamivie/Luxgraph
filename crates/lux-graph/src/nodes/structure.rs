@@ -66,7 +66,12 @@ static FEEDBACK_READ_DESC: NodeDescriptor = NodeDescriptor {
     doc: "Compiler-inserted read half of a feedback node: last tick's buffer.",
     inputs: Cow::Borrowed(&[]),
     outputs: Cow::Borrowed(&[port("out", "Out", PortType::Frame, false)]),
-    params: Cow::Borrowed(&[text("of", "Feedback node", "", "Original feedback node id.")]),
+    params: Cow::Borrowed(&[text(
+        "of",
+        "Feedback node",
+        "",
+        "Original feedback node id.",
+    )]),
     default_on_error: ErrorPolicy::Black,
     deterministic: true,
 };
@@ -78,7 +83,12 @@ static FEEDBACK_WRITE_DESC: NodeDescriptor = NodeDescriptor {
     doc: "Compiler-inserted write half of a feedback node: stores this tick's value.",
     inputs: Cow::Borrowed(&[port("in", "In", PortType::Frame, true)]),
     outputs: Cow::Borrowed(&[]),
-    params: Cow::Borrowed(&[text("of", "Feedback node", "", "Original feedback node id.")]),
+    params: Cow::Borrowed(&[text(
+        "of",
+        "Feedback node",
+        "",
+        "Original feedback node id.",
+    )]),
     default_on_error: ErrorPolicy::Black,
     deterministic: true,
 };

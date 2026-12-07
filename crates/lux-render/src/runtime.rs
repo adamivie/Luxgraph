@@ -411,6 +411,27 @@ impl GraphRuntime {
         self.frames.get(out).map(Frame::view)
     }
 
+    /// A compiled-in `node_tap` value after the last [`GraphRuntime::eval`] (01-10): the
+    /// frame of `(node, port)` if the program was compiled with that tap and it is per-pixel.
+    #[must_use]
+    pub fn tap_frame(&self, node: lux_core::id::NodeId, port: &str) -> Option<FrameRef<'_>> {
+        match self.program.tap(node, port)?.value {
+            ValueRef::Frame(f) => self.frames.get(usize::from(f)).map(Frame::view),
+            _ => None,
+        }
+    }
+
+    /// A compiled-in control-rate tap value (`[f32; 4]`).
+    #[must_use]
+    pub fn tap_control(&self, node: lux_core::id::NodeId, port: &str) -> Option<[f32; 4]> {
+        match self.program.tap(node, port)?.value {
+            ValueRef::Control(c) | ValueRef::ControlGray(c) => {
+                self.controls.get(usize::from(c)).copied()
+            }
+            _ => None,
+        }
+    }
+
     /// Number of nodes quarantined in this epoch.
     #[must_use]
     pub fn faulted_count(&self) -> usize {
@@ -763,7 +784,8 @@ impl GraphRuntime {
                             Some(b) => {
                                 let m = f.view_mut();
                                 let n = *pixels;
-                                for (k, plane) in [m.r, m.g, m.b, m.w, m.a].into_iter().enumerate() {
+                                for (k, plane) in [m.r, m.g, m.b, m.w, m.a].into_iter().enumerate()
+                                {
                                     let len = plane.len().min(n);
                                     plane[..len].copy_from_slice(&b[k * n..k * n + len]);
                                 }
@@ -781,7 +803,8 @@ impl GraphRuntime {
                         match src.and_then(|f| frames.get(usize::from(f))) {
                             Some(f) => {
                                 let v = f.view();
-                                for (k, plane) in [v.r, v.g, v.b, v.w, v.a].into_iter().enumerate() {
+                                for (k, plane) in [v.r, v.g, v.b, v.w, v.a].into_iter().enumerate()
+                                {
                                     let len = plane.len().min(n);
                                     b[k * n..k * n + len].copy_from_slice(&plane[..len]);
                                 }

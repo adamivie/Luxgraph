@@ -168,18 +168,18 @@ That applies when the graph owner exports descriptors (02-20) and when TS types 
 |---|---|---|---|
 | `caps.rs` | `BackendKind {Cpu, Gpu}`, `GpuCaps`, `EngineCaps { backend, gpu, cpu_threads, mem_budget }`, `EngineCaps::fingerprint` (implemented + tested) | 01 §25, 02 §6.13–6.14 | gpu |
 | `convert.rs` | `AutoConverter` (Project, Rasterize, FieldToTex, TexAsField, Fill, Gray, VecToColor, EdgeDetect, Pulse, SelectionMask, SelectionField), `ConversionPlan`, `ConversionError`, `plan_conversion`, `lift_elem` | 02 §3.5–3.6 | graph |
-| `infer.rs` | `ResolvedPort`, `ResolvedTypes { ports, edges, diagnostics }`, `infer_types` | 02 §6.1 ph. 4, §6.3–6.5 | graph |
-| `fold.rs` | `FoldReport`, `fold_constants` | 02 §6.6 | graph |
-| `feedback.rs` | `FeedbackPair`, `split_feedback` | 02 §6.7 | graph |
-| `subgraph.rs` | `derived_node_id`, `expand_subgraphs` | 02 §6.1 ph. 2–3, §9 | graph |
-| `fusion.rs` | `MATERIALIZE_THRESHOLD`=24, `WARP_DUP_LIMIT`=64, `MAX_KERNEL_OPS`=4096, `FusionMode {On, Off}`, `FusionConfig`, `Domain {Pixels, Texels{w,h}}`, `MaterializeReason` (M1–M6 + FusionOff), `MatId`, `Materialized`, `FusionGroup`, `FusionPlan`, `InlineCost`, `plan_fusion` | 02 §6.11 | graph |
-| `plan.rs` | `StepIdx`, `KernelId`, `ResSlot`, `ReadbackRingId`, `FeedbackId`, `TexFmt`, `BufUsage`, `ResourceDesc`, `Lifetime`, `PlanStep` (ReadbackConsume, Control, ComposeParams, Cpu, CpuKernel, Upload, GpuPass, GpuKernel, Clear, ReadbackIssue, FeedbackSwap), `PlannedResource`, `RenderPlan`, `allocate` | 02 §6.12–6.13 | graph |
-| `wgsl/mod.rs` | `WgslKernel { source, entry, io, workgroup, source_map }`, `CodegenError`, `CanvasEmitter`, `EmitCx`, `emit_kernel` | 02 §7.4, §6.14 | graph |
-| `wgsl/abi.rs` | `GROUP_UNIFORMS`/`GROUP_PIXELS`/`GROUP_IO`, `ENTRY_POINT`, `WORKGROUP_PIXELS`=256, `WORKGROUP_TEXELS`=16, `MAX_STORAGE_BUFFERS`=8, `FRAME_BYTES_PER_PIXEL`=12, `IoBinding` | 02 §7.4 | graph |
+| `infer.rs` | `ResolvedPort`, `ResolvedTypes { ports, edges, diagnostics }`, `infer_types(graph, registry)` (deterministic: Kahn order, ties by `NodeId`) | 02 §6.1 ph. 4, §6.3–6.5 | graph |
+| `fold.rs` | `FoldReport`, `fold_constants(graph, registry)`, `fold_bypass`, `remove_dead` (bypass folding runs inside `GraphCompiler::compile`) | 02 §6.6 | graph |
+| `feedback.rs` | `FEEDBACK`/`FEEDBACK_READ`/`FEEDBACK_WRITE`, `SLOT_FEEDBACK`=2, `feedback_signature`, `FeedbackPair`, `split_feedback`, `feedback_of` (the compiler splits automatically) | 02 §6.7 | graph |
+| `subgraph.rs` | `SUBGRAPH` (`lux.struct.subgraph@1`, param `graph`), `MAX_DEPTH`=8, `EXPOSED_SEP`=`__`, `derived_node_id`, `expand_subgraphs(graph, resolve) -> Result<Graph, Vec<Diagnostic>>` (E0205 depth, E0206 missing/recursive) | 02 §6.1 ph. 2–3, §9 | graph |
+| `fusion.rs` | `MATERIALIZE_THRESHOLD`=24, `WARP_DUP_LIMIT`=64, `MAX_KERNEL_OPS`=4096, `FusionMode {On, Off}`, `FusionConfig`, `Domain {Pixels, Texels{w,h}}`, `MaterializeReason` (M1–M6 + Stateful + FusionOff), `MatId`, `Materialized`, `FusionGroup`, `FusionPlan`, `FusionVertex`, `plan_fusion(vertices, cfg)` (`InlineCost` removed, see V10) | 02 §6.11 | graph |
+| `plan.rs` | `StepIdx`, `KernelId`, `ResSlot`, `ReadbackRingId`, `FeedbackId`, `TexFmt`, `BufUsage`, `ResourceDesc`, `Lifetime`, `PlanStep` (ReadbackConsume, Control, ComposeParams, Cpu, CpuKernel, Upload, GpuPass, GpuKernel, Clear, ReadbackIssue, FeedbackSwap, Fill, FeedbackRead, FeedbackWrite, InputFrame, Sanitize), `KernelArg`/`KernelOut`/`KernelIo` (GPU bindings per kernel), `PlannedResource`, `RenderPlan`, `PlanInput`, `RenderPlan::build`, `allocate` (linear scan, invariant A1) | 02 §6.12–6.13 | graph |
+| `wgsl/mod.rs` | `WgslKernel { source, entry, io, workgroup, source_map }`, `CodegenError`, `CanvasEmitter`, `EmitCx`, `emit_kernel` (`bodies[i]` = program of `plan.groups[i]`), `emit_program(prog, nodes, cx)`, `validate(source)` (naga) | 02 §7.4, §6.14 | graph |
+| `wgsl/abi.rs` | `GROUP_UNIFORMS`/`GROUP_PIXELS`/`GROUP_IO`, `ENTRY_POINT`, `WORKGROUP_PIXELS`=256, `WORKGROUP_TEXELS`=16, `MAX_STORAGE_BUFFERS`=8, `FRAME_BYTES_PER_PIXEL`=12, `IoBinding` (+`Mask`, `bindings()`, `tag()`); group 0 adds `derived` (3) and `ctl` (4), group 1 is `px_pos`/`px_norm`/`px_topo`/`px_lens` | 02 §7.4 | graph |
 | `wgsl/prelude.rs` | `source()`: the WGSL twins of `ir::math` | 02 §7.4–7.5 | graph |
 | `shader_node.rs` | `ShaderKind {Field, Pixel, Image, Compute}`, `Directive`, `ShaderReflection`, `ShaderError`, `parse_directives`, `reflect`, `ShaderNodeType` | 02 §10 | graph |
-| `preset.rs` | `NodePreset`, `PresetEffect`, `classify` | 02 §16 | graph |
-| `quickfix.rs` | `QuickFix`, `quick_fixes` | 02 §19 | graph |
+| `preset.rs` | `NodePreset`, `PresetEffect`, `classify(graph, registry, node, preset)` | 02 §16 | graph |
+| `quickfix.rs` | `QuickFix`, `quick_fixes(diag, graph, registry)` (E0101, E0104, E0201, E0301, E0401) | 02 §19 | graph |
 | `introspect.rs` | `PortDir`, `PortTypeReport`, `port_types` (graph.types), `TapTarget`, `resolve_tap` (node_tap) | 01 §10 (07 R8), 02 §6.11 M1 | graph |
 
 Changes the graph owner makes to existing `lux-graph` types (not done in the skeleton, to keep
@@ -200,9 +200,19 @@ M0 behaviour and existing tests unchanged):
   * Existing ids must not change: tags 1–4 keep their encoding.
 * **`types.rs`**: `conversion()` becomes a thin wrapper over `convert::plan_conversion`, kept
   for M0 callers.
-* **`program.rs`**
-  * Add `GraphProgram.plan: Arc<RenderPlan>` and `GraphProgram.types: Arc<ResolvedTypes>`.
+* **`program.rs`** (done)
+  * `GraphProgram` is `Clone`; `kernels: Arc<[VmProgram]>`; added `textures`, `inputs`,
+    `taps: Box<[ProgramTap]>`, `plan: Arc<RenderPlan>`, `types: Arc<ResolvedTypes>`,
+    `tap()`, `with_slot_ids()`.
+  * `ValueRef::Texture(u16)`; new `Step` variants `FusedKernel`, `TexelKernel`,
+    `FeedbackRead { state, dst }`, `FeedbackWrite { state, src }`, `InputFrame`.
   * `Step` stays until `GraphRuntime` runs `RenderPlan`.
+* **`compile.rs`** (done): `CompileCx.fusion: FusionMode`;
+  `GraphCompiler::compile_with_taps(.., taps)`; `CompiledInstance { program, impls, live,
+  recipes }`, `LiveParam`, `ImplRecipe`, `relink_params`, `rebuild_impls`.
+* **`ir.rs`** (done): `InputBinding::{Frame, Control, ControlGray, Texture}(port)` and
+  `Inline([Val; 5])`; `IrBuilder::fused()`/`begin_node`/`take_output`; ops `Ceil`, `Round`,
+  `Sign`, `Tan`, `Log`, `Atan2`, `SampleTex`, `FrameLoadAt`; `VmProgram.usage: IrUsage`.
 * **`registry.rs`**
   * Descriptors use `&'static str` today. Shader nodes need owned strings, so the graph owner
     either widens them to `Cow<'static, str>` or interns them once per shader hash. Interning
@@ -213,15 +223,16 @@ M0 behaviour and existing tests unchanged):
 
 | File | Types / functions | Spec | Owner |
 |---|---|---|---|
-| `gpu/device.rs` | `GpuOptions { backends, allow_software, disabled }`, `GpuInitError`, `DeviceLostEvent { epoch, reason }`, `GpuContext { adapter, device, queue, info, caps }` + `new`, `is_lost` | 01 §8.4, §25 | gpu |
-| `gpu/scope.rs` | `GpuValidationError`, `capture` (error scopes → `E0701`) | 02 §6.14 | gpu |
-| `gpu/pipeline.rs` | `PipelineKey` (`blake3(wgsl ‖ layout ‖ caps)`, implemented), `CompiledKernel`, `PipelineCache::{get_or_create, trim}` | 02 §6.14 | gpu |
-| `gpu/readback.rs` | `READBACK_DEPTH`=3, `ReadbackRing::{new, issue, try_consume}` | 01 §8.4 | gpu |
-| `gpu/frame.rs` | `GpuFrame { rgbw, alpha, len }`, `upload`, `download_blocking` (tests only) | 02 §7.4 | gpu |
-| `gpu/arena.rs` | `GpuResource`, `TransientArena { pools, exported }`, `build` | 02 §6.13 | gpu |
-| `gpu/encoder.rs` | `GpuRecorder` trait, `FrameEncoder { device, encoder }`, `dispatch`, `submit` | 02 §6.12 step 6, 05 §4.5 | gpu |
-| `gpu/executor.rs` | `GpuGraphRuntime { program, plan, kernels, exported }` (`GpuRecorder`) | 02 §6.12 | gpu |
-| `gpu/testenv.rs` | `REQUIRE_GPU_ENV`, `gpu_or_skip` | — | gpu |
+| `gpu/device.rs` | `GpuOptions { backends, allow_software, disabled }` + `with_env` (`LUX_GPU`, `LUX_GPU_BACKENDS`), `GpuInitError`, `DeviceLostEvent { epoch, reason }`, `GpuContext { adapter, device, queue, info, caps }` + `new`, `is_lost`, `take_lost_event`, `note_epoch`, `uncaptured_errors`, `last_uncaptured_error`, `simulate_loss`, `system_kernels`, `engine_caps`, `is_software`, `describe` | 01 §8.4, §25 | gpu |
+| `gpu/scope.rs` | `GpuValidationError {Validation, OutOfMemory, Internal, Shader{message, line, column, node}, Layout, DeviceLost}`, `capture` (error scopes → `E0701`) | 02 §6.14 | gpu |
+| `gpu/pipeline.rs` | `PipelineKey` (`blake3(wgsl ‖ io tags ‖ entry ‖ workgroup ‖ caps)`), `reflect` (naga: bind layouts derived from the WGSL and checked against the `io` ABI expansion, workgroup, entry point and storage-buffer limit; no device), `KernelReflection`, `CompiledKernel`, `PipelineCache::{get_or_create, trim, clear, stats}` | 02 §6.14 | gpu |
+| `gpu/readback.rs` | `READBACK_DEPTH`=3, `ReadbackRing::{new, issue, issue_frame, issue_planes, try_consume, stats, in_flight}` (epoch-tagged, newest wins, never waits) | 01 §8.4 | gpu |
+| `gpu/frame.rs` | `GpuFrame { rgbw, alpha, len }`, `upload`, `upload_view`, `download_blocking -> Result` (tests only), f16 pack/unpack helpers | 02 §7.4 | gpu |
+| `gpu/arena.rs` | `GpuResource`, `TransientArena::{build, try_build, get, exported, bytes, estimate_bytes}` | 02 §6.13 | gpu |
+| `gpu/encoder.rs` | `GpuRecorder` trait, `FrameEncoder { device, encoder, dispatches }` + `new`, `dispatch`, `clear_buffer`, `copy_buffer`, `submit` (non-blocking poll) | 02 §6.12 step 6, 05 §4.5 | gpu |
+| `gpu/executor.rs` | `GpuGraphRuntime` (`GpuRecorder`; `program: Option<Arc<GraphProgram>>`) built from `GpuGraphDesc { plan, kernels: Vec<KernelBinding { kernel, io, refs: [IoRef] }>, exported, pixels, columns, arena, swap_pairs, inputs, passes, carried, uniform_floats, control_regs, system: &SystemKernels, epoch, .. }`; `FrameUniform`, `PixelColumns`, `SystemKernels` (built-in sanitize kernel), `take_persistent` | 02 §6.12 | gpu |
+| `gpu/testenv.rs` | `REQUIRE_GPU_ENV`, `gpu_or_skip`, `fresh_gpu_or_skip` (private device for loss tests) | — | gpu |
+| `gpu/rt.rs` | `DriverScope` (audited `RtUnchecked` around every wgpu call on Render), `in_driver_scope`, `driver_calls`, `driver_time`, `driver` | 01 §19 | gpu |
 | `texture.rs` | `CpuImage { w, h, planes }` (`new` implemented), `sample`, `project`, `field_to_tex` | 02 §3.4, §3.6 | graph |
 | `blend_gpu.rs` | `wgsl_library`, `wgsl_fn(mode)` | 05 §5.3–5.5 | mixer |
 
@@ -253,9 +264,9 @@ The master epilogue is exactly: grand master → fade-to-black → flash layer �
 
 | File | Types / functions | Spec | Owner |
 |---|---|---|---|
-| `compiler/graph_cache.rs` | `GraphCacheKey { graph, instance, structure, registry, caps, taps, topology }`, `CachedGraph { compiled, types, plan, generation }`, `GraphCache` (`get`/`insert`/`retain_generation` implemented), `structure_hash` | 02 §6.15–6.16 | graph |
+| `compiler/graph_cache.rs` | `GraphCacheKey { graph, instance, structure, registry, caps, taps, topology }`, `ReusableCompile { program, live, recipes }`, `CachedGraph { compiled: Arc<ReusableCompile>, types, plan, generation }`, `GraphCache` (+`entries_mut`), `structure_hash(graph, registry)`, `ReuseStats` | 02 §6.15–6.16 | graph |
 | `workers.rs` | `JobError`, `JobHandle<T>::join`, `WorkerPool::{new, threads, spawn}` | 01 §25 | graph |
-| `gpu_backend.rs` | `BackendState {Cpu{reason}, Gpu(Arc<GpuContext>)}`, `init`, `on_device_lost` | 01 §8.4 | gpu |
+| `gpu_backend.rs` | `BackendState {Cpu{reason}, Gpu(Arc<GpuContext>)}`, `init`, `on_device_lost`, `poll_lost`, `retry`, `doctor_checks`; `GpuCompileCx`; `doctor_probe` (the `gpu` section of `lux-engine doctor`) | 01 §8.4 | gpu |
 
 The following are additive `ShowSwap` / `CompiledShow` fields, added by their owners when they
 wire them:
@@ -324,8 +335,11 @@ must be round-trip tested, so each owner does it in one step.
 
 ## 5. How fusion decides boundaries
 
-`plan_fusion(nodes, taps, cost, cfg)` marks a kernel-node output as **materialized** at the
-first rule that applies (`MaterializeReason`):
+`plan_fusion(vertices, cfg)` marks a kernel-node output as **materialized** at the first rule
+that applies (`MaterializeReason`). Each `FusionVertex` carries the node's producers, its
+neighbour-read input mask, its per-pixel op count (`cost`), `stateful`, its domain, the
+external use that forces it (`sink`: output, tap, feedback write, non-kernel consumer) and a
+compiler-forced reason (`forced`, rule M4 after a failed fused lowering):
 
 | Rule | Condition |
 |---|---|
@@ -336,9 +350,15 @@ first rule that applies (`MaterializeReason`):
 | M5 | neighbour read (different pixel index) |
 | M6 | Pixels ↔ Texels domain crossing |
 
-Materialized values are grouped by `(domain, level)`, where `level` is the barrier depth. Each
-group is one `FusionGroup` with multiple outputs. Its body is the transitive IR closure
-stopping at materialized loads, followed by CSE, constant folding and DCE.
+Each materialized value roots one `FusionGroup` (one output per kernel, deviation V10). Its
+body is the transitive IR closure of non-materialized producers, stopping at materialized
+loads; the compiler re-lowers the members into one `IrBuilder::fused()` program
+(`InputBinding::Inline` carries a producer's values), where hash-consing does CSE and constant
+folding. A per-pixel stateful node is always materialized (`Stateful`). If a fused lowering
+fails, the group's members are forced (M4) and planning reruns. The result is
+`Step::FusedKernel { kernel, members, prepare, inputs, output, state_node }`; `prepare` lists
+the members whose `KernelNode::prepare` runs in that kernel (each node once per frame, in the
+first executed kernel containing it).
 
 * **Taps.** The tap set is part of `GraphCacheKey`, so a `node_tap` subscription recompiles
   only that graph.
@@ -401,8 +421,16 @@ These connect to the M1a compiler thread and `lux-api`.
   3. Join all jobs, assemble the `CompiledShow`, then call
      `GraphCache::retain_generation(job)` after publish. Cancellation (30 s) drops the handles
      and the jobs observe the cancel flag.
-* **`graph.types`.** `EngineHost::graph_types` (`backend.rs`) reads the published
-  `CompiledShow.types` for the instance. When no instance is given, it uses the first instance
+* **Implemented reuse (02-1).** Misses compile on the `WorkerPool` against a private
+  `ParamTableBuilder`; hits and misses then go through the same assembly in track order:
+  `compile::relink_params` re-registers the live params (`CompiledInstance.live`) with the
+  current document values and rebinds slot ids (`GraphProgram::with_slot_ids`), and
+  `compile::rebuild_impls` builds fresh node objects from `CompiledInstance.recipes`. The key's
+  `structure` excludes live param values, so value edits never recompile a graph.
+  `ShowCompiler::reuse_stats()` exposes the hit/miss counters. Subgraphs are expanded against
+  `Document::graphs` before keying.
+* **`graph.types`.** `EngineHost::graph_types` (`backend.rs`, free fn
+  `backend::graph_types(show, params)`) reads `GraphProgram.types` of the published show. When no instance is given, it uses the first instance
   of the graph. It maps `introspect::port_types` rows to `lux_api::proto::PortTypeInfo`. The
   protocol does not change: `resolved` is the serde form of `PortType`, and `rate` is the
   lowercase `Rate`.
@@ -411,8 +439,12 @@ These connect to the M1a compiler thread and `lux-api`.
   2. This marks `GRAPH(g)` dirty with a tap-only reason, so the next compile re-fuses with M1
      for that port.
   3. `introspect::resolve_tap` gives the slot, and `ShowSwap.taps` carries it to Render.
-  4. Render fills the tap through `preview_bus` (`PreviewTap::Node(u16)`, added by the graph
-     owner). On the GPU it copies through the readback ring.
+  4. Render fills the tap through `preview_bus` (`PreviewTap::Node(u16)`, `NODE_SLOTS`=8,
+     `preview_bus::fill_node_tap`, reading `GraphRuntime::tap_frame`). On the GPU it copies
+     through the readback ring. Implemented: `ShowCompiler::set_taps`,
+     `GraphCompiler::compile_with_taps`, `GraphProgram.taps`, the preview slot and fill
+     helper. Not yet wired: the `stream.open` → `set_taps` call in the service and the
+     per-tick `fill_node_tap` call in `render.rs` (owners of those files).
   5. Closing the stream removes the tap and recompiles.
   6. Scalar taps read control registers and need no recompile.
 
@@ -433,6 +465,11 @@ These connect to the M1a compiler thread and `lux-api`.
   `RtUnchecked` scope whose allocations are counted separately. Pass criteria:
   * zero allocations in our code;
   * the driver/wgpu count per frame is bounded and does not grow over 10 000 frames.
+  * Implemented in `crates/lux-render/tests/gpu_alloc.rs` (CI job `gpu (lavapipe)`); the edit
+    storm and install swap are `tests/gpu_rt.rs`. On software adapters (lavapipe) queue
+    submission serialises with pipeline compilation on other threads; the edit storm then
+    separates driver time (`rt::driver_time`) from our own and holds only our own time to
+    zero misses, reporting driver stalls loudly. Hardware adapters are held to zero for both.
 
 **graph**
 
@@ -482,3 +519,7 @@ These connect to the M1a compiler thread and `lux-api`.
 | V7 | 05 §6.4 `color_avg: [f16; 3]` | `[f32; 3]` in Rust; f16 only on the wire | No `f16` type on stable MSRV 1.88 |
 | V8 | 02 §6.14 on-disk wgpu `PipelineCache` | In-memory cache only in M1 | Backend-dependent (Vulkan-only); optional later |
 | V9 | Document/command extensions (§3.5) | Not in the skeleton | Serde, schema and TS must change atomically with round-trip tests; owners do it |
+| V10 | 02 §6.11 multi-output fusion groups | One materialized output per `FusionGroup`; shared cheap producers are duplicated into each consumer kernel (bounded by M3/M4) | Simpler codegen and one CPU/GPU kernel shape; equivalence is proptested |
+| V11 | 02 §9 exposed params as separate slots | Exposed params are host-node params named `{child}__{param}`; inner nodes get derived ids | Keeps param paths and state keys stable across re-expansion without a new document field |
+| V12 | 02 §7.4 `Params` as a uniform struct | Read-only storage `array<f32>` (group 0, binding 0) | Binds the instance param block without re-layout to 16-byte strides |
+| V13 | 02 §6.7 `FeedbackSwap` ping-pong | Single persistent buffer: `FeedbackRead` at frame start copies out, `FeedbackWrite` is scheduled last | One buffer suffices because every read precedes the write in the same tick |

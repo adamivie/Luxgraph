@@ -57,8 +57,16 @@ fn feedback_cycle_is_legal() {
         .input(2, "out", 3, "in")
         .output(2, "out");
     let (ci, _) = common::compile_with(&fx, &g.build(), &lux_graph::NodeRegistry::builtin());
-    let codes: Vec<_> = ci.program.diagnostics.iter().map(|d| d.code.to_string()).collect();
-    assert!(!codes.iter().any(|c| c.starts_with("E02") && c != "E0207"), "{codes:?}");
+    let codes: Vec<_> = ci
+        .program
+        .diagnostics
+        .iter()
+        .map(|d| d.code.to_string())
+        .collect();
+    assert!(
+        !codes.iter().any(|c| c.starts_with("E02") && c != "E0207"),
+        "{codes:?}"
+    );
     assert!(
         ci.program
             .steps

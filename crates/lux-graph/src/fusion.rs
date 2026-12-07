@@ -358,11 +358,7 @@ mod tests {
     #[test]
     fn chain_fuses_into_one_kernel() {
         // gen → brightness → hue → output
-        let mut v = vec![
-            vx(0, &[], 10),
-            vx(1, &[Some(0)], 5),
-            vx(2, &[Some(1)], 5),
-        ];
+        let mut v = vec![vx(0, &[], 10), vx(1, &[Some(0)], 5), vx(2, &[Some(1)], 5)];
         v[2].sink = Some(MaterializeReason::Output);
         let p = plan_fusion(&v, &FusionConfig::default());
         assert_eq!(p.materialized.len(), 1);
@@ -371,7 +367,11 @@ mod tests {
         assert!(p.groups[0].loads.is_empty());
         let off = plan_fusion(&v, &FusionConfig::with_mode(FusionMode::Off));
         assert_eq!(off.groups.len(), 3);
-        assert!(off.materialized.iter().all(|m| m.reason == MaterializeReason::FusionOff));
+        assert!(
+            off.materialized
+                .iter()
+                .all(|m| m.reason == MaterializeReason::FusionOff)
+        );
         assert_eq!(off.groups[2].level, 2);
     }
 

@@ -209,12 +209,7 @@ impl Op {
             | Self::FrameIn
             | Self::Mask
             | Self::StLoad => 0,
-            Self::Ceil
-            | Self::Round
-            | Self::Sign
-            | Self::Tan
-            | Self::Log
-            | Self::FrameLoadAt => 1,
+            Self::Ceil | Self::Round | Self::Sign | Self::Tan | Self::Log | Self::FrameLoadAt => 1,
             Self::StStore
             | Self::Neg
             | Self::Abs
