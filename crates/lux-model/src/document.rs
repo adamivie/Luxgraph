@@ -6,11 +6,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use lux_core::id::{GraphId, IdMap, ProjectId};
+use lux_core::id::{AssetId, GraphId, IdMap, ProjectId};
 use lux_core::time::DocRev;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::doc::asset::AssetRef;
 use crate::doc::graph::Graph;
 use crate::doc::mixer::MixerDoc;
 use crate::doc::stage::Stage;
@@ -29,6 +30,8 @@ pub struct Document {
     pub graphs: IdMap<GraphId, Arc<Graph>>,
     /// Mixer (05).
     pub mixer: MixerDoc,
+    /// Registered assets (06 §16.7, `assets/index.json`). Empty until the M1 asset store.
+    pub assets: IdMap<AssetId, AssetRef>,
 }
 
 impl Document {

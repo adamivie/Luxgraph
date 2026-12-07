@@ -598,6 +598,7 @@ dependencies = [
 name = "lux-model"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "compact_str",
  "imbl",
  "indexmap",

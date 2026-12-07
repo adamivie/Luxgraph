@@ -189,6 +189,7 @@ pub fn load_project(root: &Path) -> Result<LoadedProject, LoadError> {
             stage,
             graphs,
             mixer,
+            assets: IdMap::new(),
         },
         diagnostics: cx.diags,
     })

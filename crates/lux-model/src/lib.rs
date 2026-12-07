@@ -15,6 +15,8 @@
 //! | [`doc::output`] | 04 data-only output document types (errata E3 `output_doc`) | output agent |
 //! | [`doc::graph`] | 02 graph JSON model (`luxgraph/graph@1.0.0`), [`doc::graph::PortType`], [`doc::graph::BlendMode`] | graph agent |
 //! | [`doc::mixer`] | 05 mixer document (`performance/mixer.json`) | mixer agent |
+//! | [`doc::asset`] | 06 asset references ([`doc::asset::AssetRef`], `assets/index.json`) | persistence agent (M1) |
+//! | [`dirty`] | 01 §7.2 [`DirtySet`] with 03/06 details, produced by command handlers | compiler agent (M1) |
 //!
 //! ## Why the subsystem doc types live here
 //! The spine puts `Document` in `lux-model` and orders crates `core ← model ← stage ← graph …`.
@@ -25,6 +27,7 @@
 //! `doc/*.rs` file stays with the subsystem agent. This also satisfies errata E3: the output
 //! doc types depend only on `lux-core` and `lux-ic`.
 
+pub mod dirty;
 pub mod doc;
 pub mod document;
 pub mod files;
@@ -34,6 +37,7 @@ pub mod param;
 pub mod path;
 pub mod schema;
 
+pub use dirty::{ArrDirtyDetail, DirtyClass, DirtySet, StageDirtyDetail};
 pub use document::{Document, ProjectMeta, ProjectSettings};
 pub use load::{LoadError, LoadedProject, load_project};
 pub use param::{ParamMetaRt, ParamPathHash, ParamTable, ParamTableBuilder, ParamValueKind};
