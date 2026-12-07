@@ -123,6 +123,21 @@ impl Role {
         }
     }
 
+    /// The built-in role named `name`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Admin,
+            Self::Editor,
+            Self::Operator,
+            Self::Viewer,
+            Self::Agent,
+            Self::Copilot,
+        ]
+        .into_iter()
+        .find(|r| r.name() == name)
+    }
+
     /// Default permission set of a built-in role.
     #[must_use]
     pub fn default_permissions(self) -> BTreeSet<Permission> {
@@ -342,6 +357,163 @@ pub fn authorize_commands<'a>(
 pub trait TokenVerifier: Send + Sync {
     /// The grant for a valid token, `None` otherwise.
     fn verify(&self, token: &str, kind: ClientKind) -> Option<RoleGrant>;
+
+    /// Creates a token at run time (pairing, local browser sessions) and returns its secret,
+    /// which is never stored. Verifiers that cannot add tokens (a fixed [`TokenSet`]) refuse.
+    ///
+    /// # Errors
+    /// [`IssueError`].
+    fn issue(&self, request: &IssueRequest) -> Result<String, IssueError> {
+        let _ = request;
+        Err(IssueError::Unsupported)
+    }
+}
+
+/// How long an issued token lives.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TokenLifetime {
+    /// Until the engine stops: kept in memory only (local browser sessions).
+    Session,
+    /// Stored in the token file (paired devices, 01 §15.3); `expires_s` in Unix seconds.
+    Persistent {
+        /// Expiry, if any.
+        expires_s: Option<u64>,
+    },
+}
+
+/// A token to create at run time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueRequest {
+    /// Display name (`"iPad FOH"`); made unique by the store if needed.
+    pub name: String,
+    /// Role name.
+    pub role: CompactString,
+    /// Lifetime.
+    pub lifetime: TokenLifetime,
+}
+
+/// A run-time token could not be created.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum IssueError {
+    /// This verifier has a fixed token set.
+    #[error("this engine cannot create tokens at run time")]
+    Unsupported,
+    /// The role is unknown.
+    #[error("unknown role {0:?}")]
+    UnknownRole(String),
+    /// The OS random source failed.
+    #[error("the OS random source failed")]
+    Random,
+    /// The token file could not be written.
+    #[error("the token could not be stored: {0}")]
+    Store(String),
+}
+
+/// Persists tokens created at run time (the engine's token file).
+pub trait TokenSink: Send + Sync + std::fmt::Debug {
+    /// Stores `record`; returns the record as stored (the name may have been made unique).
+    ///
+    /// # Errors
+    /// A message for the client log; the token is then not issued.
+    fn persist(&self, record: TokenRecord) -> Result<TokenRecord, String>;
+}
+
+/// At most this many session tokens are kept; the oldest is forgotten for a new one.
+pub const MAX_SESSION_TOKENS: usize = 64;
+
+/// A token store that can grow at run time: the stored tokens plus the owner token
+/// ([`TokenSet`]), tokens issued by pairing (persisted through a [`TokenSink`]) and session
+/// tokens for local browsers (memory only, bounded by [`MAX_SESSION_TOKENS`]).
+#[derive(Debug)]
+pub struct TokenRegistry {
+    set: std::sync::RwLock<TokenSet>,
+    sessions: Mutex<std::collections::VecDeque<TokenRecord>>,
+    sink: Option<Box<dyn TokenSink>>,
+}
+
+impl TokenRegistry {
+    /// Registry over `set`; persistent tokens go to `sink` (without one they are refused).
+    #[must_use]
+    pub fn new(set: TokenSet, sink: Option<Box<dyn TokenSink>>) -> Self {
+        Self {
+            set: std::sync::RwLock::new(set),
+            sessions: Mutex::new(std::collections::VecDeque::new()),
+            sink,
+        }
+    }
+
+    /// Number of session tokens currently valid.
+    #[must_use]
+    pub fn session_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+impl TokenVerifier for TokenRegistry {
+    fn verify(&self, token: &str, kind: ClientKind) -> Option<RoleGrant> {
+        let set = self
+            .set
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(g) = set.verify(token, kind) {
+            return Some(g);
+        }
+        let now = unix_now_s();
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hit: Option<&TokenRecord> = None;
+        for r in sessions.iter() {
+            if r.matches(token, now) && hit.is_none() {
+                hit = Some(r);
+            }
+        }
+        let r = hit?;
+        let perms = set.permissions_of(&r.role)?;
+        Some(RoleGrant::new(r.role.clone(), kind, perms))
+    }
+
+    fn issue(&self, request: &IssueRequest) -> Result<String, IssueError> {
+        if self
+            .set
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permissions_of(&request.role)
+            .is_none()
+        {
+            return Err(IssueError::UnknownRole(request.role.to_string()));
+        }
+        let token = generate_token().map_err(|_| IssueError::Random)?;
+        let mut record = TokenRecord::new(request.name.clone(), request.role.clone(), &token)
+            .map_err(|_| IssueError::Random)?;
+        match request.lifetime {
+            TokenLifetime::Session => {
+                let mut sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if sessions.len() >= MAX_SESSION_TOKENS {
+                    sessions.pop_front();
+                }
+                sessions.push_back(record);
+            }
+            TokenLifetime::Persistent { expires_s } => {
+                record.expires_s = expires_s;
+                let sink = self.sink.as_ref().ok_or(IssueError::Unsupported)?;
+                let stored = sink.persist(record).map_err(IssueError::Store)?;
+                self.set
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .add(stored);
+            }
+        }
+        Ok(token)
+    }
 }
 
 /// Generate a fresh token: 32 random bytes, base64url without padding (01 §2.3, §15.3).
@@ -566,6 +738,17 @@ fn split_host_port(host: &str) -> &str {
     }
 }
 
+/// `true` if the `Host` header value (`name[:port]`) names this machine's loopback
+/// interface (`localhost`, `127.0.0.0/8`, `::1`).
+#[must_use]
+pub fn host_is_loopback(host: &str) -> bool {
+    let name = split_host_port(host.trim());
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
 fn origin_matches(pattern: &str, origin: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix(":*") {
         if origin == prefix {
@@ -593,6 +776,31 @@ impl OriginPolicy {
             .copied()
             .chain(self.origins.iter().map(String::as_str))
             .any(|p| origin_matches(p, origin))
+    }
+
+    /// `true` if `origin` is the page origin of a request to `host` (`http://<Host>`): a page
+    /// the engine served itself (the Studio web build, 07 §2.3). Only meaningful after
+    /// [`OriginPolicy::host_allowed`] accepted `host`, which rules out DNS rebinding.
+    #[must_use]
+    pub fn same_origin(origin: &str, host: &str) -> bool {
+        let origin = origin.trim_end_matches('/');
+        origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .is_some_and(|rest| rest.eq_ignore_ascii_case(host.trim()))
+    }
+
+    /// `Host` and `Origin` checks of one request: the host must be allowed, and a browser
+    /// origin must be on the allowlist or be the engine's own origin.
+    #[must_use]
+    pub fn request_allowed(&self, host: Option<&str>, origin: Option<&str>) -> bool {
+        if !self.host_allowed(host) {
+            return false;
+        }
+        match (origin, host) {
+            (Some(o), Some(h)) if Self::same_origin(o, h) => true,
+            _ => self.origin_allowed(origin),
+        }
     }
 
     /// `true` if the `Host` header names loopback, the bind address or a configured host

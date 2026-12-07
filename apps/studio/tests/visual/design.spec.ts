@@ -133,6 +133,9 @@ test.describe('design system goldens', () => {
     await page.keyboard.press('Home');
     for (let i = 0; i < 6; i += 1) await page.keyboard.press('PageUp');
     await expect.poll(intensity).not.toBe('1.000');
+    // The key presses land over the next frames (slow under load): wait for the input to settle.
+    // A writer that keeps running while frozen never yields a quiet window, so this hides nothing.
+    await expect.poll(() => mutationsDuring(demo, 200)).toBe(0);
     const level = await intensity();
 
     // Engine frozen: no glow writes at all.

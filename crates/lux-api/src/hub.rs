@@ -236,6 +236,7 @@ struct Cache {
     diag: Option<String>,
     history: Option<String>,
     live_state: Option<LiveStateMsg>,
+    devices: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -473,6 +474,7 @@ impl Hub {
             Topic::EngineStatus => c.status.as_ref().map(|s| note(topic, s.as_ref())),
             Topic::Health => c.status.as_ref().map(|s| note(topic, &self.health(s))),
             Topic::LiveState => c.live_state.as_ref().map(|s| note(topic, s)),
+            Topic::Devices => c.devices.clone(),
             Topic::CtlSlots | Topic::StageLayout | Topic::TelemetryLayout => {
                 c.show.as_ref().and_then(|s| show_text(topic, s))
             }
@@ -667,6 +669,11 @@ impl Hub {
                 lock(&self.state).cache.status = Some(s);
                 self.broadcast(Topic::EngineStatus, &text);
                 self.broadcast(Topic::Health, &health);
+            }
+            Outbound::Devices(msg) => {
+                let text = note(Topic::Devices, msg.as_ref());
+                lock(&self.state).cache.devices = Some(text.clone());
+                self.broadcast(Topic::Devices, &text);
             }
             Outbound::Saved(report) => {
                 let v = serde_json::to_value(&report).unwrap_or_default();

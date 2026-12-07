@@ -54,7 +54,8 @@ describe('StudioShell', () => {
     });
     const begins = h.m1a.engine.allReceived('gesture.begin');
     expect(begins.at(-1)?.params).toMatchObject({ paths: ['/tracks/t2/mixer/opacity'] });
-    expect(h.m1a.undoLabels()).toContain('Adjust mixer');
+    // The whole gesture is ONE undo entry, labelled like the engine's batch label.
+    expect(h.m1a.undoLabels()).toEqual(['Set opacity']);
     await waitFor(() => {
       expect(Number(screen.getByRole('slider', { name: 'Beams opacity' }).getAttribute('aria-valuenow'))).toBeLessThan(
         1,
@@ -120,9 +121,41 @@ describe('StudioShell', () => {
     expect(h.services.store.getState().conn.state.kind).toBe('live');
   });
 
+  it('offers Undo in the History panel only while connected', async () => {
+    const h = renderShell({ path: '/perform' });
+    await h.connect();
+    fireEvent.click(await screen.findByRole('button', { name: 'Mute Wash' }));
+    await waitFor(() => {
+      expect(h.services.store.getState().history.canUndo).toBe(true);
+    });
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const input = await screen.findByRole('combobox');
+    fireEvent.change(input, { target: { value: 'Show History panel' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    const undo = await screen.findByRole('button', { name: 'Undo' });
+    await waitFor(() => {
+      expect(undo).not.toHaveAttribute('aria-disabled');
+    });
+    act(() => {
+      h.m1a.engine.refuseConnections = true;
+      h.m1a.engine.dropAll();
+    });
+    await screen.findByText(/Reconnecting to the engine/);
+    // The engine keeps the history; nothing can be undone until it is reachable again.
+    expect(screen.getByRole('button', { name: 'Undo' })).toHaveAttribute('aria-disabled', 'true');
+  });
+
   it('lists controllers with health chips in Output mode', async () => {
     const h = renderShell({ path: '/output' });
     await h.connect();
+    act(() => {
+      h.m1a.engine.setDevices({
+        devices: [
+          { device: 'c1', state: 'Online', reasons: [], fps: 44, rtt_ms: 2 },
+          { device: 'c2', state: 'Disabled', reasons: [] },
+        ],
+      });
+    });
     const table = await screen.findByRole('table', { name: 'Controllers' });
     const [first, second, ...rest] = within(table).getAllByRole('row').slice(1);
     if (first === undefined || second === undefined) throw new Error('expected two controller rows');
@@ -148,7 +181,7 @@ describe('StudioShell', () => {
     expect(splitter).toHaveAttribute('aria-valuenow', '264');
     await waitFor(() => {
       const saved = h.services.prefs.get(
-        'layout:demo.luxproj',
+        'layout:/shows/Demo Show',
         (v) => v as { modes: { stage: { left: { size: number } } } },
         null,
       );

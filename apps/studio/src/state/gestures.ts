@@ -20,7 +20,7 @@
  *   change) and settles against the readback after reconnect.
  */
 
-import { type ClientId, type GestureId, isRecord, type ParamPath } from '@/net';
+import { type ClientId, type GestureId, type GestureBeginResult, isGestureBeginResult, type ParamPath } from '@/net';
 
 import { type FrameScheduler } from './frameScheduler';
 import { type LiveBus } from './liveBus';
@@ -136,7 +136,7 @@ interface Active {
   readonly start: number[];
   readonly last: number[];
   readonly mode: SessionMode;
-  owned: boolean[];
+  owned: readonly boolean[];
   /** Paths no longer sent (preempted). */
   readonly stopped: Set<ParamPath>;
   implicitTimer: ReturnType<typeof setTimeout> | null;
@@ -282,10 +282,15 @@ export class GestureController {
     }, IMPLICIT_IDLE_MS);
   }
 
-  /** `gesture.preempted {gesture, path, by}` notification. */
+  /**
+   * `gesture.preempted {gesture, path, by}` notification. The M1 engine does
+   * not track the preempted gesture's id and sends `gesture: 0`
+   * (`lux-engine` `service/control.rs`); our ids start at 1, so 0 matches the
+   * gesture driving `path`.
+   */
   onPreempted(gesture: GestureId, path: ParamPath, by: ClientId): void {
     for (const g of this.active.values()) {
-      if (g.id !== gesture || !g.paths.includes(path)) continue;
+      if ((gesture !== 0 && g.id !== gesture) || !g.paths.includes(path)) continue;
       this.preemptPath(g, path, by);
     }
   }
@@ -304,17 +309,13 @@ export class GestureController {
     }
   }
 
-  private onBeginReply(g: Active, res: unknown): void {
-    if (!isRecord(res) || !Array.isArray(res['owned'])) return;
-    const owned = res['owned'].map((o) => o === true);
-    g.owned = owned;
-    const preempted = Array.isArray(res['preempted']) ? res['preempted'] : [];
-    owned.forEach((o, i) => {
+  private onBeginReply(g: Active, reply: unknown): void {
+    if (!isGestureBeginResult(reply)) return;
+    const res: GestureBeginResult = reply;
+    g.owned = res.owned;
+    res.owned.forEach((o, i) => {
       const p = g.paths[i];
-      if (!o && p !== undefined) {
-        const by = typeof preempted[0] === 'number' ? preempted[0] : -1;
-        this.preemptPath(g, p, by);
-      }
+      if (!o && p !== undefined) this.preemptPath(g, p, res.preempted[0] ?? -1);
     });
     if (this.active.get(g.key) === g) this.publish(g);
   }

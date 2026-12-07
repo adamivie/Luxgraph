@@ -12,6 +12,11 @@ import { defineConfig, devices } from '@playwright/test';
  * (`pnpm e2e:docker` / `pnpm e2e:docker:update`; the CI `studio-e2e` job runs
  * in the same image). Update them only together with a token/recipe change.
  *
+ * Projects: `e2e` and `visual` (`pnpm e2e`) run against `vite preview` and a
+ * mock engine; `real` (`pnpm e2e:real`) runs against the real engine binary
+ * (`cargo build -p lux-engine -p lux-recv` first, or `LUX_ENGINE_BIN` /
+ * `LUX_RECV_BIN`), which serves the same `dist/` build.
+ *
  * Browser: the Chromium build that matches the pinned `@playwright/test`
  * (`pnpm exec playwright install chromium` in CI). Set `PW_CHROMIUM_PATH` to
  * use a preinstalled binary instead.
@@ -54,8 +59,14 @@ export default defineConfig({
     trace: 'retain-on-failure',
   },
   projects: [
+    // Mock engine only.
     { name: 'e2e', testDir: './tests/e2e', use: chromium },
     { name: 'visual', testDir: './tests/visual', use: chromium },
+    // The real app (`pnpm e2e:real`): each test starts the real `lux-engine studio` serving this
+    // build on its own origin (tests/real/fixtures/engine.ts). Functional, not pixel-golden.
+    // One test at a time: the engines bind the Art-Net source port and lux-recv binds the
+    // protocol ports, and debug engines run real-time threads.
+    { name: 'real', testDir: './tests/real', use: chromium, workers: 1, timeout: 90_000 },
   ],
   webServer: {
     command: 'pnpm build && pnpm preview --host 127.0.0.1',

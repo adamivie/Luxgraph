@@ -63,6 +63,8 @@ pub struct FakeEngine {
     pub live: Arc<Mutex<Vec<LiveOp>>>,
     /// Requests received (debug names).
     pub seen: Arc<Mutex<Vec<String>>>,
+    /// How long Control takes to answer `sys.shutdown` (ms), to race replies against a stop.
+    pub shutdown_reply_delay_ms: Arc<AtomicU64>,
 }
 
 impl EngineHandle for FakeEngine {
@@ -111,6 +113,7 @@ pub fn fake_engine() -> Arc<FakeEngine> {
     let rev = Arc::new(AtomicU64::new(0));
     let live = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let shutdown_delay = Arc::new(AtomicU64::new(0));
     let engine = Arc::new(FakeEngine {
         control: c5_tx,
         readback: Mutex::new(None),
@@ -121,6 +124,7 @@ pub fn fake_engine() -> Arc<FakeEngine> {
         blackout_on: AtomicBool::new(false),
         live: live.clone(),
         seen: seen.clone(),
+        shutdown_reply_delay_ms: shutdown_delay.clone(),
     });
     std::thread::spawn(move || {
         let mut p = CommandProcessor::new(demo_doc(), ProcessorConfig::default(), IdGen::new());
@@ -226,6 +230,12 @@ pub fn fake_engine() -> Arc<FakeEngine> {
                         "name": name,
                         "size": size,
                     })))
+                }
+                RequestBody::Shutdown => {
+                    std::thread::sleep(Duration::from_millis(
+                        shutdown_delay.load(Ordering::Acquire),
+                    ));
+                    Ok(ControlResponse::Empty)
                 }
                 _ => Ok(ControlResponse::Empty),
             };

@@ -6,7 +6,7 @@
 # and checked inside this one image.
 #
 # Usage (from anywhere):
-#   apps/studio/scripts/playwright-docker.sh                 # e2e + visual
+#   apps/studio/scripts/playwright-docker.sh                 # e2e + visual (not real)
 #   apps/studio/scripts/playwright-docker.sh --project=visual --update-snapshots
 # Extra arguments are passed to `playwright test`.
 #
@@ -17,6 +17,12 @@ set -euo pipefail
 
 STUDIO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_DIR="$(cd "${STUDIO_DIR}/../.." && pwd)"
+
+# Default: the suites that run against `vite preview` (the `real` project needs the engine
+# binary built for the host and runs outside this image, `pnpm e2e:real`).
+if [[ $# -eq 0 ]]; then
+  set -- --project=e2e --project=visual
+fi
 
 PW_VERSION="$(node -p "require('${STUDIO_DIR}/package.json').devDependencies['@playwright/test']")"
 if [[ ! "${PW_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

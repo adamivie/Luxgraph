@@ -597,3 +597,44 @@ async fn rest_routes() {
     assert!(b.starts_with("LXPG"));
     srv.stop();
 }
+
+/// A graceful stop must not drop answers already on their way: `sys.shutdown` is answered by
+/// Control while the API is being stopped (the engine stops the API right after), and the
+/// client must still receive that answer before the close frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_delivers_replies_in_flight_before_closing() {
+    let (srv, engine) = server(ServerConfig::default());
+    engine.shutdown_reply_delay_ms.store(300, Ordering::Release);
+    let mut c = connect(srv.local_addr(), None).await.unwrap();
+    c.hello(None).await;
+    c.send_text(
+        json!({"jsonrpc": "2.0", "id": 77, "method": "sys.shutdown", "params": {}}).to_string(),
+    )
+    .await;
+    // Wait until Control has the request (it is now sleeping before it answers), then stop.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !engine.seen.lock().unwrap().iter().any(|n| n == "Shutdown") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "request never reached Control"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let stopping = tokio::task::spawn_blocking(move || srv.stop());
+    let mut answer = None;
+    while let Some(m) = c.next().await {
+        match m {
+            Message::Text(t) => {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                if v["id"] == 77 {
+                    answer = Some(v);
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    stopping.await.unwrap();
+    let answer = answer.expect("the sys.shutdown answer arrives before the close frame");
+    assert!(answer.get("error").is_none(), "{answer}");
+}

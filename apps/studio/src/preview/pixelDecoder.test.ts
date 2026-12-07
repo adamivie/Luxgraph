@@ -103,6 +103,29 @@ describe('PixelStreamDecoder keyframe discipline', () => {
     expect(dec.awaitingKeyframe).toBe(false);
   });
 
+  it('never applies a delta across an epoch change: waits for the new epoch keyframe', () => {
+    const enc = mk();
+    const needed: number[] = [];
+    const dec = new PixelStreamDecoder({ onKeyframeNeeded: (id) => needed.push(id), now: () => 0 });
+    const r = new Reassembler();
+    expect(feed(dec, r, enc.encode(gradientFrame(SUB.count, 3, 0), 0n))?.status).toBe('ok');
+    expect(feed(dec, r, enc.encode(gradientFrame(SUB.count, 3, 1), 0n))?.status).toBe('ok');
+    // Recompile: a delta stamped with the new epoch but no keyframe (the engine must not send one).
+    enc.epochLo = 2;
+    expect(feed(dec, r, enc.encode(gradientFrame(SUB.count, 3, 2), 0n))?.status).toBe('waiting_keyframe');
+    expect(needed).toEqual([7]);
+    // The keyframe the engine sends on the epoch change restarts the chain.
+    enc.requestKeyframe();
+    const key = gradientFrame(SUB.count, 3, 3);
+    const k = feed(dec, r, enc.encode(key, 0n));
+    expect(k).toMatchObject({ status: 'ok', keyframe: true, epochLo: 2 });
+    expect(k?.pixels).toEqual(key);
+    const next = gradientFrame(SUB.count, 3, 4);
+    const d = feed(dec, r, enc.encode(next, 0n));
+    expect(d).toMatchObject({ status: 'ok', keyframe: false, epochLo: 2 });
+    expect(d?.pixels).toEqual(next);
+  });
+
   it('handles seq wrap at 2³² without a gap', () => {
     const enc = new PixelStreamEncoder({
       streamId: 1,

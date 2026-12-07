@@ -12,6 +12,11 @@ import { useSliderInput } from './useSliderInput';
 export interface KnobProps {
   /** Visible name; also the slider's accessible name. */
   readonly label: string;
+  /**
+   * Shorter visible text when the context already names the owner (a mixer strip shows
+   * "Intensity" under its track name); `label` stays the accessible name. Default `label`.
+   */
+  readonly caption?: string;
   readonly value: number;
   readonly min?: number;
   readonly max?: number;
@@ -53,6 +58,7 @@ const R = 39;
  */
 export function Knob({
   label,
+  caption,
   value,
   min = 0,
   max = 1,
@@ -147,9 +153,20 @@ export function Knob({
         </span>
       ) : (
         <>
-          <span id={labelId} className={css.label}>
-            {label}
-          </span>
+          {caption === undefined || caption === label ? (
+            <span id={labelId} className={css.label}>
+              {label}
+            </span>
+          ) : (
+            <>
+              <span id={labelId} hidden>
+                {label}
+              </span>
+              <span className={css.label} aria-hidden="true" title={label}>
+                {caption}
+              </span>
+            </>
+          )}
           <span className={css.value} aria-hidden="true">
             {text}
           </span>

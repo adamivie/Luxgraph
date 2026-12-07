@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use lux_api::Role;
-use lux_api::auth::{TokenRecord, TokenSet, generate_token};
+use lux_api::auth::{TokenRecord, TokenSet, TokenSink, generate_token};
 use serde::{Deserialize, Serialize};
 
 use crate::watchdog::write_atomic;
@@ -245,11 +245,57 @@ impl TokenStore {
     }
 }
 
+impl TokenStore {
+    /// Adds `record` under a unique name (`"iPad"`, `"iPad (2)"`, …) and returns it as
+    /// stored.
+    pub fn add_unique(&mut self, mut record: TokenRecord) -> TokenRecord {
+        let base = record.name.trim().to_owned();
+        let base = if base.is_empty() {
+            "device".to_owned()
+        } else {
+            base
+        };
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.tokens.iter().any(|t| t.name == name) {
+            name = format!("{base} ({n})");
+            n += 1;
+        }
+        record.name = name;
+        self.tokens.push(record.clone());
+        record
+    }
+}
+
+/// Persists paired-device tokens (01 §15.3) to the token file: read, add, write atomically,
+/// so tokens created meanwhile by `lux-engine token create` are kept.
+#[derive(Debug)]
+pub struct TokenFileSink {
+    path: PathBuf,
+}
+
+impl TokenFileSink {
+    /// Sink writing `path`.
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl TokenSink for TokenFileSink {
+    fn persist(&self, record: TokenRecord) -> Result<TokenRecord, String> {
+        let mut store = TokenStore::load(&self.path).map_err(|e| e.to_string())?;
+        let stored = store.add_unique(record);
+        store.store(&self.path).map_err(|e| e.to_string())?;
+        Ok(stored)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use lux_api::auth::TokenVerifier;
+    use lux_api::auth::{IssueRequest, TokenLifetime, TokenRegistry, TokenVerifier};
     use lux_core::rt::ClientKind;
 
     use super::*;
@@ -322,5 +368,59 @@ mod tests {
             TokenStore::load(&path),
             Err(TokenError::Corrupt { .. })
         ));
+    }
+
+    #[test]
+    fn paired_tokens_are_persisted_with_unique_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.json");
+        let mut store = TokenStore::default();
+        store.create("iPad", "viewer", None).unwrap();
+        store.store(&path).unwrap();
+        let reg = TokenRegistry::new(
+            store.verifier("owner").unwrap(),
+            Some(Box::new(TokenFileSink::new(path.clone()))),
+        );
+        let req = |lifetime| IssueRequest {
+            name: "iPad".to_owned(),
+            role: "operator".into(),
+            lifetime,
+        };
+        let t = reg
+            .issue(&req(TokenLifetime::Persistent { expires_s: None }))
+            .unwrap();
+        let g = reg.verify(&t, ClientKind::StudioWeb).unwrap();
+        assert_eq!(g.role, "operator");
+        let back = TokenStore::load(&path).unwrap();
+        assert_eq!(back.tokens.len(), 2);
+        assert_eq!(back.tokens[1].name, "iPad (2)");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&t));
+
+        // Session tokens never reach the file and are bounded.
+        let s = reg.issue(&req(TokenLifetime::Session)).unwrap();
+        assert!(reg.verify(&s, ClientKind::StudioWeb).is_some());
+        assert_eq!(TokenStore::load(&path).unwrap().tokens.len(), 2);
+        for _ in 0..lux_api::auth::MAX_SESSION_TOKENS {
+            reg.issue(&req(TokenLifetime::Session)).unwrap();
+        }
+        assert_eq!(reg.session_count(), lux_api::auth::MAX_SESSION_TOKENS);
+        assert!(
+            reg.verify(&s, ClientKind::StudioWeb).is_none(),
+            "oldest evicted"
+        );
+        assert!(matches!(
+            reg.issue(&IssueRequest {
+                name: "x".into(),
+                role: "root".into(),
+                lifetime: TokenLifetime::Session
+            }),
+            Err(lux_api::auth::IssueError::UnknownRole(_))
+        ));
+        // Without a sink, persistent tokens are refused.
+        let bare = TokenRegistry::new(TokenSet::new(), None);
+        assert!(
+            bare.issue(&req(TokenLifetime::Persistent { expires_s: None }))
+                .is_err()
+        );
     }
 }

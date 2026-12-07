@@ -29,6 +29,7 @@ export function HistoryPanel() {
   const rev = useStore(store, (s) => s.doc.rev);
   const ctx = useActionCtx();
   const run = useRunAction();
+  // Newest first, as `history.list` returns it: the redo stack, then the applied entries (`UndoStack::list`).
   const [entries, setEntries] = useState<readonly HistoryEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -54,13 +55,12 @@ export function HistoryPanel() {
     void reported(toasts, `Jump to "${entry.label}"`, () => engine.historyJump(hostRequest(host), entry.id));
   };
 
-  const shown = [...entries].reverse();
   return (
     <div className={css.panel}>
       <div className={css.toolbar}>
         <Button
           size="compact"
-          disabled={!ctx.canUndo}
+          disabled={!ctx.connected || !ctx.canUndo}
           onClick={() => {
             run('edit.undo');
           }}
@@ -69,7 +69,7 @@ export function HistoryPanel() {
         </Button>
         <Button
           size="compact"
-          disabled={!ctx.canRedo}
+          disabled={!ctx.connected || !ctx.canRedo}
           onClick={() => {
             run('edit.redo');
           }}
@@ -84,11 +84,11 @@ export function HistoryPanel() {
           <p className={css.hint}>History is kept by the engine; connect to see it.</p>
         ) : error !== null ? (
           <p className={ui.fieldError}>{error}</p>
-        ) : shown.length === 0 ? (
+        ) : entries.length === 0 ? (
           <p className={css.hint}>Nothing to undo yet. Every edit from any client appears here.</p>
         ) : (
           <ul className={ui.list} aria-label="Undo history">
-            {shown.map((e) => (
+            {entries.map((e) => (
               <li key={e.id}>
                 <button
                   type="button"
@@ -101,7 +101,7 @@ export function HistoryPanel() {
                 >
                   <span className={ui.truncate}>{e.label}</span>
                   <span className={css.rowMeta}>
-                    {e.origin.user ?? e.origin.kind} {timeOf(e.atMs)}
+                    {e.origin.user ?? e.origin.kind} {timeOf(e.at_ms)}
                   </span>
                 </button>
               </li>

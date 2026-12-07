@@ -4,9 +4,13 @@ import { createHarness, flush } from '../../tests/mock-engine/harness';
 import { RpcFailure } from '../../tests/mock-engine/MockEngine';
 
 import { LuxRpcError } from './errors';
-import { memoryTokenStore } from './pairing';
+import { autoTokenStore, memoryTokenStore, takeLaunchCode } from './pairing';
+import { type Command } from './protocol';
 
-const setCmd = (path: string, value: unknown) => ({ commands: [{ kind: 'set', args: { path, value } }], label: 'Set' });
+const setCmd = (path: string, value: unknown): { commands: Command[]; label: string } => ({
+  commands: [{ kind: 'set', args: { path, value } }],
+  label: 'Set',
+});
 
 async function live(h: ReturnType<typeof createHarness>): Promise<void> {
   h.client.connect();
@@ -71,6 +75,136 @@ describe('EngineClient', () => {
     expect(calls[0]?.url).toBe('http://127.0.0.1:7700/api/v1/pair');
     expect(await tokens.load()).toBe('test-token');
     expect(h.client.state.kind).toBe('live');
+  });
+
+  describe('credentials without the user (07 §2.3)', () => {
+    const PAGE = 'http://127.0.0.1:7700';
+    interface Call {
+      readonly url: string;
+      readonly body: unknown;
+    }
+    /** A fake engine REST endpoint: `pair/local` grants `local` (or 403), `pair` grants `device`. */
+    const restEngine = (grant: { local: () => string | null; device?: string }) => {
+      const calls: Call[] = [];
+      const fetch = (url: string, init: RequestInit): Promise<Response> => {
+        calls.push({ url, body: typeof init.body === 'string' ? JSON.parse(init.body) : null });
+        if (url.endsWith('/api/v1/pair/local')) {
+          const token = grant.local();
+          return Promise.resolve(
+            token === null
+              ? new Response('{}', { status: 403 })
+              : new Response(JSON.stringify({ token, role: 'admin', session: true }), { status: 200 }),
+          );
+        }
+        return Promise.resolve(
+          grant.device === undefined
+            ? new Response('{}', { status: 401 })
+            : new Response(JSON.stringify({ token: grant.device, role: 'operator', session: false }), { status: 200 }),
+        );
+      };
+      return { calls, fetch };
+    };
+
+    it('gets a local session from the engine that served the page and connects with no code', async () => {
+      const stored = memoryTokenStore(null);
+      const rest = restEngine({ local: () => 'test-token' });
+      const tokens = autoTokenStore(stored, {
+        wsUrl: 'ws://127.0.0.1:7700/ws',
+        pageOrigin: PAGE,
+        deviceName: 'Chrome on Linux',
+        fetch: rest.fetch,
+      });
+      const h = createHarness({}, { tokens, authMode: 'pairing' });
+      h.client.connect();
+      await h.timers.advance(0);
+      expect(h.client.state.kind).toBe('live');
+      expect(rest.calls).toEqual([{ url: `${PAGE}/api/v1/pair/local`, body: { device_name: 'Chrome on Linux' } }]);
+      // A session token dies with the engine: it is never persisted.
+      expect(await stored.load()).toBeNull();
+    });
+
+    it('replaces a session token refused after an engine restart with a new local session', async () => {
+      let next = 'test-token';
+      const rest = restEngine({ local: () => next });
+      const tokens = autoTokenStore(memoryTokenStore(null), {
+        wsUrl: 'ws://127.0.0.1:7700/ws',
+        pageOrigin: PAGE,
+        deviceName: 'b',
+        fetch: rest.fetch,
+      });
+      const h = createHarness({}, { tokens, authMode: 'pairing' });
+      h.client.connect();
+      await h.timers.advance(0);
+      expect(h.client.state.kind).toBe('live');
+      // The engine restarts: old session tokens are void, the new engine grants another one.
+      h.engine.token = 'after-restart';
+      next = 'after-restart';
+      h.engine.dropAll();
+      await h.timers.advance(10_000);
+      expect(h.client.state.kind).toBe('live');
+      expect(rest.calls.filter((c) => c.url.endsWith('/pair/local'))).toHaveLength(2);
+    });
+
+    it('shows the pairing screen when the engine declines a local session', async () => {
+      const rest = restEngine({ local: () => null });
+      const tokens = autoTokenStore(memoryTokenStore(null), {
+        wsUrl: 'ws://127.0.0.1:7700/ws',
+        pageOrigin: PAGE,
+        deviceName: 'b',
+        fetch: rest.fetch,
+      });
+      const h = createHarness({}, { tokens, authMode: 'pairing' });
+      h.client.connect();
+      await h.timers.advance(0);
+      expect(h.client.state).toEqual({ kind: 'auth_required', method: 'pairing' });
+    });
+
+    it('asks only the engine that served the page for a local session', async () => {
+      const rest = restEngine({ local: () => 'test-token' });
+      const tokens = autoTokenStore(memoryTokenStore(null), {
+        wsUrl: 'ws://127.0.0.1:7700/ws',
+        pageOrigin: 'http://localhost:5173',
+        deviceName: 'b',
+        fetch: rest.fetch,
+      });
+      const h = createHarness({}, { tokens, authMode: 'pairing' });
+      h.client.connect();
+      await h.timers.advance(0);
+      expect(h.client.state.kind).toBe('auth_required');
+      expect(rest.calls).toEqual([]);
+    });
+
+    it('redeems a launch-link code once and keeps the device token', async () => {
+      const stored = memoryTokenStore(null);
+      const rest = restEngine({ local: () => null, device: 'test-token' });
+      const errors: string[] = [];
+      const tokens = autoTokenStore(stored, {
+        wsUrl: 'ws://127.0.0.1:7700/ws',
+        pageOrigin: PAGE,
+        deviceName: 'b',
+        launchCode: '123456',
+        fetch: rest.fetch,
+        onError: (m) => errors.push(m),
+      });
+      const h = createHarness({}, { tokens, authMode: 'pairing' });
+      h.client.connect();
+      await h.timers.advance(0);
+      expect(h.client.state.kind).toBe('live');
+      expect(rest.calls).toEqual([{ url: `${PAGE}/api/v1/pair`, body: { code: '123456', device_name: 'b' } }]);
+      expect(await stored.load()).toBe('test-token');
+      expect(errors).toEqual([]);
+      // Single use: a later acquire does not send the code again.
+      await tokens.clear();
+      expect(await tokens.acquire?.()).toBeNull();
+      expect(rest.calls.filter((c) => c.url.endsWith('/api/v1/pair'))).toHaveLength(1);
+    });
+  });
+
+  it('reads and strips a launch-link code from the URL fragment', () => {
+    expect(takeLaunchCode('#pair=123456')).toEqual({ code: '123456', rest: '' });
+    expect(takeLaunchCode('#a=1&pair=654321')).toEqual({ code: '654321', rest: '#a=1' });
+    expect(takeLaunchCode('#pair=12')).toEqual({ code: null, rest: '' });
+    expect(takeLaunchCode('')).toEqual({ code: null, rest: '' });
   });
 
   it('becomes incompatible on VersionMismatch and stays there', async () => {
@@ -175,9 +309,9 @@ describe('EngineClient', () => {
     await expect(h.client.request('doc.get', { path: '' })).rejects.toMatchObject({ kind: 'NotConnected' });
     expect(h.client.notify('live.set', { items: [] })).toBe(false);
     await live(h);
-    expect(h.client.notify('live.set', { items: [{ path: '/a', value: 1 }] })).toBe(true);
+    expect(h.client.notify('live.set', { items: [{ path: '/master/intensity', value: 0.5 }] })).toBe(true);
     await flush();
-    expect(h.engine.live.get('/a')).toBe(1);
+    expect(h.engine.live.get('/master/intensity')).toBe(0.5);
   });
 
   it('maps engine errors to LuxRpcError with the variant', async () => {

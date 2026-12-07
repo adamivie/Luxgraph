@@ -5,7 +5,7 @@
  */
 
 import { stableStringify } from './emitter';
-import { isRecord } from './protocol';
+import { isSubRef } from './protocol';
 
 export interface SubSpec {
   readonly topic: string;
@@ -93,8 +93,8 @@ export class SubscriptionManager {
     const sessionGen = this.generation;
     try {
       const res = await this.call('sub.add', { ...e.spec });
-      const sub = isRecord(res) ? res['sub'] : undefined;
-      const id = typeof sub === 'string' || typeof sub === 'number' ? sub : null;
+      // `SubRef {sub: u32}` (01 §10.4).
+      const id = isSubRef(res) ? res.sub : null;
       if (this.entries.get(key) !== e || e.refs === 0) {
         // Released while the add was in flight.
         if (id !== null) void this.call('sub.remove', { sub: id }).catch(() => undefined);

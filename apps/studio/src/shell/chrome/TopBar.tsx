@@ -89,16 +89,29 @@ function useArmedGlow(armed: boolean): GlowSource | null {
   );
 }
 
+/** Last segment of an engine-side path (`/shows/Demo Show` → `Demo Show`). */
+function baseName(path: string): string | null {
+  return (
+    path
+      .split(/[\\/]/)
+      .filter((p) => p !== '')
+      .at(-1) ?? null
+  );
+}
+
 function ProjectMenu() {
   const summary = useDocSummary();
   const status = useStore(useServices().store, (s) => s.status.engine);
   const navigate = useNavigate();
-  const name = status?.project ?? summary.projectName ?? 'No project';
+  // The document's project name (the engine-side location, `engine.status.project`, is the tooltip).
+  const location = status?.project ?? null;
+  const name = summary.projectName ?? (location === null ? null : baseName(location)) ?? 'No project';
   return (
     <MenuButton
       size="compact"
       className={css.projectButton}
       label="Project"
+      title={location ?? 'Not saved yet'}
       aria-label={`Project: ${name}${status?.dirty === true ? ' (unsaved changes)' : ''}`}
       items={[
         { label: 'New project…', actionId: 'file.new' },
@@ -214,7 +227,11 @@ function StatusChips() {
           current?.render_stalled === true ? 'Render stalled' : current?.compiling === true ? 'Compiling' : 'Render'
         }
         lit={renderState === 'ok'}
-        value={current === null ? '—' : `${String(Math.round(current.render_hz))} Hz`}
+        value={
+          current?.render_hz === undefined || current.render_hz === null
+            ? '—'
+            : `${String(Math.round(current.render_hz))} Hz`
+        }
       />
     </div>
   );

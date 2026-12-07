@@ -36,7 +36,8 @@ export const monoField = style([
   { fontFamily: vars.type.mono.family, fontFeatureSettings: vars.type.mono.features },
 ]);
 
-export const field = style({ display: 'grid', gap: '6px' });
+// One column as wide as the container: long values (engine paths) truncate instead of widening it.
+export const field = style({ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '6px' });
 
 export const fieldLabel = style({
   fontSize: vars.type.ui.size.sm,
@@ -85,6 +86,9 @@ export const spacer = style({ flex: 1 });
 
 export const truncate = style({ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
 
+/** A row's leading label: keeps its width while a long neighbour (a path) truncates first. */
+export const leading = style({ flexShrink: 0, maxWidth: '50%' });
+
 /** A selectable list row on glass (history entries, diagnostics, browser items). */
 export const listRow = style({
   display: 'flex',
@@ -116,7 +120,14 @@ export const listRow = style({
   },
 });
 
-export const list = style({ display: 'grid', gap: '2px', margin: 0, padding: 0, listStyle: 'none' });
+export const list = style({
+  display: 'grid',
+  gridTemplateColumns: 'minmax(0, 1fr)',
+  gap: '2px',
+  margin: 0,
+  padding: 0,
+  listStyle: 'none',
+});
 
 /** Empty state card: what this view is, what you can do now, what arrives next. */
 export const emptyState = style({

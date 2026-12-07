@@ -170,9 +170,13 @@ export const text = style({
   alignItems: 'center',
   gap: '2px',
   minWidth: 0,
+  maxWidth: '100%',
 });
 
 export const label = style({
+  maxWidth: '100%',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
   fontSize: vars.type.ui.size.xs,
   color: vars.color.text.secondary,
   whiteSpace: 'nowrap',

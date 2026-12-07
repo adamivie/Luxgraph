@@ -38,7 +38,7 @@ async function connect(page: Page, engine: MockEngineServer): Promise<void> {
 test('connects to the engine, switches modes and shows the live document', async ({ page, engine }) => {
   const errors = trackErrors(page);
   await connect(page, engine);
-  await expect(page.getByRole('button', { name: /^Project: demo\.luxproj/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Project: Demo Show/ })).toBeVisible();
 
   const modes = page.getByRole('tablist', { name: 'Workspace modes' });
   await modes.getByRole('tab', { name: 'Perform' }).click();

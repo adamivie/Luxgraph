@@ -309,37 +309,15 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Host name for lock records (best effort, no `unsafe`).
+/// This machine's host name (see [`lux_core::process::host_name`]).
 pub(crate) fn host_name() -> String {
-    #[cfg(target_os = "linux")]
-    if let Ok(s) = fs::read_to_string("/proc/sys/kernel/hostname") {
-        let s = s.trim();
-        if !s.is_empty() {
-            return s.to_owned();
-        }
-    }
-    for var in ["HOSTNAME", "COMPUTERNAME"] {
-        if let Ok(v) = std::env::var(var)
-            && !v.trim().is_empty()
-        {
-            return v.trim().to_owned();
-        }
-    }
-    "localhost".to_owned()
+    lux_core::process::host_name()
 }
 
-/// Whether process `pid` is alive on this host: `Some` where it can be determined (Linux via
-/// `/proc`), `None` otherwise.
+/// Whether process `pid` is alive on this host: `Some` where it can be determined, `None`
+/// otherwise (see [`lux_core::process::pid_alive`]).
 pub(crate) fn pid_alive(pid: u32) -> Option<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        Some(Path::new("/proc").join(pid.to_string()).exists())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        None
-    }
+    lux_core::process::pid_alive(pid)
 }
 
 #[cfg(test)]

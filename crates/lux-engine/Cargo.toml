@@ -15,6 +15,12 @@ path = "src/lib.rs"
 name = "lux-engine"
 path = "src/main.rs"
 
+[features]
+# Compile the built Studio web app (apps/studio/dist, or $LUX_STUDIO_DIST) into the binary so
+# `lux-engine studio` needs no files next to it. Build the Studio first:
+# `pnpm -C apps/studio build && cargo build --release -p lux-engine --features embed-studio`.
+embed-studio = []
+
 [dependencies]
 lux-core.workspace = true
 lux-ic.workspace = true

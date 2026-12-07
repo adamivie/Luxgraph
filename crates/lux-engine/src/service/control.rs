@@ -229,7 +229,7 @@ impl ControlService {
         preview: Option<Sender<PreviewCmd>>,
     ) -> Self {
         link.publish_rev(processor.doc().rev);
-        Self {
+        let mut service = Self {
             requests,
             outbound,
             link,
@@ -243,7 +243,12 @@ impl ControlService {
             last_status: None,
             stop: false,
             pending_projects: HashMap::new(),
-        }
+        };
+        // The hub replays the latest history state to every new subscriber; publish the boot
+        // state (empty, or the recovered journal's) so a client never keeps a stale one from
+        // an earlier engine across a restart.
+        service.send_history();
+        service
     }
 
     /// The processor (for the engine's own reads).
@@ -1017,6 +1022,23 @@ mod control_service_tests {
         r.link.control().try_send(q).unwrap();
         assert!(r.svc.poll(Duration::from_millis(100)));
         rx.try_recv().unwrap()
+    }
+
+    #[test]
+    fn a_new_service_publishes_its_history_state() {
+        let mut r = rig();
+        match r.out.try_recv() {
+            Ok(Outbound::HistoryChanged {
+                can_undo,
+                can_redo,
+                top_label,
+                ..
+            }) => {
+                assert!(!can_undo && !can_redo);
+                assert_eq!(top_label, None);
+            }
+            other => panic!("expected the boot history state, got {other:?}"),
+        }
     }
 
     #[test]

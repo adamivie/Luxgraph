@@ -101,6 +101,30 @@ describe('Fader', () => {
   });
 });
 
+describe('caption (short visible text, full accessible name)', () => {
+  it('Fader and Knob show the caption but keep the label as the slider name', () => {
+    render(
+      <>
+        <Fader label="Rainbow chase opacity" caption="Opacity" value={1} onChange={vi.fn()} />
+        <Knob label="Rainbow chase intensity" caption="Intensity" value={1} max={4} onChange={vi.fn()} />
+      </>,
+    );
+    expect(screen.getByRole('slider', { name: 'Rainbow chase opacity' })).toBeInTheDocument();
+    expect(screen.getByRole('slider', { name: 'Rainbow chase intensity' })).toBeInTheDocument();
+    const opacity = screen.getByText('Opacity');
+    expect(opacity).toHaveAttribute('aria-hidden', 'true');
+    expect(opacity).toHaveAttribute('title', 'Rainbow chase opacity');
+    expect(screen.getByText('Intensity')).toHaveAttribute('aria-hidden', 'true');
+  });
+
+  it('without a caption the label is the visible text', () => {
+    render(<Fader label="Master" value={1} onChange={vi.fn()} />);
+    const label = screen.getByText('Master');
+    expect(label).not.toHaveAttribute('aria-hidden');
+    expect(screen.getByRole('slider', { name: 'Master' })).toHaveAttribute('aria-labelledby', label.id);
+  });
+});
+
 function ControlledField({ onChange }: { readonly onChange?: (v: number) => void }) {
   const [v, setV] = useState(250);
   return (

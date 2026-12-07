@@ -100,7 +100,15 @@ pub(crate) async fn run(ctx: Arc<Ctx>, socket: WebSocket, peer: SocketAddr) {
     let writer = tokio::spawn(writer(ctx.clone(), sink, outbox.clone(), missed.clone()));
     let mut conn = conn;
     conn.after_hello(hello_id, hello);
-    reader(&ctx, &mut conn, &mut stream, &missed).await;
+    if reader(&ctx, &mut conn, &mut stream, &missed).await == ReaderEnd::ServerStopping {
+        // Stop reading, but let answers already on their way (e.g. `sys.shutdown`'s own) be
+        // queued first: the outbox sends everything queued before its close frame.
+        let _ = ctx
+            .replies
+            .wait_idle_async(crate::server::REPLY_DRAIN)
+            .await;
+        outbox.close(close::GOING_AWAY, "server shutdown");
+    }
     conn.teardown().await;
     outbox.close(close::NORMAL, "");
     let _ = writer.await;
@@ -195,15 +203,34 @@ fn authenticate(
         return Ok(RoleGrant::builtin(Role::Admin, kind));
     }
     let now = Instant::now();
+    // A valid token is honoured even while the address is locked out. The lockout (01 §15.3)
+    // protects the 6-digit pairing codes; tokens are 256-bit random secrets that it does not
+    // make any harder to guess, and refusing them would let any process sharing the address
+    // (every local process on loopback) lock the owner's Studio and CLI out of the engine.
+    if let Some(HelloAuth::Token { token }) = auth
+        && let Some(grant) = ctx.auth.verify(token, kind)
+    {
+        if ctx.limiter.check(peer.ip(), now).is_ok() {
+            ctx.limiter.success(peer.ip());
+        }
+        return Ok(grant);
+    }
     if let Err(wait) = ctx.limiter.check(peer.ip(), now) {
         return Err(LuxError::RateLimited {
             retry_after_ms: u32::try_from(wait.as_millis()).unwrap_or(u32::MAX),
         });
     }
     let grant = match auth {
-        Some(HelloAuth::Token { token }) => ctx.auth.verify(token, kind),
-        // Pairing codes are exchanged for tokens over REST (`POST /api/v1/pair`, M2).
-        Some(HelloAuth::Pairing { .. }) | None => None,
+        // Verified above: an unknown token is a failed attempt.
+        Some(HelloAuth::Token { .. }) | None => None,
+        // A pairing code in `hello` authenticates this session only (no token is issued;
+        // devices that reconnect pair over REST, `POST /api/v1/pair`).
+        Some(HelloAuth::Pairing { pairing_code }) => {
+            ctx.pairing.redeem(pairing_code, now).ok().and_then(|r| {
+                let perms = Role::from_name(&r.role)?.default_permissions();
+                Some(RoleGrant::new(r.role, kind, perms))
+            })
+        }
     };
     if let Some(g) = grant {
         ctx.limiter.success(peer.ip());
@@ -255,35 +282,41 @@ async fn writer(ctx: Arc<Ctx>, mut sink: WsSink, outbox: Arc<Outbox>, missed: Ar
     let _ = sink.close().await;
 }
 
+/// Why [`reader`] returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReaderEnd {
+    /// The client closed, the socket failed, or the outbox was closed.
+    Closed,
+    /// The server is stopping: the caller drains in-flight replies, then closes.
+    ServerStopping,
+}
+
 async fn reader(
     ctx: &Arc<Ctx>,
     conn: &mut Conn,
     stream: &mut SplitStream<WebSocket>,
     missed: &AtomicU32,
-) {
+) -> ReaderEnd {
     let mut stop = ctx.shutdown.clone();
     let mut flush = tokio::time::interval(Duration::from_millis(5));
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if conn.client.outbox.is_closed() {
-            break;
+            return ReaderEnd::Closed;
         }
         tokio::select! {
             m = stream.next() => {
-                let Some(Ok(m)) = m else { break };
+                let Some(Ok(m)) = m else { return ReaderEnd::Closed };
                 missed.store(0, Ordering::Relaxed);
                 match m {
                     Message::Text(t) => conn.on_text(t.as_str()),
                     Message::Binary(b) => conn.on_binary(&b).await,
-                    Message::Close(_) => break,
+                    Message::Close(_) => return ReaderEnd::Closed,
                     Message::Ping(_) | Message::Pong(_) => {}
                 }
             }
             _ = flush.tick(), if !conn.live_pending.is_empty() => conn.flush_live(),
-            () = crate::server::stopped(&mut stop) => {
-                conn.client.outbox.close(close::GOING_AWAY, "server shutdown");
-                break;
-            }
+            () = crate::server::stopped(&mut stop) => return ReaderEnd::ServerStopping,
         }
     }
 }
@@ -510,7 +543,9 @@ impl Conn {
                 }
                 let outbox = self.client.outbox.clone();
                 let metrics = self.ctx.metrics.clone();
+                let in_flight = self.ctx.replies.start();
                 tokio::spawn(async move {
+                    let _in_flight = in_flight; // released after the response is queued
                     let mut out = Vec::with_capacity(parts.len());
                     for (id, r) in parts {
                         let res = match r {
@@ -550,7 +585,9 @@ impl Conn {
                 };
                 let outbox = self.client.outbox.clone();
                 let metrics = self.ctx.metrics.clone();
+                let in_flight = self.ctx.replies.start();
                 tokio::spawn(async move {
+                    let _in_flight = in_flight; // released after the response is queued
                     let r = f.await;
                     drop(permit);
                     if r.is_err() {
@@ -681,6 +718,22 @@ impl Conn {
                 .and_then(|v| v.get("params").cloned())
                 .unwrap_or_else(|| json!({ "epoch": 0, "rev": 0, "diagnostics": [] })))),
             "sys.shutdown" => self.control_default(RequestBody::Shutdown, want),
+            "auth.pairing.start" => {
+                let p: crate::proto::PairingStartParams = parse(params)?;
+                let ttl = p.ttl_s.map_or(crate::pairing::DEFAULT_CODE_TTL, |s| {
+                    Duration::from_secs(u64::from(s))
+                });
+                let issued = self
+                    .ctx
+                    .pairing
+                    .start(p.role.name(), p.name.trim(), ttl, Instant::now())
+                    .map_err(|e| LuxError::internal(e.to_string()))?;
+                Reply::Now(Ok(to_json(&crate::proto::PairingStartResult {
+                    code: issued.code,
+                    role: issued.role.to_string(),
+                    expires_in_s: u32::try_from(issued.ttl.as_secs()).unwrap_or(u32::MAX),
+                })))
+            }
             "schema.get" => {
                 let p: SchemaParams = parse(params)?;
                 Reply::Now(Ok(crate::schema::json_schema(p.part)))
@@ -962,6 +1015,9 @@ impl Conn {
                 }))
             }
             "project.close" => self.control_untimed(RequestBody::Project(ProjectRequest::Close)),
+            "project.list_recent" => {
+                self.control_default(RequestBody::Project(ProjectRequest::ListRecent), want)
+            }
             "project.recover" => {
                 let p: ProjectRecoverParams = parse(params)?;
                 self.control_untimed(RequestBody::Project(ProjectRequest::Recover {

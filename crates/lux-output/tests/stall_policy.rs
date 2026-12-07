@@ -168,29 +168,29 @@ fn publish(bus: &mut FrameBusWriter, plan: &Arc<OutputPlan>, frame: u64, level: 
 
 fn receiver() -> UdpSocket {
     let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind receiver");
-    // Loopback delivery is synchronous: everything sent so far is already queued.
-    s.set_nonblocking(true).expect("nonblocking");
+    // Loopback delivery is not synchronous on every OS (macOS and Windows may still be
+    // queueing datagrams after `send` returned), so reads block — bounded by this timeout —
+    // until every datagram the scheduler reports as sent has arrived (see `Rig::drain`).
+    s.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
     s
 }
 
-/// Max data byte of every sACN data packet received so far.
-fn drain_max(sock: &UdpSocket) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 1500];
-    while let Ok(n) = sock.recv(&mut buf) {
-        if let Ok(Decoded::SacnData {
+/// Max data byte of an sACN data packet (`None` for other datagrams and terminations).
+fn data_max(datagram: &[u8]) -> Option<u8> {
+    match decode(Protocol::Sacn, datagram) {
+        Ok(Decoded::SacnData {
             data, terminated, ..
-        }) = decode(Protocol::Sacn, &buf[..n])
-            && !terminated
-        {
-            out.push(data.iter().copied().max().unwrap_or(0));
-        }
+        }) if !terminated => Some(data.iter().copied().max().unwrap_or(0)),
+        _ => None,
     }
-    out
 }
 
 struct Rig {
     rx: UdpSocket,
+    /// Datagrams received so far (compared with `counters.packets`).
+    received: u64,
+    counters: Arc<OutputCounters>,
     plan: Arc<OutputPlan>,
     bus: FrameBusWriter,
     overrides: Arc<OutputOverrides>,
@@ -207,17 +207,16 @@ fn rig(level: Option<f32>) -> Rig {
     ));
     publish(&mut bus, &plan, 1, level);
     let overrides = Arc::new(OutputOverrides::new(true));
-    let mut sched = OutputScheduler::new(
-        reader,
-        Arc::clone(&overrides),
-        Arc::new(OutputCounters::default()),
-    )
-    .with_spin_window(Duration::ZERO);
+    let counters = Arc::new(OutputCounters::default());
+    let mut sched = OutputScheduler::new(reader, Arc::clone(&overrides), Arc::clone(&counters))
+        .with_spin_window(Duration::ZERO);
     let pkg = OutputRtPackage::build(Arc::clone(&plan));
     assert!(pkg.diagnostics().is_empty(), "{:?}", pkg.diagnostics());
     sched.install(Box::new(pkg));
     Rig {
         rx,
+        received: 0,
+        counters,
         plan,
         bus,
         overrides,
@@ -227,13 +226,35 @@ fn rig(level: Option<f32>) -> Rig {
 }
 
 impl Rig {
+    /// Receives every datagram the scheduler has sent so far, returning the max data byte of
+    /// each sACN data packet among them. Waiting for the scheduler's own send count (instead
+    /// of reading whatever is queued) keeps packets of one phase from leaking into the next
+    /// on platforms with asynchronous loopback delivery.
+    fn drain(&mut self) -> Vec<u8> {
+        use std::sync::atomic::Ordering;
+        let sent = self.counters.packets.load(Ordering::Acquire);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 1500];
+        while self.received < sent {
+            let n = self.rx.recv(&mut buf).unwrap_or_else(|e| {
+                panic!(
+                    "datagram {} of {sent} did not arrive: {e}",
+                    self.received + 1
+                )
+            });
+            self.received += 1;
+            out.extend(data_max(&buf[..n]));
+        }
+        out
+    }
+
     /// Runs the scheduler until the virtual clock reaches `until`, returning the max data
     /// byte of every packet sent meanwhile.
     fn run_until(&mut self, until: MonoNs) -> Vec<u8> {
         let mut out = Vec::new();
         while self.clock.now() < until {
             assert!(self.sched.run_once(&self.clock));
-            out.extend(drain_max(&self.rx));
+            out.extend(self.drain());
         }
         out
     }

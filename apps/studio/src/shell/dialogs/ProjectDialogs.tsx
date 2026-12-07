@@ -5,12 +5,21 @@
  */
 
 import { useEffect, useId, useRef, useState } from 'react';
+import { useStore } from 'zustand';
 
 import { Button } from '@/design';
 
 import { displayChord } from '../commands/keys';
 import { useRegistryVersion } from '../commands/useActions';
 import { hostRequest } from '../engine/calls';
+import {
+  enginePathProblem,
+  newProject,
+  openProject,
+  type RecentEntry,
+  recentProjects,
+  saveProjectAs,
+} from '../engine/projects';
 import { engine, errorMessage, RECOVERY_CHOICES, type RecoveryChoice } from '../engine/requests';
 import { type DialogKind, useServices, useShellUi } from '../services';
 import * as panelCss from '../panels/panels.css';
@@ -56,6 +65,8 @@ function PathField({
 }) {
   const id = useId();
   const hintId = useId();
+  // Only complain once something was typed; an empty field just disables the action.
+  const problem = value.trim() === '' ? null : enginePathProblem(value);
   return (
     <div className={ui.field}>
       <label htmlFor={id} className={ui.fieldLabel}>
@@ -67,15 +78,39 @@ function PathField({
         value={value}
         spellCheck={false}
         aria-describedby={hintId}
+        aria-invalid={problem !== null}
         onChange={(e) => {
           onChange(e.target.value);
         }}
       />
-      <span id={hintId} className={ui.fieldHint}>
-        {hint}
+      <span id={hintId} className={problem === null ? ui.fieldHint : ui.fieldError}>
+        {problem ?? hint}
       </span>
     </div>
   );
+}
+
+/** The folder that holds the open project (for path suggestions), or null. */
+function useProjectFolder(): string | null {
+  const { store } = useServices();
+  const project = useStore(store, (s) => s.status.engine?.project ?? null);
+  if (project === null) return null;
+  const cut = Math.max(project.lastIndexOf('/'), project.lastIndexOf('\\'));
+  return cut > 0 ? project.slice(0, cut) : null;
+}
+
+function joinPath(folder: string | null, leaf: string): string {
+  if (folder === null) return '';
+  const sep = folder.includes('\\') && !folder.includes('/') ? '\\' : '/';
+  return `${folder}${sep}${leaf}`;
+}
+
+function slug(name: string): string {
+  const s = name
+    .trim()
+    .replace(/[^A-Za-z0-9 _.-]+/g, '')
+    .replace(/\s+/g, ' ');
+  return s === '' ? 'Untitled' : s;
 }
 
 function ErrorLine({ error }: { error: string | null }) {
@@ -87,17 +122,17 @@ function ErrorLine({ error }: { error: string | null }) {
 }
 
 function NewProjectDialog({ onClose }: { onClose: () => void }) {
-  const { host, toasts } = useServices();
+  const services = useServices();
+  const folder = useProjectFolder();
   const [name, setName] = useState('Untitled');
-  const [path, setPath] = useState('');
+  const [path, setPath] = useState(() => joinPath(folder, 'Untitled'));
+  const [pathEdited, setPathEdited] = useState(false);
   const nameId = useId();
   const p = usePending();
+  const ready = name.trim() !== '' && enginePathProblem(path) === null;
   const submit = async (): Promise<void> => {
-    if (name.trim() === '' || path.trim() === '') return;
-    if (await p.run('New project', () => engine.projectNew(hostRequest(host), path.trim(), name.trim()))) {
-      toasts.push({ severity: 'ok', message: `Created "${name.trim()}".`, key: 'project.new' });
-      onClose();
-    }
+    if (!ready) return;
+    if (await p.run('New project', () => newProject(services, path.trim(), name.trim()))) onClose();
   };
   return (
     <Dialog
@@ -108,7 +143,7 @@ function NewProjectDialog({ onClose }: { onClose: () => void }) {
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button disabled={p.busy || name.trim() === '' || path.trim() === ''} onClick={() => void submit()}>
+          <Button disabled={p.busy || !ready} onClick={() => void submit()}>
             Create
           </Button>
         </>
@@ -124,23 +159,32 @@ function NewProjectDialog({ onClose }: { onClose: () => void }) {
           value={name}
           onChange={(e) => {
             setName(e.target.value);
+            if (!pathEdited) setPath(joinPath(folder, slug(e.target.value)));
           }}
         />
       </div>
-      <PathField label="Folder on the engine" value={path} onChange={setPath} hint="e.g. ~/LuxGraph/My Show.luxproj" />
+      <PathField
+        label="Project folder on the engine"
+        value={path}
+        onChange={(v) => {
+          setPath(v);
+          setPathEdited(true);
+        }}
+        hint="A new folder, as a full path on the engine machine (e.g. /home/me/Shows/My Show)."
+      />
       <ErrorLine error={p.error} />
     </Dialog>
   );
 }
 
 function OpenProjectDialog({ onClose }: { onClose: () => void }) {
-  const { host, toasts } = useServices();
+  const services = useServices();
   const [path, setPath] = useState('');
-  const [recent, setRecent] = useState<readonly string[] | null>(null);
+  const [recent, setRecent] = useState<readonly RecentEntry[] | null>(null);
   const p = usePending();
   useEffect(() => {
     let cancelled = false;
-    engine.projectListRecent(hostRequest(host)).then(
+    recentProjects(services).then(
       (list) => {
         if (!cancelled) setRecent(list);
       },
@@ -151,12 +195,12 @@ function OpenProjectDialog({ onClose }: { onClose: () => void }) {
     return () => {
       cancelled = true;
     };
-  }, [host]);
+  }, [services]);
   const open = async (target: string): Promise<void> => {
-    if (target.trim() === '') return;
-    if (await p.run('Open project', () => engine.projectOpen(hostRequest(host), target.trim()))) {
-      toasts.push({ severity: 'ok', message: `Opened ${target.trim()}.`, key: 'project.open' });
-      onClose();
+    if (enginePathProblem(target) !== null) return;
+    // An open that offers recovery has replaced this dialog with the recover dialog: keep that one.
+    if (await p.run('Open project', () => openProject(services, target.trim()))) {
+      if (services.ui.getState().dialog === 'project.open') onClose();
     }
   };
   return (
@@ -168,13 +212,18 @@ function OpenProjectDialog({ onClose }: { onClose: () => void }) {
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button disabled={p.busy || path.trim() === ''} onClick={() => void open(path)}>
+          <Button disabled={p.busy || enginePathProblem(path) !== null} onClick={() => void open(path)}>
             Open
           </Button>
         </>
       }
     >
-      <PathField label="Project path on the engine" value={path} onChange={setPath} hint="A .luxproj folder." />
+      <PathField
+        label="Project path on the engine"
+        value={path}
+        onChange={setPath}
+        hint="A project folder (or .zip), as a full path on the engine machine."
+      />
       <div className={ui.field}>
         <span className={ui.sectionTitle}>Recent</span>
         {recent === null ? (
@@ -184,16 +233,18 @@ function OpenProjectDialog({ onClose }: { onClose: () => void }) {
         ) : (
           <ul className={ui.list} aria-label="Recent projects">
             {recent.map((r) => (
-              <li key={r}>
+              <li key={r.path}>
                 <button
                   type="button"
                   className={ui.listRow}
+                  aria-label={r.name === null ? r.path : `${r.name} (${r.path})`}
                   onClick={() => {
-                    setPath(r);
+                    setPath(r.path);
                   }}
-                  onDoubleClick={() => void open(r)}
+                  onDoubleClick={() => void open(r.path)}
                 >
-                  <span className={`${ui.mono} ${ui.truncate}`}>{r}</span>
+                  {r.name !== null && <span className={`${ui.truncate} ${ui.leading}`}>{r.name}</span>}
+                  <span className={`${ui.mono} ${ui.truncate}`}>{r.path}</span>
                 </button>
               </li>
             ))}
@@ -206,15 +257,17 @@ function OpenProjectDialog({ onClose }: { onClose: () => void }) {
 }
 
 function SaveAsDialog({ onClose }: { onClose: () => void }) {
-  const { host, toasts } = useServices();
-  const [path, setPath] = useState('');
+  const services = useServices();
+  const folder = useProjectFolder();
+  const name = useStore(services.store, (s) => {
+    const project = s.doc.view as { readonly project?: { readonly name?: unknown } } | null;
+    return typeof project?.project?.name === 'string' ? project.project.name : 'Untitled';
+  });
+  const [path, setPath] = useState(() => joinPath(folder, `${slug(name)} copy`));
   const p = usePending();
   const submit = async (): Promise<void> => {
-    if (path.trim() === '') return;
-    if (await p.run('Save as', () => engine.projectSaveAs(hostRequest(host), path.trim()))) {
-      toasts.push({ severity: 'ok', message: `Saved to ${path.trim()}.`, key: 'project.saved' });
-      onClose();
-    }
+    if (enginePathProblem(path) !== null) return;
+    if (await p.run('Save as', () => saveProjectAs(services, path.trim()))) onClose();
   };
   return (
     <Dialog
@@ -224,13 +277,18 @@ function SaveAsDialog({ onClose }: { onClose: () => void }) {
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button disabled={p.busy || path.trim() === ''} onClick={() => void submit()}>
+          <Button disabled={p.busy || enginePathProblem(path) !== null} onClick={() => void submit()}>
             Save
           </Button>
         </>
       }
     >
-      <PathField label="New project path on the engine" value={path} onChange={setPath} hint="A new .luxproj folder." />
+      <PathField
+        label="New project path on the engine"
+        value={path}
+        onChange={setPath}
+        hint="A new folder (or a path ending in .zip), as a full path on the engine machine."
+      />
       <ErrorLine error={p.error} />
     </Dialog>
   );
@@ -249,8 +307,17 @@ function RecoverDialog({ onClose }: { onClose: () => void }) {
   const p = usePending();
   const groupId = useId();
   const submit = async (): Promise<void> => {
-    if (await p.run('Recover', () => engine.projectRecover(hostRequest(host), choice))) {
-      toasts.push({ severity: 'ok', message: RECOVERY_LABELS[choice].label + ': done.', key: 'project.recover' });
+    let applied: number | undefined;
+    const ok = await p.run('Recover', async () => {
+      applied = (await engine.projectRecover(hostRequest(host), choice))?.applied;
+    });
+    if (ok) {
+      const detail = applied === undefined ? '' : ` (${String(applied)} change${applied === 1 ? '' : 's'} replayed)`;
+      toasts.push({
+        severity: 'ok',
+        message: `${RECOVERY_LABELS[choice].label}: done${detail}.`,
+        key: 'project.recover',
+      });
       onClose();
     }
   };

@@ -1324,6 +1324,210 @@ pub struct RpcErrorObject {
     pub data: Option<LuxErrorData>,
 }
 
+// ---------------------------------------------------------------------------------------------
+// Pairing (01 §15.3, 07 §2.3)
+
+/// `POST /api/v1/pair` body: exchange a pairing code for a device token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct PairRequest {
+    /// The 6-digit code.
+    pub code: String,
+    /// Name of the new device (`"iPad FOH"`), stored with its token.
+    #[serde(default)]
+    pub device_name: String,
+}
+
+impl std::fmt::Debug for PairRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairRequest")
+            .field("code", &"<redacted>")
+            .field("device_name", &self.device_name)
+            .finish()
+    }
+}
+
+/// `POST /api/v1/pair/local` body: a session token for a browser on the engine's machine.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct PairLocalRequest {
+    /// Name of the browser (`"Chrome on studio-pc"`), for the token list.
+    #[serde(default)]
+    pub device_name: String,
+}
+
+/// Result of `POST /api/v1/pair` and `POST /api/v1/pair/local`. The token is shown once.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct PairResult {
+    /// Bearer token for `session.hello` / REST.
+    pub token: String,
+    /// Role the token grants.
+    pub role: String,
+    /// `true` for a session token (valid until the engine stops; pair again after a
+    /// restart), `false` for a stored device token.
+    pub session: bool,
+}
+
+impl std::fmt::Debug for PairResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairResult")
+            .field("token", &"<redacted>")
+            .field("role", &self.role)
+            .field("session", &self.session)
+            .finish()
+    }
+}
+
+/// `auth.pairing.start` params (admin).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct PairingStartParams {
+    /// Role of the device token (default `operator`).
+    #[serde(default = "default_pairing_role")]
+    pub role: crate::auth::Role,
+    /// Display name for the device (default: the name sent with `POST /api/v1/pair`).
+    #[serde(default)]
+    pub name: String,
+    /// Code lifetime in seconds (default 120, 10 … 3600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_s: Option<u32>,
+}
+
+const fn default_pairing_role() -> crate::auth::Role {
+    crate::auth::Role::Operator
+}
+
+/// `auth.pairing.start` result.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct PairingStartResult {
+    /// The 6 digits to type on the new device.
+    pub code: String,
+    /// Role the redeemed token gets.
+    pub role: String,
+    /// Seconds until the code expires.
+    pub expires_in_s: u32,
+}
+
+impl std::fmt::Debug for PairingStartResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingStartResult")
+            .field("code", &"<redacted>")
+            .field("role", &self.role)
+            .field("expires_in_s", &self.expires_in_s)
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Devices (04 §12.2, topic `devices`)
+
+/// Health state of an output device (04 §12.2).
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub enum DeviceHealthState {
+    /// The controller is disabled.
+    Disabled,
+    /// Nothing known yet (outputs disarmed, nothing sent).
+    Unknown,
+    /// Confirmed by the device (replies).
+    Online,
+    /// Sending with problems (errors, drops, late frames).
+    Degraded,
+    /// Sends keep failing.
+    Offline,
+    /// Interface change or resume; re-warming.
+    Stale,
+    /// Sending without errors; the protocol gives no confirmation.
+    SendOnly,
+}
+
+/// Why a device is not healthy (04 §12.2 `HealthReason`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub enum DeviceHealthReason {
+    /// Sends fail; the text is the last OS error.
+    SendErrors(String),
+    /// The socket buffer was full (would-block drops) or frames went out late.
+    Overrun,
+}
+
+/// One device in the `devices` topic.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct DeviceHealthInfo {
+    /// Controller id.
+    pub device: String,
+    /// Controller name.
+    pub name: String,
+    /// Protocol (`artnet`, `sacn`, `ddp`).
+    pub protocol: String,
+    /// Destination `ip:port`.
+    pub dest: String,
+    /// State.
+    pub state: DeviceHealthState,
+    /// Reasons for `Degraded` / `Offline`.
+    pub reasons: Vec<DeviceHealthReason>,
+    /// Packets per second.
+    pub pps: f32,
+    /// Bytes per second.
+    pub bps: f32,
+    /// Device frames per second.
+    pub fps: f32,
+    /// Hard send errors per second.
+    pub errors_per_s: f32,
+    /// Would-block drops since start.
+    #[specta(type = Number)]
+    pub eagain_drops: u64,
+    /// Late frame sends since start.
+    #[specta(type = Number)]
+    pub late_frames: u64,
+    /// Packets sent since start.
+    #[specta(type = Number)]
+    pub packets: u64,
+    /// Round trip time, if the protocol replies (none in M1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f32>,
+    /// Milliseconds since the last successful send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Number>)]
+    pub last_send_ms_ago: Option<u64>,
+}
+
+/// `devices` topic payload: the health of every output device. Sent when a state changes
+/// and at most once a second while counters move; a new subscriber gets the latest one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct DevicesMsg {
+    /// Epoch of the output plan the devices belong to.
+    #[specta(type = Number)]
+    pub epoch: u64,
+    /// Outputs armed.
+    pub armed: bool,
+    /// Devices, in plan order.
+    pub devices: Vec<DeviceHealthInfo>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recent projects
+
+/// One entry of `project.list_recent`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct RecentProject {
+    /// Project path (directory or zip).
+    pub path: String,
+    /// Project name when it was last open.
+    pub name: String,
+    /// When it was last opened or saved (Unix ms).
+    #[specta(type = Number)]
+    pub opened_ms: u64,
+}
+
+/// `project.list_recent` result, newest first.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct ProjectListRecentResult {
+    /// Entries.
+    pub items: Vec<RecentProject>,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

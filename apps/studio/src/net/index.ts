@@ -43,13 +43,19 @@ export {
   type StreamFrameMsg,
 } from './messages';
 export {
+  type AutoTokenOptions,
+  autoTokenStore,
   type FetchLike,
   httpOriginForWs,
   indexedDbTokenStore,
+  isPairResult,
   memoryTokenStore,
   pairDevice,
   PAIRING_CODE_RE,
   PairingError,
+  type PairResult,
+  requestLocalSession,
+  takeLaunchCode,
   type TokenStore,
 } from './pairing';
 export { createInProcessPort, type NetWorkerPort, portFromWorker, spawnNetWorker, type WorkerLike } from './port';

@@ -49,7 +49,7 @@ export interface ControllerView {
   readonly enabled: boolean;
   /** `10.0.0.5:6454`, `Virtual`, … */
   readonly endpoint: string;
-  /** Protocol variant name (`ArtNet`, `Sacn`, `Ddp`, …) or `—`. */
+  /** Protocol display name (`Art-Net`, `sACN`, `DDP`; an unknown variant's tag) or `—`. */
   readonly protocol: string;
   readonly ports: number;
 }
@@ -141,12 +141,19 @@ function endpointOf(transport: unknown): string {
   return kind;
 }
 
+/** Display names of `ProtocolSettings` variants (01/04: Art-Net, sACN E1.31, DDP). */
+const PROTOCOL_LABELS: Readonly<Record<string, string>> = { ArtNet: 'Art-Net', Sacn: 'sACN', Ddp: 'DDP' };
+
+/**
+ * `output.protocol` is `ProtocolSettings`, internally tagged by `type` with the
+ * variant's settings alongside (`{ "type": "Sacn", "cid": …, … }`, lux-model
+ * `doc/output.rs`). Unknown variants show their tag as is.
+ */
 function protocolOf(output: unknown): string {
   if (!isRecord(output)) return '—';
   const p = output['protocol'];
-  if (typeof p === 'string') return p;
-  if (isRecord(p)) return Object.keys(p)[0] ?? '—';
-  return '—';
+  if (!isRecord(p) || typeof p['type'] !== 'string' || p['type'] === '') return '—';
+  return PROTOCOL_LABELS[p['type']] ?? p['type'];
 }
 
 /** The `stage` section of a document view. */

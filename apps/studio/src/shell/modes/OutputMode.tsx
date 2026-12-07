@@ -104,13 +104,18 @@ export function OutputMode() {
       </EmptyState>
     );
   }
-  const online = controllers.filter((c) => c.enabled && health.get(c.id)?.state === 'Online').length;
+  // Healthy = confirmed by the device (Online) or sending without errors (SendOnly: M1 protocols
+  // have no reply channel, so a working device never reports Online).
+  const sending = controllers.filter((c) => {
+    const state = health.get(c.id)?.state;
+    return c.enabled && (state === 'Online' || state === 'SendOnly');
+  }).length;
   return (
     <div className={css.modeRoot}>
       <header className={css.modeHeader}>
         <h2 className={css.modeTitle}>Controllers</h2>
         <span className={css.modeSubtitle}>
-          {String(controllers.length)} configured · {String(online)} online
+          {String(controllers.length)} configured · {String(sending)} sending
         </span>
       </header>
       {controllers.length === 0 ? (

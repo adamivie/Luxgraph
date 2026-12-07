@@ -89,6 +89,11 @@ pub struct ServerConfig {
     pub max_upload: u64,
     /// Engine version reported in `session.hello`.
     pub version: String,
+    /// The Studio web build served at `/` (07 §2.3); `None` serves the API only.
+    #[serde(skip)]
+    pub studio: Option<crate::studio::StudioSource>,
+    /// Who gets a local browser session without a pairing code (`POST /api/v1/pair/local`).
+    pub local_pairing: crate::pairing::LocalPairing,
 }
 
 impl Default for ServerConfig {
@@ -119,6 +124,8 @@ impl Default for ServerConfig {
             upload_dir: None,
             max_upload: 4 << 30,
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            studio: None,
+            local_pairing: crate::pairing::LocalPairing::default(),
         }
     }
 }
@@ -191,6 +198,85 @@ pub(crate) struct Ctx {
     pub started: Instant,
     pub shutdown: watch::Receiver<bool>,
     pub idempotency: crate::rest::IdempotencyCache,
+    pub pairing: crate::pairing::PairingCodes,
+    /// The bound address (port 0 resolved).
+    pub local_addr: SocketAddr,
+    /// Replies in flight from a dispatched request to its client's outbox; a graceful stop
+    /// waits for them before closing sessions.
+    pub replies: Arc<InFlight>,
+}
+
+/// Counts replies in flight (a request handed to Control whose answer has not reached its
+/// client's outbox yet), so a graceful stop can let them land before closing sessions.
+/// Otherwise an answer racing the stop — notably `sys.shutdown`'s own — could be dropped.
+#[derive(Debug, Default)]
+pub(crate) struct InFlight {
+    count: std::sync::Mutex<usize>,
+    /// Wakes blocking waiters (the stop thread).
+    idle: std::sync::Condvar,
+    /// Wakes async waiters (sessions draining before they close).
+    idle_async: tokio::sync::Notify,
+}
+
+/// One in-flight reply; dropped after its response was queued.
+#[derive(Debug)]
+pub(crate) struct InFlightGuard(Arc<InFlight>);
+
+impl InFlight {
+    /// Registers one reply in flight.
+    pub(crate) fn start(self: &Arc<Self>) -> InFlightGuard {
+        *self.lock() += 1;
+        InFlightGuard(Arc::clone(self))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Blocks (a plain thread, never an async task) until no reply is in flight or `timeout`
+    /// passes. Returns `true` when idle.
+    pub(crate) fn wait_idle(&self, timeout: Duration) -> bool {
+        let (count, _) = self
+            .idle
+            .wait_timeout_while(self.lock(), timeout, |n| *n > 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count == 0
+    }
+
+    /// Async [`InFlight::wait_idle`] for session tasks.
+    pub(crate) async fn wait_idle_async(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.idle_async.notified();
+            tokio::pin!(notified);
+            // Register before checking, so a drop to zero in between is not missed.
+            notified.as_mut().enable();
+            if *self.lock() == 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return *self.lock() == 0;
+            }
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut n = self
+            .0
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.0.idle.notify_all();
+            // Async waiters register (`enable`) before checking the count, so this wakes them.
+            self.0.idle_async.notify_waiters();
+        }
+    }
 }
 
 impl std::fmt::Debug for Ctx {
@@ -272,6 +358,9 @@ impl ApiServer {
             started: Instant::now(),
             shutdown: shutdown_rx,
             idempotency: crate::rest::IdempotencyCache::default(),
+            pairing: crate::pairing::PairingCodes::new(),
+            local_addr,
+            replies: Arc::default(),
         });
         let app = router(ctx.clone());
         let serve_ctx = ctx.clone();
@@ -312,6 +401,28 @@ impl ApiServer {
         self.local_addr
     }
 
+    /// Creates a pairing code (01 §15.3) for `role`, e.g. for the launch link printed by
+    /// `lux-engine studio`. The code is redeemed with `POST /api/v1/pair`.
+    ///
+    /// # Errors
+    /// [`crate::pairing::PairingError::Random`].
+    pub fn start_pairing(
+        &self,
+        role: crate::Role,
+        name: &str,
+        ttl: Duration,
+    ) -> Result<crate::pairing::IssuedCode, crate::pairing::PairingError> {
+        self.ctx
+            .pairing
+            .start(role.name(), name, ttl, Instant::now())
+    }
+
+    /// The Studio source served at `/`, if any.
+    #[must_use]
+    pub fn studio(&self) -> Option<&crate::studio::StudioSource> {
+        self.ctx.config.studio.as_ref()
+    }
+
     /// Connected WebSocket clients.
     #[must_use]
     pub fn client_count(&self) -> usize {
@@ -325,26 +436,36 @@ impl ApiServer {
 
     fn shutdown_now(&mut self) {
         let _ = self.shutdown.send(true);
-        for c in self.ctx.hub.clients() {
-            c.outbox.close(1001, "server shutdown");
-        }
-        if let Some(rt) = self.runtime.take() {
-            // Dropping a runtime blocks, which tokio forbids on an async thread (a server
-            // stopped from inside another runtime): shut it down on a plain thread.
-            let joined = std::thread::Builder::new()
-                .name("lux-api-stop".to_owned())
-                .spawn(move || {
-                    // Give writers a moment to flush close frames.
+        let ctx = Arc::clone(&self.ctx);
+        let runtime = self.runtime.take();
+        // Waiting and dropping a runtime both block, which tokio forbids on an async thread (a
+        // server stopped from inside another runtime): do it on a plain thread.
+        let joined = std::thread::Builder::new()
+            .name("lux-api-stop".to_owned())
+            .spawn(move || {
+                // Let answers already on their way (e.g. `sys.shutdown`'s own) reach their
+                // outboxes: an outbox sends everything queued before its close frame.
+                if !ctx.replies.wait_idle(REPLY_DRAIN) {
+                    tracing::warn!("API stop: replies still in flight after the drain timeout");
+                }
+                for c in ctx.hub.clients() {
+                    c.outbox.close(1001, "server shutdown");
+                }
+                if let Some(rt) = runtime {
+                    // Give writers a moment to flush queued responses and close frames.
                     std::thread::sleep(Duration::from_millis(50));
                     rt.shutdown_timeout(Duration::from_secs(2));
-                })
-                .map(std::thread::JoinHandle::join);
-            if !matches!(joined, Ok(Ok(()))) {
-                tracing::warn!("API runtime shutdown did not complete cleanly");
-            }
+                }
+            })
+            .map(std::thread::JoinHandle::join);
+        if !matches!(joined, Ok(Ok(()))) {
+            tracing::warn!("API runtime shutdown did not complete cleanly");
         }
     }
 }
+
+/// How long a graceful stop waits for in-flight replies before closing sessions.
+pub(crate) const REPLY_DRAIN: Duration = Duration::from_secs(2);
 
 impl Drop for ApiServer {
     fn drop(&mut self) {
@@ -363,7 +484,25 @@ fn router(ctx: Arc<Ctx>) -> Router {
     Router::new()
         .route("/ws", get(ws_upgrade))
         .merge(crate::rest::routes())
+        .fallback(static_files)
         .with_state(ctx)
+}
+
+/// Everything no API route matched: the Studio web build (07 §2.3), behind the `Host`
+/// check (DNS rebinding); static files need no token (01 §11).
+async fn static_files(
+    State(ctx): State<Arc<Ctx>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    if !ctx.origins.host_allowed(header_str(&headers, header::HOST)) {
+        ctx.metrics
+            .rejected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return (StatusCode::FORBIDDEN, "host not allowed").into_response();
+    }
+    crate::studio::serve(ctx.config.studio.as_ref(), &method, uri.path(), &headers).await
 }
 
 fn header_str(h: &HeaderMap, name: header::HeaderName) -> Option<&str> {
@@ -372,16 +511,21 @@ fn header_str(h: &HeaderMap, name: header::HeaderName) -> Option<&str> {
 
 /// `Host` / `Origin` checks shared by `/ws` and REST.
 pub(crate) fn check_host_origin(ctx: &Ctx, headers: &HeaderMap) -> Result<(), Response> {
-    if !ctx.origins.host_allowed(header_str(headers, header::HOST)) {
+    let host = header_str(headers, header::HOST);
+    if !ctx.origins.host_allowed(host) {
         return Err((StatusCode::FORBIDDEN, "host not allowed").into_response());
     }
     if !ctx
         .origins
-        .origin_allowed(header_str(headers, header::ORIGIN))
+        .request_allowed(host, header_str(headers, header::ORIGIN))
     {
         return Err((StatusCode::FORBIDDEN, "origin not allowed").into_response());
     }
     Ok(())
+}
+
+pub(crate) fn header_value<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(name).and_then(|v| v.to_str().ok())
 }
 
 async fn ws_upgrade(

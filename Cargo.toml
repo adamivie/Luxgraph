@@ -129,7 +129,6 @@ blake3 = "1.8.9"
 
 # ---- testing ----
 proptest = "1.12.0"
-insta = { version = "1.49.0", features = ["json"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

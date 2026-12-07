@@ -10,6 +10,7 @@
 
 import {
   type AuthMode,
+  autoTokenStore,
   type ClientInfo,
   EngineClient,
   indexedDbTokenStore,
@@ -30,6 +31,16 @@ export interface EngineConnectionOptions {
   readonly authMode?: AuthMode;
   /** Override the token store (desktop shell: in-memory token from `engine_endpoint`). */
   readonly tokens?: TokenStore;
+  /**
+   * Pairing mode without the user (07 §2.3): a local session from the engine that
+   * served the page, or a launch-link code (`#pair=…`). Ignored with `tokens`.
+   */
+  readonly autoAuth?: {
+    /** `location.origin`: local sessions are asked only from that engine. */
+    readonly pageOrigin: string | null;
+    readonly launchCode: string | null;
+    readonly deviceName: string;
+  };
   readonly client?: Partial<ClientInfo>;
   readonly store?: StudioStore;
   readonly raf?: RafLike;
@@ -51,11 +62,56 @@ export function defaultEngineUrl(loc: Pick<Location, 'protocol' | 'host'> = loca
   return `${loc.protocol === 'https:' ? 'wss:' : 'ws:'}//${loc.host}/ws`;
 }
 
+/** Browser name for the engine's token list (`Firefox on Linux`). */
+export function browserDeviceName(ua: string = navigator.userAgent): string {
+  const browser = ua.includes('Edg/')
+    ? 'Edge'
+    : ua.includes('Firefox/')
+      ? 'Firefox'
+      : ua.includes('Chrome/')
+        ? 'Chrome'
+        : ua.includes('Safari/')
+          ? 'Safari'
+          : 'Browser';
+  const os = ua.includes('Windows')
+    ? 'Windows'
+    : /Mac OS X|Macintosh/.test(ua)
+      ? 'macOS'
+      : ua.includes('Android')
+        ? 'Android'
+        : /iPhone|iPad/.test(ua)
+          ? 'iOS'
+          : ua.includes('Linux')
+            ? 'Linux'
+            : null;
+  return os === null ? browser : `${browser} on ${os}`;
+}
+
+function defaultTokens(
+  url: string,
+  authMode: AuthMode,
+  auto: EngineConnectionOptions['autoAuth'],
+  store: StudioStore,
+): TokenStore {
+  if (authMode !== 'pairing') return memoryTokenStore();
+  const stored = indexedDbTokenStore(new URL(url).host);
+  if (auto === undefined) return stored;
+  return autoTokenStore(stored, {
+    wsUrl: url,
+    pageOrigin: auto.pageOrigin,
+    launchCode: auto.launchCode,
+    deviceName: auto.deviceName,
+    onError: (message) => {
+      store.getState().setConnError(message);
+    },
+  });
+}
+
 export function createEngineConnection(opts: EngineConnectionOptions = {}): EngineConnection {
   const url = opts.url ?? defaultEngineUrl();
   const authMode = opts.authMode ?? 'pairing';
-  const tokens = opts.tokens ?? (authMode === 'pairing' ? indexedDbTokenStore(new URL(url).host) : memoryTokenStore());
   const store = opts.store ?? studioStore;
+  const tokens = opts.tokens ?? defaultTokens(url, authMode, opts.autoAuth, store);
   const scheduler = createFrameScheduler(opts.raf ?? browserRaf);
   const transport = (opts.spawnNet ?? spawnNetWorker)();
   const decoder = opts.spawnDecoder === null ? null : (opts.spawnDecoder ?? spawnDecodeWorker)();
