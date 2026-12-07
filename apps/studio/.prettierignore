@@ -1,0 +1,7 @@
+dist/
+node_modules/
+playwright-report/
+test-results/
+src/gen/
+**/__screenshots__/
+pnpm-lock.yaml

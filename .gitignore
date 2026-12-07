@@ -9,3 +9,5 @@
 **/.cache/
 **/.backup/
 **/.user/
+# Node / pnpm (apps/*)
+node_modules/

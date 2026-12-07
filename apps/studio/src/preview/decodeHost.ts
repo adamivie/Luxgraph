@@ -1,0 +1,243 @@
+/**
+ * Decode-worker logic (07 §3.3, §5.4), independent of the worker global so it
+ * is unit-testable. Receives reassembled frames from the net worker over a
+ * `MessagePort`, decodes `pixels` frames (lz4 / delta-XOR) with one
+ * {@link PixelStreamDecoder} per stream, and transfers the decoded bytes to the
+ * consumer (main thread today; the viewport worker in wave C).
+ *
+ * Decoded bytes travel in pooled transfer buffers (07 §5.4: "3 per stream"):
+ * the consumer posts each buffer back with `release` after uploading it. When
+ * the pool is exhausted (consumer slower than the stream) the newest decoded
+ * frame is dropped, never queued — the decoder state still advances, so the
+ * next delivered frame is correct.
+ *
+ * `surface` / `node_tap` frames (JPEG/WebP thumbnails) are forwarded unchanged
+ * for image decoding by their consumer.
+ */
+
+import { type AssembledFrame } from './lxb1';
+import { type PixelDecodeError, PixelStreamDecoder } from './pixelDecoder';
+
+/** A reassembled LXB1 frame as posted by the net worker (the buffer is transferred). */
+export interface EncodedFrameMsg {
+  readonly t: 'frame';
+  readonly kind: number;
+  readonly flags: number;
+  readonly streamId: number;
+  readonly seq: number;
+  readonly epochLo: number;
+  readonly frameTimeLo: number;
+  readonly frameTimeHi: number;
+  readonly buffer: ArrayBuffer;
+  readonly offset: number;
+  readonly length: number;
+}
+
+export type DecoderInMsg =
+  | EncodedFrameMsg
+  /** Return a pixel buffer to the stream's pool. */
+  | { readonly t: 'release'; readonly streamId: number; readonly buffer: ArrayBuffer }
+  /** Epoch (low 32 bits) of the loaded pixel geometry for a stream, or null to accept every epoch. */
+  | { readonly t: 'geometry_epoch'; readonly streamId: number; readonly epochLo: number | null }
+  /** The stream was (re)opened: forget its keyframe and seq. */
+  | { readonly t: 'reset_stream'; readonly streamId: number }
+  /** The stream was closed: free its decoder and pool. */
+  | { readonly t: 'close_stream'; readonly streamId: number };
+
+export interface DecodedFrameMsg {
+  readonly t: 'pixels';
+  readonly streamId: number;
+  readonly seq: number;
+  readonly epochLo: number;
+  readonly frameTimeLo: number;
+  readonly frameTimeHi: number;
+  readonly keyframe: boolean;
+  readonly frozen: boolean;
+  readonly firstPixel: number;
+  readonly count: number;
+  readonly format: number;
+  readonly tap: number;
+  readonly decimate: number;
+  /** Pixel bytes are `new Uint8Array(buffer, 0, length)`; post the buffer back with `release`. */
+  readonly buffer: ArrayBuffer;
+  readonly length: number;
+}
+
+export type DecoderOutMsg =
+  | DecodedFrameMsg
+  | EncodedFrameMsg
+  /** Ask the engine for a keyframe (`stream.update { force_keyframe: true }`, 07 §5.2), already rate-limited. */
+  | { readonly t: 'keyframe_needed'; readonly streamId: number }
+  | { readonly t: 'decode_error'; readonly streamId: number; readonly error: PixelDecodeError };
+
+export interface DecodeHostOptions {
+  readonly post: (msg: DecoderOutMsg, transfer: Transferable[]) => void;
+  /** Transfer buffers per stream (default 3). */
+  readonly poolSize?: number;
+  readonly now?: () => number;
+}
+
+export interface DecodeHostStreamStats {
+  readonly streamId: number;
+  readonly delivered: number;
+  /** Decoded frames dropped because every pool buffer was still with the consumer. */
+  readonly poolStarved: number;
+}
+
+export interface DecodeHost {
+  handle(msg: DecoderInMsg): void;
+  stats(): DecodeHostStreamStats[];
+}
+
+interface StreamState {
+  readonly decoder: PixelStreamDecoder;
+  readonly free: ArrayBuffer[];
+  allocated: number;
+  delivered: number;
+  poolStarved: number;
+}
+
+export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
+  const poolSize = opts.poolSize ?? 3;
+  const streams = new Map<number, StreamState>();
+  const frame: AssembledFrame = {
+    kind: 1,
+    flags: 0,
+    streamId: 0,
+    seq: 0,
+    epochLo: 0,
+    frameTimeLo: 0,
+    frameTimeHi: 0,
+    chunkCount: 1,
+    bytes: new Uint8Array(0),
+    offset: 0,
+    length: 0,
+  };
+
+  const stream = (streamId: number): StreamState => {
+    let s = streams.get(streamId);
+    if (s === undefined) {
+      const decoderOpts = {
+        onKeyframeNeeded: (id: number) => {
+          opts.post({ t: 'keyframe_needed', streamId: id }, []);
+        },
+        ...(opts.now === undefined ? {} : { now: opts.now }),
+      };
+      s = { decoder: new PixelStreamDecoder(decoderOpts), free: [], allocated: 0, delivered: 0, poolStarved: 0 };
+      streams.set(streamId, s);
+    }
+    return s;
+  };
+
+  const acquire = (s: StreamState, size: number): ArrayBuffer | null => {
+    for (let i = 0; i < s.free.length; i++) {
+      const b = s.free[i];
+      if (b !== undefined && b.byteLength >= size) {
+        s.free.splice(i, 1);
+        return b;
+      }
+    }
+    if (s.allocated < poolSize) {
+      s.allocated++;
+      return new ArrayBuffer(size);
+    }
+    if (s.free.length > 0) {
+      // Every pooled buffer is too small (the frame grew): replace one.
+      s.free.pop();
+      return new ArrayBuffer(size);
+    }
+    return null;
+  };
+
+  const deliver = (s: StreamState, r: ReturnType<PixelStreamDecoder['decode']>): void => {
+    const buffer = acquire(s, r.pixels.length);
+    if (buffer === null) {
+      s.poolStarved++;
+      return;
+    }
+    new Uint8Array(buffer, 0, r.pixels.length).set(r.pixels);
+    s.delivered++;
+    opts.post(
+      {
+        t: 'pixels',
+        streamId: r.streamId,
+        seq: r.seq,
+        epochLo: r.epochLo,
+        frameTimeLo: r.frameTimeLo,
+        frameTimeHi: r.frameTimeHi,
+        keyframe: r.keyframe,
+        frozen: r.frozen,
+        firstPixel: r.firstPixel,
+        count: r.count,
+        format: r.format,
+        tap: r.tap,
+        decimate: r.decimate,
+        buffer,
+        length: r.pixels.length,
+      },
+      [buffer],
+    );
+  };
+
+  return {
+    handle(msg) {
+      switch (msg.t) {
+        case 'frame': {
+          if (msg.kind !== 1) {
+            opts.post(msg, [msg.buffer]);
+            return;
+          }
+          const s = stream(msg.streamId);
+          frame.kind = 1;
+          frame.flags = msg.flags;
+          frame.streamId = msg.streamId;
+          frame.seq = msg.seq;
+          frame.epochLo = msg.epochLo;
+          frame.frameTimeLo = msg.frameTimeLo;
+          frame.frameTimeHi = msg.frameTimeHi;
+          frame.bytes = new Uint8Array(msg.buffer);
+          frame.offset = msg.offset;
+          frame.length = msg.length;
+          const r = s.decoder.decode(frame);
+          switch (r.status) {
+            case 'ok':
+              deliver(s, r);
+              return;
+            case 'error':
+              if (r.error !== null) opts.post({ t: 'decode_error', streamId: msg.streamId, error: r.error }, []);
+              return;
+            case 'held':
+            case 'waiting_keyframe':
+              return;
+          }
+          return;
+        }
+        case 'release': {
+          const s = streams.get(msg.streamId);
+          if (s !== undefined && s.free.length < s.allocated) s.free.push(msg.buffer);
+          return;
+        }
+        case 'geometry_epoch': {
+          const s = stream(msg.streamId);
+          s.decoder.setGeometryEpoch(msg.epochLo);
+          const held = s.decoder.releaseHeld();
+          if (held !== null) deliver(s, held);
+          return;
+        }
+        case 'reset_stream':
+          streams.get(msg.streamId)?.decoder.reset();
+          return;
+        case 'close_stream':
+          streams.delete(msg.streamId);
+          return;
+      }
+    },
+    stats() {
+      return [...streams].map(([streamId, s]) => ({
+        streamId,
+        delivered: s.delivered,
+        poolStarved: s.poolStarved,
+      }));
+    },
+  };
+}

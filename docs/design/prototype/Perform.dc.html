@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>LuxGraph Studio — Perform view</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07080B}
+a{color:#7CC4FF}a:hover{color:#E8EAF0}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-feature-settings:"tnum" 1,"zero" 1}
+.glass{position:relative;isolation:isolate;background:linear-gradient(180deg,rgba(255,255,255,0.05) 0%,rgba(255,255,255,0) 36%,rgba(0,0,0,0.10) 100%),rgba(18,20,28,0.62);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid transparent;box-shadow:inset 0 1px 0 rgba(255,255,255,0.10),0 10px 30px rgba(0,0,0,0.5),0 1px 2px rgba(0,0,0,0.5);border-radius:12px}
+.glass::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.06;mix-blend-mode:overlay;pointer-events:none}
+.glass::after{content:"";position:absolute;inset:-1px;z-index:-1;border-radius:inherit;padding:1px;background:linear-gradient(170deg,rgba(255,255,255,0.26),rgba(255,255,255,0.06) 30%,rgba(255,255,255,0.03) 70%,rgba(255,255,255,0.10));-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
+.grain{position:absolute;inset:0;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.045;mix-blend-mode:overlay;pointer-events:none}
+.vignette{position:absolute;inset:0;background:radial-gradient(ellipse 85% 75% at 50% 40%,transparent 55%,rgba(0,0,0,0.55));pointer-events:none}
+.metal{background:radial-gradient(circle at 35% 26%,rgba(255,255,255,0.22),transparent 42%),repeating-conic-gradient(from 0deg,rgba(255,255,255,0.045) 0deg 1.5deg,rgba(0,0,0,0.05) 1.5deg 3deg),radial-gradient(circle at 35% 30%,#3E4352 0%,#23262F 55%,#101217 100%)}
+.capbar{background:linear-gradient(180deg,rgba(255,255,255,0.16),rgba(255,255,255,0.02) 45%,rgba(0,0,0,0.25)),repeating-linear-gradient(90deg,rgba(255,255,255,0.05) 0 1px,transparent 1px 2px),linear-gradient(180deg,#3E4352,#101217)}
+.sheen{background-image:linear-gradient(125deg,rgba(255,255,255,0.13) 0%,rgba(255,255,255,0.02) 34%,rgba(255,255,255,0) 60%)}
+.phys{transition:transform 160ms cubic-bezier(0.34,1.3,0.64,1),filter 160ms}
+.phys:hover{transform:translateY(-1px);filter:brightness(1.12)}
+.phys:active{transform:translateY(2px);filter:brightness(0.95);transition-duration:120ms}
+.phys:focus-visible{outline:2px solid #7CC4FF;outline-offset:2px}
+@keyframes tw{0%,100%{opacity:0.25}50%{opacity:1}}
+@keyframes flow{from{background-position:0 0}to{background-position:200% 0}}
+@keyframes q{0%,49%{box-shadow:0 0 0 1.5px #7CF3FF,0 0 12px rgba(124,243,255,0.7)}50%,100%{box-shadow:0 0 0 1.5px rgba(124,243,255,0.3)}}
+.tw{animation:tw 1.6s ease-in-out infinite}.flow{animation:flow 2.4s linear infinite}.queued{animation:q 0.94s steps(1) infinite}
+@keyframes beat{0%,22%{background:#FF8A3D;box-shadow:0 0 6px rgba(255,138,61,0.9),0 0 14px rgba(255,138,61,0.5)}23%,100%{background:#2A2E3A;box-shadow:none}}
+@keyframes strobe{0%,14%{opacity:1}15%,100%{opacity:0.06}}
+.beat{animation:beat 1.875s steps(1) infinite}.strobe{animation:strobe 0.334s steps(1) infinite}.frozen *{animation-play-state:paused!important}
+.knob-brush{background:repeating-conic-gradient(from 0deg,rgba(255,255,255,0.05) 0deg 1.5deg,rgba(0,0,0,0.06) 1.5deg 3deg),radial-gradient(circle at 35% 30%,#3E4352 0%,#23262F 55%,#101217 100%)}
+.knob-spec{background:radial-gradient(ellipse 58% 38% at 40% 22%,rgba(255,255,255,0.30),transparent 70%),radial-gradient(circle at 50% 50%,transparent 62%,rgba(0,0,0,0.35) 100%)}
+.well-slot:hover{box-shadow:inset 0 2px 4px rgba(0,0,0,0.6),inset 0 0 0 1px rgba(255,255,255,0.08)}
+.rng{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:grab}
+@media (prefers-reduced-motion:reduce){.tw,.flow,.queued,.beat,.strobe{animation:none}.phys,.phys:hover{transition:none;transform:none}}
+</style>
+</helmet>
+<div style="min-height:780px;box-sizing:border-box;position:relative;overflow:hidden;background:#07080B;font-family:Inter,system-ui,sans-serif;color:#E8EAF0;padding:16px;display:flex;flex-direction:column;gap:14px">
+  <div aria-hidden="true" style="position:absolute;inset:0;background:radial-gradient(600px 400px at 80% 30%, rgba(46,216,240,0.10), transparent 70%),radial-gradient(500px 360px at 20% 90%, rgba(155,92,255,0.10), transparent 70%)"></div>
+  <div aria-hidden="true" class="vignette"></div><div aria-hidden="true" class="grain"></div>
+
+  <header class="glass" style="position:relative;display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:10px 14px">
+    <span style="font-size:15px;font-weight:700;letter-spacing:-0.01em">LuxGraph</span>
+    <nav aria-label="Workspace" style="display:flex;gap:4px;padding:3px;border-radius:9px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7)">
+      <sc-for list="{{tabs}}" as="t" hint-placeholder-count="5">
+        <a href="#" style="padding:6px 12px;border-radius:6px;font-size:12px;text-decoration:none;color:{{t.color}};background:{{t.bg}};box-shadow:{{t.shadow}}">{{t.name}}</a>
+      </sc-for>
+    </nav>
+    <nav aria-label="Perform layout" style="display:flex;gap:2px;padding:2px;border-radius:7px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7)">
+      <span aria-current="page" style="padding:6px 14px;border-radius:5px;font-size:12px;color:#E8EAF0;background:linear-gradient(180deg,rgba(255,255,255,0.10),rgba(255,255,255,0.02)),rgba(30,33,44,0.95);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 2px 6px rgba(0,0,0,0.5)">Session</span>
+      <a href="Decks.dc.html" style="padding:6px 14px;border-radius:5px;font-size:12px;color:#A3A8B8;text-decoration:none">Decks</a>
+    </nav>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <button type="button" class="phys" onClick="{{togglePlay}}" aria-label="{{playAria}}" style="width:36px;height:32px;border-radius:8px;border:1px solid rgba(255,255,255,0.10);cursor:pointer;color:{{playColor}};font-size:13px;background:rgba(30,33,44,0.72);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 4px 12px rgba(0,0,0,0.5),{{playGlow}}">{{playGlyph}}</button>
+      <span class="mono" style="padding:6px 10px;border-radius:6px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7);font-size:13px">128.00 <span style="color:#6E7486">BPM</span></span>
+      <span style="display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:6px;background:linear-gradient(180deg,#020304,#0A0C10);box-shadow:inset 0 2px 4px rgba(0,0,0,0.7)"><span class="mono" style="font-size:13px">17.3</span><span role="img" aria-label="Beat indicator" style="display:inline-flex;gap:4px"><sc-for list="{{beats}}" as="b" hint-placeholder-count="4"><span class="{{b.cls}}" style="width:{{b.w}}px;height:8px;border-radius:2px;background:#2A2E3A;animation-delay:{{b.d}}s"></span></sc-for></span></span><button type="button" class="phys" onClick="{{tap}}" style="height:30px;padding:0 10px;border-radius:7px;border:1px solid rgba(255,255,255,0.10);cursor:pointer;font:inherit;font-size:11px;font-weight:600;color:#E8EAF0;background:linear-gradient(125deg,rgba(255,255,255,0.12),rgba(255,255,255,0) 50%),rgba(30,33,44,0.72);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 3px 8px rgba(0,0,0,0.45),{{tapGlow}}">TAP</button><span style="display:inline-flex"><button type="button" class="phys" aria-label="Nudge tempo back" style="width:26px;height:30px;border-radius:7px 0 0 7px;border:1px solid rgba(255,255,255,0.10);cursor:pointer;color:#A3A8B8;background:rgba(30,33,44,0.72)">‹</button><button type="button" class="phys" aria-label="Nudge tempo forward" style="width:26px;height:30px;border-radius:0 7px 7px 0;border:1px solid rgba(255,255,255,0.10);border-left:0;cursor:pointer;color:#A3A8B8;background:rgba(30,33,44,0.72)">›</button></span>
+      <span style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#A3A8B8"><span aria-hidden="true" style="width:7px;height:7px;border-radius:50%;background:#3DDC97;box-shadow:0 0 6px rgba(61,220,151,0.8)"></span>Link · 3</span>
+      <span style="font-size:12px;color:#A3A8B8">Quantize 1 bar</span>
+    </div>
+    <div style="flex:1"></div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <sc-for list="{{devices}}" as="d" hint-placeholder-count="3">
+        <span class="mono" style="display:inline-flex;align-items:center;gap:6px;padding:5px 9px;border-radius:999px;font-size:11px;background:rgba(10,12,16,0.7);border:1px solid rgba(255,255,255,0.08)"><span aria-hidden="true" style="width:7px;height:7px;border-radius:50%;background:{{d.hex}};box-shadow:0 0 6px {{d.hex}}"></span>{{d.glyph}} {{d.name}}</span>
+      </sc-for>
+      <button type="button" class="phys" style="height:36px;padding:0 14px;border-radius:8px;border:1px solid #FF3B5C;cursor:pointer;font:inherit;font-size:12px;font-weight:700;letter-spacing:0.08em;color:#E8EAF0;background:#14161E;box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 0 6px rgba(255,59,92,0.35)">BLACKOUT</button>
+    </div>
+  </header>
+
+  <div style="position:relative;flex:1;display:flex;flex-wrap:wrap;gap:14px;align-items:stretch">
+    <section class="glass" aria-label="Session" style="flex:999 1 640px;min-width:0;padding:12px;display:flex;flex-direction:column">
+      <div style="overflow-x:auto">
+        <div style="min-width:700px;display:grid;grid-template-columns:repeat(6,minmax(100px,1fr)) 96px;gap:8px">
+          <sc-for list="{{tracks}}" as="t" hint-placeholder-count="6">
+            <div style="display:flex;flex-direction:column;gap:6px;padding:7px 9px 8px;border-radius:8px;background:rgba(30,33,44,0.72);border:1px solid rgba(255,255,255,0.10);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14)">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                <span aria-hidden="true" style="flex:none;width:10px;height:10px;border-radius:4px;background:{{t.hex}};box-shadow:{{t.glow}}"></span>
+                <span style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{t.name}}</span>
+              </div>
+              <div aria-hidden="true" style="height:3px;border-radius:2px;background:#040507;overflow:hidden"><div style="width:{{t.level}}%;height:100%;background:{{t.hex}};box-shadow:0 0 6px {{t.hex}}"></div></div>
+            </div>
+          </sc-for>
+          <div style="font-size:11px;color:#6E7486;display:flex;align-items:center;justify-content:center">Scenes</div>
+
+          <sc-for list="{{cells}}" as="c" hint-placeholder-count="35">
+            <sc-if value="{{c.isScene}}" hint-placeholder-val="{{ false }}">
+              <button type="button" class="phys" onClick="{{c.launch}}" style="height:64px;border-radius:10px;border:1px solid rgba(255,255,255,0.10);cursor:pointer;font:inherit;font-size:12px;color:#A3A8B8;text-align:left;padding:0 10px;display:flex;align-items:center;gap:8px;background:linear-gradient(125deg, rgba(255,255,255,0.12) 0%, rgba(255,255,255,0.02) 34%, rgba(255,255,255,0) 60%),linear-gradient(180deg, rgba(255,255,255,0.08), rgba(0,0,0,0.2)),rgba(30,33,44,0.72);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 3px 8px rgba(0,0,0,0.45)"><span aria-hidden="true" style="color:#E8EAF0">▶</span>{{c.name}}</button>
+            </sc-if>
+            <sc-if value="{{c.isEmpty}}" hint-placeholder-val="{{ false }}">
+              <div class="well-slot" style="height:64px;border-radius:10px;background:linear-gradient(180deg, rgba(2,3,4,0.75), rgba(10,12,16,0.55));box-shadow:inset 0 2px 4px rgba(0,0,0,0.6),inset 0 -1px 0 rgba(255,255,255,0.04)"></div>
+            </sc-if>
+            <sc-if value="{{c.isClip}}" hint-placeholder-val="{{ true }}">
+              <button type="button" class="phys {{c.cls}}" onClick="{{c.launch}}" aria-label="{{c.aria}}" style="position:relative;height:64px;border:1px solid {{c.border}};border-radius:10px;cursor:pointer;font:inherit;text-align:left;padding:8px 9px 0 14px;color:#E8EAF0;overflow:hidden;background:linear-gradient(125deg, rgba(255,255,255,0.12) 0%, rgba(255,255,255,0.02) 34%, rgba(255,255,255,0) 60%),linear-gradient(180deg, rgba(255,255,255,0.07) 0%, rgba(255,255,255,0.01) 45%, rgba(0,0,0,0.30) 100%),{{c.fill}};box-shadow:{{c.shadow}}">
+                <span aria-hidden="true" style="position:absolute;left:5px;top:8px;bottom:8px;width:3px;border-radius:2px;background:{{c.hex}};box-shadow:{{c.chipGlow}}"></span>
+                <span style="display:flex;justify-content:space-between;align-items:baseline;gap:6px">
+                  <span style="font-size:12px;font-weight:600;color:{{c.nameColor}};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{c.name}}</span>
+                  <span class="mono" style="flex:none;font-size:10px;color:{{c.metaColor}}">{{c.meta}}</span>
+                </span>
+                <span aria-hidden="true" class="{{c.flowCls}}" style="position:absolute;left:14px;right:9px;bottom:9px;height:14px;border-radius:3px;background:{{c.preview}};background-size:200% 100%;opacity:{{c.previewOpacity}};box-shadow:inset 0 0 0 1px rgba(0,0,0,0.35)"></span>
+                <span aria-hidden="true" style="position:absolute;left:0;bottom:0;height:2px;width:{{c.progress}}%;background:{{c.hex}};box-shadow:0 0 6px {{c.hex}}"></span>
+              </button>
+            </sc-if>
+          </sc-for>
+
+          <sc-for list="{{stops}}" as="s" hint-placeholder-count="6">
+            <button type="button" class="phys" onClick="{{s.stop}}" aria-label="{{s.aria}}" style="height:26px;border-radius:6px;border:1px solid rgba(255,255,255,0.08);cursor:pointer;color:{{s.color}};font-size:10px;background:rgba(22,25,34,0.86);box-shadow:inset 0 1px 0 rgba(255,255,255,0.10)">■</button>
+          </sc-for>
+          <button type="button" class="phys" onClick="{{stopAll}}" style="height:26px;border-radius:6px;border:1px solid rgba(255,255,255,0.08);cursor:pointer;font:inherit;font-size:11px;color:#A3A8B8;background:rgba(22,25,34,0.86);box-shadow:inset 0 1px 0 rgba(255,255,255,0.10)">■ Stop all</button>
+        </div>
+      </div>
+    </section>
+
+    <div style="flex:1 1 400px;min-width:0;display:flex;flex-direction:column;gap:14px">
+    <section class="glass" aria-label="Stage preview" style="flex:1;min-width:0;padding:12px;display:flex;flex-direction:column;gap:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <h2 style="margin:0;font-size:13px;font-weight:600">Stage</h2>
+        <div role="group" aria-label="Preview view" style="display:flex;gap:2px;padding:2px;border-radius:7px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7)"><sc-for list="{{views}}" as="v" hint-placeholder-count="3"><button type="button" onClick="{{v.pick}}" aria-pressed="{{v.p}}" style="border:0;cursor:pointer;font:inherit;font-size:11px;padding:3px 9px;border-radius:5px;color:{{v.color}};background:{{v.bg}}">{{v.name}}</button></sc-for></div>
+        <span class="mono" style="font-size:11px;color:#A3A8B8">{{powerLabel}}</span>
+      </div>
+      <div role="img" aria-label="Stage preview: roofline, matrix and tree lit by the playing clips" style="position:relative;flex:1;min-height:250px;border-radius:10px;background:radial-gradient(ellipse at 50% 120%, #10131B, #040507 70%);box-shadow:inset 0 2px 4px rgba(0,0,0,0.7);overflow:hidden">
+        <div aria-hidden="true" style="position:absolute;left:-30%;right:-30%;bottom:-6%;height:52%;transform:perspective(380px) rotateX(62deg);transform-origin:50% 100%;background:repeating-linear-gradient(90deg, rgba(124,243,255,0.10) 0 1px, transparent 1px 44px),repeating-linear-gradient(0deg, rgba(124,243,255,0.08) 0 1px, transparent 1px 44px);-webkit-mask:linear-gradient(to top, #000 10%, transparent 90%);mask:linear-gradient(to top, #000 10%, transparent 90%)"></div>
+        <div aria-hidden="true" style="position:absolute;left:0;right:0;bottom:0;height:40%;background:radial-gradient(ellipse 60% 70% at 50% 100%, rgba(46,216,240,0.10), transparent 70%)"></div>
+        <div aria-hidden="true" class="grain"></div>
+        <div class="{{fxCls}}" style="position:absolute;inset:0;filter:{{fxFilter}};transform:{{fxTransform}};opacity:{{fxOpacity}};animation-duration:{{strobeDur}}s;transition:filter 120ms, opacity 80ms">
+        <sc-for list="{{leds}}" as="l" hint-placeholder-count="120">
+          <span class="{{l.cls}}" style="position:absolute;left:{{l.x}}%;top:{{l.y}}%;width:{{l.s}}px;height:{{l.s}}px;margin:-3px 0 0 -3px;border-radius:50%;background:{{l.c}};box-shadow:0 0 4px {{l.c}},0 0 10px {{l.c}};opacity:{{l.o}};animation-delay:{{l.d}}s;animation-duration:{{twDur}}s"></span>
+        </sc-for>
+        </div>
+        <sc-if value="{{frozen}}" hint-placeholder-val="{{ false }}"><span class="mono" style="position:absolute;right:10px;top:10px;padding:3px 8px;border-radius:5px;font-size:10px;font-weight:600;color:#0A0C10;background:#7CF3FF;box-shadow:0 0 10px rgba(124,243,255,0.6)">❚❚ FROZEN</span></sc-if>
+      </div>
+    </section>
+    <section class="glass" aria-label="Master FX" style="padding:12px;display:flex;flex-direction:column;gap:12px">
+      <div style="display:flex;justify-content:space-between;align-items:baseline"><h2 style="margin:0;font-size:13px;font-weight:600">Master FX</h2><span class="mono" style="font-size:10px;color:#6E7486">hold pads · click to latch</span></div>
+      <div style="display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px">
+        <sc-for list="{{macros}}" as="m" hint-placeholder-count="8">
+          <div style="display:flex;flex-direction:column;align-items:center;gap:4px;min-width:0">
+            <div style="position:relative;width:44px;height:44px">
+              <svg viewBox="0 0 44 44" width="44" height="44" aria-hidden="true" style="position:absolute;inset:0;overflow:visible"><path d="{{m.track}}" fill="none" stroke="#020304" stroke-width="4" stroke-linecap="round"></path><path d="{{m.arc}}" fill="none" stroke="{{m.hex}}" stroke-width="2.5" stroke-linecap="round" style="filter:drop-shadow(0 0 3px {{m.hex}})"></path></svg>
+              <div style="position:absolute;left:9px;top:9px;width:26px;height:26px;border-radius:50%;overflow:hidden;box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),inset 0 -1px 0 rgba(0,0,0,0.6),0 2px 4px rgba(0,0,0,0.6)">
+                <div class="knob-brush" style="position:absolute;inset:0;transform:rotate({{m.deg}}deg)"><span style="position:absolute;left:12px;top:2px;width:2px;height:8px;border-radius:1px;background:#E8EAF0"></span></div>
+                <div aria-hidden="true" class="knob-spec" style="position:absolute;inset:0"></div>
+              </div>
+              <input class="rng" type="range" min="0" max="100" value="{{m.v}}" onInput="{{m.set}}" aria-label="{{m.name}}">
+            </div>
+            <span style="font-size:10px;color:#A3A8B8;white-space:nowrap">{{m.name}}</span>
+            <span class="mono" style="font-size:10px">{{m.label}}</span>
+          </div>
+        </sc-for>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px">
+        <sc-for list="{{fx}}" as="f" hint-placeholder-count="6">
+          <button type="button" class="phys" onPointerDown="{{f.down}}" onPointerUp="{{f.up}}" onPointerLeave="{{f.up}}" onClick="{{f.click}}" aria-pressed="{{f.p}}" style="height:40px;border-radius:8px;border:1px solid {{f.border}};cursor:pointer;font:inherit;font-size:11px;font-weight:700;letter-spacing:0.04em;color:{{f.text}};background:linear-gradient(125deg,rgba(255,255,255,0.12),rgba(255,255,255,0) 50%),linear-gradient(180deg,rgba(255,255,255,0.06),rgba(0,0,0,0.25)),{{f.fill}};box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 3px 8px rgba(0,0,0,0.45){{f.glow}}">{{f.name}}</button>
+        </sc-for>
+      </div>
+    </section>
+    </div>
+  </div>
+
+  <section class="glass" aria-label="Mixer" style="position:relative;padding:12px;display:flex;flex-wrap:wrap;gap:12px;align-items:stretch;justify-content:center">
+    <div style="flex:1 1 380px;display:flex;flex-wrap:wrap;gap:8px;min-width:0;align-content:stretch">
+      <sc-for list="{{stripsA}}" as="s" hint-placeholder-count="3">
+      <div style="flex:1 1 120px;display:flex;gap:10px;padding:10px;border-radius:8px;background:rgba(30,33,44,0.72);border:1px solid rgba(255,255,255,0.10);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 4px 12px rgba(0,0,0,0.5)">
+        <div style="position:relative;width:26px;height:84px;flex:none">
+          <div style="position:absolute;left:10px;top:4px;width:6px;height:76px;border-radius:3px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7),inset 0 -1px 0 rgba(255,255,255,0.05);overflow:hidden">
+            <div style="position:absolute;left:0;right:0;bottom:0;height:{{s.meter}}%;background:{{s.hex}};box-shadow:0 0 8px {{s.hex}}"></div>
+          </div>
+          <div class="capbar" style="position:absolute;left:1px;top:{{s.capTop}}px;width:24px;height:12px;border-radius:3px;box-shadow:inset 0 1px 0 rgba(255,255,255,0.24),0 2px 4px rgba(0,0,0,0.6)"><span style="position:absolute;left:5px;right:5px;top:5px;height:1px;background:rgba(255,255,255,0.2)"></span></div>
+          <input class="rng" type="range" min="0" max="100" value="{{s.vol}}" onInput="{{s.setVol}}" aria-label="{{s.aria}}" style="writing-mode:vertical-lr;direction:rtl">
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:6px;min-width:0">
+            <span aria-hidden="true" style="flex:none;width:8px;height:8px;border-radius:3px;background:{{s.hex}};box-shadow:0 0 6px {{s.hex}}"></span>
+            <span style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{s.name}}</span>
+          </div>
+          <span class="mono" style="font-size:10px;color:#A3A8B8">{{s.blend}} · {{s.vol}}%</span>
+          <div style="display:flex;gap:4px;margin-top:auto">
+            <button type="button" class="phys" onClick="{{s.toggleMute}}" aria-pressed="{{s.muteP}}" style="width:24px;height:22px;border-radius:5px;border:1px solid rgba(255,255,255,0.08);cursor:pointer;font:inherit;font-size:10px;font-weight:700;color:{{s.muteText}};background:{{s.muteBg}}">M</button>
+            <button type="button" class="phys" style="width:24px;height:22px;border-radius:5px;border:1px solid rgba(255,255,255,0.08);cursor:pointer;font:inherit;font-size:10px;font-weight:700;color:#A3A8B8;background:rgba(22,25,34,0.86)">S</button>
+            <button type="button" class="phys" onClick="{{s.flipAb}}" aria-label="{{s.abAria}}" style="min-width:24px;height:22px;border-radius:5px;border:0;cursor:pointer;font:inherit;font-size:10px;font-weight:700;color:#0A0C10;background:{{s.abBg}};box-shadow:0 0 6px {{s.abGlow}}">{{s.ab}}</button>
+          </div>
+        </div>
+      </div>
+    </sc-for>
+    </div>
+    <div style="flex:0 1 320px;min-width:260px;display:flex;flex-direction:column;justify-content:center;gap:10px;padding:12px 14px;border-radius:10px;background:linear-gradient(180deg,rgba(255,255,255,0.05),rgba(0,0,0,0.18)),rgba(22,25,34,0.9);border:1px solid rgba(255,255,255,0.12);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 6px 18px rgba(0,0,0,0.55)">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;font-size:11px;color:#A3A8B8"><span>Crossfader</span><span class="mono">{{xfLabel}}</span></div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <span aria-hidden="true" style="flex:none;width:30px;height:30px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:800;color:#0A0C10;opacity:{{aOp}};background:linear-gradient(125deg,rgba(255,255,255,0.45),rgba(255,255,255,0) 55%),#5CB8FF;box-shadow:inset 0 1px 0 rgba(255,255,255,0.5),{{aGlow}}">A</span>
+        <div style="position:relative;flex:1;min-width:0;height:36px">
+          <div style="position:absolute;left:0;right:0;top:15px;height:6px;border-radius:3px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7),inset 0 -1px 0 rgba(255,255,255,0.05)"></div>
+          <div style="position:absolute;left:50%;top:4px;width:1px;height:28px;background:rgba(255,255,255,0.18)"></div>
+          <div class="capbar" style="position:absolute;top:2px;left:calc((100% - 20px) * {{xf}} / 100);width:20px;height:32px;border-radius:3px;box-shadow:inset 0 1px 0 rgba(255,255,255,0.24),0 3px 6px rgba(0,0,0,0.65)"><span style="position:absolute;top:6px;bottom:6px;left:9px;width:2px;border-radius:1px;background:rgba(255,255,255,0.3)"></span></div>
+          <input class="rng" type="range" min="0" max="100" value="{{xf}}" onInput="{{setXf}}" aria-label="Crossfader, deck A to deck B">
+        </div>
+        <span aria-hidden="true" style="flex:none;width:30px;height:30px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:800;color:#0A0C10;opacity:{{bOp}};background:linear-gradient(125deg,rgba(255,255,255,0.45),rgba(255,255,255,0) 55%),#FFB547;box-shadow:inset 0 1px 0 rgba(255,255,255,0.5),{{bGlow}}">B</span>
+      </div>
+      <span class="mono" style="font-size:11px;color:#A3A8B8;text-align:center">Master 92% · power 61% of budget</span>
+    </div>
+    <div style="flex:1 1 380px;display:flex;flex-wrap:wrap;gap:8px;min-width:0;align-content:stretch">
+      <sc-for list="{{stripsB}}" as="s" hint-placeholder-count="3">
+      <div style="flex:1 1 120px;display:flex;gap:10px;padding:10px;border-radius:8px;background:rgba(30,33,44,0.72);border:1px solid rgba(255,255,255,0.10);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 4px 12px rgba(0,0,0,0.5)">
+        <div style="position:relative;width:26px;height:84px;flex:none">
+          <div style="position:absolute;left:10px;top:4px;width:6px;height:76px;border-radius:3px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7),inset 0 -1px 0 rgba(255,255,255,0.05);overflow:hidden">
+            <div style="position:absolute;left:0;right:0;bottom:0;height:{{s.meter}}%;background:{{s.hex}};box-shadow:0 0 8px {{s.hex}}"></div>
+          </div>
+          <div class="capbar" style="position:absolute;left:1px;top:{{s.capTop}}px;width:24px;height:12px;border-radius:3px;box-shadow:inset 0 1px 0 rgba(255,255,255,0.24),0 2px 4px rgba(0,0,0,0.6)"><span style="position:absolute;left:5px;right:5px;top:5px;height:1px;background:rgba(255,255,255,0.2)"></span></div>
+          <input class="rng" type="range" min="0" max="100" value="{{s.vol}}" onInput="{{s.setVol}}" aria-label="{{s.aria}}" style="writing-mode:vertical-lr;direction:rtl">
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:6px;min-width:0">
+            <span aria-hidden="true" style="flex:none;width:8px;height:8px;border-radius:3px;background:{{s.hex}};box-shadow:0 0 6px {{s.hex}}"></span>
+            <span style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{s.name}}</span>
+          </div>
+          <span class="mono" style="font-size:10px;color:#A3A8B8">{{s.blend}} · {{s.vol}}%</span>
+          <div style="display:flex;gap:4px;margin-top:auto">
+            <button type="button" class="phys" onClick="{{s.toggleMute}}" aria-pressed="{{s.muteP}}" style="width:24px;height:22px;border-radius:5px;border:1px solid rgba(255,255,255,0.08);cursor:pointer;font:inherit;font-size:10px;font-weight:700;color:{{s.muteText}};background:{{s.muteBg}}">M</button>
+            <button type="button" class="phys" style="width:24px;height:22px;border-radius:5px;border:1px solid rgba(255,255,255,0.08);cursor:pointer;font:inherit;font-size:10px;font-weight:700;color:#A3A8B8;background:rgba(22,25,34,0.86)">S</button>
+            <button type="button" class="phys" onClick="{{s.flipAb}}" aria-label="{{s.abAria}}" style="min-width:24px;height:22px;border-radius:5px;border:0;cursor:pointer;font:inherit;font-size:10px;font-weight:700;color:#0A0C10;background:{{s.abBg}};box-shadow:0 0 6px {{s.abGlow}}">{{s.ab}}</button>
+          </div>
+        </div>
+      </div>
+    </sc-for>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":780}}'>
+class Component extends DCLogic {
+  constructor(p) { super(p); this.state = { macros: [85, 50, 0, 0, 40, 50, 50, 0], fxOn: [false, false, false, false, false, false], view: 0, taps: 0, playing: [0, 2, 2, -1, 1, -1], queued: [-1, -1, -1, 2, -1, -1], transport: true, xf: 35, vol: [90, 80, 75, 70, 85, 60], mute: [false, false, false, false, false, true], ab: ['A', 'A', 'A', 'B', 'B', 'B'] }; }
+  rgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  rgba(h, a) { const [r, g, b] = this.rgb(h); return 'rgba(' + r + ',' + g + ',' + b + ',' + a.toFixed(3) + ')'; }
+  glow(h, g) { return '0 0 6px ' + this.rgba(h, 0.9 * g) + ', 0 0 12px ' + this.rgba(h, 0.55 * g) + ', 0 0 22px ' + this.rgba(h, 0.25 * g); }
+  mix(h, k, base) { const [r, g, b] = this.rgb(h); const [br, bg, bb] = this.rgb(base); const m = (v, w) => Math.round(w + (v - w) * k); return 'rgb(' + m(r, br) + ',' + m(g, bg) + ',' + m(b, bb) + ')'; }
+  hsl(hue, l) { return 'hsl(' + Math.round(hue) + ',100%,' + l + '%)'; }
+  preview(kind, hex) {
+    const c = (a) => this.rgba(hex, a);
+    if (kind === 'rainbow') return 'linear-gradient(90deg,#FF3B5C,#FFB547,#B5F04D,#2ED8F0,#7A6BFF,#E85CF0,#FF3B5C)';
+    if (kind === 'chase') return 'repeating-linear-gradient(90deg,' + c(1) + ' 0 6px,' + c(0.08) + ' 6px 22px)';
+    if (kind === 'sparkle') return 'radial-gradient(circle at 12% 50%,#fff 0 1.5px,transparent 2px),radial-gradient(circle at 47% 40%,#fff 0 1.5px,transparent 2px),radial-gradient(circle at 81% 60%,#fff 0 1.5px,transparent 2px),' + c(0.35);
+    if (kind === 'fade') return 'linear-gradient(90deg,' + c(0.05) + ',' + c(1) + ',' + c(0.05) + ')';
+    return 'linear-gradient(90deg,' + c(0.25) + ',' + c(1) + ' 30%,' + c(0.4) + ' 55%,' + c(0.9) + ' 80%,' + c(0.25) + ')';
+  }
+  renderVals() {
+    const T = [['Roofline', '#FF3B5C'], ['Matrix', '#2ED8F0'], ['Tree', '#3DDC97'], ['Arches', '#FFB547'], ['Windows', '#9B5CFF'], ['Projector', '#E85CF0']];
+    const scenes = ['Intro', 'Build', 'Drop', 'Breakdown', 'Outro'];
+    const clips = [
+      [['Rainbow sweep', 'rainbow', 8], ['Glow breathe', 'fade', 4], ['Kick chase', 'chase', 1], ['Slow fade', 'fade', 16], ['Ember', 'wave', 8]],
+      [['Sparkle', 'sparkle', 4], ['Scanlines', 'chase', 2], ['Plasma', 'wave', 8], null, ['Text: thanks', 'fade', 8]],
+      [['Twinkle', 'sparkle', 4], ['Spiral', 'wave', 4], ['Strobe hits', 'chase', 1], ['Twinkle', 'sparkle', 4], null],
+      [['Wave', 'wave', 4], null, ['Bars', 'chase', 2], ['Wave', 'wave', 8], ['Fade out', 'fade', 16]],
+      [null, ['Pulse', 'fade', 1], ['Meteors', 'chase', 4], ['Candle', 'sparkle', 8], null],
+      [['Clouds', 'wave', 16], ['Tunnel', 'rainbow', 8], ['Feedback', 'wave', 4], null, ['Logo', 'fade', 8]],
+    ];
+    const { playing: pl, queued: qu } = this.state;
+    const launch = (ti, si) => { const p = pl.slice(); const q = qu.slice(); if (p[ti] === si) { p[ti] = -1; } else { p[ti] = si; } q[ti] = -1; this.setState({ playing: p, queued: q }); };
+    const cells = [];
+    for (let si = 0; si < scenes.length; si++) {
+      for (let ti = 0; ti < T.length; ti++) {
+        const cl = clips[ti][si]; const hex = T[ti][1];
+        if (!cl) { cells.push({ isEmpty: true }); continue; }
+        const [name, kind, bars] = cl; const on = pl[ti] === si; const q = qu[ti] === si;
+        const base = '0 3px 8px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,' + (on ? '0.28' : '0.10') + ')';
+        cells.push({
+          isClip: true, name, hex,
+          cls: q ? 'queued' : '', flowCls: on ? 'flow' : '',
+          fill: on ? this.mix(hex, 0.42, '#0A0C10') : this.mix(hex, 0.12, '#12141A'),
+          border: on ? this.rgba(hex, 0.9) : 'rgba(255,255,255,0.07)',
+          shadow: on ? base + ', ' + this.glow(hex, 0.8) : base,
+          chipGlow: on ? this.glow(hex, 0.9) : this.glow(hex, 0.2),
+          nameColor: on ? '#FFFFFF' : '#C9CDD8', metaColor: on ? 'rgba(255,255,255,0.85)' : '#6E7486',
+          meta: on ? '▶ ' + bars + (bars === 1 ? ' bar' : ' bars') : q ? '◷ next bar' : bars + (bars === 1 ? ' bar' : ' bars'),
+          preview: this.preview(kind, hex), previewOpacity: on ? 1 : 0.28,
+          progress: on ? 30 + ((ti * 17 + si * 23) % 60) : 0,
+          aria: name + ', ' + bars + ' bars, ' + (on ? 'playing' : q ? 'queued' : 'stopped'),
+          launch: () => launch(ti, si),
+        });
+      }
+      const row = si;
+      cells.push({ isScene: true, name: scenes[si], launch: () => this.setState({ playing: T.map((t, ti) => (clips[ti][row] ? row : -1)), queued: T.map(() => -1) }) });
+    }
+    const xf = this.state.xf;
+    const strips = T.map(([name, hex], i) => {
+      const ab = this.state.ab[i]; const fade = ab === 'A' ? Math.min(1, (100 - xf) / 50) : Math.min(1, xf / 50);
+      const vol = this.state.vol[i]; const muted = this.state.mute[i];
+      const meter = pl[i] >= 0 && !muted ? Math.round(vol * fade * 0.95) : 0;
+      const upd = (k, v) => { const a = this.state[k].slice(); a[i] = v; this.setState({ [k]: a }); };
+      return {
+        name, hex, vol, meter, capTop: Math.round(72 * (1 - vol / 100)), blend: i === 5 ? 'Screen' : 'Add',
+        aria: name + ' level', setVol: (e) => upd('vol', Number(e.target.value)),
+        muteP: muted ? 'true' : 'false', muteText: muted ? '#0A0C10' : '#A3A8B8', muteBg: muted ? '#FFB547' : 'rgba(22,25,34,0.86)', toggleMute: () => upd('mute', !muted),
+        ab, abBg: ab === 'A' ? '#5CB8FF' : '#FFB547', abGlow: ab === 'A' ? 'rgba(92,184,255,0.5)' : 'rgba(255,181,71,0.5)', abAria: name + ' on deck ' + ab + ', switch deck', flipAb: () => upd('ab', ab === 'A' ? 'B' : 'A'),
+      };
+    });
+    const tracks = T.map(([name, hex], i) => ({ name, hex, glow: this.glow(hex, pl[i] >= 0 ? 0.8 : 0.15), level: strips[i].meter }));
+    const stops = T.map(([name], i) => ({ aria: 'Stop ' + name, color: pl[i] >= 0 ? '#E8EAF0' : '#4A4F5E', stop: () => { const p = pl.slice(); p[i] = -1; this.setState({ playing: p }); } }));
+    const leds = [];
+    const lit = (i) => pl[i] >= 0 && strips[i].meter > 0;
+    for (let i = 0; i < 44; i++) {
+      const u = i / 43; const x = 6 + u * 88; const y = 22 - (u < 0.5 ? u : 1 - u) * 28;
+      leds.push({ x: x.toFixed(2), y: y.toFixed(2), s: 6, c: lit(0) ? this.hsl(u * 360, 60) : '#1A1D26', o: 1, cls: '', d: 0 });
+    }
+    for (let r = 0; r < 8; r++) for (let c = 0; c < 16; c++) {
+      const k = (r * 16 + c) * 7919 % 97; const spark = k % 5 === 0;
+      leds.push({ x: (14 + c * 3.4).toFixed(2), y: (42 + r * 6).toFixed(2), s: 5, c: lit(1) ? (spark ? '#E8FDFF' : '#2ED8F0') : '#161922', o: lit(1) ? (spark ? 1 : 0.45) : 1, cls: lit(1) && spark ? 'tw' : '', d: (k % 16) / 10 });
+    }
+    for (let i = 0; i < 30; i++) {
+      const row = Math.floor(Math.sqrt(i * 2)); const lvl = Math.min(row, 7); const t = (i * 37 % 11) / 10;
+      leds.push({ x: (80 + (t - 0.5) * (lvl + 1) * 3.2).toFixed(2), y: (46 + lvl * 6.5).toFixed(2), s: 6, c: lit(2) ? (i % 4 === 0 ? '#FFD84D' : '#3DDC97') : '#161922', o: 1, cls: lit(2) && i % 3 === 0 ? 'tw' : '', d: (i % 7) / 5 });
+    }
+    const mv = this.state.macros; const fo = this.state.fxOn;
+    const pt = (a) => { const r = a * Math.PI / 180; return (22 + 18 * Math.sin(r)).toFixed(2) + ' ' + (22 - 18 * Math.cos(r)).toFixed(2); };
+    const arc = (v) => (v <= 0.005 ? '' : 'M ' + pt(-135) + ' A 18 18 0 ' + (270 * v > 180 ? 1 : 0) + ' 1 ' + pt(-135 + 270 * v));
+    const mdefs = [['Intensity', '#E8EAF0', (v) => v + '%'], ['Speed', '#5CB8FF', (v) => (0.25 + v * 0.0375).toFixed(2) + '×'], ['Hue', '#E85CF0', (v) => Math.round(v * 3.6) + '°'], ['Blur', '#7A6BFF', (v) => (v / 25).toFixed(1) + 'px'], ['Strobe rate', '#FFD84D', (v) => (1 + v * 0.19).toFixed(1) + ' Hz'], ['Size', '#B5F04D', (v) => (0.5 + v / 100).toFixed(2) + '×'], ['Saturation', '#FF8A3D', (v) => v * 2 + '%'], ['Feedback', '#2ED8F0', (v) => v + '%']];
+    const setM = (i, v) => { const a = mv.slice(); a[i] = v; this.setState({ macros: a }); };
+    const macros = mdefs.map(([name, hex, fmt], i) => ({ name, hex, v: mv[i], label: fmt(mv[i]), deg: -135 + 2.7 * mv[i], track: arc(1), arc: arc(mv[i] / 100), set: (e) => setM(i, Number(e.target.value)) }));
+    const setFx = (i, v) => { const a = this.state.fxOn.slice(); a[i] = v; this.setState({ fxOn: a }); };
+    const fxDefs = [['STROBE', '#FFD84D'], ['FLASH', '#FFFFFF'], ['INVERT', '#B48CFF'], ['MIRROR', '#2ED8F0'], ['FREEZE', '#7CF3FF'], ['BLACK', '#FF3B5C']];
+    const fx = fxDefs.map(([name, hex], i) => ({ name, p: fo[i] ? 'true' : 'false', fill: fo[i] ? this.mix(hex, 0.35, '#12141A') : 'rgba(30,33,44,0.72)', border: fo[i] ? hex : 'rgba(255,255,255,0.08)', text: fo[i] ? '#FFFFFF' : '#A3A8B8', glow: fo[i] ? ', ' + this.glow(hex, 0.85) : '', down: () => setFx(i, true), up: (e) => { if (e.pointerType) setFx(i, false); }, click: (e) => { if (e.detail === 0) setFx(i, !this.state.fxOn[i]); } }));
+    const filt = 'brightness(' + (mv[0] / 85 * (fo[1] ? 2.2 : 1)).toFixed(2) + ') saturate(' + (mv[6] / 50).toFixed(2) + ') hue-rotate(' + Math.round(mv[2] * 3.6 + (fo[2] ? 180 : 0)) + 'deg) blur(' + (mv[3] / 25).toFixed(2) + 'px)' + (fo[2] ? ' invert(1)' : '');
+    const views = ['3D', 'Front', 'Top'].map((name, i) => ({ name, p: this.state.view === i ? 'true' : 'false', color: this.state.view === i ? '#E8EAF0' : '#6E7486', bg: this.state.view === i ? 'rgba(30,33,44,0.95)' : 'transparent', pick: () => this.setState({ view: i }) }));
+    const litCount = [0, 1, 2].filter((i) => lit(i)).length;
+    const power = Math.round(litCount * 21 * mv[0] / 85 * (fo[5] ? 0 : 1));
+    const on = this.state.transport;
+    const tabs = ['Build', 'Graph', 'Perform', 'Arrange', 'Output'].map((name) => {
+      const act = name === 'Perform';
+      return { name, color: act ? '#E8EAF0' : '#A3A8B8', bg: act ? 'rgba(30,33,44,0.9)' : 'transparent', shadow: act ? 'inset 0 1px 0 rgba(255,255,255,0.14), 0 2px 6px rgba(0,0,0,0.5)' : 'none' };
+    });
+    return {
+      tabs, tracks, cells, stops, xf, macros, fx, views,
+      stripsA: strips.filter((s) => s.ab === 'A'), stripsB: strips.filter((s) => s.ab === 'B'),
+      xfLabel: 'A ' + (100 - xf) + ' : ' + xf + ' B',
+      aOp: (0.45 + 0.55 * Math.min(1, (100 - xf) / 50)).toFixed(2), bOp: (0.45 + 0.55 * Math.min(1, xf / 50)).toFixed(2),
+      aGlow: this.glow('#5CB8FF', Math.min(1, (100 - xf) / 50)), bGlow: this.glow('#FFB547', Math.min(1, xf / 50)),
+      leds: leds.map((l) => ({ ...l, s: Math.round(l.s * (0.5 + mv[5] / 100)) })),
+      twDur: (1.6 / (0.25 + mv[1] * 0.0375)).toFixed(2),
+      fxCls: (fo[0] ? 'strobe ' : '') + (fo[4] ? 'frozen' : ''),
+      strobeDur: (1 / (1 + mv[4] * 0.19)).toFixed(3),
+      fxFilter: filt, fxTransform: fo[3] ? 'scaleX(-1)' : 'none', fxOpacity: fo[5] ? 0 : 1, frozen: fo[4],
+      powerLabel: '⚡ ' + power + '% of PSU budget',
+      beats: [0, 1, 2, 3].map((i) => ({ cls: on ? 'beat' : '', w: i === 0 ? 12 : 8, d: (i * 0.46875).toFixed(3) })),
+      tap: () => this.setState({ taps: this.state.taps + 1 }), tapGlow: this.glow('#FF8A3D', this.state.taps % 2 ? 0.6 : 0.1),
+      stopAll: () => this.setState({ playing: T.map(() => -1), queued: T.map(() => -1) }),
+      setXf: (e) => this.setState({ xf: Number(e.target.value) }),
+      togglePlay: () => this.setState({ transport: !on }),
+      playGlyph: on ? '▶' : '■', playAria: on ? 'Stop transport' : 'Start transport',
+      playColor: on ? '#3DDC97' : '#A3A8B8', playGlow: on ? this.glow('#3DDC97', 0.5) : '0 0 0 transparent',
+      devices: [{ name: 'sACN · roof', hex: '#3DDC97', glyph: '✓' }, { name: 'DDP · matrix', hex: '#3DDC97', glyph: '✓' }, { name: 'Art-Net · tree', hex: '#FFB547', glyph: '▲' }],
+    };
+  }
+}
+</script>
+</body>
+</html>

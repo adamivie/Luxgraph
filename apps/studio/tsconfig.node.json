@@ -1,0 +1,22 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.node.tsbuildinfo",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "allowJs": true,
+    "checkJs": true
+  },
+  "include": [
+    "vite.config.ts",
+    "eslint.config.js",
+    "eslint-rules",
+    "tests/node",
+    "tests/mock-engine/lxb1Encoder.ts",
+    "src/preview/lxb1.ts",
+    "src/preview/lz4.ts",
+    "src/preview/pixelDecoder.ts",
+    "src/preview/liveStreams.ts"
+  ]
+}

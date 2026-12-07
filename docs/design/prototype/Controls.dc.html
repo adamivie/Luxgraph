@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Black Glass — physical controls</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07080B}
+a{color:#7CC4FF}a:hover{color:#E8EAF0}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-feature-settings:"tnum" 1,"zero" 1}
+.glass{position:relative;isolation:isolate;background:linear-gradient(180deg,rgba(255,255,255,0.05) 0%,rgba(255,255,255,0) 36%,rgba(0,0,0,0.10) 100%),rgba(18,20,28,0.62);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid transparent;box-shadow:inset 0 1px 0 rgba(255,255,255,0.10),0 10px 30px rgba(0,0,0,0.5),0 1px 2px rgba(0,0,0,0.5);border-radius:12px}
+.glass::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.06;mix-blend-mode:overlay;pointer-events:none}
+.glass::after{content:"";position:absolute;inset:-1px;z-index:-1;border-radius:inherit;padding:1px;background:linear-gradient(170deg,rgba(255,255,255,0.26),rgba(255,255,255,0.06) 30%,rgba(255,255,255,0.03) 70%,rgba(255,255,255,0.10));-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
+.grain{position:absolute;inset:0;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.045;mix-blend-mode:overlay;pointer-events:none}
+.vignette{position:absolute;inset:0;background:radial-gradient(ellipse 85% 75% at 50% 40%,transparent 55%,rgba(0,0,0,0.55));pointer-events:none}
+.metal{background:radial-gradient(circle at 35% 26%,rgba(255,255,255,0.22),transparent 42%),repeating-conic-gradient(from 0deg,rgba(255,255,255,0.045) 0deg 1.5deg,rgba(0,0,0,0.05) 1.5deg 3deg),radial-gradient(circle at 35% 30%,#3E4352 0%,#23262F 55%,#101217 100%)}
+.capbar{background:linear-gradient(180deg,rgba(255,255,255,0.16),rgba(255,255,255,0.02) 45%,rgba(0,0,0,0.25)),repeating-linear-gradient(90deg,rgba(255,255,255,0.05) 0 1px,transparent 1px 2px),linear-gradient(180deg,#3E4352,#101217)}
+.sheen{background-image:linear-gradient(125deg,rgba(255,255,255,0.13) 0%,rgba(255,255,255,0.02) 34%,rgba(255,255,255,0) 60%)}
+.phys{transition:transform 160ms cubic-bezier(0.34,1.3,0.64,1),box-shadow 160ms cubic-bezier(0.2,0.8,0.2,1)}
+.phys:hover{transform:translateY(-1px) perspective(600px) rotateX(1.5deg)}
+.phys:active{transform:translateY(2px);transition-duration:120ms;transition-timing-function:cubic-bezier(0.3,0,0.2,1)}
+.phys:focus-visible,.rng:focus-visible+.focusring{outline:2px solid #7CC4FF;outline-offset:2px}
+@keyframes q{0%,49%{box-shadow:0 0 0 2px #7CF3FF,0 0 14px rgba(124,243,255,0.8)}50%,100%{box-shadow:0 0 0 2px rgba(124,243,255,0.35),0 0 4px rgba(124,243,255,0.2)}}
+@keyframes arm{0%,100%{opacity:0.55}50%{opacity:1}}
+@keyframes meter{0%{opacity:0.55}20%{opacity:1}35%{opacity:0.7}60%{opacity:0.95}80%{opacity:0.6}100%{opacity:0.55}}
+.queued{animation:q 0.94s steps(1) infinite}.armed{animation:arm 1s ease-in-out infinite}.meter{animation:meter 0.94s linear infinite}
+.knob-brush{background:repeating-conic-gradient(from 0deg,rgba(255,255,255,0.05) 0deg 1.5deg,rgba(0,0,0,0.06) 1.5deg 3deg),radial-gradient(circle at 35% 30%,#3E4352 0%,#23262F 55%,#101217 100%)}
+.knob-spec{background:radial-gradient(ellipse 58% 38% at 40% 22%,rgba(255,255,255,0.30),transparent 70%),radial-gradient(circle at 50% 50%,transparent 62%,rgba(0,0,0,0.35) 100%)}
+.rng{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:grab}
+@media (prefers-reduced-motion:reduce){.queued,.armed,.meter{animation:none}.phys,.phys:hover{transition:none;transform:none}}
+</style>
+</helmet>
+<div style="width:1200px;height:1000px;box-sizing:border-box;position:relative;overflow:hidden;background:#07080B;font-family:Inter,system-ui,sans-serif;color:#E8EAF0">
+  <div aria-hidden="true" style="position:absolute;inset:0;background:radial-gradient(500px 340px at 85% 15%, rgba(255,138,61,0.20), transparent 70%),radial-gradient(520px 380px at 10% 80%, rgba(92,140,255,0.22), transparent 70%)"></div>
+  <div aria-hidden="true" class="vignette"></div><div aria-hidden="true" class="grain"></div>
+  <div style="position:relative;padding:40px 48px;display:flex;flex-direction:column;gap:20px">
+    <header style="display:flex;justify-content:space-between;align-items:flex-end">
+      <div>
+        <h1 style="margin:0;font-size:28px;font-weight:600;letter-spacing:-0.01em">Physical controls</h1>
+        <p style="margin:6px 0 0;font-size:13px;color:#A3A8B8">Click the pads to cycle stopped → queued → playing. Drag the knobs and faders. Toggle the buttons.</p>
+      </div>
+      <p class="mono" style="margin:0;font-size:11px;color:#6E7486">press sinks 2 px · hover lifts 1 px · glow = live data</p>
+    </header>
+
+    <section class="glass" style="padding:22px;display:flex;flex-direction:column;gap:14px">
+      <h2 style="margin:0;font-size:14px;font-weight:600">Clip pads</h2>
+      <div style="display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px">
+        <div style="height:92px;border-radius:10px;background:linear-gradient(180deg, #020304, #0A0C10);box-shadow:inset 0 2px 4px rgba(0,0,0,0.7),inset 0 -1px 0 rgba(255,255,255,0.05);display:flex;align-items:center;justify-content:center">
+          <span class="mono" style="font-size:11px;color:#6E7486">empty</span></div>
+        <sc-for list="{{pads}}" as="p" hint-placeholder-count="5">
+          <button type="button" class="phys {{p.cls}}" onClick="{{p.cycle}}" aria-label="{{p.aria}}" style="position:relative;height:92px;border:0;border-radius:10px;padding:10px 12px 10px 16px;text-align:left;cursor:pointer;color:#E8EAF0;font:inherit;background:linear-gradient(125deg, rgba(255,255,255,0.12) 0%, rgba(255,255,255,0.02) 34%, rgba(255,255,255,0) 60%),linear-gradient(180deg, rgba(255,255,255,0.10) 0%, rgba(255,255,255,0.02) 40%, rgba(0,0,0,0.26) 100%),{{p.fill}};box-shadow:{{p.shadow}}">
+            <span aria-hidden="true" style="position:absolute;left:6px;top:10px;bottom:10px;width:4px;border-radius:2px;background:{{p.hex}};box-shadow:{{p.chipGlow}}"></span>
+            <span style="display:block;font-size:13px;font-weight:600">{{p.name}}</span>
+            <span class="mono" style="display:block;margin-top:4px;font-size:11px;color:rgba(232,234,240,0.75)">{{p.glyph}} {{p.stateLabel}}</span>
+            <span aria-hidden="true" class="meter" style="position:absolute;left:16px;right:12px;bottom:10px;height:3px;border-radius:2px;background:{{p.hex}};box-shadow:{{p.chipGlow}};opacity:{{p.barOpacity}}"></span>
+          </button>
+        </sc-for>
+      </div>
+    </section>
+
+    <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px">
+      <section class="glass" style="padding:22px;display:flex;flex-direction:column;gap:16px">
+        <h2 style="margin:0;font-size:14px;font-weight:600">Knobs</h2>
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px">
+          <sc-for list="{{knobs}}" as="k" hint-placeholder-count="3">
+            <div style="display:flex;flex-direction:column;align-items:center;gap:8px">
+              <div style="position:relative;width:96px;height:96px">
+                <svg viewBox="0 0 96 96" width="96" height="96" aria-hidden="true" style="position:absolute;inset:0;overflow:visible">
+                  <path d="{{k.track}}" fill="none" stroke="#040507" stroke-width="6" stroke-linecap="round"></path>
+                  <path d="{{k.track}}" fill="none" stroke="rgba(255,255,255,0.05)" stroke-width="1" stroke-linecap="round" transform="translate(0 1.5)"></path>
+                  <path d="{{k.arc}}" fill="none" stroke="{{k.hex}}" stroke-width="3.5" stroke-linecap="round" style="filter:drop-shadow(0 0 4px {{k.hex}})"></path>
+                </svg>
+                <div style="position:absolute;left:22px;top:22px;width:52px;height:52px;border-radius:50%;overflow:hidden;box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),inset 0 -1px 0 rgba(0,0,0,0.6),0 2px 4px rgba(0,0,0,0.6)">
+                  <div class="knob-brush" style="position:absolute;inset:0;transform:rotate({{k.deg}}deg)"><span style="position:absolute;left:25px;top:4px;width:2px;height:14px;border-radius:1px;background:#E8EAF0"></span></div>
+                  <div aria-hidden="true" class="knob-spec" style="position:absolute;inset:0"></div>
+                </div>
+                <input class="rng" type="range" min="0" max="100" value="{{k.v}}" onInput="{{k.set}}" aria-label="{{k.name}}">
+              </div>
+              <span style="font-size:12px;color:#A3A8B8">{{k.name}}</span>
+              <span class="mono" style="font-size:12px">{{k.label}}</span>
+            </div>
+          </sc-for>
+        </div>
+      </section>
+
+      <section class="glass" style="padding:22px;display:flex;flex-direction:column;gap:16px">
+        <h2 style="margin:0;font-size:14px;font-weight:600">Faders</h2>
+        <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px">
+          <sc-for list="{{faders}}" as="f" hint-placeholder-count="4">
+            <div style="display:flex;flex-direction:column;align-items:center;gap:8px">
+              <div style="position:relative;width:44px;height:150px">
+                <div style="position:absolute;left:19px;top:6px;width:6px;height:138px;border-radius:3px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7),inset 0 -1px 0 rgba(255,255,255,0.05);overflow:hidden">
+                  <div class="meter" style="position:absolute;left:0;right:0;bottom:0;height:{{f.fillPct}}%;background:{{f.hex}};box-shadow:0 0 8px {{f.hex}}"></div>
+                </div>
+                <div class="capbar" style="position:absolute;left:8px;top:{{f.capTop}}px;width:28px;height:14px;border-radius:3px;box-shadow:inset 0 1px 0 rgba(255,255,255,0.24),0 2px 4px rgba(0,0,0,0.6)">
+                  <span style="position:absolute;left:6px;right:6px;top:6px;height:1px;background:rgba(255,255,255,0.18);box-shadow:0 1px 0 rgba(0,0,0,0.5)"></span>
+                </div>
+                <input class="rng" type="range" min="0" max="100" value="{{f.v}}" onInput="{{f.set}}" aria-label="{{f.name}}" style="writing-mode:vertical-lr;direction:rtl">
+              </div>
+              <span aria-hidden="true" style="width:14px;height:14px;border-radius:5px;background:{{f.hex}};box-shadow:inset 0 1px 0 rgba(255,255,255,0.35),inset 0 -1px 0 rgba(0,0,0,0.35),{{f.glow}}"></span>
+              <span style="font-size:12px;color:#A3A8B8">{{f.name}}</span>
+              <span class="mono" style="font-size:12px">{{f.label}}</span>
+            </div>
+          </sc-for>
+        </div>
+      </section>
+    </div>
+
+    <section class="glass" style="padding:22px;display:flex;flex-direction:column;gap:14px">
+      <h2 style="margin:0;font-size:14px;font-weight:600">Buttons and safety</h2>
+      <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center">
+        <sc-for list="{{toggles}}" as="t" hint-placeholder-count="4">
+          <button type="button" class="phys" onClick="{{t.flip}}" aria-pressed="{{t.pressed}}" style="display:inline-flex;align-items:center;gap:10px;height:40px;padding:0 16px;border-radius:8px;border:1px solid rgba(255,255,255,0.10);cursor:pointer;font:inherit;font-size:13px;color:{{t.text}};background:linear-gradient(125deg, rgba(255,255,255,0.12) 0%, rgba(255,255,255,0.02) 34%, rgba(255,255,255,0) 60%),linear-gradient(180deg, rgba(255,255,255,0.10) 0%, rgba(255,255,255,0.02) 40%, rgba(0,0,0,0.22) 100%),rgba(30,33,44,0.72);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 4px 12px rgba(0,0,0,0.5),0 1px 0 rgba(0,0,0,0.6)">
+            <span aria-hidden="true" style="width:7px;height:7px;border-radius:50%;background:{{t.led}};box-shadow:{{t.glow}}"></span>{{t.name}}</button>
+        </sc-for>
+        <div style="flex:1"></div>
+        <button type="button" class="phys" onClick="{{toggleBlackout}}" aria-pressed="{{blackoutPressed}}" style="height:64px;min-width:150px;padding:0 20px;border-radius:12px;border:1px solid #FF3B5C;cursor:pointer;font:inherit;font-size:15px;font-weight:700;letter-spacing:0.08em;color:#E8EAF0;background:linear-gradient(180deg, rgba(255,255,255,0.08), rgba(0,0,0,0.3)),{{blackoutFill}};box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 4px 12px rgba(0,0,0,0.5),{{blackoutGlow}}">{{blackoutLabel}}</button>
+        <button type="button" class="phys armed" style="height:64px;min-width:120px;padding:0 18px;border-radius:12px;border:1px solid rgba(255,59,92,0.6);cursor:pointer;font:inherit;font-size:13px;font-weight:600;color:#E8EAF0;background:rgba(30,33,44,0.72);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 0 6px rgba(255,59,92,0.8),0 0 16px rgba(255,59,92,0.4)">◉ ARMED</button>
+      </div>
+    </section>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1200,"height":1000}}'>
+class Component extends DCLogic {
+  constructor(p) {
+    super(p);
+    this.state = { pads: [2, 0, 1, 0, 2], knobs: [62, 30, 80], faders: [85, 60, 40, 100], toggles: [true, false, true, false], blackout: false };
+  }
+  rgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  rgba(h, a) { const [r, g, b] = this.rgb(h); return 'rgba(' + r + ',' + g + ',' + b + ',' + a.toFixed(3) + ')'; }
+  glow(h, g) { return '0 0 6px ' + this.rgba(h, 0.9 * g) + ', 0 0 12px ' + this.rgba(h, 0.55 * g) + ', 0 0 22px ' + this.rgba(h, 0.25 * g); }
+  dim(h, k) { const [r, g, b] = this.rgb(h); return 'rgb(' + Math.round(r * k) + ',' + Math.round(g * k) + ',' + Math.round(b * k) + ')'; }
+  pt(a) { const r = a * Math.PI / 180; return (48 + 34 * Math.sin(r)).toFixed(2) + ' ' + (48 - 34 * Math.cos(r)).toFixed(2); }
+  arc(v) { const a = -135 + 270 * v; if (v <= 0.001) return ''; return 'M ' + this.pt(-135) + ' A 34 34 0 ' + (270 * v > 180 ? 1 : 0) + ' 1 ' + this.pt(a); }
+  upd(key, i, val) { const arr = this.state[key].slice(); arr[i] = val; this.setState({ [key]: arr }); }
+  renderVals() {
+    const padDefs = [['Rainbow sweep', '#FF3B5C'], ['Kick chase', '#FF8A3D'], ['Sparkle field', '#2ED8F0'], ['Plasma', '#9B5CFF'], ['Strobe hits', '#E8EAF0']];
+    const pads = padDefs.map(([name, hex], i) => {
+      const s = this.state.pads[i];
+      const base = '0 4px 12px rgba(0,0,0,0.5), 0 1px 0 rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.24), inset 0 -2px 0 rgba(0,0,0,0.38)';
+      return {
+        name, hex,
+        cls: s === 1 ? 'queued' : '',
+        fill: this.dim(hex, s === 2 ? 0.62 : 0.32),
+        shadow: s === 2 ? base + ', ' + this.glow(hex, 0.85) : base,
+        chipGlow: this.glow(hex, s === 2 ? 0.9 : 0.15),
+        barOpacity: s === 2 ? 1 : 0,
+        glyph: ['■', '◷', '▶'][s],
+        stateLabel: ['Stopped', 'Queued · 1 bar', 'Playing'][s],
+        aria: name + ', ' + ['stopped', 'queued', 'playing'][s],
+        cycle: () => this.upd('pads', i, (s + 1) % 3),
+      };
+    });
+    const knobDefs = [['Speed', '#5CB8FF', (v) => (0.25 + v * 0.0375).toFixed(2) + '×'], ['Hue shift', '#E85CF0', (v) => Math.round(v * 3.6) + '°'], ['Size', '#B5F04D', (v) => v + '%']];
+    const knobs = knobDefs.map(([name, hex, fmt], i) => {
+      const v = this.state.knobs[i];
+      return { name, hex, v, label: fmt(v), deg: -135 + 2.7 * v, track: this.arc(1), arc: this.arc(v / 100), set: (e) => this.upd('knobs', i, Number(e.target.value)) };
+    });
+    const faderDefs = [['Roof', '#FF3B5C'], ['Matrix', '#2ED8F0'], ['FX bus', '#9B5CFF'], ['Master', '#E8EAF0']];
+    const faders = faderDefs.map(([name, hex], i) => {
+      const v = this.state.faders[i];
+      return { name, hex, v, label: v + '%', fillPct: Math.round(v * 0.85), capTop: Math.round(130 * (1 - v / 100)), glow: this.glow(hex, 0.3 + 0.6 * v / 100), set: (e) => this.upd('faders', i, Number(e.target.value)) };
+    });
+    const tDefs = [['Link', '#3DDC97'], ['Quantize 1 bar', '#7CF3FF'], ['Audio follow', '#FFB547'], ['Low-FX', '#5CB8FF']];
+    const toggles = tDefs.map(([name, hex], i) => {
+      const on = this.state.toggles[i];
+      return { name, pressed: on ? 'true' : 'false', led: on ? hex : '#2A2E3A', glow: on ? this.glow(hex, 0.55) : 'none', text: on ? '#E8EAF0' : '#A3A8B8', flip: () => this.upd('toggles', i, !on) };
+    });
+    const bo = this.state.blackout;
+    return {
+      pads, knobs, faders, toggles,
+      toggleBlackout: () => this.setState({ blackout: !bo }),
+      blackoutPressed: bo ? 'true' : 'false',
+      blackoutLabel: bo ? '■ BLACKOUT ON' : 'BLACKOUT',
+      blackoutFill: bo ? '#3A0A12' : '#14161E',
+      blackoutGlow: bo ? this.glow('#FF3B5C', 1) : this.glow('#FF3B5C', 0.15),
+    };
+  }
+}
+</script>
+</body>
+</html>

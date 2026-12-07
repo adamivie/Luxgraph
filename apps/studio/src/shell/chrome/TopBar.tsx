@@ -1,0 +1,297 @@
+/**
+ * Top bar (07 §6.1): project menu, mode switcher, transport (play, BPM, beat,
+ * tap), engine status chips with live glow, and the safety cluster (Arm,
+ * Blackout, Panic) which stays above every popover and modal.
+ */
+
+import { useCallback, useState } from 'react';
+import { useStore } from 'zustand';
+
+import {
+  Button,
+  type GlowSource,
+  HoldButton,
+  parseColor,
+  pulseIntensity,
+  rgbToLinear,
+  StatusChip,
+  type StateColor,
+  Tabs,
+  Toggle,
+  tokens,
+  useReducedMotion,
+  ValueField,
+} from '@/design';
+import { type ConnState } from '@/net';
+import { useNavigate } from '@/router';
+import { type WorkspaceMode } from '@/state';
+
+import { useActionCtx, useRunAction } from '../commands/useActions';
+import { hostRequest, reported } from '../engine/calls';
+import { engine } from '../engine/requests';
+import { useDocSummary } from '../engine/useDoc';
+import { MenuButton } from '../menus/Menu';
+import { MODES, TAB_MODES } from '../modes/modes';
+import { useEngine, useServices } from '../services';
+import * as css from './chrome.css';
+import { useBeatReadout, useTransportView } from './useTransport';
+
+function connChip(s: ConnState): { readonly state: StateColor; readonly label: string; readonly value?: string } {
+  switch (s.kind) {
+    case 'live':
+      return { state: 'ok', label: 'Engine', value: `${String(Math.round(s.rttMs))} ms` };
+    case 'syncing':
+    case 'resyncing':
+      return { state: 'info', label: 'Syncing' };
+    case 'connecting':
+    case 'handshaking':
+      return { state: 'info', label: 'Connecting' };
+    case 'reconnecting':
+      return { state: 'warn', label: 'Reconnecting' };
+    case 'auth_required':
+      return { state: 'warn', label: 'Sign-in needed' };
+    case 'incompatible':
+      return { state: 'error', label: 'Incompatible' };
+    case 'idle':
+      return { state: 'ghost', label: 'Offline' };
+  }
+}
+
+const OK_LINEAR = rgbToLinear(parseColor(tokens.color.state.ok).rgb);
+const ARMED_LINEAR = rgbToLinear(parseColor(tokens.color.state.armed).rgb);
+
+/** A beat-locked glow for the engine chip while live (07 §7.4: glow is engine data). */
+function useEngineGlow(live: boolean): GlowSource | null {
+  const { connection } = useEngine();
+  return useCallback<GlowSource>(
+    (now) => {
+      if (!live || connection === null) return { color: OK_LINEAR, intensity: tokens.glow.level.idle, stale: !live };
+      const t = connection.sync.bus.transport;
+      if (!t.playing) return { color: OK_LINEAR, intensity: tokens.glow.level.active };
+      const phase = ((t.beatNow(connection.client.clock, now) % 1) + 1) % 1;
+      return {
+        color: OK_LINEAR,
+        intensity: tokens.glow.level.active + (1 - phase) * (1 - tokens.glow.level.active) * 0.6,
+      };
+    },
+    [live, connection],
+  );
+}
+
+function useArmedGlow(armed: boolean): GlowSource | null {
+  const reduced = useReducedMotion();
+  return useCallback<GlowSource>(
+    (now) => ({
+      color: ARMED_LINEAR,
+      intensity: armed ? pulseIntensity('armed', { timeMs: now, reducedMotion: reduced }) : tokens.glow.level.idle,
+    }),
+    [armed, reduced],
+  );
+}
+
+function ProjectMenu() {
+  const summary = useDocSummary();
+  const status = useStore(useServices().store, (s) => s.status.engine);
+  const navigate = useNavigate();
+  const name = status?.project ?? summary.projectName ?? 'No project';
+  return (
+    <MenuButton
+      size="compact"
+      className={css.projectButton}
+      label="Project"
+      aria-label={`Project: ${name}${status?.dirty === true ? ' (unsaved changes)' : ''}`}
+      items={[
+        { label: 'New project…', actionId: 'file.new' },
+        { label: 'Open project…', actionId: 'file.open' },
+        { label: 'Save', actionId: 'file.save' },
+        { label: 'Save as…', actionId: 'file.saveAs' },
+        { label: 'Recover…', actionId: 'file.recover' },
+        { label: 'Engine connection…', actionId: 'engine.connection', separatorBefore: true },
+        { label: 'Keyboard shortcuts', actionId: 'help.shortcuts' },
+        {
+          label: 'Design system',
+          onSelect: () => {
+            navigate('/design');
+          },
+        },
+        { label: 'Command palette', actionId: 'palette.open', separatorBefore: true },
+      ]}
+    >
+      <span className={css.projectName}>{name}</span>
+      {status?.dirty === true && (
+        <span className={css.dirtyDot} aria-hidden="true">
+          ●
+        </span>
+      )}
+    </MenuButton>
+  );
+}
+
+function Transport() {
+  const services = useServices();
+  const ctx = useActionCtx();
+  const run = useRunAction();
+  const view = useTransportView();
+  const beatRef = useBeatReadout();
+  const [draftBpm, setDraftBpm] = useState<number | null>(null);
+  const enabled = ctx.connected && services.registry.isEnabled('transport.toggle', ctx);
+  const commitBpm = (bpm: number): void => {
+    setDraftBpm(null);
+    void reported(services.toasts, 'Set tempo', () => engine.transportBpm(hostRequest(services.host), bpm));
+  };
+  return (
+    <div className={css.transport} role="group" aria-label="Transport">
+      <Toggle
+        size="compact"
+        pressed={view.playing}
+        disabled={!enabled}
+        aria-label={view.playing ? 'Stop transport' : 'Play transport'}
+        onPressedChange={() => {
+          run('transport.toggle');
+        }}
+      >
+        {view.playing ? '■' : '▶'}
+      </Toggle>
+      <span ref={beatRef} className={css.beat} aria-label="Beat position" role="timer">
+        —
+      </span>
+      <ValueField
+        className={css.bpm}
+        label="Tempo (BPM)"
+        value={draftBpm ?? view.bpm}
+        min={20}
+        max={300}
+        step={0.1}
+        decimals={1}
+        disabled={!enabled}
+        onChange={(v) => {
+          setDraftBpm(v);
+        }}
+        onGestureEnd={(committed) => {
+          if (committed && draftBpm !== null) commitBpm(draftBpm);
+          else setDraftBpm(null);
+        }}
+      />
+      <Button
+        size="compact"
+        disabled={!enabled}
+        onClick={() => {
+          run('transport.tap');
+        }}
+      >
+        TAP
+      </Button>
+    </div>
+  );
+}
+
+function StatusChips() {
+  const services = useServices();
+  const conn = useStore(services.store, (s) => s.conn.state);
+  const status = useStore(services.store, (s) => s.status.engine);
+  const live = conn.kind === 'live';
+  const chip = connChip(conn);
+  const engineGlow = useEngineGlow(live);
+  // Engine status is only current while the session is up; otherwise it is shown as unknown.
+  const current = live ? status : null;
+  const renderState: StateColor =
+    current === null ? 'ghost' : current.render_stalled ? 'error' : current.compiling ? 'info' : 'ok';
+  return (
+    <div className={css.cluster} role="status" aria-label="Engine status">
+      <StatusChip
+        state={chip.state}
+        label={chip.label}
+        lit={live}
+        source={live ? engineGlow : null}
+        {...(chip.value === undefined ? {} : { value: chip.value })}
+        onClick={() => {
+          services.ui.getState().setConnectionOpen(true);
+        }}
+      />
+      <StatusChip
+        state={renderState}
+        label={
+          current?.render_stalled === true ? 'Render stalled' : current?.compiling === true ? 'Compiling' : 'Render'
+        }
+        lit={renderState === 'ok'}
+        value={current === null ? '—' : `${String(Math.round(current.render_hz))} Hz`}
+      />
+    </div>
+  );
+}
+
+function SafetyCluster() {
+  const services = useServices();
+  const status = useStore(services.store, (s) => s.status.engine);
+  const ctx = useActionCtx();
+  const run = useRunAction();
+  const armed = status?.armed ?? false;
+  const blackout = status?.blackout ?? false;
+  const armedGlow = useArmedGlow(armed);
+  const can = (id: string): boolean => services.registry.isEnabled(id, ctx);
+  return (
+    <div className={css.safety} role="group" aria-label="Safety">
+      <StatusChip state={armed ? 'armed' : 'ghost'} label={armed ? 'Armed' : 'Safe'} lit={armed} source={armedGlow} />
+      <Toggle
+        size="compact"
+        pressed={armed}
+        aria-label={armed ? 'Disarm outputs' : 'Arm outputs'}
+        disabled={!can('output.arm')}
+        onPressedChange={() => {
+          run('output.arm');
+        }}
+      >
+        ARM
+      </Toggle>
+      <Button
+        size="compact"
+        variant="safety"
+        armed={blackout}
+        aria-pressed={blackout}
+        disabled={!can('output.blackout')}
+        onClick={() => {
+          run('output.blackout');
+        }}
+      >
+        BLACKOUT
+      </Button>
+      <HoldButton
+        size="compact"
+        variant="safety"
+        disabled={!can('output.panic')}
+        aria-label="Panic (hold)"
+        onConfirm={() => {
+          run('output.panic');
+        }}
+      >
+        PANIC
+      </HoldButton>
+    </div>
+  );
+}
+
+export function TopBar({ mode }: { mode: WorkspaceMode }) {
+  const run = useRunAction();
+  return (
+    <header className={css.topBar}>
+      <span className={css.brand}>LuxGraph</span>
+      <ProjectMenu />
+      <nav aria-label="Workspace modes">
+        <Tabs
+          label="Workspace modes"
+          idPrefix="mode"
+          items={TAB_MODES.map((m) => ({ id: m, label: MODES[m].label }))}
+          value={mode}
+          panelId={() => 'workspace-main'}
+          onChange={(m) => {
+            run(`mode.${m}`);
+          }}
+        />
+      </nav>
+      <Transport />
+      <span className={css.spacer} />
+      <StatusChips />
+      <SafetyCluster />
+    </header>
+  );
+}

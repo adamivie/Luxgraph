@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LuxGraph Studio — Camera mapping</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07080B}
+a{color:#7CC4FF}a:hover{color:#E8EAF0}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-feature-settings:"tnum" 1,"zero" 1}
+.glass{position:relative;isolation:isolate;background:linear-gradient(180deg,rgba(255,255,255,0.05) 0%,rgba(255,255,255,0) 36%,rgba(0,0,0,0.10) 100%),rgba(18,20,28,0.62);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%);border:1px solid transparent;box-shadow:inset 0 1px 0 rgba(255,255,255,0.10),0 10px 30px rgba(0,0,0,0.5),0 1px 2px rgba(0,0,0,0.5);border-radius:12px}
+.glass::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.06;mix-blend-mode:overlay;pointer-events:none}
+.glass::after{content:"";position:absolute;inset:-1px;z-index:-1;border-radius:inherit;padding:1px;background:linear-gradient(170deg,rgba(255,255,255,0.26),rgba(255,255,255,0.06) 30%,rgba(255,255,255,0.03) 70%,rgba(255,255,255,0.10));-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
+.grain{position:absolute;inset:0;background:url(/_blob/86952b49fbd386e01f696311384b05db);opacity:0.045;mix-blend-mode:overlay;pointer-events:none}
+.vignette{position:absolute;inset:0;background:radial-gradient(ellipse 85% 75% at 50% 40%,transparent 55%,rgba(0,0,0,0.55));pointer-events:none}
+.metal{background:radial-gradient(circle at 35% 26%,rgba(255,255,255,0.22),transparent 42%),repeating-conic-gradient(from 0deg,rgba(255,255,255,0.045) 0deg 1.5deg,rgba(0,0,0,0.05) 1.5deg 3deg),radial-gradient(circle at 35% 30%,#3E4352 0%,#23262F 55%,#101217 100%)}
+.capbar{background:linear-gradient(180deg,rgba(255,255,255,0.16),rgba(255,255,255,0.02) 45%,rgba(0,0,0,0.25)),repeating-linear-gradient(90deg,rgba(255,255,255,0.05) 0 1px,transparent 1px 2px),linear-gradient(180deg,#3E4352,#101217)}
+.sheen{background-image:linear-gradient(125deg,rgba(255,255,255,0.13) 0%,rgba(255,255,255,0.02) 34%,rgba(255,255,255,0) 60%)}
+.phys{transition:transform 160ms cubic-bezier(0.34,1.3,0.64,1),filter 160ms}
+.phys:hover{transform:translateY(-1px);filter:brightness(1.12)}
+.phys:active{transform:translateY(2px);filter:brightness(0.95);transition-duration:120ms}
+.phys:focus-visible{outline:2px solid #7CC4FF;outline-offset:2px}
+@keyframes tw{0%,100%{opacity:0.25}50%{opacity:1}}
+@keyframes flow{from{background-position:0 0}to{background-position:200% 0}}
+@keyframes q{0%,49%{box-shadow:0 0 0 1.5px #7CF3FF,0 0 12px rgba(124,243,255,0.7)}50%,100%{box-shadow:0 0 0 1.5px rgba(124,243,255,0.3)}}
+.tw{animation:tw 1.6s ease-in-out infinite}.flow{animation:flow 2.4s linear infinite}.queued{animation:q 0.94s steps(1) infinite}
+@keyframes beat{0%,22%{background:#FF8A3D;box-shadow:0 0 6px rgba(255,138,61,0.9),0 0 14px rgba(255,138,61,0.5)}23%,100%{background:#2A2E3A;box-shadow:none}}
+@keyframes strobe{0%,14%{opacity:1}15%,100%{opacity:0.06}}
+.beat{animation:beat 1.875s steps(1) infinite}.strobe{animation:strobe 0.334s steps(1) infinite}.frozen *{animation-play-state:paused!important}
+.knob-brush{background:repeating-conic-gradient(from 0deg,rgba(255,255,255,0.05) 0deg 1.5deg,rgba(0,0,0,0.06) 1.5deg 3deg),radial-gradient(circle at 35% 30%,#3E4352 0%,#23262F 55%,#101217 100%)}
+.knob-spec{background:radial-gradient(ellipse 58% 38% at 40% 22%,rgba(255,255,255,0.30),transparent 70%),radial-gradient(circle at 50% 50%,transparent 62%,rgba(0,0,0,0.35) 100%)}
+.well-slot:hover{box-shadow:inset 0 2px 4px rgba(0,0,0,0.6),inset 0 0 0 1px rgba(255,255,255,0.08)}
+.rng{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:grab}
+@media (prefers-reduced-motion:reduce){.tw,.flow,.queued,.beat,.strobe{animation:none}.phys,.phys:hover{transition:none;transform:none}}
+.lbl{font-size:11px;color:#A3A8B8}.ttl{font-size:13px;font-weight:600}
+.key{border:1px solid rgba(255,255,255,0.10);cursor:pointer;font:inherit;color:#E8EAF0;background:linear-gradient(125deg,rgba(255,255,255,0.12),rgba(255,255,255,0) 50%),linear-gradient(180deg,rgba(255,255,255,0.05),rgba(0,0,0,0.22)),rgba(30,33,44,0.78);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 3px 8px rgba(0,0,0,0.45)}
+.cta{border:1px solid #7CC4FF;cursor:pointer;font:inherit;font-weight:600;color:#0A0C10;background:linear-gradient(180deg,rgba(255,255,255,0.35),rgba(255,255,255,0) 60%),#7CC4FF;box-shadow:inset 0 1px 0 rgba(255,255,255,0.5),0 0 6px rgba(124,196,255,0.8),0 0 16px rgba(124,196,255,0.35)}
+.tog{display:inline-flex;align-items:center;gap:8px;min-height:30px;padding:0 10px;border-radius:7px;font-size:12px;text-align:left}
+.tog i{width:8px;height:8px;border-radius:50%;flex:none}
+.sg{display:grid;gap:14px;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);align-items:start}
+@media (max-width:980px){.sg{grid-template-columns:minmax(0,1fr)}}
+.groove{border-radius:3px;background:#040507;box-shadow:inset 0 2px 4px rgba(0,0,0,0.7),inset 0 -1px 0 rgba(255,255,255,0.05)}
+.txt{width:100%;box-sizing:border-box;height:30px;padding:0 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:#040507;color:#E8EAF0;font:inherit;font-size:16px}
+.txt:focus-visible{outline:2px solid #7CC4FF;outline-offset:1px}
+</style>
+</helmet>
+<div style="position:relative;min-height:900px;padding:16px;box-sizing:border-box;font-family:Inter,system-ui,sans-serif;color:#E8EAF0;background:radial-gradient(ellipse 50% 40% at 30% 30%,rgba(124,196,255,0.07),transparent 70%),linear-gradient(180deg,#0A0B10,#07080B 50%,#050608);overflow:hidden">
+<div class="grain"></div><div class="vignette"></div>
+<div style="position:relative;display:flex;flex-direction:column;gap:14px">
+  <header class="glass" style="display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:10px 14px">
+    <span style="font-weight:700;font-size:15px">LuxGraph</span>
+    <span class="ttl">Camera mapping</span>
+    <span class="lbl">Wire it however you like. The camera works out the rest.</span>
+    <div style="flex:1"></div>
+    <ol aria-label="Steps" style="display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:0;padding:0">
+      <sc-for list="{{steps}}" as="st" hint-placeholder-count="4"><li><button type="button" onClick="{{st.go}}" aria-current="{{st.cur}}" style="display:inline-flex;align-items:center;gap:8px;padding:5px 10px 5px 5px;border:0;border-radius:999px;cursor:pointer;font:inherit;font-size:12px;color:{{st.color}};background:rgba(10,11,15,0.6)"><span aria-hidden="true" style="width:20px;height:20px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:{{st.dotText}};background:{{st.dot}};box-shadow:{{st.dotGlow}}">{{st.mark}}</span>{{st.name}}</button></li></sc-for>
+    </ol>
+  </header>
+
+  <div class="sg">
+    <section class="glass" aria-label="Camera" style="padding:12px;display:flex;flex-direction:column;gap:10px;min-width:0">
+      <div style="display:flex;align-items:center;gap:8px"><span aria-hidden="true" style="width:8px;height:8px;border-radius:50%;background:{{camDot}};box-shadow:{{camGlow}}"></span><span class="ttl">{{camLabel}}</span></div>
+      <div role="img" aria-label="Camera view of the house front with the LEDs" style="position:relative;aspect-ratio:16/10;border-radius:8px;overflow:hidden;background:linear-gradient(180deg,#0B1226 0%,#121a33 45%,#0a0c12 46%,#07080b 100%);box-shadow:inset 0 2px 8px rgba(0,0,0,0.8),inset 0 0 0 1px rgba(255,255,255,0.06)">
+        <svg viewBox="0 0 640 400" preserveAspectRatio="none" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%">
+          <path d="M20 168 L322 64 L626 175 L606 392 L46 386 Z" fill="#0d1018" stroke="rgba(255,255,255,0.05)"></path>
+          <path d="M262 200 H458 V392 H254 Z" fill="#090b10" stroke="rgba(255,255,255,0.05)"></path>
+          <path d="M470 400 L565 175 L650 400 Z" fill="#0a0f0c" opacity="0.8"></path>
+        </svg>
+        <div class="grain" style="opacity:0.09"></div>
+        <sc-for list="{{pixels}}" as="p" hint-placeholder-count="1162"><span style="position:absolute;left:{{p.x}}%;top:{{p.y}}%;width:{{p.sz}}px;height:{{p.sz}}px;transform:translate(-50%,-50%);border-radius:50%;background:{{p.c}};opacity:{{p.o}};box-shadow:{{p.sh}}"></span></sc-for>
+        <div style="position:absolute;left:10px;right:10px;bottom:10px;display:{{progShow}};flex-direction:column;gap:5px;padding:8px 10px;border-radius:8px;background:rgba(4,5,7,0.75);backdrop-filter:blur(4px)">
+          <div style="display:flex;justify-content:space-between"><span style="font-size:12px">{{progLabel}}</span><span class="mono lbl">{{pct}}%</span></div>
+          <div class="groove" style="height:5px;overflow:hidden"><div style="height:100%;width:{{pct}}%;background:#7CC4FF;box-shadow:0 0 8px #7CC4FF"></div></div>
+        </div>
+      </div>
+      <div style="display:{{legendShow}};flex-wrap:wrap;gap:14px" class="lbl">
+        <span><span style="color:#3DDC97">●</span> Where expected</span><span><span style="color:#FFB547">●</span> Wrong prop</span><span><span style="color:#FF3B5C">●</span> Dark</span><span><span style="color:#E85CF0">●</span> Wrong colour order</span>
+      </div>
+    </section>
+
+    <div style="display:flex;flex-direction:column;gap:14px;min-width:0">
+      <section class="glass" aria-label="Choose ports" style="display:{{s0}};flex-direction:column;gap:10px;padding:14px">
+        <span style="font-size:18px;font-weight:600">Which ports should the camera map?</span>
+        <span class="lbl" style="font-size:12px">Nothing else is needed: not the props, not their order, not the colour order. Point the webcam at the display and keep it still.</span>
+        <sc-for list="{{portRows}}" as="pr" hint-placeholder-count="4"><button type="button" class="key phys tog" onClick="{{pr.toggle}}" aria-pressed="{{pr.p}}" style="justify-content:flex-start;height:44px;color:{{pr.text}}"><i aria-hidden="true" style="background:{{pr.led}};box-shadow:{{pr.glow}}"></i><span style="display:flex;flex-direction:column"><span style="font-weight:600">Falcon F16 · {{pr.name}}</span><span class="lbl">{{pr.sub}}</span></span></button></sc-for>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:4px"><button type="button" class="cta phys" onClick="{{startScan}}" style="height:38px;padding:0 18px;border-radius:9px;font-size:13px">Start scan</button><span class="lbl">{{estimate}}</span></div>
+      </section>
+
+      <section class="glass" aria-label="Scanning" style="display:{{s1}};flex-direction:column;gap:10px;padding:14px">
+        <span style="font-size:18px;font-weight:600">Scanning…</span>
+        <span style="font-size:13px;color:#C9CDD8">{{scanNote}}</span>
+        <span class="lbl">Brightness is limited to the identify level, so power supplies stay comfortable.</span>
+        <div><button type="button" class="key phys" onClick="{{cancelScan}}" style="height:32px;padding:0 14px;border-radius:8px;font-size:12px">Cancel</button></div>
+      </section>
+
+      <section class="glass" aria-label="Detected layout" style="display:{{s2}};flex-direction:column;gap:10px;padding:14px">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-size:18px;font-weight:600">Found 5 props</span><button type="button" class="key phys" onClick="{{rescan}}" style="height:28px;padding:0 10px;border-radius:7px;font-size:11px">Scan again</button></div>
+        <span class="mono lbl">{{portSummary}}</span>
+        <sc-for list="{{proposals}}" as="pp" hint-placeholder-count="5">
+          <div style="display:flex;overflow:hidden;border-radius:9px;background:rgba(10,11,15,0.6);border:1px solid rgba(255,255,255,0.07);opacity:{{pp.rowOpacity}}">
+            <span aria-hidden="true" style="flex:none;width:5px;background:{{pp.hex}};box-shadow:{{pp.glow}}"></span>
+            <div style="flex:1;min-width:0;padding:8px 10px;display:flex;flex-direction:column;gap:5px">
+              <div style="display:flex;align-items:center;gap:8px"><input class="txt" id="{{pp.id}}" type="text" value="{{pp.name}}" onInput="{{pp.setName}}" aria-label="{{pp.aria}}" style="flex:1;min-width:0"><span class="mono lbl" style="white-space:nowrap">{{pp.port}} · {{pp.order}} · {{pp.conf}}</span><button type="button" class="key phys" onClick="{{pp.toggleIgnore}}" aria-pressed="{{pp.ignP}}" style="height:28px;padding:0 10px;border-radius:7px;font-size:11px;color:{{pp.ignText}}">{{pp.ignLabel}}</button></div>
+              <span class="lbl">{{pp.detail}}</span>
+            </div>
+          </div>
+        </sc-for>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px"><button type="button" class="cta phys" onClick="{{apply}}" style="height:38px;padding:0 18px;border-radius:9px;font-size:13px">{{keptLabel}}</button><span class="lbl">One undo step. Addresses are worked out for you.</span></div>
+      </section>
+
+      <section class="glass" aria-label="Verify" style="display:{{s3}};flex-direction:column;gap:10px;padding:14px">
+        <span style="font-size:18px;font-weight:600">Visual check</span>
+        <span class="lbl" style="font-size:12px">Run this whenever something changes: at setup, before doors, after a repair. It compares what the camera sees with the patch and names the problem.</span>
+        <div style="display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:8px;background:rgba(10,11,15,0.6);border:1px dashed rgba(255,181,71,0.35)">
+          <span class="lbl">Try it: simulate a mistake on site</span>
+          <button type="button" class="key phys tog" onClick="{{fSwap.toggle}}" aria-pressed="{{fSwap.p}}" style="color:{{fSwap.text}}"><i aria-hidden="true" style="background:{{fSwap.led}};box-shadow:{{fSwap.glow}}"></i>{{fSwap.label}}</button>
+          <button type="button" class="key phys tog" onClick="{{fBrk.toggle}}" aria-pressed="{{fBrk.p}}" style="color:{{fBrk.text}}"><i aria-hidden="true" style="background:{{fBrk.led}};box-shadow:{{fBrk.glow}}"></i>{{fBrk.label}}</button>
+          <button type="button" class="key phys tog" onClick="{{fOrder.toggle}}" aria-pressed="{{fOrder.p}}" style="color:{{fOrder.text}}"><i aria-hidden="true" style="background:{{fOrder.led}};box-shadow:{{fOrder.glow}}"></i>{{fOrder.label}}</button>
+        </div>
+        <div><button type="button" class="cta phys" onClick="{{runVerify}}" style="height:38px;padding:0 18px;border-radius:9px;font-size:13px">{{verifyLabel}}</button></div>
+        <span style="display:{{perShow}};font-size:14px;font-weight:600;color:{{verdictColor}}">{{verdict}}</span>
+        <div style="display:{{perShow}};flex-direction:column;gap:6px">
+          <sc-for list="{{per}}" as="r" hint-placeholder-count="5"><div style="display:grid;grid-template-columns:92px minmax(0,1fr) 40px;gap:8px;align-items:center"><span style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{r.name}}</span><div class="groove" title="{{r.label}}" style="height:6px;overflow:hidden"><div style="height:100%;width:{{r.w}}%;background:{{r.bar}}"></div></div><span class="mono lbl" style="text-align:right">{{r.pct}}%</span></div></sc-for>
+        </div>
+        <div style="display:{{faultShow}};flex-direction:column;gap:8px">
+          <sc-for list="{{faults}}" as="f" hint-placeholder-count="0"><div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:9px 10px;border-radius:8px;background:rgba(60,40,10,0.55);border:1px solid rgba(255,181,71,0.45)"><span style="flex:1 1 220px;min-width:0;font-size:12px">{{f.text}}</span><button type="button" class="key phys" onClick="{{f.apply}}" style="display:{{f.fixShow}};height:28px;padding:0 10px;align-items:center;border-radius:7px;font-size:11px">{{f.fix}}</button><span class="lbl" style="display:{{f.physShow}}">Check the connector there</span></div></sc-for>
+        </div>
+      </section>
+    </div>
+  </div>
+  <span class="lbl" style="position:relative">Sample scan of a sample house. In the product the camera image is live and the scan takes the time shown.</span>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+const PROPS = [
+  { name: 'Roofline', n: 150, port: 1, kind: 'Line', hex: '#2ED8F0', order: 'RGB' },
+  { name: 'Arch 1', n: 50, port: 2, kind: 'Arch', hex: '#3DDC97', order: 'RGB' },
+  { name: 'Arch 2', n: 50, port: 2, kind: 'Arch', hex: '#B5F04D', order: 'RGB', reversed: true },
+  { name: 'Matrix', n: 512, port: 3, kind: 'Matrix', hex: '#9B8CFF', order: 'GRB', nulls: 2 },
+  { name: 'Mega tree', n: 400, port: 4, kind: 'Tree', hex: '#FF5C8A', order: 'RGB' },
+];
+const VW = 640, VH = 400; const SCAN_TICKS = 64, VERIFY_TICKS = 30;
+const WIRE = { corner: 3, vertical: true, zig: true };
+const matrixXY = (k, w, h, cfg) => {
+  let c, r;
+  if (!cfg.vertical) { r = Math.floor(k / w); c = k % w; if (cfg.zig && r % 2) c = w - 1 - c; } else { c = Math.floor(k / h); r = k % h; if (cfg.zig && c % 2) r = h - 1 - r; }
+  return [cfg.corner === 1 || cfg.corner === 3 ? w - 1 - c : c, cfg.corner >= 2 ? h - 1 - r : r];
+};
+const posOf = (p, i) => {
+  if (p === 0) { const t = i / 149; return t < 0.5 ? [30 + t * 2 * 290, 160 - t * 2 * 110] : [320 + (t - 0.5) * 2 * 290, 50 + (t - 0.5) * 2 * 110]; }
+  if (p === 1 || p === 2) { const cx = p === 1 ? 80 : 190; const k = PROPS[p].reversed ? 49 - i : i; const a = Math.PI - (k / 49) * Math.PI; return [cx + 50 * Math.cos(a), 390 - 50 * Math.sin(a)]; }
+  if (p === 3) { const [x, y] = matrixXY(i, 32, 16, WIRE); return [254 + x * 6, 196 + y * 6]; }
+  const s = Math.floor(i / 50), j = i % 50; const bx = 490 + (s / 7) * 140; const t = j / 49; return [bx + (560 - bx) * t, 390 - t * 220];
+};
+// slight camera perspective so it reads as a photo, not a diagram
+const cam = ([x, y]) => [x + (y - 200) * 0.06 + (x - 320) * 0.02, y * 0.94 + 14 + (x - 320) * 0.025];
+const gray = (j) => (j + 1) ^ ((j + 1) >> 1);
+const PIX = []; PROPS.forEach((p, pi) => { for (let i = 0; i < p.n; i++) { const [x, y] = cam(posOf(pi, i)); PIX.push({ pi, i, w: i + (p.nulls || 0), x: (x / VW * 100).toFixed(2), y: (y / VH * 100).toFixed(2) }); } });
+const STEPS = ['Choose ports', 'Scan', 'Review', 'Verify'];
+class Component extends DCLogic {
+  constructor(p) {
+    super(p);
+    this.state = { step: 0, ports: [true, true, true, true], tick: 0, running: '', names: PROPS.map((p) => p.name), ignored: PROPS.map(() => false),
+      faults: { swap: false, brk: false, order: false }, report: null, applied: false };
+    if (typeof window !== 'undefined') { if (window.__lgScanTimer) clearInterval(window.__lgScanTimer); window.__lgScanTimer = setInterval(() => this.tick(), 100); }
+  }
+  tick() {
+    const s = this.state; if (!s.running) return;
+    const t = s.tick + 1;
+    if (s.running === 'scan' && t >= SCAN_TICKS) return this.setState({ running: '', tick: 0, step: 2 });
+    if (s.running === 'verify' && t >= VERIFY_TICKS) return this.setState({ running: '', tick: 0, report: this.verify() });
+    this.setState({ tick: t });
+  }
+  verify() {
+    const f = this.state.faults; const per = PROPS.map((p) => ({ ok: p.n, bad: 0 })); const status = {};
+    PIX.forEach((px) => {
+      let st = 'ok';
+      if (f.swap && (px.pi === 1 || px.pi === 2 || px.pi === 4)) st = 'wrong';
+      if (f.brk && px.pi === 4 && px.i >= 300) st = 'dark';
+      if (f.order && px.pi === 3) st = 'order';
+      if (st !== 'ok') { per[px.pi].ok--; per[px.pi].bad++; } status[px.pi + ':' + px.i] = st;
+    });
+    const faults = [];
+    if (f.swap) faults.push({ kind: 'swap', text: 'Ports 2 and 4 are swapped: the arches light where the tree should be, and the tree where the arches should be.', fix: 'Swap ports 2 and 4', physical: false });
+    if (f.brk) faults.push({ kind: 'brk', text: 'Mega tree is dark from pixel 301 to 400: data break between pixel 300 and 301 (string 7, node 1).', fix: '', physical: true });
+    if (f.order) faults.push({ kind: 'order', text: 'Matrix shows red where green is expected: colour order is RGB on the wire, not GRB.', fix: 'Set Matrix to RGB', physical: false });
+    return { per, status, faults };
+  }
+  rgba(h, a) { const n = parseInt(h.slice(1), 16); return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')'; }
+  glow(h, g) { return '0 0 6px ' + this.rgba(h, 0.9 * g) + ', 0 0 12px ' + this.rgba(h, 0.55 * g) + ', 0 0 22px ' + this.rgba(h, 0.25 * g); }
+  renderVals() {
+    const s = this.state; const step = s.step; const portOn = (port) => s.ports[port - 1];
+    const scanFrame = s.running === 'scan' ? s.tick : -1;
+    let frameLabel = ''; let bitOf = null;
+    if (scanFrame >= 0) {
+      if (scanFrame < 6) { frameLabel = 'Sync marker'; bitOf = () => scanFrame % 2 === 0; }
+      else if (scanFrame < 58) { const f = Math.floor((scanFrame - 6) / 2.6); const bit = f >> 1, comp = f & 1; frameLabel = 'Bit ' + (bit + 1) + ' of 10' + (comp ? ' · complement' : ''); bitOf = (w) => !!(((gray(w) >> bit) & 1) ^ comp); }
+      else { frameLabel = 'End marker'; bitOf = () => scanFrame % 2 === 0; }
+    }
+    const rep = s.report; const vrun = s.running === 'verify';
+    const pixels = PIX.map((px) => {
+      const p = PROPS[px.pi]; const on = portOn(p.port); let c = '#1A1D26', o = 0.55, sz = 3, sh = 'none';
+      if (step === 0) { c = '#2A2E3A'; o = on ? 0.8 : 0.25; }
+      else if (step === 1) { const lit = on && bitOf && bitOf(px.w); c = lit ? '#FFF6E0' : '#1A1D26'; o = lit ? 1 : 0.5; sz = lit ? 4 : 3; sh = lit ? '0 0 6px rgba(255,246,224,0.9)' : 'none'; }
+      else if (step === 2) { const ign = s.ignored[px.pi]; c = ign ? '#3A3E4A' : p.hex; o = ign ? 0.5 : 1; sz = 4; sh = ign ? 'none' : '0 0 5px ' + this.rgba(p.hex, 0.7); }
+      else {
+        if (vrun) { const lit = !!((gray(px.i + px.pi * 7) >> (s.tick % 9)) & 1); c = lit ? '#FFF6E0' : '#1A1D26'; o = lit ? 1 : 0.5; sz = lit ? 4 : 3; }
+        else if (rep) { const st = rep.status[px.pi + ':' + px.i]; c = st === 'ok' ? '#3DDC97' : st === 'dark' ? '#FF3B5C' : st === 'wrong' ? '#FFB547' : '#E85CF0'; o = st === 'ok' ? 0.55 : 1; sz = st === 'ok' ? 3 : 5; sh = st === 'ok' ? 'none' : '0 0 6px ' + c; }
+        else { c = p.hex; o = 0.8; sz = 4; }
+      }
+      return { x: px.x, y: px.y, c, o, sz, sh };
+    });
+    const portRows = [1, 2, 3, 4].map((port) => {
+      const ps = PROPS.filter((p) => p.port === port); const on = portOn(port);
+      return { name: 'Port ' + port, sub: 'Up to 1,024 pixels · wiring unknown', p: on ? 'true' : 'false', led: on ? '#7CC4FF' : '#2A2E3A', glow: on ? this.glow('#7CC4FF', 0.7) : 'none', text: on ? '#E8EAF0' : '#6E7486',
+        toggle: () => { const a = this.state.ports.slice(); a[port - 1] = !a[port - 1]; this.setState({ ports: a }); }, hide: ps.length ? '' : '' };
+    });
+    const nPorts = s.ports.filter(Boolean).length;
+    const proposals = PROPS.map((p, pi) => {
+      let detail = '';
+      if (p.kind === 'Line') detail = 'Line · ' + p.n + ' px · along the roof edge';
+      if (p.kind === 'Arch') detail = 'Arch · ' + p.n + ' px' + (p.reversed ? ' · wired right to left (reverse set)' : ' · wired left to right');
+      if (p.kind === 'Matrix') detail = 'Matrix 32 × 16 · starts bottom-right · columns · serpentine · 2 null pixels before it';
+      if (p.kind === 'Tree') detail = 'Tree · 8 strings × 50 · data enters at the base of each string';
+      const conf = [99, 98, 97, 99, 96][pi];
+      return { id: 'prop-' + pi, hex: p.hex, glow: this.glow(p.hex, 0.5), name: s.names[pi], kind: p.kind, detail, port: 'Port ' + p.port, order: p.order, conf: conf + '%',
+        setName: (e) => { const a = this.state.names.slice(); a[pi] = e.target.value; this.setState({ names: a }); }, aria: 'Name for detected ' + p.kind.toLowerCase() + ' on port ' + p.port,
+        ignP: s.ignored[pi] ? 'true' : 'false', ignLabel: s.ignored[pi] ? 'Ignored' : 'Keep', ignText: s.ignored[pi] ? '#6E7486' : '#E8EAF0',
+        toggleIgnore: () => { const a = this.state.ignored.slice(); a[pi] = !a[pi]; this.setState({ ignored: a }); }, rowOpacity: s.ignored[pi] ? '0.5' : '1' };
+    });
+    const kept = s.ignored.filter((x) => !x).length;
+    const fTog = (key, label) => { const on = s.faults[key]; return { label, p: on ? 'true' : 'false', led: on ? '#FFB547' : '#2A2E3A', glow: on ? this.glow('#FFB547', 0.7) : 'none', text: on ? '#E8EAF0' : '#A3A8B8',
+      toggle: () => this.setState({ faults: { ...this.state.faults, [key]: !on }, report: null }) }; };
+    const steps = STEPS.map((name, i) => ({ name, num: i + 1, cur: i === step ? 'step' : 'false', color: i === step ? '#E8EAF0' : i < step ? '#A3A8B8' : '#6E7486',
+      dot: i < step ? '#3DDC97' : i === step ? '#7CC4FF' : '#2A2E3A', dotGlow: i === step ? this.glow('#7CC4FF', 0.7) : 'none', dotText: i <= step ? '#0A0C10' : '#6E7486', mark: i < step ? '✓' : String(i + 1),
+      go: () => { if (i <= step || (i === 3 && s.applied)) this.setState({ step: i, running: '', tick: 0 }); } }));
+    const pct = s.running === 'scan' ? Math.round(s.tick / SCAN_TICKS * 100) : s.running === 'verify' ? Math.round(s.tick / VERIFY_TICKS * 100) : 0;
+    const total = PROPS.reduce((a, p) => a + (portOn(p.port) ? p.n : 0), 0);
+    const per = rep ? rep.per.map((r, pi) => ({ name: s.names[pi], hex: PROPS[pi].hex, pct: Math.round(r.ok / PROPS[pi].n * 100), w: (r.ok / PROPS[pi].n * 100).toFixed(1), bar: r.bad ? '#FFB547' : '#3DDC97', label: r.bad ? r.bad + ' pixels need attention' : 'All ' + PROPS[pi].n + ' pixels where expected' })) : [];
+    const faults = rep ? rep.faults.map((f) => ({ text: f.text, fixShow: f.physical ? 'none' : 'inline-flex', physShow: f.physical ? 'inline' : 'none', fix: f.fix,
+      apply: () => { const fl = { ...this.state.faults, [f.kind]: false }; this.setState({ faults: fl, report: null }); } })) : [];
+    const okAll = rep && !rep.faults.length;
+    return {
+      steps, pixels,
+      camLabel: ['Webcam · Studio host · 1920 × 1080 · 30 fps', 'Scanning · ' + frameLabel, 'Detected layout', vrun ? 'Verifying · flashing a short code per prop' : rep ? 'Verify result' : 'Ready to verify'][step],
+      camDot: s.running ? '#FF3B5C' : '#3DDC97', camGlow: s.running ? this.glow('#FF3B5C', 0.8) : this.glow('#3DDC97', 0.5),
+      progShow: s.running ? 'block' : 'none', pct,
+      progLabel: s.running === 'scan' ? 'Decoded ' + Math.round(total * Math.min(1, s.tick / (SCAN_TICKS - 6))).toLocaleString('en-US') + ' of ' + total.toLocaleString('en-US') + ' pixels' : 'Checking ' + total.toLocaleString('en-US') + ' pixels against the patch',
+      s0: step === 0 ? 'flex' : 'none', s1: step === 1 ? 'flex' : 'none', s2: step === 2 ? 'flex' : 'none', s3: step === 3 ? 'flex' : 'none',
+      portRows, estimate: nPorts ? nPorts + ' port' + (nPorts > 1 ? 's' : '') + ' · about ' + Math.max(4, nPorts * 3) + ' s with the webcam' : 'Pick at least one port',
+      startScan: () => { if (nPorts) this.setState({ step: 1, running: 'scan', tick: 0 }); },
+      cancelScan: () => this.setState({ step: 0, running: '', tick: 0 }),
+      scanNote: s.running === 'scan' ? 'Every pixel flashes its own binary code. The camera reads the codes, so the order you wired in does not matter.' : '',
+      proposals, keptLabel: 'Apply ' + kept + ' prop' + (kept === 1 ? '' : 's') + ' and patch',
+      portSummary: 'Port 1: 150 px · Port 2: 100 px (2 arches) · Port 3: 514 wired, 2 null, 512 lit · Port 4: 400 px',
+      apply: () => this.setState({ applied: true, step: 3, report: null }),
+      rescan: () => this.setState({ step: 1, running: 'scan', tick: 0 }),
+      runVerify: () => this.setState({ running: 'verify', tick: 0, report: null }), verifyLabel: vrun ? 'Verifying…' : rep ? 'Run verify again' : 'Run verify',
+      fSwap: fTog('swap', 'Swap port 2 and 4 cables'), fBrk: fTog('brk', 'Break the tree data line at pixel 300'), fOrder: fTog('order', 'Use an RGB strip on the matrix'),
+      perShow: rep ? 'flex' : 'none', per, faults, okShow: okAll ? 'flex' : 'none', faultShow: rep && rep.faults.length ? 'flex' : 'none',
+      verdict: rep ? (okAll ? 'Every pixel is where the patch says it is.' : rep.faults.length + ' fault' + (rep.faults.length > 1 ? 's' : '') + ' found') : '',
+      verdictColor: okAll ? '#3DDC97' : '#FFB547',
+      legendShow: step === 3 && rep ? 'flex' : 'none',
+    };
+  }
+}
+
+</script>
+</body>
+</html>

@@ -87,3 +87,64 @@ jobs:
       - run: rustup override set stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # Studio (apps/studio, 07 §3.2 / §27; M1 Foundations exit criterion: green on
+  # Linux, macOS and Windows). Lint includes the design-token rules
+  # (luxgraph/no-raw-color, luxgraph/no-raw-shadow, 07 §7.1) and Prettier.
+  # Playwright e2e + visual goldens (07 §7.11) run on Linux, where goldens are
+  # generated.
+  studio:
+    name: studio (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4  # version from package.json "packageManager"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -C apps/studio lint
+      - run: pnpm -C apps/studio typecheck
+      - run: pnpm -C apps/studio test
+
+  # e2e + visual goldens run inside the pinned official Playwright image: the
+  # goldens are pixel-compared (07 §7.11), and fonts/Skia/SwiftShader output
+  # differ between hosts, so they are generated and checked only in this image
+  # (locally: apps/studio/scripts/playwright-docker.sh). The tag must equal the
+  # exact @playwright/test version (enforced by tests/node/playwright-image.test.ts).
+  studio-e2e:
+    name: studio e2e + visual
+    runs-on: ubuntu-latest
+    container:
+      image: mcr.microsoft.com/playwright:v1.63.0-noble
+      options: --ipc=host --init
+    env:
+      # GitHub sets HOME=/github/home in containers; the image's browsers and
+      # corepack are set up for root, and the local script uses /root too.
+      HOME: /root
+    steps:
+      - uses: actions/checkout@v4
+      # Same toolchain as the local script: the image's own Node, pnpm via
+      # corepack at the version in package.json "packageManager".
+      - name: Enable pnpm (corepack)
+        run: |
+          corepack enable
+          corepack install
+          pnpm --version
+      - run: pnpm install --frozen-lockfile
+      - name: e2e + visual (Playwright, Chromium)
+        run: pnpm -C apps/studio e2e
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            apps/studio/playwright-report/
+            apps/studio/test-results/
+          retention-days: 7
