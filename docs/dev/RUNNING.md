@@ -394,7 +394,8 @@ lux-engine studio --bind 0.0.0.0:7700 --allow-host foh.local
    and receives a stored device token (in `<config_dir>/tokens.json`, revocable with
    `lux-engine token revoke NAME`). At most 16 codes are outstanding; a code is void after
    5 wrong guesses in total, and 10 failures from one address lock it out for 10 minutes
-   (`429`). A code can also authenticate one WebSocket session directly:
+   (`429`). The lockout refuses codes and unknown tokens from that address; a valid token
+   still connects, so another local process cannot lock the Studio out of its engine. A code can also authenticate one WebSocket session directly:
    `session.hello` with `"auth": {"pairing_code": "123456"}`.
 3. *Owner token.* Scripts and `ctl` keep using the owner token from the runtime file.
 

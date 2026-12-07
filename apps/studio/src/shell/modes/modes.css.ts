@@ -40,6 +40,8 @@ export const strip = style([
   {
     display: 'grid',
     gridTemplateRows: 'auto auto minmax(0, 1fr) auto auto',
+    // One column exactly as wide as the strip: long track names never widen it.
+    gridTemplateColumns: 'minmax(0, 1fr)',
     justifyItems: 'center',
     gap: '10px',
     flex: '0 0 auto',

@@ -333,6 +333,22 @@ async fn pairing_codes_issue_persistent_device_tokens() {
         .status;
     }
     assert_eq!(last, 429);
+    // The lockout guards pairing codes and failed credentials, never a valid token: another
+    // process on the same address cannot lock the owner's Studio out of its engine.
+    let mut owner = connect(addr, None).await.unwrap();
+    assert!(owner.hello(None).await["result"].is_object());
+    let mut guesser = connect(addr, None).await.unwrap();
+    let r = guesser
+        .call(
+            "session.hello",
+            json!({
+                "protocol": {"major": 1, "minor": 0},
+                "client": {"name": "guess", "version": "0", "kind": "script"},
+                "auth": {"token": "not-a-token"},
+            }),
+        )
+        .await;
+    assert_eq!(r["error"]["data"]["code"], "RateLimited", "{r}");
     srv.stop();
 }
 
@@ -396,6 +412,13 @@ async fn local_sessions_need_the_engine_page_on_this_machine() {
         ("Host", host.clone()),
         ("Origin", origin.clone()),
         ("Sec-Fetch-Site", "cross-site".into()),
+    ])
+    .await;
+    assert_eq!(r.status, 403);
+    // The engine serves plain HTTP: an https origin is not its own page.
+    let r = local(vec![
+        ("Host", host.clone()),
+        ("Origin", format!("https://{addr}")),
     ])
     .await;
     assert_eq!(r.status, 403);

@@ -165,9 +165,9 @@ engine's machine and OS user; the session token stays in memory and is re-acquir
 engine restart); else the pairing screen. A page from a static server (dev server, preview)
 connects to the remembered engine or shows the connection screen.
 
-**Real-engine e2e.** `tests/e2e/real-engine.spec.ts` starts `target/debug/lux-engine studio
---port 0` (or `LUX_ENGINE_BIN`) with every per-user directory in a temporary folder, opens the
-Studio it serves and checks: connection without pairing, the First Light project, a fader drag
-darkening the engine's pixel output (read by a second script client on a raw rgb8 `pixels`
-stream) as ONE undo entry, undo/redo, save, reopen. It is skipped when the binary is missing
-(`LUX_ENGINE_E2E=1` makes that a failure). Build the engine first: `cargo build -p lux-engine`.
+**Real-engine e2e.** The Playwright project `real` (`apps/studio/tests/real`, `pnpm e2e:real`)
+starts `lux-engine studio --port 0` (or `LUX_ENGINE_BIN`) with every per-user directory in a
+temporary folder, opens the Studio it serves and checks connection without pairing, the First
+Light project, fader gestures against the engine's decoded `pixels` stream (one undo entry per
+drag), undo/redo, save and reopen, a second tab, engine restarts, the Vite dev proxy and the UDP
+output received by `lux-recv`. See [`RUNNING.md`](RUNNING.md) §0.

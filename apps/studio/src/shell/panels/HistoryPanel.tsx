@@ -60,7 +60,7 @@ export function HistoryPanel() {
       <div className={css.toolbar}>
         <Button
           size="compact"
-          disabled={!ctx.canUndo}
+          disabled={!ctx.connected || !ctx.canUndo}
           onClick={() => {
             run('edit.undo');
           }}
@@ -69,7 +69,7 @@ export function HistoryPanel() {
         </Button>
         <Button
           size="compact"
-          disabled={!ctx.canRedo}
+          disabled={!ctx.connected || !ctx.canRedo}
           onClick={() => {
             run('edit.redo');
           }}

@@ -208,12 +208,21 @@ pub fn open_browser(url: &str) -> std::io::Result<()> {
     } else {
         std::process::Command::new("xdg-open")
     };
-    cmd.arg(url)
+    let mut child = cmd
+        .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(drop)
+        .spawn()?;
+    // Reap the launcher when it exits (it returns at once; without a wait it would stay a
+    // zombie for the engine's lifetime). If no thread can be started the browser still
+    // opens; only that zombie remains.
+    let _reaper = std::thread::Builder::new()
+        .name("lux-open-browser".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 #[cfg(test)]

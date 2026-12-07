@@ -243,7 +243,7 @@ function OpenProjectDialog({ onClose }: { onClose: () => void }) {
                   }}
                   onDoubleClick={() => void open(r.path)}
                 >
-                  {r.name !== null && <span className={ui.truncate}>{r.name}</span>}
+                  {r.name !== null && <span className={`${ui.truncate} ${ui.leading}`}>{r.name}</span>}
                   <span className={`${ui.mono} ${ui.truncate}`}>{r.path}</span>
                 </button>
               </li>

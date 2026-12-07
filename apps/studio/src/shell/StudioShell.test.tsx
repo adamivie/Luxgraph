@@ -121,6 +121,30 @@ describe('StudioShell', () => {
     expect(h.services.store.getState().conn.state.kind).toBe('live');
   });
 
+  it('offers Undo in the History panel only while connected', async () => {
+    const h = renderShell({ path: '/perform' });
+    await h.connect();
+    fireEvent.click(await screen.findByRole('button', { name: 'Mute Wash' }));
+    await waitFor(() => {
+      expect(h.services.store.getState().history.canUndo).toBe(true);
+    });
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const input = await screen.findByRole('combobox');
+    fireEvent.change(input, { target: { value: 'Show History panel' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    const undo = await screen.findByRole('button', { name: 'Undo' });
+    await waitFor(() => {
+      expect(undo).not.toHaveAttribute('aria-disabled');
+    });
+    act(() => {
+      h.m1a.engine.refuseConnections = true;
+      h.m1a.engine.dropAll();
+    });
+    await screen.findByText(/Reconnecting to the engine/);
+    // The engine keeps the history; nothing can be undone until it is reachable again.
+    expect(screen.getByRole('button', { name: 'Undo' })).toHaveAttribute('aria-disabled', 'true');
+  });
+
   it('lists controllers with health chips in Output mode', async () => {
     const h = renderShell({ path: '/output' });
     await h.connect();

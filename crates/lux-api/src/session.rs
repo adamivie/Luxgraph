@@ -195,13 +195,26 @@ fn authenticate(
         return Ok(RoleGrant::builtin(Role::Admin, kind));
     }
     let now = Instant::now();
+    // A valid token is honoured even while the address is locked out. The lockout (01 §15.3)
+    // protects the 6-digit pairing codes; tokens are 256-bit random secrets that it does not
+    // make any harder to guess, and refusing them would let any process sharing the address
+    // (every local process on loopback) lock the owner's Studio and CLI out of the engine.
+    if let Some(HelloAuth::Token { token }) = auth
+        && let Some(grant) = ctx.auth.verify(token, kind)
+    {
+        if ctx.limiter.check(peer.ip(), now).is_ok() {
+            ctx.limiter.success(peer.ip());
+        }
+        return Ok(grant);
+    }
     if let Err(wait) = ctx.limiter.check(peer.ip(), now) {
         return Err(LuxError::RateLimited {
             retry_after_ms: u32::try_from(wait.as_millis()).unwrap_or(u32::MAX),
         });
     }
     let grant = match auth {
-        Some(HelloAuth::Token { token }) => ctx.auth.verify(token, kind),
+        // Verified above: an unknown token is a failed attempt.
+        Some(HelloAuth::Token { .. }) | None => None,
         // A pairing code in `hello` authenticates this session only (no token is issued;
         // devices that reconnect pair over REST, `POST /api/v1/pair`).
         Some(HelloAuth::Pairing { pairing_code }) => {
@@ -210,7 +223,6 @@ fn authenticate(
                 Some(RoleGrant::new(r.role, kind, perms))
             })
         }
-        None => None,
     };
     if let Some(g) = grant {
         ctx.limiter.success(peer.ip());

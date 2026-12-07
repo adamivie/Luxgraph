@@ -59,7 +59,7 @@ eslint-rules/ local ESLint plugin `luxgraph` (no-raw-color, no-raw-shadow) + tes
 tests/
   setup/      vitest setup (jest-dom matchers, cleanup)
   node/       node-environment tests (repo hygiene)
-  e2e/        Playwright functional tests (mock engine bridge; real-engine.spec.ts is superseded by real/)
+  e2e/        Playwright functional tests (mock engine bridge)
   real/       Playwright tests against the real engine binary (project `real`)
   mock-engine/ MockEngine (follows the M1 engine's protocol), LXB1 test encoder
   visual/     Playwright screenshot goldens (VD-1…VD-10, 07 §7.11)

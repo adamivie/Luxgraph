@@ -59,9 +59,8 @@ export default defineConfig({
     trace: 'retain-on-failure',
   },
   projects: [
-    // Mock engine only. `real-engine.spec.ts` (+ fixtures/realEngine.ts) is the earlier real-engine
-    // smoke test, superseded by the `real` project; it is excluded here and can be deleted.
-    { name: 'e2e', testDir: './tests/e2e', testIgnore: 'real-engine.spec.ts', use: chromium },
+    // Mock engine only.
+    { name: 'e2e', testDir: './tests/e2e', use: chromium },
     { name: 'visual', testDir: './tests/visual', use: chromium },
     // The real app (`pnpm e2e:real`): each test starts the real `lux-engine studio` serving this
     // build on its own origin (tests/real/fixtures/engine.ts). Functional, not pixel-golden.

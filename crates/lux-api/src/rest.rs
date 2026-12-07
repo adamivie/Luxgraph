@@ -277,7 +277,12 @@ fn local_refusal(
     let Some(origin) = header_value(headers, "origin") else {
         return Some("no Origin header (not a browser page)");
     };
-    if !crate::auth::OriginPolicy::same_origin(origin, host) {
+    // Exactly `http://<Host>`: the engine serves plain HTTP, so its own page has that origin.
+    let own_page = origin
+        .trim_end_matches('/')
+        .strip_prefix("http://")
+        .is_some_and(|rest| rest.eq_ignore_ascii_case(host.trim()));
+    if !own_page {
         return Some("the page is not served by this engine");
     }
     if header_value(headers, "sec-fetch-site").is_some_and(|s| s != "same-origin") {

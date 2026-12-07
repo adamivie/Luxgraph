@@ -137,6 +137,7 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
       </button>
       <Knob
         label={`${track.name} intensity`}
+        caption="Intensity"
         value={intensity.value}
         min={0}
         max={4}
@@ -154,6 +155,7 @@ function TrackStrip({ track, selected }: { track: TrackView; selected: boolean }
       >
         <Fader
           label={`${track.name} opacity`}
+          caption="Opacity"
           value={opacity.value}
           min={0}
           max={1}
@@ -220,6 +222,7 @@ function MasterStrip() {
       <div ref={faderSlot} className={css.faderSlot}>
         <Fader
           label="Master intensity"
+          caption="Intensity"
           value={binding.value}
           min={0}
           max={1}

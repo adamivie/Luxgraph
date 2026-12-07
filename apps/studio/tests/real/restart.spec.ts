@@ -5,6 +5,7 @@ import {
   expectLive,
   masterFader,
   openStudio,
+  palette,
   projectButton,
   reconnectBanner,
   test,
@@ -100,5 +101,10 @@ test('a clean restart: the Studio reconnects to the saved project', async ({ pag
   await expect(masterFader(page)).toHaveAttribute('aria-valuenow', '0');
   await expect(page.getByRole('slider', { name: SPARKLE_OPACITY })).toHaveAttribute('aria-valuetext', '90%');
   await expect(projectButton(page)).toHaveAccessibleName('Project: First Light');
+  // The new engine starts with an empty history: nothing of the old session's undo state remains.
+  await palette(page, 'Show History panel');
+  await expect(page.getByText('Nothing to undo yet', { exact: false })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Undo', exact: true })).toHaveAttribute('aria-disabled', 'true');
+  await expect(page.getByText(/^Last: /)).toHaveCount(0);
   expect(appErrors(errors)).toEqual([]);
 });
