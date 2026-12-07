@@ -13,14 +13,19 @@
 //! | `Scope` | mask kernel (all five planes × weight) |
 //! | `SendsPre` | composite kernel per pre send (`kernel(accum)`, amount, gain 1) |
 //! | `Composite` | composite kernel per post send (`o·amount`, `i`), then the strip's blend |
-//! | `MasterOut` | epilogue kernel: grand master × fade → flash → sanitize (no limiter, 09 D7) |
+//! | `Inserts` | per insert: the effect instance's kernels (recorded by the caller through an [`InsertRecorder`], reading the strip frame as its effect input), then the dry/wet lerp kernel |
+//! | `MasterOut` | master meters (pre), epilogue kernel: grand master × fade → flash → sanitize (no limiter, 09 D7), master meters (post) |
 //!
 //! Every blend goes through the shared WGSL library [`lux_render::blend_gpu`], whose functions
 //! mirror the CPU reference [`lux_render::blend::blend_pixel`] (same formulas, f32 math; the
 //! frame planes are f16, so results agree to f16 precision).
 //!
-//! Not on the GPU in M1d (the CPU executor covers them): insert effect chains (an `Inserts`
-//! op passes its input through) and meters (read them from the CPU mixer).
+//! **Meters** (05 §6.4) are fused next to each strip's composite: one single-workgroup
+//! reduction per contributing strip sums luminance, RGB and the peak of the strip's source
+//! scaled by `o·i` into the meter buffer (exactly the CPU's `measure(src).scaled(o·i)`), and the
+//! master is metered before and after the epilogue. The buffer is read back through a
+//! `ReadbackRing` by the caller ([`MixerGpu::meter_buffer`], [`MixerGpu::decode_meters`]); the
+//! means are formed on the CPU after the readback.
 //!
 //! Recording allocates nothing in our code: bind groups for every op and every candidate
 //! source are created up front ([`MixerGpu::new`]).
@@ -36,6 +41,7 @@ use lux_render::gpu::{
 };
 
 use crate::exec::MixerRt;
+use crate::meters::{MeterBlock, StripMeter};
 use crate::program::{FrameSlot, MixOp, MixerProgram, Src};
 use crate::routing::SendTap;
 
@@ -47,6 +53,12 @@ const COMPOSITE_UNIFORM: u64 = 16;
 const EPILOGUE_UNIFORM: u64 = 32;
 /// Workgroup size of every mixer kernel.
 const WORKGROUP: u32 = 256;
+/// Bytes of the dry/wet lerp uniform (`t`, `n`, pad).
+const LERP_UNIFORM: u64 = 16;
+/// Bytes of a meter uniform (`k`, `slot`, `n`, pad).
+const METER_UNIFORM: u64 = 16;
+/// `f32`s per meter slot in the meter buffer: `Σluma, peak, Σr, Σg, Σb`, pad.
+pub const METER_FLOATS: usize = 8;
 
 const PRELUDE: &str = r"
 fn lux_load(rgbw: vec2<u32>, a: f32) -> LuxPx {
@@ -93,6 +105,72 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = lux_load(rgbw[i], alpha[i]);
     rgbw[i] = lux_pack(p.c * k);
     alpha[i] = p.a * k;
+}
+";
+
+const LERP_MAIN: &str = r"
+struct Lerp { t: f32, n: u32, pad0: u32, pad1: u32 }
+@group(0) @binding(0) var<storage, read_write> d_rgbw: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read_write> d_a: array<f32>;
+@group(0) @binding(2) var<storage, read> s_rgbw: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> s_a: array<f32>;
+@group(0) @binding(4) var<uniform> u: Lerp;
+
+// Premultiplied dry/wet (05 §6.2): d + (s − d)·t on all five planes; t ≥ 1 is the wet copy
+// (as on the CPU, which copies instead of interpolating).
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= u.n) { return; }
+    let s = lux_load(s_rgbw[i], s_a[i]);
+    if (u.t >= 1.0) {
+        d_rgbw[i] = lux_pack(s.c);
+        d_a[i] = s.a;
+        return;
+    }
+    let d = lux_load(d_rgbw[i], d_a[i]);
+    d_rgbw[i] = lux_pack(d.c + (s.c - d.c) * u.t);
+    d_a[i] = d.a + (s.a - d.a) * u.t;
+}
+";
+
+const METER_MAIN: &str = r"
+struct Meter { k: f32, slot: u32, n: u32, pad: u32 }
+@group(0) @binding(0) var<storage, read> s_rgbw: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read> s_a: array<f32>;
+@group(0) @binding(2) var<storage, read_write> meters: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform> u: Meter;
+
+var<workgroup> w_sum: array<vec4<f32>, 256>;
+var<workgroup> w_peak: array<f32, 256>;
+
+// One workgroup per meter: strided partial sums per invocation, then a tree reduction. Sums
+// (not means) are written; the CPU divides by the pixel count after the readback.
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) li: u32) {
+    var acc = vec4<f32>(0.0);
+    var peak = 0.0;
+    for (var i = li; i < u.n; i = i + 256u) {
+        let p = lux_load(s_rgbw[i], s_a[i]);
+        let l = lux_luma(p.c);
+        acc = acc + vec4<f32>(l, p.c.x, p.c.y, p.c.z);
+        peak = max(peak, l);
+    }
+    w_sum[li] = acc;
+    w_peak[li] = peak;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride = stride / 2u) {
+        if (li < stride) {
+            w_sum[li] = w_sum[li] + w_sum[li + stride];
+            w_peak[li] = max(w_peak[li], w_peak[li + stride]);
+        }
+        workgroupBarrier();
+    }
+    if (li == 0u) {
+        let t = w_sum[0] * u.k;
+        meters[u.slot * 2u] = vec4<f32>(t.x, w_peak[0] * u.k, t.y, t.z);
+        meters[u.slot * 2u + 1u] = vec4<f32>(t.w, 0.0, 0.0, 0.0);
+    }
 }
 ";
 
@@ -143,104 +221,81 @@ pub enum MixerGpuError {
     /// The program is malformed (see [`MixerProgram::validate`]).
     #[error("mixer program: {0}")]
     Program(#[from] crate::program::ProgramError),
-}
-
-/// Where a composite draw reads from.
-#[derive(Debug)]
-enum DrawSrc {
-    /// The strip's playing instance (bind groups per candidate instance, in `PlayRt` order).
-    Live {
-        strip: u16,
-        instances: Box<[Option<u32>]>,
+    /// The frames given to [`MixerGpu::with_frames`] were not built for this program.
+    #[error("{got} mixer frames for a program with {want}")]
+    Frames {
+        /// Frames given.
+        got: usize,
+        /// Frames the program needs.
+        want: usize,
     },
-    /// A mixer-owned frame.
-    Frame(FrameSlot),
-}
-
-/// One composite dispatch.
-#[derive(Debug)]
-struct Draw {
-    dst: FrameSlot,
-    src: DrawSrc,
-    /// Uniform slot.
-    uniform: u32,
-    /// Bind group per candidate source (`DrawSrc::Frame`: exactly one).
-    groups: Box<[Option<wgpu::BindGroup>]>,
-}
-
-/// A recorded op.
-#[derive(Debug)]
-enum GpuOp {
-    Clear(FrameSlot),
-    /// `EvalTrack { out: Live }`: the strip's source for the following draws.
-    Live {
-        strip: u16,
-    },
-    /// `EvalTrack { out: Frame }`: copy the playing instance into `frame`.
-    Copy {
-        strip: u16,
-        frame: FrameSlot,
-        instances: Box<[Option<u32>]>,
-    },
-    Mask {
-        strip: u16,
-        io: FrameSlot,
-        group: wgpu::BindGroup,
-    },
-    Draw(u32),
-    Master {
-        acc: FrameSlot,
-        group: wgpu::BindGroup,
+    /// A scope mask does not have one weight per pixel (a scope never leaks: the show then
+    /// runs on the CPU mixer, which silences the strip).
+    #[error("scope {scope} has {got} weights for {want} pixels")]
+    ScopeLength {
+        /// Scope index.
+        scope: u16,
+        /// Weights.
+        got: usize,
+        /// Pixels.
+        want: u32,
     },
 }
 
-/// Per-draw decision made by [`MixerGpu::prepare`].
+/// Records insert effect instances for [`MixerGpu::record_with`] (implemented by the engine
+/// over its GPU graph runtimes).
+pub trait InsertRecorder {
+    /// Records graph instance `instance` (an `Effect` graph) into `enc`. Its effect input must
+    /// be bound to the mixer frame [`MixerProgram::insert_io`] names, and its output must land
+    /// in its exported frame (`sources[instance]` of [`MixerGpu::new`]). Returns `false` if
+    /// nothing was recorded; the insert then passes its input through (05 §6.2).
+    fn record_insert(&mut self, instance: u32, enc: &mut FrameEncoder<'_>) -> bool;
+}
+
+/// [`InsertRecorder`] without effects: every insert passes its input through.
 #[derive(Copy, Clone, Debug, Default)]
-struct DrawState {
-    run: bool,
-}
+pub struct NoInserts;
 
-/// A graph instance's exported frame planes (cheap `wgpu` handle clones).
-#[derive(Clone, Debug)]
-pub struct SourcePlanes {
-    /// Packed RGBW plane.
-    pub rgbw: wgpu::Buffer,
-    /// α plane.
-    pub alpha: wgpu::Buffer,
-}
-
-impl From<&GpuFrame> for SourcePlanes {
-    fn from(f: &GpuFrame) -> Self {
-        Self {
-            rgbw: f.rgbw.clone(),
-            alpha: f.alpha.clone(),
-        }
+impl InsertRecorder for NoInserts {
+    fn record_insert(&mut self, _instance: u32, _enc: &mut FrameEncoder<'_>) -> bool {
+        false
     }
 }
 
-/// The mixer's GPU recorder (one per compiled show, moved to Render in the `ShowSwap`).
+/// The mixer-owned frames of a program on the GPU (accumulators, scratch, bus inputs). Built
+/// before the graph instances so insert effect graphs can bind their strip frame as input
+/// ([`MixerFrames::get`]), then moved into [`MixerGpu::with_frames`].
 #[derive(Debug)]
-pub struct MixerGpu {
-    program: Arc<MixerProgram>,
-    pixels: u32,
-    frames: Box<[GpuFrame]>,
-    empty: Box<[bool]>,
-    sources: Box<[Option<SourcePlanes>]>,
-    composite: wgpu::ComputePipeline,
-    mask: wgpu::ComputePipeline,
-    epilogue: wgpu::ComputePipeline,
-    uniforms: wgpu::Buffer,
-    /// Per-tick upload of `staging` into `uniforms` (no `write_buffer` allocation per tick).
-    belt: UploadBelt,
-    staging: Box<[u8]>,
-    ops: Box<[GpuOp]>,
-    draws: Box<[Draw]>,
-    draw_state: Box<[DrawState]>,
-    /// Candidate index of each strip's playing source this tick (`None`: nothing plays or the
-    /// strip is inactive).
-    live: Box<[Option<usize>]>,
-    /// Strips active this tick (solo/mute).
-    active: Box<[bool]>,
+pub struct MixerFrames(Box<[GpuFrame]>);
+
+impl MixerFrames {
+    /// `program.frames` frames of `pixels` pixels (compile side).
+    #[must_use]
+    pub fn new(device: &wgpu::Device, program: &MixerProgram, pixels: u32) -> Self {
+        Self(
+            (0..program.frames)
+                .map(|_| GpuFrame::new(device, pixels))
+                .collect(),
+        )
+    }
+
+    /// Frame `slot`.
+    #[must_use]
+    pub fn get(&self, slot: FrameSlot) -> Option<&GpuFrame> {
+        self.0.get(slot.index())
+    }
+
+    /// Number of frames.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// True if the program has no frames.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -308,10 +363,231 @@ fn whole(buffer: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
     buffer.as_entire_binding()
 }
 
+
+/// Where a composite or meter dispatch reads from.
+#[derive(Clone, Debug)]
+enum DrawSrc {
+    /// The strip's playing instance (bind groups per candidate instance, in `PlayRt` order).
+    Live {
+        strip: u16,
+        instances: Box<[Option<u32>]>,
+    },
+    /// A mixer-owned frame.
+    Frame(FrameSlot),
+}
+
+/// One composite dispatch.
+#[derive(Debug)]
+struct Draw {
+    dst: FrameSlot,
+    src: DrawSrc,
+    /// Uniform slot.
+    uniform: u32,
+    /// Bind group per candidate source (`DrawSrc::Frame`: exactly one).
+    groups: Box<[Option<wgpu::BindGroup>]>,
+}
+
+/// One strip meter reduction (fused next to the strip's composite).
+#[derive(Debug)]
+struct MeterDraw {
+    strip: u16,
+    src: DrawSrc,
+    /// Uniform slot.
+    uniform: u32,
+    /// Bind group per candidate source.
+    groups: Box<[Option<wgpu::BindGroup>]>,
+}
+
+/// One insert of an `Inserts` op: the effect instance, then the dry/wet lerp.
+#[derive(Debug)]
+struct InsertDraw {
+    strip: u16,
+    io: FrameSlot,
+    /// Index into `RoutingTables::inserts`.
+    insert: usize,
+    /// Effect graph instance.
+    instance: u32,
+    /// Uniform slot of the lerp.
+    uniform: u32,
+    /// Lerp bind group (`io` ← instance output).
+    group: wgpu::BindGroup,
+}
+
+/// Master meters: before and after the epilogue.
+#[derive(Debug)]
+struct MasterMeters {
+    pre: (u32, wgpu::BindGroup),
+    post: (u32, wgpu::BindGroup),
+}
+
+/// A recorded op.
+#[derive(Debug)]
+enum GpuOp {
+    Clear(FrameSlot),
+    /// `EvalTrack { out: Live }`: the strip's source for the following draws.
+    Live {
+        strip: u16,
+    },
+    /// `EvalTrack { out: Frame }`: copy the playing instance into `frame`.
+    Copy {
+        strip: u16,
+        frame: FrameSlot,
+        instances: Box<[Option<u32>]>,
+    },
+    Mask {
+        strip: u16,
+        io: FrameSlot,
+        group: wgpu::BindGroup,
+    },
+    Draw(u32),
+    /// Index into `MixerGpu::meter_draws`.
+    Meter(u32),
+    /// Index into `MixerGpu::insert_draws`.
+    Insert(u32),
+    Master {
+        acc: FrameSlot,
+        group: wgpu::BindGroup,
+        meters: Option<MasterMeters>,
+    },
+}
+
+/// Per-draw decision made by [`MixerGpu::prepare`].
+#[derive(Copy, Clone, Debug, Default)]
+struct DrawState {
+    run: bool,
+}
+
+/// Per-insert decision made by [`MixerGpu::prepare`].
+#[derive(Copy, Clone, Debug, Default)]
+struct InsertState {
+    /// The effect runs (strip active, insert not bypassed).
+    run: bool,
+    /// Dry/wet amount of this tick.
+    mix: f32,
+}
+
+/// A graph instance's exported frame planes (cheap `wgpu` handle clones).
+#[derive(Clone, Debug)]
+pub struct SourcePlanes {
+    /// Packed RGBW plane.
+    pub rgbw: wgpu::Buffer,
+    /// α plane.
+    pub alpha: wgpu::Buffer,
+}
+
+impl From<&GpuFrame> for SourcePlanes {
+    fn from(f: &GpuFrame) -> Self {
+        Self {
+            rgbw: f.rgbw.clone(),
+            alpha: f.alpha.clone(),
+        }
+    }
+}
+
+/// The mixer's GPU recorder (one per compiled show, moved to Render in the `ShowSwap`).
+#[derive(Debug)]
+pub struct MixerGpu {
+    program: Arc<MixerProgram>,
+    pixels: u32,
+    frames: Box<[GpuFrame]>,
+    empty: Box<[bool]>,
+    sources: Box<[Option<SourcePlanes>]>,
+    composite: wgpu::ComputePipeline,
+    mask: wgpu::ComputePipeline,
+    epilogue: wgpu::ComputePipeline,
+    lerp: wgpu::ComputePipeline,
+    meter: wgpu::ComputePipeline,
+    uniforms: wgpu::Buffer,
+    /// Meter sums, [`METER_FLOATS`] per slot: strips, then master pre and post (`None`: meters
+    /// are off in the document).
+    meter_buf: Option<wgpu::Buffer>,
+    /// Per-tick upload of `staging` into `uniforms` (no `write_buffer` allocation per tick).
+    belt: UploadBelt,
+    staging: Box<[u8]>,
+    ops: Box<[GpuOp]>,
+    draws: Box<[Draw]>,
+    draw_state: Box<[DrawState]>,
+    meter_draws: Box<[MeterDraw]>,
+    meter_state: Box<[DrawState]>,
+    insert_draws: Box<[InsertDraw]>,
+    insert_state: Box<[InsertState]>,
+    /// Candidate index of each strip's playing source this tick (`None`: nothing plays or the
+    /// strip is inactive).
+    live: Box<[Option<usize>]>,
+    /// Strips active this tick (solo/mute).
+    active: Box<[bool]>,
+}
+
+/// Resources and op lists produced by [`MixerGpu::build`].
+struct Built {
+    ops: Vec<GpuOp>,
+    draws: Vec<Draw>,
+    meter_draws: Vec<MeterDraw>,
+    insert_draws: Vec<InsertDraw>,
+    uniforms: wgpu::Buffer,
+    meter_buf: Option<wgpu::Buffer>,
+    composite: wgpu::ComputePipeline,
+    mask: wgpu::ComputePipeline,
+    epilogue: wgpu::ComputePipeline,
+    lerp: wgpu::ComputePipeline,
+    meter: wgpu::ComputePipeline,
+}
+
+/// Bind group layouts of the mixer kernels.
+struct Layouts {
+    composite: wgpu::BindGroupLayout,
+    lerp: wgpu::BindGroupLayout,
+    mask: wgpu::BindGroupLayout,
+    epilogue: wgpu::BindGroupLayout,
+    meter: wgpu::BindGroupLayout,
+}
+
+/// A uniform binding of `size` bytes at uniform slot `slot`.
+fn uniform_at(uniforms: &wgpu::Buffer, slot: u32, size: u64) -> wgpu::BindingResource<'_> {
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer: uniforms,
+        offset: u64::from(slot) * UNIFORM_STRIDE,
+        size: NonZeroU64::new(size),
+    })
+}
+
+/// A bind group of `(binding, resource)` entries.
+fn bind_group(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    entries: &[wgpu::BindingResource<'_>],
+) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry<'_>> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, r)| wgpu::BindGroupEntry {
+            binding: u32::try_from(i).unwrap_or(u32::MAX),
+            resource: r.clone(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
+    })
+}
+
+/// Writes four little-endian words at uniform slot `slot` of `staging`.
+fn write_words(staging: &mut [u8], slot: u32, words: [u32; 4]) {
+    let at = slot as usize * UNIFORM_STRIDE as usize;
+    if let Some(dst) = staging.get_mut(at..at + 16) {
+        for (c, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *c = w.to_le_bytes();
+        }
+    }
+}
+
 impl MixerGpu {
     /// Builds the pipelines, the mixer-owned frames, the uniform buffer and every bind group
     /// (compile side; blocking). `sources[i]` is graph instance `i`'s exported frame (`None`:
-    /// not on the GPU; strips playing it are silent here). `pixels` must match the frames.
+    /// not on the GPU; strips playing it are silent here, inserts running it pass through).
+    /// `pixels` must match the frames.
     ///
     /// # Errors
     /// [`MixerGpuError`].
@@ -321,30 +597,75 @@ impl MixerGpu {
         pixels: u32,
         sources: Vec<Option<SourcePlanes>>,
     ) -> Result<Self, MixerGpuError> {
+        let frames = MixerFrames::new(device, &program, pixels);
+        Self::with_frames(device, program, pixels, sources, frames)
+    }
+
+    /// [`new`](Self::new) with mixer frames built beforehand ([`MixerFrames::new`] for the same
+    /// program and pixel count), so insert effect instances could bind them as inputs.
+    ///
+    /// # Errors
+    /// [`MixerGpuError`].
+    pub fn with_frames(
+        device: &wgpu::Device,
+        program: Arc<MixerProgram>,
+        pixels: u32,
+        sources: Vec<Option<SourcePlanes>>,
+        frames: MixerFrames,
+    ) -> Result<Self, MixerGpuError> {
         program.validate()?;
-        let built = capture(device, || Self::build(device, &program, pixels, sources))?;
-        let (parts, ops, draws) = built;
-        let n_draws = draws.len();
+        if frames.len() != usize::from(program.frames) {
+            return Err(MixerGpuError::Frames {
+                got: frames.len(),
+                want: usize::from(program.frames),
+            });
+        }
+        for (i, m) in program.routing.scopes.iter().enumerate() {
+            if m.weights.len() != pixels as usize {
+                return Err(MixerGpuError::ScopeLength {
+                    scope: u16::try_from(i).unwrap_or(u16::MAX),
+                    got: m.weights.len(),
+                    want: pixels,
+                });
+            }
+        }
+        let frames = frames.0;
+        let built = capture(device, || {
+            Self::build(device, &program, pixels, &sources, &frames)
+        })?;
+        let n_frames = frames.len();
+        let strips = program.strips.len();
+        let staging = vec![0u8; usize::try_from(built.uniforms.size()).unwrap_or(0)];
         Ok(Self {
             pixels,
-            draw_state: vec![DrawState::default(); n_draws].into_boxed_slice(),
-            draws: draws.into_boxed_slice(),
-            ops: ops.into_boxed_slice(),
-            ..parts
+            empty: vec![true; n_frames].into_boxed_slice(),
+            frames,
+            sources: sources.into_boxed_slice(),
+            composite: built.composite,
+            mask: built.mask,
+            epilogue: built.epilogue,
+            lerp: built.lerp,
+            meter: built.meter,
+            belt: UploadBelt::new(device, UploadBelt::footprint(built.uniforms.size()), 1),
+            staging: staging.into_boxed_slice(),
+            uniforms: built.uniforms,
+            meter_buf: built.meter_buf,
+            ops: built.ops.into_boxed_slice(),
+            draw_state: vec![DrawState::default(); built.draws.len()].into_boxed_slice(),
+            draws: built.draws.into_boxed_slice(),
+            meter_state: vec![DrawState::default(); built.meter_draws.len()].into_boxed_slice(),
+            meter_draws: built.meter_draws.into_boxed_slice(),
+            insert_state: vec![InsertState::default(); built.insert_draws.len()]
+                .into_boxed_slice(),
+            insert_draws: built.insert_draws.into_boxed_slice(),
+            live: vec![None; strips].into_boxed_slice(),
+            active: vec![false; strips].into_boxed_slice(),
+            program,
         })
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one linear walk of the op list building its GPU resources"
-    )]
-    fn build(
-        device: &wgpu::Device,
-        program: &Arc<MixerProgram>,
-        pixels: u32,
-        sources: Vec<Option<SourcePlanes>>,
-    ) -> (Self, Vec<GpuOp>, Vec<Draw>) {
-        let (composite, composite_layout) = pipeline(
+    fn pipelines(device: &wgpu::Device) -> ([wgpu::ComputePipeline; 5], Layouts) {
+        let (composite, composite_l) = pipeline(
             device,
             "lux.mixer.composite",
             COMPOSITE_MAIN,
@@ -356,13 +677,25 @@ impl MixerGpu {
                 uniform(4, COMPOSITE_UNIFORM),
             ],
         );
-        let (mask, mask_layout) = pipeline(
+        let (lerp, lerp_l) = pipeline(
+            device,
+            "lux.mixer.lerp",
+            LERP_MAIN,
+            &[
+                storage(0, false),
+                storage(1, false),
+                storage(2, true),
+                storage(3, true),
+                uniform(4, LERP_UNIFORM),
+            ],
+        );
+        let (mask, mask_l) = pipeline(
             device,
             "lux.mixer.mask",
             MASK_MAIN,
             &[storage(0, false), storage(1, false), storage(2, true)],
         );
-        let (epilogue, epilogue_layout) = pipeline(
+        let (epilogue, epilogue_l) = pipeline(
             device,
             "lux.mixer.epilogue",
             EPILOGUE_MAIN,
@@ -372,13 +705,56 @@ impl MixerGpu {
                 uniform(2, EPILOGUE_UNIFORM),
             ],
         );
-        let frames: Box<[GpuFrame]> = (0..program.frames)
-            .map(|_| GpuFrame::new(device, pixels))
-            .collect();
+        let (meter, meter_l) = pipeline(
+            device,
+            "lux.mixer.meter",
+            METER_MAIN,
+            &[
+                storage(0, true),
+                storage(1, true),
+                storage(2, false),
+                uniform(3, METER_UNIFORM),
+            ],
+        );
+        (
+            [composite, lerp, mask, epilogue, meter],
+            Layouts {
+                composite: composite_l,
+                lerp: lerp_l,
+                mask: mask_l,
+                epilogue: epilogue_l,
+                meter: meter_l,
+            },
+        )
+    }
 
-        // Draw list: one uniform slot per draw plus one for the epilogue (slot 0).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one linear walk of the op list building its GPU resources"
+    )]
+    fn build(
+        device: &wgpu::Device,
+        program: &MixerProgram,
+        pixels: u32,
+        sources: &[Option<SourcePlanes>],
+        frames: &[GpuFrame],
+    ) -> Built {
+        let ([composite, lerp, mask, epilogue, meter], layouts) = Self::pipelines(device);
+        let meters_on = program.master.meters;
+        let strips = program.strips.len();
+
+        // Uniform slot 0 is the epilogue; every other dispatch gets its own slot.
+        let mut next_uniform: u32 = 1;
+        let mut alloc_uniform = || {
+            let u = next_uniform;
+            next_uniform = next_uniform.saturating_add(1);
+            u
+        };
         let mut draws: Vec<Draw> = Vec::new();
+        let mut meter_draws: Vec<MeterDraw> = Vec::new();
+        let mut insert_draws: Vec<InsertDraw> = Vec::new();
         let mut ops: Vec<GpuOp> = Vec::new();
+        let mut scope_bufs: Vec<(usize, wgpu::Buffer)> = Vec::new();
         let mut live_src: Option<(u16, Box<[Option<u32>]>)> = None;
         let instances_of = |strip: u16| -> Box<[Option<u32>]> {
             program
@@ -387,16 +763,6 @@ impl MixerGpu {
                 .and_then(|s| s.play.as_ref())
                 .map(|p| p.instances.iter().copied().collect())
                 .unwrap_or_default()
-        };
-        let push_draw = |draws: &mut Vec<Draw>, dst: FrameSlot, src: DrawSrc| -> u32 {
-            let k = u32::try_from(draws.len()).unwrap_or(u32::MAX);
-            draws.push(Draw {
-                dst,
-                src,
-                uniform: k + 1,
-                groups: Box::new([]),
-            });
-            k
         };
         for op in &program.ops {
             match *op {
@@ -416,58 +782,80 @@ impl MixerGpu {
                     }
                 },
                 MixOp::Scope { strip, io, scope } => {
-                    let weights = program.routing.scopes.get(usize::from(scope));
-                    let (Some(f), Some(w)) = (frames.get(io.index()), weights) else {
+                    // `with_frames` checked every mask length.
+                    let (Some(_), Some(w)) = (
+                        frames.get(io.index()),
+                        program.routing.scopes.get(usize::from(scope)),
+                    ) else {
                         continue;
                     };
-                    if pixels == 0 || w.weights.len() != pixels as usize {
-                        continue;
+                    let si = usize::from(scope);
+                    if !scope_bufs.iter().any(|(i, _)| *i == si) {
+                        let bytes: Vec<u8> =
+                            w.weights.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        let buf = wgpu::util::DeviceExt::create_buffer_init(
+                            device,
+                            &wgpu::util::BufferInitDescriptor {
+                                label: Some("lux.mixer.scope"),
+                                contents: &bytes,
+                                usage: wgpu::BufferUsages::STORAGE,
+                            },
+                        );
+                        scope_bufs.push((si, buf));
                     }
-                    let bytes: Vec<u8> = w.weights.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    let buf = wgpu::util::DeviceExt::create_buffer_init(
-                        device,
-                        &wgpu::util::BufferInitDescriptor {
-                            label: Some("lux.mixer.scope"),
-                            contents: &bytes,
-                            usage: wgpu::BufferUsages::STORAGE,
-                        },
-                    );
-                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("lux.mixer.scope"),
-                        layout: &mask_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: whole(&f.rgbw),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: whole(&f.alpha),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: whole(&buf),
-                            },
-                        ],
+                    ops.push(GpuOp::Mask {
+                        strip,
+                        io,
+                        group: Self::mask_group(device, &layouts.mask, frames, io, &scope_bufs, si),
                     });
-                    ops.push(GpuOp::Mask { strip, io, group });
                 }
-                // Insert chains are not on the GPU in M1d: pass-through.
-                MixOp::Inserts { .. } => {}
+                MixOp::Inserts { strip, io, .. } => {
+                    let Some(s) = program.strips.get(usize::from(strip)) else {
+                        continue;
+                    };
+                    let range = s.inserts.range();
+                    for (k, ins) in program
+                        .routing
+                        .inserts
+                        .get(range.clone())
+                        .unwrap_or_default()
+                        .iter()
+                        .enumerate()
+                    {
+                        // An insert without a GPU instance passes through, as on the CPU.
+                        let Some(instance) = ins.instance else { continue };
+                        if sources.get(instance as usize).and_then(Option::as_ref).is_none()
+                            || frames.get(io.index()).is_none()
+                        {
+                            continue;
+                        }
+                        let k32 = u32::try_from(insert_draws.len()).unwrap_or(u32::MAX);
+                        insert_draws.push(InsertDraw {
+                            strip,
+                            io,
+                            insert: range.start + k,
+                            instance,
+                            uniform: alloc_uniform(),
+                            // Placeholder; rebuilt with the uniform buffer below.
+                            group: Self::empty_group(device),
+                        });
+                        ops.push(GpuOp::Insert(k32));
+                    }
+                }
                 MixOp::SendsPre { strip, src } | MixOp::Composite { strip, src, .. } => {
                     let Some(s) = program.strips.get(usize::from(strip)) else {
                         continue;
                     };
-                    let src_of =
-                        || match src {
-                            Src::Frame(f) => Some(DrawSrc::Frame(f)),
-                            Src::Live => live_src.as_ref().filter(|(st, _)| *st == strip).map(
-                                |(st, inst)| DrawSrc::Live {
-                                    strip: *st,
-                                    instances: inst.clone(),
-                                },
-                            ),
-                        };
+                    let src_of = || match src {
+                        Src::Frame(f) => Some(DrawSrc::Frame(f)),
+                        Src::Live => live_src
+                            .as_ref()
+                            .filter(|(st, _)| *st == strip)
+                            .map(|(st, inst)| DrawSrc::Live {
+                                strip: *st,
+                                instances: inst.clone(),
+                            }),
+                    };
                     let sends = program
                         .routing
                         .sends
@@ -477,43 +865,78 @@ impl MixerGpu {
                     let tap = if pre { SendTap::Pre } else { SendTap::Post };
                     for send in sends.iter().filter(|x| x.tap == tap) {
                         if let Some(ds) = src_of() {
-                            let k = push_draw(&mut draws, send.frame, ds);
+                            let k = u32::try_from(draws.len()).unwrap_or(u32::MAX);
+                            draws.push(Draw {
+                                dst: send.frame,
+                                src: ds,
+                                uniform: alloc_uniform(),
+                                groups: Box::new([]),
+                            });
                             ops.push(GpuOp::Draw(k));
                         }
                     }
                     if let MixOp::Composite { dst, .. } = *op
                         && let Some(ds) = src_of()
                     {
-                        let k = push_draw(&mut draws, dst, ds);
+                        if meters_on && usize::from(strip) < strips {
+                            let m = u32::try_from(meter_draws.len()).unwrap_or(u32::MAX);
+                            meter_draws.push(MeterDraw {
+                                strip,
+                                src: ds.clone(),
+                                uniform: alloc_uniform(),
+                                groups: Box::new([]),
+                            });
+                            ops.push(GpuOp::Meter(m));
+                        }
+                        let k = u32::try_from(draws.len()).unwrap_or(u32::MAX);
+                        draws.push(Draw {
+                            dst,
+                            src: ds,
+                            uniform: alloc_uniform(),
+                            groups: Box::new([]),
+                        });
                         ops.push(GpuOp::Draw(k));
                     }
                 }
                 MixOp::MasterOut { acc, .. } => {
-                    let Some(f) = frames.get(acc.index()) else {
+                    if frames.get(acc.index()).is_none() {
                         continue;
-                    };
+                    }
+                    let meters = meters_on.then(|| {
+                        let pre = alloc_uniform();
+                        let post = alloc_uniform();
+                        (pre, post)
+                    });
                     ops.push(GpuOp::Master {
                         acc,
-                        group: Self::epilogue_group(device, &epilogue_layout, f, None),
+                        group: Self::empty_group(device),
+                        meters: meters.map(|(pre, post)| MasterMeters {
+                            pre: (pre, Self::empty_group(device)),
+                            post: (post, Self::empty_group(device)),
+                        }),
                     });
                 }
             }
         }
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lux.mixer.uniforms"),
-            size: (draws.len() as u64 + 1) * UNIFORM_STRIDE,
+            size: u64::from(next_uniform) * UNIFORM_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // The epilogue group needs the uniform buffer: rebuild it now that the buffer exists.
-        for op in &mut ops {
-            if let GpuOp::Master { acc, group } = op
-                && let Some(f) = frames.get(acc.index())
-            {
-                *group = Self::epilogue_group(device, &epilogue_layout, f, Some(&uniforms));
-            }
-        }
-        let plane = |src: &DrawSrc, cand: usize| -> Option<(wgpu::Buffer, wgpu::Buffer)> {
+        let meter_buf = meters_on.then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lux.mixer.meters"),
+                size: ((strips + 2) * METER_FLOATS * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
+        // Bind groups that need the uniform / meter buffers.
+        let planes = |src: &DrawSrc, cand: usize| -> Option<(wgpu::Buffer, wgpu::Buffer)> {
             match src {
                 DrawSrc::Frame(f) => frames
                     .get(f.index())
@@ -525,117 +948,162 @@ impl MixerGpu {
                 }
             }
         };
+        let candidates = |src: &DrawSrc| match src {
+            DrawSrc::Frame(_) => 1,
+            DrawSrc::Live { instances, .. } => instances.len(),
+        };
+        for op in &mut ops {
+            if let GpuOp::Master { acc, group, meters } = op
+                && let Some(f) = frames.get(acc.index())
+            {
+                *group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("lux.mixer.epilogue"),
+                    layout: &layouts.epilogue,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: whole(&f.rgbw),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: whole(&f.alpha),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: uniform_at(&uniforms, 0, EPILOGUE_UNIFORM),
+                        },
+                    ],
+                });
+                if let (Some(m), Some(mb)) = (meters.as_mut(), meter_buf.as_ref()) {
+                    for (slot, g) in [&mut m.pre, &mut m.post] {
+                        *g = bind_group(
+                            device,
+                            "lux.mixer.meter",
+                            &layouts.meter,
+                            &[
+                                whole(&f.rgbw),
+                                whole(&f.alpha),
+                                whole(mb),
+                                uniform_at(&uniforms, *slot, METER_UNIFORM),
+                            ],
+                        );
+                    }
+                }
+            }
+        }
         for d in &mut draws {
-            let cands = match &d.src {
-                DrawSrc::Frame(_) => 1,
-                DrawSrc::Live { instances, .. } => instances.len(),
-            };
             let Some(dst) = frames.get(d.dst.index()) else {
                 continue;
             };
-            d.groups = (0..cands)
+            d.groups = (0..candidates(&d.src))
                 .map(|c| {
-                    let (rgbw, alpha) = plane(&d.src, c)?;
+                    let (rgbw, alpha) = planes(&d.src, c)?;
                     if rgbw == dst.rgbw {
                         return None;
                     }
-                    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("lux.mixer.composite"),
-                        layout: &composite_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: whole(&dst.rgbw),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: whole(&dst.alpha),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: whole(&rgbw),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: whole(&alpha),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: &uniforms,
-                                    offset: u64::from(d.uniform) * UNIFORM_STRIDE,
-                                    size: NonZeroU64::new(COMPOSITE_UNIFORM),
-                                }),
-                            },
+                    Some(bind_group(
+                        device,
+                        "lux.mixer.composite",
+                        &layouts.composite,
+                        &[
+                            whole(&dst.rgbw),
+                            whole(&dst.alpha),
+                            whole(&rgbw),
+                            whole(&alpha),
+                            uniform_at(&uniforms, d.uniform, COMPOSITE_UNIFORM),
                         ],
-                    }))
+                    ))
                 })
                 .collect();
         }
-        let n_frames = frames.len();
-        let parts = Self {
-            program: Arc::clone(program),
-            pixels,
-            empty: vec![true; n_frames].into_boxed_slice(),
-            frames,
-            sources: sources.into_boxed_slice(),
+        if let Some(mb) = meter_buf.as_ref() {
+            for m in &mut meter_draws {
+                m.groups = (0..candidates(&m.src))
+                    .map(|c| {
+                        let (rgbw, alpha) = planes(&m.src, c)?;
+                        Some(bind_group(
+                            device,
+                            "lux.mixer.meter",
+                            &layouts.meter,
+                            &[
+                                whole(&rgbw),
+                                whole(&alpha),
+                                whole(mb),
+                                uniform_at(&uniforms, m.uniform, METER_UNIFORM),
+                            ],
+                        ))
+                    })
+                    .collect();
+            }
+        }
+        for d in &mut insert_draws {
+            // Both exist: checked when the draw was created.
+            let (Some(io), Some(Some(src))) = (
+                frames.get(d.io.index()),
+                sources.get(d.instance as usize),
+            ) else {
+                continue;
+            };
+            d.group = bind_group(
+                device,
+                "lux.mixer.lerp",
+                &layouts.lerp,
+                &[
+                    whole(&io.rgbw),
+                    whole(&io.alpha),
+                    whole(&src.rgbw),
+                    whole(&src.alpha),
+                    uniform_at(&uniforms, d.uniform, LERP_UNIFORM),
+                ],
+            );
+        }
+        Built {
+            ops,
+            draws,
+            meter_draws,
+            insert_draws,
+            uniforms,
+            meter_buf,
             composite,
             mask,
             epilogue,
-            staging: vec![0u8; usize::try_from(uniforms.size()).unwrap_or(0)].into_boxed_slice(),
-            belt: UploadBelt::new(device, UploadBelt::footprint(uniforms.size()), 1),
-            uniforms,
-            ops: Box::new([]),
-            draws: Box::new([]),
-            draw_state: Box::new([]),
-            live: vec![None; program.strips.len()].into_boxed_slice(),
-            active: vec![false; program.strips.len()].into_boxed_slice(),
-        };
-        (parts, ops, draws)
+            lerp,
+            meter,
+        }
     }
 
-    fn epilogue_group(
+    fn mask_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        f: &GpuFrame,
-        uniforms: Option<&wgpu::Buffer>,
+        frames: &[GpuFrame],
+        io: FrameSlot,
+        scope_bufs: &[(usize, wgpu::Buffer)],
+        scope: usize,
     ) -> wgpu::BindGroup {
-        // Before the uniform buffer exists a throwaway one keeps the descriptor valid; it is
-        // replaced in `build`.
-        let tmp;
-        let ub = match uniforms {
-            Some(u) => u,
-            None => {
-                tmp = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("lux.mixer.uniforms.tmp"),
-                    size: UNIFORM_STRIDE,
-                    usage: wgpu::BufferUsages::UNIFORM,
-                    mapped_at_creation: false,
-                });
-                &tmp
-            }
-        };
+        match (
+            frames.get(io.index()),
+            scope_bufs.iter().find(|(i, _)| *i == scope),
+        ) {
+            (Some(f), Some((_, buf))) => bind_group(
+                device,
+                "lux.mixer.scope",
+                layout,
+                &[whole(&f.rgbw), whole(&f.alpha), whole(buf)],
+            ),
+            _ => Self::empty_group(device),
+        }
+    }
+
+    /// A bind group with no entries (placeholder replaced before use).
+    fn empty_group(device: &wgpu::Device) -> wgpu::BindGroup {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lux.mixer.empty"),
+            entries: &[],
+        });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lux.mixer.epilogue"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: whole(&f.rgbw),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: whole(&f.alpha),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: ub,
-                        offset: 0,
-                        size: NonZeroU64::new(EPILOGUE_UNIFORM),
-                    }),
-                },
-            ],
+            label: Some("lux.mixer.empty"),
+            layout: &layout,
+            entries: &[],
         })
     }
 
@@ -651,16 +1119,68 @@ impl MixerGpu {
         self.frames.get(self.program.out.index())
     }
 
+    /// Mixer-owned frame `slot`.
+    #[must_use]
+    pub fn frame(&self, slot: FrameSlot) -> Option<&GpuFrame> {
+        self.frames.get(slot.index())
+    }
+
     /// Instance `i`'s exported frame as given to [`new`](Self::new).
     #[must_use]
     pub fn source(&self, i: u32) -> Option<&SourcePlanes> {
         self.sources.get(i as usize)?.as_ref()
     }
 
+    /// The meter buffer to read back after the tick's submission (`None`: meters are off).
+    /// Decode it with [`decode_meters`](Self::decode_meters).
+    #[must_use]
+    pub fn meter_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.meter_buf.as_ref()
+    }
+
+    /// Bytes of the meter buffer (0 when meters are off).
+    #[must_use]
+    pub fn meter_bytes(&self) -> u64 {
+        self.meter_buf.as_ref().map_or(0, wgpu::Buffer::size)
+    }
+
+    /// Decodes a readback of [`meter_buffer`](Self::meter_buffer) into `out` (strip order of
+    /// the program; `out` must have been sized for it). Means are the read sums divided by the
+    /// pixel count, exactly as the CPU meter. RT-safe (no allocation).
+    pub fn decode_meters(&self, bytes: &[u8], out: &mut MeterBlock) {
+        let n = f64::from(self.pixels.max(1));
+        let slot = |i: usize| -> StripMeter {
+            let at = i * METER_FLOATS * 4;
+            let Some(b) = bytes.get(at..at + METER_FLOATS * 4) else {
+                return StripMeter::default();
+            };
+            let mut f = [0.0f32; METER_FLOATS];
+            for (x, c) in f.iter_mut().zip(b.as_chunks::<4>().0) {
+                *x = f32::from_le_bytes(*c);
+            }
+            let mean = |s: f32| (f64::from(s) / n) as f32;
+            StripMeter {
+                mean: mean(f[0]),
+                peak: f[1],
+                color_avg: [mean(f[2]), mean(f[3]), mean(f[4])],
+            }
+        };
+        let strips = self.program.strips.len();
+        for (i, m) in out.strips.iter_mut().enumerate().take(strips) {
+            *m = slot(i);
+        }
+        out.master_pre = slot(strips);
+        out.master_post = slot(strips + 1);
+    }
+
     /// Writes this tick's uniforms from the control state of `rt` (after
     /// [`MixerRt::update`] with the same `slots`). `rt` must run the same program. Staged in a
     /// preallocated [`UploadBelt`] slot and copied at the start of `record` (call it in the same
     /// tick); no allocation in our code. RT-safe apart from the wgpu calls (driver scope).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one walk over the program mirroring `build`"
+    )]
     pub fn prepare(&mut self, queue: &wgpu::Queue, rt: &MixerRt, slots: &[SlotState]) {
         let program = Arc::clone(&self.program);
         let program = &*program;
@@ -681,17 +1201,18 @@ impl MixerGpu {
                 *live = play.instances.iter().position(|x| *x == Some(inst));
             }
         }
-        // Walk the program ops alongside the draws they produced (same order as `build`).
-        let mut k = 0usize;
-        let write = |staging: &mut [u8], slot: u32, words: [u32; 4]| {
-            let at = slot as usize * UNIFORM_STRIDE as usize;
-            if let Some(dst) = staging.get_mut(at..at + 16) {
-                for (c, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-                    *c = w.to_le_bytes();
-                }
+        let gains = |strip: u16| {
+            let v = values.get(usize::from(strip)).copied().unwrap_or_default();
+            if v.flash {
+                (1.0, 1.0, v)
+            } else {
+                (v.opacity, v.intensity, v)
             }
         };
         let n = self.pixels;
+        // Composite draws: walk the program ops alongside the draws they produced (same order
+        // as `build`).
+        let mut k = 0usize;
         let mut live_strip: Option<u16> = None;
         for op in &program.ops {
             match *op {
@@ -705,12 +1226,7 @@ impl MixerGpu {
                     let Some(s) = program.strips.get(usize::from(strip)) else {
                         continue;
                     };
-                    let v = values.get(usize::from(strip)).copied().unwrap_or_default();
-                    let (o, i) = if v.flash {
-                        (1.0, 1.0)
-                    } else {
-                        (v.opacity, v.intensity)
-                    };
+                    let (o, i, v) = gains(strip);
                     let active = masks.active.get(strip);
                     let sends = program
                         .routing
@@ -730,7 +1246,7 @@ impl MixerGpu {
                         {
                             st.run = run;
                             let mode = u32::from(send.kernel().index());
-                            write(
+                            write_words(
                                 &mut self.staging,
                                 d.uniform,
                                 [so.to_bits(), sg.to_bits(), mode, n],
@@ -744,7 +1260,7 @@ impl MixerGpu {
                         {
                             st.run = run;
                             let mode = u32::from(v.blend.index());
-                            write(
+                            write_words(
                                 &mut self.staging,
                                 d.uniform,
                                 [o.to_bits(), i.to_bits(), mode, n],
@@ -763,7 +1279,7 @@ impl MixerGpu {
                         0.0
                     };
                     let c = m.flash_color;
-                    write(
+                    write_words(
                         &mut self.staging,
                         0,
                         [
@@ -787,22 +1303,79 @@ impl MixerGpu {
                 _ => {}
             }
         }
-        let used = (self.draws.len() + 1) * UNIFORM_STRIDE as usize;
+        // Meters: the CPU meters `measure(src).scaled(o·i)` of every contributing strip.
+        let strips = u32::try_from(program.strips.len()).unwrap_or(u32::MAX);
+        for (m, st) in self.meter_draws.iter().zip(self.meter_state.iter_mut()) {
+            let (o, i, _) = gains(m.strip);
+            st.run = masks.contributes.get(m.strip);
+            let k = o * i;
+            write_words(
+                &mut self.staging,
+                m.uniform,
+                [k.to_bits(), u32::from(m.strip), n, 0],
+            );
+        }
+        for op in &*self.ops {
+            if let GpuOp::Master {
+                meters: Some(mm), ..
+            } = op
+            {
+                write_words(
+                    &mut self.staging,
+                    mm.pre.0,
+                    [1.0f32.to_bits(), strips, n, 0],
+                );
+                write_words(
+                    &mut self.staging,
+                    mm.post.0,
+                    [1.0f32.to_bits(), strips.saturating_add(1), n, 0],
+                );
+            }
+        }
+        // Inserts: the effect runs unless the strip is inactive or the insert bypassed; the
+        // lerp uses this tick's dry/wet.
+        for (d, st) in self.insert_draws.iter().zip(self.insert_state.iter_mut()) {
+            let (bypass, mix) = program
+                .routing
+                .inserts
+                .get(d.insert)
+                .map_or((true, 0.0), |ins| ins.values(slots));
+            st.run = masks.active.get(d.strip) && !bypass;
+            st.mix = mix;
+            write_words(&mut self.staging, d.uniform, [mix.to_bits(), n, 0, 0]);
+        }
         self.belt.begin();
+        let used = self.staging.len();
         if let Some(bytes) = self.staging.get(..used) {
             // Copied into `uniforms` at the start of `record` (same tick).
             self.belt.stage(queue, &self.uniforms, bytes);
         }
     }
 
+    /// Effect instances whose insert runs this tick (as of the last
+    /// [`prepare`](Self::prepare)): the caller evaluates their control part before recording.
+    pub fn running_inserts(&self) -> impl Iterator<Item = u32> + '_ {
+        self.insert_draws
+            .iter()
+            .zip(self.insert_state.iter())
+            .filter(|(_, st)| st.run)
+            .map(|(d, _)| d.instance)
+    }
+
+    /// Whether graph instance `i` is an insert effect of this program (recorded by the mixer
+    /// through the [`InsertRecorder`], never on its own).
+    #[must_use]
+    pub fn is_insert_instance(&self, i: u32) -> bool {
+        self.insert_draws.iter().any(|d| d.instance == i)
+    }
+
     fn dispatch(
         enc: &mut FrameEncoder<'_>,
         pipeline: &wgpu::ComputePipeline,
         group: &wgpu::BindGroup,
-        pixels: u32,
+        groups_x: u32,
     ) {
-        let x = pixels.div_ceil(WORKGROUP);
-        if x == 0 {
+        if groups_x == 0 {
             return;
         }
         driver(|| {
@@ -814,7 +1387,7 @@ impl MixerGpu {
                 });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(x, 1, 1);
+            pass.dispatch_workgroups(groups_x, 1, 1);
         });
         enc.dispatches += 1;
     }
@@ -836,14 +1409,36 @@ impl MixerGpu {
     fn is_empty(&self, slot: FrameSlot) -> bool {
         self.empty.get(slot.index()).is_none_or(|e| *e)
     }
-}
 
-impl GpuRecorder for MixerGpu {
-    fn record(&mut self, enc: &mut FrameEncoder<'_>) {
+    /// The candidate bind group of a source this tick (`None`: no source).
+    fn candidate(&self, src: &DrawSrc, live_ok: bool) -> Option<usize> {
+        match src {
+            DrawSrc::Frame(f) => (!self.is_empty(*f)).then_some(0),
+            DrawSrc::Live { strip, .. } => self
+                .live
+                .get(usize::from(*strip))
+                .copied()
+                .flatten()
+                .filter(|_| live_ok),
+        }
+    }
+
+    /// Records the mixer into `enc` like [`GpuRecorder::record`], running insert effects
+    /// through `inserts` (see [`InsertRecorder`]). Call after [`prepare`](Self::prepare) in the
+    /// same tick. RT-safe: no allocation in our code.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one match over the recorded op kinds"
+    )]
+    pub fn record_with(&mut self, enc: &mut FrameEncoder<'_>, inserts: &mut dyn InsertRecorder) {
         // This tick's uniforms (staged by `prepare`) land before any mixer dispatch.
         self.belt.end(&mut enc.encoder);
         let pixels = self.pixels;
+        let px_groups = pixels.div_ceil(WORKGROUP);
         self.empty.fill(true);
+        if let Some(mb) = self.meter_buf.as_ref() {
+            enc.clear_buffer(mb);
+        }
         // Whether the current live source exists (`EvalTrack { out: Live }` succeeded).
         let mut live_ok = false;
         let ops = std::mem::take(&mut self.ops);
@@ -897,7 +1492,38 @@ impl GpuRecorder for MixerGpu {
                         .copied()
                         .unwrap_or(false);
                     if active && !self.is_empty(*io) {
-                        Self::dispatch(enc, &self.mask, group, pixels);
+                        Self::dispatch(enc, &self.mask, group, px_groups);
+                    }
+                }
+                GpuOp::Insert(k) => {
+                    let k = *k as usize;
+                    let (Some(d), Some(st)) =
+                        (self.insert_draws.get(k), self.insert_state.get(k).copied())
+                    else {
+                        continue;
+                    };
+                    // As on the CPU: inactive strips and empty frames skip the chain.
+                    if !st.run || self.is_empty(d.io) {
+                        continue;
+                    }
+                    if inserts.record_insert(d.instance, enc) && st.mix > 0.0 {
+                        Self::dispatch(enc, &self.lerp, &d.group, px_groups);
+                    }
+                }
+                GpuOp::Meter(k) => {
+                    let k = *k as usize;
+                    let (Some(m), Some(st)) =
+                        (self.meter_draws.get(k), self.meter_state.get(k).copied())
+                    else {
+                        continue;
+                    };
+                    if !st.run {
+                        continue;
+                    }
+                    if let Some(c) = self.candidate(&m.src, live_ok)
+                        && let Some(Some(g)) = m.groups.get(c)
+                    {
+                        Self::dispatch(enc, &self.meter, g, 1);
                     }
                 }
                 GpuOp::Draw(k) => {
@@ -909,35 +1535,38 @@ impl GpuRecorder for MixerGpu {
                     if !st.run {
                         continue;
                     }
-                    let cand = match &d.src {
-                        DrawSrc::Frame(f) => {
-                            if self.is_empty(*f) {
-                                continue;
-                            }
-                            0
-                        }
-                        DrawSrc::Live { strip, .. } => {
-                            match self.live.get(usize::from(*strip)).copied().flatten() {
-                                Some(c) if live_ok => c,
-                                _ => continue,
-                            }
-                        }
+                    let Some(cand) = self.candidate(&d.src, live_ok) else {
+                        continue;
                     };
                     let dst = d.dst;
                     if !self.touch(enc, dst) {
                         continue;
                     }
                     if let Some(Some(group)) = self.draws.get(k).and_then(|d| d.groups.get(cand)) {
-                        Self::dispatch(enc, &self.composite, group, pixels);
+                        Self::dispatch(enc, &self.composite, group, px_groups);
                     }
                 }
-                GpuOp::Master { acc, group } => {
+                GpuOp::Master { acc, group, meters } => {
                     if self.touch(enc, *acc) {
-                        Self::dispatch(enc, &self.epilogue, group, pixels);
+                        if let Some(m) = meters {
+                            Self::dispatch(enc, &self.meter, &m.pre.1, 1);
+                        }
+                        Self::dispatch(enc, &self.epilogue, group, px_groups);
+                        if let Some(m) = meters {
+                            Self::dispatch(enc, &self.meter, &m.post.1, 1);
+                        }
                     }
                 }
             }
         }
         self.ops = ops;
+    }
+}
+
+impl GpuRecorder for MixerGpu {
+    /// Records the mixer with every insert passing through ([`NoInserts`]); the engine uses
+    /// [`MixerGpu::record_with`].
+    fn record(&mut self, enc: &mut FrameEncoder<'_>) {
+        self.record_with(enc, &mut NoInserts);
     }
 }

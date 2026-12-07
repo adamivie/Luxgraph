@@ -14,7 +14,7 @@ use lux_mixer::model::{
     BeatDiv, BusInputMode, ClipSlot, Insert, MixerDoc, Quantize, ScopeStage, Send, SendTap,
     SlotClip, TrackScope,
 };
-use lux_mixer::{MixCx, ScopeResolver, StripMeter, TransportCx};
+use lux_mixer::{MixCx, StageScopes, StripMeter, TransportCx};
 use lux_model::doc::stage::SelectionExpr;
 use lux_render::BlendMode;
 use lux_render::blend::{GOLDEN_CASES, GOLDEN_DST, GOLDEN_OPACITY, GOLDEN_SRC};
@@ -360,17 +360,17 @@ fn bus_input_modes_accumulate() {
 /// Resolver with fixed weights, standing in for the stage.
 struct Weights(Arc<[f32]>);
 
-impl ScopeResolver for Weights {
-    fn mask(&self, _: &TrackScope) -> Result<Arc<[f32]>, String> {
+impl StageScopes for Weights {
+    fn mask(&self, _: &TrackScope) -> Result<Arc<[f32]>, lux_mixer::ScopeError> {
         Ok(Arc::clone(&self.0))
     }
 }
 
 struct Unresolvable;
 
-impl ScopeResolver for Unresolvable {
-    fn mask(&self, _: &TrackScope) -> Result<Arc<[f32]>, String> {
-        Err("no stage".into())
+impl StageScopes for Unresolvable {
+    fn mask(&self, _: &TrackScope) -> Result<Arc<[f32]>, lux_mixer::ScopeError> {
+        Err(lux_mixer::ScopeError::Unresolved("no stage".into()))
     }
 }
 

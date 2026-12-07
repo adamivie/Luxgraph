@@ -19,7 +19,7 @@ use lux_core::rt::SlotState;
 use lux_graph::{FrameMut, FrameRef};
 use lux_mixer::model::{Bus, ClipSlot, MixerDoc, SlotClip, Track, TrackKind};
 use lux_mixer::{
-    InstanceLookup, MixCx, MixerCompileCx, MixerRt, ScopeResolver, TrackSource, compile_mixer_with,
+    InstanceLookup, MixCx, MixerCompileCx, MixerRt, StageScopes, TrackSource, compile_mixer_with,
 };
 use lux_model::{ParamPath, ParamTable, ParamTableBuilder};
 use lux_render::Frame;
@@ -188,7 +188,7 @@ impl Harness {
         Self::with_scopes(doc, pixels, None)
     }
 
-    pub fn with_scopes(doc: &MixerDoc, pixels: usize, scopes: Option<&dyn ScopeResolver>) -> Self {
+    pub fn with_scopes(doc: &MixerDoc, pixels: usize, scopes: Option<&dyn StageScopes>) -> Self {
         let lookup = Lookup::for_doc(doc);
         let mut b = ParamTableBuilder::new();
         let out = compile_mixer_with(
@@ -197,6 +197,7 @@ impl Harness {
             MixerCompileCx {
                 instances: &lookup,
                 scopes,
+                pixels: Some(pixels),
             },
         );
         assert_eq!(out.program.validate(), Ok(()));

@@ -422,12 +422,26 @@ impl GraphRuntime {
         store: &mut StateStore,
         pool: &rayon::ThreadPool,
     ) -> Option<FrameRef<'_>> {
+        self.eval_with_inputs(fx, store, pool, &[])
+    }
+
+    /// [`eval`](Self::eval) for an Effect graph (insert FX, 05 §6.2): `inputs[i]` feeds the
+    /// program's `Step::InputFrame { index: i }` (interface input `program.inputs[i]`). A
+    /// missing input, or one whose length differs from the instance's pixel count, reads as
+    /// transparent black. RT-safe (bounded copies into preallocated registers).
+    pub fn eval_with_inputs(
+        &mut self,
+        fx: &FrameCtx<'_>,
+        store: &mut StateStore,
+        pool: &rayon::ThreadPool,
+        inputs: &[FrameRef<'_>],
+    ) -> Option<FrameRef<'_>> {
         let big = self.pixels >= PAR_MIN;
         if big && pool.current_thread_index().is_none() {
-            pool.install(|| self.run(fx, store, true, RunMode::Full));
+            pool.install(|| self.run(fx, store, true, RunMode::Full, inputs));
         } else {
             let par = big && pool.current_thread_index().is_some();
-            self.run(fx, store, par, RunMode::Full);
+            self.run(fx, store, par, RunMode::Full, inputs);
         }
         let out = usize::from(self.program.output?);
         self.frames.get(out).map(Frame::view)
@@ -442,7 +456,7 @@ impl GraphRuntime {
     ///
     /// [`eval`]: Self::eval
     pub fn eval_controls(&mut self, fx: &FrameCtx<'_>, store: &mut StateStore) {
-        self.run(fx, store, false, RunMode::ControlOnly);
+        self.run(fx, store, false, RunMode::ControlOnly, &[]);
     }
 
     /// The composed param block of the last evaluation (index = `ParamLayout` offset).
@@ -532,7 +546,14 @@ impl GraphRuntime {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn run(&mut self, fx: &FrameCtx<'_>, store: &mut StateStore, par: bool, mode: RunMode) {
+    fn run(
+        &mut self,
+        fx: &FrameCtx<'_>,
+        store: &mut StateStore,
+        par: bool,
+        mode: RunMode,
+        inputs: &[FrameRef<'_>],
+    ) {
         let Self {
             program,
             param_block,
@@ -915,6 +936,16 @@ impl GraphRuntime {
                                 }
                             }
                             None => f.clear(),
+                        }
+                    }
+                }
+                Step::InputFrame { index, dst } => {
+                    if let Some(f) = frames.get_mut(usize::from(*dst)) {
+                        match inputs.get(usize::from(*index)) {
+                            Some(src) if src.len() == f.len() => {
+                                blend::copy(&mut f.view_mut(), *src);
+                            }
+                            _ => f.clear(),
                         }
                     }
                 }

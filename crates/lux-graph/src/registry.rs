@@ -30,6 +30,12 @@ pub enum Category {
     Selection,
     /// Structure (graph input/output, constants).
     Structure,
+    /// Spatial fields (`field.*`, 02 §15.2).
+    Field,
+    /// Converters (`conv.*`, 02 §15.8; also auto-inserted on edges, 02 §3.6).
+    Conversion,
+    /// Debug and commissioning views (`debug.*`, 02 §15.8).
+    Debug,
 }
 
 /// Unit of a param (UI, normalised mapping).

@@ -8,6 +8,7 @@
 use crate::registry::NodeRegistry;
 
 pub(crate) mod common;
+pub mod color;
 pub mod comp;
 pub mod ctl;
 pub mod fx;
@@ -21,6 +22,7 @@ pub fn register_builtin(registry: &mut NodeRegistry) {
     generators::register(registry);
     topo::register(registry);
     fx::register(registry);
+    color::register(registry);
     comp::register(registry);
     ctl::register(registry);
 }

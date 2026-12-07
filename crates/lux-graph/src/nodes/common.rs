@@ -495,3 +495,304 @@ pub(crate) fn seed_f32(seed: u64, param: f32) -> f32 {
     let s = (seed ^ (seed >> 24) ^ (seed >> 48)) as u32 ^ (param.max(0.0) as u32);
     (crate::ir::math::pcg(s) >> 8) as f32
 }
+
+// ---------------------------------------------------------------------------------------------
+// M1 catalogue helpers.
+
+/// Descriptor shorthand for the table-driven M1 catalogue (deterministic, Black on error).
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn desc(
+    ty: &'static str,
+    category: crate::registry::Category,
+    label: &'static str,
+    doc: &'static str,
+    inputs: &'static [PortDescriptor],
+    outputs: &'static [PortDescriptor],
+    params: &'static [ParamDescriptor],
+) -> NodeDescriptor {
+    NodeDescriptor {
+        ty,
+        category,
+        label,
+        doc,
+        inputs: std::borrow::Cow::Borrowed(inputs),
+        outputs: std::borrow::Cow::Borrowed(outputs),
+        params: std::borrow::Cow::Borrowed(params),
+        default_on_error: lux_model::doc::graph::ErrorPolicy::Black,
+        deterministic: true,
+    }
+}
+
+/// Port typed by `Lifted` variable 0 over element class `class` (02 §3.4): the element is the
+/// join of the connected inputs' elements, and the value is a field as soon as any input is
+/// per-pixel (control inputs broadcast).
+pub(crate) const fn lifted_port(
+    key: &'static str,
+    label: &'static str,
+    class: TypeClass,
+    required: bool,
+) -> PortDescriptor {
+    PortDescriptor {
+        key,
+        label,
+        ty: PortTypeSpec::Lifted {
+            id: VarId(0),
+            elem_class: class,
+        },
+        required,
+    }
+}
+
+/// Rec. 709 luma of linear RGB plus the explicit white channel (white is achromatic light).
+pub(crate) fn luma(b: &mut IrBuilder, c: [Val; 4]) -> Val {
+    let kr = b.konst(0.2126);
+    let kg = b.konst(0.7152);
+    let kb = b.konst(0.0722);
+    let y = b.mul(c[0], kr);
+    let y = b.tri(Op::Fma, c[1], kg, y);
+    let y = b.tri(Op::Fma, c[2], kb, y);
+    b.add(y, c[3])
+}
+
+/// Straight (un-premultiplied) colour of input `port` and its α. Safe at α = 0 (the colour is
+/// 0 there, as is every premultiplied colour of a transparent pixel).
+pub(crate) fn straight(b: &mut IrBuilder, port: usize) -> ([Val; 4], Val) {
+    let [r, g, bl, w, a] = b.input_rgbwa(port);
+    ([r, g, bl, w].map(|c| b.div(c, a)), a)
+}
+
+/// Emits straight colour `c` with α `a` premultiplied.
+pub(crate) fn emit_premul(b: &mut IrBuilder, c: [Val; 4], a: Val) {
+    let o = c.map(|v| b.mul(v, a));
+    b.output([o[0], o[1], o[2], o[3], a]);
+}
+
+/// `mix(a, b, t)` per channel of an RGBWA value.
+pub(crate) fn mix5(b: &mut IrBuilder, x: [Val; 5], y: [Val; 5], t: Val) -> [Val; 5] {
+    [0, 1, 2, 3, 4].map(|k| b.mix(x[k], y[k], t))
+}
+
+/// Palette stop count (structural, 2..=4); with [`PAL_1`] … [`PAL_4`] the palette params
+/// read by [`palette`] (02 §15.0 palettes).
+pub(crate) const PAL_STOPS: ParamDescriptor = int(
+    "stops",
+    "Palette stops",
+    2,
+    4,
+    3,
+    "Number of palette colours used (structural).",
+);
+/// Palette colour 1.
+pub(crate) const PAL_1: ParamDescriptor = color(
+    "color_1",
+    "Colour 1",
+    LinColor::rgb(1.0, 0.0, 0.0),
+    "Palette colour 1.",
+);
+/// Palette colour 2.
+pub(crate) const PAL_2: ParamDescriptor = color(
+    "color_2",
+    "Colour 2",
+    LinColor::rgb(0.0, 1.0, 0.0),
+    "Palette colour 2.",
+);
+/// Palette colour 3.
+pub(crate) const PAL_3: ParamDescriptor = color(
+    "color_3",
+    "Colour 3",
+    LinColor::rgb(0.0, 0.0, 1.0),
+    "Palette colour 3.",
+);
+/// Palette colour 4.
+pub(crate) const PAL_4: ParamDescriptor =
+    color("color_4", "Colour 4", LinColor::WHITE, "Palette colour 4.");
+
+/// Number of palette stops of a node built with [`PAL_STOPS`] (2..=4).
+pub(crate) fn palette_stops(p: &ParamRefs) -> u32 {
+    (p.scalar("stops") as u32).clamp(2, 4)
+}
+
+/// Palette lookup at `t` (turns): the stops are evenly spaced; `cyclic` wraps from the last
+/// stop back to the first (period 1), otherwise `t` clamps to `[0, 1]` across the stops.
+///
+/// The lookup is a sum of tent weights `max(0, 1 − dist(x, k))`, so it is continuous in `t`
+/// everywhere (no select or wrap feeds an edge; conditioning rule of `Op::Div`).
+pub(crate) fn palette(
+    b: &mut IrBuilder,
+    p: &ParamRefs,
+    stops: u32,
+    t: Val,
+    cyclic: bool,
+) -> [Val; 4] {
+    let keys = ["color_1", "color_2", "color_3", "color_4"];
+    let n = stops.clamp(2, 4);
+    let zero = b.konst(0.0);
+    let one = b.konst(1.0);
+    let x = if cyclic {
+        let nf = b.konst(n as f32);
+        let f = b.fract(t);
+        b.mul(f, nf)
+    } else {
+        let last = b.konst((n - 1) as f32);
+        let s = b.saturate(t);
+        b.mul(s, last)
+    };
+    let mut acc = [zero; 4];
+    for (k, key) in keys.iter().enumerate().take(n as usize) {
+        let kf = b.konst(k as f32);
+        let d = b.sub(x, kf);
+        let mut d = b.un(Op::Abs, d);
+        if cyclic {
+            let nf = b.konst(n as f32);
+            let wrap = b.sub(nf, d);
+            d = b.min(d, wrap);
+        }
+        let wgt = b.sub(one, d);
+        let wgt = b.max(wgt, zero);
+        let c = pcolor(b, p, key);
+        for ch in 0..4 {
+            acc[ch] = b.tri(Op::Fma, c[ch], wgt, acc[ch]);
+        }
+    }
+    acc
+}
+
+/// Writes the node phase (turns) into `derived[0]` (generic control part of phase nodes).
+pub(crate) fn prepare_phase(
+    p: &PhaseParams,
+    cx: &EvalCtx<'_>,
+    derived: &mut [f32],
+    state: Option<&mut dyn NodeState>,
+) {
+    let ph = p.phase(cx, state, 1.0);
+    if let Some(d) = derived.first_mut() {
+        *d = ph as f32;
+    }
+}
+
+/// Builds a phase-driven kernel whose lowering reads the phase as `derived(0)`.
+pub(crate) fn phase_kernel<C: Send + 'static>(cfg: C, lower: LowerFn<C>) -> BuiltNode
+where
+    C: AsRef<PhaseParams>,
+{
+    Kern::built_with(cfg, lower, 1, |c, cx, d, s| {
+        prepare_phase(c.as_ref(), cx, d, s);
+    })
+}
+
+impl AsRef<Self> for PhaseParams {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+/// Control-rate evaluation of a kernel lowering (02 §15.6 "Ctl / K"): when every input of a
+/// lifted node is a control value, the same IR the kernel would run per pixel is lowered with
+/// control bindings and interpreted once per frame. Both rates therefore share one semantics
+/// ([`crate::ir::math::apply`]), exactly as the CPU VM's uniform prelude does.
+pub(crate) struct ControlIr {
+    prog: crate::ir::VmProgram,
+    uregs: Box<[f32]>,
+}
+
+impl ControlIr {
+    /// Lowers `lower` with every connected input bound to its control register.
+    ///
+    /// # Errors
+    /// The lowering's diagnostic, or `E0701` when the lowering reads per-pixel values (a
+    /// node with pixel attributes cannot run at control rate).
+    pub(crate) fn build<C>(
+        req: &BuildRequest<'_>,
+        cfg: &C,
+        lower: LowerFn<C>,
+    ) -> Result<Self, Diagnostic> {
+        use crate::ir::InputBinding;
+        let bindings: smallvec::SmallVec<[InputBinding; 4]> = req
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| match t {
+                Some(_) => InputBinding::Control(u16::try_from(i).unwrap_or(u16::MAX)),
+                None => InputBinding::None,
+            })
+            .collect();
+        let mut b = IrBuilder::new(&bindings, (0, req.params.block_len()), (0, 0));
+        lower(&mut b, req.params, cfg)?;
+        let prog = b.finish()?;
+        if !prog.varying.is_empty() {
+            return Err(Diagnostic::error(
+                "E0701",
+                "control-rate lowering reads per-pixel values",
+            ));
+        }
+        let uregs = vec![0.0; usize::from(prog.n_uregs).max(1)].into_boxed_slice();
+        Ok(Self { prog, uregs })
+    }
+}
+
+impl crate::node::ControlNode for ControlIr {
+    fn eval(
+        &mut self,
+        io: &mut crate::node::ControlIo<'_>,
+        cx: &EvalCtx<'_>,
+        _state: Option<&mut dyn NodeState>,
+    ) -> Result<(), NodeError> {
+        use crate::ir::{Src, math};
+        let fetch = |u: &[f32], s: Src| match s {
+            Src::U(r) => u.get(usize::from(r)).copied().unwrap_or(0.0),
+            Src::V(_) | Src::None => 0.0,
+        };
+        for insn in &self.prog.uniform {
+            let v = match insn.op {
+                Op::Const => f32::from_bits(insn.imm),
+                Op::Param => cx.params.f32(insn.imm as usize),
+                Op::Derived => 0.0,
+                Op::CtlIn => io
+                    .inputs
+                    .get((insn.imm >> 8) as usize)
+                    .and_then(|v| v.get((insn.imm & 0xff) as usize))
+                    .copied()
+                    .unwrap_or(0.0),
+                op => math::apply(
+                    op,
+                    fetch(&self.uregs, insn.a),
+                    fetch(&self.uregs, insn.b),
+                    fetch(&self.uregs, insn.c),
+                    insn.imm,
+                ),
+            };
+            if let Some(d) = self.uregs.get_mut(usize::from(insn.dst)) {
+                *d = v;
+            }
+        }
+        let o = self.prog.outputs;
+        let v = [0, 1, 2, 3].map(|k| fetch(&self.uregs, o[k]));
+        if let Some(out) = io.outputs.first_mut() {
+            *out = v.map(|x| if x.is_finite() { x } else { 0.0 });
+        }
+        Ok(())
+    }
+}
+
+/// Builds a lifted node: a kernel when the resolved output is per-pixel, otherwise a
+/// [`ControlIr`] running the same lowering at control rate.
+///
+/// # Errors
+/// See [`ControlIr::build`].
+pub(crate) fn lifted<C: Send + 'static>(
+    req: &BuildRequest<'_>,
+    cfg: C,
+    lower: LowerFn<C>,
+) -> Result<BuiltNode, Diagnostic> {
+    let per_pixel = req
+        .outputs
+        .first()
+        .is_some_and(|t| crate::types::is_pointwise(*t));
+    if per_pixel {
+        Ok(Kern::built(cfg, lower))
+    } else {
+        Ok(BuiltNode::Control(Box::new(ControlIr::build(
+            req, &cfg, lower,
+        )?)))
+    }
+}

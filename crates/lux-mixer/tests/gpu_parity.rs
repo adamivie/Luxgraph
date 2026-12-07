@@ -11,7 +11,7 @@ use std::sync::Arc;
 use common::*;
 use lux_core::rt::SlotState;
 use lux_mixer::model::{BusInputMode, MixerDoc, ScopeStage, Send, SendTap, TrackScope};
-use lux_mixer::{MixCx, MixerGpu, MixerRt, ScopeResolver, SourcePlanes};
+use lux_mixer::{MixCx, MixerGpu, MixerRt, StageScopes, SourcePlanes};
 use lux_model::doc::stage::SelectionExpr;
 use lux_render::blend::{GOLDEN_CASES, GOLDEN_DST, GOLDEN_OPACITY, GOLDEN_SRC};
 use lux_render::gpu::frame::{f16_bits_to_f32, f32_to_f16_bits};
@@ -97,8 +97,8 @@ fn golden_blends_match_on_the_gpu() {
 
 struct Ramp(Arc<[f32]>);
 
-impl ScopeResolver for Ramp {
-    fn mask(&self, _: &TrackScope) -> Result<Arc<[f32]>, String> {
+impl StageScopes for Ramp {
+    fn mask(&self, _: &TrackScope) -> Result<Arc<[f32]>, lux_mixer::ScopeError> {
         Ok(Arc::clone(&self.0))
     }
 }

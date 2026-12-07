@@ -408,11 +408,11 @@ impl<'g, 'c> Analysis<'g, 'c> {
             a.fatal = true;
             return a;
         }
-        if graph.kind != GraphKind::Content {
+        if !matches!(graph.kind, GraphKind::Content | GraphKind::Effect) {
             a.diags.push(a.graph_diag(Diagnostic::error(
                 "E0501",
                 format!(
-                    "{:?} graphs are not supported in M0 (Content only)",
+                    "{:?} graphs are not supported in M1 (Content and Effect only)",
                     graph.kind
                 ),
             )));
@@ -753,6 +753,14 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 PortTypeSpec::Lifted { elem_class, .. } => class_default(elem_class),
             }),
             None if outputs && key == "out" && ports.is_empty() => Some(PortType::Frame),
+            // Effect graphs default to `in: Frame → out: Frame` (02 §4.1).
+            None if !outputs
+                && key == "in"
+                && ports.is_empty()
+                && self.graph.kind == GraphKind::Effect =>
+            {
+                Some(PortType::Frame)
+            }
             None => None,
         }
     }
@@ -1217,6 +1225,11 @@ enum VStep {
         state: u32,
         dst: u32,
     },
+    /// Effect-graph input `index` (`Step::InputFrame`).
+    Input {
+        index: u16,
+        frame: u32,
+    },
     FbWrite {
         state: u32,
         src: Option<u32>,
@@ -1293,6 +1306,8 @@ struct Builder<'a> {
     derived_len: u32,
     state: Vec<StateDecl>,
     output: Option<u32>,
+    /// Interface keys of the Effect-graph frame inputs, by `Step::InputFrame` index.
+    inputs: Vec<smol_str::SmolStr>,
     diags: Vec<Diagnostic>,
 }
 
@@ -1336,6 +1351,7 @@ impl<'a> Builder<'a> {
             derived_len: 0,
             state: Vec::new(),
             output: None,
+            inputs: Vec::new(),
             diags: Vec::new(),
         }
     }
@@ -1359,6 +1375,19 @@ impl<'a> Builder<'a> {
         });
         self.feedback.insert(of, i);
         Some(i)
+    }
+
+    /// `Step::InputFrame` index of the Effect-graph interface input `key` (allocated on
+    /// first use; at most `u16::MAX` inputs).
+    fn effect_input(&mut self, key: &str) -> Option<u16> {
+        let i = match self.inputs.iter().position(|k| k == key) {
+            Some(i) => i,
+            None => {
+                self.inputs.push(key.into());
+                self.inputs.len() - 1
+            }
+        };
+        u16::try_from(i).ok()
     }
 
     fn new_frame(&mut self) -> Option<u32> {
@@ -1672,11 +1701,21 @@ impl<'a> Builder<'a> {
             }
             Some(BuiltNode::Structural) => {
                 if desc.ty == GRAPH_INPUT {
-                    // M0 content graphs have nothing feeding interface inputs: black / zero.
+                    // Effect graphs (insert FX, 05 §6.2) read their interface frame inputs
+                    // from the caller (`Step::InputFrame`); content graphs have nothing
+                    // feeding interface inputs: black / zero.
+                    let effect_input = (a.graph.kind == GraphKind::Effect)
+                        .then(|| self.effect_input(&Analysis::key_param(&a.nodes[v])))
+                        .flatten();
                     for (port, t) in out_types.iter().enumerate() {
                         if is_pointwise(*t) {
                             if let Some(f) = self.new_frame() {
-                                self.render_steps.push(VStep::Clear { frame: f });
+                                match effect_input {
+                                    Some(index) if port == 0 => self
+                                        .render_steps
+                                        .push(VStep::Input { index, frame: f }),
+                                    _ => self.render_steps.push(VStep::Clear { frame: f }),
+                                }
                                 self.values.insert((v, port), Value::Frame(f));
                             }
                         } else if let Some(c) = self.new_control() {
@@ -2172,6 +2211,7 @@ impl<'a> Builder<'a> {
                 VStep::Fill { dst, .. } => touch(*dst, s, true, &mut def, &mut last),
                 VStep::Clear { frame } => touch(*frame, s, true, &mut def, &mut last),
                 VStep::FbRead { dst, .. } => touch(*dst, s, true, &mut def, &mut last),
+                VStep::Input { frame, .. } => touch(*frame, s, true, &mut def, &mut last),
                 VStep::FbWrite { src, .. } => {
                     if let Some(f) = src {
                         touch(*f, s, false, &mut def, &mut last);
@@ -2314,6 +2354,10 @@ impl<'a> Builder<'a> {
                         state,
                         src: src.map(fr),
                     },
+                    VStep::Input { index, frame } => Step::InputFrame {
+                        index,
+                        dst: fr(frame),
+                    },
                 });
             }
         }
@@ -2368,7 +2412,7 @@ impl<'a> Builder<'a> {
             nodes: self.nodes.into_boxed_slice(),
             kernels: kernels.into(),
             textures: Box::new([]),
-            inputs: Box::new([]),
+            inputs: std::mem::take(&mut self.inputs).into_boxed_slice(),
             taps,
             plan: Arc::new(plan),
             types: Arc::new(crate::infer::ResolvedTypes::default()),
