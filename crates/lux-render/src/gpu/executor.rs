@@ -51,6 +51,7 @@ use super::pipeline::{BindingKind, CompiledKernel};
 use super::readback::ReadbackRing;
 use super::rt::driver;
 use super::scope::{self, GpuValidationError};
+use super::upload::UploadBelt;
 use crate::blend::Frame;
 
 /// The `Frame` uniform of every kernel (02 §7.4 template:
@@ -533,6 +534,9 @@ pub struct GpuGraphRuntime {
     /// gathered from the control registers through `RenderPlan::kernel_io` at `ComposeParams`.
     ctl_bufs: Box<[Option<wgpu::Buffer>]>,
     ctl_stage: Box<[[f32; 4]]>,
+    /// Per-frame uploads of the four uniform kinds above (no `write_buffer` staging
+    /// allocation per frame; see [`UploadBelt`]).
+    belt: UploadBelt,
     /// Kernels disabled for this frame (a member faulted or its `prepare` failed): the output
     /// is cleared instead of dispatched, as on the CPU.
     disabled: Box<[bool]>,
@@ -963,6 +967,15 @@ impl GpuGraphRuntime {
         }
         let controls = vec![[0.0f32; 4]; usize::from(n_controls)].into_boxed_slice();
 
+        let belt = {
+            let bufs = [&params_buf, &frame_buf, &derived_buf]
+                .into_iter()
+                .chain(ctl_bufs.iter().flatten());
+            let (bytes, writes) = bufs.fold((0u64, 0usize), |(b, n), buf| {
+                (b + UploadBelt::footprint(buf.size()), n + 1)
+            });
+            UploadBelt::new(device, bytes, writes)
+        };
         Ok(Self {
             kernels: kernels.iter().map(|k| Arc::clone(&k.kernel)).collect(),
             program,
@@ -980,6 +993,7 @@ impl GpuGraphRuntime {
             disabled: vec![false; ctl_bufs.len()].into_boxed_slice(),
             ctl_bufs: ctl_bufs.into_boxed_slice(),
             ctl_stage: vec![[0.0; 4]; ctl_stage_len].into_boxed_slice(),
+            belt,
             uniforms,
             frame: FrameUniform {
                 n_domain,
@@ -1336,15 +1350,11 @@ impl GpuRecorder for GpuGraphRuntime {
                     let params: &[u8] = bytemuck::cast_slice(&self.uniforms);
                     let frame: &[u8] = bytemuck::bytes_of(&self.frame);
                     let derived: &[u8] = bytemuck::cast_slice(&self.derived);
-                    let p = (params.len() as u64).min(self.params_buf.size()) as usize;
-                    let d = (derived.len() as u64).min(self.derived_buf.size()) as usize;
-                    driver(|| {
-                        self.queue.write_buffer(&self.params_buf, 0, &params[..p]);
-                        self.queue.write_buffer(&self.frame_buf, 0, frame);
-                        if d > 0 {
-                            self.queue.write_buffer(&self.derived_buf, 0, &derived[..d]);
-                        }
-                    });
+                    let belt = &mut self.belt;
+                    belt.begin();
+                    belt.stage(&self.queue, &self.params_buf, params);
+                    belt.stage(&self.queue, &self.frame_buf, frame);
+                    belt.stage(&self.queue, &self.derived_buf, derived);
                     let mut at = 0usize;
                     for (ki, buf) in self.ctl_bufs.iter().enumerate() {
                         let ports = self
@@ -1355,11 +1365,12 @@ impl GpuRecorder for GpuGraphRuntime {
                             .max(1);
                         if let (Some(buf), Some(block)) = (buf, self.ctl_stage.get(at..at + ports))
                         {
-                            let bytes: &[u8] = bytemuck::cast_slice(block);
-                            driver(|| self.queue.write_buffer(buf, 0, bytes));
+                            belt.stage(&self.queue, buf, bytemuck::cast_slice(block));
                         }
                         at += ports;
                     }
+                    // The copies precede every dispatch of this program in the encoder.
+                    belt.end(&mut enc.encoder);
                 }
                 PlanStep::Upload { src, dst } => self.upload(src, dst),
                 PlanStep::Fill { src, dst } => self.fill(src, dst),

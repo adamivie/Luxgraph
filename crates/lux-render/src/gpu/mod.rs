@@ -6,6 +6,7 @@
 //! | [`scope`] | validation error scopes → `E0701` |
 //! | [`pipeline`] | [`PipelineCache`], [`PipelineKey`] (`blake3(wgsl ‖ layout ‖ caps)`), naga reflection of the binding ABI |
 //! | [`readback`] | [`ReadbackRing`] (N = 3, epoch-tagged, never waits) |
+//! | [`upload`] | [`UploadBelt`]: preallocated per-frame upload staging (no `write_buffer` allocation per frame) |
 //! | [`frame`] | [`GpuFrame`] (packed rgbw + α storage buffers), f16 packing, upload/download |
 //! | [`arena`] | [`TransientArena`] (show-level pooled resources from `RenderPlan::transient`) |
 //! | [`encoder`] | [`FrameEncoder`]: the one `CommandEncoder` per tick shared by graphs and mixer |
@@ -26,9 +27,10 @@ pub mod readback;
 pub mod rt;
 pub mod scope;
 pub mod testenv;
+pub mod upload;
 
 pub use arena::{GpuResource, TransientArena};
-pub use device::{DeviceLostEvent, GpuContext, GpuInitError, GpuOptions};
+pub use device::{DeviceLostEvent, GpuContext, GpuInitError, GpuOptions, RETIRE_WAIT};
 pub use encoder::{FrameEncoder, GpuRecorder};
 pub use executor::{
     CpuStaging, FrameUniform, GpuBuildError, GpuGraphDesc, GpuGraphRuntime, GpuPass, IoRef,
@@ -38,3 +40,4 @@ pub use frame::GpuFrame;
 pub use pipeline::{CompiledKernel, PipelineCache, PipelineKey};
 pub use readback::ReadbackRing;
 pub use scope::GpuValidationError;
+pub use upload::{UploadBelt, UploadStats};

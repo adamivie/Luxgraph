@@ -1339,7 +1339,7 @@ impl Engine {
     fn bury(&self, tomb: Tomb) {
         match &self.graveyard {
             Some(g) => g.bury(tomb),
-            None => drop(tomb),
+            None => crate::compiler::graveyard::drop_tomb(tomb),
         }
     }
 

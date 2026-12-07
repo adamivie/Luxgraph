@@ -24,6 +24,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use lux_core::Epoch;
 use lux_graph::caps::{BackendKind, EngineCaps, GpuCaps};
@@ -31,6 +32,9 @@ use thiserror::Error;
 
 use super::executor::SystemKernels;
 use super::scope::GpuValidationError;
+
+/// Upper bound of the GPU wait in [`GpuContext::retire`].
+pub const RETIRE_WAIT: Duration = Duration::from_secs(2);
 
 /// Environment variable that disables the GPU (`0`, `off`, `false`, `cpu`).
 pub const GPU_ENV: &str = "LUX_GPU";
@@ -286,6 +290,37 @@ impl GpuContext {
             shared,
             system: OnceLock::new(),
         }))
+    }
+
+    /// Drops `value` — GPU resources the Render thread has retired (a replaced program, the
+    /// GPU half of an old epoch) — on the calling thread, after the GPU has finished every
+    /// submission made so far. Blocking (at most [`RETIRE_WAIT`]); Graveyard / Compiler /
+    /// Control only, never Render.
+    ///
+    /// wgpu keeps each resource a submission uses alive until `maintain` triages that
+    /// submission, and `maintain` runs inside `Queue::submit` and `Device::poll` on whichever
+    /// thread calls them (wgpu-core 31, `Queue::submit` → `Device::maintain` →
+    /// `LifetimeTracker::triage_submissions`). Dropping the last user handle while a frame that
+    /// used the resource is still in flight therefore moves its destruction — driver calls
+    /// that free buffers, bind groups and pipelines — into the Render thread's next submit,
+    /// under wgpu's life-tracker lock. Waiting first triages those submissions *here*, while
+    /// `value` still holds its own handles; the drop that follows then destroys the resources
+    /// on this thread with no wgpu lock held. Returns `false` if the wait failed (timeout or
+    /// lost device; `value` is dropped anyway).
+    pub fn retire<T>(&self, value: T) -> bool {
+        debug_assert!(
+            !lux_core::rt::alloc::in_rt_section(),
+            "GpuContext::retire blocks; never call it on an RT thread"
+        );
+        let waited = self
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(RETIRE_WAIT),
+            })
+            .is_ok();
+        drop(value);
+        waited
     }
 
     /// `true` once the device-lost callback fired (Relaxed load, RT-safe).
