@@ -950,7 +950,6 @@ dependencies = [
 name = "lux-ic"
 version = "0.1.0"
 dependencies = [
- "lux-core",
  "proptest",
  "serde",
  "serde_json",

@@ -216,7 +216,7 @@ impl Client {
                     let d = self.dec.decode(&header, &payload).unwrap();
                     return Pixels {
                         epoch: header.epoch_lo,
-                        rgb: d.data.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                        rgb: d.data.as_chunks::<3>().0.to_vec(),
                     };
                 }
                 Some(Message::Text(t)) => {
