@@ -11,10 +11,18 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Joins a `/`-separated relative path onto `root` component by component.
+///
+/// The result never leaves `root`: segments that are not a single plain file name (`.`,
+/// `..`, roots, drive prefixes, or names that contain a platform separator such as `\` on
+/// Windows) are dropped. Relative paths come from project files and from client-supplied
+/// records (asset `ext`, snapshot listings), so they are untrusted.
 pub(crate) fn join_rel(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
-    for seg in rel.split('/').filter(|s| !s.is_empty()) {
-        p.push(seg);
+    for seg in rel.split('/') {
+        let mut comps = Path::new(seg).components();
+        if let (Some(Component::Normal(name)), None) = (comps.next(), comps.next()) {
+            p.push(name);
+        }
     }
     p
 }
@@ -363,6 +371,16 @@ mod tests {
     fn rel_paths() {
         let root = Path::new("/a/b");
         assert_eq!(join_rel(root, "x/y.json"), Path::new("/a/b/x/y.json"));
+        // Untrusted relative paths never escape the root.
+        assert_eq!(
+            join_rel(root, "assets/blobs/ab/h.x/../../../../etc/passwd"),
+            Path::new("/a/b/assets/blobs/ab/h.x/etc/passwd")
+        );
+        assert_eq!(
+            join_rel(root, "/etc/./passwd"),
+            Path::new("/a/b/etc/passwd")
+        );
+        assert_eq!(join_rel(root, ".."), Path::new("/a/b"));
         assert_eq!(
             rel_of(root, Path::new("/a/b/x/y.json")).as_deref(),
             Some("x/y.json")

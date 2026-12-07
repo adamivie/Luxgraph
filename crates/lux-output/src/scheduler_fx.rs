@@ -156,9 +156,11 @@ impl OutputScheduler {
             OutputCmd::SetIdentifyMax(v) => {
                 self.fx.identify_max = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
             }
-            OutputCmd::ReplaceBus(bus) => {
-                let old = std::mem::replace(&mut self.bus, *bus);
-                self.fx.park(OutputCmdReturn::Bus(Box::new(old)));
+            OutputCmd::ReplaceBus(mut bus) => {
+                // Swap through the incoming box so the old reader rides back in the same
+                // allocation: no allocation and no free on the Output thread.
+                std::mem::swap(&mut self.bus, &mut *bus);
+                self.fx.park(OutputCmdReturn::Bus(bus));
             }
         }
     }

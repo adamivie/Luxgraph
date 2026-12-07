@@ -607,7 +607,13 @@ impl OriginPolicy {
             return true;
         }
         if let Ok(ip) = name.parse::<IpAddr>() {
-            return ip.is_loopback() || Some(ip) == self.bind_ip;
+            // Bound to every interface (`0.0.0.0` / `::`): LAN clients name the engine by
+            // one of the machine's addresses, which the bind IP cannot match. IP literals
+            // are not a DNS-rebinding vector (the browser origin is then that IP), so any
+            // literal is accepted; host *names* still need the allowlist.
+            return ip.is_loopback()
+                || Some(ip) == self.bind_ip
+                || self.bind_ip.is_some_and(|b| b.is_unspecified());
         }
         self.hosts.iter().any(|h| h.eq_ignore_ascii_case(name))
     }
@@ -824,6 +830,17 @@ mod tests {
         assert!(!p.host_allowed(Some("rebind.attacker.com:7340")));
         assert!(!p.host_allowed(Some("10.0.0.1")));
         assert!(!p.host_allowed(None));
+
+        // Bound to every interface: LAN clients use one of the machine's IP literals; host
+        // names still need the allowlist (DNS rebinding).
+        let any = OriginPolicy {
+            origins: Vec::new(),
+            hosts: Vec::new(),
+            bind_ip: Some("0.0.0.0".parse().unwrap()),
+        };
+        assert!(any.host_allowed(Some("192.168.1.5:7700")));
+        assert!(any.host_allowed(Some("[fe80::1]:7700")));
+        assert!(!any.host_allowed(Some("rebind.attacker.com:7700")));
     }
 
     #[test]

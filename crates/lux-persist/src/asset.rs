@@ -231,8 +231,10 @@ impl FsAssetStore {
                 if p.is_absolute() {
                     p.to_owned()
                 } else {
+                    // External media may legitimately live beside the project
+                    // (`../media/x.mov`): a plain join, unlike the contained `join_rel`.
                     let base = self.root.parent().unwrap_or(&self.root);
-                    fsutil::join_rel(base, path_hint)
+                    base.join(path_hint)
                 }
             }
         }

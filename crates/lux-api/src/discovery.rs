@@ -149,14 +149,37 @@ impl RuntimeFile {
     }
 }
 
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+/// Create `dir` (`0700`) or verify an existing one: it must be a real directory (not a
+/// symlink) owned by the effective user, and group/other permission bits are cleared. This
+/// matters for the temp-dir fallbacks, where another local user could pre-create the
+/// directory to read or redirect the files written there.
+///
+/// # Errors
+/// I/O errors; [`std::io::ErrorKind::PermissionDenied`] if the directory is not ours.
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt as _;
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir)
+            .create(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        // SAFETY: `geteuid` has no preconditions, touches no memory and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if !meta.is_dir() || meta.uid() != me {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is not a directory owned by the current user",
+                    dir.display()
+                ),
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
@@ -332,6 +355,29 @@ mod tests {
         RuntimeFile::remove(&d, 7700).unwrap();
         assert!(!p.exists());
         RuntimeFile::remove(&d, 7700).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_is_tightened_and_symlinks_are_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        // A pre-existing, world-writable directory of ours is tightened to 0700.
+        let open = tmp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        create_private_dir(&open).unwrap();
+        assert_eq!(
+            std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // A symlink planted where the directory should be is refused.
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&open, &link).unwrap();
+        let err = create_private_dir(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let f = RuntimeFile::new(SocketAddr::from(([127, 0, 0, 1], 7701)), "tok", None);
+        assert!(f.write(&link).is_err());
     }
 
     #[test]

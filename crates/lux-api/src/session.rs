@@ -1203,7 +1203,14 @@ impl Conn {
             std::process::id(),
             self.client.id.0
         ));
-        let file = std::fs::create_dir_all(&dir).and_then(|()| std::fs::File::create(&path));
+        // Private (0700, owned by us) staging dir; `create_new` never follows or reuses an
+        // existing entry (O_EXCL), so a planted file or symlink cannot be written through.
+        let file = crate::discovery::create_private_dir(&dir).and_then(|()| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+        });
         match file {
             Err(e) => Reply::Now(Err(LuxError::internal(format!("staging an upload: {e}")))),
             Ok(f) => {

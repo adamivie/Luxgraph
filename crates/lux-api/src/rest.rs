@@ -520,10 +520,14 @@ async fn assets(State(ctx): State<Arc<Ctx>>, headers: HeaderMap, body: Body) -> 
         REST_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let staged = async {
-        tokio::fs::create_dir_all(&dir)
-            .await
+        // Private staging dir (0700, owned by us) and an exclusive create: a planted file or
+        // symlink at the staging path is never written through.
+        crate::discovery::create_private_dir(&dir)
             .map_err(|e| LuxError::internal(format!("staging an upload: {e}")))?;
-        let mut file = tokio::fs::File::create(&path)
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
             .await
             .map_err(|e| LuxError::internal(format!("staging an upload: {e}")))?;
         let mut hasher = sha2::Sha256::new();

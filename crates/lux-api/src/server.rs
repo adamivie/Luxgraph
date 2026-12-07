@@ -144,12 +144,14 @@ impl ServerConfig {
         }
     }
 
-    /// Upload staging directory.
+    /// Upload staging directory. Defaults to `uploads/` in the per-user runtime directory
+    /// ([`crate::discovery::runtime_dir`]), never a shared temp directory: staged files are
+    /// hash-verified before import, so nobody else may be able to swap them.
     #[must_use]
     pub fn upload_dir(&self) -> PathBuf {
         self.upload_dir
             .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("luxgraph-uploads"))
+            .unwrap_or_else(|| crate::discovery::runtime_dir().join("uploads"))
     }
 }
 
