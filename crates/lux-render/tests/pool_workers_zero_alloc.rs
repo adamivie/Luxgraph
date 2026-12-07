@@ -49,6 +49,8 @@ fn no_pool_worker_allocates_in_steady_state() {
         })
         .build()
         .unwrap();
+    // Pay one-time per-worker lazies (parking mutex/condvar on macOS) before measuring.
+    lux_render::pool::warm_pool(&pool);
 
     let delta = pool.install(|| {
         let ctx = FrameCtx {
