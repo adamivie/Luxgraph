@@ -41,7 +41,7 @@ use lux_core::time::{Epoch, FrameIndex, MonoNs};
 use crate::encode::{EncoderKind, SendCtx, SeqState, artnet};
 use crate::frame::{FrameBusReader, FrameOut};
 use crate::net::{BATCH_MAX, Datagram, SocketConfig, UdpSender};
-use crate::overlay::DimClasses;
+use crate::overlay::{AdaptiveOffset, DimClasses};
 use crate::plan::{DevicePlan, DeviceTimingRt, OutputPlan};
 
 #[path = "scheduler_fx.rs"]
@@ -365,6 +365,8 @@ pub struct OutputRtPackage {
     diagnostics: Vec<Diagnostic>,
     /// Encode-curve class per device for the emergency dim LUT (04 §10.5).
     dim_classes: DimClasses,
+    /// Adaptive FrameLocked offset (01 §4.5), attached by the scheduler at activation.
+    adaptive: Option<Arc<AdaptiveOffset>>,
 }
 
 /// What a later package build needs from the previous package (built on the Compiler, which
@@ -555,6 +557,7 @@ impl OutputRtPackage {
             queue,
             health,
             diagnostics,
+            adaptive: None,
         };
         pkg.check_send_buffers();
         pkg
@@ -735,10 +738,11 @@ impl OutputRtPackage {
                 }
                 d.k = 0;
             }
+            let adaptive = self.adaptive.as_deref();
             let at = if d.carried {
-                resume_frame_time(d, grid, now)
+                resume_frame_time(d, grid, now, adaptive)
             } else {
-                next_frame_time(d, grid, now)
+                next_frame_time(d, grid, now, adaptive)
             };
             d.carried = false;
             let _ = self.queue.push(
@@ -751,33 +755,63 @@ impl OutputRtPackage {
     }
 }
 
-/// Next frame-job time strictly after the previous one and not before `now - period` (late
-/// wakes resync instead of bursting, 01 §4.3). Advances `d.k`.
+/// Grid and send offset of device `d`: its own free-run grid, or the show grid plus the
+/// FrameLocked offset. An `adaptive` FrameLocked device reads the shared adaptive offset
+/// (01 §4.5, an atomic load) when one is installed and its static offset otherwise.
+fn device_grid(
+    d: &DeviceRt,
+    grid: Option<&FrameGrid>,
+    adaptive: Option<&AdaptiveOffset>,
+) -> Option<(FrameGrid, u64)> {
+    match (d.plan.timing, d.free_grid) {
+        (DeviceTimingRt::FreeRun { .. }, Some(fg)) => Some((fg, 0)),
+        (
+            DeviceTimingRt::FrameLocked {
+                offset_ns,
+                adaptive: a,
+            },
+            _,
+        ) => {
+            let off = match (a, adaptive) {
+                (true, Some(src)) => src.get(),
+                _ => offset_ns,
+            };
+            grid.map(|g| (*g, off))
+        }
+        (DeviceTimingRt::FreeRun { .. }, None) => None,
+    }
+}
+
 /// Send time of the frame a carried device resumes with after a swap: grid index `d.k` (the
 /// frame the old package had queued), even if it is due already (it is sent in this wake),
-/// unless it is more than one period late, in which case the grid catches up as usual.
-fn resume_frame_time(d: &mut DeviceRt, grid: Option<&FrameGrid>, now: MonoNs) -> MonoNs {
-    let picked = match (d.plan.timing, d.free_grid.as_ref()) {
-        (DeviceTimingRt::FreeRun { .. }, Some(fg)) => Some((fg, 0)),
-        (DeviceTimingRt::FrameLocked { offset_ns }, _) => grid.map(|g| (g, offset_ns)),
-        (DeviceTimingRt::FreeRun { .. }, None) => None,
-    };
-    if let Some((g, offset)) = picked {
+/// unless it is more than one period late, in which case the grid catches up as usual. The
+/// offset is the device's current one (adaptive FrameLocked devices included), exactly as
+/// [`next_frame_time`] would use it.
+fn resume_frame_time(
+    d: &mut DeviceRt,
+    grid: Option<&FrameGrid>,
+    now: MonoNs,
+    adaptive: Option<&AdaptiveOffset>,
+) -> MonoNs {
+    if let Some((g, offset)) = device_grid(d, grid, adaptive) {
         let at = g.deadline(FrameIndex(d.k)).add_ns(offset);
         if now.0.saturating_sub(at.0) <= d.period_ns {
             d.k = d.k.saturating_add(1);
             return at;
         }
     }
-    next_frame_time(d, grid, now)
+    next_frame_time(d, grid, now, adaptive)
 }
 
-fn next_frame_time(d: &mut DeviceRt, grid: Option<&FrameGrid>, now: MonoNs) -> MonoNs {
-    let picked = match (d.plan.timing, d.free_grid.as_ref()) {
-        (DeviceTimingRt::FreeRun { .. }, Some(fg)) => Some((fg, 0)),
-        (DeviceTimingRt::FrameLocked { offset_ns }, _) => grid.map(|g| (g, offset_ns)),
-        (DeviceTimingRt::FreeRun { .. }, None) => None,
-    };
+/// Next frame-job time strictly after the previous one and not before `now - period` (late
+/// wakes resync instead of bursting, 01 §4.3). Advances `d.k`.
+fn next_frame_time(
+    d: &mut DeviceRt,
+    grid: Option<&FrameGrid>,
+    now: MonoNs,
+    adaptive: Option<&AdaptiveOffset>,
+) -> MonoNs {
+    let picked = device_grid(d, grid, adaptive);
     let Some((g, offset)) = picked else {
         // No valid grid (invalid rate): plain period from now.
         return now.add_ns(d.period_ns.max(1));
@@ -810,6 +844,8 @@ pub struct OutputScheduler {
     missing_epoch: Epoch,
     /// Send-time overlays: stall fader, emergency dim, identify (04 §10.5, §10.8).
     fx: fx::FxState,
+    /// Adaptive FrameLocked offset published by Control (01 §4.5).
+    adaptive: Option<Arc<AdaptiveOffset>>,
 }
 
 impl OutputScheduler {
@@ -834,7 +870,20 @@ impl OutputScheduler {
             shut_down: false,
             missing_epoch: Epoch::BOOT,
             fx: fx::FxState::new(),
+            adaptive: None,
         }
+    }
+
+    /// The adaptive FrameLocked offset (01 §4.5) that `FrameLocked { offset: Adaptive }`
+    /// devices follow. Control updates it from Render frame times ([`OffsetEstimator`]);
+    /// without it those devices use [`OffsetEstimator::MIN_NS`].
+    ///
+    /// [`OffsetEstimator`]: crate::overlay::OffsetEstimator
+    /// [`OffsetEstimator::MIN_NS`]: crate::overlay::OffsetEstimator::MIN_NS
+    #[must_use]
+    pub fn with_adaptive_offset(mut self, offset: Arc<AdaptiveOffset>) -> Self {
+        self.adaptive = Some(offset);
+        self
     }
 
     /// Stop flag: once set, [`Self::run_once`] performs [`Self::shutdown`] and returns false.
@@ -987,6 +1036,8 @@ impl OutputScheduler {
         }
         if self.pending.as_ref().is_some_and(|p| p.epoch == fo_epoch) {
             if let Some(mut new) = self.pending.take() {
+                // Refcount bump only (no allocation); the package is dropped off the RT path.
+                new.adaptive.clone_from(&self.adaptive);
                 if let Some(old) = self.pkg.as_mut() {
                     new.take_over(old, now, armed, &self.counters);
                 }
@@ -1137,6 +1188,7 @@ fn frame_job(
         queue,
         health,
         dim_classes,
+        adaptive,
         ..
     } = pkg;
     let Some(d) = devices.get_mut(dev) else {
@@ -1144,7 +1196,7 @@ fn frame_job(
     };
     let h = health.get(dev);
     // Schedule the next frame first (never skipped by an early return).
-    let next = next_frame_time(d, grid, now);
+    let next = next_frame_time(d, grid, now, adaptive.as_deref());
     let _ = queue.push(
         next,
         Job::DeviceFrame {

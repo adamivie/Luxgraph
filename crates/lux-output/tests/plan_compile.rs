@@ -52,6 +52,8 @@ fn line(n: u128, nodes: u32) -> Prop {
         tags: Default::default(),
         enabled: true,
         notes: String::new(),
+        locked: false,
+        buffer_style: None,
     }
 }
 
@@ -73,6 +75,7 @@ fn port(index: u16, prop: u128, ic: &str, addressing: PortAddressing) -> Port {
             string: 0,
             nodes: None,
             mirror: false,
+            start: Default::default(),
         }],
     }
 }
@@ -92,6 +95,7 @@ fn controller(n: u128, protocol: serde_json::Value, ports: Vec<Port>) -> Control
         ports,
         enabled: true,
         tags: Default::default(),
+        vendor: None,
     }
 }
 
@@ -199,7 +203,7 @@ fn sequential_ports_start_on_fresh_universes() {
 }
 
 #[test]
-fn overlapping_absolute_ports_report_e0401() {
+fn overlapping_absolute_ports_report_s0806_and_drop_the_later_run() {
     let abs = PortAddressing::Absolute {
         universe: 5,
         start_channel: 1,
@@ -212,8 +216,15 @@ fn overlapping_absolute_ports_report_e0401() {
             vec![port(0, 1, "ws2811", abs), port(1, 2, "ws2811", abs)],
         )],
     );
-    assert!(has_code(&c.plan, "E0401"), "{:?}", c.plan.diagnostics);
-    assert_eq!(c.plan.devices[0].ports.len(), 1);
+    // 09 C.5 (amends 04 E0401): the later run is not output, the earlier keeps working.
+    assert!(has_code(&c.plan, "S0806"), "{:?}", c.plan.diagnostics);
+    let dev = &c.plan.devices[0];
+    assert!(matches!(
+        dev.runs[1].status,
+        lux_output::plan::RunStatus::Overlaps { port: 0, run: 0 }
+    ));
+    assert_eq!(c.plan.segments.len(), 1);
+    assert_eq!(c.plan.guardrails.len(), 1);
 }
 
 #[test]
@@ -446,4 +457,71 @@ mod scheduler_e2e {
         let snap = counters.snapshot_full();
         assert!(snap.packets > 0, "{snap:?}");
     }
+}
+
+/// `/outputs/{c}/white_amount` (04 §6 stage 5, M1 04-7) is a live slot of RGBW ports that use
+/// the controller's default profile: the colour pass reads it without a plan rebuild.
+#[test]
+fn white_amount_is_a_live_slot_of_rgbw_ports() {
+    let mut stage = Stage::default();
+    let p = line(1, 2);
+    stage.emitter_order.push_back(EmitterId::Prop(p.id));
+    stage.props.insert(p.id, p);
+    let c = controller(
+        1,
+        artnet(),
+        vec![port(0, 1, "sk6812_rgbw", PortAddressing::Sequential)],
+    );
+    stage.controller_order.push_back(c.id);
+    stage.controllers.insert(c.id, c);
+    let geometry: HashMap<_, _> = stage
+        .props
+        .values()
+        .map(|p| {
+            (
+                EmitterId::Prop(p.id),
+                Arc::new(prop_geometry(p).expect("geometry")),
+            )
+        })
+        .collect();
+    let (pixels, _) = compile_pixel_table(&stage, &geometry);
+    let (patch, _) = compile_patch(&stage, &pixels, None);
+    let ics = IcDb::builtin().expect("builtin ic db");
+    let mut params = ParamTableBuilder::new();
+    let cx = PlanCx::new(&ics, 40.0, Epoch(1));
+    let plan = compile_output_plan(&stage, &patch, &pixels, &mut params, &cx);
+    let table = params.build();
+    let slot = table
+        .slot(&lux_model::ParamPath::output_white_amount(cid(1)))
+        .expect("white_amount slot");
+    assert!(plan.brightness.iter().any(|b| b.white == Some(slot)));
+
+    let n = pixels.len() as usize;
+    let (r, g, b, w) = (
+        vec![0.6f32; n],
+        vec![0.4f32; n],
+        vec![0.2f32; n],
+        vec![0.0f32; n],
+    );
+    let planes = LinearPlanes {
+        r: &r,
+        g: &g,
+        b: &b,
+        w: &w,
+    };
+    let mut slots = table.initial_slots().to_vec();
+    let encode = |slots: &[SlotState]| {
+        let mut out = EncodedBuffers::new(plan.arena_bytes as usize, plan.devices.len());
+        install_black(&plan, &mut out);
+        run_color_pass(&plan, planes, slots, &mut out);
+        let dev = &plan.devices[0];
+        let start = dev.payload.start as usize + dev.packets[0].payload.start as usize;
+        out.arena[start..start + 4].to_vec()
+    };
+    // Document value 1 (the default profile): all common white on W. GRBW wire order.
+    assert_eq!(encode(&slots), [51, 102, 0, 51]);
+    slots[slot.index()].resolved = [0.0; 4];
+    assert_eq!(encode(&slots), [102, 153, 51, 0]);
+    slots[slot.index()].resolved = [0.5; 4];
+    assert_eq!(encode(&slots), [77, 128, 26, 26]);
 }

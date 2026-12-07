@@ -103,6 +103,8 @@ pub struct ShowSwap {
     pub new_states: Box<[Option<StateObj>]>,
     /// `(old, new)` state migrations (always empty in M0: no `migrate_into`).
     pub migrations: Box<[(u32, u32)]>,
+    /// Per-pixel state remap of a topology change (M1e, `crate::remap`); `None` otherwise.
+    pub pixel_remap: Option<crate::remap::PixelRemapSwap>,
     /// New slot storage (doc values filled in). After the swap: the previous slots.
     pub new_slots: Box<[SlotState]>,
     /// `(old slot, new slot)` carry by path hash.
@@ -122,6 +124,11 @@ pub struct ShowSwap {
     /// Replacement observation buffers (preview bus, readback) when the epoch outgrew the
     /// current ones; Control fills this after the compile. After the swap: the replaced ones.
     pub taps: SwapTaps,
+    /// Geometry fast path (03 K6, §8.3): only `show` changed (new stage positions; same
+    /// epoch, programs, params and output plan). Render replaces the show `Arc` and keeps its
+    /// state store, slots, runtimes and mixer; Control ships no output package. Every other
+    /// field is empty.
+    pub geometry_only: bool,
     /// The GPU half of the epoch (owners: gpu, mixer; M1d D7) when it renders on the GPU.
     /// After the swap: the previous epoch's GPU half, if any (dropped on Control).
     pub gpu: Option<Box<GpuShow>>,

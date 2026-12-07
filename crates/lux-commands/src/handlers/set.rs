@@ -123,6 +123,12 @@ fn validate_anchor(
             }
         }
         Anchor::Project => super::project::validate_settings(&doc.project.settings)?,
+        Anchor::Assembly(_)
+        | Anchor::Group(_)
+        | Anchor::SubProp(_)
+        | Anchor::Canvas(_)
+        | Anchor::Scenery(_)
+        | Anchor::View(_) => super::stage_org::validate_m1e_anchor(doc, anchor, cx)?,
         Anchor::Track(id) => {
             // A track's fixed clip id must stay globally unique (D2).
             if let Some(fc) = doc

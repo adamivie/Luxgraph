@@ -14,6 +14,7 @@ pub mod kernel;
 pub mod program;
 
 pub use kernel::{
-    LinearPlanes, encode_code8, encode_pixel, encode_segment, gamut_map, pixel_duties,
+    LinearPlanes, SegmentLive, encode_code8, encode_pixel, encode_pixel_live, encode_segment,
+    encode_segment_live, gamut_map, pixel_duties, pixel_duties_live,
 };
 pub use program::{ColorCompileError, ColorProgram, EncodeRt, ExtractPlan, compile_color_program};

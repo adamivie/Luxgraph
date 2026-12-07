@@ -40,6 +40,7 @@ use crate::dispatch::{
 use crate::error::LuxError;
 use crate::hub::{ClientEntry, OpenStream, show_text};
 use crate::outbox::{OutMsg, Outbox};
+use crate::patch::PatchRequest;
 use crate::proto::{
     DocGetParams, DocQueryParams, DocSnapshotParams, GestureEndResult, GraphTypesParams, HelloAuth,
     HelloParams, HelloResult, HistoryJumpParams, HistoryListParams, LiveCaptureParams,
@@ -957,6 +958,52 @@ impl Conn {
             m if m.starts_with("transport.") => {
                 let op = transport_op(&m["transport.".len()..], params)?;
                 self.control_default(RequestBody::Live(LiveOp::Transport(op)), want)
+            }
+            "output.test_pattern" => {
+                let p: crate::patch::TestPatternParams = parse(params)?;
+                p.validate()?;
+                self.control_default(RequestBody::TestPattern(p), want)
+            }
+            "output.identify" => {
+                let p: crate::patch::IdentifyParams = parse(params)?;
+                p.validate()?;
+                self.control_default(RequestBody::Identify(p), want)
+            }
+            "patch.lookup" => {
+                let p: crate::patch::PatchLookupParams = parse(params)?;
+                self.control_default(RequestBody::Patch(PatchRequest::Lookup(p)), want)
+            }
+            "patch.find" => {
+                let p: crate::patch::PatchFindParams = parse(params)?;
+                let by_channel = p.universe.is_some() && p.channel.is_some();
+                let by_byte = p.byte.is_some() && p.controller.is_some();
+                if by_channel == by_byte {
+                    return Err(LuxError::invalid_params(
+                        "give `universe` and `channel`, or `controller` and `byte`",
+                    ));
+                }
+                self.control_default(RequestBody::Patch(PatchRequest::Find(p)), want)
+            }
+            "patch.summary" => {
+                let p: crate::patch::PatchSummaryParams = if params.is_null() {
+                    crate::patch::PatchSummaryParams::default()
+                } else {
+                    parse(params)?
+                };
+                self.control_default(RequestBody::Patch(PatchRequest::Summary(p)), want)
+            }
+            "patch.guardrails" => {
+                self.control_default(RequestBody::Patch(PatchRequest::Guardrails), want)
+            }
+            "patch.fix" => {
+                if !self.cmd_bucket.take(Instant::now()) {
+                    self.ctx.metrics.throttled.fetch_add(1, Ordering::Relaxed);
+                    return Err(LuxError::RateLimited {
+                        retry_after_ms: self.cmd_bucket.retry_after_ms(),
+                    });
+                }
+                let p: crate::patch::PatchFixParams = parse(params)?;
+                self.control_default(RequestBody::PatchFix(p), want)
             }
             m if m.starts_with("output.") => {
                 let (op, perm) = output_op(&m["output.".len()..], &params)?;

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0ac6182943c800a01e07ceef0b063c814fd54342be0d9ddf3f0836c6a37659cd # shrinks to spec = RigSpec { sacn: false, split: false, cont: false, ports: [PortSpec { rgbw: false, nulls: 1, runs: [RunSpec { nodes: 1, pin: None }, RunSpec { nodes: 1, pin: None }] }] }, two = false
+cc 920f799d26ef7eb96973bcc81c32fabc01bcd8e40dba799656f5e962e74329e1 # shrinks to spec = RigSpec { sacn: false, split: false, cont: false, ports: [PortSpec { rgbw: false, nulls: 0, runs: [RunSpec { nodes: 1, pin: None }, RunSpec { nodes: 1, pin: None }, RunSpec { nodes: 1, pin: None }] }] }

@@ -109,6 +109,8 @@ impl Offline {
             rt_violations: Arc::clone(&violations),
             preview: None,
             readback: None,
+            overlays: None,
+            overrides: None,
         };
         let dyn_clock: Arc<dyn Clock> = clock.clone();
         let renderer = Renderer::new(RtState::new(bpm), io, dyn_clock, render_hz);

@@ -6,10 +6,16 @@ use std::sync::Arc;
 use lux_core::{Diagnostic, Severity};
 use lux_model::doc::stage::{EmitterId, NodeRangeSet, Prop, PropModel, Stage};
 
-use crate::geometry::{ModelError, PropGeometry, prop_geometry};
+use crate::buffer::{BufferTables, build_buffers};
+use crate::canvas::{CanvasTables, compile_canvases};
+use crate::geometry::{
+    ASSET_UNAVAILABLE, AssetSource, ModelError, NoAssets, PropGeometry, prop_geometry_with,
+};
 use crate::hash::StableHasher;
+use crate::knn::{GridMaps, KnnTable, build_grid, build_knn};
 use crate::patch::{PatchTable, compile_patch};
 use crate::pixel_table::{PixelTable, compile_pixel_table, effective_emitter_order};
+use crate::remap::{PixelRemap, build_remap};
 
 /// RT-visible stage data (03 §17.1 `StageRt`; M0: CPU PixelTable only).
 #[derive(Clone, Debug)]
@@ -19,7 +25,7 @@ pub struct StageRt {
 }
 
 /// Everything 03 publishes per epoch as `CompiledShow.stage: Arc<CompiledStage>`.
-/// M0: no canvases, buffer sets, channel table, surfaces, remap or kNN.
+/// The DMX channel table and surfaces arrive with fixtures (M3).
 #[derive(Clone, Debug)]
 pub struct CompiledStage {
     /// Pixel table.
@@ -28,6 +34,19 @@ pub struct CompiledStage {
     pub patch: Arc<PatchTable>,
     /// Stage diagnostics.
     pub diagnostics: Arc<[Diagnostic]>,
+    /// Per-pixel state remap from the previous compile's table (03 §9.4, M1e). `Some` only
+    /// when the topology version changed and a previous table existed. The engine must check
+    /// `remap.from` against the *live* table's topology version (a discarded compile in
+    /// between makes it stale) and rebuild with [`crate::remap::build_remap`] if it differs.
+    pub remap: Option<Arc<PixelRemap>>,
+    /// k nearest neighbours per pixel (`k = StageSettings.knn_k`, 03 §9.3).
+    pub knn: Arc<KnnTable>,
+    /// Uniform grid over the pixels for radius queries.
+    pub grid: Arc<GridMaps>,
+    /// Buffer tables of every emitter, group and subprop (03 §9).
+    pub buffers: Arc<BufferTables>,
+    /// Compiled canvases in slot order (03 §10).
+    pub canvases: Arc<CanvasTables>,
 }
 
 impl CompiledStage {
@@ -50,10 +69,29 @@ struct CachedGeometry {
 /// Stage compiler (03 SC-03-1). Holds caches across compiles: per-prop geometry keyed by
 /// `(model, hidden_nodes, reverse)` (03 §5.1) and the previous result (patch `Arc` reuse,
 /// fallback when the stage exceeds the hard pixel limit).
-#[derive(Debug, Default)]
 pub struct StageCompiler {
     prev: Option<Arc<CompiledStage>>,
     geometry: HashMap<u64, Vec<CachedGeometry>>,
+    assets: Arc<dyn AssetSource>,
+}
+
+impl Default for StageCompiler {
+    fn default() -> Self {
+        Self {
+            prev: None,
+            geometry: HashMap::new(),
+            assets: Arc::new(NoAssets),
+        }
+    }
+}
+
+impl std::fmt::Debug for StageCompiler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StageCompiler")
+            .field("prev", &self.prev.is_some())
+            .field("geometry_entries", &self.geometry.len())
+            .finish_non_exhaustive()
+    }
 }
 
 fn geometry_key(prop: &Prop) -> u64 {
@@ -72,6 +110,16 @@ impl StageCompiler {
         Self::default()
     }
 
+    /// Sets the asset store used by asset-backed models (meshes, `.lxpts` point clouds).
+    /// Results that failed because an asset was unavailable are never cached.
+    pub fn set_assets(&mut self, assets: Arc<dyn AssetSource>) {
+        self.assets = assets;
+        self.geometry.retain(|_, v| {
+            v.retain(|c| !matches!(&c.result, Err(ModelError::Invalid { code, .. }) if *code == ASSET_UNAVAILABLE));
+            !v.is_empty()
+        });
+    }
+
     /// The last compiled stage.
     #[must_use]
     pub fn previous(&self) -> Option<&Arc<CompiledStage>> {
@@ -86,7 +134,11 @@ impl StageCompiler {
         }) {
             return hit.result.clone();
         }
-        let result = prop_geometry(prop).map(Arc::new);
+        let result = prop_geometry_with(prop, self.assets.as_ref()).map(Arc::new);
+        if matches!(&result, Err(ModelError::Invalid { code, .. }) if *code == ASSET_UNAVAILABLE) {
+            // The asset may arrive later (import in progress): retry on the next compile.
+            return result;
+        }
         bucket.push(CachedGeometry {
             model: prop.model.clone(),
             hidden: prop.hidden_nodes.clone(),
@@ -148,13 +200,66 @@ impl StageCompiler {
                 let (patch, patch_diags) =
                     compile_patch(stage, &table, self.prev.as_ref().map(|p| p.patch.as_ref()));
                 diags.extend(patch_diags);
-                (Arc::new(StageRt { table }), Arc::new(patch))
+                // Every controller unchanged (shared `Arc`s): keep the previous table `Arc`.
+                let patch = match &self.prev {
+                    Some(prev)
+                        if prev.patch.controllers.len() == patch.controllers.len()
+                            && prev
+                                .patch
+                                .controllers
+                                .iter()
+                                .zip(patch.controllers.iter())
+                                .all(|(a, b)| Arc::ptr_eq(a, b)) =>
+                    {
+                        prev.patch.clone()
+                    }
+                    _ => Arc::new(patch),
+                };
+                (Arc::new(StageRt { table }), patch)
+            }
+        };
+        let remap = match &self.prev {
+            Some(prev) if prev.rt.table.topo_version != rt.table.topo_version => {
+                Some(Arc::new(build_remap(&prev.rt.table, &rt.table)))
+            }
+            _ => None,
+        };
+        // Derived tables follow the published table (the previous one when over the limit).
+        let reuse = self
+            .prev
+            .as_ref()
+            .filter(|p| Arc::ptr_eq(&p.rt, &rt))
+            .cloned();
+        let (knn, grid, buffers, canvases) = match reuse {
+            Some(p) => (
+                p.knn.clone(),
+                p.grid.clone(),
+                p.buffers.clone(),
+                p.canvases.clone(),
+            ),
+            None => {
+                let table = &rt.table;
+                let knn = build_knn(table, stage.settings.knn_k);
+                let grid = build_grid(table, &knn);
+                let buffers = build_buffers(stage, table);
+                let canvases = compile_canvases(stage, table, &mut diags);
+                (
+                    Arc::new(knn),
+                    Arc::new(grid),
+                    Arc::new(buffers),
+                    Arc::new(canvases),
+                )
             }
         };
         let compiled = Arc::new(CompiledStage {
             rt,
             patch,
             diagnostics: diags.into(),
+            remap,
+            knn,
+            grid,
+            buffers,
+            canvases,
         });
         self.prev = Some(compiled.clone());
         compiled

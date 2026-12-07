@@ -767,3 +767,124 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn m1e_stage_organisation_round_trips() {
+    fn id<T>(n: u128) -> lux_core::Id<T> {
+        lux_core::Id::from_u128((1u128 << 80) | n)
+    }
+    use lux_model::doc::canvas::{Canvas, CanvasBounds, CanvasResolution};
+    use lux_model::doc::stage::{EmitterId, SelectionExpr, Transform3};
+    use lux_model::doc::stage_org::{
+        Assembly, CameraSpec, Group, GroupBufferStyle, GroupMember, Scenery, SceneryKindSpec,
+        SubProp, SubPropBuffer, SubPropNodes, View,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let st = store(tmp.path());
+    let path = tmp.path().join("org.lux");
+    copy_tree(&example_dir(), &path);
+    let loaded = st.open(&path, &OpenOpts::default()).unwrap();
+    let base = st
+        .save(
+            &loaded.doc,
+            &loaded.location,
+            &loaded.digest,
+            &SaveOpts::default(),
+        )
+        .unwrap();
+    let mut doc = loaded.doc.clone();
+    let prop = *doc.stage.props.keys().next().unwrap();
+    doc.stage.assemblies.insert(
+        id(1),
+        Assembly {
+            id: id(1),
+            name: "House".into(),
+            parent: None,
+            transform: Transform3::default(),
+            locked: false,
+        },
+    );
+    doc.stage.subprops.insert(
+        id(2),
+        SubProp {
+            id: id(2),
+            prop,
+            name: "Left".into(),
+            nodes: SubPropNodes::Ranges {
+                nodes: lux_model::doc::stage::NodeRangeSet(std::iter::once(0..5).collect()),
+            },
+            buffer: SubPropBuffer::ParentCrop,
+        },
+    );
+    doc.stage.groups.insert(
+        id(3),
+        Group {
+            id: id(3),
+            name: "All".into(),
+            members: vec![
+                GroupMember::Emitter {
+                    id: EmitterId::Prop(prop),
+                },
+                GroupMember::SubProp { prop, sub: id(2) },
+            ],
+            buffer: GroupBufferStyle::HorizontalPerMember,
+            tags: Default::default(),
+        },
+    );
+    doc.stage.canvases.insert(
+        id(4),
+        Canvas {
+            id: id(4),
+            name: "Front".into(),
+            members: SelectionExpr::Group(id(3)),
+            projection: Default::default(),
+            bounds: CanvasBounds::Fixed {
+                min: [-1.0, 0.0],
+                max: [1.0, 2.0],
+            },
+            resolution: CanvasResolution::Fixed { w: 64, h: 32 },
+            aspect: Default::default(),
+            filter: None,
+            footprint: Default::default(),
+            edge: Default::default(),
+        },
+    );
+    doc.stage.canvas_order.push_back(id(4));
+    doc.stage.scenery.insert(
+        id(5),
+        Scenery {
+            id: id(5),
+            name: "Wall".into(),
+            kind: SceneryKindSpec::Box {
+                size_m: [4.0, 3.0, 0.2],
+                color: [0.4, 0.4, 0.4],
+            },
+            transform: Transform3::default(),
+            parent: Some(id(1)),
+            opacity: 0.5,
+            locked: true,
+        },
+    );
+    doc.stage.views.insert(
+        id(6),
+        View {
+            id: id(6),
+            name: "Street".into(),
+            camera: CameraSpec {
+                eye: [0.0, 1.7, 10.0],
+                target: [0.0, 1.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_deg: Some(45.0),
+                ortho_half_height_m: 4.0,
+            },
+            hidden: vec![],
+        },
+    );
+    st.save(&doc, &loaded.location, &base.digest, &SaveOpts::default())
+        .unwrap();
+    assert!(path.join(layout::CANVASES_JSON).exists());
+    assert!(path.join(layout::SCENERY_JSON).exists());
+    drop(loaded);
+    let back = st.open(&path, &OpenOpts::default()).unwrap();
+    assert_eq!(back.doc.stage, doc.stage);
+}

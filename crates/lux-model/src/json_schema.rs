@@ -233,6 +233,13 @@ foreign_object!(
     "Wire colour order: \"Rgb\" | \"Rbg\" | \"Grb\" | \"Gbr\" | \"Brg\" | \"Bgr\" | {\"Custom\": [emitters]}"
 );
 
+foreign_object!(
+    /// Placeholder for the stage `SelectionExpr` AST (03 §7.4; text form via `lux_stage::selection`).
+    SelectionExprSchema,
+    "SelectionExpr",
+    "Selection AST (03 §7.4): \"All\" | \"None\" | {\"Emitter\": id} | {\"Tag\": pattern} | {\"Not\": expr} | {\"And\": [expr]} | {\"Or\": [expr]} | M1e atoms (Group, SubProp, Assembly, ModelType, Canvas, Saved, ControllerPort, Region, Strand, Slice, Diff)"
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,6 +8,7 @@ use lux_core::Diagnostic;
 use lux_core::id::ControllerId;
 use lux_ic::ColorOrder;
 use lux_model::doc::output::{Grouping, PortOutput};
+use lux_model::doc::patch::StartAddress;
 use lux_model::doc::stage::{EmitterId, PortAddressing, PortKind, PortRun, Stage};
 use smallvec::SmallVec;
 
@@ -46,8 +47,25 @@ pub struct PatchPort {
     pub segments: Box<[PatchSegment]>,
     /// Total logical nodes incl. nulls/gaps.
     pub wire_nodes: u32,
+    /// String runs of the port with their wire position and start address (09 C.2), in
+    /// ascending `node` order (wire order, after `reverse` and truncation). 04 resolves
+    /// `StartAddress` from these marks; gaps and nulls have no mark.
+    pub runs: Box<[PatchRun]>,
     /// Copied port params.
     pub params: PortParams,
+}
+
+/// Wire position of one `PortRun::String` of a port (09 C.2 address resolution input).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PatchRun {
+    /// Index of the run in the document `Port.runs`.
+    pub run: u32,
+    /// Wire offset of the run's first node on the port (after nulls, `reverse`).
+    pub node: u32,
+    /// Wire nodes of the run (0 when the run produced no nodes).
+    pub nodes: u32,
+    /// Start address requested in the document.
+    pub start: StartAddress,
 }
 
 /// Port parameters copied from the document `Port`.
@@ -251,6 +269,11 @@ fn reverse_segments(segs: &[PatchSegment]) -> Vec<PatchSegment> {
     out
 }
 
+/// Wire nodes of a segment list.
+fn segs_nodes(segs: &[PatchSegment]) -> u32 {
+    segs.iter().map(PatchSegment::nodes).sum()
+}
+
 /// Keeps the first `limit` nodes of a segment list.
 fn truncate_segments(segs: &mut Vec<PatchSegment>, limit: u32) {
     let mut kept = 0u32;
@@ -292,6 +315,18 @@ fn hash_patch_controller(id: ControllerId, ports: &[PatchPort]) -> u64 {
         ))
         .unwrap_or_default();
         h.bytes(&params);
+        h.u32(u32::try_from(p.runs.len()).unwrap_or(u32::MAX));
+        for r in &p.runs {
+            h.u32(r.run).u32(r.node).u32(r.nodes);
+            match r.start {
+                StartAddress::Auto => {
+                    h.u8(0);
+                }
+                StartAddress::Pin { universe, channel } => {
+                    h.u8(1).u32(u32::from(universe)).u32(u32::from(channel));
+                }
+            }
+        }
         for s in &p.segments {
             match *s {
                 PatchSegment::Pixels {
@@ -315,9 +350,9 @@ fn hash_patch_controller(id: ControllerId, ports: &[PatchPort]) -> u64 {
 ///
 /// Diagnostics: `S0801` string patched twice (the later run is dark), `S0802` unpatched strings
 /// (info, per prop), `S0803` port over capacity (truncated), `S0804` patched emitter
-/// missing/disabled/invalid (a dark placeholder keeps downstream props aligned), `S0806`
-/// duplicate port index (later port dropped), `S0112` feature not supported yet (DMX ports,
-/// fixtures).
+/// missing/disabled/invalid (a dark placeholder keeps downstream props aligned), `S0810`
+/// duplicate port index (later port dropped; was `S0806` in M0, which 09 C.5 reassigns to
+/// address overlap), `S0112` feature not supported yet (DMX ports, fixtures).
 ///
 /// Controllers whose result equals their entry in `prev` reuse the previous `Arc`
 /// (03 §12.4: 04 recompiles only changed devices).
@@ -350,7 +385,7 @@ pub fn compile_patch(
             if !port_indices.insert(port.index) {
                 diags.push(
                     Diagnostic::error(
-                        "S0806",
+                        "S0810",
                         format!(
                             "controller {:?} has more than one port {}; the later one is not output",
                             c.name, port.index
@@ -374,6 +409,9 @@ pub fn compile_patch(
                 continue;
             }
             let mut segs: Vec<PatchSegment> = Vec::new();
+            let mut marks: Vec<PatchRun> = Vec::new();
+            // Wire offset at the start of every run (index = run), then the end of the runs.
+            let mut run_starts: Vec<u32> = Vec::with_capacity(port.runs.len() + 1);
             push_segment(
                 &mut segs,
                 PatchSegment::Dark {
@@ -382,6 +420,16 @@ pub fn compile_patch(
             );
             for (ri, run) in port.runs.iter().enumerate() {
                 let run_target = format!("{target}/runs/{ri}");
+                let before = segs_nodes(&segs);
+                run_starts.push(before);
+                if let PortRun::String { start, .. } = run {
+                    marks.push(PatchRun {
+                        run: u32::try_from(ri).unwrap_or(u32::MAX),
+                        node: before,
+                        nodes: 0,
+                        start: *start,
+                    });
+                }
                 match run {
                     PortRun::Gap { nodes } => {
                         push_segment(&mut segs, PatchSegment::Dark { nodes: *nodes });
@@ -391,6 +439,7 @@ pub fn compile_patch(
                         string,
                         nodes,
                         mirror,
+                        ..
                     } => {
                         let EmitterId::Prop(pid) = emitter else {
                             diags.push(
@@ -503,6 +552,13 @@ pub fn compile_patch(
                     }
                 }
             }
+            run_starts.push(segs_nodes(&segs));
+            for m in &mut marks {
+                let i = m.run as usize;
+                if let (Some(a), Some(b)) = (run_starts.get(i), run_starts.get(i + 1)) {
+                    m.nodes = b.saturating_sub(*a);
+                }
+            }
             push_segment(
                 &mut segs,
                 PatchSegment::Dark {
@@ -511,6 +567,11 @@ pub fn compile_patch(
             );
             if port.reverse {
                 segs = reverse_segments(&segs);
+                let total = segs_nodes(&segs);
+                for m in &mut marks {
+                    m.node = total.saturating_sub(m.node.saturating_add(m.nodes));
+                }
+                marks.reverse();
             }
             let mut wire_nodes: u32 = segs.iter().map(PatchSegment::nodes).sum();
             if let Some(max) = port.max_pixels {
@@ -531,6 +592,10 @@ pub fn compile_patch(
                     );
                     truncate_segments(&mut segs, limit);
                     wire_nodes = limit;
+                    marks.retain(|m| m.node < limit);
+                    for m in &mut marks {
+                        m.nodes = m.nodes.min(limit.saturating_sub(m.node));
+                    }
                 }
             }
             ports.push(PatchPort {
@@ -539,6 +604,7 @@ pub fn compile_patch(
                 addressing: port.addressing,
                 segments: segs.into(),
                 wire_nodes,
+                runs: marks.into(),
                 params: PortParams {
                     ic: port.ic.clone(),
                     color_order: port.color_order.clone(),
@@ -688,6 +754,64 @@ mod tests {
         );
         assert_eq!(pp.wire_nodes, 21);
         assert_eq!(pp.params.ic.as_deref(), Some("ws2811"));
+    }
+
+    #[test]
+    fn run_marks_follow_wire_order_reverse_and_pins() {
+        let mut p = port(0, vec![run(1, 0), PortRun::Gap { nodes: 3 }, run(2, 0)]);
+        p.null_pixels_start = 2;
+        p.null_pixels_end = 1;
+        if let Some(PortRun::String { start, .. }) = p.runs.get_mut(2) {
+            *start = StartAddress::Pin {
+                universe: 7,
+                channel: 1,
+            };
+        }
+        let s = one_port(
+            vec![line(1, "a", 10, 1, &[]), line(2, "b", 5, 1, &[])],
+            p.clone(),
+        );
+        let (_, pt, _) = patch(&s);
+        let pin = StartAddress::Pin {
+            universe: 7,
+            channel: 1,
+        };
+        assert_eq!(
+            &*pt.controllers[0].ports[0].runs,
+            &[
+                PatchRun {
+                    run: 0,
+                    node: 2,
+                    nodes: 10,
+                    start: StartAddress::Auto
+                },
+                PatchRun {
+                    run: 2,
+                    node: 15,
+                    nodes: 5,
+                    start: pin
+                },
+            ]
+        );
+        let v0 = pt.controllers[0].version;
+        // Reversed: 21 wire nodes; run 2 now starts after the end null.
+        p.reverse = true;
+        let s = one_port(
+            vec![line(1, "a", 10, 1, &[]), line(2, "b", 5, 1, &[])],
+            p.clone(),
+        );
+        let (_, pt, _) = patch(&s);
+        let runs = &pt.controllers[0].ports[0].runs;
+        assert_eq!((runs[0].run, runs[0].node, runs[0].nodes), (2, 1, 5));
+        assert_eq!((runs[1].run, runs[1].node, runs[1].nodes), (0, 9, 10));
+        // Changing only the pin changes the version (04 recompiles the device).
+        p.reverse = false;
+        if let Some(PortRun::String { start, .. }) = p.runs.get_mut(2) {
+            *start = StartAddress::Auto;
+        }
+        let s = one_port(vec![line(1, "a", 10, 1, &[]), line(2, "b", 5, 1, &[])], p);
+        let (_, pt, _) = patch(&s);
+        assert_ne!(pt.controllers[0].version, v0);
     }
 
     #[test]
@@ -850,7 +974,7 @@ mod tests {
         assert_eq!(pt.controllers[0].ports.len(), 1);
         let mut c = codes(&d);
         c.sort_unstable();
-        assert_eq!(c, ["S0112", "S0802", "S0802", "S0806"]);
+        assert_eq!(c, ["S0112", "S0802", "S0802", "S0810"]);
     }
 
     #[test]
@@ -993,6 +1117,7 @@ mod tests {
                                 string: u16::from(st),
                                 nodes: sub.map(|(a, b)| u32::from(a)..u32::from(a.max(b))),
                                 mirror,
+                                start: Default::default(),
                             },
                         })
                         .collect();
@@ -1021,7 +1146,7 @@ mod tests {
                 for r in &dp.runs {
                     match r {
                         PortRun::Gap { nodes } => want.extend(dark(*nodes as usize)),
-                        PortRun::String { emitter, string, nodes, mirror } => {
+                        PortRun::String { emitter, string, nodes, mirror, .. } => {
                             let Some(g) = geo.get(emitter) else {
                                 want.extend(dark(nodes.as_ref().map_or(0, ExactSizeIterator::len)));
                                 continue;

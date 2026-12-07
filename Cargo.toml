@@ -120,6 +120,9 @@ tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 
+# ---- M1e: stage (deterministic cross-platform trig for model goldens, 03 §5.1 G6) ----
+libm = "0.2.16"
+
 # ---- M1d: GPU backend (added by the M1d interfaces pass) ----
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "metal", "dx12"] }
 naga = { version = "31.0.1", features = ["wgsl-in"] }

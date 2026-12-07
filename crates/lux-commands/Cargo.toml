@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 lux-core.workspace = true
 lux-model.workspace = true
+lux-stage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true

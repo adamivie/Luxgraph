@@ -150,6 +150,27 @@ macro_rules! for_each_type {
         $m!(crate::proto::RecentProject);
         $m!(crate::proto::ProjectListRecentResult);
         $m!(crate::proto::RpcErrorObject);
+        // patch mode (M1e: 07 R10, 09 C.3 / R18, 09 C.5)
+        $m!(crate::patch::TestPattern);
+        $m!(crate::patch::TestPatternParams);
+        $m!(crate::patch::IdentifyTarget);
+        $m!(crate::patch::IdentifyParams);
+        $m!(crate::patch::ActiveOverlay);
+        $m!(crate::patch::PatchLookupParams);
+        $m!(crate::patch::AddrPartInfo);
+        $m!(crate::patch::PixelAddrInfo);
+        $m!(crate::patch::PatchLookupResult);
+        $m!(crate::patch::PatchFindParams);
+        $m!(crate::patch::PatchFindResult);
+        $m!(crate::patch::PatchSummaryParams);
+        $m!(crate::patch::PortSummaryInfo);
+        $m!(crate::patch::UniverseUseInfo);
+        $m!(crate::patch::ControllerSummaryInfo);
+        $m!(crate::patch::PatchSummaryResult);
+        $m!(crate::patch::PatchFixInfo);
+        $m!(crate::patch::GuardrailInfo);
+        $m!(crate::patch::PatchGuardrailsResult);
+        $m!(crate::patch::PatchFixParams);
     };
 }
 
@@ -270,6 +291,25 @@ const METHODS: &[(&str, Option<&str>, Option<&str>)] = &[
     ("output.blackout", Some("OnOffParams"), None),
     ("output.freeze", Some("OnOffParams"), None),
     ("output.dim", Some("DimParams"), None),
+    ("output.test_pattern", Some("TestPatternParams"), None),
+    ("output.identify", Some("IdentifyParams"), None),
+    (
+        "patch.lookup",
+        Some("PatchLookupParams"),
+        Some("PatchLookupResult"),
+    ),
+    (
+        "patch.find",
+        Some("PatchFindParams"),
+        Some("PatchFindResult"),
+    ),
+    (
+        "patch.summary",
+        Some("PatchSummaryParams"),
+        Some("PatchSummaryResult"),
+    ),
+    ("patch.guardrails", None, Some("PatchGuardrailsResult")),
+    ("patch.fix", Some("PatchFixParams"), Some("ApplyResult")),
     (
         "graph.types",
         Some("GraphTypesParams"),

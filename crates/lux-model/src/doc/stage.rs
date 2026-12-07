@@ -11,14 +11,21 @@ use std::ops::Range;
 
 use compact_str::CompactString;
 use lux_core::id::{
-    AssemblyId, ColorProfileId, ControllerId, FixtureId, IdMap, PropId, SelectionId,
+    AssemblyId, CanvasId, ColorProfileId, ControllerId, FixtureId, GroupId, IdMap, PropId,
+    SelectionId,
 };
 use lux_ic::ColorOrder;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
+use super::canvas::{BufferStyle, Canvas, ProjFilter};
 use super::output::{ColorProfile, ControllerOutput, Grouping, PortOutput, PowerModel};
+use super::patch::{ControllerModelRef, StartAddress};
+pub use super::stage_models::*;
+use super::stage_org::{
+    Assembly, DisplayUnits, Group, Scenery, SceneryId, SubProp, SubPropId, View, ViewId,
+};
 use crate::json_schema as js;
 
 /// The stage part of the Document (03 §3).
@@ -48,6 +55,27 @@ pub struct Stage {
     /// Power model (04 output_doc).
     #[serde(default)]
     pub power: PowerModel,
+    /// Assemblies (03 §6.1, M1e; `stage/groups.json`).
+    #[serde(default)]
+    pub assemblies: IdMap<AssemblyId, Assembly>,
+    /// Groups (03 §6.2, M1e; `stage/groups.json`).
+    #[serde(default)]
+    pub groups: IdMap<GroupId, Group>,
+    /// Subprops (03 §6.3, M1e; `stage/groups.json`).
+    #[serde(default)]
+    pub subprops: IdMap<SubPropId, SubProp>,
+    /// Canvases (03 §10, M1e; `stage/canvases.json`).
+    #[serde(default)]
+    pub canvases: IdMap<CanvasId, Canvas>,
+    /// Canvas slot order (GPU texture-array slot = position; 03 §10.6).
+    #[serde(default)]
+    pub canvas_order: imbl::Vector<CanvasId>,
+    /// Scenery (03 §6.5, M1e; preview only).
+    #[serde(default)]
+    pub scenery: IdMap<SceneryId, Scenery>,
+    /// Named views (03 §6.6, M1e; preview only).
+    #[serde(default)]
+    pub views: IdMap<ViewId, View>,
 }
 
 /// Stage settings.
@@ -59,6 +87,29 @@ pub struct StageSettings {
     /// Floor height (preview only).
     #[serde(default)]
     pub floor_y: f32,
+    /// UI units (storage is metres; M1e).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub display_units: DisplayUnits,
+    /// Canvas used by graphs that name none (03 §10.1; `None` = implicit front canvas).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<js::Ulid>")]
+    pub default_canvas: Option<CanvasId>,
+    /// Filter for canvases without their own (03 §10.5).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub default_projection_filter: ProjFilter,
+    /// Neighbour count of the stage kNN table (03 §9.3; 1..=16).
+    #[serde(default = "default_knn_k", skip_serializing_if = "is_default_knn_k")]
+    pub knn_k: u8,
+}
+
+fn default_knn_k() -> u8 {
+    6
+}
+fn is_default_knn_k(k: &u8) -> bool {
+    *k == default_knn_k()
+}
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 fn default_max_pixels() -> u32 {
@@ -70,6 +121,10 @@ impl Default for StageSettings {
         Self {
             max_pixels: default_max_pixels(),
             floor_y: 0.0,
+            display_units: DisplayUnits::Metric,
+            default_canvas: None,
+            default_projection_filter: ProjFilter::default(),
+            knn_k: default_knn_k(),
         }
     }
 }
@@ -229,6 +284,16 @@ pub struct Prop {
     /// Notes.
     #[serde(default)]
     pub notes: String,
+    /// Locked against canvas edits (M1e; commands still apply).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
+    /// Buffer style override (03 §8, M1e; `None` = model default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_style: Option<BufferStyle>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn one_u16() -> u16 {
@@ -247,6 +312,62 @@ pub enum PropModel {
     Line(LineParams),
     /// Matrix with wiring pattern (03 §5.6).
     Matrix(MatrixParams),
+    /// Arches (03 §5.4, M1e).
+    Arches(ArcParams),
+    /// Circle / rings (03 §5.5, M1e).
+    Circle(CircleParams),
+    /// Tree (03 §5.7, M1e).
+    Tree(TreeParams),
+    /// Star (03 §5.8, M1e).
+    Star(StarParams),
+    /// Spinner (03 §5.9, M1e).
+    Spinner(SpinnerParams),
+    /// Icicles (03 §5.10, M1e).
+    Icicles(IciclesParams),
+    /// Wreath = circle preset (03 §5.11, M1e).
+    Wreath(CircleParams),
+    /// Window frame (03 §5.11, M1e).
+    WindowFrame(WindowFrameParams),
+    /// Candy canes (03 §5.11, M1e).
+    CandyCane(CandyCaneParams),
+    /// Polyline (03 §5.12, M1e).
+    Polyline(PolylineParams),
+    /// Custom grid (03 §5.13, M1e).
+    CustomGrid(CustomGridParams),
+    /// Cube (03 §5.14, M1e).
+    Cube(CubeParams),
+    /// Sphere (03 §5.15, M1e).
+    Sphere(SphereParams),
+    /// Point cloud (03 §5.16, M1e).
+    PointCloud(PointCloudParams),
+    /// Imported mesh (03 §5.17, M1e: `Vertices` mode).
+    Mesh(MeshPropParams),
+}
+
+impl PropModel {
+    /// Stable model-type slug (`model:` selection atom, UI labels).
+    #[must_use]
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::Line(_) => "line",
+            Self::Matrix(_) => "matrix",
+            Self::Arches(_) => "arches",
+            Self::Circle(_) => "circle",
+            Self::Tree(_) => "tree",
+            Self::Star(_) => "star",
+            Self::Spinner(_) => "spinner",
+            Self::Icicles(_) => "icicles",
+            Self::Wreath(_) => "wreath",
+            Self::WindowFrame(_) => "window_frame",
+            Self::CandyCane(_) => "candy_cane",
+            Self::Polyline(_) => "polyline",
+            Self::CustomGrid(_) => "custom_grid",
+            Self::Cube(_) => "cube",
+            Self::Sphere(_) => "sphere",
+            Self::PointCloud(_) => "point_cloud",
+            Self::Mesh(_) => "mesh",
+        }
+    }
 }
 
 /// Node spacing along a line.
@@ -353,6 +474,10 @@ pub struct MatrixParams {
     /// Pitch override (wins over `size_m`).
     #[serde(default)]
     pub pitch_m: Option<[f32; 2]>,
+    /// Panel tiling (03 §5.6, M1e). When set, `layout`/`orientation`/`start`/`zigzag`
+    /// describe nothing: the node map comes from the tiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panels: Option<PanelTiling>,
 }
 
 /// Transport endpoint of a controller (03 §12.1; NIC selection is `ControllerOutput.interface`).
@@ -394,6 +519,9 @@ pub struct Controller {
     #[serde(default)]
     #[schemars(with = "Vec<Tag>")]
     pub tags: SmallVec<[Tag; 2]>,
+    /// Controller model (09 C.4, M1e) for the capability guardrails S0808/S0809.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<ControllerModelRef>,
 }
 
 /// Kind of port.
@@ -441,6 +569,9 @@ pub enum PortRun {
         /// Deliberate copy (no S0801).
         #[serde(default)]
         mirror: bool,
+        /// Start address (09 C.2, M1e). `Auto` keeps the M0 byte form.
+        #[serde(default, skip_serializing_if = "StartAddress::is_auto")]
+        start: StartAddress,
     },
     /// Dark nodes between props.
     Gap {
@@ -512,6 +643,62 @@ pub enum SelectionExpr {
     And(Vec<SelectionExpr>),
     /// `a | b | …`.
     Or(Vec<SelectionExpr>),
+    /// `group:"Name"` (03 §7.4, M1e): the group's flattened members.
+    Group(GroupId),
+    /// `sub:"Prop/Sub"` (M1e).
+    SubProp(PropId, SubPropId),
+    /// `assembly:"Name"` (M1e): every emitter under the assembly, transitively.
+    Assembly(AssemblyId),
+    /// `model:tree` (M1e): props whose [`PropModel::type_name`] matches.
+    ModelType(CompactString),
+    /// `canvas:"Name"` (M1e): the canvas' members.
+    Canvas(CanvasId),
+    /// `saved:"Name"` (M1e): a saved selection (cycles rejected, `S0711`).
+    Saved(SelectionId),
+    /// `port:"Controller"/3` (M1e): pixels patched to a controller port.
+    ControllerPort(ControllerId, u16),
+    /// `region(min, max)` (M1e): pixels whose world position is inside an axis-aligned box.
+    Region {
+        /// Minimum corner.
+        min: [OrdF32; 3],
+        /// Maximum corner.
+        max: [OrdF32; 3],
+    },
+    /// `strand:"Prop"/2` (M1e): one strand of an emitter.
+    Strand(EmitterId, u32),
+    /// `prop:"Name"[a..b]` (M1e): node slice of an emitter.
+    Slice(SliceItem),
+    /// `a - b` (M1e): set difference.
+    Diff(Box<SelectionExpr>, Box<SelectionExpr>),
+}
+
+/// `f32` with bitwise equality and hashing, for float literals inside the hashable selection
+/// AST (`-0.0 ≠ 0.0`, `NaN == NaN` by bits; the parser canonicalises `-0.0` to `0.0`).
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OrdF32(pub f32);
+
+impl PartialEq for OrdF32 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+impl Eq for OrdF32 {}
+impl std::hash::Hash for OrdF32 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+/// Node slice of an emitter in wire order, `[start, end)` (03 §7.4 `prop:"X"[a..b]`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SliceItem {
+    /// Emitter.
+    pub emitter: EmitterId,
+    /// First node.
+    pub start: u32,
+    /// One past the last node (clamped to the emitter length at resolve time).
+    pub end: u32,
 }
 
 /// A saved selection.

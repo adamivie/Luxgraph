@@ -27,6 +27,16 @@
 //! the tick waits for its own download, so frame `k` of the GPU backend is frame `k` of the CPU
 //! backend.
 //!
+//! # Stage data (M1e)
+//!
+//! Bind group 1 of every kernel is the StageGpu set the compiler keeps resident
+//! ([`lux_render::gpu::StageGpu`], passed in [`GpuBuildCx::columns`]). A geometry-only edit
+//! rewrites its header, positions and emitter ranges in place, so a geometry swap keeps this
+//! GPU half and its kernels see the new positions. A topology edit uploads a new set and
+//! rebuilds the GPU half; per-pixel kernel state then follows its pixels through the
+//! `PixelRemap` ([`GpuRemap`]): fresh buffers are gathered from the previous epoch's at the
+//! start of the new epoch's first tick ([`StateGather`]), exactly when the CPU gathers its own.
+//!
 //! # Real-time rules
 //!
 //! [`GpuShow::render`] allocates nothing in our code: bind groups, uniform staging, readback
@@ -46,7 +56,7 @@ use lux_graph::fusion::FusionPlan;
 use lux_graph::plan::{KernelArg, KernelOut, PlanInput, RenderPlan};
 use lux_graph::program::{Step, ValueRef};
 use lux_graph::state::StateKey;
-use lux_graph::wgsl::{EmitCx, abi::IoBinding, emit_program};
+use lux_graph::wgsl::{CanvasEmitter, EmitCx, abi::IoBinding, emit_program};
 use lux_graph::{FrameCtx, FrameRef, GraphProgram};
 use lux_mixer::gpu::{MixerGpu, SourcePlanes};
 use lux_mixer::program::MixOp;
@@ -57,12 +67,13 @@ use lux_render::gpu::executor::{
     FrameUniform, GpuGraphDesc, GpuGraphRuntime, IoRef, KernelBinding, PixelColumns,
 };
 use lux_render::gpu::frame::unpack_frame;
+use lux_render::gpu::remap::{StateGather, upload_remap_table};
 use lux_render::gpu::rt::driver;
 use lux_render::gpu::{
     FrameEncoder, GpuContext, GpuRecorder, GpuResource, PipelineCache, ReadbackRing, TransientArena,
 };
 use lux_render::{GraphRuntime, StateStore};
-use lux_stage::PixelTable;
+use lux_stage::PixelRemap;
 
 use crate::show::CompiledShow;
 
@@ -131,6 +142,71 @@ pub struct GpuBuildCx<'a> {
     pub states: &'a mut GpuStatePool,
     /// Download latency policy.
     pub latency: Latency,
+    /// Bind group 1: the resident StageGpu buffers of this show's pixel table.
+    pub columns: PixelColumns,
+    /// Per-pixel state remap of a topology change (`None` otherwise).
+    pub remap: Option<&'a GpuRemap>,
+}
+
+/// One remapped per-pixel state (from a `crate::remap::PixelRemapJob`), by its new key.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GpuRemapJob {
+    /// Key of the state in the previous epoch.
+    pub old: StateKey,
+    /// Floats per pixel.
+    pub elems: u32,
+    /// Length of the previous buffer in floats (`old pixels × elems`).
+    pub old_len: u32,
+}
+
+/// The GPU side of a swap's `PixelRemapSwap`: the pixel mapping and the remapped per-pixel
+/// states by their new key.
+#[derive(Clone, Debug)]
+pub struct GpuRemap {
+    /// Pixel mapping (`new_to_old`).
+    pub remap: Arc<PixelRemap>,
+    /// Remapped states by new key.
+    pub jobs: HashMap<StateKey, GpuRemapJob>,
+}
+
+impl GpuRemap {
+    /// Resolves the jobs of `swap` to state keys: `prev_keys` are the previous epoch's keys
+    /// (old index → key), `new_keys` the new epoch's.
+    #[must_use]
+    pub fn new(
+        swap: &crate::remap::PixelRemapSwap,
+        prev_keys: &[StateKey],
+        new_keys: &[StateKey],
+    ) -> Self {
+        let jobs = swap
+            .jobs
+            .iter()
+            .filter_map(|j| {
+                let new = *new_keys.get(j.new as usize)?;
+                let old = *prev_keys.get(j.old as usize)?;
+                Some((
+                    new,
+                    GpuRemapJob {
+                        old,
+                        elems: j.elems,
+                        old_len: j.old_len,
+                    },
+                ))
+            })
+            .collect();
+        Self {
+            remap: Arc::clone(&swap.remap),
+            jobs,
+        }
+    }
+}
+
+/// A gather to prepare for one remapped state buffer.
+struct GatherSpec {
+    src: wgpu::Buffer,
+    dst: wgpu::Buffer,
+    elems: u32,
+    src_len: u32,
 }
 
 /// Per-pixel kernel state buffers by key, kept across recompiles so stateful GPU kernels
@@ -162,6 +238,42 @@ impl GpuStatePool {
                 b
             }
         }
+    }
+
+    /// The buffer of `key` for a state that follows its pixels through a remap: the first
+    /// request in a build allocates a **fresh** zeroed buffer (replacing a carried one, whose
+    /// rows sit at the old pixel indices) and returns the previous epoch's buffer of
+    /// `job.old` as the gather source when its size is `job.old_len` floats (else `None`: the
+    /// state starts fresh, as on the CPU when lengths disagree). Later requests in the same
+    /// build return the fresh buffer.
+    fn get_remapped(
+        &mut self,
+        device: &wgpu::Device,
+        key: StateKey,
+        bytes: u64,
+        job: &GpuRemapJob,
+    ) -> (wgpu::Buffer, Option<wgpu::Buffer>) {
+        if self.used.contains(&key) {
+            return (self.get(device, key, bytes), None);
+        }
+        let old_size = (u64::from(job.old_len) * 4).max(4).next_multiple_of(4);
+        let src = self
+            .buffers
+            .get(&job.old)
+            .filter(|b| b.size() == old_size)
+            .cloned();
+        let size = bytes.max(4).next_multiple_of(4);
+        let fresh = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lux.state.pixel"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.buffers.insert(key, fresh.clone());
+        self.used.push(key);
+        (fresh, src)
     }
 
     /// Drops the buffers the last build did not use (call after each build).
@@ -228,6 +340,10 @@ pub struct GpuShow {
     latency: Latency,
     needed: Box<[bool]>,
     stats: GpuTickStats,
+    /// Per-pixel state gathers of a topology change, recorded once at the start of the
+    /// first tick (see the module docs).
+    gathers: Box<[StateGather]>,
+    gathers_pending: bool,
     /// Kept alive with the bind groups that reference them.
     _columns: PixelColumns,
     _masks: Box<[wgpu::Buffer]>,
@@ -293,6 +409,13 @@ impl GpuShow {
     #[must_use]
     pub fn stats(&self) -> GpuTickStats {
         self.stats
+    }
+
+    /// Per-pixel state gathers this half carries (`0` unless it was built for a topology
+    /// change with remapped GPU state), and whether they are still to be recorded.
+    #[must_use]
+    pub fn gathers(&self) -> (usize, bool) {
+        (self.gathers.len(), self.gathers_pending)
     }
 
     /// Download latency policy.
@@ -407,8 +530,15 @@ impl GpuShow {
         }
         self.mixer.prepare(queue, mixer, slots);
 
-        // One encoder: graphs, mixer + epilogue, master download (D7).
+        // One encoder: state gathers (first tick only), graphs, mixer + epilogue, master
+        // download (D7).
         let mut enc = FrameEncoder::new(&self.ctx.device);
+        if self.gathers_pending {
+            for g in &self.gathers {
+                g.record(&mut enc);
+            }
+            self.gathers_pending = false;
+        }
         for (i, inst) in self.instances.iter_mut().enumerate() {
             let needed = self.needed.get(i).copied().unwrap_or(false);
             match inst {
@@ -522,6 +652,7 @@ struct InstanceKernels {
     kernels: Vec<KernelBinding>,
     buffers: Vec<wgpu::Buffer>,
     carried: Vec<(StateKey, GpuResource)>,
+    gathers: Vec<GatherSpec>,
 }
 
 /// Emits, compiles and binds every kernel of `program` (Compiler thread; blocking). `Err`
@@ -529,6 +660,7 @@ struct InstanceKernels {
 fn instance_kernels(
     cx: &mut GpuBuildCx<'_>,
     gpu_caps: &GpuCaps,
+    canvas: Option<&dyn CanvasEmitter>,
     program: &GraphProgram,
     pixels: u32,
 ) -> Result<InstanceKernels, String> {
@@ -556,11 +688,12 @@ fn instance_kernels(
     );
     let emit = EmitCx {
         caps: gpu_caps,
-        canvas: None,
+        canvas,
     };
     let mut kernels = Vec::with_capacity(program.kernels.len());
     let mut buffers: Vec<wgpu::Buffer> = Vec::new();
     let mut carried: Vec<(StateKey, GpuResource)> = Vec::new();
+    let mut gathers: Vec<GatherSpec> = Vec::new();
     for (ki, vm) in program.kernels.iter().enumerate() {
         let io = plan
             .kernel_io
@@ -628,7 +761,25 @@ fn instance_kernels(
                         .ok_or_else(|| format!("kernel {ki}: state node has no pixel state"))?;
                     let bytes = u64::from(pixels) * u64::from(vm.state_elems) * 4;
                     if !carried.iter().any(|(k, _)| *k == key) {
-                        let buf = cx.states.get(device, key, bytes);
+                        let job = cx
+                            .remap
+                            .and_then(|r| r.jobs.get(&key))
+                            .filter(|j| j.elems == u32::from(vm.state_elems));
+                        let buf = match job {
+                            Some(job) => {
+                                let (dst, src) = cx.states.get_remapped(device, key, bytes, job);
+                                if let Some(src) = src {
+                                    gathers.push(GatherSpec {
+                                        src,
+                                        dst: dst.clone(),
+                                        elems: job.elems,
+                                        src_len: job.old_len,
+                                    });
+                                }
+                                dst
+                            }
+                            None => cx.states.get(device, key, bytes),
+                        };
                         carried.push((key, GpuResource::Buffer(buf)));
                     }
                     IoRef::State { key, bytes }
@@ -655,6 +806,7 @@ fn instance_kernels(
         kernels,
         buffers,
         carried,
+        gathers,
     })
 }
 
@@ -671,63 +823,6 @@ fn upload_floats(ctx: &GpuContext, label: &str, data: &[f32]) -> wgpu::Buffer {
         ctx.queue.write_buffer(&buf, 0, bytes);
     }
     buf
-}
-
-/// The four PixelTable columns of bind group 1 (02 §7.4 ABI), computed exactly as the Pixel VM
-/// derives its per-pixel attributes (`lux_render::vm`), so both backends see identical inputs:
-/// `px_pos` = (x, y, z, rand), `px_norm` = (normalised x, y, z, pixel u),
-/// `px_topo` = (prop, prop-local index, strand, strand index),
-/// `px_lens` = (prop len, prop u, strand len, strand u).
-#[must_use]
-pub fn pixel_columns(ctx: &GpuContext, table: &PixelTable) -> PixelColumns {
-    let n = table.len as usize;
-    let span = |k: usize| {
-        let ext = table.bounds.max[k] - table.bounds.min[k];
-        if ext > 1.0e-6 {
-            (table.bounds.min[k], 1.0 / ext)
-        } else {
-            (table.bounds.min[k], 0.0)
-        }
-    };
-    let spans = [span(0), span(1), span(2)];
-    let pos = |p: usize| table.pos.get(p).copied().unwrap_or([0.0; 4]);
-    let topo = |p: usize| table.topo.get(p).copied().unwrap_or([0; 4]);
-    let plen = |p: usize| table.emitters.get(topo(p)[0] as usize).map_or(1, |e| e.len);
-    let slen = |p: usize| table.strands.get(topo(p)[2] as usize).map_or(1, |s| s.len);
-    let unit = |i: u32, len: u32| i as f32 / len.saturating_sub(1).max(1) as f32;
-    let count = u32::try_from(n).unwrap_or(u32::MAX);
-    let mut px_pos: Vec<[f32; 4]> = Vec::with_capacity(n);
-    let mut px_norm: Vec<[f32; 4]> = Vec::with_capacity(n);
-    let mut px_topo: Vec<[u32; 4]> = Vec::with_capacity(n);
-    let mut px_lens: Vec<[f32; 4]> = Vec::with_capacity(n);
-    for p in 0..n {
-        let ps = pos(p);
-        let tp = topo(p);
-        let norm = |k: usize| {
-            let (min, inv) = spans[k];
-            if inv == 0.0 { 0.5 } else { (ps[k] - min) * inv }
-        };
-        let pidx = u32::try_from(p).unwrap_or(u32::MAX);
-        px_pos.push(ps);
-        px_norm.push([norm(0), norm(1), norm(2), unit(pidx, count)]);
-        px_topo.push(tp);
-        px_lens.push([
-            plen(p) as f32,
-            unit(tp[1], plen(p)),
-            slen(p) as f32,
-            unit(tp[3], slen(p)),
-        ]);
-    }
-    PixelColumns::from_columns(
-        &ctx.device,
-        &ctx.queue,
-        &[
-            bytemuck::cast_slice(&px_pos),
-            bytemuck::cast_slice(&px_norm),
-            bytemuck::cast_slice(&px_topo),
-            bytemuck::cast_slice(&px_lens),
-        ],
-    )
 }
 
 /// Builds the GPU half of `show` (Compiler thread; blocking). Instances that cannot run their
@@ -757,7 +852,9 @@ pub fn build(
     }
     let gpu_caps = cx.ctx.caps;
     let system = cx.ctx.system_kernels()?;
-    let columns = pixel_columns(cx.ctx, &show.stage.rt.table);
+    let columns = cx.columns.clone();
+    let canvases = &*show.stage.canvases;
+    let canvas: Option<&dyn CanvasEmitter> = (!canvases.slots.is_empty()).then_some(canvases);
     let mut diags = Vec::new();
 
     // Kernels per instance (CPU fallback per instance with a reason).
@@ -769,7 +866,7 @@ pub fn build(
         };
         let reason = match gpu_ineligible(program) {
             Some(r) => Some(r),
-            None => match instance_kernels(cx, &gpu_caps, program, pixels) {
+            None => match instance_kernels(cx, &gpu_caps, canvas, program, pixels) {
                 Ok(k) => {
                     per.push(Some(k));
                     None
@@ -797,6 +894,23 @@ pub fn build(
     let req = merge_requirements(per.iter().flatten().map(|k| &*k.plan.transient));
     let n_inst = u32::try_from(show.instances.len()).unwrap_or(u32::MAX);
     let arena = TransientArena::try_build(&cx.ctx.device, &req, n_inst, pixels)?;
+
+    // Per-pixel state that follows its pixels through the topology change (03 §9.4).
+    let specs: Vec<GatherSpec> = per
+        .iter_mut()
+        .flatten()
+        .flat_map(|k| std::mem::take(&mut k.gathers))
+        .collect();
+    let mut gathers = Vec::with_capacity(specs.len());
+    if let (Some(remap), false) = (cx.remap, specs.is_empty()) {
+        let table = upload_remap_table(cx.ctx, &remap.remap)?;
+        let rows = u32::try_from(remap.remap.new_to_old.len()).unwrap_or(u32::MAX);
+        for g in &specs {
+            gathers.push(StateGather::new(
+                cx.ctx, &system, &table, &g.src, &g.dst, rows, g.elems, g.src_len,
+            )?);
+        }
+    }
 
     let mut instances = Vec::with_capacity(per.len());
     let mut masks = Vec::new();
@@ -863,6 +977,8 @@ pub fn build(
             latency: cx.latency,
             needed: vec![false; n].into_boxed_slice(),
             stats: GpuTickStats::default(),
+            gathers_pending: !gathers.is_empty(),
+            gathers: gathers.into_boxed_slice(),
             _columns: columns,
             _masks: masks.into_boxed_slice(),
         },

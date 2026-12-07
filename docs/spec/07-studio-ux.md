@@ -1388,11 +1388,11 @@ Canvas grid (Canvas 2D, virtualized): one row per universe (or per DDP port rang
 
 | Action | API | Pattern | Safety |
 |---|---|---|---|
-| Identify device | `output.identify { controller, port?: null, pattern: "blink" }` (01 §10.3, R10) → 04 `OutputCmd::Identify` (emergency identify) | Byte-level whole-device blink at `identify_max` (04 §6.6, default 25 %) | Works even if Render stalls (04 §10.8); auto-off after 10 s unless held |
+| Identify device | `output.identify { controller, port?: null, pattern: "blink" }` (01 §10.3, R10) → 04 `OutputCmd::Identify` (emergency identify) | Byte-level whole-device blink at `identify_max` (04 §6.6, default 100 %: the user does not want brightness caps; still adjustable) | Works even if Render stalls (04 §10.8); auto-off after 10 s unless held |
 | Identify port | `output.identify { controller, port, pattern: "blink" }` → `OutputCmd::Identify{dev, port}` | Whole-port blink (no pixel identity needed) | Works even if Render stalls |
 | Identify port number | `output.test_pattern { controller, port, pattern: { kind: "Count" }, on }` | Port/pixel numbering on the first pixels (Render-generated) | — |
 | Identify prop | `output.identify { target: { prop } }` (R10) | Chase first 10 pixels of the prop, then blink (Render-generated, needs pixel identity) | — |
-| Test pattern per port | `output.test_pattern` with 04's `TestPatternRequest { controller, port?, pattern: TestPattern, on, confirm? }` (R10) | 04 `TestPattern`: `SolidR/G/B/W`, `ColorOrder` (R,G,B,W on pixels 1–4 then repeat), `Chase{speed_hz}`, `SingleNode{k}`, `GradientRamp` (gamma check, 04 O25), `Count`, `FullWhite` | Brightness capped at `SafetyCaps.identify_max`; `FullWhite` (power test) requires hold-to-confirm, shows estimated amps first and sends the `confirm` token |
+| Test pattern per port | `output.test_pattern` with 04's `TestPatternRequest { controller, port?, pattern: TestPattern, on, confirm? }` (R10) | 04 `TestPattern`: `SolidR/G/B/W`, `ColorOrder` (R,G,B,W on pixels 1–4 then repeat), `Chase{speed_hz}`, `SingleNode{k}`, `GradientRamp` (gamma check, 04 O25), `Count`, `FullWhite` | Brightness at `SafetyCaps.identify_max` (default 100 %, no cap unless the user lowers it; adjustable in `[0, 1]`); `FullWhite` (power test) requires hold-to-confirm, shows estimated amps first and sends the `confirm` token |
 | Walk nodes | slider → `SingleNode{k}` at 15 Hz max | §9.5 | — |
 
 * **Where patterns are generated (ERRATA E13).** Everything that needs pixel identity (test patterns, identify-prop, walk nodes, and 08's camera scan) is generated **on Render** as a master-Frame override over the covered devices' pixels and passed through 04's *scan* `ColorProgram` (calibration and dither off, fixed W policy). Output only does the byte-level emergency identify and records `pattern_sent` timestamps. The Studio therefore uses exactly 04's `TestPattern`/`TestPatternRequest` (04 §10.8.1, mirrored in `lux-api::proto` and generated into `src/gen/proto.ts`); it declares no pattern enum of its own. Test-pattern frames are ordinary frames, so the 3D preview in Output-faithful/Wire mode shows them too.
@@ -1813,7 +1813,7 @@ Welcome ─► Engine check (sidecar start, GPU backend detected: "GPU: Apple M1
    ─► Quick props: for each adopted device (or manually): "What is connected?" chips:
         Strip (n px, length m) · Matrix (W×H, wiring) · Arches (count × px) · Tree (strings × px) · Ring · Custom later
         → props created, placed in a row on the floor, auto-patched to the device's port(s) (AutoPatch)
-   ─► Test: "Run a rainbow test?" → test pattern per port (identify_max brightness); user confirms "I see it"
+   ─► Test: "Run a rainbow test?" → test pattern per port (at `identify_max` brightness, default 100 %); user confirms "I see it"
         per device; failures open a troubleshooter (colour order picker with live R/G/B pattern, start-node check)
    ─► Controllers: detected MIDI devices with known profiles → "Use APC mini for: Session / Decks?" → ApplyTemplate
    ─► Done: demo clips on 2 tracks (rainbow, plasma), Perform mode, outputs still DISARMED with a glowing

@@ -288,3 +288,128 @@ fn device_loss_holds_the_last_frame_and_recompiles_for_the_cpu() {
     assert!(off.gpu_stats().is_none(), "the CPU epoch is live");
     assert!(off.master().unwrap().r.iter().any(|v| *v > 1.0e-3));
 }
+
+/// Takes the compiler out of `p` (Offline consumes the rest) so the test can compile edits
+/// while it renders, the way the Compiler thread does.
+fn split(p: &mut lux_engine::Prepared) -> lux_engine::compile::ShowCompiler {
+    let spare = lux_engine::compile::ShowCompiler::new(
+        lux_graph::registry::NodeRegistry::builtin(),
+        lux_ic::IcDb::builtin().unwrap(),
+    );
+    std::mem::replace(&mut p.compiler, spare)
+}
+
+/// Renders `frames` frames; before frame `at` the document is edited by `edit` and compiled
+/// with `dirty` (the geometry fast path when it qualifies), and the swap is sent to Render.
+/// `check` sees the swap before it is sent.
+fn render_with_edit(
+    mut p: lux_engine::Prepared,
+    frames: usize,
+    at: usize,
+    edit: &dyn Fn(&mut lux_model::Document),
+    dirty: Option<&lux_model::DirtySet>,
+    check: &dyn Fn(&lux_engine::show::ShowSwap),
+) -> Vec<Vec<[f32; 5]>> {
+    let mut compiler = split(&mut p);
+    let mut doc = p.document.clone();
+    let hz = p.render_hz;
+    let mut swap = None;
+    let out = render(p, frames, |off, i| {
+        if i == at {
+            edit(&mut doc);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let s = compiler
+                .compile_dirty(&doc, hz, None, dirty, &cancel)
+                .unwrap();
+            check(&s);
+            off.send_swap(s).unwrap();
+            swap = Some(());
+        }
+    });
+    assert!(swap.is_some());
+    out
+}
+
+/// M1e geometry fast path on the GPU backend (row 03-10): a geometry-only stage edit keeps the
+/// epoch and its GPU half; StageGpu rewrites header/positions/emitter ranges in place, so the
+/// position-dependent kernels (rainbow along x) render the moved rig exactly like the CPU.
+#[test]
+fn geometry_edit_on_gpu_keeps_the_gpu_half_and_matches_cpu() {
+    use lux_model::doc::stage::EmitterId;
+    use lux_model::{DirtyClass, DirtySet};
+    let Some(ctx) = gpu_or_skip("geometry_edit_on_gpu_keeps_the_gpu_half_and_matches_cpu") else {
+        return;
+    };
+    let dir = TempDir::new("gpu-geom");
+    let project = kernel_project(dir.path());
+    let gpu = prepared(&project, Some(&ctx));
+    assert_eq!(gpu.show().backend, BackendKind::Gpu);
+    let id = *gpu.document.stage.props.keys().next().unwrap();
+    let edit = move |doc: &mut lux_model::Document| {
+        let t = &mut doc.stage.props.get_mut(&id).unwrap().transform.translation;
+        t[0] += 1.5;
+        t[1] -= 0.5;
+    };
+    let mut dirty = DirtySet::new();
+    dirty.classes = DirtyClass::STAGE;
+    dirty.props.insert(id);
+    dirty.stage.geometry.insert(EmitterId::Prop(id));
+    let check = |s: &lux_engine::show::ShowSwap| {
+        assert!(
+            s.geometry_only,
+            "the geometry fast path must hold on the GPU backend"
+        );
+        assert!(s.gpu.is_none(), "the running GPU half is kept");
+        assert_eq!(s.show.backend, BackendKind::Gpu);
+    };
+    let at = FRAMES / 2;
+    let cpu = render_with_edit(
+        prepared(&project, None),
+        FRAMES,
+        at,
+        &edit,
+        Some(&dirty),
+        &|s| {
+            assert!(s.geometry_only);
+        },
+    );
+    let gpu = render_with_edit(gpu, FRAMES, at, &edit, Some(&dirty), &check);
+    // The edit is visible (positions feed the effect), and the GPU follows it frame-exactly.
+    let moved = (0..cpu[at].len()).any(|p| (cpu[at][p][0] - cpu[at - 1][p][0]).abs() > 1e-2);
+    assert!(moved, "the geometry edit must change the rendered frame");
+    assert_parity("geometry edit", &cpu, &gpu);
+}
+
+/// M1e PixelRemap on the GPU backend: an emitter reorder changes the topology, so per-pixel
+/// kernel state (sparkle) must follow its pixels. The GPU half gathers its state buffers from
+/// the previous epoch's on its first tick (`StateGather`), exactly when the CPU gathers.
+#[test]
+fn emitter_reorder_on_gpu_remaps_per_pixel_state_like_cpu() {
+    let Some(ctx) = gpu_or_skip("emitter_reorder_on_gpu_remaps_per_pixel_state_like_cpu") else {
+        return;
+    };
+    let cap = Capture::start();
+    let dir = TempDir::new("gpu-remap");
+    let project = demo_project(dir.path(), cap.ports);
+    let gpu = prepared(&project, Some(&ctx));
+    assert_eq!(gpu.show().backend, BackendKind::Gpu);
+    let edit = |doc: &mut lux_model::Document| {
+        let mut order = lux_stage::effective_emitter_order(&doc.stage);
+        order.reverse();
+        doc.stage.emitter_order = order.into_iter().collect();
+    };
+    let check = |s: &lux_engine::show::ShowSwap| {
+        assert!(s.pixel_remap.is_some(), "a topology change remaps");
+        let g = s.gpu.as_ref().expect("GPU half");
+        let (gathers, pending) = g.gathers();
+        assert!(gathers > 0, "per-pixel GPU state must be gathered");
+        assert!(pending);
+    };
+    let at = FRAMES / 2;
+    let cpu = render_with_edit(prepared(&project, None), FRAMES, at, &edit, None, &|s| {
+        assert!(s.pixel_remap.is_some());
+    });
+    let gpu = render_with_edit(gpu, FRAMES, at, &edit, None, &check);
+    drop(cap);
+    assert_parity("emitter reorder", &cpu, &gpu);
+}

@@ -31,6 +31,7 @@ use lux_model::doc::stage::{
 };
 use lux_output::decode::{Decoded, Protocol, decode};
 use lux_output::frame::{FrameBusReader, FrameBusWriter, FrameOut, frame_bus};
+use lux_output::overlay::DEFAULT_IDENTIFY_MAX;
 use lux_output::plan::{OutputPlan, PlanCx, compile_output_plan};
 use lux_output::{
     OutputCmd, OutputCmdReturn, OutputCounters, OutputRtPackage, OutputScheduler, install_black,
@@ -68,6 +69,8 @@ fn plan_for(rx_port: u16) -> Arc<OutputPlan> {
         tags: Default::default(),
         enabled: true,
         notes: String::new(),
+        locked: false,
+        buffer_style: None,
     };
     let ctl = Controller {
         id: cid(),
@@ -100,10 +103,12 @@ fn plan_for(rx_port: u16) -> Arc<OutputPlan> {
                 string: 0,
                 nodes: None,
                 mirror: false,
+                start: Default::default(),
             }],
         }],
         enabled: true,
         tags: Default::default(),
+        vendor: None,
     };
     let mut stage = Stage::default();
     stage.emitter_order.push_back(EmitterId::Prop(prop.id));
@@ -349,10 +354,14 @@ fn identify_blinks_even_on_black_content_and_stops() {
     );
     assert_eq!(r.sched.identify_count(), 1);
     let blink = r.run_until(MonoNs(2_100 * MS));
-    // identify_max 0.25 on a linear encode → code 64; blinking at 2 Hz.
-    assert!(blink.contains(&64), "{blink:?}");
+    // The default identify_max on a linear encode → code round(max · 255) (255 at the
+    // default 1.0); blinking at 2 Hz.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let lit = (DEFAULT_IDENTIFY_MAX.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    assert!(lit > 0);
+    assert!(blink.contains(&lit), "{blink:?}");
     assert!(blink.contains(&0), "{blink:?}");
-    assert!(blink.iter().all(|&b| b == 0 || b == 64), "{blink:?}");
+    assert!(blink.iter().all(|&b| b == 0 || b == lit), "{blink:?}");
     // Blackout wins over identify.
     r.overrides.set_blackout(true);
     let black = r.run_until(MonoNs(2_600 * MS));

@@ -56,7 +56,7 @@ fn kernel(body: &str, io: &[IoBinding], tag: &str) -> WgslKernel {
 pub fn plasma_kernel(salt: u32) -> WgslKernel {
     let body = format!(
         r"
-@group(1) @binding(0) var<storage, read> px_pos: array<vec4<f32>>;
+@group(1) @binding(1) var<storage, read> px_pos: array<vec4<f32>>;
 @group(2) @binding(0) var<storage, read_write> out_rgbw: array<vec2<u32>>;
 @group(2) @binding(1) var<storage, read_write> out_a: array<f32>;
 {STORE}
@@ -299,11 +299,18 @@ pub fn positions(n: u32) -> Vec<[f32; 4]> {
         .collect()
 }
 
-/// Shared columns with the position column at binding 0.
+/// Shared columns with the position column at its StageGpu binding (`px_pos`, binding 1).
+/// Binding 0 (the stage header uniform) is a zeroed placeholder: these kernels never read it,
+/// so it is never bound.
 #[must_use]
 pub fn columns(gpu: &GpuContext, n: u32) -> PixelColumns {
     let pos = positions(n);
-    PixelColumns::from_columns(&gpu.device, &gpu.queue, &[bytemuck::cast_slice(&pos)])
+    let header = [0u8; lux_stage::gpu::HEADER_SIZE];
+    PixelColumns::from_columns(
+        &gpu.device,
+        &gpu.queue,
+        &[&header, bytemuck::cast_slice(&pos)],
+    )
 }
 
 /// GPU engine caps of `gpu`.
