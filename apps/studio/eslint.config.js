@@ -129,6 +129,7 @@ export default defineConfig(
       'eslint-rules/**/*.{js,ts}',
       'tests/node/**/*.ts',
       'tests/e2e/**/*.ts',
+      'tests/real/**/*.ts',
       'tests/visual/**/*.ts',
     ],
     languageOptions: { globals: { ...globals.node } },

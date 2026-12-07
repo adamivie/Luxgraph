@@ -33,7 +33,7 @@ export function demoDocument(name = 'Demo Show'): Record<string, Json> {
           name: 'Stage left',
           enabled: true,
           transport: { Udp: { ip: '10.0.0.21', port: 6454 } },
-          output: { protocol: { ArtNet: {} }, brightness: 1 },
+          output: { protocol: { type: 'ArtNet', sync: true }, brightness: 1 },
           ports: [{}, {}],
         },
         c2: {
@@ -41,7 +41,7 @@ export function demoDocument(name = 'Demo Show'): Record<string, Json> {
           name: 'Backdrop',
           enabled: false,
           transport: 'Virtual',
-          output: { protocol: 'Ddp', brightness: 1 },
+          output: { protocol: { type: 'Ddp' }, brightness: 1 },
           ports: [{}],
         },
       },

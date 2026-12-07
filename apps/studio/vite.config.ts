@@ -20,6 +20,39 @@ const crossOriginIsolation = {
   'Cross-Origin-Embedder-Policy': 'require-corp',
 } as const;
 
+/**
+ * Dev mode against a running engine (`pnpm dev` + `lux-engine studio`): the dev
+ * server forwards `/ws` (WebSocket) and `/api` to the engine, so the page sees
+ * the engine on its own origin exactly as when the engine serves the build: the
+ * same-origin probe finds it and the page connects by itself with a local
+ * session. The `Host` header is kept (`localhost:5173`), so the engine's
+ * same-origin rule (`Origin == http://<Host>`) holds for the proxied requests.
+ *
+ * `LUX_ENGINE_URL` (default `http://127.0.0.1:7700`, the `studio` default port)
+ * selects the engine. `vite preview` never proxies (the e2e mock engine runs there).
+ */
+function engineTarget(): string {
+  const raw = process.env['LUX_ENGINE_URL'] ?? 'http://127.0.0.1:7700';
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`LUX_ENGINE_URL must be an http(s) URL, got '${raw}'`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`LUX_ENGINE_URL must be an http(s) URL, got '${raw}'`);
+  }
+  return url.origin;
+}
+
+const engineProxy = (() => {
+  const target = engineTarget();
+  return {
+    '/ws': { target, ws: true, changeOrigin: false },
+    '/api': { target, changeOrigin: false },
+  };
+})();
+
 export default defineConfig({
   plugins: [react(), vanillaExtractPlugin()],
   resolve: {
@@ -32,11 +65,14 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     headers: crossOriginIsolation,
+    proxy: engineProxy,
   },
   preview: {
     port: 4173,
     strictPort: true,
     headers: crossOriginIsolation,
+    // Explicitly none: preview would otherwise inherit `server.proxy`.
+    proxy: {},
   },
   build: {
     target: 'es2023',

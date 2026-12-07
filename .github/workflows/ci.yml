@@ -148,3 +148,39 @@ jobs:
             apps/studio/playwright-report/
             apps/studio/test-results/
           retention-days: 7
+
+  # The real app end to end (apps/studio/tests/real, Playwright project `real`):
+  # each test starts the debug `lux-engine studio` on a temporary copy of
+  # examples/first-light, serving this Studio build on its own origin; the page
+  # connects by itself, and the tests check the engine's document, its decoded
+  # pixel stream, restarts, a second tab, the Vite dev proxy and the UDP output
+  # received by tools/lux-recv. Functional, not pixel-golden, so it runs on the
+  # plain runner with Playwright's Chromium.
+  studio-real:
+    name: studio e2e (real engine)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the engine and the virtual receiver
+        run: cargo build -p lux-engine -p lux-recv --locked
+      - uses: pnpm/action-setup@v4  # version from package.json "packageManager"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Chromium for Playwright
+        run: pnpm -C apps/studio exec playwright install --with-deps chromium
+      - name: Real-engine e2e (Playwright project `real`)
+        run: pnpm -C apps/studio e2e:real
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-real
+          path: |
+            apps/studio/playwright-report/
+            apps/studio/test-results/
+          retention-days: 7

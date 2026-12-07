@@ -7,6 +7,8 @@
     "node": ">=22.12.0"
   },
   "scripts": {
-    "studio": "pnpm -C apps/studio"
+    "studio": "pnpm -C apps/studio",
+    "app": "pnpm -C apps/studio build && cargo run --release -p lux-engine -- studio --open",
+    "e2e:real": "cargo build -p lux-engine -p lux-recv && pnpm -C apps/studio e2e:real"
   }
 }

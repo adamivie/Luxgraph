@@ -1,0 +1,192 @@
+/**
+ * A second, scripted client of the real engine (`kind: "script"`, owner token
+ * from the runtime file, 01 §2.3). Tests use it to check what the engine
+ * itself holds, independently of the page under test:
+ *
+ * - `doc.get` reads document values (did the fader gesture commit?);
+ * - a `pixels` stream (master tap, rgb8, the engine's default encoding:
+ *   keyframes + XOR deltas, LZ4) decoded with the Studio's own LXB1 code
+ *   (`Reassembler` + `PixelStreamDecoder`), so assertions run on the exact
+ *   pixel bytes the engine renders, through the same decoder the preview uses.
+ */
+
+import WebSocket from 'ws';
+
+import { createHeader, Lxb1Kind, parseHeader, Reassembler } from '../../../src/preview/lxb1';
+import { PixelStreamDecoder } from '../../../src/preview/pixelDecoder';
+import { type EngineProcess } from './engine';
+
+const CALL_TIMEOUT_MS = 10_000;
+
+interface RpcReply {
+  readonly id?: unknown;
+  readonly result?: unknown;
+  readonly error?: unknown;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** Summary of one decoded master frame. */
+export interface PixelFrame {
+  /** rgb8 bytes, `count × 3`. */
+  readonly rgb: Uint8Array;
+  readonly count: number;
+  /** Sum of every channel byte. */
+  readonly sum: number;
+  readonly frozen: boolean;
+}
+
+export class EngineProbe {
+  private readonly ws: WebSocket;
+  private nextId = 1;
+  private readonly pending = new Map<number, (reply: RpcReply) => void>();
+  private readonly header = createHeader();
+  private readonly reassembler = new Reassembler();
+  private readonly decoder: PixelStreamDecoder;
+  private latest: PixelFrame | null = null;
+  private decoded = 0;
+  private decodeErrors: string[] = [];
+  private closed = false;
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    this.decoder = new PixelStreamDecoder({
+      onKeyframeNeeded: (streamId) => {
+        void this.call('stream.update', { stream_id: streamId, force_keyframe: true }).catch(() => undefined);
+      },
+    });
+    ws.on('message', (data: Buffer, isBinary: boolean) => {
+      if (isBinary) this.onBinary(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      else this.onText(data.toString('utf8'));
+    });
+    ws.on('close', () => {
+      this.closed = true;
+      for (const resolve of this.pending.values()) resolve({ error: { message: 'connection closed' } });
+      this.pending.clear();
+    });
+  }
+
+  /** Connects with the owner token and opens the master pixel stream. */
+  static async connect(engine: EngineProcess): Promise<EngineProbe> {
+    const origin = `http://127.0.0.1:${String(engine.port)}`;
+    const ws = new WebSocket(`ws://127.0.0.1:${String(engine.port)}/ws`, 'luxgraph.v1', {
+      headers: { Origin: origin },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => {
+        resolve();
+      });
+      ws.once('error', reject);
+    });
+    const probe = new EngineProbe(ws);
+    await probe.call('session.hello', {
+      protocol: { major: 1, minor: 0 },
+      client: { name: 'e2e-probe', version: '0', kind: 'script' },
+      auth: { token: engine.ownerToken },
+      features: ['binary.v1'],
+    });
+    await probe.call('stream.open', { kind: 'pixels', rate_hz: 20, params: { tap: 'master', format: 'rgb8' } });
+    return probe;
+  }
+
+  /** JSON-RPC call; rejects with the engine's error. */
+  call(method: string, params: unknown): Promise<unknown> {
+    if (this.closed) return Promise.reject(new Error(`${method}: probe connection closed`));
+    return new Promise((resolve, reject) => {
+      const id = this.nextId++;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`${method}: no reply within ${String(CALL_TIMEOUT_MS)} ms`));
+      }, CALL_TIMEOUT_MS);
+      this.pending.set(id, (reply) => {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        if (reply.error !== undefined) reject(new Error(`${method}: ${JSON.stringify(reply.error)}`));
+        else resolve(reply.result);
+      });
+      this.ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+    });
+  }
+
+  /** The document value at `path` (01 §10.3 `doc.get`). */
+  async docGet(path: string): Promise<unknown> {
+    const r = await this.call('doc.get', { path });
+    if (!isRecord(r) || !('value' in r)) throw new Error(`doc.get ${path}: unexpected reply ${JSON.stringify(r)}`);
+    return r['value'];
+  }
+
+  /** `sys.status` (`EngineStatus`). */
+  async status(): Promise<Record<string, unknown>> {
+    const r = await this.call('sys.status', {});
+    if (!isRecord(r)) throw new Error(`sys.status: unexpected reply ${JSON.stringify(r)}`);
+    return r;
+  }
+
+  /** The latest decoded master frame, or null before the first one. */
+  get frame(): PixelFrame | null {
+    return this.latest;
+  }
+
+  /** Sum of every channel byte of the latest frame (null before the first one). */
+  get brightness(): number | null {
+    return this.latest?.sum ?? null;
+  }
+
+  /** Frames decoded so far. */
+  get frames(): number {
+    return this.decoded;
+  }
+
+  /** Decoder errors (an engine/decoder protocol mismatch); tests expect none. */
+  get errors(): readonly string[] {
+    return this.decodeErrors;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.ws.close();
+  }
+
+  private onText(text: string): void {
+    let msg: unknown;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      this.decodeErrors.push(`non-JSON text frame: ${text.slice(0, 80)}`);
+      return;
+    }
+    if (!isRecord(msg) || typeof msg['id'] !== 'number') return;
+    this.pending.get(msg['id'])?.(msg);
+  }
+
+  private onBinary(msg: Uint8Array): void {
+    const err = parseHeader(msg, this.header);
+    if (err !== null) {
+      this.decodeErrors.push(`LXB1 header: ${err}`);
+      return;
+    }
+    if (this.header.kind !== Lxb1Kind.pixels) return;
+    const frame = this.reassembler.push(this.header, msg);
+    if (frame === null) return;
+    const r = this.decoder.decode(frame);
+    if (r.status === 'error') {
+      this.decodeErrors.push(`pixels seq ${String(r.seq)}: ${r.error ?? 'unknown'}`);
+      return;
+    }
+    if (r.status !== 'ok') return;
+    const rgb = r.pixels.slice();
+    let sum = 0;
+    for (const b of rgb) sum += b;
+    this.latest = { rgb, count: r.count, sum, frozen: r.frozen };
+    this.decoded++;
+  }
+}
+
+/** Sum of the rgb8 bytes of pixels `[first, end)`. */
+export function sumRange(frame: PixelFrame, first: number, end: number): number {
+  let sum = 0;
+  for (let i = first * 3; i < end * 3 && i < frame.rgb.length; i++) sum += frame.rgb[i] ?? 0;
+  return sum;
+}

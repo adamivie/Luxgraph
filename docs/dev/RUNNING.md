@@ -8,9 +8,13 @@ cross-crate contracts, see [`M0-interfaces.md`](M0-interfaces.md).
 ## 0. Run the app
 
 ```sh
-pnpm -C apps/studio install && pnpm -C apps/studio build   # once (and after Studio changes)
-cargo run --release -p lux-engine -- studio --open
+pnpm install   # once (one lockfile at the repo root)
+pnpm app       # builds the Studio, then: cargo run --release -p lux-engine -- studio --open
 ```
+
+`pnpm app` is `pnpm -C apps/studio build && cargo run --release -p lux-engine -- studio --open`;
+arguments are passed on to `studio` (`pnpm app --project ~/shows/tonight --port 0`). Run the
+two steps yourself to skip the rebuild when the Studio has not changed.
 
 `lux-engine studio` starts the serving engine and serves the Studio web build on the same
 port, prints the URL (`http://127.0.0.1:7700/`) and, with `--open`, opens it in the default
@@ -49,6 +53,37 @@ browser. The page connects by itself: no token to copy (see §8). Faders, undo/r
 `studio` refuses to start without a build and says how to make one. `run --web-ui` uses the
 same discovery but only warns; `run --studio-dir DIR` also serves a build. Every other `run`
 keeps answering `/` with a short "no Studio here" message.
+
+**Developing the Studio against the engine** (hot reload). Run the engine and the Vite dev
+server side by side:
+
+```sh
+cargo run -p lux-engine -- studio            # terminal 1: engine on 127.0.0.1:7700
+pnpm -C apps/studio dev                      # terminal 2: http://localhost:5173/
+```
+
+The dev server proxies `/ws` (WebSocket) and `/api` to the engine (`apps/studio/vite.config.ts`),
+so the page finds the engine on its own origin, exactly as when the engine serves the build:
+it connects by itself with a local session (§8; the proxy keeps the `Host` header, so the
+same-origin rule holds). Another engine address: `LUX_ENGINE_URL=http://127.0.0.1:7701 pnpm -C
+apps/studio dev`. `vite preview` never proxies.
+
+**The real-engine end-to-end suite** (`apps/studio/tests/real`, Playwright project `real`):
+
+```sh
+pnpm e2e:real    # = cargo build -p lux-engine -p lux-recv && pnpm -C apps/studio e2e:real
+```
+
+Each test starts `lux-engine studio --port 0 --studio-dir apps/studio/dist` on a temporary copy
+of `examples/first-light`, with every per-user directory (runtime, data, config) redirected into
+a temporary folder, and finds the port in the runtime file (§7). The tests drive the Studio in
+Chromium and check the engine side with a scripted client (`doc.get`, and the `pixels` stream
+decoded with the Studio's LXB1 decoder): auto-connect, the project and its controllers, fader
+gestures (live pixels, one undo step), undo/redo from the palette and the keyboard, save and
+reopen, a second tab following live, engine crash and clean restart with reconnect, the Vite dev
+proxy, and the UDP output received by `lux-recv` after arming from the Studio. They run one at a
+time (fixed UDP ports). `LUX_ENGINE_BIN` / `LUX_RECV_BIN` select other binaries (default
+`target/debug/`). CI runs it in the `studio-real` job.
 
 ## 1. Build
 

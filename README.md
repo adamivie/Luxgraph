@@ -7,8 +7,8 @@ Start with the spec: [`docs/spec/00-architecture.md`](docs/spec/00-architecture.
 ## Run the app
 
 ```sh
-pnpm -C apps/studio install && pnpm -C apps/studio build   # once: build the Studio web app
-cargo run --release -p lux-engine -- studio --open
+pnpm install   # once
+pnpm app       # = pnpm -C apps/studio build && cargo run --release -p lux-engine -- studio --open
 ```
 
 `lux-engine studio` serves the Studio and the engine API on one port
@@ -17,6 +17,8 @@ The first launch creates the default project from the First Light example; later
 reopen it with your edits. `--project DIR` opens (or creates) another project. To pair a
 tablet or a second computer, run `lux-engine pair` and type the code it prints. A single
 binary with the Studio built in: `cargo build --release -p lux-engine --features embed-studio`.
+Developing the Studio with hot reload against a running engine, and the real-engine
+end-to-end suite (`pnpm e2e:real`): [`docs/dev/RUNNING.md`](docs/dev/RUNNING.md) §0.
 
 ## Quick start (engine only)
 
