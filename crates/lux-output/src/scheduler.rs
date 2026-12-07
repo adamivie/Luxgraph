@@ -639,9 +639,27 @@ impl OutputScheduler {
             .map(|p| p.health())
     }
 
-    /// Takes retired packages so they are dropped off the RT thread.
+    /// Takes retired packages so they are dropped off the RT thread (allocates the `Vec`;
+    /// for the Output thread itself use [`OutputScheduler::drain_retired`]).
     pub fn take_retired(&mut self) -> Vec<Box<OutputRtPackage>> {
         self.retired.iter_mut().filter_map(Option::take).collect()
+    }
+
+    /// Hands each retired package to `sink` without allocating (RT-safe). If `sink` gives a
+    /// package back (`Err`, e.g. its ring is full), that package stays parked here and draining
+    /// stops, so nothing is dropped on the calling thread.
+    pub fn drain_retired(
+        &mut self,
+        mut sink: impl FnMut(Box<OutputRtPackage>) -> Result<(), Box<OutputRtPackage>>,
+    ) {
+        for slot in &mut self.retired {
+            if let Some(pkg) = slot.take()
+                && let Err(pkg) = sink(pkg)
+            {
+                *slot = Some(pkg);
+                return;
+            }
+        }
     }
 
     /// Sleeps until the next due job and runs all jobs due (device sends, sync). Returns false

@@ -383,6 +383,8 @@ mod tests {
     }
 
     #[test]
+    // Exact equality is intended: sanitize_hz returns constants verbatim.
+    #[allow(clippy::float_cmp_const)]
     fn hz_sanitizing() {
         let mut d = Vec::new();
         assert_eq!(sanitize_hz(40.0, &mut d), 40.0);

@@ -606,7 +606,10 @@ mod tests {
         }
 
         #[test]
-        fn grid_deadlines_strictly_increase(hz in 0.1f64..100_000.0, k in 0u64..(1u64 << 40)) {
+        // `k` is bounded so `deadline(k + 1)` stays below `u64::MAX` ns at the slowest rate
+        // (0.1 Hz: 2^30 × 10 s ≈ 1.07e19 ns); beyond that `deadline` saturates by design and
+        // consecutive deadlines compare equal (this made the test flaky with k < 2^40).
+        fn grid_deadlines_strictly_increase(hz in 0.1f64..100_000.0, k in 0u64..(1u64 << 30)) {
             let g = FrameGrid::aligned(hz).unwrap();
             prop_assert!(g.deadline(FrameIndex(k + 1)) > g.deadline(FrameIndex(k)));
         }

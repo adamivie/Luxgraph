@@ -71,20 +71,12 @@ pub fn output_main(
     (scheduler, io)
 }
 
-/// Moves retired packages to Control. Steady state: `take_retired` returns an empty `Vec`,
-/// which does not allocate.
+/// Moves retired packages to Control without allocating. A package that does not fit in the
+/// ring stays parked in the scheduler and is retried on the next poll, so nothing (sockets,
+/// buffers) is dropped on the Output thread (01 S3).
 fn hand_back_retired(scheduler: &mut OutputScheduler, io: &mut OutputIo) {
-    // RT-AUDIT: `take_retired` allocates a small Vec only when a package was retired (an epoch
-    // swap, never in steady state); the packages themselves are dropped on Control.
-    lux_core::rt_unchecked!({
-        for pkg in scheduler.take_retired() {
-            if let Err(rtrb::PushError::Full(pkg)) = io.retired.push(pkg) {
-                rt_log!(
-                    Warn,
-                    "output retired ring full; dropping a package on Output"
-                );
-                drop(pkg);
-            }
-        }
+    scheduler.drain_retired(|pkg| match io.retired.push(pkg) {
+        Ok(()) => Ok(()),
+        Err(rtrb::PushError::Full(pkg)) => Err(pkg),
     });
 }
