@@ -1,7 +1,8 @@
 //! Shader hot reload from files (02 §10.4).
 //!
 //! A shader node may name a WGSL file in its `file` param
-//! ([`SHADER_FILE_PARAM`]; absolute, or relative to the engine's working directory). A
+//! ([`SHADER_FILE_PARAM`]; absolute, or relative to the project directory, so a project that
+//! keeps its shaders next to `project.json` stays portable). A
 //! [`ShaderWatch`] thread (`lux-shader-watch`, never a real-time thread) polls the watched
 //! files' modification time and length and reads a file again when either changed. The
 //! Control service drains the reloads with [`ShaderWatch::reloads`] and applies each as a
@@ -10,7 +11,7 @@
 //! source.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
@@ -45,9 +46,11 @@ pub struct Reload {
 }
 
 /// The shader nodes of `doc` that name a file (top-level graph nodes; inline subgraph
-/// content is edited through its host).
+/// content is edited through its host). A relative `file` is resolved against `base` (the
+/// project directory); without a base it is used as given (relative to the working
+/// directory).
 #[must_use]
-pub fn watched_of(doc: &Document) -> Vec<Watched> {
+pub fn watched_of(doc: &Document, base: Option<&Path>) -> Vec<Watched> {
     let mut out = Vec::new();
     for (gid, g) in &doc.graphs {
         for n in g.nodes.values() {
@@ -65,11 +68,19 @@ pub fn watched_of(doc: &Document) -> Vec<Watched> {
             out.push(Watched {
                 graph: *gid,
                 node: n.id,
-                path: PathBuf::from(path),
+                path: resolve_path(Path::new(path), base),
             });
         }
     }
     out
+}
+
+/// `path` resolved against `base` when it is relative.
+fn resolve_path(path: &Path, base: Option<&Path>) -> PathBuf {
+    match base {
+        Some(base) if path.is_relative() => base.join(path),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// The current source of a shader node, if any.
@@ -121,10 +132,11 @@ impl ShaderWatch {
         })
     }
 
-    /// Updates the watched set from `doc` (cheap when nothing changed). A newly watched file
-    /// is read once, so a node picks up edits made while it was not watched.
-    pub fn sync(&mut self, doc: &Document) {
-        let next = watched_of(doc);
+    /// Updates the watched set from `doc` (cheap when nothing changed); relative `file`
+    /// params are resolved against `base` (the project directory). A newly watched file is
+    /// read once, so a node picks up edits made while it was not watched.
+    pub fn sync(&mut self, doc: &Document, base: Option<&Path>) {
+        let next = watched_of(doc, base);
         if next != self.current {
             if let Some(tx) = &self.set {
                 // The thread only stops when this handle drops.
@@ -256,6 +268,16 @@ mod tests {
     }
 
     #[test]
+    fn relative_files_resolve_against_the_project() {
+        let base = std::env::temp_dir().join("lux-project");
+        let rel = Path::new("shaders").join("a.wgsl");
+        assert_eq!(resolve_path(&rel, Some(&base)), base.join(&rel));
+        assert_eq!(resolve_path(&rel, None), rel);
+        let abs = std::env::temp_dir().join("b.wgsl");
+        assert_eq!(resolve_path(&abs, Some(&base)), abs);
+    }
+
+    #[test]
     fn watched_nodes_come_from_the_file_param() {
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/first-light");
@@ -273,7 +295,7 @@ mod tests {
         }))
         .unwrap();
         doc.graphs.insert(gid, std::sync::Arc::new(g));
-        let w = watched_of(&doc);
+        let w = watched_of(&doc, None);
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].node, NodeId::from_u128(4));
         assert_eq!(current_source(&doc, gid, NodeId::from_u128(4)), Some("x"));

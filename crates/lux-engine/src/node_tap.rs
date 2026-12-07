@@ -224,22 +224,32 @@ impl ParsedTap {
         })
     }
 
-    /// Checks the target against the document and, when the node type is registered, its
-    /// declared outputs (node types the registry does not know, e.g. shader nodes, are
-    /// checked by the compile, which reports `W01-NODE-TAP`).
+    /// Checks the target against the document and, with a `registry` that knows the node
+    /// type, its declared outputs (other ports, e.g. of shader nodes, are checked by the
+    /// compile, which reports `W01-NODE-TAP`).
     ///
     /// # Errors
     /// `NotFound` for an unknown graph, node or output port.
-    pub fn validate(&self, doc: &Document, registry: &NodeRegistry) -> Result<(), LuxError> {
-        let graph = doc.graphs.get(&self.graph).ok_or_else(|| LuxError::NotFound {
-            what: "graph".to_owned(),
-            id: self.graph.to_string(),
-        })?;
-        let node = graph.nodes.get(&self.node).ok_or_else(|| LuxError::NotFound {
-            what: "node".to_owned(),
-            id: self.node.to_string(),
-        })?;
-        if let Some(ty) = registry.get(&node.ty) {
+    pub fn validate(
+        &self,
+        doc: &Document,
+        registry: Option<&NodeRegistry>,
+    ) -> Result<(), LuxError> {
+        let graph = doc
+            .graphs
+            .get(&self.graph)
+            .ok_or_else(|| LuxError::NotFound {
+                what: "graph".to_owned(),
+                id: self.graph.to_string(),
+            })?;
+        let node = graph
+            .nodes
+            .get(&self.node)
+            .ok_or_else(|| LuxError::NotFound {
+                what: "node".to_owned(),
+                id: self.node.to_string(),
+            })?;
+        if let Some(ty) = registry.and_then(|r| r.get(&node.ty)) {
             let outputs = &ty.descriptor().outputs;
             if !outputs.iter().any(|o| o.key == &*self.port) {
                 return Err(LuxError::NotFound {
@@ -690,7 +700,12 @@ impl ThumbGeometry {
             min = [0.0; 2];
             max = [0.0; 2];
         }
-        Self { epoch, xy, min, max }
+        Self {
+            epoch,
+            xy,
+            min,
+            max,
+        }
     }
 
     /// Number of pixels.
@@ -714,8 +729,16 @@ impl ThumbGeometry {
         const EPS: f32 = 1e-6;
         let (wf, hf) = (f32::from(w.max(1)), f32::from(h.max(1)));
         let ext = [self.max[0] - self.min[0], self.max[1] - self.min[1]];
-        let sx = if ext[0] > EPS { wf / ext[0] } else { f32::INFINITY };
-        let sy = if ext[1] > EPS { hf / ext[1] } else { f32::INFINITY };
+        let sx = if ext[0] > EPS {
+            wf / ext[0]
+        } else {
+            f32::INFINITY
+        };
+        let sy = if ext[1] > EPS {
+            hf / ext[1]
+        } else {
+            f32::INFINITY
+        };
         let s = sx.min(sy);
         let to_texel = |v: f32, size: f32| -> u32 {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped
@@ -906,16 +929,21 @@ pub fn encode_node_frame(
 /// Picks the geometry for a frame of `pixels` pixels rendered in `epoch`: the newest one not
 /// newer than the frame with that pixel count, else any with that pixel count.
 #[must_use]
-pub fn geometry_for<'g>(
-    geoms: &'g [Arc<ThumbGeometry>],
+pub fn geometry_for(
+    geoms: &[Arc<ThumbGeometry>],
     epoch: Epoch,
     pixels: usize,
-) -> Option<&'g Arc<ThumbGeometry>> {
+) -> Option<&Arc<ThumbGeometry>> {
     geoms
         .iter()
         .filter(|g| g.len() == pixels && g.epoch <= epoch)
         .max_by_key(|g| g.epoch)
-        .or_else(|| geoms.iter().filter(|g| g.len() == pixels).max_by_key(|g| g.epoch))
+        .or_else(|| {
+            geoms
+                .iter()
+                .filter(|g| g.len() == pixels)
+                .max_by_key(|g| g.epoch)
+        })
 }
 
 #[cfg(test)]
@@ -1009,8 +1037,8 @@ mod tests {
             #[allow(clippy::cast_precision_loss)]
             let n = px.len() as f32;
             let mean = |c: usize| px.iter().map(|p| p[c]).sum::<f32>() / n;
-            for c in 0..3 {
-                prop_assert!(out[c].abs_diff(linear_to_srgb8(mean(c))) <= 1);
+            for (c, v) in out.iter().take(3).enumerate() {
+                prop_assert!(v.abs_diff(linear_to_srgb8(mean(c))) <= 1);
             }
             prop_assert_eq!(out[3], 255);
         }
@@ -1021,7 +1049,13 @@ mod tests {
         let g = Arc::new(geom(&[[0.0, 0.0], [1.0, 0.0]]));
         let mut t = Thumbnailer::default();
         let mut out = Vec::new();
-        t.rasterize(&g, 3, 1, &[[0.0, 0.0, 0.0, 0.5], [1.0, 0.0, 0.0, 0.0]], &mut out);
+        t.rasterize(
+            &g,
+            3,
+            1,
+            &[[0.0, 0.0, 0.0, 0.5], [1.0, 0.0, 0.0, 0.0]],
+            &mut out,
+        );
         let half = linear_to_srgb8(0.5);
         assert_eq!(out, vec![half, half, half, 255, 0, 0, 0, 0, 255, 0, 0, 255]);
     }
@@ -1173,7 +1207,7 @@ mod tests {
         assert_eq!(a.header.epoch_lo, 5);
         assert_eq!(a.header.frame_time_ns, 77);
         assert!(a.header.flags.has(FrameFlags::KEYFRAME));
-        let (h, data) = ImageHeader::split(&a.payload).unwrap();
+        let (h, data) = ImageHeader::split(a.payload).unwrap();
         assert_eq!((h.w, h.h, h.codec), (2, 1, ImageCodec::Rgba8));
         assert_eq!(data, &[255, 0, 0, 255, 255, 255, 255, 255]);
 

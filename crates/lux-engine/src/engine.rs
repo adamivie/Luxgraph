@@ -60,6 +60,7 @@ use crate::compile::{CompileError, ShowCompiler};
 use crate::compiler::{Graveyard, Tomb};
 use crate::gpu_backend::BackendState;
 use crate::gpu_show::Latency;
+use crate::node_tap::ThumbGeometry;
 use crate::output_thread::{OutputIo, output_main};
 use crate::params::{SetError, resolve_set, set_event};
 use crate::preview_bus::{
@@ -593,6 +594,10 @@ struct PreviewState {
     outputs: Option<PreviewOutputs>,
     /// The Preview thread, once running ([`Engine::set_preview_sender`]).
     cmds: Option<crossbeam_channel::Sender<PreviewCmd>>,
+    /// `(geometry hash, pixels)` of the stage whose thumbnail geometry was last produced.
+    stage_key: Option<(u64, u32)>,
+    /// Thumbnail geometry waiting for the Preview thread to connect.
+    pending_geometry: Option<Arc<ThumbGeometry>>,
 }
 
 impl PreviewState {
@@ -610,6 +615,28 @@ impl PreviewState {
             None => self.outputs = Some(outputs),
         }
         input
+    }
+}
+
+impl PreviewState {
+    /// Sends the front-view geometry of `show`'s stage to the Preview thread when the stage
+    /// geometry changed (`node_tap` thumbnails, 01-10). Control thread; allocates.
+    fn note_stage(&mut self, show: &CompiledShow) {
+        let table = show.stage.table();
+        let key = (table.geom_version, table.len);
+        if self.stage_key == Some(key) {
+            return;
+        }
+        self.stage_key = Some(key);
+        let geometry = Arc::new(ThumbGeometry::new(show.epoch, table));
+        match &self.cmds {
+            Some(tx) => {
+                if tx.send(PreviewCmd::Geometry(geometry)).is_err() {
+                    tracing::debug!("preview thread gone; thumbnail geometry dropped");
+                }
+            }
+            None => self.pending_geometry = Some(geometry),
+        }
     }
 }
 
@@ -810,11 +837,17 @@ impl Engine {
             let (input, outputs, taps) = preview_bus(capacity);
             (
                 Some(input),
-                Some(PreviewState {
-                    taps,
-                    capacity,
-                    outputs: Some(outputs),
-                    cmds: None,
+                Some({
+                    let mut state = PreviewState {
+                        taps,
+                        capacity,
+                        outputs: Some(outputs),
+                        cmds: None,
+                        stage_key: None,
+                        pending_geometry: None,
+                    };
+                    state.note_stage(&show);
+                    state
                 }),
             )
         } else {
@@ -1108,6 +1141,11 @@ impl Engine {
             {
                 tracing::debug!("preview thread gone");
             }
+            if let Some(g) = p.pending_geometry.take()
+                && tx.send(PreviewCmd::Geometry(g)).is_err()
+            {
+                tracing::debug!("preview thread gone");
+            }
             p.cmds = Some(tx);
         }
     }
@@ -1193,6 +1231,9 @@ impl Engine {
     /// Ships `swap`: the output package to Output first, then the swap to Render.
     fn install(&mut self, swap: Box<ShowSwap>) -> Result<Arc<CompiledShow>, EngineError> {
         let show = Arc::clone(&swap.show);
+        if let Some(p) = self.preview.as_mut() {
+            p.note_stage(&show);
+        }
         log_diagnostics(show.diagnostics.iter());
         let pkg = Box::new(OutputRtPackage::build_with(
             Arc::clone(&show.output_plan),

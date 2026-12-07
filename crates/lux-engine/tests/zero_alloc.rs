@@ -325,3 +325,160 @@ fn edit_storm_structural_and_value_edits_are_allocation_free() {
     assert_eq!(report.render_rt_violations, 0, "render thread allocated");
     assert_eq!(report.output_rt_violations, 0, "output thread allocated");
 }
+
+/// Opens `node_tap` thumbnails on the mask of graph 2 and the solid of graph 1 and waits for
+/// the first frame of each (01-10).
+async fn open_node_taps(c: &mut common::ws::Client) -> [u16; 2] {
+    const G1: &str = "01JGD0000000000000000GR001";
+    const G2: &str = "01JGD0000000000000000GR002";
+    const SOLID: &str = "01JGD0000000000000000ND001";
+    const MASK: &str = "01JGD0000000000000000ND013";
+    let mut ids = [0u16; 2];
+    for (id, (graph, node)) in ids.iter_mut().zip([(G2, MASK), (G1, SOLID)]) {
+        let r = c
+            .ok(
+                "stream.open",
+                serde_json::json!({"kind": "node_tap", "rate_hz": 60, "params": {
+                    "graph": graph, "node": node, "port": "out", "preview": {"thumb": [16, 8]}
+                }}),
+            )
+            .await;
+        *id = u16::try_from(r["stream_id"].as_u64().unwrap()).unwrap();
+    }
+    for id in ids {
+        c.node_frame_until(|f| f.stream_id == id).await;
+    }
+    ids
+}
+
+/// 01-10: with `node_tap` streams open (Render copies the tapped outputs into the preview
+/// bus every frame, the Preview thread encodes thumbnails), the steady state of Render and
+/// Output is still allocation free.
+#[test]
+fn serving_engine_with_node_taps_open_is_allocation_free() {
+    use common::ws::{Client, Served, backend_options};
+    let cap = Capture::start();
+    let home = TempDir::new("za-taps");
+    let project = golden_project(home.path(), cap.ports, true);
+    let mut opts = backend_options(&project, home.path());
+    opts.engine.arm = true;
+    opts.engine.play = true;
+    opts.engine.threads = 2;
+    let served = Served::start(opts);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut c = Client::connect(served.addr, &served.token).await;
+        c.ok(
+            "stream.open",
+            serde_json::json!({"kind": "pixels", "rate_hz": 60, "params": {"format": "rgb8"}}),
+        )
+        .await;
+        let taps = open_node_taps(&mut c).await;
+        let first = c.pixels().await;
+        let mut frames = 0;
+        for i in 0..60 {
+            let v = f64::from(i % 10) / 10.0;
+            c.ok(
+                "live.set",
+                serde_json::json!({"path": "/master/intensity", "value": v}),
+            )
+            .await;
+            let p = c.pixels().await;
+            assert_eq!(p.epoch, first.epoch, "steady state: no recompile");
+            if c.node_frame_within(Duration::from_millis(100))
+                .await
+                .is_some_and(|f| taps.contains(&f.stream_id))
+            {
+                frames += 1;
+            }
+        }
+        assert!(frames > 10, "node_tap frames keep flowing ({frames})");
+    });
+    let report = served.stop();
+    drop(cap);
+    assert!(report.totals.frames > 20, "{report:?}");
+    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
+    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+}
+
+/// 01-10 edit storm: structural and value edits of the tapped graphs while two `node_tap`
+/// streams are open recompile with the taps in the cache key and rebind the preview slots on
+/// every swap; Render / Output stay allocation free and the taps keep streaming (GPU backend
+/// when an adapter exists: tapped instances fall back to the CPU).
+#[test]
+fn edit_storm_with_node_taps_open_is_allocation_free() {
+    use common::ws::{Client, Served, backend_options};
+    const G1: &str = "01JGD0000000000000000GR001";
+    const G2: &str = "01JGD0000000000000000GR002";
+    const SOLID: &str = "01JGD0000000000000000ND001";
+    const MASK: &str = "01JGD0000000000000000ND013";
+    let cap = Capture::start();
+    let home = TempDir::new("za-tap-storm");
+    let project = golden_project(home.path(), cap.ports, true);
+    let mut opts = backend_options(&project, home.path());
+    opts.engine.gpu = lux_engine::GpuMode::Auto;
+    opts.engine.arm = true;
+    opts.engine.play = true;
+    opts.engine.threads = 2;
+    let served = Served::start(opts);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (first_epoch, last_epoch) = rt.block_on(async {
+        let mut c = Client::connect(served.addr, &served.token).await;
+        c.ok(
+            "stream.open",
+            serde_json::json!({"kind": "pixels", "rate_hz": 60, "params": {"format": "rgb8"}}),
+        )
+        .await;
+        let taps = open_node_taps(&mut c).await;
+        let first = c.pixels().await;
+        for i in 0..40u32 {
+            let cmd = if i % 2 == 0 {
+                serde_json::json!({"kind": "graph", "args": {
+                    "op": "set_bypass", "graph": G2, "node": MASK, "bypass": i % 4 == 0
+                }})
+            } else {
+                let v = f64::from(i % 10) / 10.0;
+                serde_json::json!({"kind": "graph", "args": {
+                    "op": "set_param", "graph": G1, "node": SOLID, "param": "color",
+                    "value": [v, 0.2, 0.0]
+                }})
+            };
+            c.ok(
+                "cmd.apply",
+                serde_json::json!({"seq": u64::from(i) + 1, "commands": [cmd]}),
+            )
+            .await;
+            let _ = c.pixels().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut last = c.pixels().await;
+        for _ in 0..5 {
+            last = c.pixels().await;
+        }
+        // Both taps survived every swap.
+        for id in taps {
+            c.node_frame_until(|f| f.stream_id == id && f.epoch == last.epoch)
+                .await;
+        }
+        (first.epoch, last.epoch)
+    });
+    let report = served.stop();
+    drop(cap);
+    assert!(
+        last_epoch > first_epoch,
+        "structural edits installed new epochs"
+    );
+    assert!(report.totals.frames > 20, "{report:?}");
+    assert_eq!(report.output.leaked_retirements, 0, "{report:?}");
+    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
+    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+}

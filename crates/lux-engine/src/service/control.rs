@@ -159,6 +159,12 @@ pub trait ControlHost: Send {
         Err(unavailable("asset import"))
     }
 
+    /// Directory of the open project (relative shader `file` params resolve against it,
+    /// 02 §10.4). `None` when no project is open or the host has no file system.
+    fn project_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Called once per service iteration (≈ every 10 ms when idle).
     fn tick(&mut self, now: Instant) {
         let _ = now;
@@ -232,7 +238,8 @@ pub struct ControlService {
     tap_base: Instant,
     /// Shader file hot reload (02 §10.4); `None` if the watcher thread could not start.
     shaders: Option<crate::shader_watch::ShaderWatch>,
-    /// Document rev the shader watch set was last synced at.
+    /// Document rev the shader watch set was last synced at (`None` after a project request,
+    /// which may move the project directory relative files resolve against).
     shaders_rev: Option<lux_core::DocRev>,
     /// Open `node_tap` streams and their preview slots (01-10).
     node_taps: NodeTapRegistry,
@@ -355,7 +362,8 @@ impl ControlService {
         };
         let rev = self.processor.doc().rev;
         if self.shaders_rev != Some(rev) {
-            watch.sync(self.processor.doc());
+            let root = self.host.project_root();
+            watch.sync(self.processor.doc(), root.as_deref());
             self.shaders_rev = Some(rev);
         }
         for r in watch.reloads() {
@@ -891,6 +899,8 @@ impl ControlService {
 
     /// Publishes the effects of a finished `project.*` request and returns its reply.
     fn project_done(&mut self, done: ProjectDone) -> ControlResponse {
+        // Open / save-as may move the project directory: resolve shader files again.
+        self.shaders_rev = None;
         if done.doc_replaced {
             let rev = self.processor.doc().rev;
             self.link.publish_rev(rev);

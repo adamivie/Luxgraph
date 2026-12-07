@@ -1774,8 +1774,8 @@ fn prepare_translate(
     let vel = |k: usize| f64::from(p.f32(c[3 + k]));
     let drift: [f64; 3] = match s.and_then(|s| s.as_any_mut().downcast_mut::<DriftState>()) {
         Some(st) => {
-            for k in 0..3 {
-                st.drift[k] = fold(st.drift[k] + vel(k) * dt);
+            for (k, v) in st.drift.iter_mut().enumerate() {
+                *v = fold(*v + vel(k) * dt);
             }
             st.drift
         }

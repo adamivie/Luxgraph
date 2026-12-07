@@ -1,0 +1,50 @@
+{
+  "schema": "luxgraph/graph@1.0.0",
+  "id": "01JNG000000000000000GR0003",
+  "name": "Fire roof",
+  "nodes": {
+    "01JNG000000000000000ND0301": {
+      "id": "01JNG000000000000000ND0301",
+      "ty": "lux.gen.fire@1",
+      "label": "Fire",
+      "params": {
+        "cooling": 0.4,
+        "sparking": 0.6,
+        "wind": 0.15
+      },
+      "pos": [
+        0,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0302": {
+      "id": "01JNG000000000000000ND0302",
+      "ty": "lux.struct.graph_output@1",
+      "label": "Out",
+      "pos": [
+        240,
+        0
+      ]
+    }
+  },
+  "edges": {
+    "01JNG000000000000000ED0301": {
+      "id": "01JNG000000000000000ED0301",
+      "from": {
+        "node": "01JNG000000000000000ND0301",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0302",
+        "port": {
+          "In": "in"
+        }
+      }
+    }
+  },
+  "settings": {
+    "seed": 3
+  }
+}

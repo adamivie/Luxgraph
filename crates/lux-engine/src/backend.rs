@@ -57,6 +57,7 @@ use crate::devices::DeviceMonitor;
 use crate::engine::{
     Engine, EngineError, EngineOptions, RunReport, log_diagnostics, prepare_document,
 };
+use crate::node_tap::{NodeTapRequest, ParsedTap, TAP_DEBOUNCE};
 use crate::params::resolve_value;
 use crate::preview_bus::PreviewThread;
 use crate::readback::ReadbackPublisher;
@@ -166,6 +167,12 @@ struct Core {
     devices: DeviceMonitor,
     /// Recent projects (`project.list_recent`).
     recent: Recent,
+    /// Open `node_tap` previews, attached to every compile job (01-10).
+    node_taps: Arc<[NodeTapRequest]>,
+    /// Last tap change not compiled yet (debounced by [`TAP_DEBOUNCE`]).
+    taps_changed_at: Option<Instant>,
+    /// Node registry (`node_tap` port validation).
+    registry: Arc<NodeRegistry>,
 }
 
 /// Recently used projects: the file of [`BackendOptions::recent`], else this run only.
@@ -287,9 +294,17 @@ impl Core {
             self.on_compiled(outcome);
         }
         self.install_pending();
+        if let Some(at) = self.taps_changed_at
+            && now.saturating_duration_since(at) >= TAP_DEBOUNCE
+        {
+            // Only the instances whose tap set changed miss the per-graph cache (02 §6.15).
+            self.taps_changed_at = None;
+            self.scheduler.request(CompileReason::Edit, now);
+        }
         self.compiling = self.scheduler.tick(now);
         if let Some(mut job) = self.scheduler.poll(&self.doc, self.engine.render_hz(), now) {
             job.fresh = std::mem::take(&mut self.pending_fresh);
+            job.taps = Some(Arc::clone(&self.node_taps));
             let reason = job.reason;
             let id = job.id;
             let rev = job.rev;
@@ -390,6 +405,40 @@ impl Core {
             })
         {
             tracing::warn!(path = %path, error = %e, "document value not sent");
+        }
+        // `node_tap` preview instances (01-10) follow value-only edits of their graph's
+        // params: `{instance prefix}/graph/nodes/{n}/params/{k}` → the preview's own path
+        // (node ids are unique, so other graphs' previews do not resolve it).
+        let Some(rest) = path
+            .as_str()
+            .find("/graph/nodes/")
+            .map(|i| &path.as_str()[i + "/graph/".len()..])
+        else {
+            return;
+        };
+        for inst in show.instances.iter() {
+            let Some(mirror) = crate::node_tap::preview_param_path(inst.owner, rest)
+                .and_then(|p| ParamPath::new(&p).ok())
+            else {
+                continue;
+            };
+            if let Ok((slot, v)) = resolve_value(show, &mirror, value)
+                && let Err(e) = self.engine.send(ControlEvent::SetDocValue {
+                    slot,
+                    value: v,
+                    epoch: show.epoch,
+                })
+            {
+                tracing::warn!(path = %mirror, error = %e, "preview value not sent");
+            }
+        }
+    }
+
+    /// The open `node_tap` set changed: compiled after [`TAP_DEBOUNCE`] of quiet.
+    fn set_node_taps(&mut self, taps: Arc<[NodeTapRequest]>, now: Instant) {
+        if *taps != *self.node_taps {
+            self.node_taps = taps;
+            self.taps_changed_at = Some(now);
         }
     }
 
@@ -1200,6 +1249,23 @@ impl ControlHost for EngineHost {
         serde_json::to_value(asset).map_err(LuxError::internal)
     }
 
+    fn project_root(&self) -> Option<std::path::PathBuf> {
+        self.core()
+            .location
+            .as_ref()
+            .map(|l| l.root().to_path_buf())
+    }
+
+    fn check_node_tap(&self, doc: &Document, tap: &ParsedTap) -> Result<(), LuxError> {
+        let registry = Arc::clone(&self.core().registry);
+        tap.validate(doc, Some(&registry))
+    }
+
+    fn set_node_taps(&mut self, taps: Arc<[NodeTapRequest]>) -> Result<(), LuxError> {
+        self.core().set_node_taps(taps, Instant::now());
+        Ok(())
+    }
+
     fn tick(&mut self, now: Instant) {
         self.core().tick(now);
     }
@@ -1458,6 +1524,9 @@ impl Backend {
                 Some(p) => Recent::File(RecentProjects::new(p.clone())),
                 None => Recent::Memory(Vec::new()),
             },
+            node_taps: Arc::from([]),
+            taps_changed_at: None,
+            registry: Arc::clone(&catalog.0),
         };
         if let Some(loc) = &core.location {
             let name = core.doc.project.name.clone();

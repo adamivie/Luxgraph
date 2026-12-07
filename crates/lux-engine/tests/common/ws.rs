@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use lux_api::stream::frame::Reassembler;
+use lux_api::stream::image::ImageHeader;
 use lux_api::stream::pixels::PixelDecoder;
 use lux_api::stream::{Lxb1Header, StreamKind};
 use lux_engine::backend::{Backend, BackendOptions};
@@ -108,6 +109,20 @@ pub(crate) struct Client {
     pub(crate) notes: Vec<Value>,
     re: Reassembler,
     dec: PixelDecoder,
+    node_re: Reassembler,
+}
+
+/// One decoded `node_tap` frame (LXB1 kind 3).
+#[derive(Clone, Debug)]
+pub(crate) struct NodeFrame {
+    /// Stream id.
+    pub(crate) stream_id: u16,
+    /// Low 32 bits of the epoch the frame was rendered with.
+    pub(crate) epoch: u32,
+    /// Image header of the payload.
+    pub(crate) image: ImageHeader,
+    /// Image bytes after the header.
+    pub(crate) data: Vec<u8>,
 }
 
 impl Client {
@@ -123,6 +138,7 @@ impl Client {
             notes: Vec::new(),
             re: Reassembler::new(),
             dec: PixelDecoder::new(),
+            node_re: Reassembler::new(),
         };
         let h = c
             .call(
@@ -147,8 +163,8 @@ impl Client {
             .and_then(Result::ok)
     }
 
-    /// Request → whole response (`result` or `error`), buffering notifications and dropping
-    /// binary frames.
+    /// Request → whole response (`result` or `error`), buffering notifications; binary frames
+    /// in between are dropped (pixels frames still update the delta decoder).
     pub(crate) async fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -165,6 +181,9 @@ impl Client {
                         return v;
                     }
                     self.notes.push(v);
+                }
+                Some(Message::Binary(b)) => {
+                    let _ = self.feed_pixels(&b);
                 }
                 Some(_) => {}
                 None => panic!("no response to {method}"),
@@ -193,6 +212,9 @@ impl Client {
                     }
                     self.notes.push(v);
                 }
+                Some(Message::Binary(b)) => {
+                    let _ = self.feed_pixels(&b);
+                }
                 Some(_) => {}
                 None => panic!("no {method} notification"),
             }
@@ -204,20 +226,9 @@ impl Client {
         loop {
             match self.next(Duration::from_secs(30)).await {
                 Some(Message::Binary(b)) => {
-                    let h = Lxb1Header::decode(&b).unwrap();
-                    if h.kind != StreamKind::Pixels {
-                        continue;
+                    if let Some(p) = self.feed_pixels(&b) {
+                        return p;
                     }
-                    let Some(f) = self.re.push(&b).unwrap() else {
-                        continue;
-                    };
-                    let header = f.header;
-                    let payload = f.payload.to_vec();
-                    let d = self.dec.decode(&header, &payload).unwrap();
-                    return Pixels {
-                        epoch: header.epoch_lo,
-                        rgb: d.data.as_chunks::<3>().0.to_vec(),
-                    };
                 }
                 Some(Message::Text(t)) => {
                     let v: Value = serde_json::from_str(t.as_str()).unwrap();
@@ -225,6 +236,76 @@ impl Client {
                 }
                 Some(_) => {}
                 None => panic!("no pixels frame"),
+            }
+        }
+    }
+
+    /// Feeds one binary message to the pixels decoder (which keeps delta state, so pixels
+    /// frames are decoded even while waiting for other kinds); a complete frame is returned.
+    fn feed_pixels(&mut self, b: &[u8]) -> Option<Pixels> {
+        let h = Lxb1Header::decode(b).unwrap();
+        if h.kind != StreamKind::Pixels {
+            return None;
+        }
+        let f = self.re.push(b).unwrap()?;
+        let header = f.header;
+        let payload = f.payload.to_vec();
+        let d = self.dec.decode(&header, &payload).unwrap();
+        Some(Pixels {
+            epoch: header.epoch_lo,
+            rgb: d.data.as_chunks::<3>().0.to_vec(),
+        })
+    }
+
+    /// Next complete `node_tap` frame within `timeout` (`None` if none arrives).
+    pub(crate) async fn node_frame_within(&mut self, timeout: Duration) -> Option<NodeFrame> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match self.next(left).await {
+                Some(Message::Binary(b)) => {
+                    let h = Lxb1Header::decode(&b).unwrap();
+                    if h.kind != StreamKind::NodeTap {
+                        let _ = self.feed_pixels(&b);
+                        continue;
+                    }
+                    let Some(f) = self.node_re.push(&b).unwrap() else {
+                        continue;
+                    };
+                    let (image, data) = ImageHeader::split(f.payload).unwrap();
+                    return Some(NodeFrame {
+                        stream_id: f.header.stream_id,
+                        epoch: f.header.epoch_lo,
+                        image,
+                        data: data.to_vec(),
+                    });
+                }
+                Some(Message::Text(t)) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    self.notes.push(v);
+                }
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    }
+
+    /// Waits (up to 30 s) for a `node_tap` frame satisfying `want`.
+    pub(crate) async fn node_frame_until(
+        &mut self,
+        mut want: impl FnMut(&NodeFrame) -> bool,
+    ) -> NodeFrame {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut last = None;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self.node_frame_within(left).await {
+                Some(f) if want(&f) => return f,
+                Some(f) => last = Some(f),
+                None => panic!("node_tap frames never matched; last {last:?}"),
             }
         }
     }

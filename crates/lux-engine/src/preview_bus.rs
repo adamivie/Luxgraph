@@ -8,6 +8,14 @@
 //! [`lux_api::StreamFrame`]s into each subscribing connection's sink at the stream's own rate.
 //! A full sink drops the frame and forces the next one to be a keyframe, so a slow client
 //! never stalls the thread or other clients.
+//!
+//! `node_tap` streams (01-10, 07 R14) use the [`PreviewTap::Node`] slots: Render copies each
+//! subscribed tap's materialized node output into its slot (see
+//! [`crate::node_tap::fill_node_taps`]), tagged with the slot binding's generation so frames
+//! of a reused slot never reach a new stream; the Preview thread rasterizes frame taps into
+//! front-view thumbnails ([`ThumbGeometry`], sent by Control per stage change through
+//! [`PreviewCmd::Geometry`]) or sends scalar taps as one `RgbaF32` texel, as kind-3 LXB1
+//! keyframes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -299,6 +307,20 @@ pub enum PreviewCmd {
         /// Sink.
         sink: StreamSink,
     },
+    /// A `node_tap` stream got a new target or view (`stream.update {params}`): read
+    /// `slot` with `generation` from now on.
+    RetargetNodeTap {
+        /// Connection.
+        client: ClientId,
+        /// Stream.
+        stream_id: u16,
+        /// Preview slot.
+        slot: u16,
+        /// Generation of the new binding.
+        generation: u32,
+        /// Thumbnail or scalar.
+        view: NodeTapView,
+    },
     /// Front-view pixel positions of a new stage (from the epoch they name on); the thread
     /// keeps the newest few, so frames of the previous epoch still find theirs.
     Geometry(Arc<ThumbGeometry>),
@@ -562,9 +584,9 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
     let mut scratch = Scratch::default();
     loop {
         let now = Instant::now();
-        let wait = streams
-            .next_due()
-            .map_or(Duration::from_millis(250), |d| d.saturating_duration_since(now));
+        let wait = streams.next_due().map_or(Duration::from_millis(250), |d| {
+            d.saturating_duration_since(now)
+        });
         match rx.recv_timeout(wait) {
             Ok(cmd) => {
                 if !apply(cmd, &mut streams, &mut outputs) {
@@ -676,6 +698,24 @@ fn apply(cmd: PreviewCmd, streams: &mut Streams, outputs: &mut PreviewOutputs) -
                 last: None,
                 thumbs: Thumbnailer::default(),
             });
+        }
+        PreviewCmd::RetargetNodeTap {
+            client,
+            stream_id,
+            slot,
+            generation,
+            view,
+        } => {
+            if let Some(s) = streams
+                .nodes
+                .iter_mut()
+                .find(|s| s.client == client && s.id == stream_id)
+            {
+                s.slot = slot;
+                s.generation = generation;
+                s.view = view;
+                s.last = None;
+            }
         }
         PreviewCmd::Geometry(g) => {
             streams.geometries.push(g);
