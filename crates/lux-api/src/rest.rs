@@ -9,7 +9,8 @@
 //! `POST /api/v1/undo|redo`, `GET /api/v1/params`, `PUT /api/v1/params/{*path}`,
 //! `POST /api/v1/transport/{op}`, `POST /api/v1/output/{op}`, `POST /api/v1/panic`,
 //! `POST /api/v1/project/{op}`, `POST /api/v1/assets`, `GET /api/v1/stage/pixel-geometry`,
-//! `GET /metrics`.
+//! `POST /api/v1/pair` (pairing code → device token), `POST /api/v1/pair/local` (local
+//! browser session, see [`crate::pairing`]), `GET /metrics`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -175,7 +176,159 @@ pub(crate) fn routes() -> Router<Arc<Ctx>> {
             post(assets).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/v1/stage/pixel-geometry", get(pixel_geometry))
+        .route("/api/v1/pair", post(pair))
+        .route("/api/v1/pair/local", post(pair_local))
         .route("/metrics", get(metrics))
+}
+
+/// Longest device name kept with a token.
+const MAX_DEVICE_NAME: usize = 64;
+
+/// A display name from client input: control characters dropped, trimmed, bounded.
+fn device_name(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DEVICE_NAME)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        fallback.to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
+/// A token response: never cached, never stored by intermediaries.
+fn token_reply(result: &crate::proto::PairResult) -> Response {
+    let mut r = ok(dispatch::to_json(result));
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+fn locked_out(wait: Duration) -> Response {
+    err(LuxError::RateLimited {
+        retry_after_ms: u32::try_from(wait.as_millis()).unwrap_or(u32::MAX),
+    })
+}
+
+/// `POST /api/v1/pair {code, device_name}` (01 §15.3): a pairing code for a device token.
+/// Wrong codes count towards the per-IP lockout (429 while locked) and void outstanding
+/// codes after [`crate::pairing::MAX_CODE_FAILURES`] attempts.
+async fn pair(
+    State(ctx): State<Arc<Ctx>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> ApiResult {
+    ctx.metrics.rest_requests.fetch_add(1, Ordering::Relaxed);
+    check_host_origin(&ctx, &headers)?;
+    let now = Instant::now();
+    ctx.limiter.check(peer.ip(), now).map_err(locked_out)?;
+    let req: crate::proto::PairRequest = parse(body).map_err(err)?;
+    let Ok(redeemed) = ctx.pairing.redeem(&req.code, now) else {
+        ctx.limiter.failure(peer.ip(), now);
+        tracing::warn!(peer = %peer.ip(), "pairing code refused");
+        return Err(err(LuxError::Unauthorized));
+    };
+    ctx.limiter.success(peer.ip());
+    let fallback = if redeemed.name.is_empty() {
+        "paired device"
+    } else {
+        redeemed.name.as_str()
+    };
+    let name = device_name(&req.device_name, fallback);
+    let token = ctx
+        .auth
+        .issue(&crate::auth::IssueRequest {
+            name: name.clone(),
+            role: redeemed.role.clone(),
+            lifetime: crate::auth::TokenLifetime::Persistent { expires_s: None },
+        })
+        .map_err(|e| err(LuxError::internal(e.to_string())))?;
+    tracing::info!(device = %name, role = %redeemed.role, "device paired");
+    Ok(token_reply(&crate::proto::PairResult {
+        token,
+        role: redeemed.role.to_string(),
+        session: false,
+    }))
+}
+
+/// Why a local session was refused (logged; the client only sees 403).
+fn local_refusal(
+    ctx: &Ctx,
+    peer: std::net::SocketAddr,
+    headers: &HeaderMap,
+) -> Option<&'static str> {
+    use crate::server::header_value;
+    if !ctx.config.local_pairing.available() {
+        return Some("local sessions are off or unsupported on this platform");
+    }
+    if !crate::pairing::is_loopback(peer.ip()) {
+        return Some("the peer is not on this machine");
+    }
+    let Some(host) = header_value(headers, "host") else {
+        return Some("no Host header");
+    };
+    if !crate::auth::host_is_loopback(host) {
+        return Some("the Host header does not name loopback");
+    }
+    let Some(origin) = header_value(headers, "origin") else {
+        return Some("no Origin header (not a browser page)");
+    };
+    if !crate::auth::OriginPolicy::same_origin(origin, host) {
+        return Some("the page is not served by this engine");
+    }
+    if header_value(headers, "sec-fetch-site").is_some_and(|s| s != "same-origin") {
+        return Some("Sec-Fetch-Site is not same-origin");
+    }
+    match crate::pairing::peer_is_same_user(peer, ctx.local_addr.port()) {
+        Some(true) => None,
+        Some(false) => Some("the browser runs as another OS user"),
+        None => Some("this platform cannot verify the browser's OS user"),
+    }
+}
+
+/// `POST /api/v1/pair/local {device_name}`: a session token (role `admin`, valid until the
+/// engine stops) for the Studio page this engine served to a browser of the same OS user on
+/// this machine (see [`crate::pairing`]). Everything else gets 403 and pairs with a code.
+async fn pair_local(
+    State(ctx): State<Arc<Ctx>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> ApiResult {
+    ctx.metrics.rest_requests.fetch_add(1, Ordering::Relaxed);
+    check_host_origin(&ctx, &headers)?;
+    if ctx.config.auth == AuthMode::None {
+        return Err(err(LuxError::InvalidRequest {
+            message: "authentication is disabled; no token is needed".to_owned(),
+        }));
+    }
+    if let Some(reason) = local_refusal(&ctx, peer, &headers) {
+        tracing::info!(peer = %peer, reason, "local session refused");
+        return Err(err(LuxError::Forbidden {
+            permission: "pair.local".to_owned(),
+        }));
+    }
+    let req: crate::proto::PairLocalRequest = parse(body).map_err(err)?;
+    let name = format!("local: {}", device_name(&req.device_name, "browser"));
+    let role = crate::auth::Role::Admin;
+    let token = ctx
+        .auth
+        .issue(&crate::auth::IssueRequest {
+            name: name.clone(),
+            role: role.name().into(),
+            lifetime: crate::auth::TokenLifetime::Session,
+        })
+        .map_err(|e| err(LuxError::internal(e.to_string())))?;
+    tracing::info!(device = %name, "local browser session started");
+    Ok(token_reply(&crate::proto::PairResult {
+        token,
+        role: role.name().to_owned(),
+        session: true,
+    }))
 }
 
 async fn health(State(ctx): State<Arc<Ctx>>) -> Response {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { demoDocument } from '../../tests/mock-engine/demoProject';
 import { createHarness, flush } from '../../tests/mock-engine/harness';
 
 import { createFrameScheduler, manualRaf } from './frameScheduler';
@@ -13,9 +14,18 @@ afterEach(() => {
   for (const d of disposeAll.splice(0)) d();
 });
 
+/**
+ * The demo project plus a top-level `/tracks` map and `/stage/props` the raw
+ * patch tests write to (the client applies patches strictly, RFC 6902).
+ */
+function baseDoc(): Record<string, unknown> {
+  const doc = demoDocument();
+  return { ...doc, tracks: {}, stage: { ...(doc['stage'] as Record<string, unknown>), props: {} } };
+}
+
 function setup(engineOpts: Parameters<typeof createHarness>[0] = {}) {
   const store = createStudioStore();
-  const h = createHarness(engineOpts, {}, () => store.getState().doc.rev);
+  const h = createHarness({ doc: baseDoc(), ...engineOpts }, {}, () => store.getState().doc.rev);
   const raf = manualRaf();
   const scheduler = createFrameScheduler(raf);
   const sync: EngineSync = connectEngineSync({ client: h.client, store, scheduler, now: h.timers.now });
@@ -133,16 +143,16 @@ describe('engine sync (EngineClient + MockEngine + store)', () => {
     const { h, sync, tick } = setup();
     h.client.connect();
     await h.timers.advance(0);
-    h.engine.notifyAll('ctl.slots', { epoch: 1, slots: [{ slot: 0, path: '/stage/props/x' }] });
+    h.engine.notifyAll('ctl.slots', { epoch: 1, slots: [{ slot: 0, path: '/tracks/t1/mixer/opacity', len: 1 }] });
     await flush();
     expect(h.engine.allReceived('stream.open')).toHaveLength(0);
     let notified = 0;
-    const unsub = sync.bus.subscribePath('/stage/props/x', () => notified++);
+    const unsub = sync.bus.subscribePath('/tracks/t1/mixer/opacity', () => notified++);
     await flush();
     expect(h.engine.allReceived('stream.open')).toHaveLength(1);
     h.engine.emitValues([{ slot: 0, value: 0.75 }]);
     await tick();
-    expect(sync.bus.readPath('/stage/props/x')).toBe(0.75);
+    expect(sync.bus.readPath('/tracks/t1/mixer/opacity')).toBe(0.75);
     expect(notified).toBe(1);
     unsub();
   });
@@ -151,20 +161,54 @@ describe('engine sync (EngineClient + MockEngine + store)', () => {
     const { h, sync, tick, raf } = setup();
     h.client.connect();
     await h.timers.advance(0);
-    sync.gestures.begin('ptr', ['/stage/props/x'], [0]);
+    sync.gestures.begin('ptr', ['/tracks/t1/mixer/opacity'], [0.8]);
     for (let f = 1; f <= 3; f++) {
-      for (let i = 0; i < 4; i++) sync.gestures.update('ptr', [f * 10 + i]);
+      for (let i = 0; i < 4; i++) sync.gestures.update('ptr', [(f * 10 + i) / 100]);
       raf.step();
     }
     sync.gestures.end('ptr', true);
     await tick();
     const liveSets = h.engine.allReceived('live.set');
     expect(liveSets).toHaveLength(3);
-    expect(liveSets.map((m) => (m.params as { items: { value: number }[] }).items[0]?.value)).toEqual([13, 23, 33]);
+    expect(liveSets.map((m) => (m.params as { items: { value: number }[] }).items[0]?.value)).toEqual([
+      0.13, 0.23, 0.33,
+    ]);
     expect(h.engine.allReceived('gesture.end')[0]?.params).toMatchObject({
       commit: true,
-      final: { '/stage/props/x': 33 },
+      final: { '/tracks/t1/mixer/opacity': 0.33 },
     });
-    expect(h.engine.getAt('/stage/props/x')).toBe(33);
+    // The live parameter commits to its document path, as one undo entry.
+    expect(h.engine.getAt('/mixer/tracks/t1/mixer/opacity')).toBe(0.33);
+    expect(h.engine.undoLabels()).toEqual(['Set opacity']);
+  });
+
+  it('follows a project open: doc.reset → fresh snapshot at rev 0, history cleared, edits continue', async () => {
+    const other = demoDocument('Club Night');
+    const { h, store, sync, tick, doc } = setup({
+      projects: { '/shows/Club Night': { name: 'Club Night', doc: other } },
+    });
+    h.client.connect();
+    await h.timers.advance(0);
+    await sync.submit({ commands: [set('/mixer/tracks/t1/mixer/mute', true)], label: 'Mute Wash' });
+    await tick();
+    expect(doc().rev).toBe(1);
+    expect(store.getState().history.canUndo).toBe(true);
+
+    await h.client.request('project.open', { path: '/shows/Club Night', opts: {} });
+    await tick();
+    await tick();
+    // Revs restart at 0 with the new document; the client re-snapshotted instead of seeing a gap.
+    expect(h.engine.allReceived('doc.snapshot')).toHaveLength(2);
+    expect(doc().rev).toBe(0);
+    expect((doc().mirror['project'] as { name: string }).name).toBe('Club Night');
+    expect(store.getState().history.canUndo).toBe(false);
+    expect(store.getState().status.engine?.project).toBe('/shows/Club Night');
+
+    expect((await sync.submit({ commands: [set('/mixer/tracks/t2/mixer/mute', true)], label: 'Mute Beams' })).rev).toBe(
+      1,
+    );
+    await tick();
+    expect(doc().rev).toBe(1);
+    expect((doc().mirror['mixer'] as { tracks: { t2: { mixer: { mute: boolean } } } }).tracks.t2.mixer.mute).toBe(true);
   });
 });

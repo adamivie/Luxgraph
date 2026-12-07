@@ -1,225 +1,183 @@
 /**
  * Wire types of the control protocol (01 §10, §21) used by the Studio.
  *
- * These mirror `lux-api::proto` (serde names) by hand until the generated
- * `src/gen/proto.ts` (01 §10.2, specta) lands; then this file re-exports the
- * generated types and keeps only the runtime guards. Every message received
- * from the engine is `unknown` until a guard below has narrowed it.
+ * The types are the ones generated from the Rust source of truth
+ * (`lux-api::proto`, specta → `src/gen/proto.ts`, 01 §10.2): this module
+ * re-exports them, adds the handful of scalar aliases the client uses, and
+ * provides the runtime guards. Every message received from the engine is
+ * `unknown` until a guard below has narrowed it; the guards check every
+ * required field of the generated type (and the type of every optional field
+ * that is present), so a narrowed value really has the generated shape.
+ *
+ * Nothing here is hand-written protocol: when `lux-api` changes, regenerate
+ * `src/gen/proto.ts` and `tsc` points at every place that must follow.
  */
 
-/** Protocol version this client speaks (`luxgraph.v1`, minor negotiated in `hello`). */
-export const PROTOCOL = { major: 1, minor: 0 } as const;
+import {
+  type ApplyResult,
+  type ClientErrorMsg,
+  type ClientKind,
+  type CtlSlotsMsg,
+  type DiagMsg,
+  type Diagnostic,
+  type DocGetResult,
+  type DocPatch,
+  type DocResetMsg,
+  type DocSnapshotResult,
+  type EngineStatus,
+  type GestureBeginResult,
+  type GestureEndResult,
+  type GesturePreemptedMsg,
+  type Health,
+  type HelloResult,
+  type HistoryChangedMsg,
+  type HistoryItem,
+  type LiveStateMsg,
+  type Origin,
+  type PatchOp,
+  type PatchOrigin,
+  type PingResult,
+  type ProtocolVersion,
+  type SafeModeReason,
+  type SaveReport,
+  type Severity,
+  type SlotInfo,
+  type StageLayout,
+  type StreamOpenResult,
+  type SubRef,
+  type TransportSnap,
+  type TxnRef,
+  type UndoResult,
+} from '@/gen/proto';
 
+export type {
+  ApplyResult,
+  ClientErrorMsg,
+  ClientInfo,
+  ClientKind,
+  Command,
+  CommandEnvelope,
+  CtlSlotsMsg,
+  DiagMsg,
+  Diagnostic,
+  DocGetParams,
+  DocGetResult,
+  DocPatch,
+  DocResetMsg,
+  DocSnapshotParams,
+  DocSnapshotResult,
+  Duration,
+  EngineStatus,
+  GestureBegin,
+  GestureBeginResult,
+  GestureEnd,
+  GestureEndResult,
+  GesturePreemptedMsg,
+  GroupRef,
+  Health,
+  HealthStatus,
+  HelloAuth,
+  HelloParams,
+  HelloResult,
+  HistoryChangedMsg,
+  HistoryItem,
+  HistoryJumpParams,
+  HistoryListParams,
+  Limits,
+  LiveReleaseParams,
+  LiveSetItem,
+  LiveSetParams,
+  LiveStateMsg,
+  LuxError,
+  OnOffParams,
+  OpenOpts,
+  Origin,
+  PatchOp,
+  PatchOrigin,
+  PingParams,
+  PingResult,
+  PixelEncoding,
+  PixelFormat,
+  PixelsStreamParams,
+  PixelTap,
+  ProjectNewParams,
+  ProjectOpenParams,
+  ProjectRecoverParams,
+  ProjectSaveAsParams,
+  ProjectSaveParams,
+  ProtocolVersion,
+  RecoveryChoice,
+  ResumeOutcome,
+  ResumeRequest,
+  RpcErrorObject,
+  SafeModeReason,
+  SaveFormat,
+  SaveOpts,
+  SaveReport,
+  ServerInfo,
+  SessionMode,
+  SessionSetParams,
+  SetProperty,
+  Severity,
+  SlotInfo,
+  StageLayout,
+  StreamCloseParams,
+  StreamKind,
+  StreamOpenParams,
+  StreamOpenResult,
+  StreamUpdateParams,
+  SubAddParams,
+  SubFilter,
+  SubRef,
+  Topic,
+  TransportSnap,
+  TxnRef,
+  UndoParams,
+  UndoPolicy,
+  UndoResult,
+  UndoScope,
+  ValuesStreamParams,
+} from '@/gen/proto';
+
+/** Protocol version this client speaks (`luxgraph.v1`, minor negotiated in `hello`). */
+export const PROTOCOL: ProtocolVersion = { major: 1, minor: 0 };
+
+/** `DocRev` (u64 on the wire, below 2⁵³ in practice: 01 §10.2, M1a-interfaces §7). */
 export type DocRev = number;
+/** `ClientId` (u32). */
 export type ClientId = number;
 /** RFC 6901 JSON Pointer into the canonical document (01 §5.2). */
 export type DocPath = string;
 /** A live-parameter path (01 §5.2). */
 export type ParamPath = string;
-
-/** 01 §6.5 `ClientKind` serde names, as `lux-api::wire::ClientKind` serializes them (CoPilot is `copilot`). */
-export type ClientKind = 'studio' | 'studio-web' | 'studio-show' | 'remote' | 'agent' | 'copilot' | 'osc' | 'script';
-
 /**
- * Client-chosen gesture id (`lux-api` `GestureBegin.gesture: u64`). Kept below
- * 2⁵³ so it survives JSON number round-trips exactly.
+ * Client-chosen gesture id (`GestureBegin.gesture: u64`). Kept below 2⁵³ so it
+ * survives JSON number round-trips exactly.
  */
 export type GestureId = number;
 /** Transaction id returned by `txn.begin` (`u64`). */
 export type TxnId = number;
 
-export interface ProtocolVersion {
-  readonly major: number;
-  readonly minor: number;
-}
-
-export interface ClientInfo {
-  readonly name: string;
-  readonly version: string;
-  readonly kind: ClientKind;
-  /** Install instance ULID. */
-  readonly instance?: string;
-}
-
-export type HelloAuth = { readonly token: string } | { readonly pairing_code: string };
-
-export interface ResumeRequest {
-  readonly session: string;
-  readonly last_seq: number;
-  readonly doc_rev: DocRev;
-}
-
-export interface HelloParams {
-  readonly protocol: ProtocolVersion;
-  readonly client: ClientInfo;
-  readonly auth?: HelloAuth;
-  readonly resume?: ResumeRequest;
-  readonly features: readonly string[];
-}
-
-export interface HelloLimits {
-  readonly max_text?: number;
-  readonly max_subs?: number;
-  readonly rate?: { readonly cmd_per_s?: number; readonly live_per_s?: number };
-}
-
-export interface HelloResult {
-  readonly session: string;
-  readonly client_id: ClientId;
-  readonly server?: {
-    readonly name?: string;
-    readonly version?: string;
-    readonly build?: string;
-    readonly os?: string;
-  };
-  readonly protocol: ProtocolVersion;
-  readonly role: string;
-  readonly permissions: readonly string[];
-  readonly features: readonly string[];
-  readonly doc_rev: DocRev;
-  readonly show_epoch: number;
-  readonly resume?: 'ok' | 'resync_required';
-  readonly limits?: HelloLimits;
-}
-
 /** Features this client asks for (01 §10.2). */
-export const CLIENT_FEATURES = ['patches.v1', 'binary.v1', 'presence'] as const;
+export const CLIENT_FEATURES: readonly string[] = ['patches.v1', 'binary.v1', 'presence'];
 
-/** RFC 6902 operation (01 §10.5). */
-export type PatchOp =
-  | { readonly op: 'add'; readonly path: DocPath; readonly value: unknown }
-  | { readonly op: 'replace'; readonly path: DocPath; readonly value: unknown }
-  | { readonly op: 'remove'; readonly path: DocPath }
-  | { readonly op: 'move'; readonly from: DocPath; readonly path: DocPath }
-  | { readonly op: 'copy'; readonly from: DocPath; readonly path: DocPath }
-  | { readonly op: 'test'; readonly path: DocPath; readonly value: unknown };
+/** Every `ClientKind` serde name (`lux-api::wire::ClientKind`). */
+export const CLIENT_KINDS = [
+  'studio',
+  'studio-web',
+  'studio-show',
+  'remote',
+  'agent',
+  'copilot',
+  'osc',
+  'script',
+] as const satisfies readonly ClientKind[];
 
-/** 07 R1 `PatchOrigin`. */
-export interface PatchOrigin {
-  readonly client: ClientId;
-  readonly kind: ClientKind;
-  readonly label?: string | null;
-  /** The originating envelope's seq; sent to the originating client. */
-  readonly seq?: number | null;
-}
-
-/** `doc.patch` notification params (01 §10.4–§10.5). */
-export interface DocPatchMsg {
-  readonly rev: DocRev;
-  readonly base_rev: DocRev;
-  readonly origin: PatchOrigin;
-  readonly ops: readonly PatchOp[];
-  readonly filtered?: boolean;
-}
-
-export interface DocResetMsg {
-  readonly rev: DocRev;
-  readonly reason: string;
-}
-
-export interface DocSnapshotResult {
-  readonly rev: DocRev;
-  readonly doc: unknown;
-}
-
-/**
- * 01 §6.1 `Command`. `lux-api::wire::Command` (the schema source of truth, 01
- * §10.2) serializes it `tag = "kind", content = "args", rename_all = "snake_case"`,
- * so the generic property write is `{"kind":"set","args":{path,value}}`.
- */
-export type Command =
-  | {
-      readonly kind: 'set';
-      readonly args: { readonly path: DocPath; readonly value: unknown; readonly expect?: unknown };
-    }
-  | { readonly kind: string; readonly args?: unknown };
-
-/** `lux-api::wire::GroupRef` (snake_case externally tagged): `{"gesture": 7}` / `{"txn": 3}`. */
-export type GroupRef = { readonly gesture: GestureId } | { readonly txn: TxnId };
-
-/** `cmd.apply` params: `CommandEnvelope` minus `client` (01 §6.3). */
-export interface CommandEnvelope {
-  readonly seq: number;
-  readonly commands: readonly Command[];
-  readonly label?: string;
-  readonly undo?: 'record' | 'skip';
-  readonly group?: GroupRef;
-  readonly base_rev?: DocRev;
-  readonly dry_run?: boolean;
-}
-
-export interface ApplyResult {
-  readonly rev: DocRev;
-  readonly created: readonly string[];
-  readonly undo_entry?: number | null;
-  readonly diagnostics: readonly unknown[];
-}
-
-export interface SysPingResult {
-  readonly t: number;
-  /** Engine `MonoNs` when the ping was handled (u64, may exceed 2⁵³ only after ~104 days). */
-  readonly server_ns: number;
-}
-
-/** `live.state` transport snapshot (06 §7.2 + 07 R5 `at_ns`, f64 `beat`). */
-export interface TransportSnap {
-  readonly playing: boolean;
-  readonly beat: number;
-  readonly bpm: number;
-  readonly at_ns: number;
-  readonly time_sig?: { readonly num: number; readonly den: number };
-}
-
-export interface CtlSlotsMsg {
-  readonly epoch: number;
-  readonly slots: readonly { readonly slot: number; readonly path: ParamPath }[];
-}
-
-export interface GesturePreemptedMsg {
-  readonly gesture: GestureId;
-  readonly path: ParamPath;
-  readonly by: ClientId;
-}
-
-export interface HistoryChangedMsg {
-  readonly can_undo: boolean;
-  readonly can_redo: boolean;
-  readonly top_label?: string | null;
-  readonly top_origin?: unknown;
-}
-
-export interface DiagMsg {
-  readonly epoch: number;
-  readonly rev: DocRev;
-  readonly diagnostics: readonly Diagnostic[];
-}
-
-export interface Diagnostic {
-  readonly severity: 'Error' | 'Warning' | 'Info';
-  readonly code: string;
-  readonly message: string;
-  readonly target?: DocPath | null;
-  readonly related?: readonly DocPath[];
-  readonly epoch?: number;
-}
-
-/** `engine.status` (01 §10.4, `lux-api::proto::EngineStatus`). */
-export interface EngineStatus {
-  readonly version: string;
-  readonly project?: string;
-  readonly doc_rev: DocRev;
-  readonly epoch: number;
-  readonly dirty: boolean;
-  readonly armed: boolean;
-  readonly blackout: boolean;
-  readonly safe_mode?: unknown;
-  readonly render_stalled: boolean;
-  readonly compiling: boolean;
-  readonly render_hz: number;
-}
+/** Every `Severity` name. */
+export const SEVERITIES = ['Info', 'Warning', 'Error'] as const satisfies readonly Severity[];
 
 // ---------------------------------------------------------------------------
-// Runtime guards (engine input is untrusted until narrowed).
+// Primitive guards.
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -229,31 +187,100 @@ function isNum(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
+/** f64 fields are `number | null` in the generated types (serde writes NaN/∞ as `null`). */
+function isNumOrNull(v: unknown): v is number | null {
+  return v === null || isNum(v);
+}
+
+/** An integer id (u32/u64 below 2⁵³). */
+function isUint(v: unknown): v is number {
+  return isNum(v) && Number.isInteger(v) && v >= 0;
+}
+
 function isStr(v: unknown): v is string {
   return typeof v === 'string';
+}
+
+function isBool(v: unknown): v is boolean {
+  return typeof v === 'boolean';
 }
 
 function isStrArray(v: unknown): v is string[] {
   return Array.isArray(v) && v.every(isStr);
 }
 
+function isUintArray(v: unknown): v is number[] {
+  return Array.isArray(v) && v.every(isUint);
+}
+
+/** Optional field: absent, or present with the right type. */
+function opt(o: Record<string, unknown>, key: string, guard: (v: unknown) => boolean): boolean {
+  return !(key in o) || o[key] === undefined || guard(o[key]);
+}
+
+/** Optional-and-nullable field (`x?: T | null`). */
+function optNull(o: Record<string, unknown>, key: string, guard: (v: unknown) => boolean): boolean {
+  return opt(o, key, (v) => v === null || guard(v));
+}
+
+export function isClientKind(v: unknown): v is ClientKind {
+  return isStr(v) && (CLIENT_KINDS as readonly string[]).includes(v);
+}
+
+export function isSeverity(v: unknown): v is Severity {
+  return isStr(v) && (SEVERITIES as readonly string[]).includes(v);
+}
+
+// ---------------------------------------------------------------------------
+// Session.
+
+export function isProtocolVersion(v: unknown): v is ProtocolVersion {
+  return isRecord(v) && isUint(v['major']) && isUint(v['minor']);
+}
+
 export function isHelloResult(v: unknown): v is HelloResult {
   if (!isRecord(v)) return false;
-  const p = v['protocol'];
+  const server = v['server'];
+  const limits = v['limits'];
   return (
     isStr(v['session']) &&
-    isNum(v['client_id']) &&
-    isRecord(p) &&
-    isNum(p['major']) &&
-    isNum(p['minor']) &&
+    isUint(v['client_id']) &&
+    isRecord(server) &&
+    isStr(server['name']) &&
+    isStr(server['version']) &&
+    isStr(server['os']) &&
+    optNull(server, 'build', isStr) &&
+    isProtocolVersion(v['protocol']) &&
     isStr(v['role']) &&
     isStrArray(v['permissions']) &&
     isStrArray(v['features']) &&
-    isNum(v['doc_rev']) &&
-    isNum(v['show_epoch']) &&
-    (v['resume'] === undefined || v['resume'] === null || v['resume'] === 'ok' || v['resume'] === 'resync_required')
+    isUint(v['doc_rev']) &&
+    isUint(v['show_epoch']) &&
+    optNull(v, 'resume', (r) => r === 'ok' || r === 'resync_required') &&
+    isRecord(limits) &&
+    isUint(limits['max_text']) &&
+    isUint(limits['max_subs']) &&
+    isUint(limits['max_streams']) &&
+    isRecord(limits['rate']) &&
+    isUint(limits['rate']['cmd_per_s']) &&
+    isUint(limits['rate']['live_per_s'])
   );
 }
+
+export function isPingResult(v: unknown): v is PingResult {
+  return isRecord(v) && isNumOrNull(v['t']) && isUint(v['server_ns']);
+}
+
+export function isSubRef(v: unknown): v is SubRef {
+  return isRecord(v) && isUint(v['sub']);
+}
+
+export function isStreamOpenResult(v: unknown): v is StreamOpenResult {
+  return isRecord(v) && isUint(v['stream_id']);
+}
+
+// ---------------------------------------------------------------------------
+// Document.
 
 export function isPatchOp(v: unknown): v is PatchOp {
   if (!isRecord(v) || !isStr(v['path'])) return false;
@@ -272,72 +299,257 @@ export function isPatchOp(v: unknown): v is PatchOp {
   }
 }
 
-export function isDocPatchMsg(v: unknown): v is DocPatchMsg {
-  if (!isRecord(v)) return false;
-  const o = v['origin'];
+export function isPatchOrigin(v: unknown): v is PatchOrigin {
   return (
-    isNum(v['rev']) &&
-    isNum(v['base_rev']) &&
-    isRecord(o) &&
-    isNum(o['client']) &&
+    isRecord(v) &&
+    isUint(v['client']) &&
+    isClientKind(v['kind']) &&
+    optNull(v, 'label', isStr) &&
+    optNull(v, 'seq', isUint)
+  );
+}
+
+export function isDocPatch(v: unknown): v is DocPatch {
+  return (
+    isRecord(v) &&
+    isUint(v['rev']) &&
+    isUint(v['base_rev']) &&
+    isPatchOrigin(v['origin']) &&
     Array.isArray(v['ops']) &&
     v['ops'].every(isPatchOp) &&
-    (v['filtered'] === undefined || typeof v['filtered'] === 'boolean')
+    opt(v, 'filtered', isBool)
   );
 }
 
 export function isDocResetMsg(v: unknown): v is DocResetMsg {
-  return isRecord(v) && isNum(v['rev']) && isStr(v['reason']);
+  return isRecord(v) && isUint(v['rev']) && isStr(v['reason']);
 }
 
 export function isDocSnapshotResult(v: unknown): v is DocSnapshotResult {
-  return isRecord(v) && isNum(v['rev']) && 'doc' in v;
+  return isRecord(v) && isUint(v['rev']) && 'doc' in v;
+}
+
+export function isDocGetResult(v: unknown): v is DocGetResult {
+  return isRecord(v) && isUint(v['rev']) && 'value' in v;
+}
+
+export function isDiagnostic(v: unknown): v is Diagnostic {
+  return (
+    isRecord(v) &&
+    isSeverity(v['severity']) &&
+    isStr(v['code']) &&
+    isStr(v['message']) &&
+    optNull(v, 'target', isStr) &&
+    opt(v, 'related', isStrArray) &&
+    opt(v, 'epoch', isUint)
+  );
 }
 
 export function isApplyResult(v: unknown): v is ApplyResult {
-  return isRecord(v) && isNum(v['rev']);
+  return (
+    isRecord(v) &&
+    isUint(v['rev']) &&
+    opt(v, 'created', isStrArray) &&
+    optNull(v, 'undo_entry', isUint) &&
+    opt(v, 'diagnostics', (d) => Array.isArray(d) && d.every(isDiagnostic))
+  );
 }
 
-export function isSysPingResult(v: unknown): v is SysPingResult {
-  return isRecord(v) && isNum(v['t']) && isNum(v['server_ns']);
+export function isUndoResult(v: unknown): v is UndoResult {
+  return isRecord(v) && isUint(v['rev']) && optNull(v, 'entry', isUint);
+}
+
+export function isTxnRef(v: unknown): v is TxnRef {
+  return isRecord(v) && isUint(v['txn']);
+}
+
+export function isOrigin(v: unknown): v is Origin {
+  return (
+    isRecord(v) &&
+    isUint(v['client']) &&
+    isClientKind(v['kind']) &&
+    optNull(v, 'user', isStr) &&
+    optNull(v, 'session', isStr)
+  );
+}
+
+export function isHistoryItem(v: unknown): v is HistoryItem {
+  return (
+    isRecord(v) &&
+    isUint(v['id']) &&
+    isStr(v['label']) &&
+    isOrigin(v['origin']) &&
+    isUint(v['at_ms']) &&
+    isBool(v['redo'])
+  );
+}
+
+/** `history.list` result (`Vec<HistoryItem>`). */
+export function isHistoryList(v: unknown): v is HistoryItem[] {
+  return Array.isArray(v) && v.every(isHistoryItem);
+}
+
+export function isHistoryChangedMsg(v: unknown): v is HistoryChangedMsg {
+  return (
+    isRecord(v) &&
+    isBool(v['can_undo']) &&
+    isBool(v['can_redo']) &&
+    optNull(v, 'top_label', isStr) &&
+    optNull(v, 'top_origin', isOrigin)
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Live / show.
+
+export function isSlotInfo(v: unknown): v is SlotInfo {
+  return isRecord(v) && isUint(v['slot']) && isStr(v['path']) && isUint(v['len']);
 }
 
 export function isCtlSlotsMsg(v: unknown): v is CtlSlotsMsg {
+  return isRecord(v) && isUint(v['epoch']) && Array.isArray(v['slots']) && v['slots'].every(isSlotInfo);
+}
+
+export function isTransportSnap(v: unknown): v is TransportSnap {
+  return isRecord(v) && isBool(v['playing']) && isNumOrNull(v['bpm']) && isNumOrNull(v['beat']) && isUint(v['at_ns']);
+}
+
+export function isLiveStateMsg(v: unknown): v is LiveStateMsg {
+  return isRecord(v) && isUint(v['epoch']) && isTransportSnap(v['transport']) && isUintArray(v['live_slots']);
+}
+
+export function isStageLayout(v: unknown): v is StageLayout {
   return (
     isRecord(v) &&
-    isNum(v['epoch']) &&
-    Array.isArray(v['slots']) &&
-    v['slots'].every((s) => isRecord(s) && isNum(s['slot']) && isStr(s['path']))
+    isUint(v['epoch']) &&
+    isUint(v['topo_version']) &&
+    isUint(v['geom_version']) &&
+    isUint(v['len']) &&
+    isUint(v['emitter_count'])
   );
 }
 
 export function isGesturePreemptedMsg(v: unknown): v is GesturePreemptedMsg {
-  return isRecord(v) && isNum(v['gesture']) && isStr(v['path']) && isNum(v['by']);
+  return isRecord(v) && isUint(v['gesture']) && isStr(v['path']) && isUint(v['by']);
 }
 
-export function isHistoryChangedMsg(v: unknown): v is HistoryChangedMsg {
-  return isRecord(v) && typeof v['can_undo'] === 'boolean' && typeof v['can_redo'] === 'boolean';
+export function isGestureBeginResult(v: unknown): v is GestureBeginResult {
+  return isRecord(v) && Array.isArray(v['owned']) && v['owned'].every(isBool) && isUintArray(v['preempted']);
+}
+
+export function isGestureEndResult(v: unknown): v is GestureEndResult {
+  return isRecord(v) && optNull(v, 'undo_entry', isUint);
 }
 
 export function isDiagMsg(v: unknown): v is DiagMsg {
   return (
     isRecord(v) &&
-    isNum(v['epoch']) &&
+    isUint(v['epoch']) &&
+    isUint(v['rev']) &&
     Array.isArray(v['diagnostics']) &&
-    v['diagnostics'].every((d) => isRecord(d) && isStr(d['code']) && isStr(d['message']) && isStr(d['severity']))
+    v['diagnostics'].every(isDiagnostic)
   );
 }
 
+function isSafeModeReason(v: unknown): v is SafeModeReason {
+  if (!isRecord(v)) return false;
+  switch (v['kind']) {
+    case 'crash_loop':
+      return optNull(v, 'signature', isStr);
+    case 'requested':
+    case 'render_unstable':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** `engine.status` / `sys.status` (01 §10.4, `lux-api::proto::EngineStatus`). */
 export function isEngineStatus(v: unknown): v is EngineStatus {
   return (
     isRecord(v) &&
-    isNum(v['doc_rev']) &&
-    isNum(v['epoch']) &&
-    typeof v['armed'] === 'boolean' &&
-    typeof v['blackout'] === 'boolean'
+    isStr(v['version']) &&
+    optNull(v, 'project', isStr) &&
+    isUint(v['doc_rev']) &&
+    isUint(v['epoch']) &&
+    isBool(v['dirty']) &&
+    isBool(v['armed']) &&
+    isBool(v['blackout']) &&
+    optNull(v, 'safe_mode', isSafeModeReason) &&
+    isBool(v['render_stalled']) &&
+    isBool(v['compiling']) &&
+    isNumOrNull(v['render_hz'])
   );
 }
 
-export function isTransportSnap(v: unknown): v is TransportSnap {
-  return isRecord(v) && typeof v['playing'] === 'boolean' && isNum(v['beat']) && isNum(v['bpm']) && isNum(v['at_ns']);
+export function isClientErrorMsg(v: unknown): v is ClientErrorMsg {
+  return isRecord(v) && isStr(v['method']) && optNull(v, 'path', isStr) && 'error' in v;
+}
+
+export function isHealth(v: unknown): v is Health {
+  return (
+    isRecord(v) &&
+    (v['status'] === 'ok' || v['status'] === 'degraded' || v['status'] === 'safe_mode') &&
+    isUint(v['uptime_s'])
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Project.
+
+function isDuration(v: unknown): boolean {
+  return isRecord(v) && isUint(v['secs']) && isUint(v['nanos']);
+}
+
+/** `project.save` / `project.save_as` result and the `project.saved` payload. */
+export function isSaveReport(v: unknown): v is SaveReport {
+  return (
+    isRecord(v) &&
+    isStr(v['save_id']) &&
+    isUint(v['rev']) &&
+    isUint(v['files_written']) &&
+    isUint(v['files_deleted']) &&
+    isUint(v['bytes']) &&
+    isDuration(v['duration'])
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Engine replies that `lux-api` builds as ad-hoc JSON (`ControlResponse::Json`)
+// and that therefore have no generated type yet. Mirrors of
+// `lux-engine::backend` (`adopt`, `RecoveryLoaded`); reported to the engine
+// owners so they move into `lux-api::proto` (then these become re-exports).
+
+/** `project.open` / `project.new` result (`lux-engine::backend::adopt`). */
+export interface ProjectOpened {
+  /** The project path as the user named it. */
+  readonly path: string;
+  readonly name: string;
+  readonly read_only: boolean;
+  /** An unclean autosave exists: offer `project.recover`. */
+  readonly recovery_available: boolean;
+  readonly diagnostics: readonly Diagnostic[];
+}
+
+export function isProjectOpened(v: unknown): v is ProjectOpened {
+  return (
+    isRecord(v) &&
+    isStr(v['path']) &&
+    isStr(v['name']) &&
+    isBool(v['read_only']) &&
+    isBool(v['recovery_available']) &&
+    Array.isArray(v['diagnostics']) &&
+    v['diagnostics'].every(isDiagnostic)
+  );
+}
+
+/** `project.recover {choice: "recover"}` result (journal replay report). */
+export interface ProjectRecovered {
+  /** Journal lines applied. */
+  readonly applied: number;
+  readonly diagnostics: readonly Diagnostic[];
+}
+
+export function isProjectRecovered(v: unknown): v is ProjectRecovered {
+  return isRecord(v) && isUint(v['applied']) && Array.isArray(v['diagnostics']) && v['diagnostics'].every(isDiagnostic);
 }

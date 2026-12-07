@@ -108,6 +108,8 @@ pub enum ProjectRequest {
         /// Choice.
         choice: lux_persist::recovery::RecoveryChoice,
     },
+    /// Recently used projects (`project.list_recent`).
+    ListRecent,
 }
 
 /// `stream.open` params (01 §10.8).
@@ -349,6 +351,8 @@ pub enum Outbound {
     Status(Arc<EngineStatus>),
     /// `project.saved`.
     Saved(SaveReport),
+    /// `devices`: output device health (04 §12.2), full list.
+    Devices(Arc<crate::proto::DevicesMsg>),
     /// Asynchronous error for a fire-and-forget request (`client.error`, ≤ 1/s per path).
     ClientError {
         /// Target client.

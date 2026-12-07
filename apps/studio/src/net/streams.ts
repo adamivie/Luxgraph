@@ -10,7 +10,7 @@ import { type StreamKindName } from '@/preview';
 
 import { stableStringify } from './emitter';
 import { type StreamFrameMsg } from './messages';
-import { isRecord } from './protocol';
+import { isStreamOpenResult } from './protocol';
 import { type TimerHandle, type Timers } from './rpc';
 import { type RpcCall } from './subscriptions';
 
@@ -169,8 +169,8 @@ export class StreamManager {
     const gen = e.openGen;
     try {
       const res = await this.call('stream.open', { kind: e.spec.kind, rate_hz: e.spec.rate_hz, params: e.spec.params });
-      const id = isRecord(res) ? res['stream_id'] : undefined;
-      if (typeof id !== 'number') throw new TypeError('stream.open: result has no numeric stream_id');
+      if (!isStreamOpenResult(res)) throw new TypeError('stream.open: result has no numeric stream_id');
+      const id = res.stream_id;
       if (gen !== e.openGen || this.entries.get(e.key) !== e) {
         // Session lost or entry dropped while opening: this id is stale or unwanted.
         if (this.connected && this.entries.get(e.key) !== e) {

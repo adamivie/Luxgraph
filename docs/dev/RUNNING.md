@@ -1,8 +1,54 @@
-# Running LuxGraph (M0 + M1a)
+# Running LuxGraph (M0 + M1)
 
-This page covers how to build the workspace, run the `examples/first-light` demo, watch it with
-the `lux-recv` virtual receiver, and what every `lux-engine` flag does. For the crate map and
+This page covers how to run the app (engine + Studio in the browser), build the workspace, run
+the `examples/first-light` demo, watch it with the `lux-recv` virtual receiver, and what every
+`lux-engine` flag does. For the crate map and
 cross-crate contracts, see [`M0-interfaces.md`](M0-interfaces.md).
+
+## 0. Run the app
+
+```sh
+pnpm -C apps/studio install && pnpm -C apps/studio build   # once (and after Studio changes)
+cargo run --release -p lux-engine -- studio --open
+```
+
+`lux-engine studio` starts the serving engine and serves the Studio web build on the same
+port, prints the URL (`http://127.0.0.1:7700/`) and, with `--open`, opens it in the default
+browser. The page connects by itself: no token to copy (see §8). Faders, undo/redo
+(Ctrl+Z / Ctrl+Shift+Z) and **Save** work against the real project.
+
+* Without `--project`, the default project `<data_dir>/projects/first-light` is used. The first
+  launch creates it from the First Light example compiled into the binary; later launches
+  reopen it with your saved edits. `<data_dir>` is `$LUXGRAPH_DATA_DIR`, else
+  `$XDG_DATA_HOME/luxgraph` (`~/.local/share/luxgraph`) on Linux,
+  `~/Library/Application Support/LuxGraph` on macOS, `%APPDATA%\LuxGraph` on Windows.
+* `--project DIR` opens `DIR`, or creates a new empty project there if it does not exist.
+* Output stays disarmed until you arm it in the Studio (or pass `--arm`).
+* For a single self-contained binary, build with the Studio embedded:
+  `pnpm -C apps/studio build && cargo build --release -p lux-engine --features embed-studio`
+  (the build fails with a clear message if `apps/studio/dist` has not been built;
+  `LUX_STUDIO_DIST=DIR` embeds another build).
+
+| `studio` flag | Meaning |
+|---|---|
+| `--project DIR` | Project to open or create (default: the default project above) |
+| `--port N` | Loopback port (default 7700; `0` picks a free one) |
+| `--bind ADDR:PORT` | Serve on another address instead, e.g. `0.0.0.0:7700` for tablets on the LAN (they pair with a code, §8) |
+| `--open` | Open the URL in the default browser |
+| `--studio-dir DIR` | Serve this Studio build instead of the discovered one |
+| `--allow-host HOST`, `--allow-origin ORIGIN`, `--no-local-pairing` | Network access, see §8 |
+| `--arm`, `--play`, `--hz`, `--bpm`, `--safe-mode`, `--force-unlock`, `--threads` | As for `run` |
+
+**Which Studio build is served**, first match wins:
+
+1. `--studio-dir DIR` (it must contain `index.html`, else the engine exits with an error);
+2. the build embedded with `--features embed-studio`;
+3. `apps/studio/dist` in a source checkout, found by walking up from the executable
+   (`target/release/lux-engine` → the workspace) and then from the current directory.
+
+`studio` refuses to start without a build and says how to make one. `run --web-ui` uses the
+same discovery but only warns; `run --studio-dir DIR` also serves a build. Every other `run`
+keeps answering `/` with a short "no Studio here" message.
 
 ## 1. Build
 
@@ -144,6 +190,13 @@ Global flag: `--log FILTER` (or `LUX_LOG`), a `tracing` filter such as
 | | `--list-params` | Print every live parameter path with kind, range and document value |
 | | `--export-layout FILE` | Write `layout_json` |
 | | `--strict` | Fail on warnings too |
+| `studio` | see §0 | Engine + Studio web app on one port |
+| `run`, `studio` | `--allow-host HOST` | Also accept this `Host` name (repeatable, §8) |
+| | `--allow-origin ORIGIN` | Also accept browser pages from this origin (repeatable, §8) |
+| | `--studio-dir DIR` | Serve the Studio build in DIR at `/` |
+| | `--no-local-pairing` | Never grant local browser sessions; browsers pair with a code |
+| `run` | `--web-ui` | Serve the discovered Studio build at `/` (§0) |
+| `pair` | `--role R`, `--name N`, `--ttl S` | Print a single-use pairing code for a new device (§8); `--port`, `--url`, `--token` select the engine as for `ctl` |
 
 Live parameter paths (M0) are listed below; `validate --list-params` prints the exact ones.
 
@@ -254,3 +307,65 @@ nodes, edges) recompile in the background and swap in at a frame boundary.
 
 Exit codes of `run`: 0 clean, 3 bind failure, 4 project locked, 5 project cannot be loaded,
 70 the engine kept failing after in-process restarts.
+
+## 8. The Studio over HTTP, pairing and network access (M1)
+
+**Static serving** (07 §2.3). Every path that is not `/ws` or under `/api/` is a Studio file:
+
+* Correct `Content-Type` per extension; unknown extensions are `application/octet-stream`
+  with `X-Content-Type-Options: nosniff`.
+* `index.html` (and the SPA fallback) is `Cache-Control: no-cache` with an `ETag`
+  (conditional requests get `304`). Files under `assets/` (Vite's content-hashed output) are
+  `public, max-age=31536000, immutable`. Other files are `no-cache`.
+* Client routes (`/graph/…`, any path whose last segment has no `.`) get `index.html`; a
+  missing file (`/x.png`) is `404`, and unknown `/api/…` paths never fall back.
+* Every response carries the headers of `vite.config.ts`: `Cross-Origin-Opener-Policy:
+  same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (cross-origin isolation for
+  `SharedArrayBuffer`), plus `Cross-Origin-Resource-Policy: same-origin`,
+  `Referrer-Policy: no-referrer`, and on HTML a `Content-Security-Policy` and
+  `X-Frame-Options: DENY`.
+* Only `GET` and `HEAD` (`405` otherwise). Paths are percent-decoded once, strictly; `..`,
+  hidden files (`.env`), backslashes, drive letters and control characters are refused, and a
+  directory source re-checks that the resolved file is still inside the build directory
+  (symlinks cannot escape).
+
+**Who may connect.** The `Host` check (DNS-rebinding protection) accepts loopback names and IP
+literals, plus every `--allow-host HOST` (repeatable). A browser `Origin` must be the engine's
+own origin (`http://<Host>`, i.e. the page it served), one of the built-in local origins
+(Tauri, `http://localhost:*`, `http://127.0.0.1:*`, `http://[::1]:*`), or an
+`--allow-origin ORIGIN` (`http(s)://host[:port]`, `:*` for any port; repeatable). Both flags
+work with `run` and `studio`. Example for a show network:
+
+```sh
+lux-engine studio --bind 0.0.0.0:7700 --allow-host foh.local
+```
+
+**How a browser gets a token** (01 §15.3). Tokens never appear in a URL, the server log or
+`localStorage`.
+
+1. *Local session.* The page the engine served calls `POST /api/v1/pair/local
+   {"device_name": "…"}`. The engine grants an `admin` session token (valid until the engine
+   stops, never written to disk) only if all of these hold: the TCP peer is loopback, `Host`
+   names loopback, `Origin` is exactly `http://<Host>`, `Sec-Fetch-Site` (when sent) is
+   `same-origin`, and the connecting socket belongs to the same OS user as the engine (Linux:
+   the socket's owner in `/proc/net/tcp{,6}`). Anything else gets `403` and pairs with a code.
+   On platforms where the user check is not available yet (macOS, Windows), `studio` instead
+   prints a launch link carrying a single-use code in the URL **fragment**
+   (`http://127.0.0.1:7700/#pair=123456`, valid 10 minutes); fragments are never sent to a
+   server. `--no-local-pairing` turns local sessions off everywhere.
+2. *Pairing code.* `lux-engine pair [--role operator] [--name "FOH iPad"] [--ttl 120]` asks the
+   running engine (`auth.pairing.start`, admin only) for a 6-digit, single-use code and prints
+   it with the address to open. The device sends `POST /api/v1/pair {"code", "device_name"}`
+   and receives a stored device token (in `<config_dir>/tokens.json`, revocable with
+   `lux-engine token revoke NAME`). At most 16 codes are outstanding; a code is void after
+   5 wrong guesses in total, and 10 failures from one address lock it out for 10 minutes
+   (`429`). A code can also authenticate one WebSocket session directly:
+   `session.hello` with `"auth": {"pairing_code": "123456"}`.
+3. *Owner token.* Scripts and `ctl` keep using the owner token from the runtime file.
+
+**Topics and methods added for the Studio** (M1): the `devices` topic (`DevicesMsg`: each
+output device's state (`Online`, `SendOnly`, `Degraded`, `Offline`, `Stale`, `Disabled`, `Unknown`) with reasons, packets/bytes/frames per
+second, errors, would-block drops and late frames; sent on change and at most once a second
+while counters move, and the latest value to every new subscriber), and
+`project.list_recent` (newest first, from `<config_dir>/recent.json`; the engine records every
+project it opens or saves).

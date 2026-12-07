@@ -29,6 +29,8 @@ export interface EngineControls {
   dropAll(code?: number): void;
   allReceived(method?: string): ReceivedMessage[];
   getAt(pointer: string): unknown;
+  /** Publishes device health (the M1 engine publishes none; the Output table shows it when present). */
+  setDevices(payload: unknown): void;
 }
 
 export interface M1aControls {
@@ -76,6 +78,12 @@ export async function startMockEngineServer(): Promise<MockEngineServer> {
   const mod: unknown = await import(modulePath);
   if (!isM1aModule(mod)) throw new Error('m1aEngine module has no createM1aEngine');
   const m1a = mod.createM1aEngine();
+  m1a.engine.setDevices({
+    devices: [
+      { device: 'c1', state: 'Online', reasons: [], fps: 44, rtt_ms: 2 },
+      { device: 'c2', state: 'Disabled', reasons: [] },
+    ],
+  });
 
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/ws' });
   await new Promise<void>((resolve) => {

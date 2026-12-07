@@ -20,18 +20,20 @@ use lux_persist::{LockOutcome, ProjectLock};
 
 use crate::backend::{Backend, BackendOptions};
 use crate::cli::{
-    CheckArgs, CommonArgs, CtlArgs, DoctorArgs, ProjectAction, ProjectArgs, RenderFramesArgs,
-    RunArgs, StallPolicyArg, TokenAction, TokenArgs, ValidateArgs,
+    CheckArgs, CommonArgs, CtlArgs, DoctorArgs, PairArgs, ProjectAction, ProjectArgs,
+    RenderFramesArgs, RunArgs, StallPolicyArg, StudioArgs, TokenAction, TokenArgs, ValidateArgs,
 };
 use crate::engine::{Engine, EngineOptions, Prepared, log_diagnostics, prepare, write_layout};
 use crate::offline::Offline;
 use crate::params::list_params;
 use crate::preview;
 use crate::serve::ServeOptions;
+use crate::studio::ProjectOrigin;
 use crate::tokens::{TokenStore, default_tokens_path};
 use crate::watchdog::{
     BootGuard, CRASH_SIGNATURE, StallPolicy, boot_journal_path, state_dir, unix_ms_now,
 };
+use lux_api::pairing::LocalPairing;
 
 pub use crate::engine::EngineError;
 
@@ -92,10 +94,12 @@ pub fn run(args: &RunArgs) -> Result<(), EngineError> {
     let warn = |m: String| tracing::warn!("{m}");
     let mut guard = BootGuard::begin(journal.clone(), unix_ms_now(), args.safe_mode, warn);
     let mut restarts = 0;
+    // The browser is opened once, not again after an in-process restart.
+    let mut opened = false;
     loop {
         let safe_mode = guard.safe_mode.clone();
         let result = if args.serves() {
-            run_served(args, safe_mode)
+            run_served(args, safe_mode, &mut opened)
         } else {
             run_once(args, safe_mode, &mut lock)
         };
@@ -190,7 +194,157 @@ fn serve_options(args: &RunArgs) -> Option<ServeOptions> {
     opts.sidecar = args.sidecar;
     opts.print_token = args.print_token;
     opts.project = std::path::absolute(&args.common.project).ok();
+    opts.allowed_hosts.clone_from(&args.web.allow_host);
+    opts.allowed_origins.clone_from(&args.web.allow_origin);
+    opts.local_pairing = if args.web.no_local_pairing {
+        LocalPairing::Off
+    } else {
+        LocalPairing::SameUser
+    };
     Some(opts)
+}
+
+/// The Studio build `run` serves: `--studio-dir`, else (with `--web-ui` / `studio`) the
+/// discovered one (see [`crate::studio`]).
+fn studio_source(args: &RunArgs) -> Result<Option<lux_api::studio::StudioSource>, EngineError> {
+    if !args.web_ui && args.web.studio_dir.is_none() {
+        return Ok(None);
+    }
+    match crate::studio::discover_studio(args.web.studio_dir.as_deref())? {
+        Some((source, origin)) => {
+            tracing::info!(studio = %source.describe(), ?origin, "serving the Studio web app");
+            Ok(Some(source))
+        }
+        None if args.launch.require_studio => {
+            Err(EngineError::Usage(crate::studio::NO_STUDIO_HINT.to_owned()))
+        }
+        None => {
+            tracing::warn!("{}", crate::studio::NO_STUDIO_HINT);
+            Ok(None)
+        }
+    }
+}
+
+/// How long the launch link's pairing code of `lux-engine studio` stays valid.
+const LAUNCH_CODE_TTL: Duration = Duration::from_secs(600);
+
+/// Prints where the Studio is (stdout) and opens the browser once (`studio`).
+fn announce(args: &RunArgs, backend: &Backend, opened: &mut bool) {
+    let Some(addr) = backend.addr() else {
+        return;
+    };
+    let mut url = crate::studio::studio_url(addr);
+    let mut note = None;
+    let local = !args.web.no_local_pairing && LocalPairing::SameUser.available();
+    if !local {
+        // Without local sessions the browser pairs with a single-use code; carry it in the
+        // fragment (never sent to a server, never in an HTTP log).
+        match backend.start_pairing(lux_api::Role::Admin, "launch link", LAUNCH_CODE_TTL) {
+            Ok(code) => {
+                url.push_str("#pair=");
+                url.push_str(&code.code);
+                note = Some(format!(
+                    "  (the link pairs one browser; it is valid for {} minutes; later run \
+                     `lux-engine pair --role admin` for another code)",
+                    LAUNCH_CODE_TTL.as_secs() / 60
+                ));
+            }
+            Err(e) => tracing::warn!(error = %e, "no launch pairing code"),
+        }
+    }
+    let mut text = format!(
+        "\nLuxGraph Studio is running.\n  Open:    {url}\n  Project: {}\n",
+        args.common.project.display()
+    );
+    if let Some(n) = note {
+        text.push_str(&n);
+        text.push('\n');
+    }
+    if !addr.ip().is_loopback() {
+        text.push_str(
+            "  Other devices on the network: open this machine's address on the same port and \
+             enter a code from `lux-engine pair`.\n",
+        );
+    }
+    text.push_str("  Stop:    Ctrl+C\n\n");
+    crate::serve::print_stdout(&text);
+    if args.launch.open && !*opened {
+        *opened = true;
+        if let Err(e) = crate::studio::open_browser(&url) {
+            tracing::warn!(error = %e, "could not open a browser; open the URL yourself");
+        }
+    }
+}
+
+/// `lux-engine studio`: resolves the project (default: the bundled First Light example),
+/// then runs the serving engine with the Studio web app (see [`crate::studio`]).
+///
+/// # Errors
+/// As [`run`], plus [`EngineError::Usage`] when no Studio build is found.
+pub fn studio(args: &StudioArgs) -> Result<(), EngineError> {
+    let (project, origin) = crate::studio::prepare_project(
+        args.project.as_deref(),
+        &crate::studio::default_project_dir(),
+    )?;
+    match origin {
+        ProjectOrigin::Seeded => tracing::info!(
+            project = %project.display(),
+            "created the default project from the First Light example"
+        ),
+        ProjectOrigin::Created => {
+            tracing::info!(project = %project.display(), "created a new project");
+        }
+        ProjectOrigin::Existing => {}
+    }
+    run(&args.to_run(project))
+}
+
+/// `lux-engine pair`: asks the running engine for a pairing code and prints it with the
+/// address to open on the new device.
+///
+/// # Errors
+/// The engine cannot be reached or refuses (the token must be an admin token).
+pub fn pair(args: &PairArgs) -> Result<(), EngineError> {
+    use crate::ctl::{CtlTarget, call, resolve};
+    let endpoint = resolve(&CtlTarget {
+        url: args.url.clone(),
+        port: args.port,
+        token: args.token.clone(),
+        runtime_dir: None,
+    })
+    .map_err(|e| EngineError::io("finding the engine", std::io::Error::other(e)))?;
+    let params = serde_json::json!({
+        "role": args.role.name(),
+        "name": args.name,
+        "ttl_s": args.ttl,
+    });
+    let v = call(
+        &endpoint,
+        "auth.pairing.start",
+        params,
+        crate::ctl::CTL_TIMEOUT,
+    )
+    .map_err(|e| EngineError::io("auth.pairing.start", std::io::Error::other(e)))?;
+    let code = v
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let ttl = v
+        .get("expires_in_s")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let page = endpoint
+        .url
+        .replacen("ws://", "http://", 1)
+        .replacen("wss://", "https://", 1);
+    let page = page.strip_suffix("/ws").unwrap_or(&page);
+    crate::serve::print_stdout(&format!(
+        "Pairing code: {code}  (role {}, valid {ttl} s, single use)\n\
+         On the new device open {page}/ and enter the code, or open {page}/#pair={code}\n\
+         (use this machine's network address instead of 127.0.0.1 from another device)\n",
+        args.role.name()
+    ));
+    Ok(())
 }
 
 fn engine_options(args: &RunArgs, safe_mode: Option<SafeModeReason>) -> EngineOptions {
@@ -203,11 +357,17 @@ fn engine_options(args: &RunArgs, safe_mode: Option<SafeModeReason>) -> EngineOp
 
 /// One lifetime of the serving engine ([`Backend`]): project service (lock, autosave,
 /// journal, recovery), Compiler / Graveyard / Preview threads and the API.
-fn run_served(args: &RunArgs, safe_mode: Option<SafeModeReason>) -> Result<(), EngineError> {
+fn run_served(
+    args: &RunArgs,
+    safe_mode: Option<SafeModeReason>,
+    opened: &mut bool,
+) -> Result<(), EngineError> {
     let opts = engine_options(args, safe_mode);
-    let serve = serve_options(args).unwrap_or_else(|| ServeOptions::loopback(0));
+    let mut serve = serve_options(args).unwrap_or_else(|| ServeOptions::loopback(0));
+    serve.studio = studio_source(args)?;
     let mut bopts = BackendOptions::new(opts, serve);
     bopts.force_unlock = args.force_unlock;
+    bopts.recent = Some(crate::recent::default_recent_path());
     let drainer = lux_core::rt::log::spawn_drainer(Duration::from_millis(20))
         .map_err(|e| EngineError::io("spawning the rt-log drainer", e))?;
     let mut backend = match Backend::start(&bopts) {
@@ -223,6 +383,9 @@ fn run_served(args: &RunArgs, safe_mode: Option<SafeModeReason>) -> Result<(), E
     }
     let _signals = crate::signals::install(backend.stop_flag(), backend.overrides())
         .map_err(|e| EngineError::io("installing signal handlers", e))?;
+    if args.launch.announce {
+        announce(args, &backend, opened);
+    }
     tracing::info!(
         addr = ?backend.addr(),
         "running; SIGINT/SIGTERM stops gracefully{}",

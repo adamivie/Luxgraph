@@ -604,6 +604,8 @@ pub struct Engine {
     graveyard: Option<Graveyard>,
     /// Mirror of the last output package (socket sharing, sequence carry; 04 §10.7).
     pkg_mirror: Option<PackageMirror>,
+    /// Plan and shared health counters of the newest output package (`devices` topic).
+    output_health: (Arc<lux_output::OutputPlan>, Arc<[lux_output::DeviceHealth]>),
     /// Frame-bus capacity `(arena bytes, devices)` Render's buffers currently have.
     bus_capacity: (usize, usize),
     preview: Option<PreviewState>,
@@ -749,6 +751,7 @@ impl Engine {
         let pkg = Box::new(OutputRtPackage::build(Arc::clone(&show.output_plan)));
         log_diagnostics(pkg.diagnostics());
         let pkg_mirror = Some(pkg.mirror());
+        let output_health = (Arc::clone(&show.output_plan), pkg.health());
         let mut scheduler =
             OutputScheduler::new(bus_r, Arc::clone(&overrides), Arc::clone(&counters))
                 .with_stop(Arc::clone(&output_stop));
@@ -839,6 +842,7 @@ impl Engine {
             graves: Vec::new(),
             graveyard: None,
             pkg_mirror,
+            output_health,
             bus_capacity: (arena, devices),
             preview,
             readback_out,
@@ -1112,10 +1116,12 @@ impl Engine {
         ));
         log_diagnostics(pkg.diagnostics());
         let mirror = pkg.mirror();
+        let health = pkg.health();
         self.out_packages
             .push(pkg)
             .map_err(|_| EngineError::RingFull("output package"))?;
         self.pkg_mirror = Some(mirror);
+        self.output_health = (Arc::clone(&show.output_plan), health);
         // Output must hold the package before Render can publish the epoch's first frame
         // (04 §10.7, errata E7): Output never builds packages itself.
         let deadline = std::time::Instant::now() + PACKAGE_HANDOVER_TIMEOUT;
@@ -1134,6 +1140,14 @@ impl Engine {
             .push(swap)
             .map_err(|_| EngineError::RingFull("swap"))?;
         Ok(show)
+    }
+
+    /// The output plan and per-device health counters of the newest output package (the
+    /// active one, or the one about to activate; Output carries the counters over at
+    /// activation). Control-side only.
+    #[must_use]
+    pub fn output_health(&self) -> &(Arc<lux_output::OutputPlan>, Arc<[lux_output::DeviceHealth]>) {
+        &self.output_health
     }
 
     /// Waits (polling Control work) until Render acknowledges `epoch` or `timeout` passes.

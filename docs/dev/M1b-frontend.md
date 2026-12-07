@@ -135,3 +135,39 @@ send the same headers (checked by `tests/e2e/smoke.spec.ts`).
 
 **Before finishing any change:** `pnpm -C apps/studio lint && pnpm -C apps/studio typecheck &&
 pnpm -C apps/studio test` (and `pnpm -C apps/studio e2e` when UI behaviour changes).
+
+## Engine integration (M1 integration wave)
+
+**Protocol types.** Every wire type comes from `src/gen/proto.ts` (+ `compat.ts`, `curves.ts`),
+generated from the `lux-api` Rust types (`cargo test -p lux-api --test generated`,
+`LUX_UPDATE_GEN=1` to rewrite; never edit by hand). `src/net/protocol.ts` re-exports them with
+strict runtime guards (`isHelloResult`, `isDocPatch`, `isLiveStateMsg`, …) that every reply and
+notification goes through; a reply that fails its guard is a `ProtocolViolation`. Types the
+generator does not cover yet are declared next to their guard there and named in the
+integration report (`ProjectOpened`, `ProjectRecovered`, `PairResult`).
+
+**Mock engine.** `tests/mock-engine/MockEngine.ts` follows the M1 engine's behaviour, typed with
+the generated types: client ids from 2, `origin.seq` only to the originator, the hub's "current
+value on subscribe" for state topics (nothing is pushed without a subscription), live parameter
+paths resolved to document paths like `schema::doc_path_for_param` (`/tracks/{t}/mixer/opacity`
+→ `/mixer/tracks/{t}/mixer/opacity`, blend index → name), one undo entry per gesture with the
+engine's batch label ("Set opacity"), `gesture.end` replying with the `ApplyResult`,
+`gesture.preempted {gesture: 0}`, `project.*` over an in-memory disk with `doc.reset
+{reason: "project_open"}` and revs restarting at 0, `project.list_recent`. Unit tests, the
+shell harness and the mock e2e server all use it (`tests/unit/support/m1aEngine.ts` is a thin
+wrapper).
+
+**Startup.** A page served by an engine (`lux-engine studio`, same origin as `/ws`) connects to
+that engine by itself. Credentials, in order: the stored device token; a launch-link code
+(`#pair=123456`, stripped from the address bar at once, redeemed once for a stored device
+token); a local session (`POST /api/v1/pair/local`, granted only to a same-origin page on the
+engine's machine and OS user; the session token stays in memory and is re-acquired after an
+engine restart); else the pairing screen. A page from a static server (dev server, preview)
+connects to the remembered engine or shows the connection screen.
+
+**Real-engine e2e.** `tests/e2e/real-engine.spec.ts` starts `target/debug/lux-engine studio
+--port 0` (or `LUX_ENGINE_BIN`) with every per-user directory in a temporary folder, opens the
+Studio it serves and checks: connection without pairing, the First Light project, a fader drag
+darkening the engine's pixel output (read by a second script client on a raw rgb8 `pixels`
+stream) as ONE undo entry, undo/redo, save, reopen. It is skipped when the binary is missing
+(`LUX_ENGINE_E2E=1` makes that a failure). Build the engine first: `cargo build -p lux-engine`.

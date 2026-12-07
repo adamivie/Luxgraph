@@ -19,7 +19,12 @@ export class TransportModel {
   playing = false;
   /** Engine `MonoNs` at which `beat` was true. */
   atNs = 0;
-  timeSig: { readonly num: number; readonly den: number } = { num: 4, den: 4 };
+  /**
+   * Meter for bar.beat display. The M1 engine publishes no time signature
+   * (`TransportSnap` has none; 06 §7.2 meter arrives with the arrangement), so
+   * the display uses 4/4.
+   */
+  readonly timeSig: { readonly num: number; readonly den: number } = { num: 4, den: 4 };
   /** True once a snapshot was received. */
   known = false;
 
@@ -34,11 +39,12 @@ export class TransportModel {
   onSnapshot(s: TransportSnap, clock: EngineClock, nowMs: number = performance.now()): void {
     const before = this.known ? this.beatNow(clock, nowMs) : Number.NaN;
     const wasPlaying = this.playing;
-    this.beat = s.beat;
-    this.bpm = s.bpm;
+    // f64 fields are `null` when the engine had no finite value (serde writes NaN as null):
+    // keep the last known one rather than inventing a position or tempo.
+    if (s.beat !== null) this.beat = s.beat;
+    if (s.bpm !== null) this.bpm = s.bpm;
     this.playing = s.playing;
     this.atNs = s.at_ns;
-    if (s.time_sig !== undefined) this.timeSig = s.time_sig;
     const after = this.rawBeatAt(clock, nowMs);
     const err = before - after;
     if (!this.known || wasPlaying !== s.playing || !Number.isFinite(err) || Math.abs(err) > SNAP_THRESHOLD_BEATS) {

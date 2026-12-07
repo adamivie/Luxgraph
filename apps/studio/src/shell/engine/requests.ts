@@ -3,68 +3,93 @@
  * guards, and user-facing messages for errors (07 §21.2).
  */
 
-import { isRecord, LuxRpcError } from '@/net';
+import {
+  type HistoryItem,
+  type HistoryJumpParams,
+  type HistoryListParams,
+  isHistoryList,
+  isProjectOpened,
+  isProjectRecovered,
+  isRecord,
+  isSaveReport,
+  isUndoResult,
+  LuxRpcError,
+  type OnOffParams,
+  type ProjectNewParams,
+  type ProjectOpened,
+  type ProjectOpenParams,
+  type ProjectRecovered,
+  type ProjectRecoverParams,
+  type ProjectSaveAsParams,
+  type ProjectSaveParams,
+  type RecoveryChoice,
+  type SaveReport,
+  type UndoParams,
+  type UndoResult,
+} from '@/net';
 
 /** The request function of an `EngineClient` (tests pass fakes). */
 export type RequestFn = (method: string, params: unknown) => Promise<unknown>;
 
+/**
+ * Narrows a result with its generated-type guard; a reply of another shape is
+ * a protocol violation (the engine and the Studio disagree on the schema).
+ */
+function expectShape<T>(method: string, v: unknown, guard: (v: unknown) => v is T): T {
+  if (guard(v)) return v;
+  throw LuxRpcError.client('ProtocolViolation', `${method}: the engine reply does not match the protocol`, method);
+}
+
+/** `method` → params for the calls below (the generated param types, 01 §10.3). */
+interface MethodParams {
+  readonly undo: UndoParams;
+  readonly redo: Record<string, never>;
+  readonly 'history.list': HistoryListParams;
+  readonly 'history.jump': HistoryJumpParams;
+  readonly 'project.new': ProjectNewParams;
+  readonly 'project.open': ProjectOpenParams;
+  readonly 'project.save': ProjectSaveParams;
+  readonly 'project.save_as': ProjectSaveAsParams;
+  readonly 'project.recover': ProjectRecoverParams;
+  readonly 'output.blackout': OnOffParams;
+}
+
+function call<M extends keyof MethodParams>(req: RequestFn, method: M, params: MethodParams[M]): Promise<unknown> {
+  return req(method, params);
+}
+
+const isEmptyObject = (v: unknown): v is Record<string, never> => isRecord(v);
+
 // ------------------------------------------------------------------ history
 
-export interface HistoryOrigin {
-  readonly client: number;
-  readonly kind: string;
-  readonly user?: string;
-}
-
-export interface HistoryEntry {
-  readonly id: number;
-  readonly label: string;
-  readonly origin: HistoryOrigin;
-  readonly atMs: number;
-  /** True when the entry is on the redo stack. */
-  readonly redo: boolean;
-}
-
-function parseOrigin(v: unknown): HistoryOrigin {
-  if (!isRecord(v)) return { client: -1, kind: 'unknown' };
-  return {
-    client: typeof v['client'] === 'number' ? v['client'] : -1,
-    kind: typeof v['kind'] === 'string' ? v['kind'] : 'unknown',
-    ...(typeof v['user'] === 'string' ? { user: v['user'] } : {}),
-  };
-}
-
-/** `history.list` result (`HistoryItem[]`, 01 §6.5); malformed items are dropped. */
-export function parseHistory(v: unknown): HistoryEntry[] {
-  const items = Array.isArray(v) ? v : isRecord(v) && Array.isArray(v['items']) ? v['items'] : [];
-  const out: HistoryEntry[] = [];
-  for (const it of items) {
-    if (!isRecord(it) || typeof it['id'] !== 'number' || typeof it['label'] !== 'string') continue;
-    out.push({
-      id: it['id'],
-      label: it['label'],
-      origin: parseOrigin(it['origin']),
-      atMs: typeof it['at_ms'] === 'number' ? it['at_ms'] : 0,
-      redo: it['redo'] === true,
-    });
-  }
-  return out;
-}
+export type HistoryEntry = HistoryItem;
 
 export const engine = {
-  undo: (req: RequestFn) => req('undo', { scope: 'global' }),
-  redo: (req: RequestFn) => req('redo', {}),
-  historyList: async (req: RequestFn, limit = 100): Promise<HistoryEntry[]> =>
-    parseHistory(await req('history.list', { limit })),
-  historyJump: (req: RequestFn, entry: number) => req('history.jump', { entry }),
+  undo: async (req: RequestFn): Promise<UndoResult> =>
+    expectShape('undo', await call(req, 'undo', { scope: 'global' }), isUndoResult),
+  redo: async (req: RequestFn): Promise<UndoResult> => expectShape('redo', await call(req, 'redo', {}), isUndoResult),
+  historyList: async (req: RequestFn, limit = 100): Promise<HistoryItem[]> =>
+    expectShape('history.list', await call(req, 'history.list', { limit }), isHistoryList),
+  historyJump: (req: RequestFn, entry: number) => call(req, 'history.jump', { entry }),
 
-  projectNew: (req: RequestFn, path: string, name: string) => req('project.new', { path, name }),
-  projectOpen: (req: RequestFn, path: string) => req('project.open', { path, opts: {} }),
-  projectSave: async (req: RequestFn): Promise<SaveReport | null> => parseSaveReport(await req('project.save', {})),
-  projectSaveAs: async (req: RequestFn, path: string): Promise<SaveReport | null> =>
-    parseSaveReport(await req('project.save_as', { path })),
-  projectRecover: (req: RequestFn, choice: RecoveryChoice) => req('project.recover', { choice }),
-  projectListRecent: async (req: RequestFn): Promise<string[]> => parseRecent(await req('project.list_recent', {})),
+  projectNew: async (req: RequestFn, path: string, name: string): Promise<ProjectOpened> =>
+    expectShape('project.new', await call(req, 'project.new', { path, name }), isProjectOpened),
+  projectOpen: async (req: RequestFn, path: string): Promise<ProjectOpened> =>
+    expectShape('project.open', await call(req, 'project.open', { path, opts: {} }), isProjectOpened),
+  projectSave: async (req: RequestFn): Promise<SaveReport> =>
+    expectShape('project.save', await call(req, 'project.save', {}), isSaveReport),
+  projectSaveAs: async (req: RequestFn, path: string): Promise<SaveReport> =>
+    expectShape('project.save_as', await call(req, 'project.save_as', { path }), isSaveReport),
+  /**
+   * `project.recover`: `recover` / `keep_both` replay the autosave (a replay
+   * report), `open_saved` discards it (`{}`, then `null` here).
+   */
+  projectRecover: async (req: RequestFn, choice: RecoveryChoice): Promise<ProjectRecovered | null> => {
+    const r = await call(req, 'project.recover', { choice });
+    if (isProjectRecovered(r)) return r;
+    expectShape('project.recover', r, isEmptyObject);
+    return null;
+  },
 
   transportPlay: (req: RequestFn) => req('transport.play', {}),
   transportStop: (req: RequestFn) => req('transport.stop', {}),
@@ -73,37 +98,14 @@ export const engine = {
 
   arm: (req: RequestFn) => req('output.arm', {}),
   disarm: (req: RequestFn) => req('output.disarm', {}),
-  blackout: (req: RequestFn, on: boolean) => req('output.blackout', { on }),
+  blackout: (req: RequestFn, on: boolean) => call(req, 'output.blackout', { on }),
   panic: (req: RequestFn) => req('panic', {}),
 } as const;
 
 // ------------------------------------------------------------------ project
 
-export const RECOVERY_CHOICES = ['recover', 'open_saved', 'keep_both'] as const;
-export type RecoveryChoice = (typeof RECOVERY_CHOICES)[number];
-
-export interface SaveReport {
-  readonly rev: number;
-  readonly filesWritten: number;
-  readonly bytes: number;
-}
-
-export function parseSaveReport(v: unknown): SaveReport | null {
-  if (!isRecord(v) || typeof v['rev'] !== 'number') return null;
-  return {
-    rev: v['rev'],
-    filesWritten: typeof v['files_written'] === 'number' ? v['files_written'] : 0,
-    bytes: typeof v['bytes'] === 'number' ? v['bytes'] : 0,
-  };
-}
-
-/** `project.list_recent`: a list of paths, or of `{ path }` records. */
-export function parseRecent(v: unknown): string[] {
-  const items = Array.isArray(v) ? v : isRecord(v) && Array.isArray(v['items']) ? v['items'] : [];
-  return items
-    .map((it) => (typeof it === 'string' ? it : isRecord(it) && typeof it['path'] === 'string' ? it['path'] : null))
-    .filter((p): p is string => p !== null);
-}
+export const RECOVERY_CHOICES = ['recover', 'open_saved', 'keep_both'] as const satisfies readonly RecoveryChoice[];
+export type { RecoveryChoice, SaveReport };
 
 // ------------------------------------------------------------------ devices (04 §12.2)
 

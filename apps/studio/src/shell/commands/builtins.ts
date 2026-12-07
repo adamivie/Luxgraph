@@ -7,6 +7,7 @@ import { getFxMode, getMotionSetting, setFxMode, setMotionSetting } from '@/desi
 import { WORKSPACE_MODES } from '@/state';
 
 import { hostRequest, reported } from '../engine/calls';
+import { saveProject } from '../engine/projects';
 import { engine } from '../engine/requests';
 import {
   AREA_IDS,
@@ -156,14 +157,7 @@ export function createBuiltinActions({ services, navigate }: BuiltinDeps): UiAct
       permission: 'project.save',
       when: connected,
       run: async () => {
-        const report = await call('Save', () => engine.projectSave(req));
-        if (report !== undefined) {
-          toasts.push({
-            severity: 'ok',
-            message: report === null ? 'Project saved.' : `Project saved (rev ${String(report.rev)}).`,
-            key: 'project.saved',
-          });
-        }
+        await saveProject(services);
       },
     },
     {

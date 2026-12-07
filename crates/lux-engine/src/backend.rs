@@ -53,12 +53,14 @@ use serde_json::{Value, json};
 use crate::compiler::{
     CompileConfig, CompileOutcome, CompileReason, CompileScheduler, CompilerThread, Graveyard, Tomb,
 };
+use crate::devices::DeviceMonitor;
 use crate::engine::{
     Engine, EngineError, EngineOptions, RunReport, log_diagnostics, prepare_document,
 };
 use crate::params::resolve_value;
 use crate::preview_bus::PreviewThread;
 use crate::readback::ReadbackPublisher;
+use crate::recent::RecentProjects;
 use crate::serve::{ServeOptions, Served};
 use crate::service::{
     ControlHost, ControlService, EngineLink, ProjectDone, ProjectStart, RegistryCatalog,
@@ -93,6 +95,9 @@ pub struct BackendOptions {
     pub autosave_interval: Duration,
     /// Compile scheduling.
     pub compile: CompileConfig,
+    /// Recent-projects file updated on open / new / save-as (`project.list_recent`); `None`
+    /// keeps the list in memory only (tests).
+    pub recent: Option<PathBuf>,
 }
 
 impl BackendOptions {
@@ -106,6 +111,7 @@ impl BackendOptions {
             store: StoreConfig::default(),
             autosave_interval: AUTOSAVE_INTERVAL,
             compile: CompileConfig::default(),
+            recent: None,
         }
     }
 }
@@ -154,6 +160,47 @@ struct Core {
     next_req: u64,
     pending: HashMap<u64, PendingOp>,
     compiling: bool,
+    /// `devices` topic source.
+    devices: DeviceMonitor,
+    /// Recent projects (`project.list_recent`).
+    recent: Recent,
+}
+
+/// Recently used projects: the file of [`BackendOptions::recent`], else this run only.
+#[derive(Debug)]
+enum Recent {
+    File(RecentProjects),
+    Memory(Vec<lux_api::proto::RecentProject>),
+}
+
+impl Recent {
+    fn touch(&mut self, path: &std::path::Path, name: &str) {
+        match self {
+            Self::File(f) => f.touch(path, name),
+            Self::Memory(items) => {
+                let text = path.display().to_string();
+                items.retain(|r| r.path != text);
+                items.insert(
+                    0,
+                    lux_api::proto::RecentProject {
+                        path: text,
+                        name: name.to_owned(),
+                        opened_ms: crate::watchdog::unix_ms_now(),
+                    },
+                );
+                items.truncate(crate::recent::MAX_RECENT);
+            }
+        }
+    }
+
+    fn list(&self) -> lux_api::proto::ProjectListRecentResult {
+        match self {
+            Self::File(f) => f.list(),
+            Self::Memory(items) => lux_api::proto::ProjectListRecentResult {
+                items: items.clone(),
+            },
+        }
+    }
 }
 
 impl Core {
@@ -253,6 +300,11 @@ impl Core {
             && let Some(snap) = self.readback.latest()
         {
             self.link.publish_readback(snap);
+        }
+        let (plan, health) = self.engine.output_health().clone();
+        let armed = self.engine.overrides().armed();
+        if let Some(msg) = self.devices.poll(&plan, &health, armed, now) {
+            self.send(Outbound::Devices(Arc::new(msg)));
         }
         self.flush_journal();
         if now >= self.next_snapshot_at {
@@ -530,6 +582,13 @@ impl Core {
                     }
                 }
             }
+            ProjectRequest::ListRecent => Ok(ProjectStart::Done(Box::new(ProjectDone {
+                response: ControlResponse::Json(
+                    serde_json::to_value(self.recent.list()).unwrap_or_default(),
+                ),
+                doc_replaced: false,
+                saved: None,
+            }))),
             _ => Err(LuxError::MethodNotFound {
                 method: "project op (not available in this engine build)".to_owned(),
             }),
@@ -554,6 +613,7 @@ impl Core {
                     let r = result.map_err(save_error).map(|(report, loc)| {
                         self.digest = report.digest.clone();
                         self.autosave_dir = Some(loc.autosave_dir());
+                        self.recent.touch(loc.user_path(), &self.doc.project.name);
                         self.location = Some(loc);
                         self.read_only = false;
                         self.snapshot();
@@ -638,6 +698,8 @@ impl Core {
             "diagnostics": loaded.report.diagnostics,
         }));
         log_diagnostics(loaded.report.diagnostics.iter());
+        self.recent
+            .touch(loaded.location.user_path(), &loaded.doc.project.name);
         processor.replace_document(loaded.doc.clone());
         self.location = Some(loaded.location);
         self.digest = loaded.digest;
@@ -1258,7 +1320,16 @@ impl Backend {
             next_req: BOOT_REQ + 1,
             pending: HashMap::new(),
             compiling: false,
+            devices: DeviceMonitor::new(),
+            recent: match &opts.recent {
+                Some(p) => Recent::File(RecentProjects::new(p.clone())),
+                None => Recent::Memory(Vec::new()),
+            },
         };
+        if let Some(loc) = &core.location {
+            let name = core.doc.project.name.clone();
+            core.recent.touch(loc.user_path(), &name);
+        }
         core.snapshot();
         let core = Arc::new(Mutex::new(core));
         let mut service = ControlService::new(
@@ -1291,6 +1362,22 @@ impl Backend {
     #[must_use]
     pub fn addr(&self) -> Option<std::net::SocketAddr> {
         self.served.as_ref().map(Served::addr)
+    }
+
+    /// Creates a pairing code on the API server (01 §15.3).
+    ///
+    /// # Errors
+    /// [`lux_api::pairing::PairingError`].
+    pub fn start_pairing(
+        &self,
+        role: lux_api::Role,
+        name: &str,
+        ttl: Duration,
+    ) -> Result<lux_api::pairing::IssuedCode, lux_api::pairing::PairingError> {
+        self.served
+            .as_ref()
+            .ok_or(lux_api::pairing::PairingError::Rejected)?
+            .start_pairing(role, name, ttl)
     }
 
     /// The local owner token (role `admin`).

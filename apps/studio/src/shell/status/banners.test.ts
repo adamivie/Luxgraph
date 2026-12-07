@@ -53,7 +53,7 @@ describe('deriveBanners', () => {
   });
 
   it('reports engine conditions only while the engine is reachable', () => {
-    const bad = status({ safe_mode: { CrashLoop: { signature: 'abc' } }, render_stalled: true, blackout: true });
+    const bad = status({ safe_mode: { kind: 'crash_loop', signature: 'abc' }, render_stalled: true, blackout: true });
     expect(deriveBanners({ conn: live, everLive: true, status: bad }).map((b) => b.kind)).toEqual([
       'safe_mode',
       'render_stalled',
