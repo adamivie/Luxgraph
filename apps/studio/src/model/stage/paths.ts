@@ -19,7 +19,8 @@ export type StageEditClass = 'geometry' | 'topology' | 'membership' | 'canvases'
 
 export const stagePaths = {
   prop: (id: EntityId): DocPath => `/stage/props/${id}`,
-  propModel: (id: EntityId, field?: string): DocPath => `/stage/props/${id}/model${field === undefined ? '' : `/${field}`}`,
+  propModel: (id: EntityId, field?: string): DocPath =>
+    `/stage/props/${id}/model${field === undefined ? '' : `/${field}`}`,
   propTransform: (id: EntityId): DocPath => `/stage/props/${id}/transform`,
   propField: (id: EntityId, field: string): DocPath => `/stage/props/${id}/${field}`,
   assembly: (id: EntityId): DocPath => `/stage/assemblies/${id}`,

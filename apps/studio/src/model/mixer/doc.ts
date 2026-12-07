@@ -107,7 +107,12 @@ export type MixerCommand =
       readonly bus: EntityId;
       readonly send: SendDoc | null;
     }
-  | { readonly op: 'add_insert'; readonly owner: Json; readonly insert: Partial<InsertDoc> & Pick<InsertDoc, 'graph'>; readonly index?: number }
+  | {
+      readonly op: 'add_insert';
+      readonly owner: Json;
+      readonly insert: Partial<InsertDoc> & Pick<InsertDoc, 'graph'>;
+      readonly index?: number;
+    }
   | { readonly op: 'remove_insert'; readonly owner: Json; readonly insert: EntityId }
   | { readonly op: 'group_tracks'; readonly tracks: readonly EntityId[]; readonly group: Json }
   | { readonly op: 'ungroup'; readonly group: EntityId };

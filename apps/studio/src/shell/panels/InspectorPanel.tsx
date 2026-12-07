@@ -3,6 +3,8 @@
  * controller. Editing beyond the mixer arrives with the M1c editors.
  */
 
+import { createElement } from 'react';
+
 import { ColorChip, StatusChip } from '@/design';
 
 import { inspectorFor, useShellContributions } from '../contributions';
@@ -62,7 +64,7 @@ export function InspectorPanel() {
   if (selection === null) {
     body = <p className={css.hint}>Select a track, controller or graph to see its properties.</p>;
   } else if (Contributed !== undefined) {
-    body = <Contributed selection={selection} />;
+    body = createElement(Contributed, { selection });
   } else if (selection.k === 'track') {
     const t = tracks.find((x) => x.id === selection.id);
     body =

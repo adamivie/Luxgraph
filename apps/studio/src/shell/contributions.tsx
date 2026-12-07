@@ -35,13 +35,7 @@ export const NO_CONTRIBUTIONS: ShellContributions = { modes: {}, inspectors: [] 
 
 const ContributionsContext = createContext<ShellContributions>(NO_CONTRIBUTIONS);
 
-export function ShellContributionsProvider({
-  value,
-  children,
-}: {
-  value: ShellContributions;
-  children: ReactNode;
-}) {
+export function ShellContributionsProvider({ value, children }: { value: ShellContributions; children: ReactNode }) {
   return <ContributionsContext value={value}>{children}</ContributionsContext>;
 }
 

@@ -58,8 +58,7 @@ export interface PixelGeometryCanvasParam {
 // ---- B3 `stage.selection.resolve` (read) ---------------------------------------------------
 
 export type SelectionResolveParams =
-  | { readonly text: string; readonly ranges_limit?: number }
-  | { readonly expr: Json; readonly ranges_limit?: number };
+  { readonly text: string; readonly ranges_limit?: number } | { readonly expr: Json; readonly ranges_limit?: number };
 
 export type SelectionResolveResult =
   | {
@@ -109,9 +108,7 @@ export interface StageCanvasesResult {
 // ---- B5 `stage.buffer_map` (read, bytes: LXBM) ---------------------------------------------
 
 export type BufferMapTarget =
-  | { readonly prop: EntityId }
-  | { readonly group: EntityId }
-  | { readonly subprop: EntityId };
+  { readonly prop: EntityId } | { readonly group: EntityId } | { readonly subprop: EntityId };
 
 export interface BufferMapParams {
   readonly target: BufferMapTarget;
@@ -175,7 +172,8 @@ export interface RunSummaryInfo {
   readonly last: AddrPartInfo | null;
   readonly byte_first: number | null;
   readonly byte_last: number | null;
-  readonly start: { readonly kind: 'auto' } | { readonly kind: 'pin'; readonly universe: number; readonly channel: number };
+  readonly start:
+    { readonly kind: 'auto' } | { readonly kind: 'pin'; readonly universe: number; readonly channel: number };
   readonly status: RunStatus;
 }
 
@@ -221,4 +219,27 @@ export interface TrackClipState {
 export interface ClipsStateMsg {
   readonly epoch: number;
   readonly tracks: readonly TrackClipState[];
+}
+
+// ---- D1 `meters` topic (owned by the M1d mixer work; consumed by Perform) -----------------
+
+export interface MeterLevels {
+  /** Mean luminance 0…1 (no cap; values above 1 indicate HDR content before output). */
+  readonly mean: number;
+  readonly peak: number;
+  /** Average colour as linear RGB 0…1. */
+  readonly color: readonly [number, number, number];
+}
+
+export interface MeterStrip {
+  /** Doc path of the strip (`mixer.tracks.<id>`, `mixer.buses.<id>`). */
+  readonly path: string;
+  readonly levels: MeterLevels;
+}
+
+export interface MetersMsg {
+  readonly epoch: number;
+  readonly strips: readonly MeterStrip[];
+  readonly master_pre: MeterLevels;
+  readonly master_post: MeterLevels;
 }

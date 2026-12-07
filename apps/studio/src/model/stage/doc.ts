@@ -48,9 +48,7 @@ export interface WhiteSpec {
 
 /** `ColorModel` (externally tagged). */
 export type ColorModel =
-  | 'Rgb'
-  | { readonly Rgbw: { readonly white: WhiteSpec } }
-  | { readonly Single: { readonly color: Vec3 } };
+  'Rgb' | { readonly Rgbw: { readonly white: WhiteSpec } } | { readonly Single: { readonly color: Vec3 } };
 
 // ------------------------------------------------------------------ models (03 §5)
 
@@ -255,9 +253,7 @@ export interface SphereParams {
 
 export type PointData = { readonly Inline: readonly (Vec3 | null)[] } | { readonly Asset: EntityId };
 export type PointNative =
-  | 'Index'
-  | { readonly ProjectFront: { readonly cell_m: number } }
-  | { readonly Explicit: readonly Vec2[] };
+  'Index' | { readonly ProjectFront: { readonly cell_m: number } } | { readonly Explicit: readonly Vec2[] };
 export type PointProvenance = 'Manual' | 'Csv' | { readonly Scan: { readonly scan_id: string } };
 
 export interface PointCloudParams {
@@ -270,9 +266,7 @@ export interface PointCloudParams {
 }
 
 export type VertexOrder =
-  | 'FileOrder'
-  | { readonly Path: readonly number[] }
-  | { readonly NearestNeighbourChain: { readonly start: number } };
+  'FileOrder' | { readonly Path: readonly number[] } | { readonly NearestNeighbourChain: { readonly start: number } };
 
 export interface MeshPropParams {
   readonly asset: EntityId;
@@ -449,15 +443,20 @@ export interface ViewBasis {
 
 export type CanvasProjection =
   | { readonly kind: 'planar'; readonly basis: ViewBasis }
-  | { readonly kind: 'perspective'; readonly eye: Vec3; readonly target: Vec3; readonly up: Vec3; readonly fov_deg: number }
+  | {
+      readonly kind: 'perspective';
+      readonly eye: Vec3;
+      readonly target: Vec3;
+      readonly up: Vec3;
+      readonly fov_deg: number;
+    }
   | { readonly kind: 'cylindrical'; readonly origin: Vec3; readonly axis: Vec3; readonly zero: Vec3 }
   | { readonly kind: 'spherical'; readonly center: Vec3; readonly mapping: 'equirect' | 'octahedral' }
   | { readonly kind: 'polar'; readonly basis: ViewBasis }
   | {
       readonly kind: 'custom';
       readonly source:
-        | { readonly kind: 'native_buffer' }
-        | { readonly kind: 'explicit'; readonly [field: string]: Json };
+        { readonly kind: 'native_buffer' } | { readonly kind: 'explicit'; readonly [field: string]: Json };
     };
 
 export type CanvasBounds =
@@ -465,15 +464,12 @@ export type CanvasBounds =
   | { readonly kind: 'fixed'; readonly min: Vec2; readonly max: Vec2 };
 
 export type CanvasResolution =
-  | { readonly kind: 'auto'; readonly max: number }
-  | { readonly kind: 'fixed'; readonly w: number; readonly h: number };
+  { readonly kind: 'auto'; readonly max: number } | { readonly kind: 'fixed'; readonly w: number; readonly h: number };
 
 export type AspectPolicy = 'fit' | 'stretch' | 'fill';
 
 export type ProjFilter =
-  | { readonly kind: 'nearest' }
-  | { readonly kind: 'bilinear' }
-  | { readonly kind: 'area'; readonly taps: number };
+  { readonly kind: 'nearest' } | { readonly kind: 'bilinear' } | { readonly kind: 'area'; readonly taps: number };
 
 export type FootprintMode = { readonly kind: 'knn' } | { readonly kind: 'fixed'; readonly r: number };
 export type EdgeMode = 'clamp' | 'repeat' | 'transparent';
@@ -495,8 +491,7 @@ export interface Canvas {
 // ------------------------------------------------------------------ controllers and ports (03 §12, 09 C.2)
 
 export type StartAddress =
-  | { readonly kind: 'auto' }
-  | { readonly kind: 'pin'; readonly universe: number; readonly channel: number };
+  { readonly kind: 'auto' } | { readonly kind: 'pin'; readonly universe: number; readonly channel: number };
 
 export type PortRun =
   | {
@@ -516,9 +511,7 @@ export type PortKind = 'Pixel' | 'Dmx' | 'Virtual';
 export type ColorOrderJson = string | { readonly Custom: readonly Json[] };
 
 export type PortAddressing =
-  | 'Sequential'
-  | 'PortNative'
-  | { readonly Absolute: { readonly universe: number; readonly start_channel: number } };
+  'Sequential' | 'PortNative' | { readonly Absolute: { readonly universe: number; readonly start_channel: number } };
 
 export interface Port {
   readonly index: number;

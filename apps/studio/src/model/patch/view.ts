@@ -92,7 +92,12 @@ export function controllerPatchModels(
   throw new Error('owner: patch agent');
 }
 
-export function portStrip(_doc: StageDoc, _controller: Controller, _port: Port, _summary: ControllerSummaryInfo | null): PortStripModel {
+export function portStrip(
+  _doc: StageDoc,
+  _controller: Controller,
+  _port: Port,
+  _summary: ControllerSummaryInfo | null,
+): PortStripModel {
   throw new Error('owner: patch agent');
 }
 
@@ -117,7 +122,11 @@ export function findReadout(_result: PatchFindResult, _doc: StageDoc): string {
   throw new Error('owner: patch agent');
 }
 
-export function installerRows(_doc: StageDoc, _controller: EntityId, _summary: ControllerSummaryInfo): readonly InstallerRow[] {
+export function installerRows(
+  _doc: StageDoc,
+  _controller: EntityId,
+  _summary: ControllerSummaryInfo,
+): readonly InstallerRow[] {
   throw new Error('owner: patch agent');
 }
 

@@ -78,7 +78,11 @@ export type StageCommand =
   | { readonly op: 'remove_prop'; readonly prop: EntityId }
   | { readonly op: 'set_model'; readonly prop: EntityId; readonly model: PropModel }
   | { readonly op: 'set_transform'; readonly props: readonly EntityId[]; readonly transforms: readonly Transform3[] }
-  | { readonly op: 'add_controller'; readonly controller: NewEntity<Controller, 'name' | 'transport' | 'output'>; readonly index?: number }
+  | {
+      readonly op: 'add_controller';
+      readonly controller: NewEntity<Controller, 'name' | 'transport' | 'output'>;
+      readonly index?: number;
+    }
   | { readonly op: 'remove_controller'; readonly controller: EntityId }
   | { readonly op: 'set_ports'; readonly controller: EntityId; readonly ports: readonly Port[] }
   | {
