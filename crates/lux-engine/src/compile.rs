@@ -414,19 +414,21 @@ impl ShowCompiler {
                     continue;
                 }
             };
-            // Subgraphs are expanded against the document's graph library (02 §9).
-            let graph = match lux_graph::subgraph::expand_subgraphs(graph, &|name: &str| {
+            // Subgraphs are expanded against the document's graph library (02 §4.3). A host
+            // that cannot be expanded stays (black + its diagnostic); its siblings expand.
+            let expansion = lux_graph::subgraph::expand(graph, &|name: &str| {
                 name.parse::<GraphId>()
                     .ok()
                     .and_then(|id| doc.graphs.get(&id))
                     .map(|g| g.as_ref().clone())
-            }) {
-                Ok(g) => g,
-                Err(ds) => {
-                    diagnostics.extend(ds.into_iter().map(|d| d.with_epoch(epoch)));
-                    graph.as_ref().clone()
-                }
-            };
+            });
+            diagnostics.extend(
+                expansion
+                    .diagnostics
+                    .into_iter()
+                    .map(|d| d.with_epoch(epoch)),
+            );
+            let graph = expansion.graph;
             let taps: Vec<(NodeId, String)> = self
                 .taps
                 .iter()

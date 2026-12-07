@@ -78,24 +78,23 @@ fn derive(edge: u128, salt: u64) -> u128 {
 pub fn insert_converters(graph: &mut Graph, registry: &NodeRegistry) -> bool {
     let types = infer_types(graph, registry);
     let mut rewrites: Vec<(Edge, Vec<AutoConverter>)> = Vec::new();
-    for (e, plan) in graph.edges.values().zip(types.edges.iter()) {
-        let PortKey::Out(o) = &e.from.port else {
+    for e in graph.edges.values() {
+        let (PortKey::Out(o), PortKey::In(i)) = (&e.from.port, &e.to.port) else {
             continue;
         };
         let Some(mut t) = types.get(e.from.node, &PortKey::Out(o.clone())) else {
             continue;
         };
-        // A graph output takes its graph's interface type (default `out: Frame`).
-        let iface;
-        let plan = match output_type(graph, e.to.node) {
-            Some(dst) => match plan_conversion(t, dst) {
-                Ok(p) => {
-                    iface = p;
-                    &iface
-                }
-                Err(_) => continue,
-            },
-            None => plan,
+        // A graph output takes its graph's interface type (default `out: Frame`); any other
+        // input its inferred expected type. The plan is recomputed here rather than read from
+        // the inferred edge plans, which only cover edges the compiler accepts as they stand.
+        let Some(dst) =
+            output_type(graph, e.to.node).or_else(|| types.get(e.to.node, &PortKey::In(i.clone())))
+        else {
+            continue;
+        };
+        let Ok(plan) = plan_conversion(t, dst) else {
+            continue;
         };
         if plan.chain.is_empty() {
             continue;
@@ -139,6 +138,7 @@ pub fn insert_converters(graph: &mut Graph, registry: &NodeRegistry) -> bool {
                     bypass: false,
                     on_error: None,
                     pos,
+                    subgraph: None,
                 },
             );
             let eid = EdgeId::from_u128(derive(edge_raw, salt ^ 0xe0e0));
@@ -172,6 +172,7 @@ pub fn insert_converters(graph: &mut Graph, registry: &NodeRegistry) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -180,5 +181,30 @@ mod tests {
         assert_eq!(derive(42, 7), derive(42, 7));
         assert_ne!(derive(42, 7), derive(42, 8));
         assert_ne!(derive(42, 7), derive(43, 7));
+    }
+
+    #[test]
+    fn field_into_texture_input_gets_field_to_tex() {
+        let g: Graph = serde_json::from_value(serde_json::json!({
+            "schema": "luxgraph/graph@1.0.0", "id": "01JFG000000000000000GR0001", "name": "t",
+            "nodes": {
+                "00000000000000000000000001": {"id": "00000000000000000000000001", "ty": "lux.gen.gradient@1", "params": {}, "pos": [0.0, 0.0]},
+                "00000000000000000000000002": {"id": "00000000000000000000000002", "ty": "lux.conv.project@1", "params": {}, "pos": [0.0, 0.0]},
+                "00000000000000000000000003": {"id": "00000000000000000000000003", "ty": "lux.struct.graph_output@1", "params": {}, "pos": [0.0, 0.0]}
+            },
+            "edges": {
+                "000000000000000000000000E1": {"id": "000000000000000000000000E1", "from": {"node": "00000000000000000000000001", "port": {"Out": "out"}}, "to": {"node": "00000000000000000000000002", "port": {"In": "in"}}},
+                "000000000000000000000000E2": {"id": "000000000000000000000000E2", "from": {"node": "00000000000000000000000002", "port": {"Out": "out"}}, "to": {"node": "00000000000000000000000003", "port": {"In": "in"}}}
+            }
+        })).unwrap();
+        let reg = NodeRegistry::builtin();
+        let mut g2 = g.clone();
+        assert!(insert_converters(&mut g2, &reg));
+        assert!(
+            g2.nodes
+                .values()
+                .any(|n| n.ty.0 == AutoConverter::FieldToTex.node_type())
+        );
+        assert!(infer_types(&g2, &reg).diagnostics.is_empty());
     }
 }

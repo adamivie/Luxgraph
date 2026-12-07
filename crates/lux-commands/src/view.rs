@@ -79,6 +79,10 @@ pub(crate) enum GraphField {
     Interface,
     /// `settings`.
     Settings,
+    /// `exposed` (read-only here: edited by `ExposeParam` / `UnexposeParam`).
+    Exposed,
+    /// `presets` (read-only here: edited by `SavePreset` / `DeletePreset`).
+    Presets,
     /// `meta`.
     Meta,
     /// `ui`.
@@ -248,6 +252,8 @@ fn locate(path: &DocPath) -> Result<Where<'_>, ValidationReason> {
                 Some("name") => GraphField::Name,
                 Some("interface") => GraphField::Interface,
                 Some("settings") => GraphField::Settings,
+                Some("exposed") => GraphField::Exposed,
+                Some("presets") => GraphField::Presets,
                 Some("meta") => GraphField::Meta,
                 Some("ui") => GraphField::Ui,
                 _ => return Err(no_such(path)),
@@ -363,6 +369,10 @@ pub(crate) fn read_anchor(
                 GraphField::Name => to_json(&gr.name, path),
                 GraphField::Interface => to_json(&gr.interface, path),
                 GraphField::Settings => to_json(&gr.settings, path),
+                GraphField::Exposed if gr.exposed.is_empty() => Err(no_such(path)),
+                GraphField::Exposed => to_json(&gr.exposed, path),
+                GraphField::Presets if gr.presets.is_empty() => Err(no_such(path)),
+                GraphField::Presets => to_json(&gr.presets, path),
                 GraphField::Meta => Ok(gr.meta.clone()),
                 GraphField::Ui => Ok(gr.ui.clone()),
             }
@@ -503,7 +513,9 @@ pub(crate) fn decode_anchor(
         Anchor::Graph(g, field) => {
             graph(doc, g, path)?;
             match field {
-                GraphField::Schema | GraphField::Id => return Err(read_only(path)),
+                GraphField::Schema | GraphField::Id | GraphField::Exposed | GraphField::Presets => {
+                    return Err(read_only(path));
+                }
                 GraphField::Kind => {
                     let (t, s) = decode(v, path)?;
                     (Decoded::GraphKind(t), s)
@@ -660,7 +672,10 @@ pub(crate) fn is_read_only(anchor: Anchor, rest: &[Seg]) -> bool {
         Anchor::Node(..) => matches!(first, Some("id" | "ty")),
         // Edge endpoints change only through Connect/Disconnect (one edge per input).
         Anchor::Edge(..) => true,
-        Anchor::Graph(_, GraphField::Schema | GraphField::Id) => true,
+        Anchor::Graph(
+            _,
+            GraphField::Schema | GraphField::Id | GraphField::Exposed | GraphField::Presets,
+        ) => true,
         Anchor::Mixer(MixerField::Schema) => true,
         // Content identity of an asset changes only through Relink / SetStorage.
         Anchor::Asset(_) => !matches!(first, Some("name" | "meta" | "source")),

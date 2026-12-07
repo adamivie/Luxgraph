@@ -6,3 +6,4 @@ pub mod graph;
 pub mod mixer;
 pub mod output;
 pub mod stage;
+pub mod subgraph;

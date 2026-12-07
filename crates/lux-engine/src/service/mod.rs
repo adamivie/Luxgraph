@@ -107,22 +107,33 @@ impl EngineHandle for EngineLink {
 pub struct RegistryCatalog(pub Arc<NodeRegistry>);
 
 impl RegistryCatalog {
-    fn param(&self, type_id: &str, param: &str) -> Result<&ParamDescriptor, ParamCheckError> {
-        let ty = self
-            .0
-            .get(&NodeTypeRef(type_id.into()))
-            .ok_or(ParamCheckError::UnknownType)?;
-        ty.descriptor()
-            .params
-            .iter()
-            .find(|p| p.key == param)
-            .ok_or(ParamCheckError::UnknownParam)
+    fn param(&self, type_id: &str, param: &str) -> Result<ParamDescriptor, ParamCheckError> {
+        let find = |d: &lux_graph::NodeDescriptor| {
+            d.params
+                .iter()
+                .find(|p| p.key == param)
+                .cloned()
+                .ok_or(ParamCheckError::UnknownParam)
+        };
+        if let Some(ty) = self.0.get(&NodeTypeRef(type_id.into())) {
+            return find(ty.descriptor());
+        }
+        // Shader node types are prepared by `prepare_shader` (02 §10).
+        let ty = lux_graph::shader_node::cached(type_id).ok_or(ParamCheckError::UnknownType)?;
+        find(lux_graph::NodeType::descriptor(ty.as_ref()))
     }
 }
 
 impl NodeCatalog for RegistryCatalog {
     fn has_type(&self, type_id: &str) -> bool {
         self.0.get(&NodeTypeRef(type_id.into())).is_some()
+            || lux_graph::shader_node::cached(type_id).is_some()
+    }
+
+    fn prepare_shader(&self, source: &str) -> Result<String, String> {
+        lux_graph::shader_node::prepare(source)
+            .map(|t| lux_graph::NodeType::descriptor(t.as_ref()).ty.to_owned())
+            .map_err(|e| format!("E0701: {e}"))
     }
 
     fn param_default(&self, type_id: &str, param: &str) -> Option<Value> {

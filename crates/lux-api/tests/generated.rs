@@ -194,6 +194,12 @@ fn typescript_is_up_to_date() {
         &mut stale,
     );
     check(&dir.join("compat.ts"), compat_ts().as_bytes(), &mut stale);
+    // Node descriptors (02-20).
+    check(
+        &dir.join("nodes.ts"),
+        lux_graph::registry::descriptors_ts(&lux_graph::NodeRegistry::builtin()).as_bytes(),
+        &mut stale,
+    );
     finish(&stale);
 }
 

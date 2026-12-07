@@ -1,0 +1,281 @@
+//! Shader hot reload from files (02 §10.4).
+//!
+//! A shader node may name a WGSL file in its `file` param
+//! ([`SHADER_FILE_PARAM`]; absolute, or relative to the engine's working directory). A
+//! [`ShaderWatch`] thread (`lux-shader-watch`, never a real-time thread) polls the watched
+//! files' modification time and length and reads a file again when either changed. The
+//! Control service drains the reloads with [`ShaderWatch::reloads`] and applies each as a
+//! `SetShaderSource` command, so validation, undo and the compile follow the ordinary
+//! command path: an invalid edit is rejected and the node keeps rendering the last good
+//! source.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use lux_core::id::{GraphId, NodeId};
+use lux_model::Document;
+use lux_model::doc::graph::{ParamKey, SHADER_FILE_PARAM, SHADER_SOURCE_PARAM, SHADER_TYPE_PREFIX};
+
+/// How often the watcher polls the files.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// One watched shader node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Watched {
+    /// Graph.
+    pub graph: GraphId,
+    /// Shader node.
+    pub node: NodeId,
+    /// File.
+    pub path: PathBuf,
+}
+
+/// A changed shader file, read off the Control thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reload {
+    /// Graph.
+    pub graph: GraphId,
+    /// Shader node.
+    pub node: NodeId,
+    /// The file's new text.
+    pub source: String,
+}
+
+/// The shader nodes of `doc` that name a file (top-level graph nodes; inline subgraph
+/// content is edited through its host).
+#[must_use]
+pub fn watched_of(doc: &Document) -> Vec<Watched> {
+    let mut out = Vec::new();
+    for (gid, g) in &doc.graphs {
+        for n in g.nodes.values() {
+            if !n.ty.0.starts_with(SHADER_TYPE_PREFIX) {
+                continue;
+            }
+            let Some(path) = n
+                .params
+                .get(&ParamKey(SHADER_FILE_PARAM.into()))
+                .and_then(|v| v.0.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            out.push(Watched {
+                graph: *gid,
+                node: n.id,
+                path: PathBuf::from(path),
+            });
+        }
+    }
+    out
+}
+
+/// The current source of a shader node, if any.
+#[must_use]
+pub fn current_source<'d>(doc: &'d Document, graph: GraphId, node: NodeId) -> Option<&'d str> {
+    doc.graphs
+        .get(&graph)?
+        .nodes
+        .get(&node)?
+        .params
+        .get(&ParamKey(SHADER_SOURCE_PARAM.into()))?
+        .0
+        .as_str()
+}
+
+/// File stamp (modification time, length).
+type Stamp = (Option<SystemTime>, u64);
+
+fn stamp(path: &std::path::Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok(), m.len()))
+}
+
+/// The watcher thread handle. Dropping it stops the thread.
+#[derive(Debug)]
+pub struct ShaderWatch {
+    set: Option<Sender<Vec<Watched>>>,
+    reloads: Receiver<Reload>,
+    current: Vec<Watched>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ShaderWatch {
+    /// Starts the watcher thread.
+    ///
+    /// # Errors
+    /// The thread could not be spawned.
+    pub fn start() -> std::io::Result<Self> {
+        let (set_tx, set_rx) = crossbeam_channel::unbounded::<Vec<Watched>>();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let thread = std::thread::Builder::new()
+            .name("lux-shader-watch".into())
+            .spawn(move || run(&set_rx, &tx))?;
+        Ok(Self {
+            set: Some(set_tx),
+            reloads: rx,
+            current: Vec::new(),
+            thread: Some(thread),
+        })
+    }
+
+    /// Updates the watched set from `doc` (cheap when nothing changed). A newly watched file
+    /// is read once, so a node picks up edits made while it was not watched.
+    pub fn sync(&mut self, doc: &Document) {
+        let next = watched_of(doc);
+        if next != self.current {
+            if let Some(tx) = &self.set {
+                // The thread only stops when this handle drops.
+                let _ = tx.send(next.clone());
+            }
+            self.current = next;
+        }
+    }
+
+    /// Reloads read since the last call.
+    pub fn reloads(&self) -> Vec<Reload> {
+        self.reloads.try_iter().collect()
+    }
+}
+
+impl Drop for ShaderWatch {
+    fn drop(&mut self) {
+        // Disconnecting the set channel ends the thread's wait.
+        self.set = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn run(set: &Receiver<Vec<Watched>>, out: &Sender<Reload>) {
+    let mut watched: Vec<Watched> = Vec::new();
+    let mut stamps: HashMap<PathBuf, Stamp> = HashMap::new();
+    loop {
+        match set.recv_timeout(POLL_INTERVAL) {
+            Ok(next) => {
+                // Keep stamps of files still watched; new ones are read on this pass.
+                stamps.retain(|p, _| next.iter().any(|w| &w.path == p));
+                watched = next;
+                // Coalesce queued updates.
+                loop {
+                    match set.try_recv() {
+                        Ok(n) => watched = n,
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => return,
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let mut changed: HashMap<PathBuf, Option<String>> = HashMap::new();
+        for w in &watched {
+            if changed.contains_key(&w.path) {
+                continue;
+            }
+            let Some(now) = stamp(&w.path) else {
+                continue;
+            };
+            if stamps.get(&w.path) == Some(&now) {
+                continue;
+            }
+            stamps.insert(w.path.clone(), now);
+            changed.insert(w.path.clone(), std::fs::read_to_string(&w.path).ok());
+        }
+        for w in &watched {
+            if let Some(Some(source)) = changed.get(&w.path)
+                && out
+                    .send(Reload {
+                        graph: w.graph,
+                        node: w.node,
+                        source: source.clone(),
+                    })
+                    .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::time::Instant;
+
+    use super::*;
+
+    fn wait_for(w: &ShaderWatch, timeout: Duration) -> Vec<Reload> {
+        let start = Instant::now();
+        loop {
+            let r = w.reloads();
+            if !r.is_empty() || start.elapsed() > timeout {
+                return r;
+            }
+            // Blocking wait on the channel (no sleep): one reload or the timeout.
+            match w.reloads.recv_timeout(Duration::from_millis(50)) {
+                Ok(first) => return vec![first],
+                Err(_) => continue,
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_file_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("lux-shader-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.wgsl");
+        std::fs::write(&path, "first").unwrap();
+        let mut w = ShaderWatch::start().unwrap();
+        let (graph, node) = (GraphId::from_u128(1), NodeId::from_u128(2));
+        if let Some(tx) = &w.set {
+            tx.send(vec![Watched {
+                graph,
+                node,
+                path: path.clone(),
+            }])
+            .unwrap();
+        }
+        let first = wait_for(&w, Duration::from_secs(5));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].source, "first");
+        // A different length always changes the stamp, whatever the mtime granularity.
+        std::fs::write(&path, "second version").unwrap();
+        let second = wait_for(&w, Duration::from_secs(5));
+        assert_eq!(second.first().map(|r| r.source.as_str()), Some("second version"));
+        w.current.clear();
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watched_nodes_come_from_the_file_param() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/first-light");
+        let mut doc = lux_model::load_project(&root).unwrap().document;
+        let gid = GraphId::from_u128(3);
+        let g: lux_model::doc::graph::Graph = serde_json::from_value(serde_json::json!({
+            "schema": "luxgraph/graph@1.0.0",
+            "id": gid.to_string(),
+            "nodes": {
+                NodeId::from_u128(4).to_string(): {"id": NodeId::from_u128(4).to_string(), "ty": "user.shader:ab", "params": {"source": "x", "file": "/tmp/x.wgsl"}},
+                NodeId::from_u128(5).to_string(): {"id": NodeId::from_u128(5).to_string(), "ty": "user.shader:cd", "params": {"source": "y"}},
+                NodeId::from_u128(6).to_string(): {"id": NodeId::from_u128(6).to_string(), "ty": "lux.gen.solid@1", "params": {"file": "/tmp/y"}}
+            },
+            "edges": {}
+        }))
+        .unwrap();
+        doc.graphs.insert(gid, std::sync::Arc::new(g));
+        let w = watched_of(&doc);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].node, NodeId::from_u128(4));
+        assert_eq!(
+            current_source(&doc, gid, NodeId::from_u128(4)),
+            Some("x")
+        );
+    }
+}

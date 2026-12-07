@@ -51,7 +51,10 @@ impl FoldReport {
 
 /// Selection-algebra nodes: every output is a compile-rate `Selection`.
 #[must_use]
-pub fn is_compile_rate(registry: &NodeRegistry, inst: &lux_model::doc::graph::NodeInstance) -> bool {
+pub fn is_compile_rate(
+    registry: &NodeRegistry,
+    inst: &lux_model::doc::graph::NodeInstance,
+) -> bool {
     registry.get(&inst.ty).is_some_and(|t| {
         let d = t.descriptor();
         !d.outputs.is_empty()

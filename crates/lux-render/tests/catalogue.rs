@@ -166,7 +166,8 @@ fn texture_round_trip_through_texels() {
     let direct = run(&fx, &g.build()).frame(&fx);
     let mut g = G::default();
     g.node(1, "gen.gradient", grad);
-    g.node(2, "conv.project", json!({})).input(1, "out", 2, "in");
+    g.node(2, "conv.project", json!({}))
+        .input(1, "out", 2, "in");
     g.output(2, "out");
     let (ci, _) = common::compile_with(&fx, &g.build(), &NodeRegistry::builtin());
     assert_eq!(ci.program.textures.len(), 1, "{:?}", ci.program.diagnostics);
@@ -181,7 +182,8 @@ fn texture_round_trip_through_texels() {
     g.node(1, "gen.gradient", json!({"mode": "x", "extend": "clamp"}));
     g.node(2, "conv.field_to_tex", json!({"width": 64, "height": 8}))
         .input(1, "out", 2, "in");
-    g.node(3, "field.tex_as_field", json!({})).input(2, "out", 3, "in");
+    g.node(3, "field.tex_as_field", json!({}))
+        .input(2, "out", 3, "in");
     g.node(4, "fx.invert", json!({})).input(3, "out", 4, "in");
     g.output(4, "out");
     let f = run(&fx, &g.build()).frame(&fx);
@@ -204,7 +206,8 @@ fn texel_kernels_reject_pixel_bound_fields() {
     let fx = fixture();
     let mut g = G::default();
     g.node(1, "gen.sparkle", json!({}));
-    g.node(2, "conv.project", json!({})).input(1, "out", 2, "in");
+    g.node(2, "conv.project", json!({}))
+        .input(1, "out", 2, "in");
     g.output(2, "out");
     let (ci, _) = common::compile_with(&fx, &g.build(), &NodeRegistry::builtin());
     assert!(
@@ -212,4 +215,84 @@ fn texel_kernels_reject_pixel_bound_fields() {
         "{:?}",
         ci.program.diagnostics
     );
+}
+
+#[test]
+fn shift_strand_moves_whole_pixels_exactly() {
+    // Integer shifts read neighbours by exact integer indices: +1 then −1 is the identity,
+    // and a shift by +1 alone moves content.
+    let fx = fixture();
+    let mut g = G::default();
+    g.node(1, "gen.rainbow", json!({}));
+    g.output(1, "out");
+    let src = run(&fx, &g.build()).frame(&fx);
+    let mut g = G::default();
+    g.node(1, "gen.rainbow", json!({}));
+    g.node(2, "fx.shift_strand", json!({"offset": 1.0}))
+        .input(1, "out", 2, "in");
+    g.output(2, "out");
+    let one = run(&fx, &g.build()).frame(&fx);
+    assert!(src.iter().zip(&one).any(|(a, b)| !near(a[0], b[0], 1e-3)));
+    let mut g = G::default();
+    g.node(1, "gen.rainbow", json!({}));
+    g.node(2, "fx.shift_strand", json!({"offset": 1.0}))
+        .input(1, "out", 2, "in");
+    g.node(3, "fx.shift_strand", json!({"offset": -1.0}))
+        .input(2, "out", 3, "in");
+    g.output(3, "out");
+    let back = run(&fx, &g.build()).frame(&fx);
+    for (a, b) in src.iter().zip(&back) {
+        for k in 0..5 {
+            assert!(near(a[k], b[k], 1e-6), "{a:?} vs {b:?}");
+        }
+    }
+}
+
+#[test]
+fn strobe_runs_at_the_exact_rate_without_a_limiter() {
+    let fx = fixture();
+    let lit_frames = |rate: f32, frames: usize, dt: f32| -> Vec<bool> {
+        let mut g = G::default();
+        solid(&mut g, 1, [1.0, 1.0, 1.0]);
+        g.node(2, "fx.strobe", json!({"rate": rate, "duty": 0.5}))
+            .input(1, "out", 2, "in");
+        g.output(2, "out");
+        let mut r = run(&fx, &g.build());
+        (0..frames)
+            .map(|_| {
+                r.advance(dt);
+                r.frame(&fx)[0][0] > 0.5
+            })
+            .collect()
+    };
+    // 10 Hz over two seconds at 120 fps: 20 flashes, half the frames lit.
+    let lit = lit_frames(10.0, 240, 1.0 / 120.0);
+    let rising = lit.windows(2).filter(|w| !w[0] && w[1]).count();
+    assert!((19..=20).contains(&rising), "{rising} flashes");
+    let on = lit.iter().filter(|l| **l).count();
+    assert!((118..=122).contains(&on), "{on} lit frames");
+    // 60 Hz at 120 fps alternates every frame: no rate cap, no safe mode (09 Part D).
+    let lit = lit_frames(60.0, 24, 1.0 / 120.0);
+    assert!(lit.windows(2).all(|w| w[0] != w[1]), "{lit:?}");
+}
+
+#[test]
+fn fire_is_deterministic_and_lights_the_strands() {
+    let fx = fixture();
+    let frames = || {
+        let mut g = G::default();
+        g.node(1, "gen.fire", json!({}));
+        g.output(1, "out");
+        let mut r = run(&fx, &g.build());
+        (0..30)
+            .map(|_| {
+                r.advance(1.0 / 60.0);
+                r.frame(&fx)
+            })
+            .last()
+            .unwrap()
+    };
+    let a = frames();
+    assert!(a.iter().any(|p| p[0] > 0.05), "fire stays dark");
+    assert_eq!(a, frames());
 }

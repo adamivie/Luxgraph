@@ -122,6 +122,10 @@ macro_rules! for_each_type {
         $m!(crate::proto::GraphTypesParams);
         $m!(crate::proto::PortTypeInfo);
         $m!(crate::proto::GraphTypesResult);
+        $m!(crate::proto::GraphDiagnosticsParams);
+        $m!(crate::proto::GraphQuickFix);
+        $m!(crate::proto::GraphDiagnosticInfo);
+        $m!(crate::proto::GraphDiagnosticsResult);
         $m!(crate::proto::PixelGeometryParams);
         $m!(crate::proto::ParamsListParams);
         $m!(crate::proto::StreamOpenParams);
@@ -279,6 +283,11 @@ const METHODS: &[(&str, Option<&str>, Option<&str>)] = &[
         "graph.types",
         Some("GraphTypesParams"),
         Some("GraphTypesResult"),
+    ),
+    (
+        "graph.diagnostics",
+        Some("GraphDiagnosticsParams"),
+        Some("GraphDiagnosticsResult"),
     ),
     ("stage.pixel_geometry", Some("PixelGeometryParams"), None),
     ("stage.layout", None, Some("StageLayout")),

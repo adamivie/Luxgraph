@@ -1111,6 +1111,39 @@ pub struct GraphTypesResult {
     pub epoch: u64,
 }
 
+/// `graph.diagnostics` params (02 §19): the analysis diagnostics of a document graph.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GraphDiagnosticsParams {
+    /// Graph id.
+    pub graph: String,
+}
+
+/// One machine-applicable quick-fix (02 §19): apply `commands` as one `doc.apply` batch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GraphQuickFix {
+    /// Short label ("Replace with lux.gen.solid@1").
+    pub label: String,
+    /// `Command` JSON (01 §6), ready to apply in order.
+    #[specta(type = Vec<Unknown>)]
+    pub commands: Vec<Value>,
+}
+
+/// A diagnostic with its quick-fixes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GraphDiagnosticInfo {
+    /// The diagnostic.
+    pub diagnostic: wire::Diagnostic,
+    /// Fixes (may be empty).
+    pub fixes: Vec<GraphQuickFix>,
+}
+
+/// `graph.diagnostics` result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GraphDiagnosticsResult {
+    /// Diagnostics in compiler order.
+    pub diagnostics: Vec<GraphDiagnosticInfo>,
+}
+
 /// `stage.pixel_geometry` params / REST query (07 R2).
 #[derive(
     Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,

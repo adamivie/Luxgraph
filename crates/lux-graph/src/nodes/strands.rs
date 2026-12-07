@@ -120,10 +120,11 @@ const fn filter(
 // ---------------------------------------------------------------------------------------------
 // Lines
 
-/// Build-time per-pixel line tables (exact integers as `f32`, `< 2^24`).
+/// Build-time per-pixel line tables (exact integers as `f32`, `< 2^24`). A pixel `i` sits at
+/// position `k` of a line starting at `i − k·stride` (derived in the kernel from the pixel
+/// index, which saves a storage buffer).
 #[derive(Clone, Debug)]
 pub(crate) struct Lines {
-    first: Box<[f32]>,
     stride: Box<[f32]>,
     len: Box<[f32]>,
     k: Box<[f32]>,
@@ -136,18 +137,16 @@ impl Lines {
     pub(crate) fn of(t: &PixelTable, scope: u32) -> Self {
         let n = t.len as usize;
         let mut l = Self {
-            first: (0..n).map(|i| i as f32).collect(),
             stride: vec![0.0; n].into_boxed_slice(),
             len: vec![1.0; n].into_boxed_slice(),
             k: vec![0.0; n].into_boxed_slice(),
             listed: 0,
         };
         if scope == 1 {
-            for e in t.emitters.iter() {
+            for e in &t.emitters {
                 for j in 0..e.len {
                     let i = (e.first + j) as usize;
                     if i < n {
-                        l.first[i] = e.first as f32;
                         l.stride[i] = 1.0;
                         l.len[i] = e.len as f32;
                         l.k[i] = j as f32;
@@ -156,7 +155,7 @@ impl Lines {
             }
             return l;
         }
-        for s in t.strands.iter() {
+        for s in &t.strands {
             if s.stride == 0 {
                 for j in 0..s.len {
                     if let Some(&i) = t.strand_list.get((s.list_offset + j) as usize)
@@ -172,7 +171,6 @@ impl Lines {
                 if let Ok(i) = usize::try_from(i)
                     && i < n
                 {
-                    l.first[i] = s.first as f32;
                     l.stride[i] = s.stride as f32;
                     l.len[i] = s.len as f32;
                     l.k[i] = j as f32;
@@ -193,11 +191,18 @@ struct LineVals {
 }
 
 fn line_vals(b: &mut IrBuilder, l: &Lines) -> LineVals {
+    let stride = b.mask(l.stride.clone());
+    let len = b.mask(l.len.clone());
+    let k = b.mask(l.k.clone());
+    let idx = b.attr(PixelAttr::PixelIndex);
+    let neg_k = b.un(Op::Neg, k);
+    // Exact: every operand and the result are integers below 2^24.
+    let first = b.tri(Op::Fma, neg_k, stride, idx);
     LineVals {
-        first: b.mask(l.first.clone()),
-        stride: b.mask(l.stride.clone()),
-        len: b.mask(l.len.clone()),
-        k: b.mask(l.k.clone()),
+        first,
+        stride,
+        len,
+        k,
     }
 }
 

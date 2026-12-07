@@ -495,7 +495,7 @@ fn prepare_switch(
     one_hot[target] = 1.0;
     let w = match state.and_then(|s| s.as_any_mut().downcast_mut::<SwitchState>()) {
         Some(st) => {
-            if !st.init || !(fade > 0.0) {
+            if !st.init || fade.is_nan() || fade <= 0.0 {
                 st.weights = one_hot;
                 st.init = true;
             } else {

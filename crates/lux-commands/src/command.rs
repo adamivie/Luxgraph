@@ -10,8 +10,10 @@
 //! Values are carried as `serde_json::Value` in the canonical JSON encoding of the target
 //! (typed by the property schema at apply time, 01 §6.2).
 
+use std::collections::BTreeMap;
+
 use lux_core::id::{
-    AssetId, BusId, ControllerId, EdgeId, GraphId, InsertId, NodeId, PropId, TrackId,
+    AssetId, BusId, ControllerId, EdgeId, GraphId, InsertId, NodeId, PresetId, PropId, TrackId,
 };
 use lux_model::doc::asset::{AssetRef, AssetStorage};
 use lux_model::doc::mixer::{ClipSlot, InsertOwner, Send, SendOwner, SlotClip, TrackScope};
@@ -129,6 +131,16 @@ impl Command {
                 GraphCommand::SetParam { param, .. } => ("Set", param.as_str()),
                 GraphCommand::MoveNodes { .. } => ("Move", "nodes"),
                 GraphCommand::SetBypass { .. } => ("Bypass", "node"),
+                GraphCommand::SetSubgraph { .. } => ("Change", "subgraph"),
+                GraphCommand::ExposeParam { .. } => ("Expose", "param"),
+                GraphCommand::UnexposeParam { .. } => ("Unexpose", "param"),
+                GraphCommand::GroupIntoSubgraph { .. } => ("Group", "into subgraph"),
+                GraphCommand::ExplodeSubgraph { .. } => ("Explode", "subgraph"),
+                GraphCommand::SavePreset { .. } => ("Save", "preset"),
+                GraphCommand::DeletePreset { .. } => ("Delete", "preset"),
+                GraphCommand::RecallPreset { .. } => ("Recall", "preset"),
+                GraphCommand::ApplyNodePreset { .. } => ("Apply", "node preset"),
+                GraphCommand::SetShaderSource { .. } => ("Edit", "shader"),
             },
             Self::Mixer(c) => match c {
                 MixerCommand::AddTrack { .. } => ("Add", "track"),
@@ -326,6 +338,50 @@ pub enum StageCommand {
     },
 }
 
+/// Node and edge order of a graph (`ReplaceGraph::order`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphOrder {
+    /// Node ids in graph order.
+    #[serde(default)]
+    pub nodes: Vec<NodeId>,
+    /// Edge ids in graph order.
+    #[serde(default)]
+    pub edges: Vec<EdgeId>,
+}
+
+impl GraphOrder {
+    /// The order of `graph`.
+    #[must_use]
+    pub fn of(graph: &lux_model::doc::graph::Graph) -> Self {
+        Self {
+            nodes: graph.nodes.keys().copied().collect(),
+            edges: graph.edges.keys().copied().collect(),
+        }
+    }
+
+    /// Reorders `graph`: listed ids first (in list order), the rest after in their order.
+    pub fn apply(&self, graph: &mut lux_model::doc::graph::Graph) {
+        let rank_n: std::collections::HashMap<NodeId, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (*k, i))
+            .collect();
+        let rank_e: std::collections::HashMap<EdgeId, usize> = self
+            .edges
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (*k, i))
+            .collect();
+        graph
+            .nodes
+            .sort_by_cached_key(|k, _| rank_n.get(k).copied().unwrap_or(usize::MAX));
+        graph
+            .edges
+            .sort_by_cached_key(|k, _| rank_e.get(k).copied().unwrap_or(usize::MAX));
+    }
+}
+
 /// Graph commands (02 §4.7, M1a subset).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -345,6 +401,11 @@ pub enum GraphCommand {
     ReplaceGraph {
         /// Graph JSON (must carry the same id).
         graph: Value,
+        /// Node / edge order to restore (JSON objects do not keep order). Inverses always
+        /// carry it so undo restores the graph exactly; ids it does not list keep their
+        /// payload order after the listed ones.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<GraphOrder>,
     },
     /// Add a node (`Node` JSON; type checked against the [`NodeCatalog`](crate::NodeCatalog)).
     AddNode {
@@ -416,6 +477,109 @@ pub enum GraphCommand {
         node: NodeId,
         /// Bypassed.
         bypass: bool,
+    },
+    /// Set (or, with `None`, clear) the content of a subgraph node (02 §4.3: link to a
+    /// library graph, embed a copy, unlink). `SubgraphRef` JSON. Linking a graph that
+    /// (transitively) contains this graph is rejected.
+    SetSubgraph {
+        /// Graph holding the subgraph node.
+        graph: GraphId,
+        /// The subgraph node.
+        node: NodeId,
+        /// New content (`{"Inline": Graph}` / `{"Linked": {"library": id}}`).
+        #[serde(default)]
+        subgraph: Option<Value>,
+    },
+    /// Declare (or replace, by key) an exposed param of a graph (`ExposedParam` JSON) at
+    /// `index` of the graph's exposed order (append, or keep the position when replacing, if
+    /// `None`).
+    ExposeParam {
+        /// Graph declaring the param.
+        graph: GraphId,
+        /// `ExposedParam` JSON.
+        param: Value,
+        /// Position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Remove an exposed param declaration.
+    UnexposeParam {
+        /// Graph.
+        graph: GraphId,
+        /// Exposed key.
+        key: String,
+    },
+    /// Move `nodes` into a new inline subgraph node (02 §4.7 `GroupIntoSubgraph`): edges
+    /// crossing the boundary become interface ports of the inner graph. The inner nodes keep
+    /// their ids; interface nodes and edges get ids derived from `host`.
+    GroupIntoSubgraph {
+        /// Graph.
+        graph: GraphId,
+        /// Nodes to group (at least one; no graph input/output nodes).
+        nodes: Vec<NodeId>,
+        /// Id of the new subgraph node (`None` → server-generated).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<NodeId>,
+        /// Name of the inner graph and label of the node.
+        #[serde(default)]
+        name: String,
+    },
+    /// Inline a subgraph node's content one level into its graph (02 §4.7
+    /// `ExplodeSubgraph`). The inner nodes take the ids the compiler gave them at run time,
+    /// so their state survives.
+    ExplodeSubgraph {
+        /// Graph.
+        graph: GraphId,
+        /// The subgraph node.
+        node: NodeId,
+    },
+    /// Store a graph preset (`GraphPreset` JSON; `id` optional). An empty `values` list
+    /// captures the current values of the preset's `scope`.
+    SavePreset {
+        /// Graph.
+        graph: GraphId,
+        /// `GraphPreset` JSON.
+        preset: Value,
+        /// Position in the preset order (append if `None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Delete a graph preset.
+    DeletePreset {
+        /// Graph.
+        graph: GraphId,
+        /// Preset.
+        preset: PresetId,
+    },
+    /// Edit recall of a graph preset (02 §16.2): writes its values into the document as one
+    /// undoable step. Live params take the value-only fast path; values for nodes or params
+    /// that no longer exist are skipped with a warning.
+    RecallPreset {
+        /// Graph.
+        graph: GraphId,
+        /// Preset.
+        preset: PresetId,
+    },
+    /// Apply a node preset (02 §16.1 `NodePreset` values) to one node as one undoable step;
+    /// `null` resets a param to its default.
+    ApplyNodePreset {
+        /// Graph.
+        graph: GraphId,
+        /// Node.
+        node: NodeId,
+        /// Values by param key.
+        values: BTreeMap<String, Option<Value>>,
+    },
+    /// Replace the WGSL source of a shader node (02 §10): the source is stored in the node's
+    /// `source` param and the node type follows the source's content hash
+    /// (`user.shader:<hash>`), so an edit recompiles exactly that node (hot reload).
+    SetShaderSource {
+        /// Graph.
+        graph: GraphId,
+        /// Shader node.
+        node: NodeId,
+        /// WGSL source with `//!` directives.
+        source: String,
     },
 }
 

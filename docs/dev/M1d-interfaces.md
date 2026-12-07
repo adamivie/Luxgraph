@@ -615,3 +615,103 @@ whole show on the CPU" clause of V20.
   * `RemoveClipSlot { track, slot }`, which clears or shifts `autoplay` (the inverse restores it);
   * `SetSlotClip { track, slot, clip }`: the graph must exist, and a clip id appears in one slot per track.
 * `has_stop`, `autoplay` and `launch_quantize` remain generic `Set`s.
+
+## Completion (catalogue: 02-8, 02-13, 02-14, 02-23)
+
+### `lux-graph` nodes (`crates/lux-graph/src/nodes`)
+
+* **New modules.** All are registered by `NodeRegistry::builtin()`, in the order
+  `… ctl, math, conv, fields, strands, utility, texture, fire`.
+  * `math`: `lux.ctl.math` (24 ops), `map_range`, `clamp`, `mix`, `curve`, `compare`,
+    `select` and `quantize`. These are lifted: they run at control rate on control inputs and
+    become a pointwise kernel when any input is per-pixel. The module also has `logic`,
+    `color_compose` (hsv / oklch / rgbw / kelvin), `color_split`, `palette`, `vec_compose`
+    and `vec_split`, plus the stateful `slew`, `random`, `noise1d` and `edge` (Schmitt).
+    Public helpers: `kelvin_rgb`, `oklch_rgb`, `rgb_oklch`, `rgb_hsv`, `slew_step`, `schmitt`.
+  * `conv`: `lux.conv.fill`, `rasterize`, `gray`, `vec_to_color`, `edge` (Schmitt at 0.5 with
+    hysteresis 0.1), `pulse`, `selection_mask` and `selection_field`. There is one registered
+    node per `AutoConverter`, which `tests/compiler.rs` asserts.
+  * `fields`:
+    * generators `lux.gen.plasma`, `bars`, `strobe_gen` and `color_wash`;
+    * fields `lux.field.sphere`, `plane_wave`, `radial`, `noise3d`, `box`, `cylinder`, `cone`,
+      `sdf_op`, `sweep`, `distance`, `coords` and `transform`.
+
+    Every field takes an optional `pos: Field<Vec3>` input. That input is the coordinate form
+    of 02 `WithCtx`: a domain transform is a field feeding `pos`.
+  * `strands`:
+    * topology nodes `lux.topo.strand_gradient`, `per_prop`, `prop_index_fx`,
+      `single_strand`, `comet`, `twinkle` and `bars_buffer`;
+    * effects `lux.fx.strobe`, `trails`, `mirror`, `pixelate`, `blur`, `shift_strand`,
+      `vignette`, `rotate`, `zoom`, `translate` and `kaleidoscope`.
+
+    Line effects use build-time per-pixel line tables (`stride`, `len`, `k`) over strand or
+    prop scope; the line start `i − k·stride` is derived from `PixelIndex`. Neighbours are read
+    through exact-integer `FrameLoadAt`, and every line kernel fits 16 storage buffers even
+    when fused. Strobes run at exactly the
+    requested rate, with no limiter: `rate` is in Hz over [0, 60], or synced at 1/64..64 beats.
+  * `utility`: `lux.struct.reroute`, `lux.debug.probe_view`, `index_view` and `timer`.
+  * `texture`: `lux.conv.field_to_tex` (params `width` / `height`), `lux.conv.project`
+    (`filter`: bilinear | mip, `lod`) and `lux.field.tex_as_field`.
+  * `fire`: `lux.gen.fire`, a CPU node implementing Fire2012 per strand. It is preallocated at
+    build and runs at most 8 steps per frame. Wind couples neighbouring strands, and the
+    palette is `color_1..4` with stops.
+* **`registry::Category`** gains `Field`, `Conversion` and `Debug`.
+* **Ramp defaults.** `fx.posterize` `smoothness` and `fx.threshold` `softness` now default
+  to 0.2 instead of 0.05. The ramp slope is 1.5 / width, and it multiplies a one-ULP f16
+  input difference; at 0.2 that stays inside the parity budget.
+
+### `lux-graph` compiler (shared files, additive)
+
+* **`autoconv::insert_converters(&mut Graph, &NodeRegistry) -> bool`** runs as a pre-pass on
+  the compiler's private copy, inside `prepare_graph`.
+  * Every edge whose `plan_conversion(src, expected)` chain needs a converter node is
+    rewritten. The chain is recomputed from the inferred port types, not read from the
+    accepted-edge plans.
+  * `Rasterize` and control-rate `Gray` / `VecToColor` stay register bindings.
+  * Hidden node and edge ids are `derive(edge, (tag << 8) | k)`.
+  * A graph output takes its interface type (default `Frame`).
+* **`classify`** is driven by `plan_conversion`. An empty chain, or a control-source `Gray`
+  or `VecToColor`, is a binding; `[Rasterize]` rasterizes. Any other chain still present at
+  classification time is `E0201`.
+* **`infer::resolve_vars`** is now `pub(crate)`. A `Selection` source lifts a lifted input to
+  per-pixel `Scalar`, through `conv.selection_field`.
+* **Textures.**
+  * `Value::Texture(u16)` and the step `VStep::Texel`.
+  * A kernel whose first output is `Texture` (`conv.field_to_tex`) is re-lowered together
+    with its upstream field kernels into one `Step::TexelKernel`. That kernel runs over a
+    texel `PixelTable`: a planar inverse projection of the stage bounds, built by
+    `texel_table`.
+  * `GraphProgram.texel_tables: Box<[Arc<PixelTable>]>` holds those tables.
+  * A texel kernel that reads per-pixel-bound inputs (for example `gen.sparkle`) is `E0202`.
+
+### `lux-render`
+
+* **`vm::KernelEnv.textures: [Option<&CpuImage>; MAX_INPUTS]`.**
+  * `Op::SampleTex` samples `sample_level(u, v, lod)`.
+  * The channel `imm & 0xff` maps 0, 1, 2 to RGB, `A` to plane 3 and `W` to 0.
+* **`GraphRuntime`** owns `textures: Box<[CpuImage]>` (with mips when declared) and
+  `texel_frames`.
+  * `Step::TexelKernel` runs the texel program, then copies RGBA into the image and rebuilds
+    its mips.
+  * The steady state does not allocate (`zero_alloc` stays green).
+* **GPU.** Programs with texture steps report `I01-GPU-FALLBACK` and run on the CPU.
+
+### Tests
+
+* `lux-render/tests/catalogue.rs` holds analytic goldens: colour fx, `comp.over`, lifted
+  math, converter insertion, texture round trip, implicit `tex_as_field`, and `E0202`.
+* The catalogue parity harness (`lux-engine/tests/gpu_parity`) enumerates every node whose
+  first output is per-pixel or `Texture`. Each input is fed a source of its own type, found
+  in the registry.
+
+### Known gaps
+
+* **`gen.image`** is not registered: it needs the M2 asset pipeline.
+* **Texture programs on GPU** use the CPU fallback.
+* **`WithCtx`** is expressed as `pos` inputs and the coordinate-transform nodes.
+* **Frame `mirror` and `kaleidoscope`** are line-based or coordinate-based.
+* **List strands:** pixels on strands stored as index lists are unchanged by line effects.
+* **`fx.strobe` trigger input** flashes for the trigger frame only.
+* **Stateful nodes reset on recompile:** `gen.fire` state, and the `single_strand` step
+  counter (which wraps at 2²⁰).
+* **Control-rate only:** `ctl.color_compose`, `color_split` and `palette`.

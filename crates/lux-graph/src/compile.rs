@@ -248,9 +248,19 @@ impl GraphCompiler {
         cx: &CompileCx<'_>,
         taps: &[(NodeId, smol_str::SmolStr)],
     ) -> CompiledInstance {
+        // Shader nodes are typed by their source (02 §10): register this graph's shader types.
+        let (registry, shader_diags) = cx.registry.with_shader_nodes(graph);
+        let local;
+        let cx = if let std::borrow::Cow::Owned(r) = &registry {
+            local = CompileCx { registry: r, ..*cx };
+            &local
+        } else {
+            cx
+        };
         let (prepared, mut fold) = prepare_graph(graph, cx.registry);
         let graph = prepared.as_ref().unwrap_or(graph);
         let mut a = Analysis::run(graph, cx.registry);
+        a.diags.extend(shader_diags);
         let pixels = cx.stage.table().len;
         if a.fatal {
             // Still typed for `graph.types` (a schema or kind error does not hide the ports).
@@ -288,15 +298,29 @@ impl GraphCompiler {
     /// Validation only (no build, no param allocation), for diagnostics.
     #[must_use]
     pub fn validate(&self, graph: &Graph, cx: &CompileCx<'_>) -> Vec<Diagnostic> {
-        let (prepared, _) = prepare_graph(graph, cx.registry);
-        Analysis::run(prepared.as_ref().unwrap_or(graph), cx.registry).diags
+        let (registry, mut diags) = cx.registry.with_shader_nodes(graph);
+        let (prepared, _) = prepare_graph(graph, &registry);
+        diags.extend(Analysis::run(prepared.as_ref().unwrap_or(graph), &registry).diags);
+        diags
     }
+}
+
+/// The compiler's analysis diagnostics of `graph` without a stage (02 §19 `graph.diagnostics`):
+/// shader reflection, schema and kind checks, node resolution, edge validation, cycles and
+/// typing. Build-time diagnostics (selections, params needing the stage) are not included.
+#[must_use]
+pub fn check(graph: &Graph, registry: &NodeRegistry) -> Vec<Diagnostic> {
+    let (registry, mut diags) = registry.with_shader_nodes(graph);
+    let (prepared, _) = prepare_graph(graph, &registry);
+    diags.extend(Analysis::run(prepared.as_ref().unwrap_or(graph), &registry).diags);
+    diags
 }
 
 /// The compiler's typing phases on `graph` (no schema or graph-kind check, no build): the
 /// implementation of [`crate::infer::infer_types`].
 pub(crate) fn analyze_types(graph: &Graph, registry: &NodeRegistry) -> crate::infer::ResolvedTypes {
-    Analysis::typed(graph, registry).resolved_types()
+    let (registry, _) = registry.with_shader_nodes(graph);
+    Analysis::typed(graph, &registry).resolved_types()
 }
 
 /// The compiler's private rewrite of `graph` (the fold phase [`crate::fold::fold_constants`],
@@ -1862,11 +1886,8 @@ impl<'a> Builder<'a> {
                     ) {
                         (Ok(kernel), Ok(texture)) => {
                             self.kernels.push(prog);
-                            self.textures.push(crate::program::TextureDesc {
-                                w,
-                                h,
-                                mips: true,
-                            });
+                            self.textures
+                                .push(crate::program::TextureDesc { w, h, mips: true });
                             self.texel_tables.push(Arc::new(texel_table(
                                 self.cx.stage.table(),
                                 w,

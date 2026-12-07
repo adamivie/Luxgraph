@@ -19,7 +19,9 @@ use lux_model::doc::graph::{Elem, PortType};
 
 use crate::ir::{Channel, IrBuilder, PixelAttr};
 use crate::params::ParamRefs;
-use crate::registry::{Category, NodeDescriptor, NodeRegistry, ParamDescriptor, PortDescriptor, Unit};
+use crate::registry::{
+    Category, NodeDescriptor, NodeRegistry, ParamDescriptor, PortDescriptor, Unit,
+};
 
 use super::common::{Def, Kern, desc, enumeration, float, int, port, pv};
 
@@ -33,8 +35,22 @@ pub const TEX_AS_FIELD: &str = "lux.field.tex_as_field@1";
 const TEX_IN: &[PortDescriptor] = &[port("in", "Texture", PortType::Texture, true)];
 
 const F2T_PARAMS: &[ParamDescriptor] = &[
-    int("width", "Width", 1, 4096, 128, "Texture width in texels (structural)."),
-    int("height", "Height", 1, 4096, 64, "Texture height in texels (structural)."),
+    int(
+        "width",
+        "Width",
+        1,
+        4096,
+        128,
+        "Texture width in texels (structural).",
+    ),
+    int(
+        "height",
+        "Height",
+        1,
+        4096,
+        64,
+        "Texture height in texels (structural).",
+    ),
 ];
 
 static F2T_DESC: NodeDescriptor = desc(
@@ -108,11 +124,7 @@ static TAF_DESC: NodeDescriptor = desc(
 fn lower_sample(b: &mut IrBuilder, p: &ParamRefs, mip: &bool) -> Result<(), Diagnostic> {
     let u = b.attr(PixelAttr::PosNormX);
     let v = b.attr(PixelAttr::PosNormY);
-    let lod = if *mip {
-        pv(b, p, "lod")
-    } else {
-        b.konst(0.0)
-    };
+    let lod = if *mip { pv(b, p, "lod") } else { b.konst(0.0) };
     let [r, g, bl, a] =
         [Channel::R, Channel::G, Channel::B, Channel::A].map(|c| b.sample_tex(0, c, u, v, lod));
     let zero = b.konst(0.0);

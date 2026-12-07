@@ -6,6 +6,7 @@
 mod golden;
 mod props;
 mod scenarios;
+mod subgraphs;
 
 use std::time::Instant;
 

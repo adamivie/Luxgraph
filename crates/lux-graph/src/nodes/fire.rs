@@ -71,7 +71,14 @@ const FIRE_PARAMS: &[ParamDescriptor] = &[
         Unit::Hz,
         "Simulation steps per second.",
     ),
-    int("stops", "Stops", 2, 4, 4, "Palette colours above black (structural)."),
+    int(
+        "stops",
+        "Stops",
+        2,
+        4,
+        4,
+        "Palette colours above black (structural).",
+    ),
     color(
         "color_1",
         "Colour 1",
@@ -97,8 +104,24 @@ const FIRE_PARAMS: &[ParamDescriptor] = &[
         "Hottest flame colour.",
     ),
     seed(),
-    float("intensity", "Intensity", 0.0, 4.0, 1.0, Unit::None, "Output scale."),
-    float("white", "White", 0.0, 1.0, 0.0, Unit::None, "Added to the W channel of lit pixels."),
+    float(
+        "intensity",
+        "Intensity",
+        0.0,
+        4.0,
+        1.0,
+        Unit::None,
+        "Output scale.",
+    ),
+    float(
+        "white",
+        "White",
+        0.0,
+        1.0,
+        0.0,
+        Unit::None,
+        "Added to the W channel of lit pixels.",
+    ),
 ];
 
 static FIRE_DESC: NodeDescriptor = desc(
@@ -108,7 +131,12 @@ static FIRE_DESC: NodeDescriptor = desc(
     "Flames rising along every strand: per-strand heat diffusion with cooling, sparks at the \
      base and wind between neighbouring strands (explicit CPU node).",
     &[],
-    &[port("out", "Out", PortType::PixelSignal(Elem::Color), false)],
+    &[port(
+        "out",
+        "Out",
+        PortType::PixelSignal(Elem::Color),
+        false,
+    )],
     FIRE_PARAMS,
 );
 
@@ -250,11 +278,17 @@ impl CpuNode for Fire {
         };
         let gain = p.f32(self.offs.intensity);
         let white = p.f32(self.offs.white);
-        for x in [&mut *out.r, &mut *out.g, &mut *out.b, &mut *out.w, &mut *out.a] {
+        for x in [
+            &mut *out.r,
+            &mut *out.g,
+            &mut *out.b,
+            &mut *out.w,
+            &mut *out.a,
+        ] {
             x.fill(0.0);
         }
         out.a.fill(1.0);
-        for s in self.strands.iter() {
+        for s in &self.strands {
             for k in 0..s.len {
                 let i = i64::from(s.first) + i64::from(k) * i64::from(s.stride);
                 let Ok(i) = usize::try_from(i) else { continue };

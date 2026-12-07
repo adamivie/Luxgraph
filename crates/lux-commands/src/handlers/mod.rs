@@ -12,6 +12,7 @@ pub mod mixer;
 pub mod project;
 pub mod set;
 pub mod stage;
+pub mod subgraph;
 pub(crate) mod util;
 
 use lux_model::Document;

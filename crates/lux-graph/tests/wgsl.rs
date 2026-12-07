@@ -147,7 +147,8 @@ fn every_catalogue_kernel_validates() {
         ] {
             let ci = compile(&chain(&reg, &ch), &reg, fusion);
             for k in ci.program.kernels.iter() {
-                let w = emit_program(k, &[], &cx).unwrap();
+                let w = emit_program(k, &[], &cx)
+                    .unwrap_or_else(|e| panic!("{ty} ({fusion:?}): {e:?}"));
                 if let Err(e) = validate(&w.source) {
                     panic!("{ty} ({fusion:?}): {e}\n{}", w.source);
                 }

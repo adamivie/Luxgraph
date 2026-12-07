@@ -671,9 +671,9 @@ pub(crate) fn prepare_phase(
 }
 
 /// Builds a phase-driven kernel whose lowering reads the phase as `derived(0)`.
-pub(crate) fn phase_kernel<C: Send + 'static>(cfg: C, lower: LowerFn<C>) -> BuiltNode
+pub(crate) fn phase_kernel<C>(cfg: C, lower: LowerFn<C>) -> BuiltNode
 where
-    C: AsRef<PhaseParams>,
+    C: AsRef<PhaseParams> + Send + 'static,
 {
     Kern::built_with(cfg, lower, 1, |c, cx, d, s| {
         prepare_phase(c.as_ref(), cx, d, s);

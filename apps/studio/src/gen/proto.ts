@@ -367,6 +367,34 @@ export type GesturePreemptedMsg = {
 	by: number,
 };
 
+/**  A diagnostic with its quick-fixes. */
+export type GraphDiagnosticInfo = {
+	/**  The diagnostic. */
+	diagnostic: Diagnostic,
+	/**  Fixes (may be empty). */
+	fixes: GraphQuickFix[],
+};
+
+/**  `graph.diagnostics` params (02 §19): the analysis diagnostics of a document graph. */
+export type GraphDiagnosticsParams = {
+	/**  Graph id. */
+	graph: string,
+};
+
+/**  `graph.diagnostics` result. */
+export type GraphDiagnosticsResult = {
+	/**  Diagnostics in compiler order. */
+	diagnostics: GraphDiagnosticInfo[],
+};
+
+/**  One machine-applicable quick-fix (02 §19): apply `commands` as one `doc.apply` batch. */
+export type GraphQuickFix = {
+	/**  Short label ("Replace with lux.gen.solid@1"). */
+	label: string,
+	/**  `Command` JSON (01 §6), ready to apply in order. */
+	commands: unknown[],
+};
+
 /**  `graph.types` params (07 R8). */
 export type GraphTypesParams = {
 	/**  Graph id. */

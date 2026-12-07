@@ -209,6 +209,10 @@ pub struct ControlService {
     tap: lux_show::tap_tempo::TapTempo,
     /// Time base of the tap timestamps.
     tap_base: Instant,
+    /// Shader file hot reload (02 §10.4); `None` if the watcher thread could not start.
+    shaders: Option<crate::shader_watch::ShaderWatch>,
+    /// Document rev the shader watch set was last synced at.
+    shaders_rev: Option<lux_core::DocRev>,
 }
 
 impl std::fmt::Debug for ControlService {
@@ -250,6 +254,10 @@ impl ControlService {
             pending_projects: HashMap::new(),
             tap: lux_show::tap_tempo::TapTempo::new(),
             tap_base: Instant::now(),
+            shaders: crate::shader_watch::ShaderWatch::start()
+                .map_err(|e| tracing::warn!("shader hot reload unavailable: {e}"))
+                .ok(),
+            shaders_rev: None,
         };
         // The hub replays the latest history state to every new subscriber; publish the boot
         // state (empty, or the recovered journal's) so a client never keeps a stale one from
@@ -292,6 +300,7 @@ impl ControlService {
             self.publish_outcome(&o);
         }
         self.host.tick(now);
+        self.reload_shaders(now);
         for (token, r) in self.host.project_poll(&mut self.processor) {
             let reply = self.pending_projects.remove(&token).flatten();
             let r = r.map(|done| self.project_done(done));
@@ -312,6 +321,52 @@ impl ControlService {
             }
         }
         !self.stop
+    }
+
+    /// Applies changed shader files as `SetShaderSource` commands (02 §10.4). A source that
+    /// does not validate is rejected by the command and the node keeps its last good one.
+    fn reload_shaders(&mut self, now: Instant) {
+        let Some(watch) = self.shaders.as_mut() else {
+            return;
+        };
+        let rev = self.processor.doc().rev;
+        if self.shaders_rev != Some(rev) {
+            watch.sync(self.processor.doc());
+            self.shaders_rev = Some(rev);
+        }
+        for r in watch.reloads() {
+            let doc = self.processor.doc();
+            if crate::shader_watch::current_source(doc, r.graph, r.node) == Some(r.source.as_str())
+            {
+                continue;
+            }
+            let env = CommandEnvelope {
+                client: ClientId::SYSTEM,
+                seq: 0,
+                commands: vec![lux_commands::Command::Graph(
+                    lux_commands::GraphCommand::SetShaderSource {
+                        graph: r.graph,
+                        node: r.node,
+                        source: r.source,
+                    },
+                )],
+                label: Some("Reload shader".into()),
+                undo: lux_commands::UndoPolicy::Record,
+                group: None,
+                base_rev: None,
+                dry_run: false,
+            };
+            match self.processor.apply(
+                env,
+                &Origin::system(),
+                self.catalog.as_ref(),
+                false,
+                now,
+            ) {
+                Ok(o) => self.publish_outcome(&o),
+                Err(e) => tracing::warn!("shader reload of node {} rejected: {e}", r.node),
+            }
+        }
     }
 
     fn send(&mut self, msg: Outbound) {
@@ -591,6 +646,10 @@ impl ControlService {
                 .host
                 .graph_types(self.processor.doc(), p)
                 .map(ControlResponse::Json),
+            RequestBody::GraphDiagnostics(p) => {
+                crate::graph_fixes::graph_diagnostics(self.processor.doc(), p)
+                    .map(ControlResponse::Json)
+            }
             RequestBody::PixelGeometry(p) => {
                 self.host.pixel_geometry(p).map(ControlResponse::Bytes)
             }

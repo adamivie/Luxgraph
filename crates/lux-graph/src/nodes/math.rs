@@ -248,7 +248,7 @@ fn math_op(b: &mut IrBuilder, op: u32, x: Val, y: Val) -> Val {
         16 => b.un(Op::Sqrt, x),
         17 => b.un(Op::Exp, x),
         18 => b.un(Op::Log, x),
-        19 | 20 | 21 => {
+        19..=21 => {
             let a = b.mul(x, tau);
             b.un(
                 match op {
@@ -1176,8 +1176,8 @@ static VEC_SPLIT_DESC: NodeDescriptor = ctl(
 
 fn eval_vec_split(_: &(), i: &[[f32; 4]], _: &EvalCtx<'_>, o: &mut [[f32; 4]]) {
     let v = input(i, 0);
-    for k in 0..3 {
-        set_out(o, k, [v[k], 0.0, 0.0, 0.0]);
+    for (k, x) in v.iter().take(3).enumerate() {
+        set_out(o, k, [*x, 0.0, 0.0, 0.0]);
     }
 }
 
@@ -1298,7 +1298,7 @@ static SLEW_DESC: NodeDescriptor = ctl(
 pub fn slew_step(cur: f32, target: f32, dt: f32, rise: f32, fall: f32, exp: bool) -> f32 {
     let up = target > cur;
     let tc = if up { rise } else { fall };
-    if !(tc > 0.0) || dt <= 0.0 {
+    if tc.is_nan() || tc <= 0.0 || dt <= 0.0 {
         return if tc > 0.0 { cur } else { target };
     }
     if exp {
@@ -1848,13 +1848,13 @@ mod tests {
     fn colour_space_roundtrips() {
         for c in [[1.0, 0.0, 0.0], [0.2, 0.5, 0.9], [0.7, 0.7, 0.1]] {
             let h = rgb_hsv(c);
-            for k in 0..3 {
-                assert!((math::hsv2rgb(h[0], h[1], h[2], k as u32) - c[k]).abs() < 1e-5);
+            for (k, ck) in c.iter().enumerate() {
+                assert!((math::hsv2rgb(h[0], h[1], h[2], k as u32) - ck).abs() < 1e-5);
             }
             let l = rgb_oklch(c);
             let back = oklch_rgb(l[0], l[1], l[2]);
-            for k in 0..3 {
-                assert!((back[k] - c[k]).abs() < 1e-3, "{c:?} {back:?}");
+            for (b, ck) in back.iter().zip(c) {
+                assert!((b - ck).abs() < 1e-3, "{c:?} {back:?}");
             }
         }
         let w = kelvin_rgb(6500.0);

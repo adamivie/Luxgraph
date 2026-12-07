@@ -9,7 +9,9 @@
 //! **Precision contract.** None of these nodes feeds a quotient into a discontinuity. The two
 //! quantising nodes (`fx.posterize`, `fx.threshold`) ramp every step over a minimum width in
 //! *value* space (`smoothness` / `softness`, never 0): their inputs may be f16-materialised on
-//! the GPU, and a hard step would flip whole levels between backends.
+//! the GPU, and a hard step would flip whole levels between backends. The ramp's slope
+//! (1.5 / width) multiplies that storage error, so the defaults (0.2, slope 7.5) keep a
+//! one-ULP f16 input difference inside the parity budget.
 
 use lux_core::{Diagnostic, LinColor};
 use lux_model::doc::graph::TypeClass;
@@ -428,9 +430,10 @@ const POSTER_PARAMS: &[ParamDescriptor] = &[
         "Smoothness",
         0.001,
         1.0,
-        0.05,
+        0.2,
         Unit::None,
-        "Width of each step's ramp as a fraction of the step (never a hard edge).",
+        "Width of each step's ramp as a fraction of the step (never a hard edge). The ramp's \
+         slope is 1.5 / smoothness, which also scales any input error.",
     ),
 ];
 
@@ -622,9 +625,10 @@ const THRESH_PARAMS: &[ParamDescriptor] = &[
         "Softness",
         0.001,
         1.0,
-        0.05,
+        0.2,
         Unit::None,
-        "Width of the transition around the level (never a hard edge).",
+        "Width of the transition around the level (never a hard edge). The transition's slope \
+         is 1.5 / softness, which also scales any input error.",
     ),
     enumeration(
         "mode",

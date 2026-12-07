@@ -981,6 +981,10 @@ impl Conn {
                 let p: GraphTypesParams = parse(params)?;
                 self.control_default(RequestBody::GraphTypes(p), want)
             }
+            "graph.diagnostics" => {
+                let p: crate::proto::GraphDiagnosticsParams = parse(params)?;
+                self.control_default(RequestBody::GraphDiagnostics(p), want)
+            }
             "stage.pixel_geometry" => {
                 let p: PixelGeometryParams = parse(params)?;
                 crate::lxpg::LxpgFields::parse(p.fields.as_deref())

@@ -105,8 +105,9 @@ pub(crate) fn assert_parity(name: &str, cpu: &[Vec<[f32; 5]>], gpu: &[Vec<[f32; 
 
 /// Rewrites graph 1 of a demo copy as `chain[0] → chain[1] → … → graph_output`, each link from
 /// the first output to the first input, with `params(type)` (`{}` for the defaults). Other
-/// required inputs (and a first input with nothing upstream) are fed by `gen.gradient`, or
-/// `sel.by_tag` for selections.
+/// required inputs (and a first input with nothing upstream, or an upstream of an
+/// incompatible type) are fed a source of their own type: `gen.gradient` where it converts,
+/// `sel.by_tag` for selections, else a built-in node producing that type.
 pub(crate) fn chain_project(
     dir: &Path,
     tag: &str,
@@ -117,34 +118,6 @@ pub(crate) fn chain_project(
     let reg = lux_graph::NodeRegistry::builtin();
     let p = dir.join(tag);
     copy_dir(&example_dir(), &p);
-    let nid = |i: usize| lux_core::id::NodeId::from_u128(0xC0DE_0000 + i as u128).to_string();
-    let eid = |i: usize| lux_core::id::EdgeId::from_u128(0xED6E_0000 + i as u128).to_string();
-    let mut nodes = serde_json::Map::new();
-    let mut edges = serde_json::Map::new();
-    let mut next = 0usize;
-    let mut add = |nodes: &mut serde_json::Map<String, Value>, ty: &str| {
-        let i = next;
-        next += 1;
-        nodes.insert(
-            nid(i),
-            json!({ "id": nid(i), "ty": ty, "params": params(ty),
-                    "pos": [i as f32 * 200.0, 0.0] }),
-        );
-        i
-    };
-    let link = |edges: &mut serde_json::Map<String, Value>,
-                from: usize,
-                out: &str,
-                to: usize,
-                inp: &str| {
-        let e = eid(edges.len());
-        edges.insert(
-            e.clone(),
-            json!({ "id": e,
-                    "from": { "node": nid(from), "port": { "Out": out } },
-                    "to": { "node": nid(to), "port": { "In": inp } } }),
-        );
-    };
     let desc = |ty: &str| {
         reg.get(&lux_graph::model::NodeTypeRef(ty.into()))
             .unwrap_or_else(|| panic!("unknown node type {ty}"))
@@ -154,36 +127,12 @@ pub(crate) fn chain_project(
     // A source node for an input of type `want`: `sel.by_tag` for selections, `gen.gradient`
     // for everything the gradient converts to, else the first (sorted) built-in node whose
     // first output is exactly `want`, its own required inputs fed the same way.
-    let compatible = |from: &PortTypeSpec, to: &PortTypeSpec| match (from, to) {
-        (PortTypeSpec::Exact(a), PortTypeSpec::Exact(b)) => {
-            lux_graph::convert::plan_conversion(*a, *b).is_ok()
-        }
-        _ => true,
-    };
-    let mut by_output: Vec<_> = reg.descriptors().filter(|d| !d.ty.starts_with("lux.struct.")).collect();
+    let mut by_output: Vec<_> = reg
+        .descriptors()
+        .filter(|d| !d.ty.starts_with("lux.struct."))
+        .collect();
     by_output.sort_unstable_by_key(|d| (d.inputs.iter().filter(|i| i.required).count(), d.ty));
     let gradient = PortTypeSpec::Exact(PortType::Field(lux_graph::model::Elem::Color));
-    fn feed(
-        want: &PortTypeSpec,
-        depth: usize,
-        nodes: &mut serde_json::Map<String, Value>,
-        edges: &mut serde_json::Map<String, Value>,
-        cx: &mut dyn FnMut(&mut serde_json::Map<String, Value>, &str) -> usize,
-        pick: &dyn Fn(&PortTypeSpec) -> &'static str,
-        desc: &dyn Fn(&str) -> lux_graph::registry::NodeDescriptor,
-        link: &dyn Fn(&mut serde_json::Map<String, Value>, usize, &str, usize, &str),
-    ) -> (usize, String) {
-        let ty = pick(want);
-        let d = desc(ty);
-        let me = cx(nodes, ty);
-        if depth < 3 {
-            for inp in d.inputs.iter().filter(|i| i.required) {
-                let (s, out) = feed(&inp.ty, depth + 1, nodes, edges, cx, pick, desc, link);
-                link(edges, s, &out, me, inp.key);
-            }
-        }
-        (me, d.outputs[0].key.to_string())
-    }
     let pick = |want: &PortTypeSpec| -> &'static str {
         if *want == PortTypeSpec::Exact(PortType::Selection) {
             "lux.sel.by_tag@1"
@@ -196,6 +145,7 @@ pub(crate) fn chain_project(
                 .map_or("lux.gen.gradient@1", |d| d.ty)
         }
     };
+    let mut doc = ChainDoc::new(params);
     let mut prev: Option<(usize, String, PortTypeSpec)> = None;
     let all = chain
         .iter()
@@ -203,28 +153,25 @@ pub(crate) fn chain_project(
         .chain(std::iter::once("lux.struct.graph_output@1"));
     for ty in all {
         let d = desc(ty);
-        let me = add(&mut nodes, ty);
+        let me = doc.add(ty);
         for (j, inp) in d.inputs.iter().enumerate() {
             let upstream = if j == 0 { prev.take() } else { None };
             match upstream {
                 Some((from, out, oty)) if compatible(&oty, &inp.ty) => {
-                    link(&mut edges, from, &out, me, inp.key);
+                    doc.link(from, &out, me, inp.key);
                 }
                 // An upstream of another type is left dangling: the node under test gets a
                 // source of its own input type instead.
                 up if inp.required || up.is_some() => {
-                    let (s, out) =
-                        feed(&inp.ty, 0, &mut nodes, &mut edges, &mut add, &pick, &desc, &link);
-                    link(&mut edges, s, &out, me, inp.key);
+                    let (s, out) = doc.feed(&inp.ty, 0, &pick, &desc);
+                    doc.link(s, &out, me, inp.key);
                 }
                 _ => {}
             }
         }
-        prev = d
-            .outputs
-            .first()
-            .map(|o| (me, o.key.to_string(), o.ty.clone()));
+        prev = d.outputs.first().map(|o| (me, o.key.to_string(), o.ty));
     }
+    let ChainDoc { nodes, edges, .. } = doc;
     let graph = json!({
         "schema": "luxgraph/graph@1.0.0",
         "id": "01JFG000000000000000GR0001",
@@ -241,6 +188,84 @@ pub(crate) fn chain_project(
     p
 }
 
+/// True if a `from` output may feed a `to` input (directly or through converters).
+fn compatible(
+    from: &lux_model::doc::graph::PortTypeSpec,
+    to: &lux_model::doc::graph::PortTypeSpec,
+) -> bool {
+    use lux_model::doc::graph::PortTypeSpec;
+    match (from, to) {
+        (PortTypeSpec::Exact(a), PortTypeSpec::Exact(b)) => {
+            lux_graph::convert::plan_conversion(*a, *b).is_ok()
+        }
+        _ => true,
+    }
+}
+
+/// Nodes and edges of a [`chain_project`] graph under construction.
+struct ChainDoc<'p> {
+    nodes: serde_json::Map<String, Value>,
+    edges: serde_json::Map<String, Value>,
+    params: &'p dyn Fn(&str) -> Value,
+}
+
+impl<'p> ChainDoc<'p> {
+    fn new(params: &'p dyn Fn(&str) -> Value) -> Self {
+        Self {
+            nodes: serde_json::Map::new(),
+            edges: serde_json::Map::new(),
+            params,
+        }
+    }
+
+    fn nid(i: usize) -> String {
+        lux_core::id::NodeId::from_u128(0xC0DE_0000 + i as u128).to_string()
+    }
+
+    /// Adds a node of type `ty`; returns its index.
+    fn add(&mut self, ty: &str) -> usize {
+        let i = self.nodes.len();
+        let id = Self::nid(i);
+        self.nodes.insert(
+            id.clone(),
+            json!({ "id": id, "ty": ty, "params": (self.params)(ty),
+                    "pos": [i as f32 * 200.0, 0.0] }),
+        );
+        i
+    }
+
+    fn link(&mut self, from: usize, out: &str, to: usize, inp: &str) {
+        let e = lux_core::id::EdgeId::from_u128(0xED6E_0000 + self.edges.len() as u128).to_string();
+        self.edges.insert(
+            e.clone(),
+            json!({ "id": e,
+                    "from": { "node": Self::nid(from), "port": { "Out": out } },
+                    "to": { "node": Self::nid(to), "port": { "In": inp } } }),
+        );
+    }
+
+    /// Adds a source for an input of type `want` (chosen by `pick`, its required inputs fed
+    /// recursively up to depth 3); returns its index and first output key.
+    fn feed(
+        &mut self,
+        want: &lux_model::doc::graph::PortTypeSpec,
+        depth: usize,
+        pick: &dyn Fn(&lux_model::doc::graph::PortTypeSpec) -> &'static str,
+        desc: &dyn Fn(&str) -> lux_graph::registry::NodeDescriptor,
+    ) -> (usize, String) {
+        let ty = pick(want);
+        let d = desc(ty);
+        let me = self.add(ty);
+        if depth < 3 {
+            for inp in d.inputs.iter().filter(|i| i.required) {
+                let (s, out) = self.feed(&inp.ty, depth + 1, pick, desc);
+                self.link(s, &out, me, inp.key);
+            }
+        }
+        (me, d.outputs[0].key.to_string())
+    }
+}
+
 /// Every built-in node type whose first output is a pixel value (catalogue parity, 02-24).
 pub(crate) fn catalogue_types() -> Vec<&'static str> {
     use lux_model::doc::graph::{PortType, PortTypeSpec};
@@ -248,9 +273,7 @@ pub(crate) fn catalogue_types() -> Vec<&'static str> {
     // Nodes whose first output is per-pixel (or a texture, projected to the output), or
     // type-variable / lifted (resolved per-pixel by the chain's per-pixel first input).
     let pixel = |t: &PortTypeSpec| match t {
-        PortTypeSpec::Exact(t) => {
-            lux_graph::types::is_pointwise(*t) || *t == PortType::Texture
-        }
+        PortTypeSpec::Exact(t) => lux_graph::types::is_pointwise(*t) || *t == PortType::Texture,
         _ => true,
     };
     let mut types: Vec<&'static str> = reg

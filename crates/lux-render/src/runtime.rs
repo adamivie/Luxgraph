@@ -332,15 +332,17 @@ fn run_texel(
         return false;
     }
     let controls = k.controls;
-    vm::run_uniform(prog, k.uregs, k.param_block, k.derived, |p, c| {
-        match inputs.get(p as usize).copied().flatten() {
-            Some(ValueRef::Control(r) | ValueRef::ControlGray(r)) => controls
-                .get(usize::from(r))
-                .and_then(|v| v.get(c as usize))
-                .copied()
-                .unwrap_or(0.0),
-            _ => 0.0,
-        }
+    vm::run_uniform(prog, k.uregs, k.param_block, k.derived, |p, c| match inputs
+        .get(p as usize)
+        .copied()
+        .flatten()
+    {
+        Some(ValueRef::Control(r) | ValueRef::ControlGray(r)) => controls
+            .get(usize::from(r))
+            .and_then(|v| v.get(c as usize))
+            .copied()
+            .unwrap_or(0.0),
+        _ => 0.0,
     });
     let mut texs: [Option<&CpuImage>; MAX_INPUTS] = [None; MAX_INPUTS];
     for (i, r) in inputs.iter().enumerate().take(MAX_INPUTS) {
