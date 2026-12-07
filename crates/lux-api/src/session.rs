@@ -100,7 +100,15 @@ pub(crate) async fn run(ctx: Arc<Ctx>, socket: WebSocket, peer: SocketAddr) {
     let writer = tokio::spawn(writer(ctx.clone(), sink, outbox.clone(), missed.clone()));
     let mut conn = conn;
     conn.after_hello(hello_id, hello);
-    reader(&ctx, &mut conn, &mut stream, &missed).await;
+    if reader(&ctx, &mut conn, &mut stream, &missed).await == ReaderEnd::ServerStopping {
+        // Stop reading, but let answers already on their way (e.g. `sys.shutdown`'s own) be
+        // queued first: the outbox sends everything queued before its close frame.
+        let _ = ctx
+            .replies
+            .wait_idle_async(crate::server::REPLY_DRAIN)
+            .await;
+        outbox.close(close::GOING_AWAY, "server shutdown");
+    }
     conn.teardown().await;
     outbox.close(close::NORMAL, "");
     let _ = writer.await;
@@ -255,35 +263,41 @@ async fn writer(ctx: Arc<Ctx>, mut sink: WsSink, outbox: Arc<Outbox>, missed: Ar
     let _ = sink.close().await;
 }
 
+/// Why [`reader`] returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReaderEnd {
+    /// The client closed, the socket failed, or the outbox was closed.
+    Closed,
+    /// The server is stopping: the caller drains in-flight replies, then closes.
+    ServerStopping,
+}
+
 async fn reader(
     ctx: &Arc<Ctx>,
     conn: &mut Conn,
     stream: &mut SplitStream<WebSocket>,
     missed: &AtomicU32,
-) {
+) -> ReaderEnd {
     let mut stop = ctx.shutdown.clone();
     let mut flush = tokio::time::interval(Duration::from_millis(5));
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if conn.client.outbox.is_closed() {
-            break;
+            return ReaderEnd::Closed;
         }
         tokio::select! {
             m = stream.next() => {
-                let Some(Ok(m)) = m else { break };
+                let Some(Ok(m)) = m else { return ReaderEnd::Closed };
                 missed.store(0, Ordering::Relaxed);
                 match m {
                     Message::Text(t) => conn.on_text(t.as_str()),
                     Message::Binary(b) => conn.on_binary(&b).await,
-                    Message::Close(_) => break,
+                    Message::Close(_) => return ReaderEnd::Closed,
                     Message::Ping(_) | Message::Pong(_) => {}
                 }
             }
             _ = flush.tick(), if !conn.live_pending.is_empty() => conn.flush_live(),
-            () = crate::server::stopped(&mut stop) => {
-                conn.client.outbox.close(close::GOING_AWAY, "server shutdown");
-                break;
-            }
+            () = crate::server::stopped(&mut stop) => return ReaderEnd::ServerStopping,
         }
     }
 }
@@ -510,7 +524,9 @@ impl Conn {
                 }
                 let outbox = self.client.outbox.clone();
                 let metrics = self.ctx.metrics.clone();
+                let in_flight = self.ctx.replies.start();
                 tokio::spawn(async move {
+                    let _in_flight = in_flight; // released after the response is queued
                     let mut out = Vec::with_capacity(parts.len());
                     for (id, r) in parts {
                         let res = match r {
@@ -550,7 +566,9 @@ impl Conn {
                 };
                 let outbox = self.client.outbox.clone();
                 let metrics = self.ctx.metrics.clone();
+                let in_flight = self.ctx.replies.start();
                 tokio::spawn(async move {
+                    let _in_flight = in_flight; // released after the response is queued
                     let r = f.await;
                     drop(permit);
                     if r.is_err() {

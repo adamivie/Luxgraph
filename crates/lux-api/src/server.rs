@@ -191,6 +191,80 @@ pub(crate) struct Ctx {
     pub started: Instant,
     pub shutdown: watch::Receiver<bool>,
     pub idempotency: crate::rest::IdempotencyCache,
+    /// Replies in flight from a dispatched request to its client's outbox; a graceful stop
+    /// waits for them before closing sessions.
+    pub replies: Arc<InFlight>,
+}
+
+/// Counts replies in flight (a request handed to Control whose answer has not reached its
+/// client's outbox yet), so a graceful stop can let them land before closing sessions.
+/// Otherwise an answer racing the stop — notably `sys.shutdown`'s own — could be dropped.
+#[derive(Debug, Default)]
+pub(crate) struct InFlight {
+    count: std::sync::Mutex<usize>,
+    /// Wakes blocking waiters (the stop thread).
+    idle: std::sync::Condvar,
+    /// Wakes async waiters (sessions draining before they close).
+    idle_async: tokio::sync::Notify,
+}
+
+/// One in-flight reply; dropped after its response was queued.
+#[derive(Debug)]
+pub(crate) struct InFlightGuard(Arc<InFlight>);
+
+impl InFlight {
+    /// Registers one reply in flight.
+    pub(crate) fn start(self: &Arc<Self>) -> InFlightGuard {
+        *self.lock() += 1;
+        InFlightGuard(Arc::clone(self))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Blocks (a plain thread, never an async task) until no reply is in flight or `timeout`
+    /// passes. Returns `true` when idle.
+    pub(crate) fn wait_idle(&self, timeout: Duration) -> bool {
+        let (count, _) = self
+            .idle
+            .wait_timeout_while(self.lock(), timeout, |n| *n > 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count == 0
+    }
+
+    /// Async [`InFlight::wait_idle`] for session tasks.
+    pub(crate) async fn wait_idle_async(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.idle_async.notified();
+            tokio::pin!(notified);
+            // Register before checking, so a drop to zero in between is not missed.
+            notified.as_mut().enable();
+            if *self.lock() == 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return *self.lock() == 0;
+            }
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut n = self
+            .0
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.0.idle.notify_all();
+        }
+    }
 }
 
 impl std::fmt::Debug for Ctx {
@@ -272,6 +346,7 @@ impl ApiServer {
             started: Instant::now(),
             shutdown: shutdown_rx,
             idempotency: crate::rest::IdempotencyCache::default(),
+            replies: Arc::default(),
         });
         let app = router(ctx.clone());
         let serve_ctx = ctx.clone();
@@ -325,26 +400,36 @@ impl ApiServer {
 
     fn shutdown_now(&mut self) {
         let _ = self.shutdown.send(true);
-        for c in self.ctx.hub.clients() {
-            c.outbox.close(1001, "server shutdown");
-        }
-        if let Some(rt) = self.runtime.take() {
-            // Dropping a runtime blocks, which tokio forbids on an async thread (a server
-            // stopped from inside another runtime): shut it down on a plain thread.
-            let joined = std::thread::Builder::new()
-                .name("lux-api-stop".to_owned())
-                .spawn(move || {
-                    // Give writers a moment to flush close frames.
+        let ctx = Arc::clone(&self.ctx);
+        let runtime = self.runtime.take();
+        // Waiting and dropping a runtime both block, which tokio forbids on an async thread (a
+        // server stopped from inside another runtime): do it on a plain thread.
+        let joined = std::thread::Builder::new()
+            .name("lux-api-stop".to_owned())
+            .spawn(move || {
+                // Let answers already on their way (e.g. `sys.shutdown`'s own) reach their
+                // outboxes: an outbox sends everything queued before its close frame.
+                if !ctx.replies.wait_idle(REPLY_DRAIN) {
+                    tracing::warn!("API stop: replies still in flight after the drain timeout");
+                }
+                for c in ctx.hub.clients() {
+                    c.outbox.close(1001, "server shutdown");
+                }
+                if let Some(rt) = runtime {
+                    // Give writers a moment to flush queued responses and close frames.
                     std::thread::sleep(Duration::from_millis(50));
                     rt.shutdown_timeout(Duration::from_secs(2));
-                })
-                .map(std::thread::JoinHandle::join);
-            if !matches!(joined, Ok(Ok(()))) {
-                tracing::warn!("API runtime shutdown did not complete cleanly");
-            }
+                }
+            })
+            .map(std::thread::JoinHandle::join);
+        if !matches!(joined, Ok(Ok(()))) {
+            tracing::warn!("API runtime shutdown did not complete cleanly");
         }
     }
 }
+
+/// How long a graceful stop waits for in-flight replies before closing sessions.
+pub(crate) const REPLY_DRAIN: Duration = Duration::from_secs(2);
 
 impl Drop for ApiServer {
     fn drop(&mut self) {
