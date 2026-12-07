@@ -186,6 +186,17 @@ fn texture_round_trip_through_texels() {
     g.output(4, "out");
     let f = run(&fx, &g.build()).frame(&fx);
     assert!(f.iter().any(|p| p[0] > 0.5) && f.iter().any(|p| p[0] < 0.5));
+    // A texture into a pixel input gets an inserted `field.tex_as_field`.
+    let mut g = G::default();
+    g.node(1, "gen.gradient", json!({"mode": "x", "extend": "clamp"}));
+    g.node(2, "conv.field_to_tex", json!({"width": 64, "height": 8}))
+        .input(1, "out", 2, "in");
+    g.node(4, "fx.invert", json!({})).input(2, "out", 4, "in");
+    g.output(4, "out");
+    let implicit = run(&fx, &g.build()).frame(&fx);
+    for (a, b) in f.iter().zip(&implicit) {
+        assert!(near(a[0], b[0], 1e-6), "{a:?} vs {b:?}");
+    }
 }
 
 #[test]

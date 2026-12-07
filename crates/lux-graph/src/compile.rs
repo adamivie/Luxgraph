@@ -1356,6 +1356,8 @@ struct Builder<'a> {
     seed: u64,
     values: HashMap<(usize, usize), Value>,
     selections: Vec<PixelSet>,
+    /// Selection values evaluated at compile rate (fold report).
+    folded_selections: u32,
     raster_cache: HashMap<u32, u32>,
     fill_cache: HashMap<ValueRef, u32>,
     n_frames: u32,
@@ -1404,6 +1406,7 @@ impl<'a> Builder<'a> {
             seed: a.graph.settings.seed,
             values: HashMap::new(),
             selections: Vec::new(),
+            folded_selections: 0,
             raster_cache: HashMap::new(),
             fill_cache: HashMap::new(),
             n_frames: 0,
