@@ -548,6 +548,9 @@ impl TransportSnapshot {
 }
 
 #[cfg(test)]
+// Exact float equality is intended here: these tests check values that are
+// assigned verbatim from constants (clamps, defaults), not computed ones.
+#[allow(clippy::float_cmp_const)]
 mod tests {
     use lux_core::rt::SourceTag;
     use proptest::prelude::*;
