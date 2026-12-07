@@ -193,10 +193,14 @@ pub(crate) fn instantiate(fx: &Fixture, ci: CompiledInstance, table: ParamTable)
             bpm: 120.0,
             ..TimeInfo::default()
         },
-        pool: rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap(),
+        pool: {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            lux_render::pool::warm_pool(&pool);
+            pool
+        },
     }
 }
 
