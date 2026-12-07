@@ -7,7 +7,7 @@ use compact_str::CompactString;
 use lux_core::rt::event::ClientKind;
 use lux_core::{DocRev, Epoch};
 use serde::{Deserialize, Serialize};
-use ulid::Ulid;
+use lux_commands::AnyId as Ulid;
 
 use crate::auth::Permission;
 

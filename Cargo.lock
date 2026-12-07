@@ -574,7 +574,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "ulid",
 ]
 
 [[package]]
@@ -601,7 +600,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror",
- "ulid",
 ]
 
 [[package]]
@@ -746,7 +744,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
- "ulid",
 ]
 
 [[package]]
@@ -1503,7 +1500,6 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "947dde63b6d514cc5e044edad4e0ca7261afd1099d16c83d942cb2b2f348689c"
 dependencies = [
- "serde",
  "web-time",
 ]
 

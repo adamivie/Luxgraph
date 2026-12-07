@@ -401,7 +401,7 @@ pub fn submit(tx: &ControlTx, req: ControlRequest) -> Result<(), LuxError> {
         Err(crossbeam_channel::TrySendError::Full(_)) => Err(LuxError::Busy { retry_after_ms: 50 }),
         Err(crossbeam_channel::TrySendError::Disconnected(_)) => Err(LuxError::Internal {
             message: "control thread is not running".to_owned(),
-            incident: ulid::Ulid::nil(),
+            incident: lux_commands::AnyId::from_u128(0),
         }),
     }
 }

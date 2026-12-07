@@ -15,7 +15,6 @@ serde.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
 compact_str.workspace = true
-ulid = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 
 [dev-dependencies]

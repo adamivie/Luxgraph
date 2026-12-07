@@ -110,7 +110,7 @@ pub struct LoadedProject {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SaveReport {
     /// Save id (ULID).
-    pub save_id: ulid::Ulid,
+    pub save_id: lux_commands::AnyId,
     /// Rev that was saved.
     pub rev: DocRev,
     /// Files written (changed).

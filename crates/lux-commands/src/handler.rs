@@ -4,7 +4,7 @@ use lux_core::IdGen;
 use lux_model::{Document, DirtySet, ParamPath};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use ulid::Ulid;
+use crate::envelope::AnyId;
 
 use crate::command::Command;
 use crate::envelope::Origin;
@@ -83,11 +83,11 @@ pub struct Applied {
     /// Change records for patch generation (01 §10.5).
     pub changes: SmallVec<[Change; 4]>,
     /// Server-generated ids.
-    pub created: SmallVec<[Ulid; 2]>,
+    pub created: SmallVec<[AnyId; 2]>,
     /// Implicit-coalescing key (01 §6.6 rule 3).
     pub coalesce_key: Option<CoalesceKey>,
     /// Entity ids touched (scoped-undo conflict checks).
-    pub touched: SmallVec<[Ulid; 8]>,
+    pub touched: SmallVec<[AnyId; 8]>,
 }
 
 /// A change record (01 §6.2) → one RFC 6902 op.
@@ -156,13 +156,13 @@ pub enum ValidationReason {
     #[error("dangling id {id}")]
     DanglingId {
         /// Id.
-        id: Ulid,
+        id: AnyId,
     },
     /// Client-supplied id already exists.
     #[error("duplicate id {id}")]
     DuplicateId {
         /// Id.
-        id: Ulid,
+        id: AnyId,
     },
     /// List index out of range.
     #[error("index {index} out of range (len {len})")]

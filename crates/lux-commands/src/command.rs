@@ -88,7 +88,7 @@ pub enum ListOp {
         index: u32,
         /// Optional precondition: the element's id must be this.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        expect_id: Option<ulid::Ulid>,
+        expect_id: Option<crate::envelope::AnyId>,
     },
     /// Move an element.
     Move {

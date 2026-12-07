@@ -4,7 +4,7 @@
 use lux_commands::{CmdError, ValidationReason};
 use lux_core::Diagnostic;
 use serde::{Deserialize, Serialize};
-use ulid::Ulid;
+use lux_commands::AnyId as Ulid;
 
 /// Conflict detail (01 §14.2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

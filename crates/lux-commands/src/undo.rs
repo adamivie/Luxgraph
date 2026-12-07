@@ -6,10 +6,9 @@ use std::time::{Duration, Instant, SystemTime};
 use lux_core::DocRev;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use ulid::Ulid;
 
 use crate::command::Command;
-use crate::envelope::{ClientId, GroupRef, Origin, UndoEntryId};
+use crate::envelope::{AnyId, ClientId, GroupRef, Origin, UndoEntryId};
 use crate::handler::CmdError;
 
 /// Implicit-coalescing category (01 §6.6).
@@ -69,7 +68,7 @@ pub struct UndoEntry {
     /// Revision after the last merged batch.
     pub rev_after: DocRev,
     /// Entity ids touched (scoped-undo conflict checks).
-    pub touched: SmallVec<[Ulid; 8]>,
+    pub touched: SmallVec<[AnyId; 8]>,
     /// `Some` while the entry is open for merging; `None` once sealed.
     pub coalesce: Option<CoalesceState>,
     /// Wall-clock time of creation.
@@ -138,7 +137,7 @@ pub struct RecordBatch {
     /// Inverse commands, already reversed.
     pub inverse: Vec<Command>,
     /// Touched entity ids.
-    pub touched: SmallVec<[Ulid; 8]>,
+    pub touched: SmallVec<[AnyId; 8]>,
     /// Revision before / after.
     pub rev_before: DocRev,
     /// Revision after.

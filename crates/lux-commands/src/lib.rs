@@ -43,7 +43,7 @@ pub use command::{
     StageCommand,
 };
 pub use envelope::{
-    ApplyResult, ClientId, CommandEnvelope, GestureId, GroupRef, Origin, TxnId, UndoEntryId,
+    AnyId, ApplyResult, ClientId, CommandEnvelope, GestureId, GroupRef, Origin, TxnId, UndoEntryId,
     UndoPolicy,
 };
 pub use gesture::{GestureBegin, GestureBeginResult, GestureEnd, GestureFinish, GestureTable};

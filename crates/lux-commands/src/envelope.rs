@@ -4,9 +4,13 @@ use compact_str::CompactString;
 use lux_core::rt::event::ClientKind;
 use lux_core::{Diagnostic, DocRev};
 use serde::{Deserialize, Serialize};
-use ulid::Ulid;
+use lux_core::Id;
 
 use crate::command::Command;
+
+/// An untyped entity id (any ULID-keyed entity): created ids, touched ids, agent sessions.
+/// Serializes as the canonical 26-character ULID text.
+pub type AnyId = Id<()>;
 
 /// Connection-scoped client id, assigned by `lux-api` at `session.hello` (never reused while the
 /// engine runs). `ClientId(0)` is the engine itself (load-time repairs, system ops).
@@ -46,7 +50,7 @@ pub struct Origin {
     pub user: Option<CompactString>,
     /// Agent session (undo scope `"mine"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<Ulid>,
+    pub session: Option<AnyId>,
 }
 
 impl Origin {
@@ -117,7 +121,7 @@ pub struct ApplyResult {
     pub rev: DocRev,
     /// Server-generated ids, in creation order.
     #[serde(default)]
-    pub created: Vec<Ulid>,
+    pub created: Vec<AnyId>,
     /// Undo entry the batch was recorded into (new or coalesced).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_entry: Option<UndoEntryId>,

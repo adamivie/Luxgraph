@@ -19,7 +19,6 @@ thiserror.workspace = true
 tracing.workspace = true
 crossbeam-channel.workspace = true
 compact_str.workspace = true
-ulid = { workspace = true, features = ["serde"] }
 tokio = { workspace = true, features = ["sync"] }
 
 [lints]
