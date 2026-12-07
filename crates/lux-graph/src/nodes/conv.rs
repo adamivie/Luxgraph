@@ -180,8 +180,12 @@ fn eval_pulse(_: &(), i: &[[f32; 4]], _: &EvalCtx<'_>, o: &mut [[f32; 4]]) {
 // conv.selection_mask / conv.selection_field ------------------------------------------------------
 
 const SEL_IN: &[PortDescriptor] = &[port("in", "Selection", PortType::Selection, true)];
-const SIGNAL_OUT: &[PortDescriptor] =
-    &[port("out", "Out", PortType::PixelSignal(Elem::Scalar), false)];
+const SIGNAL_OUT: &[PortDescriptor] = &[port(
+    "out",
+    "Out",
+    PortType::PixelSignal(Elem::Scalar),
+    false,
+)];
 
 static SEL_MASK_DESC: NodeDescriptor = conv(
     SELECTION_MASK,

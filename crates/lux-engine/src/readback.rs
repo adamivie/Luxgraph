@@ -157,8 +157,8 @@ impl Readback {
             peak: m.peak,
             color: m.color_avg,
         };
-        let meters = (self.have_meters && self.strip_paths.len() == self.meters.strips.len())
-            .then(|| {
+        let meters =
+            (self.have_meters && self.strip_paths.len() == self.meters.strips.len()).then(|| {
                 Arc::new(MetersMsg {
                     epoch: self.epoch.0,
                     strips: self

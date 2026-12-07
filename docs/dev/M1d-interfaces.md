@@ -539,3 +539,79 @@ These connect to the M1a compiler thread and `lux-api`.
 | V20 | §3.4 `GpuSwap` | `GpuShow` (`lux_engine::gpu_show`): hybrid per instance; the control part of every graph (Control/ComposeParams, `GraphRuntime::eval_controls`) runs on the CPU each tick and is uploaded; kernel steps, `Fill`, `Clear`, `Sanitize` and `Rasterize` (new `PlanStep::Copy`) run on the GPU. Instances with CPU nodes, built-in blend, feedback or textures run on the CPU and are uploaded (`I01-GPU-FALLBACK`). Mixer inserts keep the whole show on the CPU | Kernel parity first; every unsupported construct still renders, reported, never silent |
 | V21 | 02 §7.4 `FrameU` | `{ t, dt, beat, frame_idx, n, pad: vec3<u32> }` (48 bytes), matching the executor's `FrameUniform`; group 0 adds `derived` (b3, storage) and per-kernel `ctl` (b4, storage `vec4` per control port) | Codegen and executor disagreed; one layout now |
 | V22 | 01 §8.4 GPU latency | Live Render uses pipelined readback (LED frame one tick behind the submit, never waits); offline / tests use `Latency::Synchronous` | Render must never block on the GPU |
+
+## Completion (mixer: 05-6, 05-9, 05-11, 05-12, 05-14, tempo, backend status)
+
+Appended by the mixer agent. This section supersedes V17, and the "mixer inserts keep the
+whole show on the CPU" clause of V20.
+
+### `lux-mixer`
+
+* `scope::StageScopes` is now a trait: `fn mask(&self, &TrackScope) -> Result<Arc<[f32]>, ScopeError>`.
+  * `ScopeError` has two variants: `Unresolved(String)` and `Length { got, want }`.
+  * `StageScopesProvider: Send + Sync + Debug` has `fn scopes(&self, &Stage, &CompiledStage) -> Box<dyn StageScopes>`.
+  * `DefaultScopes` is the default provider. `SelectionScopes { stage, table }` is the default resolver (formerly the `StageScopes` struct).
+  * `ScopeResolver` is removed.
+* `MixerCompileCx { instances, scopes: Option<&dyn StageScopes>, pixels: Option<usize> }`.
+  * A mask whose length differs from `pixels` silences the strip, with an `E05-SCOPE` diagnostic.
+  * The executor also silences a strip whose mask has the wrong length; it never leaves the strip unmasked.
+* `MixerProgram::insert_io(instance) -> Option<FrameSlot>` returns the io frame of the chain that holds an insert instance.
+* `gpu`:
+  * `MixerFrames` holds the mixer's intermediate frames. Create it before the instances, because inserts read their strip frame from it. Then call `MixerGpu::with_frames(device, program, pixels, sources, frames)`. `MixerGpu::new` still works.
+  * `trait InsertRecorder { fn record_insert(&mut self, instance, &mut FrameEncoder) -> bool }`, with the no-op `NoInserts`.
+  * `MixerGpu::record_with(enc, &mut dyn InsertRecorder)` records each running insert at its chain position, followed by a dry/wet lerp (`t >= 1` copies). `GpuRecorder::record` equals `record_with(NoInserts)`.
+  * Supporting accessors: `running_inserts()`, `is_insert_instance(i)`, `frame(slot)`.
+  * Meters:
+    * `METER_MAIN` is a single 256-thread workgroup reduction per metered strip and per master pre/post.
+    * `meter_buffer()` / `meter_bytes()` hold `(strips + 2) × METER_FLOATS` f32.
+    * `decode_meters(bytes, &mut MeterBlock)` divides the sums by the pixel count in f64.
+  * `MixerGpuError` gains `Frames { got, want }` and `ScopeLength { scope, got, want }`.
+
+### `lux-graph` / `lux-render` (additive, for Effect graphs)
+
+* Effect graphs (`GraphKind::Effect`) compile. A `struct.graph_input` with key `in` lowers to
+  `Step::InputFrame { index, dst }`, and `GraphProgram.inputs` lists the interface keys.
+* `GraphRuntime::eval_with_inputs(fx, store, pool, inputs: &[FrameRef])`. `eval` is
+  `eval_with_inputs(.., &[])`. An input that is missing or the wrong length reads as transparent black.
+
+### `lux-engine`
+
+* `ProgramInstance.track: Option<TrackId>` is `None` for bus and master inserts.
+* Instances, in order:
+  * for each track: every playable clip (`Track::playable`: clip slots, or the M0 fixed clip), then its inserts;
+  * then the inserts of each bus (in bus order);
+  * then the master inserts.
+  * An owner listed twice gets one instance.
+* Param prefixes:
+  * clips: `/tracks/{t}/clips/{c}/graph`;
+  * inserts: `{/tracks/{t} | /buses/{b} | /master}/inserts/{i}/graph`.
+* The mixer compiles with `compile_mixer_with`, using an `InstanceLookup` over those owners and `ShowCompiler::set_scopes(Arc<dyn StageScopesProvider>)` (default `DefaultScopes`).
+* CPU: `TrackSource::eval_insert` runs the effect via `eval_with_inputs` and copies the result into the mixer scratch.
+* GPU (`gpu_show`):
+  * Insert instances get `GpuGraphDesc::inputs = [strip frame]`.
+  * The mixer records them through `InsertRecorder`; they are never recorded or cleared on their own.
+  * An insert whose graph needs the CPU makes the whole show build for the CPU, with a `W01-GPU-BUILD` warning that names the insert.
+  * `GpuShow::meters() -> Option<&MeterBlock>` returns the newest meter download, which lags like the master does.
+* Readback:
+  * `Readback { meters, have_meters, strip_paths }`, `Readback::for_show(slots, strip_paths)`, `fill_meters(Option<&MeterBlock>)` (RT-safe).
+  * `readback_buffer_for(slots, strip_paths)` and `readback::strip_paths(&MixerProgram)`.
+  * The buffer is replaced whenever the slot count or the strip paths change.
+* `backend::render_backend_info(&BackendState, Option<&CompiledShow>)` fills `EngineStatus.backend`.
+* Tempo:
+  * `transport.set_bpm` / `transport.tap_tempo` write `/project/settings/bpm` as one undoable `project.set_settings`. The tap estimate runs on Control (`ControlService::tap`).
+  * `Backend::on_batch` sends `SetBpm` to Render whenever the document tempo changes (set_bpm, taps, undo/redo, `cmd.apply`).
+
+### `lux-api` (protocol, TS regenerated)
+
+* `Topic::Meters` (`"meters"`) is latest-wins. Its payload is `MetersMsg { epoch, strips: [StripMeterMsg { path, levels }], master_pre, master_post }`, with `MeterLevels { mean, peak, color }`.
+* It is published from `ReadbackSnapshot.meters: Option<Arc<MetersMsg>>` on the live tick, and only when the snapshot changed (`Hub::publish_meters`).
+* `EngineStatus.backend: Option<RenderBackendInfo { kind: cpu|gpu, adapter, reason }>`.
+
+### `lux-commands`
+
+* New `MixerCommand`s, each with an exact inverse:
+  * `SetScope { track, scope }`;
+  * `AddClipSlot { track, slot, index }`, which shifts an `autoplay` at or after `index`;
+  * `RemoveClipSlot { track, slot }`, which clears or shifts `autoplay` (the inverse restores it);
+  * `SetSlotClip { track, slot, clip }`: the graph must exist, and a clip id appears in one slot per track.
+* `has_stop`, `autoplay` and `launch_quantize` remain generic `Set`s.

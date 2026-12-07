@@ -49,8 +49,11 @@ pub trait StageScopes {
 /// The engine holds one provider for its lifetime ([`DefaultScopes`] unless replaced).
 pub trait StageScopesProvider: Send + Sync + std::fmt::Debug {
     /// The resolver for this compile's stage.
-    fn scopes<'a>(&'a self, stage: &'a Stage, compiled: &'a CompiledStage)
-    -> Box<dyn StageScopes + 'a>;
+    fn scopes<'a>(
+        &'a self,
+        stage: &'a Stage,
+        compiled: &'a CompiledStage,
+    ) -> Box<dyn StageScopes + 'a>;
 }
 
 /// The default provider: [`SelectionScopes`] over the compiled pixel table.

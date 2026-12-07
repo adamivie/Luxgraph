@@ -84,15 +84,15 @@ One cold-start run on the GPU logged a single 84 ms `render stalled` at the firs
 | 01-16 | `graph.types` over the M1 type system | **PASS** | Served from the compiled show's inferred types; verified live over WS on both backends |
 | 05-4 | All blend modes (§5.3, Mask/HTP/LTP) | **PASS** | 17 modes at stable indices, aliases Lighten/Darken/Over; CPU and GPU goldens (E8). Hue/Sat/Color/Luminosity are M3 per §5.3 |
 | 05-5 | Groups | **PASS** | `features.rs` group tests; commands `GroupTracks`/`Ungroup` with undo |
-| 05-6 | Inserts with bypass and dry/wet | **PARTIAL** | Mixer runtime and tests (`features.rs` inserts dry/wet, bypass, bus and master inserts). Not reachable in the running engine: the engine compiles with `compile_mixer` (no insert instances), and a show with inserts stays on the CPU. `MixerGpu` passes inserts through (V17) |
+| 05-6 | Inserts with bypass and dry/wet | **PASS** (completion) | Every insert (track, bus, master) is an Effect-graph instance (`GraphOwner::Insert`, compiled by `ShowCompiler`, `compile_mixer_with`). CPU: `TrackSource::eval_insert` → `GraphRuntime::eval_with_inputs`. GPU: the insert's kernels are recorded by `MixerGpu::record_with` at the chain position (`InsertRecorder`), reading the strip frame via `InputFrame`, then a dry/wet lerp. Tests: `lux-mixer gpu_parity::inserts_and_meters_match_the_cpu_mixer`, `lux-engine mixer_e2e` (CPU bypass/wet, CPU == GPU) |
 | 05-7 | Buses + sends (pre/post) | **PASS** | `features.rs`, `gpu_parity.rs` routed show; `AddBus`/`RemoveBus`/`SetSend` commands with undo; invariants (buses only send forward) |
 | 05-8 | Solo-in-place, `solo_safe` | **PASS** | E6 |
-| 05-9 | Track scope (selection, feather, canvas) | **PARTIAL** | Runtime and tests (`features.rs` scope pre/post, feather; GPU routed show). The engine compile passes no `StageScopes` resolver, so scopes have no effect in the running engine. Canvas is M1e |
+| 05-9 | Track scope (selection, feather, canvas) | **PASS** (completion; canvas M1e) | `StageScopes` trait + `StageScopesProvider` (`DefaultScopes` = selections with spatial feather); the engine resolves scopes through `ShowCompiler::set_scopes` (default provider). Tested in `mixer_e2e` (scoped, feathered track on CPU and GPU). Canvases plug in as another provider (M1e) |
 | 05-10 | GPU mixer kernels | **PASS** | `MixerGpu` (composite, mask, epilogue; bind groups prebuilt); E8; runs in the engine (`gpu_show`) |
-| 05-11 | Meters + `MeterBlock` in Readback | **PARTIAL** | CPU meters for every strip and master pre/post (`features.rs`). Not copied into the Readback/API, and not computed on the GPU (V17) |
-| 05-12 | Commands for groups/inserts/buses/sends/scope with undo | **PARTIAL** | 7 new `MixerCommand`s with exact inverses (lux-commands tests). Scope and clip slots are edited only through generic `Set`/`ListOp` |
-| 05-13 | Tap tempo, BPM edit | **PASS** (after fix) | `lux_show::TapTempo` (median, outlier rejection, restart rules, proptest). **Fixed by the verifier:** `transport.set_bpm` / `transport.tap_tempo` reached Render but `TransportState::apply` returned `Unsupported`; now applied (§5). Taps are timestamped at the frame's presentation time (±½ frame of jitter) |
-| 05-14 | Simple clip slots | **PARTIAL** | Launch/stop/quantize in the mixer runtime (`features.rs`). The engine compile gives each track only its single clip instance, so other slots have no graph instance |
+| 05-11 | Meters + `MeterBlock` in Readback | **PASS** (completion) | CPU reduction or GPU reduction (`METER_MAIN`, meter `ReadbackRing`) → `Readback.meters` → `ReadbackSnapshot.meters` → latest-wins `meters` topic (`MetersMsg`, strips named by document path). Tests: GPU meter parity (`gpu_parity.rs`), `readback::meters_are_copied_and_named`, `mixer_ws` over WS |
+| 05-12 | Commands for groups/inserts/buses/sends/scope with undo | **PASS** (completion) | Plus `SetScope`, `AddClipSlot`, `RemoveClipSlot`, `SetSlotClip` (validated; exact inverses incl. `autoplay` bookkeeping): `scope_and_clip_slot_edits_undo_exactly`, `invalid_scope_and_slot_edits_are_rejected` |
+| 05-13 | Tap tempo, BPM edit | **PASS** (after fix) | `lux_show::TapTempo` (median, outlier rejection, restart rules, proptest). **Fixed by the verifier:** `transport.set_bpm` / `transport.tap_tempo` reached Render but `TransportState::apply` returned `Unsupported`; now applied (§5). Taps are timestamped at the frame's presentation time (±½ frame of jitter) | **Completion:** `transport.set_bpm` / `tap_tempo` now write `/project/settings/bpm` (one undoable command; taps estimated on Control), and every document tempo change drives the transport (`mixer_ws` over WS) |
+| 05-14 | Simple clip slots | **PASS** (completion) | Every playable clip of every slot is a graph instance (`GraphOwner::Clip`); launch/stop/quantize run in the engine's mixer (`/tracks/{t}/session/slot`). `mixer_e2e` launches a second slot and checks CPU == GPU |
 | 05-15 | Exit tests: solo matrix, reference property, GPU/CPU goldens | **PASS** | E6–E8 |
 | 09-1 | Part D: no limiter, 20 Hz strobe test | **PASS** | E10 |
 
@@ -268,6 +268,7 @@ by ULPs at the pixel where the wrap lands.
   * A cold-start stall of 84 ms was seen once at the first GPU frames.
   * The engine API (`engine.status`) does not report which backend is active; only `doctor` and
     the log do.
+    **Completion:** fixed: `EngineStatus.backend` (`RenderBackendInfo { kind, adapter, reason }`).
 
 ## 7. Open items (not fixed here)
 

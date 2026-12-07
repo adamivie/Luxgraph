@@ -68,9 +68,7 @@ fn mixer_project(dir: &Path, name: &str, bypass: bool) -> PathBuf {
         serde_json::to_string_pretty(&effect).unwrap(),
     )
     .unwrap();
-    let insert = |id: &str, mix: f32| {
-        json!({ "id": id, "name": "half", "graph": FX, "bypass": bypass, "mix": mix })
-    };
+    let insert = |id: &str, mix: f32| json!({ "id": id, "name": "half", "graph": FX, "bypass": bypass, "mix": mix });
     let mixer = json!({
         "schema": "luxgraph/mixer@1.0.0",
         "tracks": {

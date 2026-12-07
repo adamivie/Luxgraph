@@ -24,7 +24,7 @@ use smallvec::SmallVec;
 
 use crate::fusion::{FusionConfig, FusionMode, FusionVertex, MaterializeReason, plan_fusion};
 use crate::instance::GraphOwner;
-use crate::ir::{InputBinding, IrBuilder, VmProgram};
+use crate::ir::{InputBinding, IrBuilder, Op, VmProgram};
 use crate::node::{ControlNode, CpuNode, KernelNode};
 use crate::nodes::structure::{GRAPH_INPUT, GRAPH_OUTPUT};
 use crate::params::{ParamRefs, ParamVal};
@@ -318,6 +318,7 @@ fn black_instance(
             nodes: Box::new([]),
             kernels: Arc::from(Vec::new()),
             textures: Box::new([]),
+            texel_tables: Box::new([]),
             inputs: Box::new([]),
             taps: Box::new([]),
             plan: Arc::default(),
@@ -1150,6 +1151,8 @@ enum Value {
     Control(u16),
     /// Compile-time selection (index into `Builder::selections`).
     Selection(u32),
+    /// Texture register.
+    Texture(u16),
 }
 
 /// A step over virtual frame values (rewritten to registers after allocation).
@@ -1209,6 +1212,14 @@ enum VStep {
         inputs: SmallVec<[Option<VRef>; 4]>,
         output: u32,
         state_node: Option<u16>,
+    },
+    /// Texels-domain kernel writing texture register `texture` (`Step::TexelKernel`).
+    Texel {
+        kernel: u16,
+        members: SmallVec<[u16; 8]>,
+        prepare: SmallVec<[u16; 8]>,
+        inputs: SmallVec<[Option<ValueRef>; 4]>,
+        texture: u16,
     },
 }
 
@@ -1276,6 +1287,9 @@ struct Builder<'a> {
     output: Option<u32>,
     /// Interface keys of the Effect-graph frame inputs, by `Step::InputFrame` index.
     inputs: Vec<smol_str::SmolStr>,
+    /// Texture registers and their texel-domain tables (`Step::TexelKernel`).
+    textures: Vec<crate::program::TextureDesc>,
+    texel_tables: Vec<Arc<lux_stage::PixelTable>>,
     diags: Vec<Diagnostic>,
 }
 
@@ -1320,6 +1334,8 @@ impl<'a> Builder<'a> {
             state: Vec::new(),
             output: None,
             inputs: Vec::new(),
+            textures: Vec::new(),
+            texel_tables: Vec::new(),
             diags: Vec::new(),
         }
     }
@@ -1425,7 +1441,7 @@ impl<'a> Builder<'a> {
                 self.fill_cache.insert(src, dst);
                 Some(dst)
             }
-            Value::Control(_) | Value::Selection(_) => None,
+            Value::Control(_) | Value::Selection(_) | Value::Texture(_) => None,
         }
     }
 
@@ -1611,6 +1627,7 @@ impl<'a> Builder<'a> {
                 }
                 Value::Control(_) => this.control_ref(e, conv).map(VRef::Ctl),
                 Value::Selection(_) => None,
+                Value::Texture(t) => Some(VRef::Ctl(ValueRef::Texture(t))),
             }
         };
 
@@ -1680,7 +1697,7 @@ impl<'a> Builder<'a> {
                             if let Some(f) = self.new_frame() {
                                 match effect_input {
                                     Some(index) if port == 0 => {
-                                        self.render_steps.push(VStep::Input { index, frame: f })
+                                        self.render_steps.push(VStep::Input { index, frame: f });
                                     }
                                     _ => self.render_steps.push(VStep::Clear { frame: f }),
                                 }
@@ -1713,6 +1730,68 @@ impl<'a> Builder<'a> {
                     inputs,
                     outputs,
                 });
+            }
+            Some(BuiltNode::Kernel(k)) if out_types.first() == Some(&PortType::Texture) => {
+                // Texels-domain kernel (`conv.field_to_tex`, 02 §7.1): the node and its
+                // upstream field kernels are re-lowered over the texel grid of a texture
+                // register.
+                let derived = k.derived_len();
+                let d_start = self.derived_len;
+                let inputs: SmallVec<[Option<VRef>; 4]> = (0..desc.inputs.len())
+                    .map(|i| input_vref(self, i, false))
+                    .collect();
+                self.recipes.insert(
+                    slot,
+                    KernelRecipe {
+                        inputs,
+                        params: (block_start, block_end - block_start),
+                        derived: (d_start, derived),
+                        refs: refs.clone(),
+                        cost: 0,
+                        neighbour: 0,
+                        stateful: false,
+                    },
+                );
+                self.derived_len += derived;
+                spec.derived = (d_start, d_start + derived);
+                spec.kind = NodeKind::Kernel;
+                let w = refs.index("width").clamp(1, 4096);
+                let h = refs.index("height").clamp(1, 4096);
+                match self.lower_texel(slot, &*k) {
+                    Ok((prog, ext)) => match (
+                        u16::try_from(self.kernels.len()),
+                        u16::try_from(self.textures.len()),
+                    ) {
+                        (Ok(kernel), Ok(texture)) => {
+                            self.kernels.push(prog);
+                            self.textures.push(crate::program::TextureDesc {
+                                w,
+                                h,
+                                mips: true,
+                            });
+                            self.texel_tables.push(Arc::new(texel_table(
+                                self.cx.stage.table(),
+                                w,
+                                h,
+                            )));
+                            self.render_steps.push(VStep::Texel {
+                                kernel,
+                                members: smallvec::smallvec![slot],
+                                prepare: smallvec::smallvec![slot],
+                                inputs: ext,
+                                texture,
+                            });
+                            self.values.insert((v, 0), Value::Texture(texture));
+                        }
+                        _ => disabled = true,
+                    },
+                    Err(d) => {
+                        let d = self.node_diag(node_id, d);
+                        self.diags.push(d);
+                        disabled = true;
+                    }
+                }
+                imp = NodeImpl::Kernel(k);
             }
             Some(BuiltNode::Kernel(k)) => {
                 let derived = k.derived_len();
@@ -2050,6 +2129,128 @@ impl<'a> Builder<'a> {
 
     /// Lowers the members of one fusion group (topological, root last) into one program.
     /// Returns the program and the kernel input ports (external values).
+    /// Lowers the texel kernel rooted at kernel node `root` (a `Texture`-output kernel): the
+    /// root and, recursively, every upstream kernel feeding it through frames are re-lowered
+    /// into one program evaluated over a texel table. Upstream values must be pure fields:
+    /// no materialized non-kernel frames, masks, per-pixel state or neighbour reads.
+    fn lower_texel(
+        &self,
+        root: u16,
+        root_impl: &dyn KernelNode,
+    ) -> Result<(VmProgram, SmallVec<[Option<ValueRef>; 4]>), Diagnostic> {
+        let not_texel = |why: &str| {
+            Diagnostic::error(
+                "E0202",
+                format!("field is not texel-evaluable ({why}); it cannot become a texture"),
+            )
+        };
+        let producer: HashMap<u32, u16> = self
+            .render_steps
+            .iter()
+            .filter_map(|s| match s {
+                VStep::Kernel { node, output, .. } => Some((*output, *node)),
+                _ => None,
+            })
+            .collect();
+        // Post-order DFS: members in dependency order.
+        let mut order: Vec<u16> = Vec::new();
+        let mut stack: Vec<(u16, bool)> = vec![(root, false)];
+        while let Some((n, done)) = stack.pop() {
+            if done {
+                if !order.contains(&n) {
+                    order.push(n);
+                }
+                continue;
+            }
+            if order.contains(&n) {
+                continue;
+            }
+            let recipe = self
+                .recipes
+                .get(&n)
+                .ok_or_else(|| not_texel("an upstream node is not a kernel"))?;
+            stack.push((n, true));
+            for r in recipe.inputs.iter().flatten() {
+                if let VRef::Frame(f) = r {
+                    let p = producer
+                        .get(f)
+                        .copied()
+                        .ok_or_else(|| not_texel("a materialized frame feeds it"))?;
+                    stack.push((p, false));
+                }
+            }
+            if order.len() + stack.len() > 256 {
+                return Err(not_texel("the upstream field is too large"));
+            }
+        }
+        let mut b = IrBuilder::fused();
+        let mut ext: SmallVec<[Option<ValueRef>; 4]> = SmallVec::new();
+        let mut vals: HashMap<u16, [crate::ir::Val; 5]> = HashMap::new();
+        let mut last = None;
+        for &n in &order {
+            let recipe = self
+                .recipes
+                .get(&n)
+                .ok_or_else(|| not_texel("an upstream node is not a kernel"))?;
+            let k: &dyn KernelNode = if n == root {
+                root_impl
+            } else {
+                match self.impls.get(usize::from(n)) {
+                    Some(NodeImpl::Kernel(k)) => &**k,
+                    _ => return Err(not_texel("an upstream node is not a kernel")),
+                }
+            };
+            let mut bindings: SmallVec<[InputBinding; 4]> = SmallVec::new();
+            for r in &recipe.inputs {
+                bindings.push(match r {
+                    None => InputBinding::None,
+                    Some(VRef::Frame(f)) => {
+                        let p = producer.get(f).copied().unwrap_or(u16::MAX);
+                        let x = vals
+                            .get(&p)
+                            .copied()
+                            .ok_or_else(|| not_texel("a materialized frame feeds it"))?;
+                        InputBinding::Inline(x)
+                    }
+                    Some(VRef::Ctl(c)) => {
+                        let port = match ext.iter().position(|e| *e == Some(*c)) {
+                            Some(p) => p,
+                            None => {
+                                ext.push(Some(*c));
+                                ext.len() - 1
+                            }
+                        };
+                        let port = u16::try_from(port)
+                            .map_err(|_| Diagnostic::error("E0403", "too many kernel inputs"))?;
+                        binding_of(Some(VRef::Ctl(*c)), port)
+                    }
+                });
+            }
+            b.begin_node(&bindings, recipe.params, recipe.derived);
+            k.lower(&mut b, &recipe.refs)?;
+            let out = b
+                .take_output()
+                .ok_or_else(|| Diagnostic::error("E0403", "texel member set no output"))?;
+            vals.insert(n, out);
+            last = Some(out);
+        }
+        let out = last.ok_or_else(|| Diagnostic::error("E0403", "empty texel kernel"))?;
+        b.output(out);
+        let prog = b.finish()?;
+        let pixel_bound = prog.varying.iter().any(|i| {
+            matches!(
+                i.op,
+                Op::Mask | Op::StLoad | Op::StStore | Op::FrameIn | Op::FrameLoadAt
+            )
+        });
+        if pixel_bound {
+            return Err(not_texel(
+                "it reads per-pixel tables, state or materialized frames",
+            ));
+        }
+        Ok((prog, ext))
+    }
+
     fn lower_group(
         &self,
         nodes: &[u32],
@@ -2140,7 +2341,7 @@ impl<'a> Builder<'a> {
             };
         for (s, st) in vsteps.iter().enumerate() {
             match st {
-                VStep::Control { .. } => {}
+                VStep::Control { .. } | VStep::Texel { .. } => {}
                 VStep::Kernel { inputs, output, .. }
                 | VStep::Fused { inputs, output, .. }
                 | VStep::Cpu {
@@ -2326,6 +2527,19 @@ impl<'a> Builder<'a> {
                         index,
                         dst: fr(frame),
                     },
+                    VStep::Texel {
+                        kernel,
+                        members,
+                        prepare,
+                        inputs,
+                        texture,
+                    } => Step::TexelKernel {
+                        kernel,
+                        members,
+                        prepare,
+                        inputs,
+                        texture,
+                    },
                 });
             }
         }
@@ -2363,7 +2577,7 @@ impl<'a> Builder<'a> {
             &crate::plan::PlanInput {
                 steps: &steps,
                 frame_regs,
-                textures: &[],
+                textures: &self.textures,
                 output,
                 pinned: &pinned,
                 state_keys: &state_keys,
@@ -2379,7 +2593,8 @@ impl<'a> Builder<'a> {
             steps: steps.into_boxed_slice(),
             nodes: self.nodes.into_boxed_slice(),
             kernels: kernels.into(),
-            textures: Box::new([]),
+            textures: std::mem::take(&mut self.textures).into_boxed_slice(),
+            texel_tables: std::mem::take(&mut self.texel_tables).into_boxed_slice(),
             inputs: std::mem::take(&mut self.inputs).into_boxed_slice(),
             taps,
             plan: Arc::new(plan),
@@ -2408,6 +2623,38 @@ impl<'a> Builder<'a> {
 
 /// Drops kernels no step references (single-node programs replaced by fused ones) and
 /// renumbers the steps' kernel indices.
+/// Texel-domain pixel table of a `w × h` texture: texel centres mapped through the inverse of
+/// the default planar canvas projection (texture u → stage X, v → stage Y over the stage
+/// bounds; z at the bounds' centre). Topology attributes are zero.
+fn texel_table(stage: &lux_stage::PixelTable, w: u32, h: u32) -> lux_stage::PixelTable {
+    let mut t = lux_stage::PixelTable::empty();
+    let n = (w as usize) * (h as usize);
+    let b = stage.bounds;
+    let mut pos = lux_core::AlignedBuf::filled(n, [0.0f32; 4]);
+    let zc = 0.5 * (b.min[2] + b.max[2]);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            let i = y * w as usize + x;
+            let r = crate::ir::math::unit(crate::ir::math::pcg(i as u32 ^ 0x7e57_7e57));
+            pos[i] = [
+                b.min[0] + u * (b.max[0] - b.min[0]),
+                b.min[1] + v * (b.max[1] - b.min[1]),
+                zc,
+                r,
+            ];
+        }
+    }
+    t.len = n as u32;
+    t.padded_len = n as u32;
+    t.pos = pos;
+    t.topo = lux_core::AlignedBuf::filled(n, [0u32; 4]);
+    t.flags = lux_core::AlignedBuf::filled(n, 0u8);
+    t.bounds = b;
+    t
+}
+
 fn compact_kernels(steps: &mut [Step], kernels: Vec<VmProgram>) -> Vec<VmProgram> {
     let mut map = vec![u16::MAX; kernels.len()];
     let mut used = vec![false; kernels.len()];

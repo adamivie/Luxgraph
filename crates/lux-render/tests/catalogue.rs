@@ -51,7 +51,10 @@ fn invert_and_saturation() {
     g.node(2, "fx.invert", json!({})).input(1, "out", 2, "in");
     g.output(2, "out");
     let p = px0(&g);
-    assert!(close(p[0], 0.75) && close(p[1], 0.5) && close(p[2], 0.0), "{p:?}");
+    assert!(
+        close(p[0], 0.75) && close(p[1], 0.5) && close(p[2], 0.0),
+        "{p:?}"
+    );
 
     let mut g = G::default();
     solid(&mut g, 1, [0.25, 0.5, 1.0]);
@@ -60,7 +63,10 @@ fn invert_and_saturation() {
     g.output(2, "out");
     let p = px0(&g);
     let y = 0.2126 * 0.25 + 0.7152 * 0.5 + 0.0722;
-    assert!(near(p[0], y, 1e-4) && near(p[1], y, 1e-4) && near(p[2], y, 1e-4), "{p:?}");
+    assert!(
+        near(p[0], y, 1e-4) && near(p[1], y, 1e-4) && near(p[2], y, 1e-4),
+        "{p:?}"
+    );
 }
 
 #[test]
@@ -75,14 +81,21 @@ fn over_composites_premultiplied() {
         .input(2, "out", 4, "bg");
     g.output(4, "out");
     let p = px0(&g);
-    assert!(near(p[0], 0.5, 1e-4) && near(p[2], 0.5, 1e-4) && close(p[4], 1.0), "{p:?}");
+    assert!(
+        near(p[0], 0.5, 1e-4) && near(p[2], 0.5, 1e-4) && close(p[4], 1.0),
+        "{p:?}"
+    );
 }
 
 #[test]
 fn math_lifts_to_pixels_and_runs_at_control_rate() {
     // Per pixel: gradient × 2.
     let mut g = G::default();
-    g.node(1, "gen.gradient", json!({"mode": "pixel", "extend": "clamp"}));
+    g.node(
+        1,
+        "gen.gradient",
+        json!({"mode": "pixel", "extend": "clamp"}),
+    );
     g.node(2, "ctl.math", json!({"op": "mul", "b": 0.5}))
         .input(1, "out", 2, "a");
     g.output(2, "out");
@@ -124,7 +137,10 @@ fn inserted_converters_fill_gray_and_selection() {
     g.node(1, "ctl.math", json!({"op": "add", "a": 0.25, "b": 0.25}));
     g.output(1, "out");
     let p = px0(&g);
-    assert!(close(p[0], 0.5) && close(p[1], 0.5) && close(p[3], 0.0) && close(p[4], 1.0), "{p:?}");
+    assert!(
+        close(p[0], 0.5) && close(p[1], 0.5) && close(p[3], 0.0) && close(p[4], 1.0),
+        "{p:?}"
+    );
     // Field(Scalar) (lifted math of a scalar field) → Frame: conv.gray.
     let mut g = G::default();
     g.node(1, "sel.by_tag", json!({"tag": "matrix"}));

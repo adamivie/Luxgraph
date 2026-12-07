@@ -28,8 +28,8 @@ use crate::state::{NodeState, PhaseState};
 
 use super::common::{
     COORD_MODES, Def, INTENSITY, Kern, PAL_1, PAL_2, PAL_3, PAL_4, PAL_STOPS, PHASE_OFFSET,
-    PhaseParams, SYNC, WHITE, color, coord, desc, emit_opaque, enumeration, float, int,
-    palette, palette_stops, pcolor, phase_kernel, phase_state, port, pv, seed, seed_f32, speed,
+    PhaseParams, SYNC, WHITE, color, coord, desc, emit_opaque, enumeration, float, int, palette,
+    palette_stops, pcolor, phase_kernel, phase_state, port, pv, seed, seed_f32, speed,
 };
 
 /// `gen.plasma` type ref.
@@ -310,7 +310,14 @@ const BAR_MOTION: &[(&str, &str)] = &[
 ];
 
 const BARS_PARAMS: &[ParamDescriptor] = &[
-    int("count", "Count", 1, 64, 4, "Bars across the coordinate range (structural)."),
+    int(
+        "count",
+        "Count",
+        1,
+        64,
+        4,
+        "Bars across the coordinate range (structural).",
+    ),
     enumeration(
         "direction",
         "Direction",
@@ -337,7 +344,14 @@ const BARS_PARAMS: &[ParamDescriptor] = &[
         Unit::None,
         "Edge ramp as a fraction of the period (at least one pixel).",
     ),
-    enumeration("motion", "Motion", BAR_MOTION, 0, false, "Motion (structural)."),
+    enumeration(
+        "motion",
+        "Motion",
+        BAR_MOTION,
+        0,
+        false,
+        "Motion (structural).",
+    ),
     speed(0.25),
     SYNC,
     PHASE_OFFSET,
@@ -723,11 +737,49 @@ const PROFILES: &[(&str, &str)] = &[
 ];
 
 const PLANE_PARAMS: &[ParamDescriptor] = &[
-    float("dir_x", "Direction X", -1.0, 1.0, 1.0, Unit::None, "Travel direction x."),
-    float("dir_y", "Direction Y", -1.0, 1.0, 0.0, Unit::None, "Travel direction y."),
-    float("dir_z", "Direction Z", -1.0, 1.0, 0.0, Unit::None, "Travel direction z."),
-    metres("wavelength", "Wavelength", 0.01, 1.0e4, 2.0, "Distance between crests."),
-    enumeration("profile", "Profile", PROFILES, 0, false, "Wave shape (structural)."),
+    float(
+        "dir_x",
+        "Direction X",
+        -1.0,
+        1.0,
+        1.0,
+        Unit::None,
+        "Travel direction x.",
+    ),
+    float(
+        "dir_y",
+        "Direction Y",
+        -1.0,
+        1.0,
+        0.0,
+        Unit::None,
+        "Travel direction y.",
+    ),
+    float(
+        "dir_z",
+        "Direction Z",
+        -1.0,
+        1.0,
+        0.0,
+        Unit::None,
+        "Travel direction z.",
+    ),
+    metres(
+        "wavelength",
+        "Wavelength",
+        0.01,
+        1.0e4,
+        2.0,
+        "Distance between crests.",
+    ),
+    enumeration(
+        "profile",
+        "Profile",
+        PROFILES,
+        0,
+        false,
+        "Wave shape (structural).",
+    ),
     float(
         "gradient",
         "Edge softness",
@@ -828,7 +880,14 @@ const RADIAL_PARAMS: &[ParamDescriptor] = &[
     CX,
     CY,
     CZ,
-    enumeration("axis", "Axis", RADIAL_AXES, 2, false, "Ring geometry (structural)."),
+    enumeration(
+        "axis",
+        "Axis",
+        RADIAL_AXES,
+        2,
+        false,
+        "Ring geometry (structural).",
+    ),
     float(
         "rings",
         "Rings",
@@ -900,7 +959,14 @@ const NOISE_TYPES: &[(&str, &str)] = &[
 ];
 
 const NOISE_PARAMS: &[ParamDescriptor] = &[
-    enumeration("type", "Type", NOISE_TYPES, 0, false, "Noise flavour (structural)."),
+    enumeration(
+        "type",
+        "Type",
+        NOISE_TYPES,
+        0,
+        false,
+        "Noise flavour (structural).",
+    ),
     float(
         "scale",
         "Scale",
@@ -1063,9 +1129,23 @@ const CYL_PARAMS: &[ParamDescriptor] = &[
     CX,
     CY,
     CZ,
-    enumeration("axis", "Axis", AXES, 1, false, "Cylinder axis (structural)."),
+    enumeration(
+        "axis",
+        "Axis",
+        AXES,
+        1,
+        false,
+        "Cylinder axis (structural).",
+    ),
     metres("radius", "Radius", 0.0, 1.0e4, 1.0, "Radius."),
-    metres("height", "Height", 0.0, 1.0e4, 2.0, "Length along the axis."),
+    metres(
+        "height",
+        "Height",
+        0.0,
+        1.0e4,
+        2.0,
+        "Length along the axis.",
+    ),
     SOFT,
     FIELD_INTENSITY,
 ];
@@ -1124,8 +1204,22 @@ const CONE_PARAMS: &[ParamDescriptor] = &[
         false,
         "Direction the cone opens from its apex (structural).",
     ),
-    metres("radius", "Base radius", 0.0, 1.0e4, 1.0, "Radius at the base."),
-    metres("height", "Height", 0.001, 1.0e4, 2.0, "Apex-to-base length."),
+    metres(
+        "radius",
+        "Base radius",
+        0.0,
+        1.0e4,
+        1.0,
+        "Radius at the base.",
+    ),
+    metres(
+        "height",
+        "Height",
+        0.001,
+        1.0e4,
+        2.0,
+        "Apex-to-base length.",
+    ),
     SOFT,
     FIELD_INTENSITY,
 ];
@@ -1180,7 +1274,14 @@ const SDF_IN: &[PortDescriptor] = &[
 ];
 
 const SDF_PARAMS: &[ParamDescriptor] = &[
-    enumeration("op", "Operation", SDF_OPS, 0, false, "Set operation (structural)."),
+    enumeration(
+        "op",
+        "Operation",
+        SDF_OPS,
+        0,
+        false,
+        "Set operation (structural).",
+    ),
     float(
         "k",
         "Smoothness",
@@ -1243,7 +1344,14 @@ const SWEEP_PARAMS: &[ParamDescriptor] = &[
     CX,
     CY,
     CZ,
-    enumeration("axis", "Axis", AXES, 1, false, "Rotation axis (structural)."),
+    enumeration(
+        "axis",
+        "Axis",
+        AXES,
+        1,
+        false,
+        "Rotation axis (structural).",
+    ),
     float(
         "width",
         "Width",
@@ -1317,11 +1425,25 @@ const DIST_IN: &[PortDescriptor] = &[
 ];
 
 const DIST_PARAMS: &[ParamDescriptor] = &[
-    enumeration("target", "Target", TARGETS, 0, false, "Distance target (structural)."),
+    enumeration(
+        "target",
+        "Target",
+        TARGETS,
+        0,
+        false,
+        "Distance target (structural).",
+    ),
     CX,
     CY,
     CZ,
-    enumeration("axis", "Line axis", AXES, 1, false, "Line direction (structural)."),
+    enumeration(
+        "axis",
+        "Line axis",
+        AXES,
+        1,
+        false,
+        "Line direction (structural).",
+    ),
     float(
         "scale",
         "Scale",
@@ -1431,7 +1553,12 @@ static COORDS_DESC: NodeDescriptor = field(
 
 fn lower_coords(b: &mut IrBuilder, _: &ParamRefs, which: &u32) -> Result<(), Diagnostic> {
     let v = match *which {
-        1 => [PixelAttr::PosNormX, PixelAttr::PosNormY, PixelAttr::PosNormZ].map(|a| b.attr(a)),
+        1 => [
+            PixelAttr::PosNormX,
+            PixelAttr::PosNormY,
+            PixelAttr::PosNormZ,
+        ]
+        .map(|a| b.attr(a)),
         2 => {
             let z = b.konst(0.0);
             [b.attr(PixelAttr::PosNormX), b.attr(PixelAttr::PosNormY), z]
@@ -1447,16 +1574,90 @@ fn lower_coords(b: &mut IrBuilder, _: &ParamRefs, which: &u32) -> Result<(), Dia
 // field.transform
 
 const XFORM_PARAMS: &[ParamDescriptor] = &[
-    metres("translate_x", "Translate X", -1.0e4, 1.0e4, 0.0, "Translation x."),
-    metres("translate_y", "Translate Y", -1.0e4, 1.0e4, 0.0, "Translation y."),
-    metres("translate_z", "Translate Z", -1.0e4, 1.0e4, 0.0, "Translation z."),
-    float("rotate_x", "Rotate X", -360.0, 360.0, 0.0, Unit::Degrees, "Rotation about x."),
-    float("rotate_y", "Rotate Y", -360.0, 360.0, 0.0, Unit::Degrees, "Rotation about y."),
-    float("rotate_z", "Rotate Z", -360.0, 360.0, 0.0, Unit::Degrees, "Rotation about z."),
-    float("scale", "Scale", 0.001, 1000.0, 1.0, Unit::None, "Uniform scale."),
-    metres("pivot_x", "Pivot X", -1.0e4, 1.0e4, 0.0, "Rotation / scale pivot x."),
-    metres("pivot_y", "Pivot Y", -1.0e4, 1.0e4, 0.0, "Rotation / scale pivot y."),
-    metres("pivot_z", "Pivot Z", -1.0e4, 1.0e4, 0.0, "Rotation / scale pivot z."),
+    metres(
+        "translate_x",
+        "Translate X",
+        -1.0e4,
+        1.0e4,
+        0.0,
+        "Translation x.",
+    ),
+    metres(
+        "translate_y",
+        "Translate Y",
+        -1.0e4,
+        1.0e4,
+        0.0,
+        "Translation y.",
+    ),
+    metres(
+        "translate_z",
+        "Translate Z",
+        -1.0e4,
+        1.0e4,
+        0.0,
+        "Translation z.",
+    ),
+    float(
+        "rotate_x",
+        "Rotate X",
+        -360.0,
+        360.0,
+        0.0,
+        Unit::Degrees,
+        "Rotation about x.",
+    ),
+    float(
+        "rotate_y",
+        "Rotate Y",
+        -360.0,
+        360.0,
+        0.0,
+        Unit::Degrees,
+        "Rotation about y.",
+    ),
+    float(
+        "rotate_z",
+        "Rotate Z",
+        -360.0,
+        360.0,
+        0.0,
+        Unit::Degrees,
+        "Rotation about z.",
+    ),
+    float(
+        "scale",
+        "Scale",
+        0.001,
+        1000.0,
+        1.0,
+        Unit::None,
+        "Uniform scale.",
+    ),
+    metres(
+        "pivot_x",
+        "Pivot X",
+        -1.0e4,
+        1.0e4,
+        0.0,
+        "Rotation / scale pivot x.",
+    ),
+    metres(
+        "pivot_y",
+        "Pivot Y",
+        -1.0e4,
+        1.0e4,
+        0.0,
+        "Rotation / scale pivot y.",
+    ),
+    metres(
+        "pivot_z",
+        "Pivot Z",
+        -1.0e4,
+        1.0e4,
+        0.0,
+        "Rotation / scale pivot z.",
+    ),
 ];
 
 static XFORM_DESC: NodeDescriptor = field(

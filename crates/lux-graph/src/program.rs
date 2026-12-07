@@ -301,6 +301,9 @@ pub struct GraphProgram {
     pub output: Option<u16>,
     /// Texture registers.
     pub textures: Box<[TextureDesc]>,
+    /// Texel-domain pixel tables, one per texture register (texel centres through the inverse
+    /// canvas projection; [`Step::TexelKernel`] runs its VM program over them).
+    pub texel_tables: Box<[Arc<lux_stage::PixelTable>]>,
     /// External inputs of an Effect graph, by interface key ([`Step::InputFrame`]).
     pub inputs: Box<[smol_str::SmolStr]>,
     /// Compiled preview taps.

@@ -9,12 +9,10 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use lux_core::rt::SlotState;
 use lux_core::id::{GraphId, InsertId};
+use lux_core::rt::SlotState;
 use lux_mixer::gpu::{InsertRecorder, MixerFrames};
-use lux_mixer::model::{
-    BusInputMode, Insert, MixerDoc, ScopeStage, Send, SendTap, TrackScope,
-};
+use lux_mixer::model::{BusInputMode, Insert, MixerDoc, ScopeStage, Send, SendTap, TrackScope};
 use lux_mixer::{MeterBlock, MixCx, MixerGpu, MixerRt, SourcePlanes, StageScopes, StripMeter};
 use lux_model::doc::stage::SelectionExpr;
 use lux_render::blend::{GOLDEN_CASES, GOLDEN_DST, GOLDEN_OPACITY, GOLDEN_SRC};
@@ -302,16 +300,17 @@ fn gpu_frame_fx(
         .chain(fx.iter().map(|(i, _)| i))
         .max()
         .map_or(0, |m| *m as usize + 1);
-    let mut keep = Vec::new();
-    let mut planes = vec![None; n_inst];
-    for i in 0..n_inst {
-        let g = GpuFrame::new(&gpu.device, pixels as u32);
-        if let Some(f) = src.frames.get(&(i as u32)) {
-            g.upload(&gpu.queue, f);
-        }
-        planes[i] = Some(SourcePlanes::from(&g));
-        keep.push(g);
-    }
+    let keep: Vec<GpuFrame> = (0..n_inst)
+        .map(|i| {
+            let g = GpuFrame::new(&gpu.device, pixels as u32);
+            if let Some(f) = src.frames.get(&(i as u32)) {
+                g.upload(&gpu.queue, f);
+            }
+            g
+        })
+        .collect();
+    let planes: Vec<Option<SourcePlanes>> =
+        keep.iter().map(|g| Some(SourcePlanes::from(g))).collect();
     let frames = MixerFrames::new(&gpu.device, &program, pixels as u32);
     let mut rec = TestInserts {
         fx: fx
@@ -416,7 +415,11 @@ fn inserts_and_meters_match_the_cpu_mixer() {
     for (i, f) in &fx {
         src.effects.insert(*i, f.cpu());
     }
-    let bypass = format!("/buses/{}/inserts/{}/bypass", bid(1), InsertId::from_u128(0x1_0004));
+    let bypass = format!(
+        "/buses/{}/inserts/{}/bypass",
+        bid(1),
+        InsertId::from_u128(0x1_0004)
+    );
     for (step, bypassed) in [(0, false), (1, true)] {
         h.set(&bypass, f32::from(u8::from(bypassed)));
         src.inserts_run.clear();

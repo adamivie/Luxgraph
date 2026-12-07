@@ -95,7 +95,10 @@ async fn meters_backend_and_tempo_over_the_api() {
     // document and the transport.
     let mut undos = 0;
     while doc_bpm(&mut c).await != 128.0 {
-        assert!(undos < 3, "three taps after the first make at most three edits");
+        assert!(
+            undos < 3,
+            "three taps after the first make at most three edits"
+        );
         c.ok("undo", json!({})).await;
         undos += 1;
     }

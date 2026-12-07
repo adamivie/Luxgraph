@@ -20,8 +20,8 @@ use lux_model::doc::graph::{
 use smol_str::SmolStr;
 
 use crate::convert::{AutoConverter, plan_conversion};
-use crate::nodes::structure::GRAPH_OUTPUT;
 use crate::infer::infer_types;
+use crate::nodes::structure::GRAPH_OUTPUT;
 use crate::registry::NodeRegistry;
 use crate::types::is_control;
 

@@ -363,7 +363,6 @@ fn whole(buffer: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
     buffer.as_entire_binding()
 }
 
-
 /// Where a composite or meter dispatch reads from.
 #[derive(Clone, Debug)]
 enum DrawSrc {
@@ -630,9 +629,7 @@ impl MixerGpu {
             }
         }
         let frames = frames.0;
-        let built = capture(device, || {
-            Self::build(device, &program, &sources, &frames)
-        })?;
+        let built = capture(device, || Self::build(device, &program, &sources, &frames))?;
         let n_frames = frames.len();
         let strips = program.strips.len();
         let staging = vec![0u8; usize::try_from(built.uniforms.size()).unwrap_or(0)];
@@ -655,8 +652,7 @@ impl MixerGpu {
             draws: built.draws.into_boxed_slice(),
             meter_state: vec![DrawState::default(); built.meter_draws.len()].into_boxed_slice(),
             meter_draws: built.meter_draws.into_boxed_slice(),
-            insert_state: vec![InsertState::default(); built.insert_draws.len()]
-                .into_boxed_slice(),
+            insert_state: vec![InsertState::default(); built.insert_draws.len()].into_boxed_slice(),
             insert_draws: built.insert_draws.into_boxed_slice(),
             live: vec![None; strips].into_boxed_slice(),
             active: vec![false; strips].into_boxed_slice(),
@@ -822,8 +818,13 @@ impl MixerGpu {
                         .enumerate()
                     {
                         // An insert without a GPU instance passes through, as on the CPU.
-                        let Some(instance) = ins.instance else { continue };
-                        if sources.get(instance as usize).and_then(Option::as_ref).is_none()
+                        let Some(instance) = ins.instance else {
+                            continue;
+                        };
+                        if sources
+                            .get(instance as usize)
+                            .and_then(Option::as_ref)
+                            .is_none()
                             || frames.get(io.index()).is_none()
                         {
                             continue;
@@ -845,16 +846,16 @@ impl MixerGpu {
                     let Some(s) = program.strips.get(usize::from(strip)) else {
                         continue;
                     };
-                    let src_of = || match src {
-                        Src::Frame(f) => Some(DrawSrc::Frame(f)),
-                        Src::Live => live_src
-                            .as_ref()
-                            .filter(|(st, _)| *st == strip)
-                            .map(|(st, inst)| DrawSrc::Live {
-                                strip: *st,
-                                instances: inst.clone(),
-                            }),
-                    };
+                    let src_of =
+                        || match src {
+                            Src::Frame(f) => Some(DrawSrc::Frame(f)),
+                            Src::Live => live_src.as_ref().filter(|(st, _)| *st == strip).map(
+                                |(st, inst)| DrawSrc::Live {
+                                    strip: *st,
+                                    instances: inst.clone(),
+                                },
+                            ),
+                        };
                     let sends = program
                         .routing
                         .sends
@@ -1037,10 +1038,9 @@ impl MixerGpu {
         }
         for d in &mut insert_draws {
             // Both exist: checked when the draw was created.
-            let (Some(io), Some(Some(src))) = (
-                frames.get(d.io.index()),
-                sources.get(d.instance as usize),
-            ) else {
+            let (Some(io), Some(Some(src))) =
+                (frames.get(d.io.index()), sources.get(d.instance as usize))
+            else {
                 continue;
             };
             d.group = bind_group(

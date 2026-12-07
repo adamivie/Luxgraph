@@ -72,8 +72,12 @@ pub const TRANSLATE: &str = "lux.fx.translate@1";
 /// `fx.kaleidoscope` type ref.
 pub const KALEIDOSCOPE: &str = "lux.fx.kaleidoscope@1";
 
-const SIGNAL_OUT: &[PortDescriptor] =
-    &[port("out", "Out", PortType::PixelSignal(Elem::Color), false)];
+const SIGNAL_OUT: &[PortDescriptor] = &[port(
+    "out",
+    "Out",
+    PortType::PixelSignal(Elem::Color),
+    false,
+)];
 const FRAME_IN: &[PortDescriptor] = &[port("in", "In", PortType::Frame, true)];
 const FRAME_OUT: &[PortDescriptor] = &[port("out", "Out", PortType::Frame, false)];
 const PW_IN: &[PortDescriptor] = &[var_port("in", "In", TypeClass::Pointwise, true)];
@@ -257,7 +261,13 @@ const SG_PARAMS: &[ParamDescriptor] = &[
     PAL_2,
     PAL_3,
     PAL_4,
-    boolean("reverse", "Reverse", false, false, "Run end to start (structural)."),
+    boolean(
+        "reverse",
+        "Reverse",
+        false,
+        false,
+        "Run end to start (structural).",
+    ),
     boolean(
         "mirror",
         "Mirror",
@@ -276,7 +286,11 @@ static SG_DESC: NodeDescriptor = topo(
     SG_PARAMS,
 );
 
-fn lower_sg(b: &mut IrBuilder, p: &ParamRefs, c: &(u32, u32, bool, bool)) -> Result<(), Diagnostic> {
+fn lower_sg(
+    b: &mut IrBuilder,
+    p: &ParamRefs,
+    c: &(u32, u32, bool, bool),
+) -> Result<(), Diagnostic> {
     let (scope, stops, reverse, mirror) = *c;
     let one = b.konst(1.0);
     let mut u = b.attr(if scope == 1 {
@@ -309,8 +323,22 @@ const PP_MODES: &[(&str, &str)] = &[
 ];
 
 const PP_PARAMS: &[ParamDescriptor] = &[
-    enumeration("mode", "Mode", PP_MODES, 0, false, "Per-prop value (structural)."),
-    int("modulo", "N", 1, 64, 4, "Modulus of the index mode (structural)."),
+    enumeration(
+        "mode",
+        "Mode",
+        PP_MODES,
+        0,
+        false,
+        "Per-prop value (structural).",
+    ),
+    int(
+        "modulo",
+        "N",
+        1,
+        64,
+        4,
+        "Modulus of the index mode (structural).",
+    ),
     float(
         "spread",
         "Spread",
@@ -396,7 +424,14 @@ const PIF_PARAMS: &[ParamDescriptor] = &[
         Unit::None,
         "Phase offset between consecutive props (turns of a strand cycle).",
     ),
-    enumeration("order", "Order", ORDERS, 0, false, "Stagger order (structural)."),
+    enumeration(
+        "order",
+        "Order",
+        ORDERS,
+        0,
+        false,
+        "Stagger order (structural).",
+    ),
     seed(),
 ];
 
@@ -478,8 +513,24 @@ fn build_pif(req: &BuildRequest<'_>) -> Result<BuiltNode, Diagnostic> {
 // topo.single_strand
 
 const SS_PARAMS: &[ParamDescriptor] = &[
-    float("on", "On", 1.0, 1000.0, 3.0, Unit::None, "Lit pixels per group."),
-    float("skip", "Skip", 0.0, 1000.0, 3.0, Unit::None, "Dark pixels between groups."),
+    float(
+        "on",
+        "On",
+        1.0,
+        1000.0,
+        3.0,
+        Unit::None,
+        "Lit pixels per group.",
+    ),
+    float(
+        "skip",
+        "Skip",
+        0.0,
+        1000.0,
+        3.0,
+        Unit::None,
+        "Dark pixels between groups.",
+    ),
     float(
         "rate",
         "Step rate",
@@ -489,7 +540,13 @@ const SS_PARAMS: &[ParamDescriptor] = &[
         Unit::Hz,
         "Steps (one pixel each) per second.",
     ),
-    boolean("bounce", "Bounce", false, false, "Reverse at the strand ends (structural)."),
+    boolean(
+        "bounce",
+        "Bounce",
+        false,
+        false,
+        "Reverse at the strand ends (structural).",
+    ),
     SYNC,
     PAL_STOPS,
     PAL_1,
@@ -567,8 +624,7 @@ fn prepare_ss(c: &SsCfg, cx: &EvalCtx<'_>, d: &mut [f32], s: Option<&mut dyn Nod
         (cx.fx.time.beat * rate).rem_euclid(STEP_WRAP)
     } else {
         // The phase accumulator counts steps / STEP_WRAP.
-        let ph = match s.and_then(|s| s.as_any_mut().downcast_mut::<crate::state::PhaseState>())
-        {
+        let ph = match s.and_then(|s| s.as_any_mut().downcast_mut::<crate::state::PhaseState>()) {
             Some(ps) => ps.advance(rate / STEP_WRAP, f64::from(cx.fx.time.dt)),
             None => (cx.fx.time.clip_t * rate / STEP_WRAP).rem_euclid(1.0),
         };
@@ -587,7 +643,15 @@ fn prepare_ss(c: &SsCfg, cx: &EvalCtx<'_>, d: &mut [f32], s: Option<&mut dyn Nod
 // topo.comet
 
 const COMET_PARAMS: &[ParamDescriptor] = &[
-    float("length", "Length", 1.0, 1000.0, 12.0, Unit::None, "Tail length in pixels."),
+    float(
+        "length",
+        "Length",
+        1.0,
+        1000.0,
+        12.0,
+        Unit::None,
+        "Tail length in pixels.",
+    ),
     float(
         "decay",
         "Decay",
@@ -597,7 +661,14 @@ const COMET_PARAMS: &[ParamDescriptor] = &[
         Unit::None,
         "Exponential fall-off along the tail (e-folds per tail length).",
     ),
-    int("count", "Count", 1, 16, 1, "Comets per strand (structural)."),
+    int(
+        "count",
+        "Count",
+        1,
+        16,
+        1,
+        "Comets per strand (structural).",
+    ),
     speed(0.5),
     SYNC,
     PHASE_OFFSET,
@@ -682,8 +753,24 @@ const TWINKLE_PARAMS: &[ParamDescriptor] = &[
         Unit::Seconds,
         "Base twinkle period (each pixel varies it by up to ×2).",
     ),
-    float("min", "Min level", 0.0, 1.0, 0.0, Unit::None, "Level at the dimmest."),
-    float("max", "Max level", 0.0, 4.0, 1.0, Unit::None, "Level at the brightest."),
+    float(
+        "min",
+        "Min level",
+        0.0,
+        1.0,
+        0.0,
+        Unit::None,
+        "Level at the dimmest.",
+    ),
+    float(
+        "max",
+        "Max level",
+        0.0,
+        4.0,
+        1.0,
+        Unit::None,
+        "Level at the brightest.",
+    ),
     SYNC,
     PAL_STOPS,
     PAL_1,
@@ -784,7 +871,14 @@ const BB_DIRS: &[(&str, &str)] = &[
 ];
 
 const BB_PARAMS: &[ParamDescriptor] = &[
-    enumeration("direction", "Direction", BB_DIRS, 0, false, "Bar direction (structural)."),
+    enumeration(
+        "direction",
+        "Direction",
+        BB_DIRS,
+        0,
+        false,
+        "Bar direction (structural).",
+    ),
     int("count", "Count", 1, 64, 6, "Bars per buffer (structural)."),
     float(
         "highlight",
@@ -795,7 +889,13 @@ const BB_PARAMS: &[ParamDescriptor] = &[
         Unit::None,
         "Brightens the centre of each bar.",
     ),
-    boolean("shade_3d", "3D shading", false, false, "Cylindrical shading across each bar (structural)."),
+    boolean(
+        "shade_3d",
+        "3D shading",
+        false,
+        false,
+        "Cylindrical shading across each bar (structural).",
+    ),
     float(
         "cycles",
         "Cycles",
@@ -937,8 +1037,23 @@ const STROBE_PARAMS: &[ParamDescriptor] = &[
         Unit::Beats,
         "Flash period in beats when sync is on (1/64 … 64).",
     ),
-    float("duty", "Duty", 0.0, 1.0, 0.5, Unit::None, "Lit fraction of each period."),
-    enumeration("mode", "Mode", STROBE_MODES, 0, false, "Flash style (structural)."),
+    float(
+        "duty",
+        "Duty",
+        0.0,
+        1.0,
+        0.5,
+        Unit::None,
+        "Lit fraction of each period.",
+    ),
+    enumeration(
+        "mode",
+        "Mode",
+        STROBE_MODES,
+        0,
+        false,
+        "Flash style (structural).",
+    ),
     float(
         "rate_gate",
         "Free-run",
@@ -961,7 +1076,11 @@ static STROBE_DESC: NodeDescriptor = filter(
     STROBE_PARAMS,
 );
 
-fn lower_fx_strobe(b: &mut IrBuilder, p: &ParamRefs, c: &(StrobeCfg, u32)) -> Result<(), Diagnostic> {
+fn lower_fx_strobe(
+    b: &mut IrBuilder,
+    p: &ParamRefs,
+    c: &(StrobeCfg, u32),
+) -> Result<(), Diagnostic> {
     let lit = b.derived(0);
     let gate = pv(b, p, "rate_gate");
     let lit = b.mul(lit, gate);
@@ -1013,7 +1132,14 @@ const TRAILS_PARAMS: &[ParamDescriptor] = &[
         "Time for the trail to fall to 1/e (beats with sync; 0 = no trail).",
     ),
     SYNC,
-    enumeration("mode", "Mode", TRAIL_MODES, 0, false, "Accumulation (structural)."),
+    enumeration(
+        "mode",
+        "Mode",
+        TRAIL_MODES,
+        0,
+        false,
+        "Accumulation (structural).",
+    ),
 ];
 
 static TRAILS_DESC: NodeDescriptor = filter(
@@ -1026,7 +1152,11 @@ static TRAILS_DESC: NodeDescriptor = filter(
     TRAILS_PARAMS,
 );
 
-fn lower_trails(b: &mut IrBuilder, _: &ParamRefs, c: &(usize, usize, u32)) -> Result<(), Diagnostic> {
+fn lower_trails(
+    b: &mut IrBuilder,
+    _: &ParamRefs,
+    c: &(usize, usize, u32),
+) -> Result<(), Diagnostic> {
     let k = b.derived(0);
     let x = b.input_rgbwa(0);
     let out: [Val; 5] = std::array::from_fn(|ch| {
@@ -1045,14 +1175,23 @@ fn lower_trails(b: &mut IrBuilder, _: &ParamRefs, c: &(usize, usize, u32)) -> Re
     Ok(())
 }
 
-fn prepare_trails(c: &(usize, usize, u32), cx: &EvalCtx<'_>, d: &mut [f32], _: Option<&mut dyn NodeState>) {
+fn prepare_trails(
+    c: &(usize, usize, u32),
+    cx: &EvalCtx<'_>,
+    d: &mut [f32],
+    _: Option<&mut dyn NodeState>,
+) {
     let p = cx.params;
     let mut decay = f64::from(p.f32(c.0).max(0.0));
     if p.f32(c.1) > 0.5 {
         decay *= 60.0 / f64::from(cx.fx.time.bpm.max(1.0));
     }
     let dt = f64::from(cx.fx.time.dt.max(0.0));
-    let k = if decay > 0.0 { (-dt / decay).exp() } else { 0.0 };
+    let k = if decay > 0.0 {
+        (-dt / decay).exp()
+    } else {
+        0.0
+    };
     if let Some(d) = d.first_mut() {
         *d = k as f32;
     }
@@ -1069,7 +1208,14 @@ const MIRROR_MODES: &[(&str, &str)] = &[
 
 const MIRROR_PARAMS: &[ParamDescriptor] = &[
     SCOPE,
-    enumeration("mode", "Mode", MIRROR_MODES, 0, false, "Reflection (structural)."),
+    enumeration(
+        "mode",
+        "Mode",
+        MIRROR_MODES,
+        0,
+        false,
+        "Reflection (structural).",
+    ),
 ];
 
 static MIRROR_DESC: NodeDescriptor = filter(
@@ -1114,7 +1260,14 @@ fn lower_mirror(b: &mut IrBuilder, _: &ParamRefs, c: &LineCfg<u32>) -> Result<()
 
 const PIX_PARAMS: &[ParamDescriptor] = &[
     SCOPE,
-    int("size", "Block size", 1, 32, 4, "Pixels per block (structural)."),
+    int(
+        "size",
+        "Block size",
+        1,
+        32,
+        4,
+        "Pixels per block (structural).",
+    ),
 ];
 
 static PIX_DESC: NodeDescriptor = filter(
@@ -1157,8 +1310,22 @@ const BLUR_MODES: &[(&str, &str)] = &[("box", "Box"), ("gauss", "Gaussian")];
 
 const BLUR_PARAMS: &[ParamDescriptor] = &[
     SCOPE,
-    int("radius", "Radius", 1, 8, 2, "Taps on each side (structural)."),
-    enumeration("mode", "Kernel", BLUR_MODES, 1, false, "Weights (structural)."),
+    int(
+        "radius",
+        "Radius",
+        1,
+        8,
+        2,
+        "Taps on each side (structural).",
+    ),
+    enumeration(
+        "mode",
+        "Kernel",
+        BLUR_MODES,
+        1,
+        false,
+        "Weights (structural).",
+    ),
 ];
 
 static BLUR_DESC: NodeDescriptor = filter(
@@ -1211,7 +1378,13 @@ const SHIFT_PARAMS: &[ParamDescriptor] = &[
         Unit::None,
         "Shift in pixels (fractional shifts interpolate).",
     ),
-    boolean("wrap", "Wrap", true, false, "Wrap around the line ends (structural)."),
+    boolean(
+        "wrap",
+        "Wrap",
+        true,
+        false,
+        "Wrap around the line ends (structural).",
+    ),
 ];
 
 static SHIFT_DESC: NodeDescriptor = filter(
@@ -1237,11 +1410,51 @@ fn lower_shift(b: &mut IrBuilder, p: &ParamRefs, c: &LineCfg<bool>) -> Result<()
 // fx.vignette
 
 const VIG_PARAMS: &[ParamDescriptor] = &[
-    float("radius", "Radius", 0.0, 2.0, 0.5, Unit::None, "Unvignetted radius (normalised)."),
-    float("softness", "Softness", 0.001, 2.0, 0.3, Unit::None, "Fall-off width."),
-    float("center_x", "Centre X", 0.0, 1.0, 0.5, Unit::None, "Centre x (normalised)."),
-    float("center_y", "Centre Y", 0.0, 1.0, 0.5, Unit::None, "Centre y (normalised)."),
-    float("amount", "Amount", 0.0, 1.0, 1.0, Unit::None, "Darkening at the rim."),
+    float(
+        "radius",
+        "Radius",
+        0.0,
+        2.0,
+        0.5,
+        Unit::None,
+        "Unvignetted radius (normalised).",
+    ),
+    float(
+        "softness",
+        "Softness",
+        0.001,
+        2.0,
+        0.3,
+        Unit::None,
+        "Fall-off width.",
+    ),
+    float(
+        "center_x",
+        "Centre X",
+        0.0,
+        1.0,
+        0.5,
+        Unit::None,
+        "Centre x (normalised).",
+    ),
+    float(
+        "center_y",
+        "Centre Y",
+        0.0,
+        1.0,
+        0.5,
+        Unit::None,
+        "Centre y (normalised).",
+    ),
+    float(
+        "amount",
+        "Amount",
+        0.0,
+        1.0,
+        1.0,
+        Unit::None,
+        "Darkening at the rim.",
+    ),
 ];
 
 static VIG_DESC: NodeDescriptor = filter(
@@ -1287,8 +1500,23 @@ const fn m(key: &'static str, label: &'static str, def: f32, doc: &'static str) 
 }
 
 const ROT_PARAMS: &[ParamDescriptor] = &[
-    enumeration("axis", "Axis", AXES, 2, false, "Rotation axis (structural)."),
-    float("angle", "Angle", -360.0, 360.0, 0.0, Unit::Degrees, "Static angle."),
+    enumeration(
+        "axis",
+        "Axis",
+        AXES,
+        2,
+        false,
+        "Rotation axis (structural).",
+    ),
+    float(
+        "angle",
+        "Angle",
+        -360.0,
+        360.0,
+        0.0,
+        Unit::Degrees,
+        "Static angle.",
+    ),
     speed(0.0),
     SYNC,
     PHASE_OFFSET,
@@ -1308,7 +1536,15 @@ static ROT_DESC: NodeDescriptor = filter(
 );
 
 const ZOOM_PARAMS: &[ParamDescriptor] = &[
-    float("zoom", "Zoom", 0.001, 1000.0, 1.0, Unit::None, "Magnification (> 1 enlarges)."),
+    float(
+        "zoom",
+        "Zoom",
+        0.001,
+        1000.0,
+        1.0,
+        Unit::None,
+        "Magnification (> 1 enlarges).",
+    ),
     m("center_x", "Centre X", 0.0, "Zoom centre x."),
     m("center_y", "Centre Y", 0.0, "Zoom centre y."),
     m("center_z", "Centre Z", 0.0, "Zoom centre z."),
@@ -1328,9 +1564,24 @@ const TRANSLATE_PARAMS: &[ParamDescriptor] = &[
     m("offset_x", "Offset X", 0.0, "Static offset x."),
     m("offset_y", "Offset Y", 0.0, "Static offset y."),
     m("offset_z", "Offset Z", 0.0, "Static offset z."),
-    m("velocity_x", "Velocity X", 0.0, "Drift x (metres per second)."),
-    m("velocity_y", "Velocity Y", 0.0, "Drift y (metres per second)."),
-    m("velocity_z", "Velocity Z", 0.0, "Drift z (metres per second)."),
+    m(
+        "velocity_x",
+        "Velocity X",
+        0.0,
+        "Drift x (metres per second).",
+    ),
+    m(
+        "velocity_y",
+        "Velocity Y",
+        0.0,
+        "Drift y (metres per second).",
+    ),
+    m(
+        "velocity_z",
+        "Velocity Z",
+        0.0,
+        "Drift z (metres per second).",
+    ),
     float(
         "wrap",
         "Wrap",
@@ -1353,10 +1604,38 @@ static TRANSLATE_DESC: NodeDescriptor = filter(
 );
 
 const KAL_PARAMS: &[ParamDescriptor] = &[
-    int("segments", "Segments", 1, 32, 6, "Mirror segments (structural)."),
-    float("angle", "Angle", -360.0, 360.0, 0.0, Unit::Degrees, "Segment rotation."),
-    enumeration("axis", "Axis", AXES, 2, false, "Symmetry axis (structural)."),
-    boolean("mirror", "Mirror", true, false, "Reflect alternate segments (seamless) (structural)."),
+    int(
+        "segments",
+        "Segments",
+        1,
+        32,
+        6,
+        "Mirror segments (structural).",
+    ),
+    float(
+        "angle",
+        "Angle",
+        -360.0,
+        360.0,
+        0.0,
+        Unit::Degrees,
+        "Segment rotation.",
+    ),
+    enumeration(
+        "axis",
+        "Axis",
+        AXES,
+        2,
+        false,
+        "Symmetry axis (structural).",
+    ),
+    boolean(
+        "mirror",
+        "Mirror",
+        true,
+        false,
+        "Reflect alternate segments (seamless) (structural).",
+    ),
     m("center_x", "Centre X", 0.0, "Centre x."),
     m("center_y", "Centre Y", 0.0, "Centre y."),
     m("center_z", "Centre Z", 0.0, "Centre z."),
@@ -1474,7 +1753,12 @@ impl NodeState for DriftState {
     }
 }
 
-fn prepare_translate(c: &[usize; 7], cx: &EvalCtx<'_>, d: &mut [f32], s: Option<&mut dyn NodeState>) {
+fn prepare_translate(
+    c: &[usize; 7],
+    cx: &EvalCtx<'_>,
+    d: &mut [f32],
+    s: Option<&mut dyn NodeState>,
+) {
     let p = cx.params;
     let dt = f64::from(cx.fx.time.dt.max(0.0));
     let wrap = f64::from(p.f32(c[6]).max(0.0));

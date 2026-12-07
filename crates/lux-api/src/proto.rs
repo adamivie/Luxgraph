@@ -921,7 +921,9 @@ pub struct LiveStateMsg {
 }
 
 /// One meter reading (05 §6.4): luminance of premultiplied linear colour (W included).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
 pub struct MeterLevels {
     /// Mean luminance.
     pub mean: f32,

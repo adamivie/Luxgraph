@@ -720,10 +720,7 @@ impl<'d, 'p, 'c> Compiler<'d, 'p, 'c> {
             return Err(());
         };
         let mask = resolver.mask(&key).and_then(|w| match self.cx.pixels {
-            Some(want) if w.len() != want => Err(ScopeError::Length {
-                got: w.len(),
-                want,
-            }),
+            Some(want) if w.len() != want => Err(ScopeError::Length { got: w.len(), want }),
             _ => Ok(w),
         });
         match mask {

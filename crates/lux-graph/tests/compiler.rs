@@ -216,11 +216,11 @@ const CATALOGUE_M1: &[&str] = &[
 fn builtin_catalogue_is_complete() {
     let reg = NodeRegistry::builtin();
     let tys: Vec<&str> = reg.descriptors().map(|d| d.ty).collect();
-    let missing: Vec<&&str> = CATALOGUE_M1
-        .iter()
-        .filter(|t| !tys.contains(t))
-        .collect();
-    assert!(missing.is_empty(), "missing M1 catalogue nodes: {missing:?}");
+    let missing: Vec<&&str> = CATALOGUE_M1.iter().filter(|t| !tys.contains(t)).collect();
+    assert!(
+        missing.is_empty(),
+        "missing M1 catalogue nodes: {missing:?}"
+    );
     // Every converter of the matrix resolves to a registered node type (except the
     // compiler-native rasterize, which is registered as an explicit node too).
     for c in lux_graph::convert::AutoConverter::ALL {

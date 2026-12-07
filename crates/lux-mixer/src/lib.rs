@@ -45,6 +45,4 @@ pub use program::{
     FrameSlot, MASTER_EPILOGUE, MixOp, MixerProgram, ProgramError, Src, StripKind, StripRt,
     StripValues,
 };
-pub use scope::{
-    DefaultScopes, ScopeError, SelectionScopes, StageScopes, StageScopesProvider,
-};
+pub use scope::{DefaultScopes, ScopeError, SelectionScopes, StageScopes, StageScopesProvider};
