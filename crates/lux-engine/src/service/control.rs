@@ -14,7 +14,7 @@ use lux_api::stream::StreamKind;
 use lux_api::{ControlRequest, EngineHandle as _, Outbound};
 use lux_commands::{
     BatchOutcome, ClientId, CmdError, CommandEnvelope, CommandProcessor, DocPath, LiveOp,
-    NodeCatalog, Origin, OutputOp,
+    NodeCatalog, Origin, OutputOp, TransportOp,
 };
 use lux_model::Document;
 
@@ -204,6 +204,11 @@ pub struct ControlService {
     stop: bool,
     /// Replies of deferred `project.*` requests by host token.
     pending_projects: HashMap<u64, Option<ReplyTx>>,
+    /// Tap-tempo estimator of `transport.tap_tempo` (05 §8.4): the estimate becomes a
+    /// document tempo like `transport.set_bpm`.
+    tap: lux_show::tap_tempo::TapTempo,
+    /// Time base of the tap timestamps.
+    tap_base: Instant,
 }
 
 impl std::fmt::Debug for ControlService {
@@ -243,6 +248,8 @@ impl ControlService {
             last_status: None,
             stop: false,
             pending_projects: HashMap::new(),
+            tap: lux_show::tap_tempo::TapTempo::new(),
+            tap_base: Instant::now(),
         };
         // The hub replays the latest history state to every new subscriber; publish the boot
         // state (empty, or the recovered journal's) so a client never keeps a stale one from
@@ -681,6 +688,20 @@ impl ControlService {
                 self.publish_status();
                 return Ok(ControlResponse::Empty);
             }
+            // The tempo is document state (`/project/settings/bpm`, undoable and saved): the
+            // command's batch reaches Render through `ControlHost::on_batch`.
+            LiveOp::Transport(TransportOp::SetBpm { bpm }) => {
+                return self.set_doc_bpm(origin, *bpm);
+            }
+            LiveOp::Transport(TransportOp::TapTempo) => {
+                let t = lux_core::MonoNs(
+                    u64::try_from(self.tap_base.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+                return match self.tap.tap(t) {
+                    Some(bpm) => self.set_doc_bpm(origin, bpm),
+                    None => Ok(ControlResponse::Empty),
+                };
+            }
             LiveOp::Panic => {
                 // Panic: dark now, and every live override released (01 §16.2).
                 ov.set_blackout(true);
@@ -693,6 +714,36 @@ impl ControlService {
             _ => {}
         }
         self.host.live(origin, op).map(|()| ControlResponse::Empty)
+    }
+
+    /// Writes `bpm` to `/project/settings/bpm` as one undoable command from `origin`.
+    fn set_doc_bpm(&mut self, origin: &Origin, bpm: f64) -> Result<ControlResponse, LuxError> {
+        if !bpm.is_finite() {
+            return Err(LuxError::invalid_params("bpm must be a finite number"));
+        }
+        let bpm = lux_show::transport::clamp_bpm(bpm);
+        if self.processor.doc().project.settings.bpm == bpm {
+            return Ok(ControlResponse::Empty);
+        }
+        let env = CommandEnvelope {
+            client: origin.client,
+            seq: 0,
+            commands: vec![lux_commands::Command::Project(
+                lux_commands::ProjectCommand::SetSettings {
+                    patch: serde_json::json!({ "bpm": bpm }),
+                },
+            )],
+            label: Some("Set tempo".to_owned()),
+            undo: lux_commands::UndoPolicy::default(),
+            group: None,
+            base_rev: None,
+            dry_run: false,
+        };
+        let catalog = self.catalog.clone();
+        let r = self
+            .processor
+            .apply(env, origin, catalog.as_ref(), false, Instant::now());
+        self.applied(r).map(|_| ControlResponse::Empty)
     }
 
     fn history_jump(

@@ -384,6 +384,19 @@ impl Core {
     }
 
     fn on_batch(&mut self, outcome: &BatchOutcome, doc: &Document) {
+        let bpm = doc.project.settings.bpm;
+        if bpm != self.doc.project.settings.bpm && bpm.is_finite() {
+            // The document tempo drives the transport (set_bpm, tap tempo, undo, cmd.apply).
+            let ev = ControlEvent::Transport(TransportEvent {
+                op: TransportOpTag::SetBpm,
+                value: bpm,
+                arg: 0,
+                source: SourceTag::Ui,
+            });
+            if self.engine.send(ev).is_err() {
+                tracing::warn!(bpm, "transport tempo not sent: the control ring is full");
+            }
+        }
         self.doc = doc.clone();
         let now = Instant::now();
         if outcome.deduped {

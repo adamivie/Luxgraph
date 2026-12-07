@@ -14,7 +14,7 @@ use lux_core::id::{
     AssetId, BusId, ControllerId, EdgeId, GraphId, InsertId, NodeId, PropId, TrackId,
 };
 use lux_model::doc::asset::{AssetRef, AssetStorage};
-use lux_model::doc::mixer::{InsertOwner, Send, SendOwner};
+use lux_model::doc::mixer::{ClipSlot, InsertOwner, Send, SendOwner, SlotClip, TrackScope};
 use lux_model::doc::stage::Transform3;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -141,6 +141,10 @@ impl Command {
                 MixerCommand::SetSend { .. } => ("Set", "send"),
                 MixerCommand::AddInsert { .. } => ("Add", "insert"),
                 MixerCommand::RemoveInsert { .. } => ("Remove", "insert"),
+                MixerCommand::SetScope { .. } => ("Set", "scope"),
+                MixerCommand::AddClipSlot { .. } => ("Add", "clip slot"),
+                MixerCommand::RemoveClipSlot { .. } => ("Remove", "clip slot"),
+                MixerCommand::SetSlotClip { .. } => ("Set", "clip"),
             },
             Self::Asset(c) => match c {
                 AssetCommand::Register { .. } => ("Import", "asset"),
@@ -425,8 +429,9 @@ pub struct NodeMove {
 }
 
 /// Mixer commands (05 §3.7). Scalar strip properties (opacity, intensity, blend, mute, solo,
-/// name, colour), scopes, clip slots and insert fields use the generic [`Command::Set`] /
-/// [`Command::ListOp`]; structure (tracks, groups, buses, sends, inserts) uses these.
+/// name, colour), slot flags (`has_stop`), `autoplay`, `launch_quantize` and insert fields use
+/// the generic [`Command::Set`] / [`Command::ListOp`]; structure (tracks, groups, buses, sends,
+/// inserts), scopes and the clip-slot grid use these (validated, exact inverses, 05-12).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -507,6 +512,46 @@ pub enum MixerCommand {
         owner: InsertOwner,
         /// Insert.
         insert: InsertId,
+    },
+    /// Set (or with `scope: None` clear) a track's scope (05 §6.1). The inverse restores the
+    /// previous scope.
+    SetScope {
+        /// Track.
+        track: TrackId,
+        /// The scope, or `None` for the whole stage.
+        #[serde(default)]
+        scope: Option<TrackScope>,
+    },
+    /// Insert a clip slot into `track`'s grid at `index` (append if `None`); `slot` defaults
+    /// to an empty slot with a stop button. `autoplay` at or after `index` shifts with it.
+    AddClipSlot {
+        /// Track.
+        track: TrackId,
+        /// The slot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<ClipSlot>,
+        /// Position in the grid.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Remove clip slot `slot` of `track` (captured for undo). An `autoplay` naming it is
+    /// cleared; one after it shifts down.
+    RemoveClipSlot {
+        /// Track.
+        track: TrackId,
+        /// Slot index.
+        slot: u32,
+    },
+    /// Put `clip` into slot `slot` of `track` (`None` empties it). The clip's graph must
+    /// exist and its id must not be used by another slot of the track.
+    SetSlotClip {
+        /// Track.
+        track: TrackId,
+        /// Slot index.
+        slot: u32,
+        /// The clip, or `None`.
+        #[serde(default)]
+        clip: Option<SlotClip>,
     },
 }
 

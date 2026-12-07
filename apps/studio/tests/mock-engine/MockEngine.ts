@@ -836,6 +836,7 @@ export class MockEngine {
       case 'doc.patch':
       case 'doc.reset':
       case 'log':
+      case 'meters':
       case 'presence':
       case 'project.saved':
       case 'stage.layout':

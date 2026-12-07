@@ -13,11 +13,14 @@ pub mod comp;
 pub mod compose;
 pub mod conv;
 pub mod ctl;
+pub mod fields;
 pub mod fx;
 pub mod generators;
 pub mod math;
+pub mod strands;
 pub mod structure;
 pub mod topo;
+pub mod utility;
 
 /// Registers every built-in node type.
 pub fn register_builtin(registry: &mut NodeRegistry) {
@@ -31,4 +34,7 @@ pub fn register_builtin(registry: &mut NodeRegistry) {
     ctl::register(registry);
     math::register(registry);
     conv::register(registry);
+    fields::register(registry);
+    strands::register(registry);
+    utility::register(registry);
 }
