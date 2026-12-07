@@ -246,6 +246,10 @@ pub struct StudioArgs {
     /// Render pool worker threads (0 = available parallelism − 2, at least 1).
     #[arg(long, default_value_t = 0)]
     pub threads: usize,
+    /// Render backend: `auto` (default: GPU when an adapter initialises, else CPU), `off`
+    /// (CPU only) or `require` (fail without a GPU), as for `run`.
+    #[arg(long, value_enum)]
+    pub gpu: Option<GpuMode>,
 }
 
 /// What `run` does once the engine serves (set by `studio`, not a command-line flag).
@@ -271,6 +275,7 @@ impl StudioArgs {
                 bpm: self.bpm,
                 play: self.play,
                 threads: self.threads,
+                gpu: self.gpu,
             },
             arm: self.arm,
             export_layout: None,

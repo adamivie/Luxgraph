@@ -214,7 +214,7 @@ Global flag: `--log FILTER` (or `LUX_LOG`), a `tracing` filter such as
 | | `--play` | Start the transport playing (otherwise it is stopped at beat 0) |
 | | `--set PATH=VALUE` | Live value at boot, repeatable. VALUE is JSON (`0.5`, `true`, `[1,0,0]`, `"Add"`). Bare words are taken as strings. It goes to Render as `ControlEvent::SetSlot { source: Script }` |
 | | `--threads N` | Render pool workers (0 = available cores − 2, at least 1) |
-| | `--gpu off\|auto\|require` | Render backend (M1d, see §9). Default `auto` for `run`, `off` for `render-frames` |
+| | `--gpu off\|auto\|require` | Render backend (M1d, see §9). Default `auto` for `run` and `studio`, `off` for `render-frames` |
 | `run` | `--arm` | Arm output. Disarmed, nothing is sent |
 | | `--export-layout FILE` | Write `layout_json` at start |
 | | `--duration SECS` | Stop by itself after SECS (graceful), for scripted runs |
