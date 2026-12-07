@@ -27,6 +27,8 @@ export {
 export { classifyStagePath, type StageEditClass, stagePaths } from './stage/paths';
 export {
   effectiveEmitterOrder,
+  emitterOrderIndex,
+  orderedCanvases,
   propsTree,
   type PropsTreeNode,
   type PropSummary,
@@ -34,8 +36,31 @@ export {
   readStage,
   type StageRead,
   summarizeProp,
+  readEmitterId,
   tagIndex,
 } from './stage/read';
+export {
+  defaultModel,
+  MODEL_FIELDS,
+  MODEL_GLYPHS,
+  MODEL_LABELS,
+  type ModelField,
+  type ModelFieldKind,
+  modelExtent,
+  modelFields,
+  modelNodeCount,
+  modelStrings,
+} from './stage/models';
+export {
+  explicitProps,
+  formatF32,
+  isDynamicSelection,
+  parseSelectionExpr,
+  propsExpr,
+  renderSelection,
+  type SelectionExpr,
+  selectionJson,
+} from './stage/selection';
 
 // Patch (09 C, 07 §11).
 export {

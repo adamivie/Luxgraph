@@ -136,11 +136,12 @@ export type StageCommand =
 export type StageOp = StageCommand['op'];
 
 /** Wraps a stage command as a `cmd.apply` command item. */
-export function stageCommand(_cmd: StageCommand): Command {
-  throw new Error('owner: stage agent');
+export function stageCommand(cmd: StageCommand): Command {
+  return { kind: 'stage', args: cmd };
 }
 
 /** A generic `Set` (`{kind: "set", args: {path, value}}`) on a stage document path. */
-export function stageSet(_path: string, _value: Json): Command {
-  throw new Error('owner: stage agent');
+export function stageSet(path: string, value: Json): Command {
+  if (!path.startsWith('/stage/')) throw new RangeError(`stageSet: ${path} is not a stage document path`);
+  return { kind: 'set', args: { path, value } };
 }

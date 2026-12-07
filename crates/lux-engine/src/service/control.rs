@@ -479,6 +479,7 @@ impl ControlService {
                     group: None,
                     base_rev: None,
                     dry_run: true,
+                    force: false,
                 };
                 match self
                     .processor
@@ -712,6 +713,7 @@ impl ControlService {
                         group: None,
                         base_rev: None,
                         dry_run: false,
+                        force: false,
                     };
                     let r = self.processor.apply(
                         env,

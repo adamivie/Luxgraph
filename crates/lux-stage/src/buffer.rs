@@ -104,10 +104,23 @@ pub struct TopoColumns {
 /// All buffers of a compiled stage.
 #[derive(Clone, Debug, Default)]
 pub struct BufferTables {
-    /// Buffers by target.
+    /// Buffers by target (the default set: each target in its own style).
     pub by_target: HashMap<BufferTarget, BufferColumns>,
     /// Topology columns.
     pub topo: TopoColumns,
+    /// Extra sets requested by graph programs ([`crate::StageRequests`]), in request order.
+    pub requested: Vec<crate::requests::RequestedBuffers>,
+}
+
+impl BufferTables {
+    /// The compiled answer to `request`, if it was part of the compile's requests.
+    #[must_use]
+    pub fn requested(
+        &self,
+        request: &crate::requests::BufferRequest,
+    ) -> Option<&crate::requests::RequestedBuffers> {
+        self.requested.iter().find(|r| r.request == *request)
+    }
 }
 
 /// Builds the buffer tables of every emitter, group and subprop of `stage`.
@@ -134,6 +147,7 @@ pub fn build_buffers(stage: &Stage, table: &PixelTable) -> BufferTables {
     BufferTables {
         by_target,
         topo: topo_columns(table),
+        requested: Vec::new(),
     }
 }
 

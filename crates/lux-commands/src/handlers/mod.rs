@@ -8,6 +8,7 @@ pub mod asset;
 pub mod graph;
 pub(crate) mod invariants;
 pub mod list;
+mod locks;
 pub mod mixer;
 mod patch_m1e;
 pub mod project;
@@ -33,6 +34,9 @@ pub fn dispatch(
     index: u32,
     cx: &mut ApplyCx<'_>,
 ) -> Result<Applied, CmdError> {
+    if !cx.replay && !cx.force {
+        locks::check(doc, cmd).map_err(|reason| CmdError::at(index, reason))?;
+    }
     let r = match cmd {
         Command::Set(c) => set::SetHandler.apply(doc, c, cx),
         Command::ListOp(c) => list::ListHandler.apply(doc, c, cx),

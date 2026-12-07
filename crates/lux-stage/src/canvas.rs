@@ -14,7 +14,11 @@
 //!    Extents below 1 cm grow to 1 cm around their centre (`S0602`, info).
 //! 4. **Resolution**: `Fixed { w, h }`, or `Auto { max }` = `clamp(⌈2 · extent / spacing⌉, 8,
 //!    max)` per axis, where `spacing` is the median nearest-neighbour distance of the members
-//!    in raw space (oversample 2, 03 §10.2).
+//!    in raw space (oversample 2, 03 §10.2). **Hysteresis** (03 L10/Q9): when the previous
+//!    compile had the same canvas definition (members, projection, bounds, resolution and
+//!    aspect; see [`CanvasHistory`]), its adopted size is kept unless the fresh size differs
+//!    from it by more than [`AUTO_HYSTERESIS`] (25 %) on an axis. Any edit of the definition,
+//!    including `FitCanvasToMembers` (which freezes the bounds), adopts the fresh size.
 //! 5. **Aspect**: `Fit` grows the shorter bounds axis so `extent_s / extent_t = w / h`
 //!    (letterbox); `Fill` shrinks the longer one (crop: some members fall outside `[0, 1]` and
 //!    follow `edge`); `Stretch` leaves the bounds alone. Periodic axes are never changed.
@@ -49,6 +53,9 @@ pub const MAX_CANVAS_SIDE: u32 = 16_384;
 pub const OVERSAMPLE: f32 = 2.0;
 /// Neighbours of the kNN footprint (03 §10.4).
 pub const FOOTPRINT_K: usize = 4;
+/// Relative change of the fresh Auto size, per axis, above which it replaces the adopted one
+/// (03 L10, Q9).
+pub const AUTO_HYSTERESIS: f32 = 0.25;
 
 /// Compiled data of one canvas.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +74,12 @@ pub struct CanvasSlotData {
     /// degenerate widening and aspect): what `FitCanvasToMembers` freezes into
     /// `CanvasBounds::Fixed` so the compiled canvas does not change.
     pub fit_bounds: [[f32; 2]; 2],
+    /// Stable hash of the definition fields that shape the texture (members, projection,
+    /// bounds, resolution, aspect): the hysteresis key of [`CanvasHistory`].
+    pub def_hash: u64,
+    /// For `Auto` resolution: the size computed from this compile's members alone. The
+    /// adopted size (`sampling.size`) equals it, or is within [`AUTO_HYSTERESIS`] of it.
+    pub auto_fresh: Option<[u32; 2]>,
 }
 
 /// All canvases of a compiled stage, in slot order (`Stage.canvas_order`, then id order).
@@ -76,7 +89,93 @@ pub struct CanvasTables {
     pub slots: Vec<CanvasSlotData>,
 }
 
+/// The state a compile carries into the next one: the adopted Auto resolution per canvas and
+/// the definition it was adopted for (03 L10). It is the *only* history the canvas compile
+/// reads, so `compile(stage, history)` is a pure function: an incremental compile equals a
+/// fresh full compile given the same history (the stage's incremental proptest).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CanvasHistory {
+    entries: Vec<(CanvasId, u64, [u32; 2])>,
+}
+
+impl CanvasHistory {
+    /// No history (a first compile adopts every fresh size).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// The adopted Auto size of `id` if it was adopted for the definition `def_hash`.
+    #[must_use]
+    pub fn adopted(&self, id: CanvasId, def_hash: u64) -> Option<[u32; 2]> {
+        self.entries
+            .iter()
+            .find(|(c, h, _)| *c == id && *h == def_hash)
+            .map(|(_, _, size)| *size)
+    }
+
+    /// Number of remembered canvases.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// `true` if nothing is remembered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Size adopted by the hysteresis rule: `previous` unless `fresh` differs from it by more than
+/// [`AUTO_HYSTERESIS`] on an axis.
+#[must_use]
+pub fn adopt_auto_size(previous: Option<[u32; 2]>, fresh: [u32; 2]) -> [u32; 2] {
+    let Some(prev) = previous else {
+        return fresh;
+    };
+    #[allow(clippy::cast_precision_loss)] // texture sides ≤ 16 384
+    let far = |p: u32, f: u32| (f as f32 - p as f32).abs() > AUTO_HYSTERESIS * p as f32;
+    if far(prev[0], fresh[0]) || far(prev[1], fresh[1]) {
+        fresh
+    } else {
+        prev
+    }
+}
+
+/// Stable hash of the fields of `c` that decide its texture: members, projection, bounds,
+/// resolution and aspect (not the name, filter, footprint or edge).
+#[must_use]
+pub fn canvas_def_hash(c: &Canvas) -> u64 {
+    let bytes = serde_json::to_vec(&(
+        &c.members,
+        &c.projection,
+        &c.bounds,
+        &c.resolution,
+        &c.aspect,
+    ))
+    .unwrap_or_default();
+    let mut h = crate::hash::StableHasher::new();
+    h.bytes(&bytes);
+    h.finish()
+}
+
 impl CanvasTables {
+    /// The hysteresis state for the next compile.
+    #[must_use]
+    pub fn history(&self) -> CanvasHistory {
+        CanvasHistory {
+            entries: self
+                .slots
+                .iter()
+                .filter(|s| s.auto_fresh.is_some())
+                .map(|s| (s.id, s.def_hash, s.sampling.size))
+                .collect(),
+        }
+    }
+
     /// Slot of a canvas.
     #[must_use]
     pub fn slot_of(&self, id: CanvasId) -> Option<CanvasSlot> {
@@ -105,11 +204,14 @@ pub fn slot_order(stage: &Stage) -> Vec<CanvasId> {
 }
 
 /// Compiles every canvas. Geometry-only edits re-run this (uv and `Fit` bounds change) but
-/// never change slot assignment or member sets.
+/// never change slot assignment or member sets. `history` is the previous compile's
+/// [`CanvasTables::history`] (Auto resolution hysteresis); [`CanvasHistory::new`] adopts every
+/// fresh size.
 #[must_use]
 pub fn compile_canvases(
     stage: &Stage,
     table: &PixelTable,
+    history: &CanvasHistory,
     diags: &mut Vec<Diagnostic>,
 ) -> CanvasTables {
     let filter_default = stage.settings.default_projection_filter;
@@ -119,7 +221,15 @@ pub fn compile_canvases(
         .filter_map(|(slot, id)| {
             let c = stage.canvases.get(&id)?;
             let slot = u32::try_from(slot).ok()?;
-            Some(compile_one(stage, table, c, slot, filter_default, diags))
+            Some(compile_one(
+                stage,
+                table,
+                c,
+                slot,
+                filter_default,
+                history,
+                diags,
+            ))
         })
         .collect();
     CanvasTables { slots }
@@ -139,9 +249,11 @@ fn compile_one(
     c: &Canvas,
     slot: u32,
     filter_default: ProjFilter,
+    history: &CanvasHistory,
     diags: &mut Vec<Diagnostic>,
 ) -> CanvasSlotData {
     let target = format!("/stage/canvases/{}", c.id);
+    let def_hash = canvas_def_hash(c);
     let members = resolve(&c.members, stage, table);
     let pixels: Vec<u32> = members
         .iter_ranges()
@@ -180,6 +292,8 @@ fn compile_one(
                 uv: vec![[f32::NAN; 2]; n].into(),
                 footprint: vec![0.0; n].into(),
                 fit_bounds: [[0.0; 2], [1.0; 2]],
+                def_hash,
+                auto_fresh: None,
             };
         }
     };
@@ -262,6 +376,7 @@ fn compile_one(
 
     // 4. Resolution.
     let ext = [max[0] - min[0], max[1] - min[1]];
+    let mut auto_fresh = None;
     let size = match c.resolution {
         CanvasResolution::Fixed { w, h } => {
             [w.clamp(1, MAX_CANVAS_SIDE), h.clamp(1, MAX_CANVAS_SIDE)]
@@ -275,7 +390,9 @@ fn compile_one(
                 Some(d) if d > 0.0 => ((e / d * OVERSAMPLE).ceil() as u32).clamp(8, cap),
                 _ => 8,
             };
-            [side(ext[0]), side(ext[1])]
+            let fresh = [side(ext[0]), side(ext[1])];
+            auto_fresh = Some(fresh);
+            adopt_auto_size(history.adopted(c.id, def_hash), fresh)
         }
     };
 
@@ -359,6 +476,8 @@ fn compile_one(
         uv: uv.into(),
         footprint: footprint.into(),
         fit_bounds,
+        def_hash,
+        auto_fresh,
     }
 }
 
@@ -396,6 +515,8 @@ fn custom_raw(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::float_cmp)]
 
+    use std::sync::Arc;
+
     use super::*;
     use crate::StageCompiler;
     use crate::doc::{EdgeMode, SelectionExpr, SphereMapping, ViewBasis};
@@ -428,7 +549,10 @@ mod tests {
     fn compile(s: &Stage) -> (CanvasTables, Vec<Diagnostic>) {
         let c = StageCompiler::new().compile(s);
         let mut d = Vec::new();
-        (compile_canvases(s, c.table(), &mut d), d)
+        (
+            compile_canvases(s, c.table(), &CanvasHistory::new(), &mut d),
+            d,
+        )
     }
 
     fn close(a: [f32; 2], b: [f32; 2]) {
@@ -577,6 +701,79 @@ mod tests {
                 [(xy[0] as f32 + 0.5) / 2.0, (xy[1] as f32 + 0.5) / 2.0],
             );
         }
+    }
+
+    #[test]
+    fn adopt_rule_is_a_strict_25_percent_band() {
+        assert_eq!(adopt_auto_size(None, [40, 8]), [40, 8]);
+        assert_eq!(adopt_auto_size(Some([100, 8]), [125, 8]), [100, 8]);
+        assert_eq!(adopt_auto_size(Some([100, 8]), [75, 8]), [100, 8]);
+        assert_eq!(adopt_auto_size(Some([100, 8]), [126, 8]), [126, 8]);
+        assert_eq!(adopt_auto_size(Some([100, 8]), [74, 8]), [74, 8]);
+        // Either axis beyond the band adopts both fresh axes.
+        assert_eq!(adopt_auto_size(Some([100, 8]), [110, 11]), [110, 11]);
+    }
+
+    fn set_nodes(s: &mut Stage, n: u32) {
+        if let crate::doc::PropModel::Line(l) =
+            &mut s.props.get_mut(&crate::test_util::pid(1)).unwrap().model
+        {
+            l.nodes = n;
+        }
+    }
+
+    #[test]
+    fn auto_resolution_hysteresis() {
+        let mut s = stage(vec![line(1, "L", 100, 1, &[])]);
+        s.canvases
+            .insert(cid(1), canvas(1, CanvasProjection::default()));
+        let size = |c: &Arc<crate::CompiledStage>| c.canvases.slots[0].sampling.size;
+        let fresh = |c: &Arc<crate::CompiledStage>| c.canvases.slots[0].auto_fresh;
+        // History-free sizes for n nodes (≈ 2 · n: spacing 1/n over an extent of ≈ 1 m).
+        let alone = |s: &Stage, n: u32| {
+            let mut s = s.clone();
+            set_nodes(&mut s, n);
+            size(&StageCompiler::new().compile(&s))
+        };
+        let (w100, w110, w120, w140) = (
+            alone(&s, 100),
+            alone(&s, 110),
+            alone(&s, 120),
+            alone(&s, 140),
+        );
+        assert!((197..=200).contains(&w100[0]), "{w100:?}");
+        let mut c = StageCompiler::new();
+        assert_eq!(size(&c.compile(&s)), w100);
+        // +10 % nodes: fresh within 25 % of the adopted size, which stays.
+        set_nodes(&mut s, 110);
+        let b = c.compile(&s);
+        assert_eq!(fresh(&b), Some(w110));
+        assert_eq!(size(&b), w100);
+        // +40 %: beyond the band, the fresh size is adopted.
+        set_nodes(&mut s, 140);
+        assert_eq!(size(&c.compile(&s)), w140);
+        // Back to 110 nodes: ≈ 21 % below the adopted size, so it stays.
+        set_nodes(&mut s, 110);
+        assert_eq!(size(&c.compile(&s)), w140);
+        // A definition edit (FitCanvasToMembers freezes the bounds) adopts the fresh size.
+        let fit = c.previous().unwrap().canvases.slots[0].fit_bounds;
+        s.canvases.get_mut(&cid(1)).unwrap().bounds = CanvasBounds::Fixed {
+            min: fit[0],
+            max: fit[1],
+        };
+        let after_fit = c.compile(&s);
+        assert_eq!(size(&after_fit), w110);
+        // Renaming is not a definition edit: +9 % keeps the size.
+        set_nodes(&mut s, 120);
+        s.canvases.get_mut(&cid(1)).unwrap().name = "Renamed".into();
+        let e = c.compile(&s);
+        assert_eq!(fresh(&e).map(|f| f[1]), Some(w120[1]));
+        assert_eq!(size(&e), w110);
+        // The history is exactly what the next compile reads.
+        let seeded = StageCompiler::new()
+            .with_canvas_history(e.canvases.history())
+            .compile(&s);
+        assert_eq!(seeded.canvases, e.canvases);
     }
 
     #[test]

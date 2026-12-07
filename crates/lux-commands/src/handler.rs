@@ -122,6 +122,8 @@ pub struct ApplyCx<'a> {
     /// string limits, name uniqueness, unknown node types or params) are skipped; structural
     /// checks (existence, duplicate ids, references) still run.
     pub replay: bool,
+    /// The envelope's `force` option (03 §16.4): geometry commands apply to locked props.
+    pub force: bool,
     /// Warnings collected during apply (clamped values …).
     pub warnings: Vec<lux_core::Diagnostic>,
 }
@@ -133,6 +135,7 @@ impl std::fmt::Debug for ApplyCx<'_> {
             .field("limits", self.limits)
             .field("strict", &self.strict)
             .field("replay", &self.replay)
+            .field("force", &self.force)
             .field("warnings", &self.warnings.len())
             .finish_non_exhaustive()
     }
@@ -296,6 +299,13 @@ pub enum ValidationReason {
     LimitExceeded {
         /// Which limit (`"max_nodes_per_graph"` …).
         limit: String,
+    },
+    /// A geometry command (transform, model, parent) names a locked prop and the envelope
+    /// does not carry `force: true` (03 §16.4).
+    #[error("prop {prop} is locked (send the command with `force: true` to edit it anyway)")]
+    Locked {
+        /// The locked prop.
+        prop: AnyId,
     },
     /// Document invariant (D1/D2) violated after the batch.
     #[error("invariant violated: {message}")]

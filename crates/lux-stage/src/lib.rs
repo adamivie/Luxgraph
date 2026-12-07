@@ -29,6 +29,7 @@ pub mod patch;
 pub mod pixel_table;
 pub mod points;
 pub mod remap;
+pub mod requests;
 pub mod selection;
 pub mod selection_cache;
 #[cfg(test)]
@@ -57,4 +58,5 @@ pub use pixel_table::{
     effective_emitter_order, norm_coord, unit_coord,
 };
 pub use remap::{NO_SOURCE, PixelRemap, build_remap, gather_rows};
+pub use requests::{BufferRequest, RequestTarget, RequestedBuffers, StageRequests};
 pub use selection::{PixelSet, Range32, parse_selection, render_selection, resolve};

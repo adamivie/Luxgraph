@@ -800,6 +800,7 @@ fn replay(plan: &RecoveryPlan, processor: &mut CommandProcessor) -> (u32, Vec<Di
             group: None,
             base_rev: None,
             dry_run: false,
+            force: false,
         };
         processor
             .apply(env, &origin, &catalog, false, Instant::now())
@@ -1671,6 +1672,7 @@ mod tests {
                     group: None,
                     base_rev: None,
                     dry_run: false,
+                    force: false,
                 };
                 let o = live.apply(env, &origin, &catalog, false, now).unwrap();
                 lines.push(journal_line(

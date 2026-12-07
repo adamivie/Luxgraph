@@ -48,8 +48,9 @@ pub struct Assembly {
     /// Local transform.
     #[serde(default)]
     pub transform: Transform3,
-    /// Locked against canvas edits (moves via commands still work).
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// Locked against canvas edits (moves via commands still work). Always serialized, so
+    /// `Set …/locked` addresses an existing member whatever its value.
+    #[serde(default)]
     pub locked: bool,
 }
 
@@ -220,8 +221,8 @@ pub struct Scenery {
     /// Preview opacity in `[0, 1]`.
     #[serde(default = "one_f32")]
     pub opacity: f32,
-    /// Locked against canvas edits.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// Locked against canvas edits. Always serialized (see `Assembly::locked`).
+    #[serde(default)]
     pub locked: bool,
 }
 
@@ -286,9 +287,6 @@ pub struct StageOrg {
     pub subprops: IdMap<SubPropId, SubProp>,
 }
 
-fn is_false(b: &bool) -> bool {
-    !*b
-}
 fn one_f32() -> f32 {
     1.0
 }
