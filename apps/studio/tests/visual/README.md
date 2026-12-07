@@ -1,10 +1,21 @@
 # Visual goldens (07 §7.11)
 
 Screenshot tests for VD-1…VD-10 live here (`*.spec.ts`, Playwright project
-`visual`). Goldens are written to `__screenshots__/` next to each spec by
-`pnpm e2e:update` and are generated on Linux/Chromium (the CI e2e job runs on
-`ubuntu-latest`). Update goldens only in the same change as the token/recipe
-change that motivates them.
+`visual`). Goldens are written to `__screenshots__/` next to each spec. They are
+pixel-compared (≤ 0.1 % differing pixels), and font rasterisation, fallback
+fonts, Skia and SwiftShader output differ between machines, so goldens are
+generated and checked **only inside the pinned Playwright image**
+(`mcr.microsoft.com/playwright:v<@playwright/test version>-noble`), the same
+image the CI `studio-e2e` job runs in:
+
+```sh
+pnpm e2e:docker                                         # check (e2e + visual)
+pnpm e2e:docker:update                                  # regenerate goldens
+```
+
+Both need Docker. Plain `pnpm e2e` on a host is fine for the functional e2e
+project, but visual results on a host are not authoritative. Update goldens
+only in the same change as the token/recipe change that motivates them.
 
 `design.spec.ts` covers the design-system goldens against `/design?frozen`
 (the synthetic waveform stopped, so glows and meters show fixed values):

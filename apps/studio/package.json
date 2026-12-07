@@ -18,7 +18,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "e2e": "playwright test",
-    "e2e:update": "playwright test --update-snapshots"
+    "e2e:update": "playwright test --update-snapshots",
+    "e2e:docker": "scripts/playwright-docker.sh",
+    "e2e:docker:update": "scripts/playwright-docker.sh --project=visual --update-snapshots"
   },
   "dependencies": {
     "@fontsource-variable/inter": "5.3.1",

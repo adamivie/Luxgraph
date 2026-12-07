@@ -111,14 +111,36 @@ jobs:
       - run: pnpm -C apps/studio lint
       - run: pnpm -C apps/studio typecheck
       - run: pnpm -C apps/studio test
-      - name: Install Playwright Chromium
-        if: runner.os == 'Linux'
-        run: pnpm -C apps/studio exec playwright install --with-deps chromium
+
+  # e2e + visual goldens run inside the pinned official Playwright image: the
+  # goldens are pixel-compared (07 §7.11), and fonts/Skia/SwiftShader output
+  # differ between hosts, so they are generated and checked only in this image
+  # (locally: apps/studio/scripts/playwright-docker.sh). The tag must equal the
+  # exact @playwright/test version (enforced by tests/node/playwright-image.test.ts).
+  studio-e2e:
+    name: studio e2e + visual
+    runs-on: ubuntu-latest
+    container:
+      image: mcr.microsoft.com/playwright:v1.63.0-noble
+      options: --ipc=host --init
+    env:
+      # GitHub sets HOME=/github/home in containers; the image's browsers and
+      # corepack are set up for root, and the local script uses /root too.
+      HOME: /root
+    steps:
+      - uses: actions/checkout@v4
+      # Same toolchain as the local script: the image's own Node, pnpm via
+      # corepack at the version in package.json "packageManager".
+      - name: Enable pnpm (corepack)
+        run: |
+          corepack enable
+          corepack install
+          pnpm --version
+      - run: pnpm install --frozen-lockfile
       - name: e2e + visual (Playwright, Chromium)
-        if: runner.os == 'Linux'
         run: pnpm -C apps/studio e2e
       - name: Upload Playwright report
-        if: failure() && runner.os == 'Linux'
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: playwright-report

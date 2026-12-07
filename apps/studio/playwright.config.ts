@@ -8,8 +8,9 @@ import { defineConfig, devices } from '@playwright/test';
  * Determinism (07 §7.11): fixed 1440×900 viewport at DPR 1, reduced motion
  * emulated (tests that exercise motion opt out per test), dark colour scheme,
  * fixed locale/timezone. Goldens live next to the specs in `__screenshots__/`
- * and are generated on Linux (the CI e2e job runs on ubuntu-latest); update
- * them only together with a token/recipe change (`pnpm e2e:update`).
+ * and are generated and checked only inside the pinned Playwright image
+ * (`pnpm e2e:docker` / `pnpm e2e:docker:update`; the CI `studio-e2e` job runs
+ * in the same image). Update them only together with a token/recipe change.
  *
  * Browser: the Chromium build that matches the pinned `@playwright/test`
  * (`pnpm exec playwright install chromium` in CI). Set `PW_CHROMIUM_PATH` to
