@@ -303,31 +303,61 @@ impl<'a> TrackTapWriter<'a> {
         })
     }
 
-    /// Publishes black for every resolved slot whose strip produced nothing this frame
-    /// (stopped or muted track), so thumbnails never freeze on a stale picture.
-    pub fn finish(self, pixels: usize) {
-        let Self {
-            preview,
-            slots,
-            hit,
-            epoch,
-            frame,
-            frame_time,
-        } = self;
-        for (i, r) in slots.iter().enumerate() {
-            let Some(r) = r else { continue };
-            if hit & (1 << i) != 0 {
-                continue;
+    /// Wanted, bound slots resolved this tick: `(slot, strip, generation)`.
+    pub fn resolved(&self) -> impl Iterator<Item = (u16, u16, u32)> + '_ {
+        (0..TRACK_SLOTS)
+            .zip(self.slots.iter())
+            .filter_map(|(slot, r)| r.map(|r| (slot, r.strip, r.generation)))
+    }
+
+    /// Publishes `src` scaled by `gain` (the strip's `opacity × intensity`) as the frame of
+    /// track slot `slot`. Real-time safe.
+    pub fn publish(&mut self, slot: u16, src: FrameRef<'_>, gain: f32) {
+        let Some(r) = self.slots.get(usize::from(slot)).copied().flatten() else {
+            return;
+        };
+        let (epoch, frame, frame_time) = (self.epoch, self.frame, self.frame_time);
+        let gain = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
+        self.hit |= 1 << slot;
+        self.preview.write(PreviewTap::Track(slot), |f| {
+            stamp(f, epoch, frame, frame_time, r.generation);
+            let n = src.r.len().min(f.rgba.len());
+            let at = |plane: &[f32], i: usize| plane.get(i).copied().unwrap_or(0.0) * gain;
+            for (i, px) in f.rgba.iter_mut().enumerate().take(n) {
+                *px = [at(src.r, i), at(src.g, i), at(src.b, i), at(src.w, i)];
             }
-            let slot = u16::try_from(i).unwrap_or(0);
-            preview.write(PreviewTap::Track(slot), |f| {
-                stamp(f, epoch, frame, frame_time, r.generation);
-                let n = pixels.min(f.rgba.len());
-                for px in f.rgba.iter_mut().take(n) {
-                    *px = [0.0; 4];
-                }
-                f.len = u32::try_from(n).unwrap_or(u32::MAX);
-            });
+            f.len = u32::try_from(n).unwrap_or(u32::MAX);
+        });
+    }
+
+    /// Publishes `pixels` black pixels as the frame of track slot `slot` (its track produced
+    /// nothing: stopped or muted). Real-time safe.
+    pub fn publish_black(&mut self, slot: u16, pixels: usize) {
+        let Some(r) = self.slots.get(usize::from(slot)).copied().flatten() else {
+            return;
+        };
+        let (epoch, frame, frame_time) = (self.epoch, self.frame, self.frame_time);
+        self.hit |= 1 << slot;
+        self.preview.write(PreviewTap::Track(slot), |f| {
+            stamp(f, epoch, frame, frame_time, r.generation);
+            let n = pixels.min(f.rgba.len());
+            for px in f.rgba.iter_mut().take(n) {
+                *px = [0.0; 4];
+            }
+            f.len = u32::try_from(n).unwrap_or(u32::MAX);
+        });
+    }
+
+    /// Publishes black for every resolved slot whose strip produced nothing this frame
+    /// (stopped or muted track), so thumbnails never freeze on a stale picture (CPU backend:
+    /// every tapped strip is offered every frame).
+    pub fn finish(mut self, pixels: usize) {
+        for slot in 0..TRACK_SLOTS {
+            if self.slots.get(usize::from(slot)).is_some_and(Option::is_some)
+                && self.hit & (1 << slot) == 0
+            {
+                self.publish_black(slot, pixels);
+            }
         }
     }
 }
@@ -353,23 +383,16 @@ impl StripTap for TrackTapWriter<'_> {
     }
 
     fn strip(&mut self, strip: u16, src: FrameRef<'_>, gain: f32) {
-        let (epoch, frame, frame_time) = (self.epoch, self.frame, self.frame_time);
-        let gain = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
-        for (i, r) in self.slots.iter().enumerate() {
-            let Some(r) = r.filter(|r| r.strip == strip) else {
-                continue;
-            };
-            self.hit |= 1 << i;
-            let slot = u16::try_from(i).unwrap_or(0);
-            self.preview.write(PreviewTap::Track(slot), |f| {
-                stamp(f, epoch, frame, frame_time, r.generation);
-                let n = src.r.len().min(f.rgba.len());
-                let at = |plane: &[f32], i: usize| plane.get(i).copied().unwrap_or(0.0) * gain;
-                for (i, px) in f.rgba.iter_mut().enumerate().take(n) {
-                    *px = [at(src.r, i), at(src.g, i), at(src.b, i), at(src.w, i)];
-                }
-                f.len = u32::try_from(n).unwrap_or(u32::MAX);
-            });
+        for slot in 0..TRACK_SLOTS {
+            if self
+                .slots
+                .get(usize::from(slot))
+                .copied()
+                .flatten()
+                .is_some_and(|r| r.strip == strip)
+            {
+                self.publish(slot, src, gain);
+            }
         }
     }
 }

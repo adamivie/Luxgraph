@@ -212,9 +212,13 @@ test.describe('exit 5 (keep window 4 s)', () => {
     // (a) Offline 1 s while another client edits: resumed, the edit is caught up.
     net.block(true);
     net.drop();
-    await probe.call('cmd.apply', {
-      commands: [{ kind: 'set', args: { path: mixerPath(SPARKLE, 'opacity'), value: 0.5 } }],
-    });
+    const history = await probe.historyLength();
+    const edit = [{ kind: 'set', args: { path: mixerPath(SPARKLE, 'opacity'), value: 0.5 } }];
+    const first = await probe.apply(edit);
+    // A retransmission of the same seq is answered, not applied again (01 §10.9).
+    const again = await probe.apply(edit, first.seq);
+    expect(again.result).toEqual(first.result);
+    expect(await probe.historyLength(), 'one undo entry for one seq').toBe(history + 1);
     await page.waitForTimeout(1_000);
     net.block(false);
     await expect(reconnectBanner(page)).toHaveCount(0, { timeout: 20_000 });
@@ -240,7 +244,13 @@ test('exit 6: a preempted fader names the client that took it', async ({ page, e
   const editor = await editorPage(browser, engine, probe, 'perform');
   await expect(editor.getByTestId('perform-mode')).toBeVisible();
   await dragFader(page, 'Master intensity', 0.2, false);
-  await dragFader(editor, 'Master intensity', 0.6, false);
+  // The editor grabs the same fader: its gesture.begin preempts ours, and ours names the holder
+  // for 2 s (07 §4.7), so look while the editor's drag has only just started.
+  const box = await editor.getByRole('slider', { name: 'Master intensity' }).boundingBox();
+  if (box === null) throw new Error('the editor’s master fader has no layout box');
+  await editor.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await editor.mouse.down();
+  await editor.mouse.move(box.x + box.width / 2, box.y + box.height * 0.7);
   await expect(page.getByText('Held by FOH editor')).toBeVisible();
   await editor.mouse.up();
   await page.mouse.up();

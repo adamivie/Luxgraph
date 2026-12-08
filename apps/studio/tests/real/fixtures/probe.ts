@@ -41,6 +41,7 @@ export interface PixelFrame {
 export class EngineProbe {
   private readonly ws: WebSocket;
   private nextId = 1;
+  private seq = 0;
   private readonly pending = new Map<number, (reply: RpcReply) => void>();
   private readonly header = createHeader();
   private readonly reassembler = new Reassembler();
@@ -89,7 +90,9 @@ export class EngineProbe {
       protocol: { major: 1, minor: 0 },
       client: { name: 'e2e-probe', version: '0', kind: 'script' },
       auth: { token: engine.ownerToken },
-      features: ['binary.v1'],
+      // Everything the Studio negotiates (`CLIENT_FEATURES`), so `serverFeatures` reports what a
+      // Studio gets from this engine.
+      features: ['binary.v1', 'presence', 'meters.v1', 'clips.v1', 'resume.v1'],
     });
     if (isRecord(hello) && Array.isArray(hello['features'])) {
       probe.serverFeatures = hello['features'].filter((f): f is string => typeof f === 'string');
@@ -115,6 +118,17 @@ export class EngineProbe {
       });
       this.ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
+  }
+
+  /**
+   * `cmd.apply` of `commands` as one envelope (01 §6.2). `seq` defaults to the next number of
+   * this probe's own sequence; pass an earlier one to retransmit (the engine must not apply a
+   * seq twice, 01 §10.9).
+   */
+  async apply(commands: readonly unknown[], seq?: number): Promise<{ readonly seq: number; readonly result: unknown }> {
+    const s = seq ?? ++this.seq;
+    const result = await this.call('cmd.apply', { seq: s, commands });
+    return { seq: s, result };
   }
 
   /** The document value at `path` (01 §10.3 `doc.get`). */
