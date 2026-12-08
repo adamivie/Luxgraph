@@ -20,6 +20,9 @@ import { createBuiltinActions } from './commands/builtins';
 import { useGlobalShortcuts } from './commands/useActions';
 import { ConnectionPanel, ConnectionScreen } from './connection/ConnectionPanel';
 import { useShellContributions } from './contributions';
+import { DesktopEngineScreen } from './desktop/DesktopEngineScreen';
+import { useDesktopMenus } from './desktop/menuBridge';
+import { QuitDialog } from './desktop/QuitDialog';
 import { Dialog } from './dialogs/Dialog';
 import { ShellDialogs } from './dialogs/ProjectDialogs';
 import { errorMessage } from './engine/requests';
@@ -197,6 +200,7 @@ export function StudioShell() {
   usePresencePublisher(services, mode);
   useLayoutPersistence(services);
   useEditErrorToasts(services);
+  useDesktopMenus(services);
   const announcement = useAnnouncement(mode);
 
   // `/` (or any non-mode path served by the shell) opens the last used mode.
@@ -228,7 +232,13 @@ export function StudioShell() {
                 className={css.modeView}
                 tabIndex={-1}
               >
-                {everLive ? <ModeView mode={shown} /> : <ConnectionScreen />}
+                {everLive ? (
+                  <ModeView mode={shown} />
+                ) : services.desktop === null ? (
+                  <ConnectionScreen />
+                ) : (
+                  <DesktopEngineScreen host={services.desktop} />
+                )}
               </div>
             </main>
           </DockLayout>
@@ -237,6 +247,7 @@ export function StudioShell() {
       </div>
       <CommandPalette />
       <ShellDialogs />
+      {services.desktop !== null && <QuitDialog host={services.desktop} />}
       {connectionOpen && (
         <Dialog
           title="Engine connection"

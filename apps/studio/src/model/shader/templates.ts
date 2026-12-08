@@ -24,8 +24,8 @@ export interface ShaderTemplate {
 const FIELD = `//! lux.node name="Gradient field" doc="Animated two-colour gradient across the stage."
 //! lux.param gain : f32 = 1 range(0, 4) label("Gain")
 //! lux.param speed : f32 = 0.25 range(-4, 4) unit(hz) label("Speed")
-//! lux.param color : color = #ff3b5c label("Colour")
-//! lux.param color_b : color = #5cb8ff label("Second colour")
+//! lux.param color : color = (1, 0.044, 0.107, 1) label("Colour")
+//! lux.param color_b : color = (0.107, 0.479, 1, 1) label("Second colour")
 
 // Field shader: field(ctx) runs for every pixel position of the stage and
 // returns linear RGBW (vec4<f32>) or a scalar (f32).
@@ -49,7 +49,7 @@ const PIXEL = `//! lux.node name="Chaser" doc="A comet that runs along every str
 //! lux.input src : frame
 //! lux.param tail : f32 = 0.15 range(0.01, 1) label("Tail length")
 //! lux.param speed : f32 = 0.5 range(-4, 4) unit(hz) label("Speed")
-//! lux.param color : color = #7cf3ff label("Colour")
+//! lux.param color : color = (0.202, 0.896, 1, 1) label("Colour")
 //! lux.param under : f32 = 0.5 range(0, 1) label("Input level")
 
 // Pixel shader: pixel(ctx, i) runs once per fixture pixel i and returns

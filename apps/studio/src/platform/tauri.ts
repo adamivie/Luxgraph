@@ -7,13 +7,170 @@
  * Owner: desktop agent.
  */
 
-import { type DesktopHost } from '@/shell';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+
+import { PairingError } from '@/net';
+import {
+  type DesktopEndpoint,
+  DesktopError,
+  type DesktopHost,
+  type DesktopMenuState,
+  type QuitChoice,
+  type SidecarStatus,
+  type Unsubscribe,
+} from '@/shell';
+
+import { DESKTOP_EVENTS } from './events';
+import {
+  describeShellError,
+  parseEndpoint,
+  parseMenuCommand,
+  parseNoticeStatus,
+  parseQuitRequested,
+  parseStatus,
+} from './parse';
+
+/** The two IPC primitives the host needs (tests inject fakes). */
+export interface TauriIpc {
+  readonly invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+  /** Resolves to the unlisten function once the shell registered the listener. */
+  readonly listen: (event: string, handler: (payload: unknown) => void) => Promise<() => void>;
+  /** `globalThis.__LUX_STUDIO_SMOKE__` (set by the shell's smoke plugin). */
+  readonly smokeMode: boolean;
+}
+
+function smokeFlag(): boolean {
+  return (globalThis as { __LUX_STUDIO_SMOKE__?: unknown }).__LUX_STUDIO_SMOKE__ === true;
+}
+
+export const tauriIpc: TauriIpc = {
+  invoke: (cmd, args) => invoke<unknown>(cmd, args),
+  listen: (event, handler) =>
+    listen<unknown>(event, (e) => {
+      handler(e.payload);
+    }),
+  get smokeMode() {
+    return smokeFlag();
+  },
+};
 
 /** `true` inside the Tauri webview (`isTauri()` from `@tauri-apps/api/core`). */
 export function inDesktopShell(): boolean {
-  throw new Error('owner: desktop agent');
+  return isTauri();
 }
 
-export function createTauriDesktopHost(): DesktopHost {
-  throw new Error('owner: desktop agent');
+const PAIR_REASONS: ReadonlySet<string> = new Set([
+  'invalid_code',
+  'rejected',
+  'locked_out',
+  'network',
+  'bad_response',
+]);
+
+function pairReason(kind: string): PairingError['reason'] {
+  return PAIR_REASONS.has(kind) ? (kind as PairingError['reason']) : 'network';
+}
+
+/**
+ * Subscribes to a shell event. The returned unsubscribe works before the
+ * shell confirmed the listener (it unlistens once it does).
+ */
+function subscribe(ipc: TauriIpc, event: string, handler: (payload: unknown) => void): Unsubscribe {
+  let active = true;
+  let unlisten: (() => void) | null = null;
+  ipc
+    .listen(event, (payload) => {
+      if (active) handler(payload);
+    })
+    .then(
+      (un) => {
+        if (active) unlisten = un;
+        else un();
+      },
+      (err: unknown) => {
+        console.warn(`desktop shell: listening to ${event} failed`, describeShellError(err).message);
+      },
+    );
+  return () => {
+    active = false;
+    unlisten?.();
+    unlisten = null;
+  };
+}
+
+export function createTauriDesktopHost(ipc: TauriIpc = tauriIpc): DesktopHost {
+  const call = async (cmd: string, args?: Record<string, unknown>): Promise<unknown> => {
+    try {
+      return await ipc.invoke(cmd, args);
+    } catch (err) {
+      const { kind, message } = describeShellError(err);
+      throw new DesktopError(kind, message);
+    }
+  };
+
+  return {
+    endpoint: async (): Promise<DesktopEndpoint> => {
+      const ep = parseEndpoint(await call('engine_endpoint'));
+      if (ep === null) throw new DesktopError('bad_reply', 'The desktop shell sent an invalid engine endpoint.');
+      return ep;
+    },
+    status: async (): Promise<SidecarStatus> => {
+      const s = parseStatus(await call('engine_status'));
+      if (s === null) throw new DesktopError('bad_reply', 'The desktop shell sent an invalid engine status.');
+      return s;
+    },
+    onStatus: (cb) =>
+      subscribe(ipc, DESKTOP_EVENTS.sidecar, (payload) => {
+        const s = parseNoticeStatus(payload);
+        if (s !== null) cb(s);
+      }),
+    restart: async (safeMode) => {
+      await call('engine_restart', { safeMode });
+    },
+    stopEngine: async () => {
+      await call('engine_stop');
+    },
+    logsTail: async (lines) => {
+      const text = await call('engine_logs_tail', { lines: Math.max(0, Math.min(5000, Math.floor(lines))) });
+      return typeof text === 'string' ? text : '';
+    },
+    connectRemote: async (url) => {
+      await call('engine_connect_remote', { url });
+    },
+    pair: async (url, code, deviceName) => {
+      let token: unknown;
+      try {
+        token = await ipc.invoke('engine_pair', { url, code, deviceName });
+      } catch (err) {
+        const { kind, message } = describeShellError(err);
+        throw new PairingError(pairReason(kind), message);
+      }
+      if (typeof token !== 'string' || token === '')
+        throw new PairingError('bad_response', 'The engine reply has no token.');
+      return token;
+    },
+    onMenuCommand: (cb) =>
+      subscribe(ipc, DESKTOP_EVENTS.menuCommand, (payload) => {
+        const id = parseMenuCommand(payload);
+        if (id !== null) cb(id);
+      }),
+    syncMenu: (state: DesktopMenuState) => {
+      call('menu_sync', { state }).catch((err: unknown) => {
+        console.warn('desktop shell: menu update failed', err instanceof Error ? err.message : err);
+      });
+    },
+    onQuitRequested: (cb) =>
+      subscribe(ipc, DESKTOP_EVENTS.quitRequested, (payload) => {
+        const spawnedByUs = parseQuitRequested(payload);
+        if (spawnedByUs !== null) cb(spawnedByUs);
+      }),
+    answerQuit: async (choice: QuitChoice) => {
+      await call('quit_decision', { choice });
+    },
+    smokeMode: ipc.smokeMode,
+    reportSmoke: async (ok, detail) => {
+      await call('smoke_report', { ok, detail });
+    },
+  };
 }

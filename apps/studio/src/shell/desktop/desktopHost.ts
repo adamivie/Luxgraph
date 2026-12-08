@@ -44,14 +44,18 @@ export type SidecarStatus =
       readonly pid: number;
       readonly spawnedByUs: boolean;
       readonly project: string | null;
+      readonly safeMode: boolean;
     }
-  | { readonly state: 'restarting'; readonly attempt: number; readonly inMs: number }
+  | { readonly state: 'restarting'; readonly attempt: number; readonly max: number; readonly inMs: number }
   | { readonly state: 'stopped'; readonly code: number | null }
   | { readonly state: 'failed'; readonly error: SidecarError }
   | { readonly state: 'external'; readonly url: string };
 
-/** The webview's answer to a quit request. */
-export type QuitChoice = 'cancel' | 'keep_engine' | 'stop_engine';
+/**
+ * The webview's answer to a quit request. `asking` acknowledges at once that the
+ * dialog is shown (the shell then waits for the user instead of asking natively).
+ */
+export type QuitChoice = 'asking' | 'cancel' | 'keep_engine' | 'stop_engine';
 
 /** Native menu state pushed to the shell (`menu_sync`). */
 export interface DesktopMenuState {
@@ -71,13 +75,33 @@ export interface DesktopHost {
   /** Terminate the spawned engine (after `sys.shutdown` did not end it in time). */
   readonly stopEngine: () => Promise<void>;
   readonly logsTail: (lines: number) => Promise<string>;
+  /**
+   * Tell the shell the Studio now uses the engine at `url` (the chip shows "Remote"; the
+   * local engine is left alone). An empty `url` goes back to the local engine.
+   */
   readonly connectRemote: (url: string) => Promise<void>;
   /** `POST /api/v1/pair` through the shell (the webview origin is not the engine's). */
   readonly pair: (url: string, code: string, deviceName: string) => Promise<string>;
   /** A native menu item chose a Studio command id. */
   readonly onMenuCommand: (cb: (id: string) => void) => Unsubscribe;
   readonly syncMenu: (state: DesktopMenuState) => void;
-  /** The user asked to quit; answer with `answerQuit` (within 5 s, else the shell asks natively). */
+  /**
+   * The user asked to quit; answer with `answerQuit` (`asking` or a decision within 5 s,
+   * else the shell asks natively, assuming the page is hung).
+   */
   readonly onQuitRequested: (cb: (spawnedByUs: boolean) => void) => Unsubscribe;
   readonly answerQuit: (choice: QuitChoice) => Promise<void>;
+  /** The shell runs the launch smoke test (`LUX_STUDIO_SMOKE=1`): report with `reportSmoke`. */
+  readonly smokeMode: boolean;
+  readonly reportSmoke: (ok: boolean, detail: string) => Promise<void>;
+}
+
+/** A failed shell command (`kind` from the shell, e.g. a `SidecarError` kind). */
+export class DesktopError extends Error {
+  readonly kind: string;
+  constructor(kind: string, message: string) {
+    super(message);
+    this.name = 'DesktopError';
+    this.kind = kind;
+  }
 }

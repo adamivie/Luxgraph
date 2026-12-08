@@ -51,7 +51,10 @@ export function memoProjectPrefix(projectKey: string): string {
 }
 
 /** The `graph` and `node` of a memo key of `projectKey`, or null. */
-export function memoKeyParts(key: string, projectKey: string): { readonly graph: string; readonly node: string } | null {
+export function memoKeyParts(
+  key: string,
+  projectKey: string,
+): { readonly graph: string; readonly node: string } | null {
   const prefix = memoProjectPrefix(projectKey);
   if (!key.startsWith(prefix)) return null;
   const rest = key.slice(prefix.length);

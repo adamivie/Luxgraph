@@ -114,18 +114,16 @@ export function scanDirectiveLine(text: string, lineNo: number, lineStart = 0): 
   const lexemes = lex(text, markerEnd);
   const head = lexemes[0];
   if (head === undefined) return { line: lineNo, kind: null, name: null, tokens };
-  let kind: DirectiveKind | null = null;
-  if (head.kind === 'ident' && head.text.startsWith('lux.')) {
-    const k = head.text.slice(4);
-    kind = isKind(k) ? k : null;
-    tokens.push({ range: at(head.from, head.to), role: kind === null ? 'unknown' : 'kind' });
-  } else {
+  if (head.kind !== 'ident' || !head.text.startsWith('lux.')) {
     // Legacy `@param` / `@kind` (E0701 with a migration hint) or free text after `//!`.
     const legacy = /^@\w*/.exec(text.slice(head.from));
     const end = legacy === null ? head.to : head.from + legacy[0].length;
     tokens.push({ range: at(head.from, end), role: 'unknown' });
     return { line: lineNo, kind: null, name: null, tokens };
   }
+  const k = head.text.slice(4);
+  const kind: DirectiveKind | null = isKind(k) ? k : null;
+  tokens.push({ range: at(head.from, head.to), role: kind === null ? 'unknown' : 'kind' });
   let name: string | null = null;
   let expectName = kind === 'param' || kind === 'input' || kind === 'output';
   // Paren context: what the identifiers inside `( … )` are.

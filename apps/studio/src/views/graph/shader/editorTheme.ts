@@ -71,7 +71,10 @@ export const shaderEditorTheme = EditorView.theme(
       outline: `1px solid ${vars.color.border.hi}`,
     },
     '.cm-nonmatchingBracket': { color: vars.color.state.error },
-    '.cm-searchMatch': { backgroundColor: vars.color.syntax.searchMatch, outline: `1px solid ${vars.color.state.warn}` },
+    '.cm-searchMatch': {
+      backgroundColor: vars.color.syntax.searchMatch,
+      outline: `1px solid ${vars.color.state.warn}`,
+    },
     '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: vars.color.syntax.selection },
     '.cm-selectionMatch': { backgroundColor: vars.color.syntax.matchingBracket },
     // Lint: wavy underlines by severity; the gutter shows glyphs (✕ ▲ ℹ), not colour alone.
@@ -129,11 +132,21 @@ export const shaderEditorTheme = EditorView.theme(
     '.cm-tooltip-autocomplete > ul > li[aria-selected]': {
       backgroundColor: vars.color.glass.fillRaised,
       color: vars.color.text.primary,
-      boxShadow: `inset 2px 0 0 ${vars.color.accent.ui}`,
+      borderLeft: `2px solid ${vars.color.accent.ui}`,
+      paddingLeft: '6px',
     },
     '.cm-completionDetail': { color: vars.color.text.muted, fontStyle: 'normal', marginLeft: '10px' },
-    '.cm-completionMatchedText': { textDecoration: 'none', color: vars.color.accent.focus, fontWeight: vars.type.ui.weight.strong },
-    '.cm-completionInfo': { ...floatingSurface, padding: '6px 10px', fontFamily: vars.type.ui.family, fontSize: vars.type.ui.size.sm },
+    '.cm-completionMatchedText': {
+      textDecoration: 'none',
+      color: vars.color.accent.focus,
+      fontWeight: vars.type.ui.weight.strong,
+    },
+    '.cm-completionInfo': {
+      ...floatingSurface,
+      padding: '6px 10px',
+      fontFamily: vars.type.ui.family,
+      fontSize: vars.type.ui.size.sm,
+    },
     // Search panel on raised glass.
     '.cm-panels': { backgroundColor: vars.color.glass.fillStrong, color: vars.color.text.primary },
     '.cm-panels.cm-panels-bottom': { borderTop: `1px solid ${vars.color.border.normal}` },

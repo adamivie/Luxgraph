@@ -1,9 +1,8 @@
 /**
  * Extension point for node-type-specific inspector panels: a contribution
- * renders above the generic param rows for the node types it matches. M1c B2
- * ships none; the WGSL code editor (07 §8.11, after M1c B1 merges) registers
- * `{ matches: (ty) => ty.startsWith('user.shader:'), component: ShaderEditorPanel }`
- * and hides the raw `source` text param via `hidesParams`.
+ * renders above the generic param rows for the node types it matches. The
+ * WGSL code editor (07 §8.11, M1c B3) is registered for `user.shader:` types
+ * and hides the raw `source` / `file` params via `hidesParams`.
  *
  * Owner: panels agent.
  */
@@ -11,6 +10,8 @@
 import { type ComponentType } from 'react';
 
 import { type EntityId, type GraphTarget } from '@/model';
+
+import { ShaderEditorPanel } from '../shader/ShaderEditorPanel';
 
 export interface ParamPanelProps {
   readonly target: GraphTarget;
@@ -27,7 +28,14 @@ export interface ParamPanelContribution {
 }
 
 /** Registered contributions (append-only at module load; order = render order). */
-export const PARAM_PANELS: readonly ParamPanelContribution[] = [];
+export const PARAM_PANELS: readonly ParamPanelContribution[] = [
+  {
+    id: 'wgsl',
+    matches: (ty) => ty.startsWith('user.shader:'),
+    component: ShaderEditorPanel,
+    hidesParams: ['source', 'file'],
+  },
+];
 
 /** Contributions for a node type, in order. */
 export function panelsFor(

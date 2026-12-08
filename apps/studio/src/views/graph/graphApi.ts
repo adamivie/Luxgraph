@@ -17,6 +17,7 @@
 
 import {
   builtinCatalogue,
+  parseSpan,
   type EntityId,
   type GraphDiagnosticInfo,
   type GraphQuickFix,
@@ -57,6 +58,8 @@ function parseDiagnostic(v: unknown): Diagnostic | null {
   const r = rec(v);
   if (r === null || typeof r['code'] !== 'string' || typeof r['message'] !== 'string') return null;
   const sev = typeof r['severity'] === 'string' && SEVERITIES.has(r['severity']) ? r['severity'] : 'Error';
+  // R2 (M1c B3): shader diagnostics carry the source span ("Open shader editor at error line").
+  const span = parseSpan(r['span']);
   return {
     severity: sev as Diagnostic['severity'],
     code: r['code'],
@@ -66,6 +69,7 @@ function parseDiagnostic(v: unknown): Diagnostic | null {
       ? { related: (r['related'] as unknown[]).filter((x) => typeof x === 'string') }
       : {}),
     ...(typeof r['epoch'] === 'number' ? { epoch: r['epoch'] } : {}),
+    ...(span === null ? {} : { span }),
   };
 }
 

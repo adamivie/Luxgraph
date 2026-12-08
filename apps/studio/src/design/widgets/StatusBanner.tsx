@@ -16,10 +16,10 @@ export interface StatusBannerProps {
   readonly title: ReactNode;
   readonly children?: ReactNode;
   /** Buttons on the right. */
-  readonly actions?: ReactNode;
+  readonly actions?: ReactNode | undefined;
   /** Errors interrupt (`alert`); other tones are announced politely (`status`). */
-  readonly id?: string;
-  readonly className?: string;
+  readonly id?: string | undefined;
+  readonly className?: string | undefined;
 }
 
 /**

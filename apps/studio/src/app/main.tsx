@@ -4,9 +4,21 @@ import { createRoot } from 'react-dom/client';
 
 import { getFxMode, setFxMode, startAutoLowFx } from '@/design';
 import { isRecord, takeLaunchCode } from '@/net';
+import { createTauriDesktopHost, inDesktopShell } from '@/platform';
 import { createBrowserHistory } from '@/router';
 import { browserDeviceName, createEngineConnection, defaultEngineUrl } from '@/state';
-import { createShellServices, indexedDbPrefsBackend, parseString, PREF_KEYS, Prefs, validateEngineUrl } from '@/shell';
+import {
+  type ConnectionFactory,
+  createDesktopConnectionFactory,
+  createDesktopSession,
+  createShellServices,
+  type DesktopSession,
+  indexedDbPrefsBackend,
+  parseString,
+  PREF_KEYS,
+  Prefs,
+  validateEngineUrl,
+} from '@/shell';
 
 import { App } from './App';
 
@@ -43,10 +55,18 @@ function takeLaunchCodeFromUrl(): string | null {
   return code;
 }
 
+/** Device name a remote engine lists for this desktop install (`LuxGraph Studio on macOS`). */
+function desktopDeviceName(): string {
+  return browserDeviceName().replace(/^\S+/, 'LuxGraph Studio');
+}
+
 async function start(): Promise<void> {
   const container = document.getElementById('root');
   if (container === null) throw new Error('index.html is missing #root');
-  const launchCode = takeLaunchCodeFromUrl();
+  // Desktop (Tauri, 07 §2.2): the shell runs the engine and hands over its endpoint.
+  const desktop = inDesktopShell() ? createTauriDesktopHost() : null;
+  const desktopSession: DesktopSession | null = desktop === null ? null : createDesktopSession(desktop);
+  const launchCode = desktop === null ? takeLaunchCodeFromUrl() : null;
   const pageEngineUrl = defaultEngineUrl();
 
   const prefs = new Prefs(indexedDbPrefsBackend(), {
@@ -56,22 +76,31 @@ async function start(): Promise<void> {
   });
   await prefs.load();
 
+  // Pairing mode keeps one encrypted device token per engine host (07 §2.3). The engine that
+  // served this page is also asked for a local session (no code on its own machine) and gets
+  // the launch link's code.
+  const webFactory: ConnectionFactory = ({ url }) =>
+    createEngineConnection({
+      url,
+      authMode: 'pairing',
+      autoAuth: {
+        pageOrigin: location.origin,
+        launchCode: url === pageEngineUrl ? launchCode : null,
+        deviceName: browserDeviceName(),
+      },
+    });
   const services = createShellServices({
     prefs,
     defaultEngineUrl: pageEngineUrl,
-    // Pairing mode keeps one encrypted device token per engine host (07 §2.3). The engine that
-    // served this page is also asked for a local session (no code on its own machine) and gets
-    // the launch link's code.
-    connectionFactory: ({ url }) =>
-      createEngineConnection({
-        url,
-        authMode: 'pairing',
-        autoAuth: {
-          pageOrigin: location.origin,
-          launchCode: url === pageEngineUrl ? launchCode : null,
-          deviceName: browserDeviceName(),
-        },
-      }),
+    desktop,
+    connectionFactory:
+      desktop === null || desktopSession === null
+        ? webFactory
+        : createDesktopConnectionFactory({
+            host: desktop,
+            localUrl: desktopSession.localUrl,
+            deviceName: desktopDeviceName(),
+          }),
   });
 
   // Visual settings: the saved FX choice, else automatic low-FX on slow frames (07 §7.5).
@@ -98,6 +127,12 @@ async function start(): Promise<void> {
   });
 
   createRoot(container).render(<App history={createBrowserHistory(import.meta.env.BASE_URL)} services={services} />);
+
+  // Desktop: connect to the shell's engine whenever it (re)attaches.
+  if (desktopSession !== null) {
+    desktopSession.start(services);
+    return;
+  }
 
   // A page served by an engine connects to that engine (`lux-engine studio`: one command, no
   // address to type). A page from a static server (dev server, preview) connects to the

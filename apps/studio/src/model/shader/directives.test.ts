@@ -115,7 +115,8 @@ describe('scanDirectives', () => {
 
 describe('paramsMembers', () => {
   it('reads the members of struct Params in order, ignoring comments', () => {
-    const src = '/* struct Params { nope: f32 } */\nstruct Params {\n  gain: f32, // the gain\n  tint: vec4<f32>,\n  @align(16) n: u32\n}';
+    const src =
+      '/* struct Params { nope: f32 } */\nstruct Params {\n  gain: f32, // the gain\n  tint: vec4<f32>,\n  @align(16) n: u32\n}';
     expect(paramsMembers(src)).toEqual([
       { name: 'gain', type: 'f32' },
       { name: 'tint', type: 'vec4<f32>' },

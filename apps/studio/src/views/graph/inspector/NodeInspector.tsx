@@ -6,9 +6,8 @@
  * one `ParamRow` per descriptor param grouped by `InspectorSection`, then the
  * node's inputs with their resolved types and sources, then exposed params
  * for subgraph nodes. Param panels contributed for the node type
- * (`paramPanels.ts`, e.g. the WGSL code editor for `user.shader:` nodes after
- * M1c B1) render above the generic rows; until one exists, a shader node's
- * `source` is a multiline text row that sends `set_shader_source`.
+ * (`paramPanels.ts`, e.g. the WGSL code editor for `user.shader:` nodes,
+ * M1c B3) render above the generic rows.
  *
  * Multi-selection: common params of same-type nodes edit together (one
  * envelope); mixed types show a summary.
@@ -16,7 +15,7 @@
  * Owner: panels agent.
  */
 
-import { type ReactElement, useEffect, useId, useState } from 'react';
+import { type ReactElement, useState } from 'react';
 
 import { InspectorSection, Toggle } from '@/design';
 import {
@@ -24,7 +23,6 @@ import {
   type EntityId,
   type GraphDoc,
   type GraphTarget,
-  type Json,
   type NodeDescriptor,
   type NodeDoc,
   type ParamDescriptor,
@@ -35,7 +33,7 @@ import { EmptyState, type InspectorProps, useServices } from '@/shell';
 
 import { useCatalogue, useGraphDiagnostics, useGraphEditor, useGraphRead, useResolvedTypes } from '../graphContext';
 import { accentStyle, categoryLook, UNKNOWN_LOOK } from '../panels/categoryLook';
-import { sendEdits, sendGraphOp, useEditBlock } from '../panels/editAccess';
+import { sendEdits, useEditBlock } from '../panels/editAccess';
 import * as css from '../panels/graphPanels.css';
 import { NodeDiagnosticBadge } from '../panels/NodeDiagnosticBadge';
 import { NodeThumbnail } from '../thumbnails/NodeThumbnail';
@@ -43,12 +41,9 @@ import { previewPort } from '../thumbnails/useNodeTaps';
 import { NodePresetsMenu } from './NodePresetsMenu';
 import { hiddenParams, panelsFor } from './paramPanels';
 import { ParamRow } from './ParamRow';
-import { TEXT_COMMIT_MS } from './paramWidgets';
 
 /** Inspector thumbnail size (16:9 at the panel's content width). */
 export const INSPECTOR_THUMB: readonly [number, number] = [288, 162];
-
-const SHADER_PREFIX = 'user.shader:';
 
 /** The target the inspector edits: the editor's when it shows the selection's graph, else the graph itself. */
 function useInspectorTarget(graph: EntityId): { readonly target: GraphTarget; readonly readOnlyReason: string | null } {
@@ -139,10 +134,6 @@ function NodeInspectorBody({ target, graph, node, descriptor, alsoNodes, blocked
   const params = (descriptor?.params ?? []).filter((p) => !hidden.has(p.key));
   const live = params.filter((p) => p.modulatable);
   const structural = params.filter((p) => !p.modulatable);
-  const shaderSource =
-    node.ty.startsWith(SHADER_PREFIX) && !hidden.has('source') && !params.some((p) => p.key === 'source')
-      ? node.params['source']
-      : undefined;
 
   const row = (p: ParamDescriptor) => (
     <ParamRow
@@ -249,16 +240,6 @@ function NodeInspectorBody({ target, graph, node, descriptor, alsoNodes, blocked
           The engine does not know this node type, so its params cannot be shown. Stored values are kept.
         </p>
       )}
-      {shaderSource !== undefined && (
-        <InspectorSection id="graph.node.shader" title="Shader source">
-          <ShaderSourceField
-            target={target}
-            node={node.id}
-            value={typeof shaderSource === 'string' ? shaderSource : ''}
-            disabled={readOnly}
-          />
-        </InspectorSection>
-      )}
       {live.length > 0 && (
         <InspectorSection id="graph.node.params" title="Parameters">
           {live.map(row)}
@@ -338,79 +319,6 @@ function LabelField({
       }}
     />
   );
-}
-
-/** Shader source until the WGSL editor panel exists: debounced `set_shader_source`. */
-function ShaderSourceField({
-  target,
-  node,
-  value,
-  disabled,
-}: {
-  readonly target: GraphTarget;
-  readonly node: EntityId;
-  readonly value: string;
-  readonly disabled: boolean;
-}) {
-  const services = useServices();
-  const id = useId();
-  // Local text while editing; dropped once the document shows it (or it was sent unchanged).
-  const [draft, setDraft] = useState<string | null>(null);
-  const [dirty, setDirty] = useState(false);
-  if (draft !== null && !dirty && draft === value) setDraft(null);
-  const shown = draft ?? value;
-  useEffect(() => {
-    if (!dirty || draft === null) return;
-    const t = setTimeout(() => {
-      setDirty(false);
-      if (draft === value) return;
-      void sendGraphOp(
-        services,
-        target,
-        { op: 'set_shader_source', graph: target.root, node, source: draft },
-        (inner) => withParam(inner, node, 'source', draft),
-        'Edit shader source',
-      );
-    }, TEXT_COMMIT_MS);
-    return () => {
-      clearTimeout(t);
-    };
-  }, [dirty, draft, value, services, target, node]);
-  return (
-    <>
-      <label htmlFor={id} className={css.paramLabel}>
-        WGSL with //! directives (reflected params appear as rows below)
-      </label>
-      <textarea
-        id={id}
-        className={css.textField}
-        rows={Math.min(18, Math.max(6, shown.split('\n').length))}
-        value={shown}
-        disabled={disabled}
-        spellCheck={false}
-        onChange={(e) => {
-          setDraft(e.target.value);
-          setDirty(true);
-        }}
-      />
-    </>
-  );
-}
-
-function rec(v: Json | undefined): Readonly<Record<string, Json>> | null {
-  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
-  return v as Readonly<Record<string, Json>>;
-}
-
-function withParam(
-  graph: Readonly<Record<string, Json>>,
-  node: EntityId,
-  key: string,
-  value: Json,
-): Readonly<Record<string, Json>> {
-  const nodes = rec(graph['nodes']) ?? {};
-  const raw = rec(nodes[node]) ?? {};
-  return { ...graph, nodes: { ...nodes, [node]: { ...raw, params: { ...(rec(raw['params']) ?? {}), [key]: value } } } };
 }
 
 /** Exposed params of a subgraph node, edited as params of the host (`set_param` on the host). */

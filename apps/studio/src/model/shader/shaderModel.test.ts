@@ -3,14 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { graphCommand } from '../graph/commands';
 import { addShaderNodeOp, APPLY_BLOCKERS, applyBlocker, setShaderSourceOp } from './apply';
 import { paramsMembers, scanDirectives } from './directives';
-import {
-  DEFAULT_MEMO,
-  isDefaultMemo,
-  memoKey,
-  memoKeyParts,
-  memoProjectPrefix,
-  parseMemo,
-} from './persist';
+import { DEFAULT_MEMO, isDefaultMemo, memoKey, memoKeyParts, memoProjectPrefix, parseMemo } from './persist';
 import { bannerFor, parseShaderStatus, SHADER_BUILD_STATES } from './status';
 import { LUX_CTX_FIELDS, LUX_FRAME_FIELDS, PRELUDE_FUNCTIONS, PRELUDE_NAMES } from './prelude';
 import { flavourOf, shaderTemplate, shaderTemplates } from './templates';
@@ -63,7 +56,12 @@ describe('status', () => {
       parseShaderStatus({
         backend: 'gpu',
         nodes: [
-          { node: 'n', ty: 'user.shader:a', state: 'suspect', diagnostics: [{ code: 'W0704', message: 'm', severity: 'Warning' }] },
+          {
+            node: 'n',
+            ty: 'user.shader:a',
+            state: 'suspect',
+            diagnostics: [{ code: 'W0704', message: 'm', severity: 'Warning' }],
+          },
           { node: 'm', ty: 'user.shader:b', state: 'exploded' },
           { node: 'k', ty: 'user.shader:c', state: 'ok' },
         ],

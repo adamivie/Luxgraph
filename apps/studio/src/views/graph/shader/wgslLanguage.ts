@@ -10,7 +10,13 @@
  * and incremental, so a 10 000-line source stays responsive.
  */
 
-import { HighlightStyle, LanguageSupport, StreamLanguage, type StringStream, syntaxHighlighting } from '@codemirror/language';
+import {
+  HighlightStyle,
+  LanguageSupport,
+  StreamLanguage,
+  type StringStream,
+  syntaxHighlighting,
+} from '@codemirror/language';
 import { type Extension } from '@codemirror/state';
 import { Tag, tags } from '@lezer/highlight';
 
@@ -145,6 +151,8 @@ export interface WgslState {
   defines: boolean;
   /** The previous significant token was `.` (member access). */
   member: boolean;
+  /** Open `{` / `(` / `[` nesting (for indentation). */
+  brace: number;
 }
 
 const DIRECTIVE_STYLE: Readonly<Record<DirectiveToken['role'], string | null>> = {
@@ -225,7 +233,14 @@ export function wgslToken(stream: StringStream, state: WgslState): string | null
     const w = word[0];
     if (wasMember) return 'propertyName';
     if (KEYWORDS.has(w)) {
-      state.defines = w === 'fn' || w === 'struct' || w === 'let' || w === 'var' || w === 'const' || w === 'alias' || w === 'override';
+      state.defines =
+        w === 'fn' ||
+        w === 'struct' ||
+        w === 'let' ||
+        w === 'var' ||
+        w === 'const' ||
+        w === 'alias' ||
+        w === 'override';
       return 'keyword';
     }
     if (ATOMS.has(w)) return 'bool';
@@ -243,6 +258,8 @@ export function wgslToken(stream: StringStream, state: WgslState): string | null
     state.member = true;
     return 'punctuation';
   }
+  if ('{(['.includes(ch)) state.brace += 1;
+  else if ('})]'.includes(ch)) state.brace = Math.max(0, state.brace - 1);
   if ('{}()[];,:<>'.includes(ch)) return 'punctuation';
   return 'operator';
 }
@@ -250,7 +267,7 @@ export function wgslToken(stream: StringStream, state: WgslState): string | null
 /** The WGSL stream language (exported for tokenizer tests). */
 export const wgslLanguage = StreamLanguage.define<WgslState>({
   name: 'wgsl',
-  startState: () => ({ depth: 0, directive: null, next: 0, defines: false, member: false }),
+  startState: () => ({ depth: 0, directive: null, next: 0, defines: false, member: false, brace: 0 }),
   copyState: (s) => ({ ...s }),
   token: wgslToken,
   blankLine: (s) => {
@@ -274,13 +291,8 @@ export const wgslLanguage = StreamLanguage.define<WgslState>({
   },
   indent: (state, textAfter, cx) => {
     if (state.depth > 0) return null;
-    const unit = cx.unit;
-    const line = cx.lineAt(cx.pos, -1);
-    const prev = line.text;
-    const base = cx.lineIndent(line.from);
-    const opens = /[{([]\s*(\/\/.*)?$/.test(prev) ? unit : 0;
-    const closes = /^\s*[}\])]/.test(textAfter) ? unit : 0;
-    return Math.max(0, base + opens - closes);
+    const closes = /^\s*[}\])]/.test(textAfter) ? 1 : 0;
+    return Math.max(0, state.brace - closes) * cx.unit;
   },
 });
 

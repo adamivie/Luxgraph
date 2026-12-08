@@ -15,6 +15,7 @@ import { type EngineSync, studioStore, type StudioStore, type WorkspaceMode } fr
 
 import { CommandRegistry } from './commands/registry';
 import { detectPlatform, type Platform } from './commands/keys';
+import { type DesktopHost } from './desktop/desktopHost';
 import { type ConnectionFactory, EngineHost, type EngineSnapshot } from './engine/EngineHost';
 import { defaultLayout, type LayoutState } from './layout/layoutModel';
 import { memoryPrefsBackend, Prefs } from './prefs/prefs';
@@ -120,6 +121,8 @@ export interface ShellServices {
   readonly platform: Platform;
   /** Same-origin engine probe result (web build served by the engine, 07 §2.3). */
   readonly defaultEngineUrl: string;
+  /** The Tauri desktop shell (07 §2.2), or null in the web build. */
+  readonly desktop: DesktopHost | null;
 }
 
 export interface ShellServicesOptions {
@@ -129,6 +132,7 @@ export interface ShellServicesOptions {
   readonly toasts?: ToastQueue;
   readonly platform?: Platform;
   readonly defaultEngineUrl?: string;
+  readonly desktop?: DesktopHost | null;
 }
 
 export function createShellServices(opts: ShellServicesOptions): ShellServices {
@@ -141,6 +145,7 @@ export function createShellServices(opts: ShellServicesOptions): ShellServices {
     ui: createShellUiStore(),
     platform: opts.platform ?? detectPlatform(),
     defaultEngineUrl: opts.defaultEngineUrl ?? 'ws://127.0.0.1:7700/ws',
+    desktop: opts.desktop ?? null,
   };
 }
 

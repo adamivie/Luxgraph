@@ -94,7 +94,9 @@ describe('spanToRange', () => {
 
 describe('rangeToSpan', () => {
   it('is the inverse of spanToRange on in-range spans (property)', () => {
-    const text = fc.array(fc.constantFrom('a', 'é', '😀', ' ', '\n', '\r', '_', '9'), { maxLength: 80 }).map((cs) => cs.join(''));
+    const text = fc
+      .array(fc.constantFrom('a', 'é', '😀', ' ', '\n', '\r', '_', '9'), { maxLength: 80 })
+      .map((cs) => cs.join(''));
     fc.assert(
       fc.property(text, fc.nat(), fc.nat(), fc.nat(), (t, l, c, n) => {
         const ix = new LineIndex(t);

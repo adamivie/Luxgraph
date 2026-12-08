@@ -86,8 +86,10 @@ tauri-plugin-dialog = "2.9.0"
 
 [features]
 # Compiles the `smoke_report` IPC command and `LUX_STUDIO_SMOKE` exit path used by the
-# headless launch check (docs/dev/M1c-B3.md §4.9). Never enabled in release bundles.
-smoke = []
+# headless launch check (docs/dev/M1c-B3.md §4.9). Never enabled in release bundles. It also
+# embeds the Studio build (`tauri/custom-protocol`, what `tauri build` enables), so the check
+# runs the bundled assets on `tauri://localhost` rather than the Vite dev server.
+smoke = ["tauri/custom-protocol"]
 
 [lints]
 workspace = true

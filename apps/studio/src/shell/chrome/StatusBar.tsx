@@ -4,6 +4,7 @@ import { useFxMode } from '@/design';
 import { Link } from '@/router';
 
 import { displayChord } from '../commands/keys';
+import { EngineSidecarChip } from '../desktop/EngineSidecarChip';
 import { usePresence } from '../engine/presence';
 import { useEngine, useServices } from '../services';
 import * as css from './chrome.css';
@@ -48,6 +49,7 @@ export function StatusBar() {
         </span>
       )}
       <span className={css.spacer} />
+      {services.desktop !== null && <EngineSidecarChip host={services.desktop} />}
       {fx === 'low' && <span className={css.statusItem}>Low FX</span>}
       {paletteKey !== undefined && (
         <span className={css.statusItem}>{displayChord(paletteKey, services.platform)} Commands</span>

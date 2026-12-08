@@ -48,14 +48,13 @@ struct PairReply {
 /// # Errors
 /// Not a `ws://` URL with a host (`wss://` engines need TLS, which M1 engines do not serve).
 pub fn http_origin(ws_url: &str) -> Result<String, PairError> {
-    let rest = if let Some(r) = ws_url.strip_prefix("ws://") {
-        r
-    } else if ws_url.starts_with("wss://") {
+    if ws_url.starts_with("wss://") {
         return Err(PairError::new(
             "unsupported",
             "Pairing with a TLS (wss://) engine is not supported by this build.",
         ));
-    } else {
+    }
+    let Some(rest) = ws_url.strip_prefix("ws://") else {
         return Err(PairError::new(
             "network",
             "The engine address must start with ws://.",
