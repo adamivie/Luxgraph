@@ -110,6 +110,7 @@ pub(crate) struct Client {
     re: Reassembler,
     dec: PixelDecoder,
     node_re: Reassembler,
+    values_re: Reassembler,
 }
 
 /// One decoded `node_tap` frame (LXB1 kind 3).
@@ -139,6 +140,7 @@ impl Client {
             re: Reassembler::new(),
             dec: PixelDecoder::new(),
             node_re: Reassembler::new(),
+            values_re: Reassembler::new(),
         };
         let h = c
             .call(
@@ -289,6 +291,52 @@ impl Client {
                 }
                 Some(_) => {}
                 None => return None,
+            }
+        }
+    }
+
+    /// Waits (up to 30 s) for a `values` stream frame (LXB1 kind 4) in which `slot` has a
+    /// value satisfying `want`; returns that value (scalar slots in component 0).
+    pub(crate) async fn value_until(
+        &mut self,
+        slot: u32,
+        mut want: impl FnMut([f32; 4]) -> bool,
+    ) -> [f32; 4] {
+        use lux_api::stream::values::{ValueEntry, decode};
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut last = None;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!left.is_zero(), "slot {slot} never matched; last {last:?}");
+            match self.next(left).await {
+                Some(Message::Binary(b)) => {
+                    let h = Lxb1Header::decode(&b).unwrap();
+                    if h.kind != StreamKind::Values {
+                        let _ = self.feed_pixels(&b);
+                        continue;
+                    }
+                    let Some(f) = self.values_re.push(&b).unwrap() else {
+                        continue;
+                    };
+                    for e in decode(f.payload).unwrap() {
+                        let (s, v) = match e {
+                            ValueEntry::Scalar { slot, value } => (slot, [value, 0.0, 0.0, 0.0]),
+                            ValueEntry::Vector { slot, value } => (slot, value),
+                        };
+                        if s == slot {
+                            if want(v) {
+                                return v;
+                            }
+                            last = Some(v);
+                        }
+                    }
+                }
+                Some(Message::Text(t)) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    self.notes.push(v);
+                }
+                Some(_) => {}
+                None => panic!("connection closed while waiting for slot {slot}"),
             }
         }
     }

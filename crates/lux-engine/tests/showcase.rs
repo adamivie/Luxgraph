@@ -150,7 +150,11 @@ fn showcase_renders_identically_on_cpu_and_gpu() {
         assert_eq!(count(g), 1, "{g}: {owners:?}");
     }
     assert_eq!(count(G_SHADER), 0, "the shader sketch is not on a track");
-    assert_eq!(count(G_RINGS), 0, "the library graph is expanded into its host");
+    assert_eq!(
+        count(G_RINGS),
+        0,
+        "the library graph is expanded into its host"
+    );
     let inserts = owners
         .iter()
         .filter(|(o, _)| matches!(o, GraphOwner::Insert { .. }))
@@ -170,7 +174,8 @@ fn showcase_renders_identically_on_cpu_and_gpu() {
         let on_gpu = matches!(run, GpuInstance::Kernels(_));
         let want = !matches!(graph, G_PROJECTOR | G_FIRE);
         assert_eq!(
-            on_gpu, want,
+            on_gpu,
+            want,
             "graph {graph} ({:?}) should run on the {}",
             inst.owner,
             if want { "GPU" } else { "CPU" }
@@ -178,9 +183,8 @@ fn showcase_renders_identically_on_cpu_and_gpu() {
     }
     for g in [G_PROJECTOR, G_FIRE] {
         assert!(
-            show.diagnostics
-                .iter()
-                .any(|d| d.code == "I01-GPU-FALLBACK" && d.target.as_deref() == Some(&*format!("/graphs/{g}"))),
+            show.diagnostics.iter().any(|d| d.code == "I01-GPU-FALLBACK"
+                && d.target.as_deref() == Some(&*format!("/graphs/{g}"))),
             "the CPU fallback of {g} is reported: {:?}",
             show.diagnostics
         );
@@ -199,13 +203,11 @@ fn graph_cmd(seq: u64, args: Value) -> Value {
 
 /// A clip param's live path in the plasma track.
 fn plasma_param(node: &str, key: &str) -> String {
-    format!(
-        "/tracks/{T_PLASMA}/clips/01JNG000000000000000CP0001/graph/nodes/{node}/params/{key}"
-    )
+    format!("/tracks/{T_PLASMA}/clips/01JNG000000000000000CP0001/graph/nodes/{node}/params/{key}")
 }
 
-/// The compiled value of a param (`params.list`), with the epoch it was read at.
-async fn compiled_param(c: &mut Client, path: &str) -> (u64, Value) {
+/// A param of the installed show (`params.list`): its compiled document value and its slot.
+async fn compiled_param(c: &mut Client, path: &str) -> (Value, u32) {
     let r = c.ok("params.list", json!({"prefix": path})).await;
     let item = r["params"]
         .as_array()
@@ -214,14 +216,15 @@ async fn compiled_param(c: &mut Client, path: &str) -> (u64, Value) {
         .find(|p| p["path"] == path)
         .unwrap_or_else(|| panic!("{path} not in {r}"))
         .clone();
-    (r["epoch"].as_u64().unwrap(), item["value"].clone())
+    let slot = u32::try_from(item["slot"].as_u64().unwrap()).unwrap();
+    (item["value"].clone(), slot)
 }
 
 /// Polls `params.list` until `path` compiles to `want` (± 1e-4), within 30 s.
 async fn wait_compiled(c: &mut Client, path: &str, want: f64) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let (_, v) = compiled_param(c, path).await;
+        let (v, _) = compiled_param(c, path).await;
         let got = v.as_f64().or_else(|| v[0].as_f64()).unwrap_or(f64::NAN);
         if (got - want).abs() < 1e-4 {
             return;
@@ -270,7 +273,10 @@ fn peaks(m: &Value) -> Vec<(String, f64)> {
 }
 
 fn peak_of(m: &Value, path: &str) -> Option<f64> {
-    peaks(m).into_iter().find(|(p, _)| p == path).map(|(_, v)| v)
+    peaks(m)
+        .into_iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, v)| v)
 }
 
 /// The strip peaks of `path` seen over `window`.
@@ -444,7 +450,10 @@ async fn showcase_session(gpu: GpuMode, name: &str) {
 
     // Exposed param of the linked subgraph: `size` maps through Linear(0.2, 1.6) onto the
     // expanded inner sphere's radius (0.35 → 0.69), and an edit recompiles it (1.0 → 1.6).
-    let inner = derived_node_id(RINGS_HOST.parse().unwrap(), SPHERE.parse::<NodeId>().unwrap());
+    let inner = derived_node_id(
+        RINGS_HOST.parse().unwrap(),
+        SPHERE.parse::<NodeId>().unwrap(),
+    );
     let radius = plasma_param(&inner.to_string(), "radius");
     wait_compiled(&mut c, &radius, 0.69).await;
     c.ok(
@@ -458,10 +467,17 @@ async fn showcase_session(gpu: GpuMode, name: &str) {
     .await;
     wait_compiled(&mut c, &radius, 1.6).await;
 
-    // Preset recall writes the preset's values as one undoable edit, live on the running
-    // instance; undo restores them.
+    // Preset recall writes the preset's values as one undoable edit; the live param takes the
+    // value-only path into the running instance's slot (no recompile), and undo restores it.
     let speed_doc = format!("/graphs/{G_PLASMA}/nodes/{PLASMA}/params/speed");
-    let speed = plasma_param(PLASMA, "speed");
+    let (_, speed_slot) = compiled_param(&mut c, &plasma_param(PLASMA, "speed")).await;
+    c.ok(
+        "stream.open",
+        json!({"kind": "values", "rate_hz": 30, "params": {"slots": [speed_slot]}}),
+    )
+    .await;
+    let near = |want: f32| move |v: [f32; 4]| (v[0] - want).abs() < 1e-6;
+    c.value_until(speed_slot, near(0.06)).await;
     c.ok(
         "cmd.apply",
         graph_cmd(
@@ -471,13 +487,16 @@ async fn showcase_session(gpu: GpuMode, name: &str) {
     )
     .await;
     assert_eq!(doc_value(&mut c, &speed_doc).await, json!(0.4));
-    let color = doc_value(&mut c, &format!("/graphs/{G_PLASMA}/nodes/{PLASMA}/params/color_2"))
-        .await;
+    let color = doc_value(
+        &mut c,
+        &format!("/graphs/{G_PLASMA}/nodes/{PLASMA}/params/color_2"),
+    )
+    .await;
     assert_eq!(color, json!([1.0, 0.15, 0.0, 0.0]));
-    wait_compiled(&mut c, &speed, 0.4).await;
+    c.value_until(speed_slot, near(0.4)).await;
     c.ok("undo", json!({})).await;
-    let restored = doc_value(&mut c, &speed_doc).await.as_f64().unwrap();
-    assert!((restored - 0.06).abs() < 1e-6, "{restored}");
+    assert_eq!(doc_value(&mut c, &speed_doc).await, json!(0.06));
+    c.value_until(speed_slot, near(0.06)).await;
 
     // Shader hot reload: editing the WGSL file next to the project (the node's `file` param
     // is relative to the project) replaces the node's source through an undoable system

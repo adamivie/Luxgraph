@@ -192,7 +192,9 @@ fn library_graphs_are_checked_but_not_played() {
     g.kind = lux_graph::model::GraphKind::Library;
     let checked = lux_graph::compile::check(&g, &reg);
     assert!(
-        checked.iter().all(|d| d.severity != lux_core::Severity::Error),
+        checked
+            .iter()
+            .all(|d| d.severity != lux_core::Severity::Error),
         "{checked:?}"
     );
     let played = compile(&g, &reg);

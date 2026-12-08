@@ -279,8 +279,7 @@ mod tests {
 
     #[test]
     fn watched_nodes_come_from_the_file_param() {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/first-light");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/first-light");
         let mut doc = lux_model::load_project(&root).unwrap().document;
         let gid = GraphId::from_u128(3);
         let g: lux_model::doc::graph::Graph = serde_json::from_value(serde_json::json!({

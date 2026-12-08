@@ -923,3 +923,57 @@ thumbnails.
   live slots of the graph keep their compiled value in the preview instance until a recompile.
 * Texture-valued outputs are not previewable (`W01-NODE-TAP`); no JPEG / WebP / H.264 encoder
   (only `Rgba8` / `RgbaF32` are sent).
+
+## Completion (integration)
+
+Appended by the integration agent. It records how the four completions above meet in the running
+engine, and the seams fixed on the way.
+
+### Showcase project and end-to-end test
+
+* `examples/neon-garden` (RUNNING §11) is First Light's stage with these graphs:
+  * a field, texture, strand and fire catalogue graph;
+  * a linked Library subgraph with an exposed param;
+  * graph presets;
+  * two clip slots (Texture projector / exact-rate strobe);
+  * insert effects on a track and on a return bus;
+  * feathered track scopes and a post-fader send;
+  * a WGSL shader node hot-reloaded from `shaders/pulse.wgsl`.
+* `crates/lux-engine/tests/showcase.rs`:
+  * `showcase_renders_identically_on_cpu_and_gpu` (offline):
+    * one instance per played graph;
+    * plasma, strobe and both inserts run as GPU kernels;
+    * Texture and fire graphs fall back to the CPU, reported;
+    * CPU == GPU within the parity budget across a slot launch.
+  * `showcase_runs_over_the_api_on_the_{cpu,gpu}`: the whole feature set over a real WebSocket
+    (list in RUNNING §11). The test client gained `Client::value_until` (a `values` stream
+    reader).
+
+### Seams fixed
+
+* **Library graphs in `graph.diagnostics`.** `compile::check` reported `E0501` for every
+  Library graph, because it used the playability check of `compile`. It now analyses a Library
+  graph as the content a subgraph node expands it into (`Playable::OrLibrary`). Playing a
+  Library graph directly is still `E0501`.
+  * Test: `lux-graph/tests/completion.rs::library_graphs_are_checked_but_not_played`.
+* **Shader `file` paths** resolved against the engine's working directory, so a project's
+  shaders broke when it was opened from elsewhere. Relative paths now resolve against the
+  project directory:
+  * `ShaderWatch::sync(doc, base)` and `watched_of(doc, base)` take the base directory.
+  * `ControlHost::project_root()` is a new default method (`None`); `EngineHost` returns the
+    open project's root.
+  * The watch set is re-resolved after every `project.*` request (open / save-as move the
+    root).
+* **f32 param values in the document.** `RegistryCatalog` canonicalized float components by
+  widening them (`f64::from(f32)`). A typed `0.4` was stored, saved and served as
+  `0.4000000059604645`. Stored and live values now use the shortest decimal that round-trips the
+  `f32` (`service::f32_json`), so `0.4` stays `0.4` and an unchanged value compares equal to its
+  request.
+* `nodes::strands::prepare_translate`: newest-stable clippy (`needless_range_loop`) fixed.
+
+### Known gaps (integration)
+
+* User WGSL shader nodes still have no GPU lowering (02-21 stays PARTIAL): the showcase keeps
+  its shader node off the tracks. It exercises hot reload and validation only.
+* `examples/neon-garden/shaders/` is not a project directory the loader owns, so `validate`
+  prints the informational `I0802` for it.
