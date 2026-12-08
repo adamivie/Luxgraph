@@ -506,6 +506,19 @@ async fn http(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn health_reports_safe_mode_before_the_first_status() {
+    // A sidecar probes /health as soon as the runtime file appears, which can be before the
+    // engine's first `engine.status`; a safe-mode engine must never answer `ok` then.
+    let (srv, _e) = server(ServerConfig {
+        boot_safe_mode: true,
+        ..ServerConfig::default()
+    });
+    let (s, b) = http(srv.local_addr(), "GET", "/api/v1/health", None, &[], "").await;
+    assert_eq!(s, 200);
+    assert!(b.contains("\"status\":\"safe_mode\""), "{b}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rest_routes() {
     let (srv, engine) = server(ServerConfig::default());
     let addr = srv.local_addr();

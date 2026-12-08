@@ -97,6 +97,9 @@ pub struct ServerConfig {
     pub studio: Option<crate::studio::StudioSource>,
     /// Who gets a local browser session without a pairing code (`POST /api/v1/pair/local`).
     pub local_pairing: crate::pairing::LocalPairing,
+    /// The engine booted in safe mode: `/health` reports `safe_mode` from the first request,
+    /// before the first `engine.status` (see [`HubConfig::boot_safe_mode`]).
+    pub boot_safe_mode: bool,
 }
 
 impl Default for ServerConfig {
@@ -129,6 +132,7 @@ impl Default for ServerConfig {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             studio: None,
             local_pairing: crate::pairing::LocalPairing::default(),
+            boot_safe_mode: false,
         }
     }
 }
@@ -339,6 +343,7 @@ impl ApiServer {
             HubConfig {
                 session_keep: Duration::from_secs(u64::from(config.session_keep_s)),
                 max_subs: config.max_subs,
+                boot_safe_mode: config.boot_safe_mode,
                 ..HubConfig::default()
             },
             metrics.clone(),
