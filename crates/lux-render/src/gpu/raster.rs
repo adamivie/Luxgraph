@@ -256,7 +256,47 @@ impl ImagePass {
         reason = "seam API (M1c-B1 §11.4): the pass is built later against the executor"
     )]
     pub fn new(desc: ImagePassDesc) -> Box<dyn GpuPassBuilder> {
-        Box::new(ImagePassBuilder { desc })
+        Box::new(ImagePassBuilder {
+            desc,
+            pipeline: None,
+        })
+    }
+
+    /// A builder for `desc` whose pipeline is created **now**, inside an error scope
+    /// (Compiler / Worker; blocking). A module the driver rejects — WGSL that naga accepts but
+    /// the backend compiler or pipeline validation refuses — is reported here, while the
+    /// caller can still keep the instance's previous program (02 §10.4), instead of when the
+    /// instance's runtime is built.
+    ///
+    /// # Errors
+    /// [`scope::GpuValidationError`] when wgpu rejects the module, layout or pipeline.
+    pub fn prepare(
+        device: &wgpu::Device,
+        desc: ImagePassDesc,
+    ) -> Result<Box<dyn GpuPassBuilder>, scope::GpuValidationError> {
+        let pipeline = Arc::new(Self::pipeline(device, &desc)?);
+        Ok(Box::new(ImagePassBuilder {
+            desc,
+            pipeline: Some(pipeline),
+        }))
+    }
+
+    /// The fullscreen pipeline of `desc` (error scope; blocking).
+    fn pipeline(
+        device: &wgpu::Device,
+        desc: &ImagePassDesc,
+    ) -> Result<FullscreenPipeline, scope::GpuValidationError> {
+        let g0_entries = Self::group0_entries(desc);
+        let g1_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..desc.inputs.len() as u32)
+            .flat_map(|k| [texture_entry(2 * k), sampler_entry(2 * k + 1)])
+            .collect();
+        FullscreenPipeline::new(
+            device,
+            &desc.label,
+            &desc.wgsl,
+            &desc.entry,
+            &[&g0_entries, &g1_entries],
+        )
     }
 
     /// Group-0 layout entries of `desc` (exposed for tests and tools).
@@ -278,25 +318,20 @@ impl ImagePass {
 #[derive(Debug)]
 struct ImagePassBuilder {
     desc: ImagePassDesc,
+    /// Created by [`ImagePass::prepare`]; `None`: created in [`GpuPassBuilder::build`].
+    pipeline: Option<Arc<FullscreenPipeline>>,
 }
 
 impl GpuPassBuilder for ImagePassBuilder {
     fn build(self: Box<Self>, cx: &PassBuildCx<'_>) -> Result<Box<dyn GpuPass>, GpuBuildError> {
-        let desc = self.desc;
+        let Self { desc, pipeline } = *self;
         let device = &cx.ctx.device;
         let output = cx.texture(desc.output)?;
         let (w, h) = (output.width(), output.height());
-        let g0_entries = ImagePass::group0_entries(&desc);
-        let g1_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..desc.inputs.len() as u32)
-            .flat_map(|k| [texture_entry(2 * k), sampler_entry(2 * k + 1)])
-            .collect();
-        let pipeline = FullscreenPipeline::new(
-            device,
-            &desc.label,
-            &desc.wgsl,
-            &desc.entry,
-            &[&g0_entries, &g1_entries],
-        )?;
+        let pipeline = match pipeline {
+            Some(p) => p,
+            None => Arc::new(ImagePass::pipeline(device, &desc)?),
+        };
         // `1 / size` in f64, rounded once (no quotient in the shader, Precision contract).
         let consts: [f32; 4] = [
             w as f32,
@@ -368,7 +403,7 @@ impl GpuPassBuilder for ImagePassBuilder {
             ]
         })?;
         Ok(Box::new(ImagePass {
-            pipeline: Arc::new(pipeline),
+            pipeline,
             groups,
             target: level_view(output, 0),
             _constants: constants,

@@ -474,8 +474,18 @@ Render never waits on the GPU. Offline rendering uses a synchronous readback.
 WGSL shader nodes are GPU-only: on the CPU backend (`--gpu off`, no adapter, or after a device
 loss) they render black with `E0501` at the node, and the show adds `W0503` per instance (§13).
 
-Device loss is one-way: Render holds the last good frame, Control recompiles the show for the
-CPU and the engine stays on the CPU until restart.
+Device loss (01 §8.4, E9): Render holds the last good frame and Control recompiles the show for
+the CPU (`engine.status.backend` says `cpu`, reason "… ; re-creating the GPU device"). A
+background thread (`lux-gpu-recover`, never a real-time thread) then creates a new device after
+1 s, 5 s and 30 s; the first one that initialises becomes the backend and the show is rebuilt
+for it, so the engine returns to the GPU without a restart. Shaders running when the device was
+lost stay out of that build (suspects, §13). If all three attempts fail, the engine stays on
+the CPU and the reason says "GPU re-creation failed (…); retry with engine.gpu_retry". A device
+lost again within 60 s of its re-creation counts as a flap; after two flaps in a row automatic
+re-creation stops, so a bad driver cannot make the show flip between backends. In both cases
+the operator retries with `lux-engine ctl engine.gpu_retry` (one immediate attempt in the
+background; the result says whether it started). `lux-engine run` without `serve` behaves the
+same way.
 
 Software Vulkan for development and CI on Linux:
 
@@ -510,7 +520,7 @@ Everything below goes through the same WebSocket session as §7 (and through `lu
 | Clip slots | `live.set {"path": "/tracks/{t}/session/slot", "value": n}` launches slot `n − 1` (`0` stops); every playable clip of every slot is its own graph instance. Slot grid edits: `cmd.apply` with the mixer commands `add_clip_slot`, `remove_clip_slot`, `set_slot_clip` |
 | Inserts, scope | `live.set` on `…/inserts/{i}/bypass` and `…/mix`; `set_scope` (selection, feather) is a mixer command |
 | Tempo | `transport.set_bpm {"bpm": 128}` and `transport.tap_tempo {}` write `/project/settings/bpm` (undoable) and drive the transport |
-| Backend | `sys.status` → `backend: { kind, adapter, reason }` |
+| Backend | `sys.status` → `backend: { kind, adapter, reason }`; after a device loss the engine re-creates the device on its own (§9); `engine.gpu_retry` → `{ started, detail }` starts one immediate attempt (operator retry) |
 | Node previews | `stream.open {"kind": "node_tap", "rate_hz": 30, "params": {"graph", "node", "port", "preview": {"thumb": [w, h]}}}` (or `"preview": "scalar"`). The reply comes after Control has validated the target (`NotFound` for an unknown graph, node or port; `Busy` past 8 taps). Frames are LXB1 kind 3: a 6-byte image header (`lux_api::stream::image`) and an RGBA8 front-view thumbnail of that node's output (a scalar tap sends one `RgbaF32` texel). `stream.close` frees the slot. On the GPU backend the tapped value is read back from the device (one frame behind) and the instance stays on the GPU; a graph nothing plays previews through its own preview instance, on the GPU as well, so shader nodes preview lit |
 | Live values | `stream.open {"kind": "values", "params": {"slots": [s]}}` streams the current slot values (LXB1 kind 4; slots from `params.list`) |
 | Diagnostics | `graph.diagnostics {"graph": id}` checks a graph from the document (also graphs nothing plays, Library graphs included) and returns each diagnostic with quick-fixes as ready `cmd.apply` batches |
@@ -720,16 +730,29 @@ rejected with its diagnostics (also listed by `graph.diagnostics` for that graph
 bad file stays on disk) and the last good source keeps rendering. Changing only `//!`
 lines (labels, ranges, defaults) reuses the compiled GPU pipeline.
 
-**On the GPU**: a node whose GPU pipeline cannot be built (for example an Image output
-larger than the adapter's `max_texture_dimension_2d`, `E0707`) is black with an error at the
-node (`E0701` "GPU pipeline rejected shader" otherwise); the rest of its graph falls back to the
-CPU. `node_tap` previews of shader nodes work on the GPU (one frame behind), also in graphs no
-track plays.
+**On the GPU** (02 §10.4, "the previous pipeline stays live until the new one validates"): a
+source can pass naga and still be rejected when the GPU pipeline is built, for example an Image
+output larger than the adapter's `max_texture_dimension_2d` (`E0707`; other rejections are
+`E0701`). The engine then keeps running the node's last good version in that instance and
+reports the rejection at the node ("GPU pipeline rejected shader: …; the last good version
+keeps running until the new one builds", also in `graph.diagnostics`). The document holds the
+new source: undo returns to the running version (the error clears), redo rejects again, and
+the next edit that builds replaces the program. The same applies to a param edit that changes
+the build (an Image `width` / `height` too large). The last good version lives in memory per
+engine process and is recorded only for versions that built on the GPU. When a project is
+opened with a source the GPU rejects (or after a restart), there is no last good version: the
+node is black with the error at the node ("… the node renders black until the source is
+fixed") and the rest of its graph falls back to the CPU. `node_tap` previews of shader nodes
+work on the GPU (one frame behind), also in graphs no track plays.
 
 **Suspect shaders**: if the GPU device is lost while a newly introduced shader is running (or
 the engine dies with it), the shader is marked suspect in `<data_dir>/state/shader_guard.json`
-and later builds leave it out (black, `W0704`). After fixing it, re-enable it with
-`lux-engine ctl shader.enable '{"ty":"user.shader:<sha256>"}'`.
+and later builds leave it out (black, `W0704`), including the build for the device re-created
+after the loss (§9). After fixing it, re-enable it with
+`lux-engine ctl shader.enable '{"ty":"user.shader:<sha256>"}'`. A shader is "newly introduced"
+until it has run 2 s on a live GPU epoch; the first epoch after a device re-creation arms the
+shaders that were not yet proven (the boot epoch itself is not armed), so a second loss within
+2 s of a re-creation makes them suspect.
 
 ## 14. The editors in the Studio (M1c part A)
 

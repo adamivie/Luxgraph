@@ -275,6 +275,7 @@ The master epilogue is exactly: grand master → fade-to-black → flash layer �
 | `compiler/graph_cache.rs` | `GraphCacheKey { graph, instance, structure, registry, caps, taps, topology }`, `ReusableCompile { program, live, recipes }`, `CachedGraph { compiled: Arc<ReusableCompile>, types, plan, generation }`, `GraphCache` (+`entries_mut`), `structure_hash(graph, registry)`, `ReuseStats` | 02 §6.15–6.16 | graph |
 | `workers.rs` | `JobError`, `JobHandle<T>::join`, `WorkerPool::{new, threads, spawn}` | 01 §25 | graph |
 | `gpu_backend.rs` | `BackendState {Cpu{reason}, Gpu(Arc<GpuContext>)}`, `init`, `on_device_lost`, `poll_lost`, `retry`, `doctor_checks`; `GpuCompileCx`; `doctor_probe` (the `gpu` section of `lux-engine doctor`) | 01 §8.4 | gpu |
+| `gpu_recovery.rs` | `RecoveryPolicy` (1 s / 5 s / 30 s, flap window 60 s, 2 flaps), `GpuRecovery` (`on_lost`, `retry_now`, `poll`, `state`), `RecoveryWorker` (`lux-gpu-recover` thread), `DeviceFactory`; Engine `retry_gpu`, `take_gpu_recovered`, `CompileJob::gpu` | 01 §8.4, E9 | gpu |
 
 The following are additive `ShowSwap` / `CompiledShow` fields, added by their owners when they
 wire them:
@@ -1224,17 +1225,17 @@ Row 02-21 is PASS in M1d-VERIFICATION.
 
 ### Known gaps (shader)
 
-* A shader that passes naga validation but is rejected by the GPU build no longer goes
-  unreported: its instance falls back to the CPU and the node gets an error (`E0707` / `E0701`
-  "GPU pipeline rejected shader"; Completion: 02-21 shaders + GPU textures). The previous
-  program is not kept (M1c-B1 §6 step 4 wanted that); the node is black until fixed.
-* The automatic GPU re-init worker after a device loss (M1c-B1 §7.2, 1 s / 5 s / 30 s backoff)
-  is not implemented: the backend stays on the CPU until restart or an explicit retry, as
-  before. Suspects are recorded and honoured on the next GPU process.
+* ~~A shader rejected by the GPU build replaces the previous program~~ Fixed 2026-12-08
+  (M1c-B1 §14 item 3): the instance keeps the node's last good version and the node reports
+  the rejection (`E0707` / `E0701` "GPU pipeline rejected shader"). Without a last good
+  version (project reopened with the rejected source) the node is black with the error.
+* ~~No GPU re-init worker after a device loss~~ Done 2026-12-08 (`gpu_recovery.rs`, M1c-B1
+  §14 item 4): 1 s / 5 s / 30 s re-creation on a non-RT thread, flap guard, `engine.gpu_retry`.
 * Disarming is time based (2 s on a live GPU epoch without a loss), not counted from
   downloaded frames.
 * The device-loss → suspect → `shader.enable` path is tested at the compiler / guard level
-  (`gpu_shaders.rs`), not through a served engine.
+  (`gpu_shaders.rs`) and, since 2026-12-08, through a served engine with device re-creation
+  (`gpu_recovery.rs`).
 * The Naga "original vs emitted produce identical outputs on hardware" corpus check is covered
   by the CPU-side round trip plus the per-flavour GPU twins, not by a separate GPU corpus run.
 
@@ -1310,5 +1311,5 @@ GPU texture path now work together, in played and unplayed graphs, live over the
 * Taps on a graph without an output node are not previewable (`W0105`), on both backends.
 * A GPU→CPU frame edge's latency is checked by the plan unit tests, not by a device test of a
   CPU node downstream of a shader.
-* No GPU re-init worker after a device loss (see Known gaps (shader)).
+* ~~No GPU re-init worker after a device loss~~ Done 2026-12-08 (see Known gaps (shader)).
 * Only lavapipe is verified.

@@ -1145,6 +1145,7 @@ impl Conn {
                 let p: crate::proto::ShaderEnableParams = parse(params)?;
                 self.control_default(RequestBody::ShaderEnable(p), want)
             }
+            "engine.gpu_retry" => self.control_default(RequestBody::GpuRetry, want),
             "stage.pixel_geometry" => {
                 let p: PixelGeometryParams = parse(params)?;
                 p.sections()?;

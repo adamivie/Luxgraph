@@ -856,6 +856,204 @@ fn image(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {{
     );
 }
 
+/// The Image shader `IMAGE` with output `size` and constant colour `(level, 0.25, 0.125)`.
+fn image_src(size: (u32, u32), level: f32) -> String {
+    IMAGE
+        .replace("size(64, 32)", &format!("size({}, {})", size.0, size.1))
+        .replace(
+            "params.level, 0.25",
+            &format!("{level:?} * (params.level + 1.0 - params.level), 0.25"),
+        )
+}
+
+/// Sets node 1 of graph 1 in `doc` to `src` (what `set_shader_source` does to the document),
+/// with `extra` params.
+fn set_shader(doc: &mut lux_model::Document, src: &str, extra: Value) {
+    let gid: lux_core::id::GraphId = "01JFG000000000000000GR0001".parse().unwrap();
+    let g = Arc::make_mut(doc.graphs.get_mut(&gid).unwrap());
+    let node = g
+        .nodes
+        .get_mut(&nid(1).parse::<lux_core::id::NodeId>().unwrap())
+        .unwrap();
+    node.ty = lux_graph::model::NodeTypeRef(shader_type_ref(src).into());
+    node.params = serde_json::from_value(sp(src, extra)).unwrap();
+}
+
+/// The diagnostics of `show` at node 1 of graph 1: `(severity, code, message)`.
+fn at_node_1(
+    show: &lux_engine::show::CompiledShow,
+) -> Vec<(lux_core::diag::Severity, String, String)> {
+    let node = format!("/graphs/01JFG000000000000000GR0001/nodes/{}", nid(1));
+    show.diagnostics
+        .iter()
+        .filter(|d| d.target.as_deref() == Some(&*node))
+        .map(|d| (d.severity, d.code.to_string(), d.message.clone()))
+        .collect()
+}
+
+/// The colour of every pixel of `frame` is the Image shader constant `(level, 0.25, 0.125)`
+/// (texture store and frame path in f16, as in `image_shader_renders_a_texture`).
+fn assert_image_colour(name: &str, frame: &[[f32; 5]], level: f32) {
+    let want = vec![[level, 0.25, 0.125, 0.0, 1.0]; frame.len()];
+    assert_close(name, &want, frame, |_, _, v| ulp16(v) + f16_bound(v));
+}
+
+/// 02 §10.4, "the previous pipeline stays live until the new one validates": a hot reload to a
+/// source naga accepts but the device rejects (an Image output wider than the adapter's
+/// `max_texture_dimension_2d`, E0707) keeps the last good version running — the node is lit,
+/// its instance stays on the GPU — with the rejection reported at the node, while the document
+/// holds the new source. Undo (back to the running source) clears the error, redo rejects
+/// again, a valid edit replaces the program, a rejected structural param edit (`width`) keeps
+/// it, and a fresh compiler (the project reopened with the rejected source) has no last good
+/// version: black with the error at the node.
+#[test]
+fn rejected_gpu_build_keeps_the_last_good_version_running() {
+    use lux_engine::offline::Offline;
+    let Some(ctx) = gpu_or_skip("rejected_gpu_build_keeps_the_last_good_version_running") else {
+        return;
+    };
+    let max = ctx.device.limits().max_texture_dimension_2d;
+    let good = image_src((64, 32), 0.625);
+    let bad = image_src((max + 1, 1), 0.375);
+    let other = image_src((32, 16), 0.25);
+    let dir = TempDir::new("shader-last-good");
+    let ty = shader_type_ref(&good);
+    let p = project(
+        dir.path(),
+        "last-good",
+        &[
+            (1, &ty, sp(&good, json!({}))),
+            (2, "lux.conv.project@1", json!({})),
+            (3, "lux.struct.graph_output@1", json!({})),
+        ],
+        &[(1, "out", 2, "in"), (2, "out", 3, "in")],
+    );
+    let mut pr = prepared("last-good", &p, FusionMode::On, Some(&ctx));
+    let mut doc = pr.document.clone();
+    let hz = pr.render_hz;
+    let mut compiler = std::mem::replace(
+        &mut pr.compiler,
+        lux_engine::compile::ShowCompiler::new(
+            lux_graph::NodeRegistry::builtin(),
+            lux_ic::IcDb::builtin().unwrap(),
+        ),
+    );
+    let gid: lux_core::id::GraphId = "01JFG000000000000000GR0001".parse().unwrap();
+    let n1: lux_core::id::NodeId = nid(1).parse().unwrap();
+    assert_eq!(
+        compiler.shader_last_good().type_of(gid, n1),
+        Some(ty.as_str()),
+        "the running version is recorded"
+    );
+    let (mut off, _reader) = Offline::new(pr, 2).unwrap();
+    let frame = |off: &mut Offline| -> Vec<[f32; 5]> {
+        off.step();
+        let m = off.master().expect("master frame");
+        (0..m.r.len())
+            .map(|k| [m.r[k], m.g[k], m.b[k], m.w[k], m.a[k]])
+            .collect()
+    };
+    assert_image_colour("good", &frame(&mut off), 0.625);
+
+    // Compiles `doc`, publishes the swap and returns the node's diagnostics and a frame.
+    let publish = |off: &mut Offline,
+                   compiler: &mut lux_engine::compile::ShowCompiler,
+                   doc: &lux_model::Document,
+                   name: &str| {
+        let swap = compiler.compile(doc, hz).unwrap();
+        assert_eq!(swap.show.backend, BackendKind::Gpu, "{name}");
+        let g = swap.gpu.as_ref().expect("GPU half");
+        assert!(
+            matches!(g.instances().first(), Some(GpuInstance::Kernels(_))),
+            "{name}: the shader instance left the GPU"
+        );
+        let diags = at_node_1(&swap.show);
+        off.send_swap(swap).unwrap();
+        let f = frame(off);
+        (diags, f)
+    };
+    let rejected = |diags: &[(lux_core::diag::Severity, String, String)]| {
+        diags.iter().any(|(s, code, m)| {
+            *s == lux_core::diag::Severity::Error
+                && code == "E0707"
+                && m.starts_with(lux_engine::gpu_show::codes::SHADER_GPU_REJECTED_MSG)
+                && m.contains("max_texture_dimension_2d")
+                && m.contains("last good version keeps running")
+        })
+    };
+    let no_errors = |diags: &[(lux_core::diag::Severity, String, String)]| {
+        diags
+            .iter()
+            .all(|(s, ..)| *s != lux_core::diag::Severity::Error)
+    };
+
+    // The rejected hot reload: the document holds it, the last good version keeps running.
+    set_shader(&mut doc, &bad, json!({}));
+    let (diags, f) = publish(&mut off, &mut compiler, &doc, "rejected");
+    assert!(rejected(&diags), "{diags:?}");
+    assert_image_colour("rejected keeps the last good version", &f, 0.625);
+    assert_image_colour("next frame", &frame(&mut off), 0.625);
+    assert_eq!(
+        compiler.shader_last_good().type_of(gid, n1),
+        Some(ty.as_str())
+    );
+
+    // Undo: back to the running source, no error.
+    set_shader(&mut doc, &good, json!({}));
+    let (diags, f) = publish(&mut off, &mut compiler, &doc, "undo");
+    assert!(no_errors(&diags), "{diags:?}");
+    assert_image_colour("undo", &f, 0.625);
+
+    // Redo: rejected again, still running the last good version.
+    set_shader(&mut doc, &bad, json!({}));
+    let (diags, f) = publish(&mut off, &mut compiler, &doc, "redo");
+    assert!(rejected(&diags), "{diags:?}");
+    assert_image_colour("redo", &f, 0.625);
+
+    // A valid version replaces the program and becomes the last good one.
+    set_shader(&mut doc, &other, json!({}));
+    let (diags, f) = publish(&mut off, &mut compiler, &doc, "valid edit");
+    assert!(no_errors(&diags), "{diags:?}");
+    assert_image_colour("valid edit", &f, 0.25);
+    let other_ty = shader_type_ref(&other);
+    assert_eq!(
+        compiler.shader_last_good().type_of(gid, n1),
+        Some(other_ty.as_str())
+    );
+
+    // A structural param edit the device rejects (the Image `width` param) keeps it too.
+    set_shader(&mut doc, &other, json!({ "width": max + 7 }));
+    let (diags, f) = publish(&mut off, &mut compiler, &doc, "width");
+    assert!(rejected(&diags), "{diags:?}");
+    assert_image_colour("rejected width keeps the last good version", &f, 0.25);
+    assert_eq!(off.node_faults(), 0);
+    drop(off);
+
+    // Reopened with the rejected source: no last good version exists, so the node is black
+    // with the rejection at the node (the documented behaviour, RUNNING §13).
+    set_shader(&mut doc, &bad, json!({}));
+    let mut fresh = lux_engine::compile::ShowCompiler::new(
+        lux_graph::NodeRegistry::builtin(),
+        lux_ic::IcDb::builtin().unwrap(),
+    );
+    fresh.set_gpu(Some(Arc::clone(&ctx)), Latency::Synchronous);
+    let swap = fresh.compile(&doc, hz).unwrap();
+    let diags = at_node_1(&swap.show);
+    assert!(
+        diags
+            .iter()
+            .any(|(s, code, m)| *s == lux_core::diag::Severity::Error
+                && code == "E0707"
+                && m.contains("renders black until the source is fixed")),
+        "{diags:?}"
+    );
+    assert!(matches!(
+        swap.gpu.as_ref().expect("GPU half").instances().first(),
+        Some(GpuInstance::Upload)
+    ));
+    assert!(fresh.shader_last_good().is_empty());
+}
+
 /// A shader that reads every `LuxCtx` field (M1c-B1 audit): `sel` picks which four fields reach
 /// the output, but every variant reads all of them, so the ctx mask is complete. Values are
 /// exact on both sides (attributes, CPU-computed tables, products by powers of two), so the

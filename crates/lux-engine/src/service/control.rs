@@ -100,6 +100,15 @@ pub trait ControlHost: Send {
         Err(unavailable("graph.types"))
     }
 
+    /// Diagnostics of the installed show at nodes of `graph` that only the build for the
+    /// device produces, for `graph.diagnostics`: GPU rejections of shader versions (02 §10.4;
+    /// whether the node's last good version keeps running or the node is black). The default
+    /// has no show and reports none.
+    fn show_node_diagnostics(&self, graph: lux_core::id::GraphId) -> Vec<lux_core::Diagnostic> {
+        let _ = graph;
+        Vec::new()
+    }
+
     /// Checks a `node_tap` target (01-10) before it gets a slot. The default checks the
     /// graph and node against the document only; engines with a node registry also check
     /// the output port ([`ParsedTap::validate`]).
@@ -187,6 +196,15 @@ pub trait ControlHost: Send {
     fn shader_enable(&mut self, ty: &str) -> Result<bool, LuxError> {
         let _ = ty;
         Err(unavailable("shader.enable"))
+    }
+
+    /// `engine.gpu_retry` (01 §8.4, E9): starts one background device creation when the
+    /// engine renders on the CPU; `Err(detail)` inside the result when nothing was started.
+    ///
+    /// # Errors
+    /// "not available" without an engine.
+    fn gpu_retry(&mut self) -> Result<Result<(), String>, LuxError> {
+        Err(unavailable("engine.gpu_retry"))
     }
 
     /// `output.test_pattern` (07 R10): start or stop a Render overlay.
@@ -915,8 +933,11 @@ impl ControlService {
                     }
                     _ => lux_graph::caps::BackendKind::Cpu,
                 };
-                let rejected = self.shader_reject_diagnostics(&p.graph);
-                crate::graph_fixes::graph_diagnostics(self.processor.doc(), p, backend, &rejected)
+                let mut extra = self.shader_reject_diagnostics(&p.graph);
+                if let Ok(gid) = p.graph.parse::<lux_core::id::GraphId>() {
+                    extra.extend(self.host.show_node_diagnostics(gid));
+                }
+                crate::graph_fixes::graph_diagnostics(self.processor.doc(), p, backend, &extra)
                     .map(ControlResponse::Json)
             }
             RequestBody::GraphNodeTypes(p) => {
@@ -931,6 +952,21 @@ impl ControlService {
             }
             RequestBody::ShaderEnable(p) => self.host.shader_enable(&p.ty).and_then(|was| {
                 serde_json::to_value(lux_api::proto::ShaderEnableResult { was_suspect: was })
+                    .map(ControlResponse::Json)
+                    .map_err(LuxError::internal)
+            }),
+            RequestBody::GpuRetry => self.host.gpu_retry().and_then(|r| {
+                let result = match r {
+                    Ok(()) => lux_api::proto::GpuRetryResult {
+                        started: true,
+                        detail: "creating a GPU device in the background".to_owned(),
+                    },
+                    Err(detail) => lux_api::proto::GpuRetryResult {
+                        started: false,
+                        detail,
+                    },
+                };
+                serde_json::to_value(result)
                     .map(ControlResponse::Json)
                     .map_err(LuxError::internal)
             }),

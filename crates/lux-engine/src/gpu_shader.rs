@@ -11,18 +11,21 @@ use lux_render::gpu::executor::GpuPassBuilder;
 use lux_render::gpu::raster::{ImagePass, ImagePassDesc};
 
 /// Appends one `ImagePass` builder per Image shader step of `program` to `out` (keyed by
-/// node slot). `limits` are the device limits: an output larger than
-/// `max_texture_dimension_2d` is `E0707`, a param block larger than the uniform binding limit
-/// is `E0701` (both reported as the build error string; the instance falls back).
+/// node slot). Against `device`'s limits, an output larger than `max_texture_dimension_2d` is
+/// `E0707` and a param block larger than the uniform binding limit is `E0701`; the pipeline is
+/// created here, in an error scope ([`ImagePass::prepare`]), so a module the driver rejects is
+/// `E0701` too. All are reported as the build error string, which makes the instance keep the
+/// node's last good version or fall back (02 §10.4).
 ///
 /// # Errors
 /// A message naming the node and the reason.
 pub fn build_shader_passes(
     program: &GraphProgram,
     plan: &RenderPlan,
-    limits: &wgpu::Limits,
+    device: &wgpu::Device,
     out: &mut Vec<(u32, Box<dyn GpuPassBuilder>)>,
 ) -> Result<(), String> {
+    let limits = device.limits();
     let params_vec4 = program.params.block_len.div_ceil(4);
     let derived_vec4 = program.derived_len.div_ceil(4).max(1);
     let max_uniform = limits.max_uniform_buffer_binding_size;
@@ -73,9 +76,9 @@ pub fn build_shader_passes(
         let tres = |t: u16| plan.texture_res.get(usize::from(t)).copied();
         let output =
             tres(*texture).ok_or_else(|| format!("Image shader node #{node}: bad output"))?;
-        out.push((
-            u32::from(*node),
-            ImagePass::new(ImagePassDesc {
+        let pass = ImagePass::prepare(
+            device,
+            ImagePassDesc {
                 label: format!("lux.shader.image.{}", img.template.h8()),
                 wgsl,
                 entry: IMAGE_ENTRY.to_owned(),
@@ -83,8 +86,10 @@ pub fn build_shader_passes(
                 output,
                 params_vec4: if uses_params { params_vec4 } else { 0 },
                 derived_vec4,
-            }),
-        ));
+            },
+        )
+        .map_err(|e| format!("E0701: Image shader node #{node}: {e}"))?;
+        out.push((u32::from(*node), pass));
     }
     Ok(())
 }

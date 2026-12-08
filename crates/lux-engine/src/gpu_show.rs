@@ -106,8 +106,12 @@ pub mod codes {
     /// epoch (warning; the message carries the wgpu / codegen error).
     pub const GPU_BUILD: &str = "W01-GPU-BUILD";
     /// A shader node's instance could not be built for the GPU (pipeline or pass rejected):
-    /// error at the node, which renders black on the CPU fallback (02 §10.4).
+    /// error at the node, whose last good version keeps running (02 §10.4) or, without one,
+    /// which renders black on the CPU fallback. Messages start with [`SHADER_GPU_REJECTED_MSG`].
     pub const SHADER_GPU_REJECTED: &str = "E0701";
+    /// Start of the message of every GPU-build rejection reported at a shader node (with
+    /// [`SHADER_GPU_REJECTED`] or the code the build error names, e.g. `E0707`).
+    pub const SHADER_GPU_REJECTED_MSG: &str = "GPU pipeline rejected shader";
     /// A CPU node reads a frame produced on the GPU: it sees the previous tick's value (one
     /// frame of latency, 02 §6.9; warning, once per build, targeted at the consuming node).
     pub const GPU_CPU_LATENCY: &str = "W0502";
@@ -172,6 +176,78 @@ pub struct GpuBuildCx<'a> {
     pub columns: PixelColumns,
     /// Per-pixel state remap of a topology change (`None` otherwise).
     pub remap: Option<&'a GpuRemap>,
+}
+
+/// What [`instance_kernels`] needs of [`GpuBuildCx`] (also used by [`probe`] with a scratch
+/// state pool).
+struct KernelCx<'a> {
+    ctx: &'a Arc<GpuContext>,
+    pipelines: &'a PipelineCache,
+    caps: &'a EngineCaps,
+    states: &'a mut GpuStatePool,
+    remap: Option<&'a GpuRemap>,
+}
+
+/// The diagnostic code of a GPU build rejection `reason`: the code it names itself
+/// (`"E0707: …"`), else [`codes::SHADER_GPU_REJECTED`].
+#[must_use]
+pub fn rejection_code(reason: &str) -> &str {
+    reason
+        .split_once(':')
+        .map(|(c, _)| c)
+        .filter(|c| {
+            c.len() == 5 && c.starts_with('E') && c[1..].bytes().all(|b| b.is_ascii_digit())
+        })
+        .unwrap_or(codes::SHADER_GPU_REJECTED)
+}
+
+/// Result of [`probe`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// The instance builds its kernels and passes on the GPU.
+    Accepted,
+    /// The instance cannot run on the GPU for a reason no node version changes (no output,
+    /// an effect input outside an insert chain, …); it falls back to the CPU as a whole.
+    Ineligible(String),
+    /// The device rejected the instance's kernels or passes (the reason, possibly starting
+    /// with its own code, see [`rejection_code`]).
+    Rejected(String),
+}
+
+/// Checks whether one instance's `program` builds on the GPU (02 §10.4: a new shader version
+/// must validate before it replaces the running one). Compiler thread; blocking. Exactly the
+/// per-instance part of [`build`]: kernels are emitted and their pipelines created through
+/// `pipelines` (the real build then hits the cache), Image passes are prepared, texel tables and
+/// masks are uploaded; carried per-pixel state is never touched (state buffers come from a
+/// scratch pool and are dropped). `effect_inputs`: the instance is an insert effect.
+#[must_use]
+pub fn probe(
+    ctx: &Arc<GpuContext>,
+    pipelines: &PipelineCache,
+    caps: &EngineCaps,
+    stage: &lux_stage::CompiledStage,
+    program: &GraphProgram,
+    effect_inputs: bool,
+) -> Probe {
+    if let Some(why) = gpu_ineligible(program, effect_inputs) {
+        return Probe::Ineligible(why);
+    }
+    let gpu_caps = ctx.caps;
+    let pixels = stage.table().len;
+    let canvases = &*stage.canvases;
+    let canvas: Option<&dyn CanvasEmitter> = (!canvases.slots.is_empty()).then_some(canvases);
+    let mut scratch = GpuStatePool::default();
+    let mut cx = KernelCx {
+        ctx,
+        pipelines,
+        caps,
+        states: &mut scratch,
+        remap: None,
+    };
+    match instance_kernels(&mut cx, &gpu_caps, canvas, program, pixels) {
+        Ok(_) => Probe::Accepted,
+        Err(reason) => Probe::Rejected(reason),
+    }
 }
 
 /// One remapped per-pixel state (from a `crate::remap::PixelRemapJob`), by its new key.
@@ -886,7 +962,7 @@ fn emit_domain(domain: Domain, caps: &GpuCaps) -> Result<EmitDomain, String> {
 /// carries a human-readable reason (the instance then runs on the CPU).
 #[allow(clippy::too_many_lines)]
 fn instance_kernels(
-    cx: &mut GpuBuildCx<'_>,
+    cx: &mut KernelCx<'_>,
     gpu_caps: &GpuCaps,
     canvas: Option<&dyn CanvasEmitter>,
     program: &GraphProgram,
@@ -1103,7 +1179,7 @@ fn instance_kernels(
     // SEAM: shader passes — `gpu_shader::build_shader_passes` (shader agent) extends
     // `pass_builders` with one `raster::ImagePass` per `Step::ShaderImage` node. A node left
     // without a builder sends its graph to the CPU fallback (checked below), never black.
-    crate::gpu_shader::build_shader_passes(program, &plan, &device.limits(), &mut pass_builders)?;
+    crate::gpu_shader::build_shader_passes(program, &plan, device, &mut pass_builders)?;
     for st in &program.steps {
         if let Step::ShaderImage { node, .. } = st
             && !pass_builders.iter().any(|(n, _)| *n == u32::from(*node))
@@ -1180,7 +1256,19 @@ pub fn build(
         let is_insert = insert_io.get(i).is_some_and(Option::is_some);
         let reason = match gpu_ineligible(program, is_insert) {
             Some(r) => Some(r),
-            None => match instance_kernels(cx, &gpu_caps, canvas, program, pixels) {
+            None => match instance_kernels(
+                &mut KernelCx {
+                    ctx: cx.ctx,
+                    pipelines: cx.pipelines,
+                    caps: cx.caps,
+                    states: &mut *cx.states,
+                    remap: cx.remap,
+                },
+                &gpu_caps,
+                canvas,
+                program,
+                pixels,
+            ) {
                 Ok(k) => {
                     // Per-step mixing (M1c-B1 §4.6): each CPU node is reported, and CPU nodes
                     // reading a GPU-produced frame see it one tick late.
@@ -1251,23 +1339,20 @@ pub fn build(
             );
             // WGSL shader nodes are GPU-only: on the CPU they are black, so a rejected GPU
             // build is an error at each of them (02 §10.4, M1c-B1 §6 step 4), never a silent
-            // black node. A build error naming its own code (`E0707: …`) keeps it.
+            // black node. A build error naming its own code (`E0707: …`) keeps it. (When the
+            // node has a last good version, the compiler already substituted it after a
+            // failed `probe`; reaching this point means none exists or it fails too.)
             for spec in program
                 .nodes
                 .iter()
                 .filter(|n| n.ty.0.starts_with(SHADER_TYPE_PREFIX))
             {
-                let code = reason
-                    .split_once(':')
-                    .map(|(c, _)| c)
-                    .filter(|c| c.len() == 5 && c.starts_with('E'))
-                    .map_or(codes::SHADER_GPU_REJECTED.to_owned(), str::to_owned);
                 diags.push(
                     Diagnostic::error(
-                        code,
+                        rejection_code(&reason).to_owned(),
                         format!(
-                            "GPU pipeline rejected shader: {reason}; the node renders black \
-                             until the source is fixed"
+                            "{}: {reason}; the node renders black until the source is fixed",
+                            codes::SHADER_GPU_REJECTED_MSG
                         ),
                     )
                     .with_target(format!("/graphs/{}/nodes/{}", program.graph, spec.id))

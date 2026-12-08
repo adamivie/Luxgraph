@@ -9,6 +9,7 @@
 
 pub mod graph_cache;
 pub mod graveyard;
+pub mod shader_fallback;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,6 +122,10 @@ pub struct CompileJob {
     /// current set ([`ShowCompiler::set_node_taps`]). Control fills it after
     /// [`CompileScheduler::poll`].
     pub taps: Option<Arc<[NodeTapRequest]>>,
+    /// A GPU device re-created after a loss (01 §8.4): the compiler switches to it before
+    /// compiling ([`ShowCompiler::set_gpu_device`]). Control fills it after
+    /// [`CompileScheduler::poll`].
+    pub gpu: Option<Arc<lux_render::gpu::GpuContext>>,
 }
 
 /// Result of a job (Compiler → Control).
@@ -282,6 +287,7 @@ impl CompileScheduler {
             cancel,
             fresh: Vec::new(),
             taps: None,
+            gpu: None,
         })
     }
 
@@ -461,6 +467,9 @@ pub fn run_job(compiler: &mut ShowCompiler, job: CompileJob) -> CompileOutcome {
     }
     if let Some(taps) = &job.taps {
         compiler.set_node_taps(taps.to_vec());
+    }
+    if let Some(ctx) = job.gpu {
+        compiler.set_gpu_device(ctx);
     }
     for &(instance, node) in &job.fresh {
         compiler.force_fresh(instance, node);

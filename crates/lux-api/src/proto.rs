@@ -1271,6 +1271,18 @@ pub struct ShaderEnableResult {
     pub was_suspect: bool,
 }
 
+/// `engine.gpu_retry` result (01 §8.4, E9): the operator retry of the GPU backend after a
+/// device loss (also after the automatic re-creation attempts are exhausted).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GpuRetryResult {
+    /// `true` if a device creation was started in the background; the show returns to the
+    /// GPU when it succeeds (`engine.status.backend`).
+    pub started: bool,
+    /// Why nothing was started (the GPU backend is active, or the GPU is disabled), or what
+    /// was started.
+    pub detail: String,
+}
+
 /// `stage.pixel_geometry` params / REST query (07 R2).
 #[derive(
     Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,

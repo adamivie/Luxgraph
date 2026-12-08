@@ -45,6 +45,8 @@ pub fn method_permission(method: &str) -> Option<&'static str> {
         | "live.trigger" => P::LIVE_SET,
         m if m.starts_with("transport.") => P::LIVE_TRANSPORT,
         "output.blackout" => P::OUTPUT_BLACKOUT,
+        // Changes what drives the LEDs (CPU or GPU backend), like the live output controls.
+        "engine.gpu_retry" => P::LIVE_OUTPUT,
         m if m.starts_with("output.") || m == "panic" => P::LIVE_OUTPUT,
         "project.new"
         | "project.open"

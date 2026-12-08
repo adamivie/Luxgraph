@@ -697,14 +697,28 @@ Recorded after the integration of the shader and texture halves (M1d-interfaces,
    (or `LUX_GPU_NO_STORAGE_TEXTURES=1`) write packed texels to a buffer and copy them into the
    texture; both targets are tested.
 2. **Emission names** use per-instance prefixes (`u<h8>_n<slot>_`), see §13 item 3.
-3. **Rejected GPU builds** (§6 step 4): the previous program is not kept. The instance falls
-   back to the CPU and every shader node in it gets an error (`E0707` for an Image output above
-   `max_texture_dimension_2d`, else `E0701` "GPU pipeline rejected shader"); the node is black
-   until the source is fixed. A source naga rejects is still refused at `set_shader_source`, so
-   the last good source keeps running in that (common) case.
-4. **GPU re-init worker** (§7.2, and §13 item 9): not implemented. After a device loss the
-   backend stays on the CPU until restart or an explicit retry; suspects are recorded and
-   honoured by the next GPU build. Disarming is time based (2 s on a live GPU epoch).
+3. **Rejected GPU builds** (§6 step 4; 02 §10.4), revised 2026-12-08: the previous program is
+   kept per instance. Image pipelines are created eagerly at build time, so every driver
+   rejection is seen by the compiler. When a GPU build of an instance is rejected, the compiler
+   (`compiler/shader_fallback.rs`, `ShowCompiler::shader_fallback`) substitutes the smallest
+   set of shader nodes with their last good version (node type, params and incident edges as
+   they were when that version last built on the GPU), probes it on the device and installs
+   that; the node gets an error (`E0707` for an Image output above `max_texture_dimension_2d`,
+   else `E0701` "GPU pipeline rejected shader: …; the last good version keeps running until
+   the new one builds"), also listed by `graph.diagnostics`. The document keeps the new
+   source, so undo/redo and save stay coherent. Last good versions are per process (memory
+   only): a project opened with a rejected source, or an instance that never built, has no
+   last good version, so that node is black with the error ("… the node renders black until
+   the source is fixed") and the instance falls back to the CPU, as before. A source naga
+   rejects is still refused at `set_shader_source`.
+4. **GPU re-init worker** (§7.2, and §13 item 9), done 2026-12-08: after a device loss
+   `gpu_recovery.rs` re-creates the device on a non-RT thread (`lux-gpu-recover`) after 1 s,
+   5 s and 30 s (Condvar wait, stopped at once by shutdown or an operator retry); the first
+   device that initialises becomes the backend and the show is rebuilt for it (the Compiler
+   thread gets it with the next job, `CompileJob::gpu`). Two losses within 60 s of a
+   re-creation in a row stop automatic attempts (flap guard); `engine.gpu_retry` starts one
+   immediate attempt at any time. Suspects are recorded on the loss and honoured by the build
+   for the new device. Disarming is time based (2 s on a live GPU epoch).
 5. **`node_tap` on the GPU** (not in this plan): tapped registers written on the GPU are read
    back with one frame of latency instead of moving the instance to the CPU, and the preview
    instance of a graph that no track plays runs on the GPU, so shader nodes preview lit

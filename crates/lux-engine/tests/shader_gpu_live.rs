@@ -350,3 +350,158 @@ async fn shaders_play_preview_and_hot_reload_on_the_gpu() {
         "RT threads allocated"
     );
 }
+
+/// An Image shader (02 §10.4) painting its whole `width`×`height` texture `(r, g, b)`.
+fn image(width: u32, height: u32, r: f32, g: f32, b: f32) -> String {
+    format!(
+        "//! lux.node name=\"Picture\"
+//! lux.output out : texture size({width}, {height})
+fn image(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {{
+    return vec4<f32>({r:?}, {g:?}, {b:?}, 1.0);
+}}
+"
+    )
+}
+
+/// `live_project` with the played graph = the Image shader of `shaders/live.wgsl` →
+/// `lux.conv.project@1` → output.
+fn image_project(dir: &Path, source: &str) -> std::path::PathBuf {
+    let p = live_project(dir, source);
+    let project_node = "01JSV000000000000000ND0007";
+    let out = "01JSV000000000000000ND0009";
+    let graph = json!({
+        "schema": "luxgraph/graph@1.0.0",
+        "id": G_PLAYED,
+        "name": "Live image shader",
+        "nodes": {
+            N_PLAYED: { "id": N_PLAYED, "ty": shader_type_ref(source),
+                        "params": { "source": source, "file": "shaders/live.wgsl" },
+                        "pos": [0.0, 0.0] },
+            project_node: { "id": project_node, "ty": "lux.conv.project@1", "pos": [100.0, 0.0] },
+            out: { "id": out, "ty": "lux.struct.graph_output@1", "pos": [200.0, 0.0] }
+        },
+        "edges": {
+            "01JSV000000000000000ED0001": {
+                "id": "01JSV000000000000000ED0001",
+                "from": { "node": N_PLAYED, "port": { "Out": "out" } },
+                "to": { "node": project_node, "port": { "In": "in" } } },
+            "01JSV000000000000000ED0003": {
+                "id": "01JSV000000000000000ED0003",
+                "from": { "node": project_node, "port": { "Out": "out" } },
+                "to": { "node": out, "port": { "In": "in" } } }
+        },
+        "settings": { "seed": 1 }
+    });
+    std::fs::write(
+        p.join(format!("content/graphs/{G_PLAYED}.json")),
+        serde_json::to_string_pretty(&graph).unwrap(),
+    )
+    .unwrap();
+    p
+}
+
+/// 02 §10.4, "the previous pipeline stays live until the new one validates", served: a hot
+/// reload to a source naga accepts but the device rejects (an Image output wider than the
+/// adapter's `max_texture_dimension_2d`) keeps the last good program on the master, and
+/// `graph.diagnostics` reports the rejection (E0707) at the node until the file is reverted; a
+/// valid edit then replaces the program.
+#[tokio::test(flavor = "multi_thread")]
+async fn gpu_rejected_hot_reload_keeps_the_last_good_program_live() {
+    let Some(ctx) = gpu_or_skip("gpu_rejected_hot_reload_keeps_the_last_good_program_live") else {
+        return;
+    };
+    let too_wide = ctx.device.limits().max_texture_dimension_2d + 1;
+    let home = TempDir::new("shader-gpu-rejected");
+    let red = image(64, 32, 0.5, 0.0, 0.0);
+    let project = image_project(home.path(), &red);
+    let file = project.join("shaders/live.wgsl");
+    let mut opts = backend_options(&project, home.path());
+    opts.engine.gpu = GpuMode::Require;
+    opts.engine.play = true;
+    let served = Served::start(opts);
+    let mut c = Client::connect(served.addr, &served.token).await;
+    assert_eq!(
+        c.ok("sys.status", json!({})).await["backend"]["kind"],
+        "gpu"
+    );
+    assert!(errors_of(&mut c, G_PLAYED).await.is_empty());
+    c.ok(
+        "stream.open",
+        json!({"kind": "pixels", "rate_hz": 30, "params": {"format": "rgb8"}}),
+    )
+    .await;
+    c.pixels_until(|p| all_pixels(p, [true, false, false]))
+        .await;
+
+    // naga accepts the edit; the device rejects its pipeline. The document takes the new
+    // source, the master keeps the last good program, and the node reports the rejection.
+    let rejected = image(too_wide, 1, 0.0, 0.5, 0.0);
+    std::fs::write(&file, &rejected).unwrap();
+    let ty_path = format!("/graphs/{G_PLAYED}/nodes/{N_PLAYED}/ty");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let errors = loop {
+        let e = errors_of(&mut c, G_PLAYED).await;
+        if !e.is_empty() {
+            break e;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rejected build never reported"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let d = &errors[0]["diagnostic"];
+    assert_eq!(d["code"], "E0707", "{d}");
+    assert_eq!(
+        d["target"],
+        format!("/graphs/{G_PLAYED}/nodes/{N_PLAYED}"),
+        "{d}"
+    );
+    let message = d["message"].as_str().unwrap();
+    assert!(message.contains("GPU pipeline rejected shader"), "{d}");
+    assert!(message.contains("max_texture_dimension_2d"), "{d}");
+    assert!(
+        message.contains("the last good version keeps running"),
+        "{d}"
+    );
+    assert_eq!(
+        doc_value(&mut c, &ty_path).await,
+        json!(shader_type_ref(&rejected))
+    );
+    let status = c.ok("sys.status", json!({})).await;
+    assert_eq!(
+        status["backend"]["kind"], "gpu",
+        "no CPU fallback: {status}"
+    );
+    // Frames rendered after the report still carry the last good program (never black).
+    let reported = c.pixels().await.epoch;
+    for _ in 0..10 {
+        let p = c.pixels().await;
+        assert!(p.epoch >= reported);
+        assert!(all_pixels(&p, [true, false, false]), "{p:?}");
+    }
+
+    // Reverting the file clears the report; a valid edit replaces the program.
+    std::fs::write(&file, &red).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !errors_of(&mut c, G_PLAYED).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "report never cleared"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    std::fs::write(&file, image(32, 16, 0.0, 0.0, 0.5)).unwrap();
+    c.pixels_until(|p| all_pixels(p, [false, false, true]))
+        .await;
+    assert!(errors_of(&mut c, G_PLAYED).await.is_empty());
+
+    drop(c);
+    let report = served.stop();
+    assert_eq!(
+        report.render_rt_violations + report.output_rt_violations,
+        0,
+        "RT threads allocated"
+    );
+}

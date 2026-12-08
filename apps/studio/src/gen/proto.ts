@@ -483,6 +483,23 @@ export type GesturePreemptedMsg = {
 	by: number,
 };
 
+/**
+ *  `engine.gpu_retry` result (01 §8.4, E9): the operator retry of the GPU backend after a
+ *  device loss (also after the automatic re-creation attempts are exhausted).
+ */
+export type GpuRetryResult = {
+	/**
+	 *  `true` if a device creation was started in the background; the show returns to the
+	 *  GPU when it succeeds (`engine.status.backend`).
+	 */
+	started: boolean,
+	/**
+	 *  Why nothing was started (the GPU backend is active, or the GPU is disabled), or what
+	 *  was started.
+	 */
+	detail: string,
+};
+
 /**  A diagnostic with its quick-fixes. */
 export type GraphDiagnosticInfo = {
 	/**  The diagnostic. */

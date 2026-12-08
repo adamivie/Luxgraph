@@ -235,6 +235,8 @@ pub enum RequestBody {
     ShaderReflect(crate::proto::ShaderReflectParams),
     /// `shader.enable` (M1c-B1 §7.2): re-arm a shader suspected of losing the GPU.
     ShaderEnable(crate::proto::ShaderEnableParams),
+    /// `engine.gpu_retry` (01 §8.4, E9): operator retry of the GPU backend after a loss.
+    GpuRetry,
     /// `stage.pixel_geometry` / `GET /api/v1/stage/pixel-geometry` (07 R2): an LXPG blob.
     PixelGeometry(PixelGeometryParams),
     /// `asset.upload.end` / `POST /api/v1/assets`: import a fully received, hash-verified file
