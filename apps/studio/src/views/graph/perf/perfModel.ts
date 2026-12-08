@@ -173,7 +173,7 @@ function canonical(v: unknown): string {
       .map((k) => `${JSON.stringify(k)}:${canonical(r[k])}`)
       .join(',')}}`;
   }
-  return JSON.stringify(v) ?? 'null';
+  return v === undefined ? 'null' : JSON.stringify(v);
 }
 
 /** The engine serializes owners with its own key order (`clip` before `track`). */

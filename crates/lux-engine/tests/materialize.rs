@@ -180,3 +180,44 @@ fn materialize_keeps_converter_state() {
     );
     assert_eq!(program_nodes(p.doc(), g), hidden);
 }
+
+/// The seeded graph's output wire (the blend's colour field into the `Frame` output) shows a
+/// Rasterize glyph, but the output rasterizes in place: the compiler inserts no node, so there
+/// is nothing to materialize and the command is refused without touching the document.
+#[test]
+fn a_node_less_rasterize_is_not_materialized() {
+    let g: GraphId = G1.parse().unwrap();
+    let doc = example();
+    let hidden = program_nodes(&doc, g);
+    assert!(
+        hidden
+            .iter()
+            .all(|(id, _)| doc.graphs[&g].nodes.contains_key(id)),
+        "no hidden node: {hidden:?}"
+    );
+    let catalog = RegistryCatalog(Arc::new(NodeRegistry::builtin()));
+    let mut p = CommandProcessor::new(
+        doc.clone(),
+        ProcessorConfig::default(),
+        IdGen::deterministic(1, 1_700_000_000_000),
+    );
+    let err = p
+        .apply(
+            envelope(
+                1,
+                vec![command(json!({"kind": "graph", "args": {
+                    "op": "materialize_converter", "graph": g, "edge": "01JFG000000000000000ED0003"
+                }}))],
+            ),
+            &Origin::system(),
+            &catalog,
+            false,
+            Instant::now(),
+        )
+        .expect_err("nothing to materialize");
+    assert!(
+        format!("{err:?}").contains("needs no converter node"),
+        "{err:?}"
+    );
+    assert_eq!(p.doc().graphs[&g].nodes.len(), doc.graphs[&g].nodes.len());
+}

@@ -42,12 +42,15 @@ const CHAIN: Rec = {
   edges: { ce1: edge('ce1', 'c1', 'c2'), ce2: edge('ce2', 'c2', 'c3') },
 };
 
-/** Grey (a colour field) → Blur (a frame input): an automatic Rasterize on the wire. */
+/**
+ * Gradient (a colour field) → Project (a texture input): an automatic Field-to-texture node on
+ * the wire (a Rasterize alone would be applied by the input itself: nothing to materialize).
+ */
 const CONVERT: Rec = {
   id: 'gv',
   name: 'Convert',
   kind: 'Content',
-  nodes: { v1: node('v1', 'lux.conv.gray@1', 0, 0), v2: node('v2', 'lux.fx.blur@1', 420, 0) },
+  nodes: { v1: node('v1', 'lux.gen.gradient@1', 0, 0), v2: node('v2', 'lux.conv.project@1', 420, 0) },
   edges: { ve1: edge('ve1', 'v1', 'v2') },
 };
 
@@ -116,7 +119,7 @@ test('Materialize on a converter glyph sends one materialize_converter and is on
   await expect(glyph).toBeVisible();
   await glyph.click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Materialize converter' }).click();
-  await expect(card(page, 'Rasterize')).toBeVisible();
+  await expect(card(page, 'Field to texture')).toBeVisible();
   const sent = engine.m1a.engine
     .allReceived('cmd.apply')
     .flatMap((m) => ((m.params as Rec)['commands'] as Rec[] | undefined) ?? []);
@@ -124,5 +127,5 @@ test('Materialize on a converter glyph sends one materialize_converter and is on
   expect(sent.some((c) => (c['args'] as Rec)['op'] === 'add_node')).toBe(false);
   expect(engine.m1a.undoLabels()).toEqual(['Materialize converter']);
   await page.keyboard.press('Control+z');
-  await expect(card(page, 'Rasterize')).toHaveCount(0);
+  await expect(card(page, 'Field to texture')).toHaveCount(0);
 });

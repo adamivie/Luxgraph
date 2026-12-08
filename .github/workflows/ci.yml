@@ -227,7 +227,10 @@ jobs:
       # (graph.spec.ts: 07 §27.6 tests 2 and 8; graph-editor.spec.ts: the M1c B2 flows) and the
       # WGSL shader editor (shader-editor.spec.ts: templates, reflect, auto-apply;
       # shader-live.spec.ts: UTF-16 diagnostics, params, pixels on the stream / Stage viewport /
-      # wire, the GPU-rejected last good program, undo/redo, save/reopen; GPU via lavapipe).
+      # wire, the GPU-rejected last good program, undo/redo, save/reopen; GPU via lavapipe) and
+      # the M1c-C1 flows (c1-graph.spec.ts: subgraph edits, materialize, node presets, the perf
+      # overlay on CPU and GPU, two Studios' thumbnails, a removed track's tap, fader heights;
+      # patching.spec.ts: controller add/adopt).
       - name: Real-engine e2e (Playwright project `real`)
         run: pnpm -C apps/studio e2e:real
       - name: Upload Playwright report

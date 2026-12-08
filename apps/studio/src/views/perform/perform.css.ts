@@ -72,7 +72,9 @@ export const mixerScroll = style({
   gap: '10px',
   flex: '1 1 auto',
   minWidth: 0,
-  overflowX: 'auto',
+  // Always a scrollbar (also without overflow), so the master dock below can reserve the same
+  // height and every fader lines up (C1 polish).
+  overflowX: 'scroll',
   overflowY: 'hidden',
   paddingBottom: '10px',
   scrollbarWidth: 'thin',
@@ -82,6 +84,23 @@ export const mixerScroll = style({
     '&[data-fade="end"]': { maskImage: vars.texture.maskFadeEnd, WebkitMaskImage: vars.texture.maskFadeEnd },
     '&[data-fade="both"]': { maskImage: vars.texture.maskFadeBoth, WebkitMaskImage: vars.texture.maskFadeBoth },
   },
+});
+
+/**
+ * The master strip's column: the same bottom padding and the same (invisible) thin scrollbar
+ * as the strip scroller, so the master is exactly as tall as the strips and its fader lines up
+ * with theirs whatever the platform's scrollbar thickness. The side padding keeps its glow.
+ */
+export const masterDock = style({
+  display: 'flex',
+  alignItems: 'stretch',
+  flex: '0 0 auto',
+  overflowX: 'scroll',
+  overflowY: 'hidden',
+  padding: '0 4px 10px',
+  margin: '0 -4px',
+  scrollbarWidth: 'thin',
+  scrollbarColor: 'transparent transparent',
 });
 
 /** "N more →": floats over a faded edge, vertically centred on the strips. */

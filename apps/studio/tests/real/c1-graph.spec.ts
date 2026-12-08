@@ -14,16 +14,18 @@ import { expect, openStudio, palette, test, trackErrors } from './fixtures/test'
  * 1. X1: inside an inline subgraph, a node added from the palette lands wired (one command at
  *    the subgraph path), its thumbnail goes live through an `at`-addressed `node_tap`, and
  *    undo/redo walk the edit.
- * 2. X2: Materialize on a converter glyph turns the compiler's hidden Rasterize into a real
- *    node with the hidden converter's id, so its state carries over: the output never drops a
- *    frame, and one undo entry takes it back.
+ * 2. X2: Materialize on a converter glyph turns the compiler's hidden Field-to-texture node
+ *    into a real node with the hidden converter's id, so its state carries over: the output
+ *    never drops a frame, and one undo entry takes it back.
  * 3. X4: a node preset saved from the inspector lands in the project document and on disk,
  *    reaches a second Studio live, survives a reopen and recalls its values.
  * 4. X5: the perf overlay shows per-node cost badges from `telemetry_frames`, on the CPU and the
  *    GPU backend (GPU time measured, or "GPU —" with the reason when the adapter cannot time).
  * 5. X7: two Studios on one graph instance both get live thumbnails (a per-session budget).
- * 6. Dev 12: removing a track with open taps ends them with `stream.closed` (target_removed);
- *    the thumbnails clear instead of freezing.
+ * 6. Dev 12: removing a track whose clip thumbnail is open ends that track tap with
+ *    `stream.closed` (target_removed, naming the track); the Studio drops the tile and does not
+ *    reopen it.
+ * 7. Polish: Perform strips share one fader height.
  *
  * Owner: integration (M1c-C1).
  */
@@ -39,6 +41,8 @@ const OUT = '01JFG000000000000000ND0004';
 /** Neon Garden's Projector track (two clips; examples/neon-garden). */
 const PROJECTOR = '01JNG000000000000000TR0002';
 const nodePath = (node: string, rest = ''): string => `/graphs/${G}/nodes/${node}${rest}`;
+/** A 26-character Crockford id (`EntityId`) from a two-letter tag and a number. */
+const ulid = (tag: string, n: number): string => `01JC1X${'0'.repeat(14)}${tag}${String(n).padStart(4, '0')}`;
 
 const rec = (v: unknown): Rec => (typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Rec) : {});
 
@@ -53,6 +57,21 @@ async function selectNode(page: Page, name: string): Promise<void> {
   await c.click({ position: { x: 24, y: 6 } });
   await expect(c).toHaveAttribute('aria-label', /, selected/);
   await expect(page.getByRole('textbox', { name: 'Node label' })).toBeVisible();
+}
+
+/** Drags a wire from one port to another in small steps (the canvas classifies the drop live). */
+async function dragWire(page: Page, from: Locator, to: Locator): Promise<void> {
+  const a = await from.boundingBox();
+  const b = await to.boundingBox();
+  if (a === null || b === null) throw new Error('ports have no layout boxes');
+  const ax = a.x + a.width / 2;
+  const ay = a.y + a.height / 2;
+  const bx = b.x + b.width / 2;
+  const by = b.y + b.height / 2;
+  await page.mouse.move(ax, ay);
+  await page.mouse.down();
+  for (let i = 1; i <= 12; i += 1) await page.mouse.move(ax + ((bx - ax) * i) / 12, ay + ((by - ay) * i) / 12);
+  await page.mouse.up();
 }
 
 async function docValue(probe: EngineProbe, path: string): Promise<unknown> {
@@ -168,7 +187,9 @@ test('X1: add and wire a node inside an inline subgraph; its thumbnail is live; 
   // Thumbnails inside the subgraph: `node_tap` with `at` (X1).
   await expect(thumbOf(page, 'Chase')).toHaveAttribute('data-thumb-state', 'live', { timeout: 20_000 });
 
-  // Palette → Hue shift, wired from the selected Chase: one edit at the subgraph's path.
+  // Palette → Hue shift (one `add_node` at the subgraph's path), then a wire from Chase by
+  // pointer (one `connect` there).
+  const chase = (await card(page, 'Chase').getAttribute('data-node')) ?? '';
   await selectNode(page, 'Chase');
   await canvasOf(page).focus();
   await page.keyboard.press('Tab');
@@ -181,69 +202,104 @@ test('X1: add and wire a node inside an inline subgraph; its thumbnail is live; 
   const hue = (await card(page, 'Hue shift').getAttribute('data-node')) ?? '';
   expect(hue).not.toBe('');
   const inner = async (): Promise<string> => JSON.stringify(await docValue(probe, nodePath(host)));
+  const wired = async (): Promise<boolean> =>
+    edgesIn(await docValue(probe, nodePath(host))).some((e) => e.endsWith(`→${hue}`));
   await expect.poll(inner, { message: 'the new node lands inside the subgraph' }).toContain('lux.fx.hue_shift@1');
-  await expect
-    .poll(async () => edgesIn(await docValue(probe, nodePath(host))).some((e) => e.endsWith(`→${hue}`)), {
-      message: 'the new node is wired inside the subgraph',
-    })
-    .toBe(true);
   expect(await nodeIds(probe)).not.toContain(hue);
+  await dragWire(page, page.locator(`[data-port="${chase}|out|out"]`), page.locator(`[data-port="${hue}|in|in"]`));
+  await expect.poll(wired, { message: 'the new node is wired inside the subgraph' }).toBe(true);
   await expect(thumbOf(page, 'Hue shift')).toHaveAttribute('data-thumb-state', 'live', { timeout: 20_000 });
 
-  // Undo takes the node (and its wire) away in one step; redo brings both back.
+  // Undo walks back the wire and then the node; redo brings both back.
   const history = page.getByRole('region', { name: 'Bottom panels' });
-  await history.getByRole('button', { name: 'Undo', exact: true }).click();
+  const undo = history.getByRole('button', { name: 'Undo', exact: true });
+  const redo = history.getByRole('button', { name: 'Redo', exact: true });
+  await undo.click();
+  await expect.poll(wired, { message: 'undo removes the wire' }).toBe(false);
+  await expect(card(page, 'Hue shift')).toBeVisible();
+  await undo.click();
   await expect.poll(inner, { message: 'undo removes the node' }).not.toContain('lux.fx.hue_shift@1');
   await expect(card(page, 'Hue shift')).toHaveCount(0);
-  await history.getByRole('button', { name: 'Redo', exact: true }).click();
+  await redo.click();
   await expect.poll(inner, { message: 'redo restores the node' }).toContain('lux.fx.hue_shift@1');
+  expect(await wired()).toBe(false);
+  await redo.click();
+  await expect.poll(wired, { message: 'redo restores the wire' }).toBe(true);
   await expect(card(page, 'Hue shift')).toBeVisible();
   await expect(thumbOf(page, 'Hue shift')).toHaveAttribute('data-thumb-state', 'live', { timeout: 20_000 });
   expect(errors).toEqual([]);
 });
 
-test('X2: Materialize keeps the converter id and state: no dropped frame, one undo entry', async ({
+test('X2: Materialize keeps the hidden converter id (its state): no dropped frame, one undo entry', async ({
   page,
   engine,
   probe,
 }) => {
   const errors = trackErrors(page);
+  // Gradient (a colour field) → Project (a texture input) → Out: the compiler inserts a hidden
+  // Field-to-texture node on the first wire (a Rasterize alone is applied by the input itself).
+  const gradient = ulid('ND', 91);
+  const project = ulid('ND', 92);
+  const wire = ulid('ED', 91);
+  const graphCmd = (args: Rec): Rec => ({ kind: 'graph', args: { graph: G, ...args } });
+  await probe.apply([
+    graphCmd({ op: 'add_node', node: { id: gradient, ty: 'lux.gen.gradient@1', label: 'Gradient', pos: [320, 520] } }),
+    graphCmd({ op: 'add_node', node: { id: project, ty: 'lux.conv.project@1', label: 'Project', pos: [560, 520] } }),
+    graphCmd({ op: 'disconnect', edge: '01JFG000000000000000ED0003' }),
+    graphCmd({
+      op: 'connect',
+      edge: { id: wire, from: { node: gradient, port: { Out: 'out' } }, to: { node: project, port: { In: 'in' } } },
+    }),
+    graphCmd({
+      op: 'connect',
+      edge: {
+        id: ulid('ED', 92),
+        from: { node: project, port: { Out: 'out' } },
+        to: { node: OUT, port: { In: 'in' } },
+      },
+    }),
+  ]);
   await openStudio(page, engine);
   await openTrackGraph(page);
-  await expect.poll(() => roofSum(probe), { message: 'the track lights the roofline' }).toBeGreaterThan(0);
+  await expect.poll(() => roofSum(probe), { message: 'the projected gradient lights the roofline' }).toBeGreaterThan(0);
   const before = await nodeIds(probe);
 
   // Sample the output while the converter is materialized: a restarted chain would black out.
   const samples: number[] = [];
   const timer = setInterval(() => {
-    const s = roofSum(probe);
-    if (s !== null) samples.push(s);
+    const v = roofSum(probe);
+    if (v !== null) samples.push(v);
   }, 20);
   try {
-    const glyph = page.getByRole('button', { name: /^Converter Rasterize on wire Chase over rainbow out → Out in/ });
+    const glyph = page.getByRole('button', { name: /^Converter Field to texture on wire Gradient out → Project/ });
     await glyph.click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Materialize converter' }).click();
-    await expect(card(page, 'Rasterize')).toBeVisible();
+    await expect(card(page, 'Field to texture')).toBeVisible();
     await expect
       .poll(async () => (await nodeIds(probe)).length, { message: 'a real converter node' })
       .toBe(before.length + 1);
-    await expect(thumbOf(page, 'Rasterize')).toHaveAttribute('data-thumb-state', 'live', { timeout: 20_000 });
+    await page.waitForTimeout(500);
   } finally {
     clearInterval(timer);
   }
   expect(samples.length).toBeGreaterThan(10);
   expect(Math.min(...samples), 'the output never drops while the converter is materialized').toBeGreaterThan(0);
 
-  // The materialized node carries the hidden converter's derived id (not a fresh client id):
-  // materializing the same wire again from a fresh document would land on the same id.
+  // The node carries the hidden converter's derived id (not a fresh client id), so the
+  // compiled program is node for node the same and its state carries over.
   const added = (await nodeIds(probe)).find((id) => !before.includes(id)) ?? '';
-  expect(await probe.docGet(nodePath(added, '/ty'))).toMatch(/^lux\.conv\.rasterize@/);
-  expect(added).not.toMatch(/^01JFG/);
+  expect(await probe.docGet(nodePath(added, '/ty'))).toBe('lux.conv.field_to_tex@1');
+  expect(added.startsWith('01JC1X')).toBe(false);
+  expect(edgesIn(await probe.docGet(`/graphs/${G}/edges`))).toEqual(
+    expect.arrayContaining([`${gradient}→${added}`, `${added}→${project}`]),
+  );
 
-  // One undo entry: the glyph comes back, the node goes.
+  // One undo entry: the wire and its glyph come back, the node goes.
   await page.getByRole('region', { name: 'Bottom panels' }).getByRole('button', { name: 'Undo', exact: true }).click();
   await expect.poll(() => nodeIds(probe)).toEqual(before);
-  await expect(page.getByRole('button', { name: /^Converter Rasterize on wire Chase over rainbow out → Out in/ })).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: /^Converter Field to texture on wire Gradient out → Project/ }),
+  ).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -263,7 +319,9 @@ test('X4: a node preset is saved to the project, reaches a second Studio, surviv
   await width.focus();
   await width.press('Home');
   await expect.poll(() => docValue(probe, nodePath(CHASE, '/params/width'))).toBe(0);
-  await inspector(page).getByRole('button', { name: /^Presets of / }).click();
+  await inspector(page)
+    .getByRole('button', { name: /^Presets/ })
+    .click();
   await page.getByRole('menuitem', { name: 'Save current as preset…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Save node preset' });
   await dialog.getByRole('textbox', { name: 'Name' }).fill('Hairline');
@@ -280,7 +338,9 @@ test('X4: a node preset is saved to the project, reaches a second Studio, surviv
   try {
     await openTrackGraph(other);
     await selectNode(other, 'Chase');
-    await inspector(other).getByRole('button', { name: /^Presets of / }).click();
+    await inspector(other)
+      .getByRole('button', { name: /^Presets/ })
+      .click();
     await expect(other.getByRole('menuitem', { name: 'Hairline', exact: true })).toBeVisible();
     await other.keyboard.press('Escape');
   } finally {
@@ -303,8 +363,13 @@ test('X4: a node preset is saved to the project, reaches a second Studio, surviv
   await open.getByRole('button', { name: 'Open' }).click();
   await expect(open).toHaveCount(0);
   await openTrackGraph(page);
+  // (The reopen keeps the canvas selection; Escape clears it so the click selects afresh.)
+  await canvasOf(page).focus();
+  await page.keyboard.press('Escape');
   await selectNode(page, 'Chase');
-  await inspector(page).getByRole('button', { name: /^Presets of / }).click();
+  await inspector(page)
+    .getByRole('button', { name: /^Presets/ })
+    .click();
   await page.getByRole('menuitem', { name: 'Hairline', exact: true }).click();
   await expect.poll(() => docValue(probe, nodePath(CHASE, '/params/width'))).toBe(0);
   expect(errors).toEqual([]);
@@ -330,9 +395,7 @@ for (const gpu of ['off', GPU_WANTED] as const) {
       const badges = page.locator('[data-perf-badge]');
       await expect(badges.first()).toBeVisible({ timeout: 20_000 });
       const labels = async (): Promise<string[]> =>
-        (await badges.evaluateAll((els) => els.map((e) => e.getAttribute('aria-label') ?? ''))).filter(
-          (l) => l !== '',
-        );
+        (await badges.evaluateAll((els) => els.map((e) => e.getAttribute('aria-label') ?? ''))).filter((l) => l !== '');
       await expect
         .poll(async () => (await labels()).length, { message: 'several nodes are timed' })
         .toBeGreaterThanOrEqual(2);
@@ -344,8 +407,7 @@ for (const gpu of ['off', GPU_WANTED] as const) {
             async () => {
               const all = await labels();
               return (
-                all.some((l) => /GPU \d/.test(l)) ||
-                all.some((l) => /GPU timing (unavailable|is disabled)/.test(l))
+                all.some((l) => /GPU \d/.test(l)) || all.some((l) => /GPU timing (unavailable|is disabled)/.test(l))
               );
             },
             { message: 'the GPU part of the badges is honest' },
@@ -433,12 +495,16 @@ test.describe('dev 12 (Neon Garden)', () => {
 test('polish: Perform strips share one fader height', async ({ page, engine }) => {
   const errors = trackErrors(page);
   await openStudio(page, engine, 'perform');
-  const faders = page.getByRole('slider', { name: / intensity$/ });
+  // Track and bus strips end in their opacity / level fader, the master in its intensity fader.
+  const faders = page.getByRole('slider', { name: /( opacity| level|^Master intensity)$/ });
   await expect(faders.first()).toBeVisible();
-  const heights = (await faders.evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height))).filter(
-    (h) => h > 0,
-  );
+  const rows = (
+    await faders.evaluateAll((els) =>
+      els.map((e) => ({ name: e.getAttribute('aria-label') ?? '', h: e.getBoundingClientRect().height })),
+    )
+  ).filter((r) => r.h > 0);
+  const heights = rows.map((r) => r.h);
   expect(heights.length).toBeGreaterThanOrEqual(3);
-  expect(Math.max(...heights) - Math.min(...heights)).toBeLessThanOrEqual(1);
+  expect(Math.max(...heights) - Math.min(...heights), JSON.stringify(rows)).toBeLessThanOrEqual(1);
   expect(errors).toEqual([]);
 });

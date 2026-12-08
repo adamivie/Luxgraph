@@ -74,6 +74,27 @@ export function materializeEdits(
   return edits;
 }
 
+/**
+ * Converters the consuming input applies itself: the compiler inserts no node for them, so
+ * the engine has nothing to materialize (`lux_graph::autoconv::needs_node`: a frame input
+ * rasterizes a colour field in place).
+ */
+const NODELESS: ReadonlySet<AutoConverterName> = new Set<AutoConverterName>(['Rasterize']);
+
+/** Why the engine cannot materialize a node-less conversion (the wire inspector says it). */
+export const NOTHING_TO_MATERIALIZE =
+  'The input rasterizes the field itself: this wire has no converter node to materialize.';
+
+/**
+ * Why `chain` cannot be materialized (null: it can). `native`: the engine path, which only
+ * materializes the converter nodes the compiler actually inserts.
+ */
+export function materializeBlocked(native: boolean, chain: readonly AutoConverterName[]): string | null {
+  if (chain.length === 0) return 'This wire needs no converter node.';
+  if (native && chain.every((c) => NODELESS.has(c))) return NOTHING_TO_MATERIALIZE;
+  return null;
+}
+
 /** How a materialize is sent: the engine command, or the B2 local edits. */
 export type MaterializePlan =
   | { readonly kind: 'native'; readonly op: GraphOp }
@@ -90,9 +111,10 @@ export function materializePlan(args: {
   readonly chain: readonly AutoConverterName[];
   readonly mint?: () => EntityId;
 }): MaterializePlan {
+  const blocked = materializeBlocked(args.native, args.chain);
+  if (blocked !== null) return { kind: 'unavailable', reason: blocked };
   if (args.native)
     return { kind: 'native', op: { op: 'materialize_converter', graph: args.target.root, edge: args.edge.id } };
-  if (args.chain.length === 0) return { kind: 'unavailable', reason: 'This wire needs no converter node.' };
   const edits = materializeEdits(args.graph, args.catalogue, args.edge, args.chain, args.mint);
   return edits === null
     ? { kind: 'unavailable', reason: 'A converter node type is unknown to this Studio.' }

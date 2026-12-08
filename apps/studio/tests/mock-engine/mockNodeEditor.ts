@@ -67,6 +67,10 @@ export function materializeConverter(g: Rec, base: string, edgeId: string): DocS
   if (fromType === null || toSpec === null) throw new Error(`edge ${edgeId}: unresolved port types`);
   const drop = classifyDrop(fromType, toSpec);
   if (drop.kind !== 'auto') throw new Error(`edge ${edgeId} has no automatic conversion to materialize`);
+  // Like the engine's compiler pass (`lux_graph::autoconv::needs_node`): a frame input
+  // rasterizes a colour field itself, so Rasterize gets no node.
+  const chain = drop.chain.filter((c) => c !== 'Rasterize');
+  if (chain.length === 0) throw new Error(`edge ${edgeId}: the edge needs no converter node`);
   const posOf = (id: string): [number, number] => {
     const n = nodes[id];
     const p = isRec(n) && Array.isArray(n['pos']) ? n['pos'] : [0, 0];
@@ -76,14 +80,14 @@ export function materializeConverter(g: Rec, base: string, edgeId: string): DocS
   const b = posOf(toNode);
   const sets: DocSet[] = [{ path: `${base}/edges/${esc(edgeId)}`, value: undefined }];
   let prev: { node: string; port: string } = { node: fromNode, port: fromPort };
-  drop.chain.forEach((name, i) => {
+  chain.forEach((name, i) => {
     const ty = AUTO_CONVERTERS[name].nodeType;
     const d = DESCRIPTORS.get(ty);
     const input = d?.inputs[0]?.key;
     const output = d?.outputs[0]?.key;
     if (input === undefined || output === undefined) throw new Error(`unknown converter type ${ty}`);
     const id = `${edgeId}.conv${String(i)}`;
-    const t = (i + 1) / (drop.chain.length + 1);
+    const t = (i + 1) / (chain.length + 1);
     sets.push({
       path: `${base}/nodes/${esc(id)}`,
       value: {
@@ -103,7 +107,7 @@ export function materializeConverter(g: Rec, base: string, edgeId: string): DocS
     });
     prev = { node: id, port: output };
   });
-  const last = `${edgeId}.e${String(drop.chain.length)}`;
+  const last = `${edgeId}.e${String(chain.length)}`;
   sets.push({
     path: `${base}/edges/${esc(last)}`,
     value: { id: last, from: { node: prev.node, port: { Out: prev.port } }, to: json(edge['to']) },

@@ -49,7 +49,7 @@ describe('mock node editor', () => {
       ...graphs,
       g3: {
         id: 'g3',
-        nodes: { f: node('f', 'lux.conv.gray@1', 0), h: node('h', 'lux.fx.blur@1', 400) },
+        nodes: { f: node('f', 'lux.gen.gradient@1', 0), h: node('h', 'lux.conv.project@1', 400) },
         edges: { w: { id: 'w', from: { node: 'f', port: { Out: 'out' } }, to: { node: 'h', port: { In: 'in' } } } },
       },
     });
@@ -64,7 +64,19 @@ describe('mock node editor', () => {
       '/graphs/g3/edges/w.e1',
     ]);
     expect(sets?.[0]?.value).toBeUndefined();
-    expect(sets?.[1]?.value).toMatchObject({ ty: 'lux.conv.rasterize@1', pos: [200, 0] });
+    expect(sets?.[1]?.value).toMatchObject({ ty: 'lux.conv.field_to_tex@1', pos: [200, 0] });
+    // A Rasterize alone gets no node (the frame input rasterizes itself), like the engine.
+    const free = docWith({
+      ...graphs,
+      g4: {
+        id: 'g4',
+        nodes: { f: node('f', 'lux.conv.gray@1', 0), h: node('h', 'lux.fx.blur@1', 400) },
+        edges: { w: { id: 'w', from: { node: 'f', port: { Out: 'out' } }, to: { node: 'h', port: { In: 'in' } } } },
+      },
+    });
+    expect(() =>
+      expandGraphCommand(free, { kind: 'graph', args: { op: 'materialize_converter', graph: 'g4', edge: 'w' } }),
+    ).toThrow(/needs no converter node/);
     // An exact wire has nothing to materialize.
     expect(() =>
       expandGraphCommand(doc, { kind: 'graph', args: { op: 'materialize_converter', graph: 'g2', edge: 'e2' } }),

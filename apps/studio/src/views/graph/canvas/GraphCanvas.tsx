@@ -60,9 +60,10 @@ import { ghostsOf } from '@/state';
 import { emitGraphEvent, enterHost, duplicateEdits, onGraphEvent } from '../commands/graphActions';
 import { applyGraphEdits, type GraphGhostValue, parseGraphGhost } from '../commands/graphEdits';
 import { graphStoreFor, type NodeDiagnostics } from '../graphContext';
+import { GRAPH_FEATURES, useGraphFeature } from '../graphFeatures';
 import { type Interaction, type PortEnd, type Viewport } from '../graphEditorStore';
 import { EdgeInspector } from '../inspector/EdgeInspector';
-import { MATERIALIZE_LABEL, sendMaterialize } from '../inspector/materialize';
+import { MATERIALIZE_LABEL, materializeBlocked, sendMaterialize } from '../inspector/materialize';
 import { GhostNode } from '../panels/GhostNode';
 import { NODE_TYPE_MIME, usePaletteGhost } from '../panels/NodePalette';
 import { useNodeTaps } from '../thumbnails/useNodeTaps';
@@ -493,6 +494,7 @@ export function GraphCanvas({
   }, [lod, wires, scene, catalogue]);
 
   // Converter glyph context menu (M1c-C1 X2): open the wire, or materialize its chain directly.
+  const nativeMaterialize = useGraphFeature(GRAPH_FEATURES.materialize);
   const glyphMenu = useCallback(
     (edgeId: EntityId): readonly MenuItem[] => {
       const edge = read.graph.edges.get(edgeId);
@@ -506,7 +508,8 @@ export function GraphCanvas({
         },
         {
           label: MATERIALIZE_LABEL,
-          disabled: readOnlyReason !== null || edge === undefined,
+          disabled:
+            readOnlyReason !== null || edge === undefined || materializeBlocked(nativeMaterialize, chain) !== null,
           onSelect: () => {
             if (edge === undefined) return;
             void sendMaterialize(services, target, read.graph, catalogue, edge, chain);
@@ -514,7 +517,7 @@ export function GraphCanvas({
         },
       ];
     },
-    [read.graph, glyphs, readOnlyReason, services, target, catalogue],
+    [read.graph, glyphs, readOnlyReason, services, target, catalogue, nativeMaterialize],
   );
 
   const previewGlyph = useMemo(() => {

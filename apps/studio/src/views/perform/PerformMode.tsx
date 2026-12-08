@@ -98,7 +98,9 @@ function Mixer() {
           </span>
         )}
       </div>
-      <MasterStrip />
+      <div className={css.masterDock}>
+        <MasterStrip />
+      </div>
     </div>
   );
 }

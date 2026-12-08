@@ -24,7 +24,7 @@ import {
   NODE_TAP_SLOTS,
   tapSlotsFull,
 } from '../../../../tests/mock-engine/mockGraphApi';
-import { materializeEdits, materializePlan } from '../inspector/materialize';
+import { materializeEdits, materializePlan, NOTHING_TO_MATERIALIZE } from '../inspector/materialize';
 import { entityNames, fixCommands, nameEntities, worstSeverity } from './diagnosticLook';
 import { graphOpAt, withMapEntry } from './editAccess';
 import { exposedKeyError, suggestKey } from './ExposeParamDialog';
@@ -135,7 +135,15 @@ describe('creation and materialize edits', () => {
     const edge = g.edges.get('e1');
     if (edge === undefined) throw new Error('no e1');
     const base = { graph: g, catalogue: builtinCatalogue(), edge, chain: ['Rasterize'] as const, mint };
+    // The engine materializes only the nodes its compiler inserts: a frame input rasterizes
+    // a colour field itself, so a Rasterize-only wire has nothing to materialize.
     expect(materializePlan({ ...base, native: true, target: { root: 'g2', chain: [] } })).toEqual({
+      kind: 'unavailable',
+      reason: NOTHING_TO_MATERIALIZE,
+    });
+    expect(
+      materializePlan({ ...base, chain: ['FieldToTex'], native: true, target: { root: 'g2', chain: [] } }),
+    ).toEqual({
       kind: 'native',
       op: { op: 'materialize_converter', graph: 'g2', edge: 'e1' },
     });

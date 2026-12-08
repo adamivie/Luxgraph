@@ -34,8 +34,9 @@ import {
 import { useServices } from '@/shell';
 
 import { useCatalogue, useGraphEditor, useGraphRead, useResolvedTypes } from '../graphContext';
+import { GRAPH_FEATURES, useGraphFeature } from '../graphFeatures';
 import { sendEdits, useEditBlock } from '../panels/editAccess';
-import { sendMaterialize } from './materialize';
+import { materializeBlocked, sendMaterialize } from './materialize';
 import * as css from '../panels/graphPanels.css';
 
 export interface EdgeInspectorProps {
@@ -101,6 +102,7 @@ export function EdgeInspector({ target, edge, onClose }: EdgeInspectorProps): Re
   const types = useResolvedTypes(target.root);
   const readOnly = useGraphEditor((s) => s.readOnlyReason);
   const blocked = useEditBlock(readOnly);
+  const nativeMaterialize = useGraphFeature(GRAPH_FEATURES.materialize);
   if (graph === null) return <p className={css.summary}>The graph is no longer open.</p>;
   const t = target.chain.length === 0 ? types : null;
   const from = endType(graph, catalogue, t, edge.from.node, edge.from.port);
@@ -112,6 +114,7 @@ export function EdgeInspector({ target, edge, onClose }: EdgeInspectorProps): Re
     return n === undefined ? id : (n.label ?? catalogue.get(n.ty)?.label ?? n.ty);
   };
   const chain = drop?.kind === 'auto' ? drop.chain : [];
+  const noMaterialize = chain.length > 0 ? materializeBlocked(nativeMaterialize, chain) : null;
 
   return (
     <div className={css.edgePanel} role="dialog" aria-label="Wire">
@@ -149,11 +152,13 @@ export function EdgeInspector({ target, edge, onClose }: EdgeInspectorProps): Re
         </p>
       )}
       {blocked !== null && <p className={css.summary}>{blocked}</p>}
+      {noMaterialize !== null && <p className={css.summary}>{noMaterialize}</p>}
       <div className={css.actions}>
         {chain.length > 0 && (
           <Button
             size="compact"
-            disabled={blocked !== null}
+            disabled={blocked !== null || noMaterialize !== null}
+            {...(noMaterialize === null ? {} : { title: noMaterialize })}
             onClick={() => {
               void sendMaterialize(services, target, graph, catalogue, edge, chain).then((ok) => {
                 if (ok) onClose();
