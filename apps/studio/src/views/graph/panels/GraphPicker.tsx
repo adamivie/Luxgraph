@@ -14,10 +14,14 @@
 import { type KeyboardEvent, type ReactElement, useId, useMemo, useRef, useState } from 'react';
 import { useStore } from 'zustand';
 
+import { Button } from '@/design';
+import { graphSummaries, newUlid } from '@/model';
 import { Dialog, useServices } from '@/shell';
 
+import { sendCommands, useEditBlock } from './editAccess';
 import { type GraphPlace, graphPlaces, openGraphIn, PLACE_GROUP_LABELS } from './graphNavigation';
 import * as css from './graphPanels.css';
+import { newGraphCommand, nextGraphName } from './playOnTrack';
 
 export interface GraphPickerProps {
   readonly onClose: () => void;
@@ -46,6 +50,20 @@ export function GraphPicker({ onClose }: GraphPickerProps): ReactElement {
   const shown = filterPlaces(places, query);
   const current = Math.min(active, Math.max(0, shown.length - 1));
   const optionId = (i: number): string => `${listId}-o${String(i)}`;
+  const block = useEditBlock();
+  const [creating, setCreating] = useState(false);
+
+  /** A new Content graph with its output node, opened in the editor (one undo entry). */
+  const create = async (): Promise<void> => {
+    const id = newUlid();
+    const name = nextGraphName(graphSummaries(view));
+    setCreating(true);
+    const ok = await sendCommands(services, [newGraphCommand(id, name, newUlid())], `New graph ${name}`);
+    setCreating(false);
+    if (!ok) return;
+    openGraphIn(services, { graph: id, instance: { kind: 'auto' } });
+    onClose();
+  };
 
   const choose = (p: GraphPlace | undefined): void => {
     if (p === undefined) return;
@@ -71,6 +89,15 @@ export function GraphPicker({ onClose }: GraphPickerProps): ReactElement {
       onSubmit={() => {
         choose(shown[current]);
       }}
+      footer={
+        <div className={css.pickerFooter}>
+          <Button disabled={block !== null || creating} title={block ?? undefined} onClick={() => void create()}>
+            New graph
+          </Button>
+          <span className={css.spacer} />
+          <Button onClick={onClose}>Close</Button>
+        </div>
+      }
     >
       <div className={css.pickerBody}>
         <input

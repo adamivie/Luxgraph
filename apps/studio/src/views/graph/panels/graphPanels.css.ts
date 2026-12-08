@@ -444,6 +444,12 @@ export const bannerTitle = style({ color: vars.color.text.primary, flex: '1 1 au
 
 export const pickerBody = style({ display: 'flex', flexDirection: 'column', gap: '8px', minHeight: '320px' });
 
+/** Play-on-a-track dialog body: label / field pairs in one column. */
+export const playBody = style({ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: '360px' });
+
+/** Graph picker footer: create on the left, the rest of the actions on the right. */
+export const pickerFooter = style({ display: 'flex', alignItems: 'center', gap: '6px', width: '100%' });
+
 export const pickerList = style({
   listStyle: 'none',
   margin: 0,
@@ -668,3 +674,6 @@ export const thumbEmpty = style({
 });
 
 globalStyle(`${thumb} canvas`, { imageRendering: 'auto' });
+
+/** Flexible gap in a row of actions. */
+export const spacer = style({ flex: '1 1 auto' });
