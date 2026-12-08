@@ -258,10 +258,14 @@ fn lux_audio_band(i: u32) -> f32 {
 // Manual bilinear over `textureLoad`: UV (0, 0) is the top-left corner, clamp-to-edge,
 // x = u·w − ½, the same operations and association order as the CPU.
 fn lx_tex_level(t: texture_2d<f32>, uv_in: vec2<f32>, k: u32) -> vec4<f32> {
-    let dims = textureDimensions(t, k);
-    if (dims.x == 0u || dims.y == 0u) {
+    // Level size from level 0 (`max(1, size >> k)`, the mip chain definition), not
+    // `textureDimensions(t, k)`: lavapipe mis-evaluates a size query at a lane-varying level
+    // (a per-pixel LOD), which sent loads out of bounds (M1c-B1 audit).
+    let d0 = textureDimensions(t);
+    if (d0.x == 0u || d0.y == 0u) {
         return vec4<f32>(0.0);
     }
+    let dims = vec2<u32>(max(d0.x >> k, 1u), max(d0.y >> k, 1u));
     var uv = uv_in;
     if (!lx_n_finite(uv.x)) { uv.x = 0.0; }
     if (!lx_n_finite(uv.y)) { uv.y = 0.0; }

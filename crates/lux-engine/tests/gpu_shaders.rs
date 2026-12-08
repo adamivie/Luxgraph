@@ -966,3 +966,122 @@ fn every_ctx_field_matches_its_twin() {
         assert!(w[1].iter().all(|px| px[..4] == b[..4]), "uniform clock");
     }
 }
+
+/// Replaces the stage of project `p` with `props` (JSON prop list) and no controllers.
+fn set_stage(p: &Path, props: Value, max_pixels: u32) {
+    let ids: Vec<Value> = props
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pr| json!({ "Prop": pr["id"] }))
+        .collect();
+    std::fs::write(
+        p.join("stage/props.json"),
+        serde_json::to_string_pretty(&json!({ "schema": "luxgraph/props@1.0.0", "props": props }))
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("stage/stage.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema": "luxgraph/stage@1.0.0",
+            "settings": { "max_pixels": max_pixels, "floor_y": 0.0 },
+            "emitter_order": ids,
+            "controller_order": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("stage/controllers.json"),
+        r#"{ "schema": "luxgraph/controllers@1.0.0", "controllers": [] }"#,
+    )
+    .unwrap();
+}
+
+/// Degenerate and large stages under user shaders (M1c-B1 audit): an empty stage (no pixels:
+/// the epoch is built for the CPU with a W01-GPU-BUILD note, by design) and a single-pixel strand (neighbour loads at both strand
+/// ends read out of range → 0) render without faults; a 614 400-pixel matrix (9 600
+/// workgroups per kernel, a frame binding of 4.9 MB) matches the twin everywhere.
+#[test]
+fn empty_single_pixel_and_large_stages() {
+    let Some(ctx) = gpu_or_skip("empty_single_pixel_and_large_stages") else {
+        return;
+    };
+    let dir = TempDir::new("shader-stages");
+    let ty = shader_type_ref(FIELD);
+    let nb_ty = shader_type_ref(PIXEL_NEIGHBOUR);
+    let field_nodes = |gain: f64| {
+        vec![
+            (1, ty.as_str(), sp(FIELD, json!({ "gain": gain }))),
+            (2, "lux.struct.graph_output@1", json!({})),
+        ]
+    };
+    // Empty stage.
+    let p = project(dir.path(), "empty", &field_nodes(1.0), &[(1, "out", 2, "in")]);
+    set_stage(&p, json!([]), 100_000);
+    let mut opts = EngineOptions::new(&p);
+    opts.play = true;
+    let mut pr = prepare(&opts).unwrap();
+    pr.compiler.reset();
+    pr.compiler
+        .set_gpu(Some(Arc::clone(&ctx)), Latency::Synchronous);
+    pr.swap = pr.compiler.compile(&pr.document, pr.render_hz).unwrap();
+    // A stage without pixels has nothing to dispatch: the epoch is built for the CPU by
+    // design, with a W01-GPU-BUILD note saying why, and no shader error.
+    assert_eq!(pr.show().backend, BackendKind::Cpu);
+    let d = &pr.show().diagnostics;
+    assert!(
+        d.len() == 1 && d[0].code == "W01-GPU-BUILD" && d[0].message.contains("no pixels"),
+        "{d:?}"
+    );
+    let frames = render(pr, 3, |_, _| {});
+    assert!(frames.iter().all(Vec::is_empty), "an empty stage has no pixels");
+
+    // One single-pixel line: both neighbours of pixel 0 are out of range.
+    let p = project(
+        dir.path(),
+        "one",
+        &[
+            (1, "lux.gen.solid@1", json!({ "color": [0.5, 0.25, 0.125] })),
+            (2, nb_ty.as_str(), sp(PIXEL_NEIGHBOUR, json!({}))),
+            (3, "lux.struct.graph_output@1", json!({})),
+        ],
+        &[(1, "out", 2, "src"), (2, "out", 3, "in")],
+    );
+    set_stage(
+        &p,
+        json!([{ "id": "01JFG000000000000000PR0001", "name": "Dot",
+                 "model": { "type": "Line", "nodes": 1, "length_m": 1.0 },
+                 "color_model": "Rgb" }]),
+        100_000,
+    );
+    let pr = prepared("single pixel", &p, FusionMode::On, Some(&ctx));
+    assert_eq!(pr.show().stage.table().len, 1);
+    let got = render(pr, 2, |_, _| {});
+    for f in &got {
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0][..4], [0.0; 4], "out-of-range neighbours read 0: {:?}", f[0]);
+        assert_eq!(f[0][4], 1.0);
+    }
+
+    // A large matrix.
+    let p = project(dir.path(), "large", &field_nodes(1.5), &[(1, "out", 2, "in")]);
+    set_stage(
+        &p,
+        json!([{ "id": "01JFG000000000000000PR0002", "name": "Wall",
+                 "model": { "type": "Matrix",
+                            "layout": { "strings": 600, "nodes_per_string": 1024,
+                                        "strands_per_string": 1 },
+                            "orientation": "Horizontal", "start": "BottomLeft",
+                            "zigzag": true, "size_m": [10.24, 6.0] },
+                 "color_model": "Rgb" }]),
+        1_000_000,
+    );
+    let pr = prepared("large", &p, FusionMode::On, Some(&ctx));
+    let t = table(&pr);
+    assert_eq!(t.len, 614_400);
+    let want = field_twin(&t, 1.5, 1);
+    let got = render(pr, 1, |_, _| {});
+    assert_close("large stage", &want, &got[0], |_, _, v| f16_bound(v));
+}

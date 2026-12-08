@@ -596,3 +596,52 @@ fn field_shader_samples_at_varying_lod_and_out_of_range_uv() {
         }
     }
 }
+
+/// A Field shader reading per-pixel tables (`ctx.grid`, `ctx.prop_rand`: compile-time masks
+/// over the stage's pixels) cannot be evaluated per texel; turning it into a texture is a
+/// compile error at the node (`E0202`), not a silent CPU fallback or an out-of-range read.
+const FIELD_GRID: &str = "fn field(ctx: LuxCtx) -> vec4<f32> {
+    return vec4<f32>(ctx.grid * 0.01, ctx.prop_rand, 0.0);
+}
+";
+
+#[test]
+fn texel_evaluation_of_a_pixel_table_shader_is_a_node_error() {
+    let Some(ctx) = gpu_or_skip("texel_evaluation_of_a_pixel_table_shader_is_a_node_error") else {
+        return;
+    };
+    let dir = TempDir::new("shader-tex-grid");
+    let ty = shader_type_ref(FIELD_GRID);
+    let p = project(
+        dir.path(),
+        "grid",
+        &[
+            (1, &ty, sp(FIELD_GRID, json!({}))),
+            (2, "lux.conv.field_to_tex@1", f2t()),
+            (3, "lux.conv.project@1", proj(0.0)),
+            (4, "lux.struct.graph_output@1", json!({})),
+        ],
+        &[(1, "out", 2, "in"), (2, "out", 3, "in"), (3, "out", 4, "in")],
+    );
+    let mut opts = EngineOptions::new(&p);
+    opts.play = true;
+    let mut pr = prepare(&opts).unwrap();
+    pr.compiler.reset();
+    pr.compiler
+        .set_gpu(Some(Arc::clone(&ctx)), Latency::Synchronous);
+    pr.swap = pr.compiler.compile(&pr.document, pr.render_hz).unwrap();
+    let errors: Vec<_> = pr
+        .show()
+        .diagnostics
+        .iter()
+        .filter(|d| d.is_error())
+        .map(|d| (d.code.to_string(), d.target.clone()))
+        .collect();
+    assert!(
+        errors.iter().any(|(c, t)| c == "E0202" && t.as_deref().is_some_and(|t| t.contains("/nodes/"))),
+        "{errors:?}"
+    );
+    // Renders (black) without faults.
+    let frames = render(pr, 2, |_, _| {});
+    assert!(!frames[0].is_empty());
+}
