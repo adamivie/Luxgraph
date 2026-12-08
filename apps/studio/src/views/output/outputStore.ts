@@ -29,6 +29,8 @@ export interface OutputUiState {
   readonly find: string;
   readonly wizard: ColorOrderWizardState | null;
   readonly panel: 'strips' | 'universes' | 'guardrails' | 'installer';
+  /** The last click-to-address / find-address answer shown in the readout bar. */
+  readonly readout: { readonly text: string; readonly tone: 'info' | 'warn' } | null;
 }
 
 export interface OutputUiActions {
@@ -41,6 +43,7 @@ export interface OutputUiActions {
   readonly setFind: (query: string) => void;
   readonly setWizard: (state: ColorOrderWizardState | null) => void;
   readonly setPanel: (panel: OutputUiState['panel']) => void;
+  readonly setReadout: (readout: OutputUiState['readout']) => void;
 }
 
 export type OutputUi = OutputUiState & OutputUiActions;
@@ -56,6 +59,7 @@ export const OUTPUT_DEFAULTS: OutputUiState = {
   find: '',
   wizard: null,
   panel: 'strips',
+  readout: null,
 };
 
 /** Clamps a test level to 0…1 (1 = full output; there is no lower cap). */
@@ -93,6 +97,9 @@ export function createOutputStore(initial?: Partial<OutputUiState>): OutputUiSto
     },
     setPanel: (panel) => {
       set({ panel });
+    },
+    setReadout: (readout) => {
+      set({ readout });
     },
   }));
 }

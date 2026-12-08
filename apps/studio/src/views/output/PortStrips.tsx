@@ -12,7 +12,6 @@
 
 import { type DragEvent, type KeyboardEvent, type ReactNode, useState } from 'react';
 
-import { Button, vars } from '@/design';
 import {
   type DropTarget,
   effectiveEmitterOrder,
@@ -35,6 +34,7 @@ import { useContextMenu, useServices } from '@/shell';
 import { useStageDoc } from '../stage/stageContext';
 import { applyPatch, useOutputStoreApi, useOutputUi } from './outputContext';
 import * as css from './output.css';
+import { swatchColor } from './swatch';
 import { usePatchData } from './usePatchData';
 
 export interface PortStripsProps {
@@ -129,10 +129,6 @@ function dropIndex(track: HTMLElement, clientX: number): number {
   return runs.length;
 }
 
-function swatch(i: number): string {
-  return vars.color.content[i % SWATCH_COUNT] ?? vars.color.accent.ui;
-}
-
 function RunSegment({
   model,
   s,
@@ -197,7 +193,7 @@ function RunSegment({
       className={
         s.kind === 'run' ? `${css.segment} ${css.segmentStatus[s.status]}` : `${css.segment} ${css.gapSegment}`
       }
-      style={{ flexGrow: Math.max(1, s.nodes), flexBasis: 0, ...(s.kind === 'run' ? { background: swatch(s.swatch) } : {}) }}
+      style={{ flexGrow: Math.max(1, s.nodes), flexBasis: 0, ...(s.kind === 'run' ? { background: swatchColor(s.swatch) } : {}) }}
       aria-label={label}
       title={label}
       draggable
@@ -304,7 +300,12 @@ function Strip({ model, ports }: { readonly model: PortStripModel; readonly port
           </span>
         )}
         {model.nearCapacity && model.overflow === 0 && model.capacity !== null && (
-          <span className={css.capacityMark} style={{ left: `${String(90)}%` }} aria-hidden />
+          <span
+            className={css.capacityMark}
+            style={{ left: `${String(((0.9 * model.capacity) / scale) * 100)}%` }}
+            title="90 % of the port's capacity"
+            aria-hidden
+          />
         )}
       </div>
       <span className={css.stripMeta}>
@@ -353,7 +354,7 @@ function UnpatchedList({ controller }: { readonly controller: string }) {
               );
             }}
           >
-            <span className={css.swatchDot} style={{ background: swatch(u.swatch) }} aria-hidden />
+            <span className={css.swatchDot} style={{ background: swatchColor(u.swatch) }} aria-hidden />
             {u.propName} · {u.string + 1}
             <span className={css.muted}>{grouped(u.nodes)}</span>
           </button>
@@ -384,17 +385,6 @@ export function PortStrips({ controller }: PortStripsProps): ReactNode {
           Address ranges appear when the engine answers <span className={css.monoText}>patch.summary</span>.
         </p>
       )}
-      <Button
-        size="compact"
-        className={css.srOnly}
-        onClick={() => {
-          data.controllers.length;
-        }}
-        tabIndex={-1}
-        aria-hidden
-      >
-        {''}
-      </Button>
     </div>
   );
 }

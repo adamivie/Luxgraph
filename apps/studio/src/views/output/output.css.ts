@@ -11,6 +11,11 @@ import { globalStyle, style, styleVariants } from '@vanilla-extract/css';
 
 import { focusRing, glassPanel, raisedCard, vars, visuallyHidden, well } from '@/design';
 
+/** Content swatch `i` (0…23) as a CSS variable (local: `.css.ts` files export styles only). */
+function swatchColor(i: number): string {
+  return vars.color.content[String(((i % 24) + 24) % 24) as `${number}`] ?? vars.color.accent.ui;
+}
+
 const mono = {
   fontFamily: vars.type.mono.family,
   fontFeatureSettings: vars.type.mono.features,
@@ -255,10 +260,15 @@ export const nullSegment = style({
 });
 
 export const overflowSegment = style({
-  height: '100%',
+  position: 'absolute',
+  top: 0,
+  bottom: 0,
+  right: 0,
   minWidth: '6px',
-  background: vars.color.state.error,
-  color: vars.color.text.onAccent,
+  backgroundImage: `repeating-linear-gradient(135deg, ${vars.color.state.error} 0 5px, transparent 5px 9px)`,
+  borderLeft: `2px solid ${vars.color.state.error}`,
+  color: vars.color.text.primary,
+  pointerEvents: 'none',
   fontSize: vars.type.ui.size.xs,
   fontWeight: vars.type.ui.weight.strong,
   display: 'flex',
@@ -500,9 +510,9 @@ export const answerSwatch = style({
 });
 
 export const answerColor = styleVariants({
-  red: { background: vars.color.content[0] },
-  green: { background: vars.color.content[10] },
-  blue: { background: vars.color.content[15] },
+  red: { background: swatchColor(0) },
+  green: { background: swatchColor(7) },
+  blue: { background: swatchColor(12) },
   white: { background: vars.color.text.primary },
   nothing: { background: vars.color.led.off },
 });

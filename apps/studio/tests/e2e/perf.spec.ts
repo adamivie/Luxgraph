@@ -40,9 +40,9 @@ test('holds the frame rate at 1 M decimated pixels', async ({ page }) => {
   const readout = page.getByTestId('perf-readout');
   await expect(readout).toHaveAttribute('data-backend', /webgl2|webgpu/, { timeout: 30_000 });
   const renderer = await page.evaluate(() => {
-    const gl = document.createElement('canvas').getContext('webgl2');
-    const ext = gl?.getExtension('WEBGL_debug_renderer_info');
-    return gl !== null && ext !== null ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : '';
+    const gl: WebGL2RenderingContext | null = document.createElement('canvas').getContext('webgl2');
+    const ext: WEBGL_debug_renderer_info | null = gl === null ? null : gl.getExtension('WEBGL_debug_renderer_info');
+    return gl === null || ext === null ? '' : String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL));
   });
   const software = /swiftshader|llvmpipe|software/i.test(renderer);
   // Warm up (shader compile, first uploads): a few stats windows on hardware; in

@@ -11,14 +11,58 @@ import { useStore } from 'zustand';
 import { type PatchEdit } from '@/model';
 import { reportFailure, type ShellServices, useServices } from '@/shell';
 
+import { stageStoreFor } from '../stage/stageContext';
 import { createOutputStore, type OutputUi, type OutputUiStore } from './outputStore';
 
 const stores = new WeakMap<ShellServices, OutputUiStore>();
+
+/** Walk pixels sends at most this often (09 C.4: scrubbing must not flood the engine). */
+const WALK_MIN_INTERVAL_MS = 1000 / 15;
+
+/**
+ * Drives walk pixels from the store: every change of `walk` lights that node
+ * (`TestPattern::SingleNode` on the prop, full level, throttled to 15 Hz with
+ * a trailing send) and mirrors it to the Stage viewport highlight; clearing
+ * `walk` stops the overlay.
+ */
+function driveWalk(services: ShellServices, store: OutputUiStore): void {
+  let lastAt = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const send = (walk: OutputUi['walk']): void => {
+    lastAt = Date.now();
+    if (walk === null) {
+      void engineRequest(services, 'output.test_pattern', { on: false }, 'Stop walk', { quiet: true });
+      return;
+    }
+    void engineRequest(
+      services,
+      'output.test_pattern',
+      { target: { prop: walk.prop }, pattern: { kind: 'single_node', k: walk.node }, on: true, level: 1 },
+      'Walk pixels',
+    );
+  };
+  store.subscribe((next, prev) => {
+    if (next.walk === prev.walk) return;
+    stageStoreFor(services).getState().setWalk(next.walk);
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const wait = WALK_MIN_INTERVAL_MS - (Date.now() - lastAt);
+    if (next.walk === null || wait <= 0) send(next.walk);
+    else
+      timer = setTimeout(() => {
+        timer = null;
+        send(store.getState().walk);
+      }, wait);
+  });
+}
 
 export function outputStoreFor(services: ShellServices): OutputUiStore {
   let s = stores.get(services);
   if (s === undefined) {
     s = createOutputStore();
+    driveWalk(services, s);
     stores.set(services, s);
   }
   return s;

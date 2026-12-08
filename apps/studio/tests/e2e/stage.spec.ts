@@ -67,7 +67,9 @@ test('selects a prop, edits its transform as one undo entry and undoes it', asyn
   await expect(props(page).getByRole('treeitem', { name: /Main truss/ })).toBeVisible();
   expect(engine.m1a.undoLabels().at(-1)).toBe('Rename prop');
 
-  await page.keyboard.press('Escape');
+  // Undo is offered once the engine's undo state has arrived (the History panel lists the entry).
+  await page.getByRole('tab', { name: 'History' }).click();
+  await expect(page.getByText('Rename prop').first()).toBeVisible();
   await page.getByRole('application', { name: 'Stage viewport' }).focus();
   await page.keyboard.press('Control+z');
   await expect(props(page).getByRole('treeitem', { name: /^Truss/ })).toBeVisible();

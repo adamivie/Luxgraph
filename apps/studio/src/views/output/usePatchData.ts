@@ -118,7 +118,11 @@ export class PatchDataStore {
   private stop: (() => void) | null = null;
   private generation = 0;
 
-  constructor(private readonly services: ShellServices) {}
+  private readonly services: ShellServices;
+
+  constructor(services: ShellServices) {
+    this.services = services;
+  }
 
   readonly get = (): PatchSnapshot => this.snap;
 
