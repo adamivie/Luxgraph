@@ -368,13 +368,13 @@ The results are written as a JSON artifact and a `PerfHud` screenshot.
 | # | Test | Status in part A | Notes |
 |---|---|---|---|
 | 1 | connect, mirror equals snapshot | in scope | already covered for the shell; extend to the Stage view |
-| 2 | node palette, ghost, auto-converter glyph | **deferred to part B** (node editor) | |
+| 2 | node palette, ghost, auto-converter glyph | **done in part B2** (mock: `tests/e2e/graph-panels.spec.ts`; real engine: `tests/real/graph.spec.ts`, `tests/real/graph-editor.spec.ts`) | the engine checks the new node and edge (`doc.get`), the converter glyph and that `graph.diagnostics` clears |
 | 3 | fader in edit/show mode, undo entries | **done** (`tests/e2e/perform.spec.ts`, `shell.spec.ts`, real engine: `tests/real/perform.spec.ts`) | Perform strips; bus/send/insert drags commit one `Set`; on the real engine the document is unchanged mid-drag while the render follows `live.set` |
 | 4 | kill WS mid-gesture | **done** (`tests/e2e/perform.spec.ts`) | Perform fader shows the engine value after resync |
 | 5 | resume within / after 60 s | in scope | |
 | 6 | two contexts, same fader, preemption | **done**, without the holder name (`tests/e2e/perform.spec.ts`) | last writer wins on both clients |
 | 7 | show lock from context A | **done** (`tests/e2e/perform.spec.ts`, `showViews.test.tsx`, real engine: `tests/real/perform.spec.ts`) | the mock and the real engine refuse edits with `ShowLocked` for sessions without `show_lock`; the real test pairs a second profile as `editor` |
-| 8 | thumbnails ≤ 8 tap streams | **deferred to part B** | |
+| 8 | thumbnails ≤ 8 tap streams | **done in part B2** (mock e2e, `decideTaps` unit tests; real engine: `tests/real/graph.spec.ts`) | 12 visible nodes → ≤ 8 open `node_tap` streams on the engine; the set changes after settle, never during a pan |
 | 9 | pixel preview of a gradient vs expected colours | **done** (`tests/visual/stage.spec.ts` static gradient golden; real engine: `tests/real/stage.spec.ts` live pixels, dark when muted) | WebGL2 + SwiftShader |
 | 12 | blackout NOT SENT while disconnected | **done** for Perform/Show (`tests/e2e/perform.spec.ts`) | buttons disabled with a reason; the shortcut is refused too |
 

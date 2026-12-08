@@ -599,6 +599,39 @@ at `GraphMode`, which mounts the panels.
   settle, never during a scripted pan.
 * edits round-trip: move, param, bypass, undo/redo, save and reopen, `examples/first-light` copy.
 
+### Real engine: the editor flows (`tests/real/graph-editor.spec.ts`)
+
+Both tests run on a copy of `examples/first-light` and check every step on the engine
+(`doc.get`, `graph.diagnostics`, the decoded `pixels` stream) and on disk.
+
+1. **Track graph from Perform.** Picking the "Rainbow chase" track and switching to Content opens
+   the graph it plays, on its clip instance ("Clip instance" chip). The compiler's converter on
+   the output wire shows `▦`. Rainbow and Chase thumbnails are live `node_tap` streams with lit
+   pixels (VD-5). Tab opens the palette from Rainbow's output; Blur lands wired through an auto
+   Rasterize (`▦`) at a free spot. A pointer drag wires Blur's `Frame` into the output, replacing
+   the old wire; the graph compiles without errors. Params of five kinds reach the engine: int
+   (radius, typed), bool (beat sync), colour (popover lightness), enum (blend mode), float
+   (opacity, intensity). Rainbow intensity 0 turns the roofline black (only this track lights
+   it); undo relights it and redo darkens it again.
+2. **Subgraph, presets, persistence.** Mod+G groups Chase into an inline subgraph and the output
+   still renders. Enter goes into the host, an inner param is edited (the host's subgraph JSON
+   follows), and the breadcrumb exits. A graph preset "Warm" is saved, then recalled after an
+   edit (opacity comes back). Mod+S saves; an unsaved bypass is dropped by reopening the project.
+   SIGTERM on the engine shows the reconnect banner. After a relaunch on the saved project, the
+   editor reconnects, the host is there and its thumbnail is live again.
+
+Engine fixes these flows needed (shared crates, additive):
+
+* `lux-graph` compile: tapped nodes that do not reach the output (a fresh palette node, a graph
+  without an output) used to be removed by DCE, so `node_tap` failed (`W01-NODE-TAP`). They are
+  now kept live when tapped (`keep_tapped`; test `tapped_dead_nodes_are_compiled_for_preview`).
+* `lux-engine` GPU show: preview instances (`GraphOwner::Preview`) no longer report
+  `I01-GPU-FALLBACK` (a tap's CPU instance is not a fallback of the show).
+* `lux-commands` `GroupIntoSubgraph`: the interface nodes are laid out left and right of the
+  grouped nodes, 300 px out and 120 px apart. Before, they all sat at the group centre, on top of
+  the inner nodes.
+* `examples/first-light` graph positions: the seeded cards no longer overlap.
+
 ---
 
 ## 8. Keyboard and accessibility
@@ -636,7 +669,7 @@ at `GraphMode`, which mounts the panels.
 |---|---|
 | VD-9 Content mode | demo project graph with live (frozen deterministic) thumbnails, inspector open |
 | Graph canvas states | selected + hovered nodes; a dragged wire over an `exact`, an `auto` (glyph preview) and a `none` port; marquee; bypassed node; node with error and warning badges; ghost create/remove |
-| LOD | the same graph at `full`, `compact` and `blocks` zoom |
+| LOD | the same graph at `full`, `compact` (thumbnails kept) and `blocks` zoom; regenerated with the gutter and compact-thumbnail changes |
 | Palette | search results with a drop-class column; ghost preview on the canvas |
 | Inspector | one node per widget kind (a fixture graph covering all 13 `ParamWidgetKind`s), the colour popover, the structural ⟳ and `driven` badges |
 | Subgraph | breadcrumb at depth 2; linked banner; expose dialog |
@@ -652,8 +685,8 @@ at `GraphMode`, which mounts the panels.
 
 | # | Test | Plan |
 |---|---|---|
-| 2 | Node palette → ghost → solid; connect with auto-converter → glyph visible; diag clears | `tests/real/graph.spec.ts` (real engine) + `tests/e2e/graph.spec.ts` (mock) |
-| 8 | Thumbnails: 12 visible nodes → ≤ 8 tap streams; selection changes the set after settle, not during pan | `tests/real/graph.spec.ts` (engine stream count) + mock e2e + `decideTaps` unit tests |
+| 2 | Node palette → ghost → solid; connect with auto-converter → glyph visible; diag clears | **done:** `tests/real/graph.spec.ts` and `tests/real/graph-editor.spec.ts` (real engine), `tests/e2e/graph-panels.spec.ts` (mock) |
+| 8 | Thumbnails: 12 visible nodes → ≤ 8 tap streams; selection changes the set after settle, not during pan | **done:** `tests/real/graph.spec.ts` (open `node_tap` streams counted per stream id) + mock e2e + `decideTaps` unit tests |
 
 ---
 
@@ -673,3 +706,7 @@ at `GraphMode`, which mounts the panels.
 | 07 §8.7 | Gradient, Palette, Curve, Trigger, Asset, Canvas param kinds | not in M1 `ParamSpec`; `widgetKind` is exhaustive so they fail the typecheck when added | the engine has 9 kinds in M1 |
 | 07 §8.9 | node preset hover preview into the preview instance | only when the focused instance has live slots; never in Show mode | live writes need a slot path |
 | 07 §8.2 | catalogue from `catalog.nodes` cached by build hash | generated `nodes.ts` + `graph.node_types` for user types (G2) | built-ins are compile-time constants of the Studio build; only user types are dynamic |
+| 07 §8 "LOD cards" | thumbnails only at full detail | thumbnails at `full` and `compact`; only `blocks` drops them | light is the content (VD-5): a fitted 4–12 node graph sits at compact zoom and must still show its light |
+| 07 §8 | diagnostics gutter | opens by itself while there are errors or warnings, collapsed for notes only (a note count chip); entity ids in messages are shown as names | an info note (e.g. GPU fallback) must not take canvas space; raw ULIDs are unreadable |
+| 07 §8.2 | palette ghost at the pointer / view centre | the new card goes to the nearest free spot (`placement.ts`), preferring the right | a card dropped on top of another hides its ports |
+| 07 §8 | open graphs from Perform | selecting a track opens the graph it plays, on its clip instance | the editor edits what is playing (Perform → Content) |

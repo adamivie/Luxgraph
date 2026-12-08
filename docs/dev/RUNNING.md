@@ -84,7 +84,11 @@ gestures (live pixels, one undo step), undo/redo from the palette and the keyboa
 reopen, a second tab following live, engine crash and clean restart with reconnect, the Vite dev
 proxy, and the UDP output received by `lux-recv` after arming from the Studio. The M1c editors are
 covered against the same engine (§11): the stage editor, the live 3D preview, the patching UI on
-the wire, and Perform/Show. They run one at a time (fixed UDP ports). `LUX_ENGINE_BIN` /
+the wire, Perform/Show, and the node editor (`graph.spec.ts`, `graph-editor.spec.ts`): the
+"Rainbow chase" track graph opened from Perform, a palette node wired through an auto converter,
+params of five kinds, live `node_tap` thumbnails, the master output going black and back with
+undo/redo, a subgraph entered and edited, a graph preset saved and recalled, save, reopen and an
+engine restart, and ≤ 8 tap streams for 12 visible nodes. They run one at a time (fixed UDP ports). `LUX_ENGINE_BIN` /
 `LUX_RECV_BIN` select other binaries (default `target/debug/`). CI runs it in the `studio-real`
 job.
 

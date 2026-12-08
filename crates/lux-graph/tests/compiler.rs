@@ -419,7 +419,10 @@ fn tapped_dead_nodes_are_compiled_for_preview() {
             "with_output={with_output}"
         );
         assert!(tapped.program.kernels.len() > plain.program.kernels.len());
-        assert_eq!(tapped.program.output.is_some(), plain.program.output.is_some());
+        assert_eq!(
+            tapped.program.output.is_some(),
+            plain.program.output.is_some()
+        );
         assert_eq!(codes(&tapped), codes(&plain));
     }
 }

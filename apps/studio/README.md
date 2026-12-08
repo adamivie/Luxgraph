@@ -38,8 +38,10 @@ Install once at the repo root: `pnpm install` (one lockfile, `pnpm-lock.yaml`).
 - End to end: `pnpm e2e:real` (or `pnpm e2e:real` at the repo root, which builds the binaries first).
   `tests/real` drives the Stage editor (geometry and topology edits, undo/redo, save and reopen,
   the live preview, click-to-address, selections, canvases), the patching UI with the real wire
-  output received by `tools/lux-recv`, and Perform/Show (fader gestures, mute, the show lock across
-  two clients, blackout).
+  output received by `tools/lux-recv`, Perform/Show (fader gestures, mute, the show lock across
+  two clients, blackout), and the node editor (`graph.spec.ts`: 07 §27.6 tests 2 and 8;
+  `graph-editor.spec.ts`: a track graph opened from Perform, palette + auto converter, params,
+  live thumbnails and output, subgraph, presets, undo/redo, save/reopen, engine restart).
 
 Details: [`docs/dev/RUNNING.md`](../../docs/dev/RUNNING.md) §0 and §11 (what each editor does
 against the engine).
