@@ -749,6 +749,43 @@ fn remove_node(
     Ok(inverse)
 }
 
+/// Horizontal room (canvas units) one materialized converter card needs between two nodes: a
+/// node card plus a gap, so the cards never overlap their neighbours.
+const MATERIALIZE_SPACING: f32 = 240.0;
+/// How far below the lower endpoint a cramped chain is laid out (a card with its thumbnail and
+/// a few param rows).
+const MATERIALIZE_DROP: f32 = 320.0;
+
+/// Canvas positions (UI only) of `count` materialized converter nodes between the endpoint
+/// node positions `from` and `to`: evenly spaced on the line between them when they are far
+/// enough apart, else on a row below both, centred under the wire, so a converter between two
+/// adjacent cards never lands on top of them.
+fn materialized_positions(from: [f32; 2], to: [f32; 2], count: usize) -> Vec<[f32; 2]> {
+    #[allow(clippy::cast_precision_loss)]
+    let slots = (count + 1) as f32;
+    let room = (to[0] - from[0]).abs() >= MATERIALIZE_SPACING * slots;
+    (0..count)
+        .map(|k| {
+            #[allow(clippy::cast_precision_loss)]
+            let i = (k + 1) as f32;
+            let t = i / slots;
+            if room {
+                [
+                    from[0] + (to[0] - from[0]) * t,
+                    from[1] + (to[1] - from[1]) * t,
+                ]
+            } else {
+                // A row centred under the wire's midpoint, one card spacing apart.
+                let mid = f32::midpoint(from[0], to[0]);
+                [
+                    mid + MATERIALIZE_SPACING * (i - f32::midpoint(slots, 0.0)),
+                    from[1].max(to[1]) + MATERIALIZE_DROP,
+                ]
+            }
+        })
+        .collect()
+}
+
 /// `materialize_converter` (02 §4.7, M1c-C1 X2): replace edge `edge` by the converter chain
 /// the compiler would insert for it, with the hidden nodes' derived ids (their state survives).
 /// The nodes and chain edges are appended, so the inverse (`remove_nodes`, then `connect` of the
@@ -788,16 +825,10 @@ fn materialize(
     let old_json = view::to_json(old, &path)?;
     let pos_of = |n: NodeId| gr.nodes.get(&n).map_or([0.0; 2], |x| x.pos);
     let (from, to) = (pos_of(old.from.node), pos_of(old.to.node));
-    let count = chain.nodes.len();
+    let positions = materialized_positions(from, to, chain.nodes.len());
     let mut nodes = chain.nodes;
-    for (k, n) in nodes.iter_mut().enumerate() {
-        // Evenly spaced between the endpoints (UI only).
-        #[allow(clippy::cast_precision_loss)]
-        let t = (k + 1) as f32 / (count + 1) as f32;
-        n.pos = [
-            from[0] + (to[0] - from[0]) * t,
-            from[1] + (to[1] - from[1]) * t,
-        ];
+    for (n, pos) in nodes.iter_mut().zip(positions) {
+        n.pos = pos;
     }
     let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
     let gm = graph_mut(doc, g)?;
@@ -1201,4 +1232,28 @@ fn apply_graph(
         }
     }
     Ok(a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MATERIALIZE_DROP, MATERIALIZE_SPACING, materialized_positions};
+
+    /// Converter cards never land on their neighbours: on the wire when there is room, else
+    /// on a row below both ends (M1c-C1 verification: adjacent cards were overlapped).
+    #[test]
+    fn materialized_converters_do_not_overlap_their_ends() {
+        // Far apart: evenly spaced on the line.
+        let p = materialized_positions([0.0, 0.0], [900.0, 90.0], 2);
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
+        assert!(near(p[0], [300.0, 30.0]) && near(p[1], [600.0, 60.0]), "{p:?}");
+        // Adjacent cards (240 apart): one row below the lower end, between them.
+        let p = materialized_positions([320.0, 520.0], [560.0, 500.0], 1);
+        assert_eq!(p, vec![[440.0, 520.0 + MATERIALIZE_DROP]]);
+        // Two converters in a cramped gap keep a card's spacing from each other.
+        let p = materialized_positions([560.0, 0.0], [320.0, 0.0], 2);
+        assert_eq!(p.len(), 2);
+        assert!((p[1][0] - p[0][0]).abs() >= MATERIALIZE_SPACING - 0.01);
+        assert!(p.iter().all(|q| q[1] == MATERIALIZE_DROP));
+        assert!(materialized_positions([0.0, 0.0], [1.0, 1.0], 0).is_empty());
+    }
 }

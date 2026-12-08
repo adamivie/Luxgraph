@@ -45,6 +45,32 @@ export const MATERIALIZE_LABEL = 'Materialize converter';
  * type is unknown to the catalogue. The path for engines without
  * `graph.materialize.v1`.
  */
+/** Horizontal room one materialized converter card needs (canvas units; as the engine lays it out). */
+const MATERIALIZE_SPACING = 240;
+/** How far below the lower end a cramped chain is laid out. */
+const MATERIALIZE_DROP = 320;
+
+/**
+ * Positions of `count` converter cards between the end positions `a` and `b`: on the wire when
+ * there is room, else a row centred under it below both ends, so the cards never cover their
+ * neighbours (the same layout as the engine's `materialize_converter`).
+ */
+export function materializedPositions(
+  a: readonly [number, number],
+  b: readonly [number, number],
+  count: number,
+): readonly (readonly [number, number])[] {
+  const slots = count + 1;
+  const room = Math.abs(b[0] - a[0]) >= MATERIALIZE_SPACING * slots;
+  const mid = (a[0] + b[0]) / 2;
+  return Array.from({ length: count }, (_, k) => {
+    const i = k + 1;
+    return room
+      ? ([a[0] + ((b[0] - a[0]) * i) / slots, a[1] + ((b[1] - a[1]) * i) / slots] as const)
+      : ([mid + MATERIALIZE_SPACING * (i - slots / 2), Math.max(a[1], b[1]) + MATERIALIZE_DROP] as const);
+  });
+}
+
 export function materializeEdits(
   graph: GraphDoc,
   catalogue: NodeCatalogue,
@@ -55,6 +81,7 @@ export function materializeEdits(
   const a = graph.nodes.get(edge.from.node)?.pos ?? [0, 0];
   const b = graph.nodes.get(edge.to.node)?.pos ?? [a[0] + 300, a[1]];
   const edits: LocalEdit[] = [{ kind: 'disconnect', edge: edge.id }];
+  const positions = materializedPositions(a, b, chain.length);
   let prev: { node: EntityId; port: PortKeyDoc } = edge.from;
   for (const [i, name] of chain.entries()) {
     const ty = AUTO_CONVERTERS[name].nodeType;
@@ -63,9 +90,9 @@ export function materializeEdits(
     const output = d?.outputs[0];
     if (input === undefined || output === undefined) return null;
     const id = mint();
-    const t = (i + 1) / (chain.length + 1);
+    const pos = positions[i] ?? a;
     edits.push(
-      { kind: 'add_node', node: nodeJson({ id, ty, pos: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] }) },
+      { kind: 'add_node', node: nodeJson({ id, ty, pos: [pos[0], pos[1]] }) },
       { kind: 'connect', edge: { id: mint(), from: prev, to: { node: id, port: { dir: 'in', key: input.key } } } },
     );
     prev = { node: id, port: { dir: 'out', key: output.key } };

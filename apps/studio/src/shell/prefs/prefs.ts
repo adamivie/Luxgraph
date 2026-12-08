@@ -240,14 +240,24 @@ const STUDIO_SUFFIX = ' Studio';
 
 /**
  * The default display name: "<computer> Studio" when the desktop shell named the computer
- * ("FOH-Mac Studio"), else "Studio" and 4 characters of the instance id ("Studio 3fa1").
+ * ("FOH-Mac Studio"), else the browser's device name on the web ("Chrome on Linux", the same
+ * name the first-run prompt suggests), else "Studio" and 4 characters of the instance id
+ * ("Studio 3fa1").
  */
-export function defaultDisplayName(instanceId: string, computerName: string | null = null): string {
+export function defaultDisplayName(
+  instanceId: string,
+  computerName: string | null = null,
+  deviceName: string | null = null,
+): string {
   if (computerName !== null) {
     const chars = Array.from(computerName.trim());
     const room = 64 - STUDIO_SUFFIX.length;
     const base = validateDisplayName(chars.length > room ? chars.slice(0, room).join('') : chars.join(''));
     if ('name' in base) return `${base.name}${STUDIO_SUFFIX}`;
+  }
+  if (deviceName !== null) {
+    const device = validateDisplayName(deviceName);
+    if ('name' in device) return device.name;
   }
   return `Studio ${instanceId.slice(0, 4)}`;
 }
@@ -263,17 +273,20 @@ export function instanceIdOf(prefs: Prefs): string {
   return id;
 }
 
-/** The default display name for this install (`defaultDisplayName` with the saved computer name). */
-export function defaultDisplayNameOf(prefs: Prefs): string {
+/**
+ * The default display name for this install (`defaultDisplayName` with the saved computer name
+ * and, on the web, the browser's `deviceName`).
+ */
+export function defaultDisplayNameOf(prefs: Prefs, deviceName: string | null = null): string {
   const computer = prefs.get(PREF_KEYS.computerName, parseString, '');
-  return defaultDisplayName(instanceIdOf(prefs), computer === '' ? null : computer);
+  return defaultDisplayName(instanceIdOf(prefs), computer === '' ? null : computer, deviceName);
 }
 
 /** The display name to send: the saved one when valid, else the default. */
-export function displayNameOf(prefs: Prefs): string {
+export function displayNameOf(prefs: Prefs, deviceName: string | null = null): string {
   const saved = prefs.get(PREF_KEYS.displayName, parseString, '');
   const v = validateDisplayName(saved);
-  return 'name' in v ? v.name : defaultDisplayNameOf(prefs);
+  return 'name' in v ? v.name : defaultDisplayNameOf(prefs, deviceName);
 }
 
 /**

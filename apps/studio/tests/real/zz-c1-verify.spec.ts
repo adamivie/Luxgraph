@@ -100,18 +100,7 @@ for (const gpu of ['require', 'off'] as const) {
           .catch(() => []);
         note(`[${tag}] history after X1: ${JSON.stringify(hist)}`);
 
-        // Diagnostics inside the subgraph: an unknown node type via the API at the subgraph path.
-        await probe.apply([
-          {
-            kind: 'graph',
-            args: {
-              graph: G,
-              at: [host],
-              op: 'add_node',
-              node: { id: ulid('ND', 77), ty: 'lux.fx.no_such_thing@1', label: 'Mystery', pos: [300, 300] },
-            },
-          },
-        ]);
+        // Diagnostics inside the subgraph.
         const diag = await probe.call('graph.diagnostics', { graph: G }).catch((e: unknown) => String(e));
         note(`[${tag}] graph.diagnostics: ${JSON.stringify(diag).slice(0, 1500)}`);
         await page.waitForTimeout(1500);
@@ -157,6 +146,15 @@ for (const gpu of ['require', 'off'] as const) {
             op: 'add_node',
             node: { id: project, ty: 'lux.conv.project@1', label: 'Project', pos: [560, 520] },
           }),
+          graphCmd({ op: 'disconnect', edge: '01JFG000000000000000ED0003' }),
+          graphCmd({
+            op: 'connect',
+            edge: {
+              id: ulid('ED', 92),
+              from: { node: project, port: { Out: 'out' } },
+              to: { node: OUT, port: { In: 'in' } },
+            },
+          }),
           graphCmd({
             op: 'connect',
             edge: {
@@ -166,6 +164,10 @@ for (const gpu of ['require', 'off'] as const) {
             },
           }),
         ]);
+        await page.waitForTimeout(1000);
+        await page.getByRole('button', { name: 'Fit', exact: true }).click();
+        await page.waitForTimeout(500);
+        await shot(page, `${tag}-06b-x2-setup`);
         const glyph = page.getByRole('button', { name: /^Converter Field to texture on wire Gradient out → Project/ });
         await expect(glyph).toBeVisible({ timeout: 15_000 });
         await glyph.click({ button: 'right' });
@@ -175,7 +177,7 @@ for (const gpu of ['require', 'off'] as const) {
         await shot(page, `${tag}-08-materialized`);
         const histM = await page.getByRole('list', { name: 'Undo history' }).getByRole('button').allTextContents();
         note(`[${tag}] history after X2: ${JSON.stringify(histM.slice(-4))}`);
-        void OUT;
+        note(`[${tag}] wire after materialize: ${JSON.stringify(recv.latest())}`);
 
         // X4: preset save, second Studio sees it.
         await selectNode(page, 'Rainbow');

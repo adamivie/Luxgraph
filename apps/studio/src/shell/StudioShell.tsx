@@ -11,7 +11,7 @@ import { useShallow } from 'zustand/react/shallow';
 
 import { grain, ToastRegion, vignette, visuallyHidden } from '@/design';
 import { type Navigate, useNavigate, usePathname } from '@/router';
-import { type WorkspaceMode } from '@/state';
+import { knownBrowserDeviceName, type WorkspaceMode } from '@/state';
 
 import { BannerStack } from './chrome/BannerStack';
 import { StatusBar } from './chrome/StatusBar';
@@ -100,8 +100,11 @@ function useModeSync(services: ShellServices, mode: WorkspaceMode | null): void 
   // Display name (07 §14.5): sent with every session (re)start and whenever it changes.
   useEffect(() => {
     if (connection === null) return;
+    // On the web, an unnamed Studio goes by its browser ("Chrome on Linux"), never a cryptic id.
+    const device =
+      services.desktop === null && typeof navigator !== 'undefined' ? knownBrowserDeviceName(navigator.userAgent) : null;
     const push = (): void => {
-      connection.sync.setName(displayNameOf(services.prefs)).catch(() => undefined);
+      connection.sync.setName(displayNameOf(services.prefs, device)).catch(() => undefined);
     };
     push();
     return services.prefs.subscribe((key) => {

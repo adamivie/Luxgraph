@@ -18,7 +18,7 @@ import { useStore } from 'zustand';
 
 import { Button, StatusChip, type StateColor } from '@/design';
 import { type ConnState, PairingError } from '@/net';
-import { browserDeviceName } from '@/state';
+import { browserDeviceName, knownBrowserDeviceName } from '@/state';
 
 import { validateEngineUrl } from '../engine/EngineHost';
 import { defaultDisplayNameOf, needsNamePrompt, parseString, PREF_KEYS, validateDisplayName } from '../prefs/prefs';
@@ -71,7 +71,7 @@ const clockTime = (ms: number): string =>
 /**
  * "Your name" (07 §14.5): shown to other clients (presence, show lock,
  * preemption). Saved on Enter or blur when valid; empty restores the default
- * ("<computer> Studio" on the desktop, else "Studio 3fa1").
+ * ("<computer> Studio" on the desktop, "<Browser> on <OS>" on the web).
  *
  * On the web the first visit asks instead ("Name this Studio", pre-filled with
  * "<Browser> on <OS>"): saving or "Not now" ends the prompt for good; the
@@ -79,7 +79,10 @@ const clockTime = (ms: number): string =>
  */
 function DisplayNameField() {
   const { prefs, desktop } = useServices();
-  const fallback = defaultDisplayNameOf(prefs);
+  const fallback = defaultDisplayNameOf(
+    prefs,
+    desktop === null && typeof navigator !== 'undefined' ? knownBrowserDeviceName(navigator.userAgent) : null,
+  );
   const [prompting, setPrompting] = useState(() => needsNamePrompt(prefs, desktop !== null));
   const [value, setValue] = useState(() =>
     prompting ? deviceName() : prefs.get(PREF_KEYS.displayName, parseString, ''),

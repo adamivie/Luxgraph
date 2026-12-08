@@ -24,14 +24,19 @@ import {
   NODE_TAP_SLOTS,
   tapSlotsFull,
 } from '../../../../tests/mock-engine/mockGraphApi';
-import { materializeEdits, materializePlan, NOTHING_TO_MATERIALIZE } from '../inspector/materialize';
+import {
+  materializedPositions,
+  materializeEdits,
+  materializePlan,
+  NOTHING_TO_MATERIALIZE,
+} from '../inspector/materialize';
 import { entityNames, fixCommands, nameEntities, worstSeverity } from './diagnosticLook';
 import { graphOpAt, withMapEntry } from './editAccess';
 import { exposedKeyError, suggestKey } from './ExposeParamDialog';
 import { filterPlaces } from './GraphPicker';
 import { wirePath } from './GhostNode';
 import { type GraphPlace } from './graphNavigation';
-import { creationEdits, prefsFrecency } from './NodePalette';
+import { creationEdits, paletteWireFrom, prefsFrecency } from './NodePalette';
 import {
   legacyPresetSource,
   migrationPlan,
@@ -83,6 +88,25 @@ describe('node search (07 §8.2)', () => {
     expect(wire.every((h) => h.drop?.kind !== 'none')).toBe(true);
   });
 
+  it('wires from the selected port inside an inline subgraph too, by the declared port type (M1c-C1 X1)', () => {
+    const cat = builtinCatalogue();
+    const graph = { nodes: new Map([['chase', { ty: 'lux.gen.chase@1' }]]) };
+    const from = { node: 'chase', port: { dir: 'out' as const, key: 'out' } };
+    // The engine's resolved types index the document root; inside a subgraph they are not used.
+    const rootTypes = {
+      epoch: 1,
+      get: () => ({ type: { kind: 'exact', type: 'Field<Color>' }, rate: 'render' as const, latency: 0 }),
+    } as unknown as Parameters<typeof paletteWireFrom>[4];
+    const inside = paletteWireFrom({ root: 'G', chain: ['H'] }, from, graph, cat, rootTypes);
+    expect(inside?.direction).toBe('out');
+    expect(inside).toEqual(paletteWireFrom({ root: 'G', chain: ['H'] }, from, graph, cat, null));
+    expect(paletteWireFrom({ root: 'G', chain: [] }, from, graph, cat, rootTypes)?.type).toEqual({
+      kind: 'exact',
+      type: { kind: 'exact', type: 'Field<Color>' },
+    });
+    expect(paletteWireFrom({ root: 'G', chain: ['H'] }, null, graph, cat, null)).toBeUndefined();
+  });
+
   it('records frecency in the prefs', () => {
     const prefs = new Prefs(memoryPrefsBackend());
     const f = prefsFrecency(prefs, () => 1000);
@@ -93,6 +117,18 @@ describe('node search (07 §8.2)', () => {
 });
 
 describe('creation and materialize edits', () => {
+  it('lays materialized converters out without covering their ends (as the engine does)', () => {
+    expect(materializedPositions([0, 0], [900, 90], 2)).toEqual([
+      [300, 30],
+      [600, 60],
+    ]);
+    // Adjacent cards: a row under the wire, below both ends.
+    expect(materializedPositions([320, 520], [560, 500], 1)).toEqual([[440, 840]]);
+    const two = materializedPositions([560, 0], [320, 0], 2);
+    expect(Math.abs((two[1]?.[0] ?? 0) - (two[0]?.[0] ?? 0))).toBe(240);
+    expect(materializedPositions([0, 0], [1, 1], 0)).toEqual([]);
+  });
+
   it('adds a node and wires it from the dragged port', () => {
     const cat = builtinCatalogue();
     const r = creationEdits({

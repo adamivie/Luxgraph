@@ -128,6 +128,10 @@ describe('display name (07 §14.5)', () => {
     // Unusable computer names fall back to the instance id; long ones keep the suffix.
     expect(defaultDisplayName('3fa1c0de', '  ')).toBe('Studio 3fa1');
     expect(defaultDisplayName('3fa1c0de', 'bad\nname')).toBe('Studio 3fa1');
+    // On the web: the browser's device name, as the first-run prompt suggests (M1c-C1 polish).
+    expect(defaultDisplayName('3fa1c0de', null, 'Chrome on Linux')).toBe('Chrome on Linux');
+    expect(defaultDisplayName('3fa1c0de', 'Stage PC', 'Chrome on Linux')).toBe('Stage PC Studio');
+    expect(defaultDisplayName('3fa1c0de', null, '  ')).toBe('Studio 3fa1');
     const long = defaultDisplayName('3fa1c0de', 'x'.repeat(80));
     expect(Array.from(long)).toHaveLength(64);
     expect(long.endsWith('x Studio')).toBe(true);
