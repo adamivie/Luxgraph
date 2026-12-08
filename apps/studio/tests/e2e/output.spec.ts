@@ -183,7 +183,7 @@ test('adds a controller by address, then one like it (M1c-C1 §3.10)', async ({ 
   await expect(row.getByRole('button', { name: 'Select controller Roofline' })).toHaveAttribute('aria-pressed', 'true');
 
   // Add like this…: same protocol and ports, a new address.
-  await devices.getByRole('button', { name: 'Add a controller like Roofline' }).click();
+  await devices.getByRole('button', { name: 'Add like this… (Roofline)' }).click();
   sheet = page.getByRole('dialog', { name: 'Add a controller like Roofline' });
   await expect(sheet.getByRole('textbox', { name: 'Name' })).toHaveValue('Roofline 2');
   await expect(sheet.getByRole('textbox', { name: 'Address' })).toBeFocused();

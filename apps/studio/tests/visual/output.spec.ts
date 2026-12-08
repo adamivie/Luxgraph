@@ -211,7 +211,7 @@ test('Add controller sheet: empty, filled, invalid address; Add like this pre-fi
   await sheet.getByRole('button', { name: 'Cancel' }).click();
   await expect(sheet).toBeHidden();
 
-  await page.getByRole('button', { name: 'Add a controller like Falcon F16' }).click();
+  await page.getByRole('button', { name: 'Add like this… (Falcon F16)' }).click();
   const adopt = page.getByRole('dialog', { name: 'Add a controller like Falcon F16' });
   await expect(adopt.getByRole('textbox', { name: 'Address' })).toBeFocused();
   await page.mouse.move(1, 1);

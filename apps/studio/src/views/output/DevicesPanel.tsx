@@ -171,13 +171,12 @@ function ControllerRow({
           </Button>
           <Button
             size="compact"
-            aria-label={`Add a controller like ${c.name}`}
             title="Add like this…: same protocol settings and ports, a new address"
             onClick={() => {
               output.getState().setAddSheet({ k: 'adopt', from: c.id });
             }}
           >
-            Add like this…
+            Add like this…<span className={css.srOnly}> ({c.name})</span>
           </Button>
         </span>
       </td>

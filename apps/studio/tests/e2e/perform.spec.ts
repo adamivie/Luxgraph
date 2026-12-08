@@ -340,7 +340,7 @@ test('clips launch on press, open a live thumbnail and stop from the grid', asyn
 });
 
 test('the clip thumbnail of a scoped track is framed on its lit pixels (C1)', async ({ page }) => {
-  // Track t1 lights only "Window", 12 pixels at the stage's corner: the tile must still read.
+  // Track t1 lights only "Window", 12 pixels at the stage's corner: the tile frames them.
   const engine = await startMockEngineServer({ clipSlots: true, scopedTrack: true });
   try {
     const errors = trackErrors(page);
@@ -350,20 +350,34 @@ test('the clip thumbnail of a scoped track is framed on its lit pixels (C1)', as
     await grid.getByRole('button', { name: /Drop/ }).click();
     const thumb = page.getByTestId('clip-thumb-t1');
     await expect(thumb).toBeAttached();
-    // Share of the tile's pixels that are lit (the track colour, splatted and framed).
-    const litShare = (): Promise<number> =>
-      thumb.evaluate((el) => {
-        if (!(el instanceof HTMLCanvasElement)) return 0;
+    // The lit pixels' bounds across the tile, as fractions of its width: [left, right].
+    const litBounds = (): Promise<readonly [number, number]> =>
+      thumb.evaluate((el): [number, number] => {
+        if (!(el instanceof HTMLCanvasElement)) return [0, 0];
         const ctx = el.getContext('2d');
-        if (ctx === null) return 0;
+        if (ctx === null) return [0, 0];
         const { data } = ctx.getImageData(0, 0, el.width, el.height);
-        let lit = 0;
-        for (let i = 0; i < data.length; i += 4)
-          if ((data[i] ?? 0) + (data[i + 1] ?? 0) + (data[i + 2] ?? 0) > 120) lit++;
-        return lit / (el.width * el.height);
+        let lo = el.width;
+        let hi = -1;
+        for (let i = 0; i < data.length; i += 4) {
+          if ((data[i] ?? 0) + (data[i + 1] ?? 0) + (data[i + 2] ?? 0) <= 60) continue;
+          const x = (i / 4) % el.width;
+          lo = Math.min(lo, x);
+          hi = Math.max(hi, x);
+        }
+        return hi < lo ? [0, 0] : [lo / el.width, (hi + 1) / el.width];
       });
-    // Unframed, 12 pixels on a whole-stage view light well under 2 % of the tile.
-    await expect.poll(litShare, { message: 'the scoped track fills its tile', timeout: 10_000 }).toBeGreaterThan(0.12);
+    // Unframed, the 0.3 m line sits at the tile's right edge (centre ≈ 0.94, span ≈ 0.11);
+    // framed, it is centred and spans about a fifth of the tile.
+    await expect
+      .poll(
+        async () => {
+          const [lo, hi] = await litBounds();
+          return hi - lo > 0.16 && Math.abs((lo + hi) / 2 - 0.5) < 0.1;
+        },
+        { message: 'the scoped track is framed in its tile', timeout: 10_000 },
+      )
+      .toBe(true);
     expect(errors).toEqual([]);
   } finally {
     await engine.close();

@@ -345,7 +345,7 @@ test('a controller added by address, and one like it, land in the engine’s doc
   ]);
 
   // Add like this… copies the protocol settings and ports of an existing controller.
-  await devices.getByRole('button', { name: 'Add a controller like Garage Art-Net' }).click();
+  await devices.getByRole('button', { name: 'Add like this… (Garage Art-Net)' }).click();
   sheet = page.getByRole('dialog', { name: 'Add a controller like Garage Art-Net' });
   await sheet.getByRole('textbox', { name: 'Address' }).fill('127.0.0.2');
   await sheet.getByRole('button', { name: 'Add controller' }).click();
