@@ -394,6 +394,31 @@ assuming fast division stays within 2.5 ULP (the Metal Shading Language fast-mat
 FMA contraction is not perturbed. It can only move intended sawtooth wraps (`gradient` repeat)
 by ULPs at the pixel where the wrap lands.
 
+Deliberate step nodes (`ctl.quantize`, and `fx.posterize` / `fx.threshold` with zero
+smoothness) are exact in their own arithmetic. A value exactly on a multiple or a tie snaps the
+same way on every backend, because the snap uses the exact `Mod`, never a quotient. Their
+*input*, though, is whatever upstream produced, and the parity budget lets that differ between
+backends. Two things cause it: f16 intermediates between unfused kernels (about 1e-4 near
+0.4), and FMA contraction. An input within that budget of a step boundary can therefore snap to
+the neighbouring step on a conforming device. This is inherent to a hard step, not a node
+defect.
+
+The tests encode it as follows:
+* `gpu_parity::chain_project` feeds step nodes an exact solid source (`STEP_SOURCE_COLOR`:
+  f16- and f32-exact, off every dyadic boundary). The catalogue sweep therefore compares their
+  kernels exactly.
+* `gpu_parity::step_parity_case` covers computed inputs (gradient → quantize, floor / ceil /
+  round, ±2 ULP quotients). It renders the step's input on the CPU and requires every
+  mismatch to meet two conditions:
+  * it is exactly one step;
+  * the CPU's input lies within the parity tolerance of the boundary between the two
+    results.
+
+  The off-grid gradient cases hit that path on lavapipe (2–3 pixels per case).
+
+The rule was found by a WARP CI run on PR #9. There, a gradient → `quantize ceil 0.125` preset
+gave CPU 0.75 and GPU 0.625 at a pixel whose input sits on the boundary 0.625.
+
 ## 6. RT-safety and GPU resource lifetime review
 
 * **Render steady state.** `GpuShow::render` does no allocation in our code. Per-instance control

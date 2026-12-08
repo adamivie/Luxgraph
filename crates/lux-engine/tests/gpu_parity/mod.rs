@@ -145,6 +145,15 @@ pub(crate) fn chain_project(
                 .map_or("lux.gen.gradient@1", |d| d.ty)
         }
     };
+    // A deliberate step node is fed an exact solid source (see [`STEP_SOURCE_COLOR`]).
+    let solid = desc("lux.gen.solid@1").outputs[0].ty;
+    let pick_step = |want: &PortTypeSpec| -> &'static str {
+        if compatible(&solid, want) {
+            "lux.gen.solid@1"
+        } else {
+            pick(want)
+        }
+    };
     let mut doc = ChainDoc::new(params);
     let mut prev: Option<(usize, String, PortTypeSpec)> = None;
     let all = chain
@@ -154,6 +163,8 @@ pub(crate) fn chain_project(
     for ty in all {
         let d = desc(ty);
         let me = doc.add(ty);
+        let step = STEP_NODES.contains(&ty);
+        doc.step_source = step;
         for (j, inp) in d.inputs.iter().enumerate() {
             let upstream = if j == 0 { prev.take() } else { None };
             match upstream {
@@ -163,12 +174,17 @@ pub(crate) fn chain_project(
                 // An upstream of another type is left dangling: the node under test gets a
                 // source of its own input type instead.
                 up if inp.required || up.is_some() => {
-                    let (s, out) = doc.feed(&inp.ty, 0, &pick, &desc);
+                    let (s, out) = if step {
+                        doc.feed(&inp.ty, 0, &pick_step, &desc)
+                    } else {
+                        doc.feed(&inp.ty, 0, &pick, &desc)
+                    };
                     doc.link(s, &out, me, inp.key);
                 }
                 _ => {}
             }
         }
+        doc.step_source = false;
         prev = d.outputs.first().map(|o| (me, o.key.to_string(), o.ty));
     }
     let ChainDoc { nodes, edges, .. } = doc;
@@ -202,11 +218,27 @@ fn compatible(
     }
 }
 
+/// Nodes that are a deliberate hard step at their defaults: the output jumps a whole step at
+/// exact input values, with no anti-aliasing ramp.
+pub(crate) const STEP_NODES: &[&str] = &["lux.ctl.quantize@1"];
+
+/// The solid colour fed to a [`STEP_NODES`] node in [`chain_project`]. A computed input (such
+/// as a `gen.gradient` mix) reaches a GPU kernel through an f16 intermediate and through
+/// arithmetic the WGSL accuracy table lets round differently. Where it lands within that
+/// rounding of a step boundary, the step can go either way on a conforming device: inherent to
+/// a hard step, not a parity defect (M1d-VERIFICATION, Precision contract). These components
+/// are exact in f16 and f32 and lie off every boundary of a dyadic step ≥ 1/16, so the
+/// catalogue sweep compares the step kernels exactly. Computed inputs are covered by
+/// [`step_parity_case`].
+pub(crate) const STEP_SOURCE_COLOR: [f32; 3] = [0.8125, 0.4375, 0.1875];
+
 /// Nodes and edges of a [`chain_project`] graph under construction.
 struct ChainDoc<'p> {
     nodes: serde_json::Map<String, Value>,
     edges: serde_json::Map<String, Value>,
     params: &'p dyn Fn(&str) -> Value,
+    /// Sources added now feed a [`STEP_NODES`] node.
+    step_source: bool,
 }
 
 impl<'p> ChainDoc<'p> {
@@ -215,6 +247,7 @@ impl<'p> ChainDoc<'p> {
             nodes: serde_json::Map::new(),
             edges: serde_json::Map::new(),
             params,
+            step_source: false,
         }
     }
 
@@ -226,9 +259,16 @@ impl<'p> ChainDoc<'p> {
     fn add(&mut self, ty: &str) -> usize {
         let i = self.nodes.len();
         let id = Self::nid(i);
+        let mut params = (self.params)(ty);
+        if self.step_source
+            && ty == "lux.gen.solid@1"
+            && let Some(p) = params.as_object_mut()
+        {
+            p.entry("color").or_insert(json!(STEP_SOURCE_COLOR));
+        }
         self.nodes.insert(
             id.clone(),
-            json!({ "id": id, "ty": ty, "params": (self.params)(ty),
+            json!({ "id": id, "ty": ty, "params": params,
                     "pos": [i as f32 * 200.0, 0.0] }),
         );
         i
@@ -291,6 +331,122 @@ pub(crate) fn catalogue_types() -> Vec<&'static str> {
 /// Renders `project` for `frames` frames on the CPU and on `ctx` with `fusion` and asserts
 /// parity. Returns whether graph 1 ran its kernels on the GPU (`false`: reported CPU
 /// fallback).
+/// Prepares `project` (playing, error-free) with `fusion`, on the CPU or on `gpu` with
+/// frame-exact (synchronous) downloads.
+pub(crate) fn case_prepared(
+    name: &str,
+    project: &Path,
+    fusion: FusionMode,
+    gpu: Option<&Arc<GpuContext>>,
+) -> Prepared {
+    let mut opts = EngineOptions::new(project);
+    opts.play = true;
+    let mut p = prepare(&opts).unwrap();
+    let errors: Vec<_> = p
+        .show()
+        .diagnostics
+        .iter()
+        .chain(&p.load_diagnostics)
+        .filter(|d| d.severity == lux_core::diag::Severity::Error)
+        .map(|d| format!("{}: {}", d.code, d.message))
+        .collect();
+    assert!(errors.is_empty(), "{name}: {errors:?}");
+    p.compiler.reset();
+    p.compiler.set_fusion(fusion);
+    if let Some(ctx) = gpu {
+        p.compiler
+            .set_gpu(Some(Arc::clone(ctx)), Latency::Synchronous);
+    }
+    p.swap = p.compiler.compile(&p.document, p.render_hz).unwrap();
+    p
+}
+
+/// Snap rule of a step node, for [`step_parity_case`].
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum StepMode {
+    Floor,
+    Ceil,
+    Round,
+}
+
+/// Parity of a deliberate step node fed a *computed* input. `input` renders the step's input
+/// (the same chain with the step passing values through); `project` renders the stepped chain.
+/// Every pixel must match within [`tolerance`], except where the CPU's own input lies within
+/// [`tolerance`] of the boundary between the CPU and GPU results. The parity budget lets the
+/// GPU's input differ by that much (f16 intermediates, FMA contraction, quotients within the
+/// WGSL bound), so either side of that boundary is a conforming result. Such a pixel must still
+/// be exactly one step off, on the boundary next to the input. Returns how many pixel-planes
+/// were ambiguous.
+pub(crate) fn step_parity_case(
+    ctx: &Arc<GpuContext>,
+    name: &str,
+    input: &Path,
+    project: &Path,
+    step: f32,
+    mode: StepMode,
+    frames: usize,
+) -> usize {
+    let fusion = FusionMode::Off;
+    let gpu = case_prepared(name, project, fusion, Some(ctx));
+    assert_eq!(gpu.show().backend, BackendKind::Gpu, "{name}");
+    let on_gpu = matches!(
+        gpu.swap.gpu.as_ref().expect("GPU half").instances().first(),
+        Some(GpuInstance::Kernels(_))
+    );
+    assert!(on_gpu, "{name}: the step ran on the CPU fallback");
+    let src = render(case_prepared(name, input, fusion, None), frames, |_, _| {});
+    let cpu = render(
+        case_prepared(name, project, fusion, None),
+        frames,
+        |_, _| {},
+    );
+    let gpu = render(gpu, frames, |_, _| {});
+    let mut ambiguous = 0usize;
+    let mut lit = 0usize;
+    for (f, ((v, c), g)) in src.iter().zip(&cpu).zip(&gpu).enumerate() {
+        assert!(
+            v.len() == g.len() && c.len() == g.len(),
+            "{name}: frame {f} pixel count"
+        );
+        for (p, ((v, c), g)) in v.iter().zip(c).zip(g).enumerate() {
+            for k in 0..5 {
+                let (v, c, g) = (v[k], c[k], g[k]);
+                if (c - g).abs() <= tolerance(c) {
+                    continue;
+                }
+                // Only the colour planes are stepped; white and alpha must match.
+                assert!(
+                    k < 3,
+                    "{name}: frame {f} pixel {p} plane {k}: cpu {c} gpu {g}"
+                );
+                let (lo, hi) = (c.min(g), c.max(g));
+                assert!(
+                    ((hi - lo) - step).abs() <= tolerance(hi),
+                    "{name}: frame {f} pixel {p} plane {k}: cpu {c} gpu {g} are not adjacent                      steps (input {v})"
+                );
+                let boundary = match mode {
+                    StepMode::Floor => hi,
+                    StepMode::Ceil => lo,
+                    StepMode::Round => 0.5 * (lo + hi),
+                };
+                assert!(
+                    (v - boundary).abs() <= tolerance(v),
+                    "{name}: frame {f} pixel {p} plane {k}: cpu {c} gpu {g} differ, but the                      input {v} is not within the parity budget of the step boundary {boundary}"
+                );
+                ambiguous += 1;
+            }
+            if c[..3].iter().any(|x| *x > 1.0e-3) {
+                lit += 1;
+            }
+        }
+    }
+    assert!(lit > 0, "{name}: the comparison is vacuous (all black)");
+    eprintln!(
+        "{name}: GPU == CPU over {frames} frames, {ambiguous} pixel-planes on a step boundary"
+    );
+    ambiguous
+}
+
 pub(crate) fn parity_case(
     ctx: &Arc<GpuContext>,
     name: &str,
@@ -298,28 +454,7 @@ pub(crate) fn parity_case(
     fusion: FusionMode,
     frames: usize,
 ) -> bool {
-    let mk = |gpu: Option<&Arc<GpuContext>>| {
-        let mut opts = EngineOptions::new(project);
-        opts.play = true;
-        let mut p = prepare(&opts).unwrap();
-        let errors: Vec<_> = p
-            .show()
-            .diagnostics
-            .iter()
-            .chain(&p.load_diagnostics)
-            .filter(|d| d.severity == lux_core::diag::Severity::Error)
-            .map(|d| format!("{}: {}", d.code, d.message))
-            .collect();
-        assert!(errors.is_empty(), "{name}: {errors:?}");
-        p.compiler.reset();
-        p.compiler.set_fusion(fusion);
-        if let Some(ctx) = gpu {
-            p.compiler
-                .set_gpu(Some(Arc::clone(ctx)), Latency::Synchronous);
-        }
-        p.swap = p.compiler.compile(&p.document, p.render_hz).unwrap();
-        p
-    };
+    let mk = |gpu: Option<&Arc<GpuContext>>| case_prepared(name, project, fusion, gpu);
     let gpu = mk(Some(ctx));
     assert_eq!(gpu.show().backend, BackendKind::Gpu, "{name}");
     let g = gpu.swap.gpu.as_ref().expect("GPU half");
