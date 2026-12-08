@@ -73,9 +73,8 @@ async fn shader_caches_stay_bounded_and_trimmed_types_come_back() {
         ),
     )
     .await;
-    let mut seq = 3;
     peak = 0;
-    for k in 1..=200 {
+    for (seq, k) in (3u64..).zip(1..=200) {
         c.ok(
             "cmd.apply",
             graph_cmd(
@@ -85,7 +84,6 @@ async fn shader_caches_stay_bounded_and_trimmed_types_come_back() {
             ),
         )
         .await;
-        seq += 1;
         peak = peak.max(shader::cached_len());
     }
     // One type in the document; one more may be prepared between trims.
