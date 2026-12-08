@@ -6,11 +6,19 @@
  * stream delivers them (independent of the display rate). The renderer's own stats are published on `data-*` attributes and
  * `window.__luxgraphPerf` for the Playwright perf test.
  *
- * Owner: stage agent.
+ * `?engine=ws://…/ws&token=…` (M1c-A2 W13): the frames come from an engine
+ * instead, through the app's real path — `EngineClient` and the net worker
+ * (WebSocket, LXB1 reassembly) → the decode worker (LZ4, delta, rgb565) →
+ * the viewport worker. The report then adds decoded frames per second, the
+ * decode time per frame (07 §27.8) and the keyframe requests.
+ *
+ * Owner: stage agent (W13: studio owner).
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { memoryTokenStore } from '@/net';
+import { createEngineConnection, createStudioStore, type EngineConnection } from '@/state';
 import {
   type CameraState,
   gradientColours,
@@ -19,6 +27,7 @@ import {
   type ViewportStats,
   type ViewportToMain,
 } from '@/viewport';
+import { PixelFormat } from '@/preview';
 
 import * as s from './stage.css';
 import { useViewportHost } from './useViewportHost';
@@ -38,12 +47,26 @@ const PERF_CAMERA: CameraState = {
   orthoHalfHeightM: 3,
 };
 
+/** Frames through the engine path (`?engine=`), per one-second window. */
+interface DecodeReport {
+  /** Decoded frames per second, one entry per window (newest last). */
+  readonly fps: readonly number[];
+  /** Mean decode time per frame in the last window, ms. */
+  readonly decodeMs: number;
+  readonly framesDecoded: number;
+  /** `stream.update {force_keyframe}` requests the decoder raised. */
+  readonly keyframeRequests: number;
+  readonly decodeErrors: number;
+}
+
 interface PerfReport {
   readonly pixels: number;
   readonly framesSent: number;
   readonly stats: ViewportStats | null;
   readonly samples: readonly number[];
   readonly backend: string | null;
+  readonly source: 'local' | 'engine';
+  readonly decode: DecodeReport | null;
 }
 
 declare global {
@@ -59,6 +82,14 @@ function staticGradient(): boolean {
   return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('pattern') === 'gradient';
 }
 
+/** `?engine=ws://…/ws&token=…`: stream from an engine instead of the local timer. */
+function engineSource(): { readonly url: string; readonly token: string } | null {
+  if (typeof window === 'undefined') return null;
+  const q = new URLSearchParams(window.location.search);
+  const url = q.get('engine');
+  return url === null || !/^wss?:\/\//.test(url) ? null : { url, token: q.get('token') ?? '' };
+}
+
 function pixelCount(): number {
   if (typeof window === 'undefined') return DEFAULT_PIXELS;
   const raw = new URLSearchParams(window.location.search).get('pixels');
@@ -70,12 +101,15 @@ export default function PerfStage(): React.JSX.Element {
   const box = useRef<HTMLDivElement | null>(null);
   const [pixels] = useState(pixelCount);
   const [gradient] = useState(staticGradient);
+  const [engine] = useState(engineSource);
   const [report, setReport] = useState<PerfReport>({
     pixels,
     framesSent: 0,
     stats: null,
     samples: [],
     backend: null,
+    source: engine === null ? 'local' : 'engine',
+    decode: null,
   });
   const sent = useRef(0);
 
@@ -107,6 +141,7 @@ export default function PerfStage(): React.JSX.Element {
     host.send({ t: 'geometry', topo: stage.topo, geom: stage.geom, lxpg: stage.lxpg.slice(0) });
     host.send({ t: 'frame', what: 'all' });
     host.send({ t: 'mode', colour: 'output', exposure: 1, showUnlit: false, bulbScale: 1, showScenery: true });
+    if (engine !== null) return streamFromEngine(engine, host, sent, setReport);
     if (gradient) {
       const out = new Uint8Array(stage.len * 3);
       gradientColours(stage.len, out);
@@ -150,7 +185,7 @@ export default function PerfStage(): React.JSX.Element {
     return () => {
       clearInterval(timer);
     };
-  }, [host, pixels, gradient]);
+  }, [host, pixels, gradient, engine]);
 
   const fps = report.stats?.fps ?? 0;
   return (
@@ -164,11 +199,117 @@ export default function PerfStage(): React.JSX.Element {
         data-fps={fps.toFixed(1)}
         data-points={report.stats?.points ?? 0}
         data-backend={report.backend ?? ''}
+        data-source={report.source}
       >
         {error === null
-          ? `${pixels.toLocaleString('en-US')} px · ${fps.toFixed(1)} fps · ${report.stats?.points.toLocaleString('en-US') ?? '0'} points · ${report.backend ?? 'starting'}`
+          ? `${pixels.toLocaleString('en-US')} px · ${fps.toFixed(1)} fps · ${report.stats?.points.toLocaleString('en-US') ?? '0'} points · ${report.backend ?? 'starting'}${decodeText(report.decode)}`
           : `Viewport unavailable: ${error}`}
       </output>
     </main>
   );
+}
+
+function decodeText(d: DecodeReport | null): string {
+  if (d === null) return '';
+  return ` · decoded ${(d.fps.at(-1) ?? 0).toFixed(1)} fps · ${d.decodeMs.toFixed(2)} ms/frame`;
+}
+
+type ViewportHostLike = NonNullable<ReturnType<typeof useViewportHost>['host']>;
+
+/**
+ * Opens the master `pixels` stream on an engine and draws its decoded frames,
+ * exactly as `usePixelPreview` does (decoded buffers go to the viewport and
+ * back to the decoder's pool). Returns the cleanup.
+ */
+function streamFromEngine(
+  source: { readonly url: string; readonly token: string },
+  host: ViewportHostLike,
+  sent: { current: number },
+  setReport: (f: (r: PerfReport) => PerfReport) => void,
+): () => void {
+  const conn: EngineConnection = createEngineConnection({
+    url: source.url,
+    authMode: 'token',
+    tokens: memoryTokenStore(source.token),
+    store: createStudioStore(),
+  });
+  const decoder = conn.decoder;
+  if (decoder === null) {
+    conn.dispose();
+    return () => undefined;
+  }
+  const lease = conn.client.openStream({
+    kind: 'pixels',
+    rate_hz: STREAM_HZ,
+    params: { format: 'rgb565', decimate: 1, encoding: 'delta_lz4', tap: 'master' },
+  });
+  let total = 0;
+  let windowFrames = 0;
+  let windowDecodeMs = 0;
+  let keyframes = 0;
+  let errors = 0;
+  const unsubDecoder = decoder.subscribe((msg) => {
+    if (msg.t === 'keyframe_needed') {
+      keyframes += 1;
+      return;
+    }
+    if (msg.t === 'decode_error') {
+      errors += 1;
+      return;
+    }
+    if (msg.t !== 'pixels') return;
+    if (msg.streamId !== lease.streamId() || msg.format !== PixelFormat.rgb565) {
+      decoder.post({ t: 'release', streamId: msg.streamId, buffer: msg.buffer }, [msg.buffer]);
+      return;
+    }
+    total += 1;
+    windowFrames += 1;
+    windowDecodeMs += msg.decodeMs;
+    sent.current = total;
+    window.__luxgraphFramesSent = total;
+    host.send(
+      {
+        t: 'pixels',
+        epoch: msg.epochLo,
+        format: 'rgb565',
+        first: msg.firstPixel,
+        count: msg.count,
+        decimate: msg.decimate,
+        data: msg.buffer,
+        stale: msg.frozen,
+      },
+      [msg.buffer],
+    );
+  });
+  const unsubHost = host.subscribe((msg) => {
+    const id = lease.streamId();
+    if (msg.t === 'pixelsDone' && id !== null)
+      decoder.post({ t: 'release', streamId: id, buffer: msg.data }, [msg.data]);
+  });
+  let last = performance.now();
+  const tick = setInterval(() => {
+    const now = performance.now();
+    const fps = (windowFrames * 1000) / Math.max(1, now - last);
+    const decodeMs = windowFrames === 0 ? 0 : windowDecodeMs / windowFrames;
+    last = now;
+    windowFrames = 0;
+    windowDecodeMs = 0;
+    setReport((r) => ({
+      ...r,
+      decode: {
+        fps: [...(r.decode?.fps ?? []), fps].slice(-120),
+        decodeMs,
+        framesDecoded: total,
+        keyframeRequests: keyframes,
+        decodeErrors: errors,
+      },
+    }));
+  }, 1000);
+  return () => {
+    clearInterval(tick);
+    unsubDecoder();
+    unsubHost();
+    lease.release();
+    conn.dispose();
+  };
 }

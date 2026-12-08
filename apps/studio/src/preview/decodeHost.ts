@@ -78,6 +78,8 @@ export interface DecodedFrameMsg {
   readonly format: number;
   readonly tap: number;
   readonly decimate: number;
+  /** Decode time of this frame (07 §27.8 telemetry; the perf harness reports it). */
+  readonly decodeMs: number;
   /** Pixel bytes are `new Uint8Array(buffer, 0, length)`; post the buffer back with `release`. */
   readonly buffer: ArrayBuffer;
   readonly length: number;
@@ -277,6 +279,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
         format: r.format,
         tap: r.tap,
         decimate: r.decimate,
+        decodeMs: now() - startedAt,
         buffer,
         length: r.pixels.length,
       },

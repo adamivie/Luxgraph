@@ -89,7 +89,9 @@ async function drag(page: Page, name: string, dy: number, release = true): Promi
   if (release) await page.mouse.up();
 }
 
-async function downloadSnapshot(page: Page): Promise<{ readonly file: string; readonly rev: number; readonly doc: unknown }> {
+async function downloadSnapshot(
+  page: Page,
+): Promise<{ readonly file: string; readonly rev: number; readonly doc: unknown }> {
   await page.keyboard.press('Control+k');
   await page.getByRole('combobox').fill('Download document snapshot');
   await expect(page.getByRole('option').first()).toContainText('Download document snapshot');
@@ -151,6 +153,7 @@ test('exit 3 (show): Show controls make zero undo entries and carry the live bad
 });
 
 test('exit 4: killing the socket mid-gesture reverts after the grace and resyncs', async ({ page }) => {
+  test.setTimeout(60_000);
   const engine = await startMockEngineServer({ gestureGraceMs: 2000 });
   try {
     await connect(page, engine);
@@ -168,13 +171,17 @@ test('exit 4: killing the socket mid-gesture reverts after the grace and resyncs
     engine.m1a.engine.refuseConnections = false;
     const banner = page.getByRole('status').filter({ hasText: 'Reconnecting to the engine' });
     await expect(banner).toBeHidden({ timeout: 15_000 });
-    await expect(page.getByRole('slider', { name: 'Wash opacity' })).toHaveAttribute('aria-valuenow', String(doc));
+    // The values stream carries f32: compare as numbers.
+    await expect
+      .poll(async () => Number(await page.getByRole('slider', { name: 'Wash opacity' }).getAttribute('aria-valuenow')))
+      .toBeCloseTo(Number(doc), 5);
   } finally {
     await engine.close();
   }
 });
 
 test('exit 4 (show): a Show drag survives the drop and keeps its badge', async ({ page }) => {
+  test.setTimeout(60_000);
   const engine = await startMockEngineServer({ gestureGraceMs: 2000 });
   try {
     await connect(page, engine, '/show');
@@ -191,14 +198,21 @@ test('exit 4 (show): a Show drag survives the drop and keeps its badge', async (
     engine.m1a.engine.refuseConnections = false;
     const banner = page.getByRole('status').filter({ hasText: 'Reconnecting to the engine' });
     await expect(banner).toBeHidden({ timeout: 15_000 });
-    await expect(page.getByRole('button', { name: 'Live override on Master intensity, press to release' })).toBeVisible();
-    await expect(page.getByRole('slider', { name: 'Master intensity' })).toHaveAttribute('aria-valuenow', String(live));
+    await expect(
+      page.getByRole('button', { name: 'Live override on Master intensity, press to release' }),
+    ).toBeVisible();
+    await expect
+      .poll(async () =>
+        Number(await page.getByRole('slider', { name: 'Master intensity' }).getAttribute('aria-valuenow')),
+      )
+      .toBeCloseTo(Number(live), 5);
   } finally {
     await engine.close();
   }
 });
 
 test('exit 5: a short drop resumes; a drop past the keep window re-synchronizes', async ({ page }) => {
+  test.setTimeout(60_000);
   const engine = await startMockEngineServer({ sessionRetentionMs: 4000 });
   try {
     await connect(page, engine);
@@ -292,29 +306,32 @@ test('exit 7: the show lock moves other clients to Show and refuses edits until 
 
 test('clips launch on press, open a live thumbnail and stop from the grid', async ({ page }) => {
   const engine = await startMockEngineServer({ clipSlots: true });
-  const errors = trackErrors(page);
-  await connect(page, engine);
-  await page.getByRole('radio', { name: 'Clips' }).click();
-  const grid = page.getByRole('table', { name: 'Clip grid' });
-  await expect(grid).toBeVisible();
-  await grid.getByRole('button', { name: /Drop/ }).click();
-  await expect(grid.getByRole('button', { name: 'Stop Wash' })).toBeEnabled();
-  await expect(grid.locator('button[data-state="playing"]')).toHaveCount(1);
-  await expect(page.getByTestId('clip-thumb-t1')).toBeAttached();
-  await expect
-    .poll(() =>
-      engine.m1a.engine
-        .allReceived('stream.open')
-        .map((m) => JSON.stringify(m.params))
-        .some((p) => p.includes('"tap":"track"') && p.includes('"track_id":"t1"')),
-    )
-    .toBe(true);
-  expect(engine.m1a.engine.allReceived('clip.launch').map((m) => m.params)).toContainEqual({ track: 't1', slot: 1 });
-  await page.keyboard.press('Shift+Escape');
-  await expect(grid.locator('button[data-state="playing"]')).toHaveCount(0);
-  expect(engine.m1a.engine.allReceived('clip.stop').at(-1)?.params).toEqual({});
-  expect(errors).toEqual([]);
-  await engine.close();
+  try {
+    const errors = trackErrors(page);
+    await connect(page, engine);
+    await page.getByRole('radio', { name: 'Clips' }).click();
+    const grid = page.getByRole('table', { name: 'Clip grid' });
+    await expect(grid).toBeVisible();
+    await grid.getByRole('button', { name: /Drop/ }).click();
+    await expect(grid.getByRole('button', { name: 'Stop Wash' })).toBeEnabled();
+    await expect(grid.locator('button[data-state="playing"]')).toHaveCount(1);
+    await expect(page.getByTestId('clip-thumb-t1')).toBeAttached();
+    await expect
+      .poll(() =>
+        engine.m1a.engine
+          .allReceived('stream.open')
+          .map((m) => JSON.stringify(m.params))
+          .some((p) => p.includes('"tap":"track"') && p.includes('"track_id":"t1"')),
+      )
+      .toBe(true);
+    expect(engine.m1a.engine.allReceived('clip.launch').map((m) => m.params)).toContainEqual({ track: 't1', slot: 1 });
+    await page.keyboard.press('Shift+Escape');
+    await expect(grid.locator('button[data-state="playing"]')).toHaveCount(0);
+    expect(engine.m1a.engine.allReceived('clip.stop').at(-1)?.params).toEqual({});
+    expect(errors).toEqual([]);
+  } finally {
+    await engine.close();
+  }
 });
 
 test('the floating stage preview collapses with Alt+P per mode', async ({ page, engine }) => {

@@ -1,7 +1,9 @@
 /**
- * Renderer perf (docs/dev/M1c-frontend.md §7, 07 §5.5): the `/__perf/stage`
- * harness streams 1 M decimated pixels of a synthetic stage at 60 Hz through
- * the real viewport worker; the renderer must hold 60 fps.
+ * Renderer perf (docs/dev/M1c-frontend.md §7, 07 §5.5; M1c-A2 W13): the
+ * `/__perf/stage` harness receives 1 M pixels of a synthetic stage at 60 Hz
+ * as LXB1 frames (rgb565, delta + LZ4) from a WebSocket fixture
+ * (`fixtures/perfStreamServer.ts`) through the app's real path — net worker →
+ * decode worker → viewport worker; the renderer must hold 60 fps.
  *
  * The 60 fps target is for a hardware GPU. Under SwiftShader (the pinned CI
  * image has no GPU) drawing 1 M bulbs at 1440 × 900 takes the CPU rasteriser
@@ -16,7 +18,9 @@
  * Owner: stage agent.
  */
 
-import { expect, test } from '@playwright/test';
+import { expect, type Page, test } from '@playwright/test';
+
+import { type PerfStreamServer, startPerfStreamServer } from './fixtures/perfStreamServer';
 
 interface PerfWindow {
   readonly __luxgraphFramesSent?: number;
@@ -26,6 +30,14 @@ interface PerfWindow {
     readonly samples: readonly number[];
     readonly backend: string | null;
     readonly stats: { readonly fps: number; readonly points: number; readonly uploadMs: number } | null;
+    readonly source: 'local' | 'engine';
+    readonly decode: {
+      readonly fps: readonly number[];
+      readonly decodeMs: number;
+      readonly framesDecoded: number;
+      readonly keyframeRequests: number;
+      readonly decodeErrors: number;
+    } | null;
   };
 }
 
@@ -37,8 +49,17 @@ function minFps(software: boolean): number {
 }
 
 test('holds the frame rate at 1 M decimated pixels', async ({ page }) => {
-  test.setTimeout(150_000);
-  await page.goto('/__perf/stage');
+  test.setTimeout(180_000);
+  const engine = await startPerfStreamServer(1_000_000);
+  try {
+    await run(page, engine);
+  } finally {
+    await engine.close();
+  }
+});
+
+async function run(page: Page, engine: PerfStreamServer): Promise<void> {
+  await page.goto(`/__perf/stage?engine=${encodeURIComponent(engine.url)}&token=perf`);
   const readout = page.getByTestId('perf-readout');
   await expect(readout).toHaveAttribute('data-backend', /webgl2|webgpu/, { timeout: 30_000 });
   const renderer = await page.evaluate(() => {
@@ -103,9 +124,28 @@ test('holds the frame rate at 1 M decimated pixels', async ({ page }) => {
   // workers) 50 ms still catches any frame work landing on the main thread.
   expect(ui.samples).toBeGreaterThan(100);
   expect(ui.p95).toBeLessThanOrEqual(software ? 50 : 12);
-  // The feed (one 3 MB frame every 16.7 ms) never stalls the main thread.
+  // Frames keep flowing through the net and decode workers while the main thread only forwards
+  // the decoded buffers to the viewport (one 2 MB rgb565 frame every 16.7 ms on the wire).
+  expect(report.source).toBe('engine');
   const sentRate = ((sentAfter - sentBefore) * 1000) / Math.max(1, elapsed);
-  expect(sentRate).toBeGreaterThan(30);
+  const decode = report.decode;
+  expect(decode).not.toBeNull();
+  if (decode === null) return;
+  const decodedWindows = decode.fps.slice(-5);
+  const decodedMedian = [...decodedWindows].sort((a, b) => a - b)[Math.floor(decodedWindows.length / 2)] ?? 0;
+  test.info().annotations.push({
+    type: 'perf',
+    description: `decode worker: ${decodedMedian.toFixed(1)} frames/s, ${decode.decodeMs.toFixed(2)} ms per frame, ${String(decode.framesDecoded)} decoded, ${String(decode.keyframeRequests)} keyframe requests, fixture sent ${String(engine.framesSent())}`,
+  });
+  // Software (SwiftShader shares the CPUs with the decoder and the fixture): the stream still flows.
+  expect(sentRate).toBeGreaterThan(software ? 10 : 30);
+  expect(decodedMedian).toBeGreaterThanOrEqual(software ? 10 : 55);
+  // Decode time per frame (07 §27.8): well inside a 60 Hz frame on hardware.
+  expect(decode.decodeMs).toBeLessThan(software ? 100 : 8);
+  // No keyframe-request loop: the stream starts on a keyframe and deltas apply cleanly.
+  expect(decode.decodeErrors).toBe(0);
+  expect(decode.keyframeRequests).toBeLessThanOrEqual(2);
+  expect(engine.keyframeRequests()).toBeLessThanOrEqual(2);
   // One coalesced texture upload per drawn frame, not one per received frame.
   expect(report.stats?.uploadMs ?? 0).toBeLessThan(software ? 50 : 4);
-});
+}

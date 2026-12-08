@@ -179,6 +179,10 @@ async fn clip_launch_and_stop_report_session_state() {
     assert_eq!(r["error"]["data"]["path"], "track", "{r}");
 
     // An empty slot without a stop button is refused; with one, launching it stops.
+    c.notes.retain(|n| n["method"] != "live.state");
+    let before = c.note("live.state").await["params"]["epoch"]
+        .as_u64()
+        .unwrap();
     c.ok(
         "cmd.apply",
         json!({"seq": 1, "commands": [
@@ -187,6 +191,19 @@ async fn clip_launch_and_stop_report_session_state() {
             {"kind": "mixer", "args": {"op": "add_clip_slot", "track": T_PROJECTOR}}]}),
     )
     .await;
+    // Launch only once the structural edit is installed: a live value resolved against the
+    // previous epoch is discarded by Render if the swap lands first (known gap, M1c-A2 §6).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let n = c.note("live.state").await;
+        if n["params"]["epoch"].as_u64().unwrap() > before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the clip slot edit never installed"
+        );
+    }
     let r = c
         .call("clip.launch", json!({"track": T_PROJECTOR, "slot": 2}))
         .await;
