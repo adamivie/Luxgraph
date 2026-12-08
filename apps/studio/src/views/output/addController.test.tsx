@@ -249,7 +249,7 @@ describe('Add controller sheet', () => {
   it('"Add like this…" pre-fills from a controller with an empty address', async () => {
     const h = renderShell({ path: '/output' });
     await h.connect();
-    fireEvent.click(await screen.findByRole('button', { name: 'Add a controller like Stage left' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Add like this… (Stage left)' }));
     const dialog = screen.getByRole('dialog', { name: 'Add a controller like Stage left' });
     expect(within(dialog).getByRole('textbox', { name: 'Name' })).toHaveValue('Stage left 2');
     expect(within(dialog).getByRole('textbox', { name: 'Address' })).toHaveValue('');

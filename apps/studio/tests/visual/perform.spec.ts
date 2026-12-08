@@ -109,11 +109,7 @@ test('mixer strips keep equal fader heights with and without inserts (C1)', asyn
   const engine = await startMockEngineServer({ inserts: true });
   try {
     await open(page, engine, '/perform');
-    const fader = (track: string) =>
-      page
-        .getByRole('region', { name: `Track ${track}` })
-        .getByRole('slider')
-        .first();
+    const fader = (track: string) => page.getByRole('slider', { name: `${track} opacity` });
     const boxes = await Promise.all(['Wash', 'Beams', 'Strobe'].map((t) => fader(t).boundingBox()));
     const heights = boxes.map((b) => Math.round(b?.height ?? 0));
     const tops = boxes.map((b) => Math.round(b?.y ?? 0));

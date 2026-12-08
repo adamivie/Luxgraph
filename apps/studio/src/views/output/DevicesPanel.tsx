@@ -176,7 +176,7 @@ function ControllerRow({
               output.getState().setAddSheet({ k: 'adopt', from: c.id });
             }}
           >
-            Add like this…<span className={css.srOnly}> ({c.name})</span>
+            Add like this… <span className={css.srOnly}>({c.name})</span>
           </Button>
         </span>
       </td>

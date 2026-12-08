@@ -214,7 +214,13 @@ test.describe('design system goldens', () => {
     const overlapX = Math.min(p.x + p.width, t.x + t.width) - Math.max(p.x, t.x);
     const overlapY = Math.min(p.y + p.height, t.y + t.height) - Math.max(p.y, t.y);
     expect(overlapX <= 0 || overlapY <= 0).toBe(true);
-    await page.mouse.move(1, 1);
+    // ...and it stays on screen (the page's containing block is not the viewport).
+    expect(t.x).toBeGreaterThanOrEqual(0);
+    expect(t.y).toBeGreaterThanOrEqual(0);
+    expect(t.x + t.width).toBeLessThanOrEqual(560);
+    expect(t.y + t.height).toBeLessThanOrEqual(700);
+    // Park the pointer on the page margin (the top-left corner would show a toolbar tooltip).
+    await page.mouse.move(552, 300);
     await expect(page).toHaveScreenshot('vd3-toast-beside-popover.png');
   });
 

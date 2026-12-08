@@ -120,6 +120,15 @@ export function ToastRegion({ queue, inline = false, anchorRef, anchorInset = 12
         el.style.visibility = '';
         el.style.right = `${String(placed.right)}px`;
         el.style.bottom = `${String(placed.bottom)}px`;
+        // An ancestor with a transform, filter or containment is the stack's containing block
+        // instead of the viewport: shift by where it actually landed, so the insets hold on screen.
+        const at = el.getBoundingClientRect();
+        const dx = at.right - (viewport.width - placed.right);
+        const dy = at.bottom - (viewport.height - placed.bottom);
+        if (at.width > 0 && (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5)) {
+          el.style.right = `${String(placed.right + dx)}px`;
+          el.style.bottom = `${String(placed.bottom + dy)}px`;
+        }
       }
       if (wasDeferred !== deferred.current) syncPaused();
     };
@@ -128,8 +137,11 @@ export function ToastRegion({ queue, inline = false, anchorRef, anchorInset = 12
     const anchor = anchorRef?.current ?? null;
     if (anchor !== null) stops.push(observeResize(anchor, layout));
     window.addEventListener('resize', layout);
+    // A containing block other than the viewport moves with scrolling.
+    window.addEventListener('scroll', layout, { capture: true, passive: true });
     return () => {
       window.removeEventListener('resize', layout);
+      window.removeEventListener('scroll', layout, { capture: true });
       for (const stop of stops) stop();
       if (deferred.current) {
         deferred.current = false;
