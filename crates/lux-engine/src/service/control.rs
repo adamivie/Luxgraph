@@ -1234,7 +1234,9 @@ impl ControlService {
                     })
                 })
             }
-            RequestBody::StreamClose { stream_id } if self.telemetry.contains(client, *stream_id) => {
+            RequestBody::StreamClose { stream_id }
+                if self.telemetry.contains(client, *stream_id) =>
+            {
                 self.telemetry.close(client, *stream_id);
                 if !self.telemetry.active() {
                     let _ = self.host.set_frame_telemetry(false);

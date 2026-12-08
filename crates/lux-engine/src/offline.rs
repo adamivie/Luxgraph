@@ -147,8 +147,7 @@ impl Offline {
     /// Turns per-node timing on Render on or off (what a `telemetry_frames` subscriber does
     /// on the serving engine; M1c-C1 X5).
     pub fn set_node_timing(&self, on: bool) {
-        self.node_timing
-            .store(on, Ordering::Relaxed);
+        self.node_timing.store(on, Ordering::Relaxed);
     }
 
     /// The newest frame stats [`Offline::housekeeping`] drained.

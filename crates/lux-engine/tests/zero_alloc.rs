@@ -130,9 +130,7 @@ fn steady_state_on(
     // Per-node timing on (M1c-C1 X5: what a `telemetry_frames` subscriber turns on): graph
     // steps are timed on the CPU and, with timestamp queries, kernels on the GPU.
     off.set_node_timing(true);
-    let gpu_timed = gpu.is_some_and(|c| {
-        c.timestamps() == lux_render::gpu::GpuTimestamps::Measured
-    });
+    let gpu_timed = gpu.is_some_and(|c| c.timestamps() == lux_render::gpu::GpuTimestamps::Measured);
     let mut node_frames = 0u32;
     let mut gpu_frames = 0u32;
     let mut violations = 0u64;

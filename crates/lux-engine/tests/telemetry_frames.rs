@@ -50,7 +50,10 @@ async fn session(gpu: GpuMode, name: &str) -> Option<(String, GpuTiming, Vec<Tel
     let served = Served::start(opts);
     let mut c = Client::connect(served.addr, &served.token).await;
     let status = c.ok("engine.status", json!({})).await;
-    let backend = status["backend"].as_str().unwrap_or("cpu").to_owned();
+    let backend = status["backend"]["kind"]
+        .as_str()
+        .unwrap_or("cpu")
+        .to_owned();
     if gpu != GpuMode::Off && backend != "gpu" {
         eprintln!("SKIP {name}: no GPU adapter ({status})");
         drop(c);
@@ -103,7 +106,11 @@ async fn session(gpu: GpuMode, name: &str) -> Option<(String, GpuTiming, Vec<Tel
     c.ok("stream.close", json!({"stream_id": id})).await;
     // Closed: nothing more arrives.
     let _ = c.telemetry_within(Duration::from_millis(300)).await;
-    assert!(c.telemetry_within(Duration::from_millis(500)).await.is_none());
+    assert!(
+        c.telemetry_within(Duration::from_millis(500))
+            .await
+            .is_none()
+    );
     drop(c);
     served.stop();
     Some((backend, timing.expect("a telemetry message"), records))
@@ -116,11 +123,14 @@ fn check_common(records: &[TelemetryRecord]) {
         assert_eq!(w[1].frame, w[0].frame + 1, "frames are contiguous");
     }
     let with_nodes = records.iter().filter(|r| !r.nodes.is_empty()).count();
-    assert!(with_nodes * 2 > records.len(), "most frames carry node timings");
+    assert!(
+        with_nodes * 2 > records.len(),
+        "most frames carry node timings"
+    );
     // Node CPU times are measured inside the graphs phase (5 % plus clock granularity).
     for r in records {
-        let nodes: u64 = r.nodes.iter().map(|n| u64::from(n.cpu_ns)).sum::<u64>()
-            + u64::from(r.other_nodes_ns);
+        let nodes: u64 =
+            r.nodes.iter().map(|n| u64::from(n.cpu_ns)).sum::<u64>() + u64::from(r.other_nodes_ns);
         let graphs = u64::from(r.phase_ns[3]);
         assert!(
             nodes <= graphs + graphs / 20 + 200_000,

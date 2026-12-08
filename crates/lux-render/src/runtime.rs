@@ -766,8 +766,8 @@ impl GraphRuntime {
             if let Some((i, t0)) = open
                 && let Some(ns) = step_ns.get_mut(i)
             {
-                let d = u32::try_from(now.saturating_duration_since(t0).as_nanos())
-                    .unwrap_or(u32::MAX);
+                let d =
+                    u32::try_from(now.saturating_duration_since(t0).as_nanos()).unwrap_or(u32::MAX);
                 *ns = ns.saturating_add(d);
             }
         };

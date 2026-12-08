@@ -163,8 +163,22 @@ export interface PerfScope {
   readonly owner: unknown;
 }
 
+/** JSON with object keys sorted, so owners compare by content whatever their key order. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  if (typeof v === 'object' && v !== null) {
+    const r = v as Record<string, unknown>;
+    return `{${Object.keys(r)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical(r[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(v) ?? 'null';
+}
+
+/** The engine serializes owners with its own key order (`clip` before `track`). */
 function sameOwner(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return canonical(a) === canonical(b);
 }
 
 /** The layout instances a scope covers. */

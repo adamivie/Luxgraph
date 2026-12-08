@@ -12,8 +12,8 @@ import { expect, openStudio, test, trackErrors } from './fixtures/test';
  *   and the engine's "required input not connected" diagnostic (E0103)
  *   clears — checked on the engine with `doc.get` and `graph.diagnostics`;
  * - test 8: with 12 visible nodes the Studio holds at most 8 `node_tap`
- *   streams (counted on the wire, and the engine refuses a probe's taps once
- *   its 8 slots are taken); a scripted pan opens and closes none; selecting a
+ *   streams (counted on the wire; the engine's budget is per session, so a
+ *   probe still gets its own 8 before Busy); a scripted pan opens and closes none; selecting a
  *   node changes the set after settle.
  *
  * Owner: panels agent.
@@ -105,7 +105,7 @@ function watchTaps(page: Page): {
   return { opens: () => [...opens], closes: () => closes, held: () => live.size };
 }
 
-/** How many `node_tap` streams a probe can still open before the engine answers Busy. */
+/** How many `node_tap` streams a probe can still open before the engine answers Busy (with a message). */
 async function freeTapSlots(probe: EngineProbe, graph: string, nodeId: string): Promise<number> {
   const opened: number[] = [];
   try {
@@ -217,9 +217,10 @@ test('07 §27.6 test 8: 12 visible nodes → ≤ 8 node taps; none change during
   await page.waitForTimeout(1500);
   const held = taps.held();
   expect(held).toBeLessThanOrEqual(8);
-  // The engine agrees: its 8 global slots minus the Studio's leave the rest for the probe.
+  // The engine's budget is per session (M1c-C1 X7: 8 taps per session and instance from a
+  // 16-slot pool): the Studio's taps leave another session its full 8.
   const first = ids[0] ?? '';
-  expect(await freeTapSlots(probe, graph, first)).toBe(8 - held);
+  expect(await freeTapSlots(probe, graph, first)).toBe(8);
 
   // A scripted pan: no stream opens or closes while it runs.
   const opens = taps.opens().length;

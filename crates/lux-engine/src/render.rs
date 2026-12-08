@@ -28,9 +28,8 @@ use lux_core::clock::{FrameGrid, GridPacer};
 use lux_core::rt::OutputOverrides;
 use lux_core::rt::stats::Phase;
 use lux_core::rt::{
-    ControlEvent, FixedRing, FrameFlags, FrameStats, GPU_NONE, Heartbeat, RtEvent,
-    RtSection, SlotState,
-    SlotTable, ThreadClass, promote_current_thread,
+    ControlEvent, FixedRing, FrameFlags, FrameStats, GPU_NONE, Heartbeat, RtEvent, RtSection,
+    SlotState, SlotTable, ThreadClass, promote_current_thread,
 };
 use lux_core::time::{DeltaNs, Epoch, FrameIndex, MonoNs};
 use lux_core::{Clock, rt_log};

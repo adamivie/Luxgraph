@@ -16,9 +16,7 @@ use lux_api::LuxError;
 use lux_api::control::{StreamFrame, StreamSink};
 use lux_api::proto::TelemetryFramesParams;
 use lux_api::stream::frame::{FrameMeta, split};
-use lux_api::stream::telemetry::{
-    GpuTiming, MAX_RECORDS, NodeFilter, TelemetryHeader, encode,
-};
+use lux_api::stream::telemetry::{GpuTiming, MAX_RECORDS, NodeFilter, TelemetryHeader, encode};
 use lux_api::stream::{FrameFlags, MAX_CHUNK, StreamKind};
 use lux_commands::ClientId;
 use lux_core::rt::FrameStats;
@@ -221,7 +219,9 @@ impl TelemetryStreams {
             let mut msgs: Vec<Arc<[u8]>> = Vec::new();
             if split(&meta, payload, MAX_CHUNK, &mut msgs).is_err() {
                 // Cannot happen with at most MAX_RECORDS records; drop the batch, keep going.
-                s.dropped = s.dropped.saturating_add(u32::try_from(frames.len()).unwrap_or(0));
+                s.dropped = s
+                    .dropped
+                    .saturating_add(u32::try_from(frames.len()).unwrap_or(0));
                 s.backlog.clear();
                 return true;
             }
@@ -250,8 +250,8 @@ impl TelemetryStreams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lux_api::stream::telemetry::decode;
     use lux_api::stream::Lxb1Header;
+    use lux_api::stream::telemetry::decode;
     use lux_core::rt::{GPU_NONE, NodeTiming};
     use lux_core::time::{Epoch, FrameIndex};
 
@@ -275,10 +275,23 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let mut t = TelemetryStreams::default();
         let t0 = Instant::now();
-        t.open(ClientId(1), 9, TelemetryFramesParams::default(), 10.0, tx, t0);
+        t.open(
+            ClientId(1),
+            9,
+            TelemetryFramesParams::default(),
+            10.0,
+            tx,
+            t0,
+        );
         assert!(t.active());
-        t.pump(t0, |o| o.extend([stats(1), stats(2)]), (GpuTiming::CpuBackend, 16_666_666));
-        let m = rx.try_recv().unwrap_or_else(|e| panic!("first message: {e}"));
+        t.pump(
+            t0,
+            |o| o.extend([stats(1), stats(2)]),
+            (GpuTiming::CpuBackend, 16_666_666),
+        );
+        let m = rx
+            .try_recv()
+            .unwrap_or_else(|e| panic!("first message: {e}"));
         assert_eq!(m.stream_id, 9);
         let h = header(&m.bytes);
         assert_eq!(h.kind, StreamKind::Telemetry);
@@ -290,10 +303,20 @@ mod tests {
         assert_eq!(recs[1].frame, 2);
         assert_eq!(recs[0].nodes.len(), 1);
         // Not due yet: frames wait in the backlog.
-        t.pump(t0 + Duration::from_millis(20), |o| o.push(stats(3)), (GpuTiming::CpuBackend, 1));
+        t.pump(
+            t0 + Duration::from_millis(20),
+            |o| o.push(stats(3)),
+            (GpuTiming::CpuBackend, 1),
+        );
         assert!(rx.try_recv().is_err());
-        t.pump(t0 + Duration::from_millis(120), |o| o.push(stats(4)), (GpuTiming::CpuBackend, 1));
-        let m = rx.try_recv().unwrap_or_else(|e| panic!("second message: {e}"));
+        t.pump(
+            t0 + Duration::from_millis(120),
+            |o| o.push(stats(4)),
+            (GpuTiming::CpuBackend, 1),
+        );
+        let m = rx
+            .try_recv()
+            .unwrap_or_else(|e| panic!("second message: {e}"));
         let (_, recs) = decode(&m.bytes[lux_api::stream::HEADER_LEN..])
             .unwrap_or_else(|e| panic!("decode: {e}"));
         assert_eq!(recs.iter().map(|r| r.frame).collect::<Vec<_>>(), [3, 4]);
@@ -311,8 +334,16 @@ mod tests {
         };
         t.open(ClientId(1), 1, p, 1.0, tx, t0 + Duration::from_secs(10));
         let n = MAX_RECORDS as u64 + 10;
-        t.pump(t0, |o| o.extend((0..n).map(stats)), (GpuTiming::Unsupported, 1));
-        t.pump(t0 + Duration::from_secs(10), |_| {}, (GpuTiming::Unsupported, 1));
+        t.pump(
+            t0,
+            |o| o.extend((0..n).map(stats)),
+            (GpuTiming::Unsupported, 1),
+        );
+        t.pump(
+            t0 + Duration::from_secs(10),
+            |_| {},
+            (GpuTiming::Unsupported, 1),
+        );
         let m = rx.try_recv().unwrap_or_else(|e| panic!("message: {e}"));
         let (th, recs) = decode(&m.bytes[lux_api::stream::HEADER_LEN..])
             .unwrap_or_else(|e| panic!("decode: {e}"));
@@ -321,7 +352,11 @@ mod tests {
         assert_eq!(recs.len(), MAX_RECORDS);
         assert!(recs.iter().all(|r| r.nodes.is_empty()));
         drop(rx);
-        t.pump(t0 + Duration::from_secs(20), |o| o.push(stats(1)), (GpuTiming::Unsupported, 1));
+        t.pump(
+            t0 + Duration::from_secs(20),
+            |o| o.push(stats(1)),
+            (GpuTiming::Unsupported, 1),
+        );
         assert!(!t.active());
     }
 

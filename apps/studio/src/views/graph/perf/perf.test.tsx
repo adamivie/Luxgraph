@@ -23,6 +23,7 @@ import {
   PerfAggregator,
   perfBadges,
   type PerfScope,
+  scopeInstances,
 } from './perfModel';
 import { PERF_MAX_NODES, PERF_OVERLAY_PREF, PerfHub, type PerfTimers, type PerfTransport } from './perfStore';
 
@@ -104,6 +105,18 @@ describe('perf model (07 §8.8 R9)', () => {
     expect(l?.instances[0]?.kernels.get(3)).toEqual([1, 2]);
     expect(parsePerfLayout({ epoch: -1, instances: [] })).toBeNull();
     expect(parsePerfLayout(null)).toBeNull();
+  });
+
+  it('matches the clip owner whatever the key order of the engine JSON', () => {
+    const l = parsePerfLayout({
+      epoch: 1,
+      instances: [
+        { idx: 4, graph: 'g', nodes: ['a'], owner: { Clip: { clip: 'c', track: 't', voice: 0 } } },
+        { idx: 5, graph: 'g', nodes: ['a'], owner: { Clip: { clip: 'c2', track: 't', voice: 0 } } },
+      ],
+    });
+    const owner = { Clip: { track: 't', clip: 'c', voice: 0 } };
+    expect(scopeInstances(l, { graph: 'g', chain: [], owner }).map((i) => i.idx)).toEqual([4]);
   });
 
   it('smooths with α = 0.1 and sums every instance of the graph', () => {
