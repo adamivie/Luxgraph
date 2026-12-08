@@ -45,8 +45,7 @@ const rec = (v: unknown): Rec => (typeof v === 'object' && v !== null && !Array.
 const canvasOf = (page: Page): Locator => page.getByRole('application', { name: 'Graph Rainbow chase' });
 const inspector = (page: Page): Locator => page.getByRole('region', { name: 'Right panels' });
 const history = (page: Page): Locator => page.getByRole('region', { name: 'Bottom panels' });
-const nodeCard = (page: Page, id: string): Locator =>
-  page.locator(`[aria-roledescription="node"][data-node="${id}"]`);
+const nodeCard = (page: Page, id: string): Locator => page.locator(`[aria-roledescription="node"][data-node="${id}"]`);
 
 /** The non-ASCII line and the error after it: the squiggle must cover exactly `undefined_level`. */
 const BAD_LINE = '    let shade = /* 🎨 ünïcödé */ undefined_level;';
@@ -227,20 +226,14 @@ test('shader node from a template: UTF-16 diagnostics, apply, params, pixels on 
     expect(await probe.historyLength()).toBe(historyBefore + 2);
 
     // Wire the shader into the track output (Texture → Frame: the compiler's Project converter).
-    await dragWire(
-      page,
-      page.locator(`[data-port="${node}|out|out"]`),
-      page.locator(`[data-port="${OUT}|in|in"]`),
-    );
+    await dragWire(page, page.locator(`[data-port="${node}|out|out"]`), page.locator(`[data-port="${OUT}|in|in"]`));
     await expect
       .poll(async () => JSON.stringify(await probe.docGet(`/graphs/${G}/edges`)))
       .toContain(`"node":"${node}"`);
     expect(JSON.stringify(await probe.docGet(`/graphs/${G}/edges`))).not.toMatch(
       new RegExp(`"from":\\{"node":"${BLEND}"[^}]*\\}[^}]*"to":\\{"node":"${OUT}"`),
     );
-    await expect
-      .poll(() => roofGreen(probe), { message: 'the master stream turns green', timeout: 30_000 })
-      .toBe(true);
+    await expect.poll(() => roofGreen(probe), { message: 'the master stream turns green', timeout: 30_000 }).toBe(true);
 
     // On the wire: arm, then lux-recv decodes green frames (and nothing else).
     await page.getByRole('button', { name: 'Arm outputs' }).click();

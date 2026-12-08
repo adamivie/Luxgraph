@@ -216,13 +216,14 @@ async function run(scenario) {
     if (seen.pending !== '') onLine(seen.pending);
     const verdict = seen.verdict;
 
-    if (exit.code !== 0) return `the app exited with ${String(exit.code ?? exit.signal)} (verdict ${verdict ?? 'none'})`;
-    if (verdict === null || !verdict.startsWith('ok')) return `verdict ${verdict ?? 'none'}`;
+    if (exit.code !== 0)
+      return `the app exited with ${String(exit.code ?? exit.signal)} (verdict ${verdict ?? 'none'})`;
+    if (!(verdict?.startsWith('ok') ?? false)) return `verdict ${verdict ?? 'none'}`;
     const last = pids.at(-1);
     if (last === undefined) return 'no live session was reported';
     if (scenario === 'restart' && pids.length < 2) return `no restarted engine (pids ${pids.join(', ')})`;
-    if (scenario === 'quit-keep' && !/Outputs are armed\./.test(verdict)) return `quit dialog: ${verdict}`;
-    if (scenario === 'quit-stop' && !/Outputs are armed\./.test(verdict)) return `quit dialog: ${verdict}`;
+    if (scenario.startsWith('quit-') && !(verdict?.includes('Outputs are armed.') ?? false))
+      return `quit dialog: ${verdict ?? 'none'}`;
 
     const keeps = scenario === 'attach' || scenario === 'quit-keep';
     if (keeps) {
