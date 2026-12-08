@@ -186,7 +186,9 @@ export function ColorWheel({
         onChange={(l) => {
           setLch({ ...lch, l });
         }}
-        onCommit={() => { onGestureEnd(true); }}
+        onCommit={() => {
+          onGestureEnd(true);
+        }}
       />
       <div className={css.channels}>
         {CHANNELS.map((ch, i) => (

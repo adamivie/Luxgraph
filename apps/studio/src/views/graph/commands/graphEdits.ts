@@ -59,6 +59,16 @@ export interface GraphGhostValue {
 }
 
 /** Parses a ghost value written by {@link applyGraphEdits} (null for other ghosts). */
+/** A ghost edge port: `PortKeyDoc` as `ghostOf` stores it, or wire `PortKey` JSON. */
+function ghostPort(v: unknown): PortKeyDoc | null {
+  if (typeof v !== 'object' || v === null) return null;
+  const r = v as Readonly<Record<string, unknown>>;
+  const dir = r['dir'];
+  const key = r['key'];
+  if ((dir === 'out' || dir === 'in' || dir === 'param') && typeof key === 'string') return { dir, key };
+  return parsePortKey(v);
+}
+
 export function parseGraphGhost(value: unknown): GraphGhostValue | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const r = value as Readonly<Record<string, unknown>>;
@@ -74,8 +84,8 @@ export function parseGraphGhost(value: unknown): GraphGhostValue | null {
     const er = e as Readonly<Record<string, unknown>>;
     const from = er['from'] as Readonly<Record<string, unknown>> | undefined;
     const to = er['to'] as Readonly<Record<string, unknown>> | undefined;
-    const fp = parsePortKey(from?.['port']);
-    const tp = parsePortKey(to?.['port']);
+    const fp = ghostPort(from?.['port']);
+    const tp = ghostPort(to?.['port']);
     const fn = from?.['node'];
     const tn = to?.['node'];
     if (typeof er['id'] !== 'string' || fp === null || tp === null || typeof fn !== 'string' || typeof tn !== 'string')

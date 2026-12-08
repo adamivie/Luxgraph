@@ -173,8 +173,14 @@ interface Target {
 
 /** Un-bloomed bitmap of an image (no WebGL2, or the GL path failed). */
 function plainBitmap(image: RgbaImage): Promise<ImageBitmap> {
-  const data = new ImageData(new Uint8ClampedArray(image.texels), image.w, image.h);
-  return createImageBitmap(data);
+  // A rejection (never a throw): the caller drops the frame and keeps the last bitmap.
+  if (typeof ImageData !== 'function' || typeof createImageBitmap !== 'function')
+    return Promise.reject(new Error('no ImageBitmap support'));
+  try {
+    return createImageBitmap(new ImageData(new Uint8ClampedArray(image.texels), image.w, image.h));
+  } catch (err) {
+    return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+  }
 }
 
 class GlBloom {

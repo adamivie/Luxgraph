@@ -96,6 +96,9 @@ export interface GraphCanvasProps {
   readonly readOnlyReason: string | null;
 }
 
+/** Cards stay mounted this fraction of a screen beyond the viewport (pans reveal no gaps, 07 §8.1). */
+const VISIBLE_MARGIN = 0.25;
+
 /** Screen radius of a port hit (px). */
 const PORT_HIT_PX = 9;
 /** Screen distance of a wire hit (px, 07 §8 "≤ 6 px"). */
@@ -178,7 +181,7 @@ interface Offer {
 }
 
 /** Primary output type colour of a node (blocks LOD, minimap). */
-function blockColor(scene: Scene, types: ResolvedTypes | null, id: EntityId, g: NodeGeometry): string {
+function blockColor(types: ResolvedTypes | null, id: EntityId, g: NodeGeometry): string {
   const out = g.outputs[0];
   const t = out === undefined ? null : shownType(types, id, out);
   return t === null ? tokens.color.port.Geometry : tokens.color.port[portLook(t).color];
@@ -259,9 +262,12 @@ export function GraphCanvas({
   const hasSize = size.w > 0 && size.h > 0;
   const visible = useMemo(() => {
     if (lod === 'blocks') return [];
+    // Until the canvas is measured nothing is mounted (a 2 000-node first render would mount every
+    // card); only without layout (no ResizeObserver, e.g. jsdom) is every node "visible".
+    if (!hasSize && typeof ResizeObserver !== 'undefined') return [];
     const ids = new Set<EntityId>(
       hasSize
-        ? indexed.index.query(visibleWorld(viewport, size.w, size.h, Math.max(size.w, size.h)))
+        ? indexed.index.query(visibleWorld(viewport, size.w, size.h, VISIBLE_MARGIN * Math.max(size.w, size.h)))
         : indexed.scene.nodes.keys(),
     );
     for (const id of selection.nodes) if (indexed.scene.nodes.has(id)) ids.add(id);
@@ -335,7 +341,7 @@ export function GraphCanvas({
       out.push({
         id,
         rect: { x: n.pos[0] + (moving ? dragMemo.dx : 0), y: n.pos[1] + (moving ? dragMemo.dy : 0), w: g.w, h: g.h },
-        color: blockColor(scene, types, id, g),
+        color: blockColor(types, id, g),
         selected: selection.nodes.has(id),
       });
     }
@@ -945,6 +951,14 @@ export function GraphCanvas({
         const n = sc.nodes.get(focused);
         if (n?.subgraph !== null && n !== undefined) enterHost(services, store, latest.current.read.graph, focused);
         else st.select({ nodes: [focused] }, 'replace', focused);
+        return;
+      }
+      // Enter on the canvas itself acts on the primary selection: a selected subgraph host opens.
+      const primary = st.selection.primary;
+      const host = primary === null ? undefined : sc.nodes.get(primary);
+      if (targetEl === rootRef.current && primary !== null && host !== undefined && host.subgraph !== null) {
+        e.preventDefault();
+        enterHost(services, store, latest.current.read.graph, primary);
         return;
       }
     }

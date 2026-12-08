@@ -33,6 +33,8 @@ export interface EngineControls {
   setDevices(payload: unknown): void;
   /** Patches `engine.status` (Perform/Show goldens: show lock, armed, blackout). */
   setStatus(patch: Record<string, unknown>): void;
+  /** Open `node_tap` streams across every session (node editor e2e, test 8). */
+  openNodeTaps(): number;
 }
 
 export interface M1aControls {
@@ -80,6 +82,8 @@ export interface MockEngineServer {
 export interface MockEngineServerOptions {
   /** Replaces the demo document's `stage` (Output goldens: conflicts, overflow). */
   readonly stage?: Record<string, unknown>;
+  /** Graphs merged over the demo document's `graphs` (node editor e2e: a 12-node graph). */
+  readonly graphs?: Record<string, unknown>;
 }
 
 export async function startMockEngineServer(opts: MockEngineServerOptions = {}): Promise<MockEngineServer> {
@@ -88,10 +92,19 @@ export async function startMockEngineServer(opts: MockEngineServerOptions = {}):
   const modulePath = new URL('../../unit/support/m1aEngine.ts', import.meta.url).href;
   const mod: unknown = await import(modulePath);
   if (!isM1aModule(mod)) throw new Error('m1aEngine module has no createM1aEngine');
+  const demo = mod.demoDocument();
   const m1a =
-    opts.stage === undefined
+    opts.stage === undefined && opts.graphs === undefined
       ? mod.createM1aEngine()
-      : mod.createM1aEngine({ doc: { ...mod.demoDocument(), stage: opts.stage } });
+      : mod.createM1aEngine({
+          doc: {
+            ...demo,
+            ...(opts.stage === undefined ? {} : { stage: opts.stage }),
+            ...(opts.graphs === undefined
+              ? {}
+              : { graphs: { ...(demo['graphs'] as Record<string, unknown> | undefined), ...opts.graphs } }),
+          },
+        });
   m1a.engine.setDevices({
     devices: [
       { device: 'c1', state: 'Online', reasons: [], fps: 44, rtt_ms: 2 },

@@ -170,4 +170,11 @@ export { type TreeItem, TreeList, type TreeListProps } from './widgets/TreeList'
 export { Vec3Field, type Vec3FieldProps } from './widgets/Vec3Field';
 // M1c-B2 node editor widgets (panels agent; 07 §8.7 angle and colour params).
 export { AngleDial, angleDelta, type AngleDialProps, pointerAngle } from './widgets/AngleDial';
-export { ColorWheel, type ColorWheelProps, fromWheel, type Rgbw, toWheel, WHEEL_MAX_CHROMA } from './widgets/ColorWheel';
+export {
+  ColorWheel,
+  type ColorWheelProps,
+  fromWheel,
+  type Rgbw,
+  toWheel,
+  WHEEL_MAX_CHROMA,
+} from './widgets/ColorWheel';

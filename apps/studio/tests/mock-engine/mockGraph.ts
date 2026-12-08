@@ -158,6 +158,8 @@ export function expandGraphCommand(doc: Readonly<Record<string, unknown>>, cmd: 
       const key = str(a['param'], 'param');
       const params = isRec(n['params']) ? n['params'] : null;
       const path = `${nodePath(node)}/params/${esc(key)}`;
+      // The same test hook as the generic `set` path: `{__reject: true}` fails validation.
+      if (isRec(a['value']) && a['value']['__reject'] === true) throw new Error('rejected by test');
       if (a['value'] === null || a['value'] === undefined)
         return params?.[key] !== undefined ? [{ path, value: undefined }] : [];
       const sets: GraphSet[] = [];

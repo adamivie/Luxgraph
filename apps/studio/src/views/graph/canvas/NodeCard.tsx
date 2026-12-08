@@ -100,6 +100,7 @@ function NodeCardImpl(props: NodeCardProps): ReactElement {
     `${name}, ${category} node`,
     `${String(g.inputs.length)} ${g.inputs.length === 1 ? 'input' : 'inputs'}`,
     `${String(g.outputs.length)} ${g.outputs.length === 1 ? 'output' : 'outputs'}`,
+    selected ? 'selected' : null,
     node.bypass ? 'bypassed' : null,
     errors > 0 ? `${String(errors)} ${errors === 1 ? 'error' : 'errors'}` : null,
     ghost === 'create' ? 'pending' : ghost === 'remove' ? 'being removed' : null,

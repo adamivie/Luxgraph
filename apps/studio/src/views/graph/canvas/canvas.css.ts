@@ -521,3 +521,27 @@ export const working = style({
   fontSize: vars.type.ui.size.xs,
   color: vars.color.state.ghost,
 });
+
+// ------------------------------------------------------------------ perf harness (/__perf/graph)
+
+export const perfPage = style({
+  position: 'fixed',
+  inset: 0,
+  display: 'flex',
+  background: vars.color.base[0],
+  color: vars.color.text.primary,
+});
+
+export const perfHud = style([
+  glassFloating,
+  {
+    position: 'absolute',
+    top: '8px',
+    left: '8px',
+    zIndex: 3,
+    padding: '6px 10px',
+    fontFamily: vars.type.mono.family,
+    fontSize: vars.type.mono.size.sm,
+    pointerEvents: 'none',
+  },
+]);

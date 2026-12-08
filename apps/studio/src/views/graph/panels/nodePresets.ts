@@ -69,18 +69,30 @@ export function createNodePresetLibrary(
   mint: () => string = () => crypto.randomUUID(),
 ): NodePresetLibrary {
   const read = (): readonly NodePresetEntry[] => prefs.get(NODE_PRESETS_PREF, parseNodePresets, []);
+  // `list` must return the same array until the pref changes (`useSyncExternalStore` snapshots).
+  const cache = new Map<string, readonly NodePresetEntry[]>();
+  prefs.subscribe((key) => {
+    if (key === NODE_PRESETS_PREF) cache.clear();
+  });
   return {
-    list: (ty) =>
-      read()
+    list: (ty) => {
+      const hit = cache.get(ty);
+      if (hit !== undefined) return hit;
+      const list = read()
         .filter((e) => e.ty === ty)
-        .toSorted((a, b) => a.name.localeCompare(b.name)),
+        .toSorted((a, b) => a.name.localeCompare(b.name));
+      cache.set(ty, list);
+      return list;
+    },
     save: (entry) => {
       const name = entry.name.trim().slice(0, PRESET_NAME_MAX) || 'Preset';
       const saved: NodePresetEntry = { id: mint(), name, ty: entry.ty, values: { ...entry.values } };
+      cache.clear();
       prefs.set(NODE_PRESETS_PREF, [...read(), saved]);
       return saved;
     },
     remove: (id) => {
+      cache.clear();
       prefs.set(
         NODE_PRESETS_PREF,
         read().filter((e) => e.id !== id),

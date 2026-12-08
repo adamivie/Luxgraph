@@ -18,9 +18,10 @@ import { OrgInspector } from './stage/OrgInspector';
 import { PropInspector } from './stage/PropInspector';
 import { StageMode } from './stage/StageMode';
 import { NodeInspector as NodeInspectorView } from './graph/inspector/NodeInspector';
+import { GraphMode as GraphModeView } from './graph/GraphMode';
 
 export const WORKBENCH: ShellContributions = {
-  modes: { stage: StageMode, output: OutputMode, perform: PerformMode, show: ShowMode },
+  modes: { stage: StageMode, content: GraphModeView, output: OutputMode, perform: PerformMode, show: ShowMode },
   inspectors: [
     // Stage (stage agent).
     { kinds: ['prop'], component: PropInspector },
@@ -137,3 +138,5 @@ export {
 
 /** The `/__perf/stage` renderer harness, code-split (loaded only by its route). */
 export const loadPerfStage = (): Promise<{ default: ComponentType }> => import('./stage/PerfStage');
+/** `/__perf/graph` node editor perf harness (canvas agent), code-split like the stage one. */
+export const loadPerfGraph = (): Promise<{ default: ComponentType }> => import('./graph/PerfGraph');
