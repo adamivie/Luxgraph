@@ -114,7 +114,6 @@ pub enum ProjectRequest {
 
 /// `clip.launch` / `clip.stop` after parsing (01 §10.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ClipRequest {
     /// Launch slot `slot` (0-based) of `track`.
     Launch {

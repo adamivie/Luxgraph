@@ -9,6 +9,7 @@ import { LuxRpcError } from '@/net';
 
 import { type EngineHost } from './EngineHost';
 import { errorMessage, type RequestFn } from './requests';
+import { showLockNotices } from './showLockNotices';
 
 export function hostRequest(host: EngineHost): RequestFn {
   return (method, params) => {
@@ -24,6 +25,8 @@ export function hostRequest(host: EngineHost): RequestFn {
 export function reportFailure(toasts: ToastQueue, err: unknown, action: string): string {
   const message = errorMessage(err, action);
   const kind = err instanceof LuxRpcError ? err.kind : 'Error';
+  // A refusal under the show lock is also said inline in the lock banner (07 §14.4).
+  if (kind === 'ShowLocked') showLockNotices(toasts).getState().refuse(action);
   toasts.push({ severity: 'error', message, key: `${action}:${kind}` });
   return message;
 }

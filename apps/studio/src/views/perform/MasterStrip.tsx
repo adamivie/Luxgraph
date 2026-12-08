@@ -13,7 +13,7 @@ import { useStore } from 'zustand';
 
 import { Button, Fader, StatusChip, tokens } from '@/design';
 import { mixerPaths } from '@/model';
-import { runAction, useLiveParam, useServices } from '@/shell';
+import { LiveControlBadges, runAction, useLiveParam, useServices } from '@/shell';
 
 import { useLive } from './engineFeatures';
 import { InsertRack } from './InsertRack';
@@ -67,6 +67,7 @@ export function MasterStrip(): ReactNode {
             onGestureStart={binding.onGestureStart}
             onChange={binding.onChange}
             onGestureEnd={binding.onGestureEnd}
+            badge={<LiveControlBadges binding={binding} label="Master intensity" />}
           />
         </div>
         {meters.available && (

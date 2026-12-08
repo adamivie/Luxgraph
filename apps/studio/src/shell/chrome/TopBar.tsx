@@ -30,6 +30,7 @@ import { useActionCtx, useRunAction } from '../commands/useActions';
 import { hostRequest, reported } from '../engine/calls';
 import { engine } from '../engine/requests';
 import { useDocSummary } from '../engine/useDoc';
+import { useShowLockState } from '../engine/useShowLockState';
 import { MenuButton } from '../menus/Menu';
 import { MODES, TAB_MODES } from '../modes/modes';
 import { useEngine, useServices } from '../services';
@@ -289,6 +290,8 @@ function SafetyCluster() {
 
 export function TopBar({ mode }: { mode: WorkspaceMode }) {
   const run = useRunAction();
+  const lock = useShowLockState();
+  const reason = lock.lockedOut ? `Show locked by ${lock.by ?? 'an admin'}` : undefined;
   return (
     <header className={css.topBar}>
       <span className={css.brand}>LuxGraph</span>
@@ -297,7 +300,11 @@ export function TopBar({ mode }: { mode: WorkspaceMode }) {
         <Tabs
           label="Workspace modes"
           idPrefix="mode"
-          items={TAB_MODES.map((m) => ({ id: m, label: MODES[m].label }))}
+          items={TAB_MODES.map((m) => ({
+            id: m,
+            label: MODES[m].label,
+            ...(reason !== undefined && m !== 'show' ? { disabled: true, reason } : {}),
+          }))}
           value={mode}
           panelId={() => 'workspace-main'}
           onChange={(m) => {

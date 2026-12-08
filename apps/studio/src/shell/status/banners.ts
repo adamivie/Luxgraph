@@ -4,7 +4,7 @@
  * stack at the top of the main view.
  */
 
-import { type ConnState, type EngineStatus, type SafeModeReason } from '@/net';
+import { type ConnState, type EngineStatus, type ReconnectReport, type SafeModeReason } from '@/net';
 
 export type BannerKind =
   'reconnecting' | 'connecting' | 'resyncing' | 'auth' | 'incompatible' | 'safe_mode' | 'render_stalled' | 'blackout';
@@ -116,4 +116,25 @@ export function deriveBanners({ conn, everLive, status }: BannerInput): BannerMo
     }
   }
   return out;
+}
+
+const plural = (n: number, one: string, many: string): string => `${String(n)} ${n === 1 ? one : many}`;
+
+/**
+ * One sentence on how the last reconnect ended (07 §4.4): the connection
+ * panel's "Last reconnect" row and the toast after a reconnect.
+ */
+export function describeReconnect(r: ReconnectReport, timeOf: (ms: number) => string): string {
+  const at = timeOf(r.at);
+  if (r.outcome === 'resumed') {
+    const parts = [
+      r.replayedPatches === 0 ? 'nothing missed' : `${plural(r.replayedPatches, 'change', 'changes')} caught up`,
+      ...(r.retransmitted === 0 ? [] : [`${plural(r.retransmitted, 'edit', 'edits')} re-sent`]),
+    ];
+    return `Session resumed at ${at}: ${parts.join(', ')}.`;
+  }
+  const why = r.reason === 'session_expired' ? 'the engine no longer kept the session' : 'offline too long to resume';
+  const lost =
+    r.rejected === 0 ? 'no edits were lost' : `${plural(r.rejected, 'unsent edit was', 'unsent edits were')} not applied`;
+  return `Document reloaded at ${at} (${why}); ${lost}.`;
 }

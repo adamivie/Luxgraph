@@ -35,7 +35,14 @@ pub const SUBPROTOCOL: &str = "luxgraph.v1";
 /// Majors this server speaks (`VersionMismatch.supported`).
 pub const SUPPORTED_MAJORS: &[u32] = &[PROTOCOL_MAJOR];
 /// Features this server can negotiate (01 §10.2; the result is the intersection).
-pub const SERVER_FEATURES: &[&str] = &["patches.v1", "binary.v1", "presence", "resume.v1"];
+pub const SERVER_FEATURES: &[&str] = &[
+    "patches.v1",
+    "binary.v1",
+    "presence",
+    "resume.v1",
+    "meters.v1",
+    "clips.v1",
+];
 
 /// `{major, minor}`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]

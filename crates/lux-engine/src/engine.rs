@@ -71,7 +71,7 @@ use crate::params::{SetError, resolve_set, set_event};
 use crate::preview_bus::{
     PreviewCmd, PreviewInput, PreviewOutputs, PreviewTaps, preview_bus, preview_bus_with_taps,
 };
-use crate::readback::{Readback, ReadbackInput, ReadbackOutput, readback_buffer_for, strip_paths};
+use crate::readback::{Readback, ReadbackInput, ReadbackOutput, StripLayout, readback_buffer_for};
 use crate::render::{RenderIo, RenderThreadCfg, Renderer, Retired, RtState, render_main};
 use crate::show::{CompiledShow, ShowSwap};
 use crate::supervisor::{OUTPUT_STALL_NS, SupervisorHandle, render_stall_ns};
@@ -710,7 +710,7 @@ pub struct Engine {
     readback_out: ReadbackOutput,
     readback_slots: usize,
     /// Meter strip paths the readback buffer was sized for (05-11).
-    readback_strips: Arc<[String]>,
+    readback_strips: StripLayout,
     /// External-compiler mode: a Render restart needs a [`CompileReason::Reset`] compile
     /// (taken with [`Engine::take_reset_request`]).
     ///
@@ -843,9 +843,8 @@ impl Engine {
 
         // Observation buffers: readback always (cheap), the preview bus on request.
         let readback_slots = show.params.len();
-        let readback_strips = strip_paths(&show.mixer);
-        let (rb_in, readback_out) =
-            readback_buffer_for(readback_slots, Arc::clone(&readback_strips));
+        let readback_strips = StripLayout::of(&show.mixer);
+        let (rb_in, readback_out) = readback_buffer_for(readback_slots, &readback_strips);
         let (preview_in, preview) = if opts.preview {
             let capacity = preview_capacity(show.pixel_count());
             let (input, outputs, taps) = preview_bus(capacity);
@@ -1284,12 +1283,12 @@ impl Engine {
             swap.taps.preview = Some(p.replace(preview_capacity(show.pixel_count())));
         }
         let slots = show.params.len();
-        let strips = strip_paths(&show.mixer);
+        let strips = StripLayout::of(&show.mixer);
         if (slots != self.readback_slots || strips != self.readback_strips)
             && swap.taps.readback.is_none()
         {
             let (input, output): (ReadbackInput, ReadbackOutput) =
-                readback_buffer_for(slots, Arc::clone(&strips));
+                readback_buffer_for(slots, &strips);
             swap.taps.readback = Some(input);
             self.readback_out = output;
             self.readback_slots = slots;
@@ -1735,8 +1734,7 @@ impl Engine {
         self.bus_capacity = (arena, devices);
         // New observation buffers too: the abandoned thread keeps writing the old ones.
         let preview = self.preview.as_mut().map(|p| p.replace(p.capacity));
-        let (rb_in, rb_out) =
-            readback_buffer_for(self.readback_slots, Arc::clone(&self.readback_strips));
+        let (rb_in, rb_out) = readback_buffer_for(self.readback_slots, &self.readback_strips);
         self.readback_out = rb_out;
         self.out_cmds
             .push(OutputCmd::ReplaceBus(Box::new(bus_r)))

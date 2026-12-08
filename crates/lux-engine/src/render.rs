@@ -566,6 +566,9 @@ impl Renderer {
                 Some(g) => g.meters(),
                 None => Some(mixer.meters()),
             });
+            // Clip launch state (the session grid of `live.state`): the CPU mixer runs the
+            // launch control on both backends.
+            buf.fill_play(mixer);
             rb.publish();
         }
         if self

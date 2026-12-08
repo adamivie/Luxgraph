@@ -148,8 +148,3 @@ export function metersOf(doc: Readonly<Record<string, unknown>>, epoch: number):
   const mi = typeof master['intensity'] === 'number' ? master['intensity'] : 1;
   return { epoch, strips, master_pre: levels(sum, [1, 1, 1]), master_post: levels(sum * mi, [1, 1, 1]) };
 }
-
-/** `clips.state` payload from the mock's clip transport. */
-export function clipsStateOf(epoch: number, playing: ReadonlyMap<string, number>): Json {
-  return { epoch, tracks: [...playing.entries()].map(([track, slot]) => ({ track, playing: slot, queued: null })) };
-}

@@ -62,7 +62,7 @@ import {
 import { convertLive, type DocBinding, docBindingOf, demoDocument, emptyDocument, liveSlotsOf } from './demoProject';
 import { encodeMessage, encodeValuesPayload, KIND, type ValuesEntry } from './lxb1Encoder';
 import { expandPatchCommand, MockPatchService, PatchError } from './mockPatch';
-import { clipsStateOf, expandMixerCommand, metersOf } from './mockMixer';
+import { expandMixerCommand, metersOf } from './mockMixer';
 import { expandStageCommand, stageGeometry, touchesLayout } from './mockStage';
 
 type Json = unknown;
@@ -183,6 +183,12 @@ export interface MockEngineOptions {
   /** Wall clock for `HistoryItem.at_ms` (default `Date.now`). */
   readonly wallClock?: () => number;
   readonly sessionRetentionMs?: number;
+  /**
+   * Gesture grace after a disconnect (01 §10.7: 2 s). Open gestures of a dropped
+   * session hold their live values this long, then finish without commit; a resume
+   * inside the grace keeps them. 0 finishes them at once.
+   */
+  readonly gestureGraceMs?: number;
   /** Patch history ring size in revs (01 §10.9: 2 000). */
   readonly ringSize?: number;
   readonly serverMinor?: number;
@@ -547,8 +553,20 @@ export class MockEngine {
     if (c.session?.conn === c) {
       c.session.conn = null;
       c.session.disconnectedAt = this.now();
-      // Disconnect grace elapses at once here: open gestures finish without commit.
-      for (const [key, g] of [...this.gestures]) if (g.client === c.session.clientId) this.finishGesture(key, g);
+      const session = c.session;
+      const finish = (): void => {
+        if (session.conn !== null) return; // resumed within the grace: the gestures carry on
+        let changed = false;
+        for (const [key, g] of [...this.gestures])
+          if (g.client === session.clientId) {
+            this.finishGesture(key, g);
+            changed = true;
+          }
+        if (changed) this.publishLive([]);
+      };
+      const grace = this.o.gestureGraceMs ?? 0;
+      if (grace <= 0) finish();
+      else setTimeout(finish, grace);
     }
   }
 
@@ -691,11 +709,14 @@ export class MockEngine {
       case 'live.set':
         this.liveSet(p, c);
         return {};
-      case 'live.release':
-        if (typeof p['path'] === 'string') this.live.delete(p['path']);
-        else this.live.clear();
-        this.publish('live.state', this.liveState());
+      case 'live.release': {
+        const released = typeof p['path'] === 'string' ? [p['path']] : [...this.live.keys()];
+        for (const path of released) this.live.delete(path);
+        this.publishLive(released);
         return {};
+      }
+      case 'live.capture':
+        return this.liveCapture(p, c);
       case 'project.new':
         return this.projectNew(p);
       case 'project.open':
@@ -951,7 +972,8 @@ export class MockEngine {
       this.clipsPlaying.set(track, slot);
     } else if (typeof track === 'string') this.clipsPlaying.delete(track);
     else this.clipsPlaying.clear();
-    this.notifyTopic('clips.state', clipsStateOf(this.epoch, this.clipsPlaying));
+    // The session grid rides in `live.state.session` (E3); the mock launches unquantized.
+    this.publish('live.state', this.liveState());
     return {};
   }
 
@@ -975,9 +997,8 @@ export class MockEngine {
     s.subs.set(id, { topic });
     // M1d / B10 emulation topics (design agent): their current value, then on change.
     const extra: string = topic;
-    if (extra === 'meters' || extra === 'clips.state') {
-      const msg = extra === 'meters' ? metersOf(this.doc, this.epoch) : clipsStateOf(this.epoch, this.clipsPlaying);
-      this.send(c, { jsonrpc: '2.0', method: extra, params: msg });
+    if (extra === 'meters') {
+      this.send(c, { jsonrpc: '2.0', method: extra, params: metersOf(this.doc, this.epoch) });
       return { sub: id };
     }
     // `hub.rs` `send_current`: state-like topics deliver their cached value at once.
@@ -1037,6 +1058,7 @@ export class MockEngine {
       epoch: this.epoch,
       transport: this.transport,
       live_slots: slots.flatMap((s, i) => (this.live.has(s.path) ? [i] : [])),
+      session: [...this.clipsPlaying].map(([track, playing]) => ({ track, playing, queued: null, stopping: false })),
     };
   }
 
@@ -1280,12 +1302,17 @@ export class MockEngine {
         if (g !== undefined && g.client !== s.clientId) {
           if (!result.preempted.includes(g.client)) result.preempted.push(g.client);
           const holder = [...this.sessions.values()].find((x) => x.clientId === g.client)?.conn;
-          // `service/control.rs`: the preempted gesture's id is not tracked; clients match on path.
+          // E5: the notice names the preempted gesture and the taker's display name.
           if (holder !== undefined && holder !== null)
             this.send(holder, {
               jsonrpc: '2.0',
               method: 'gesture.preempted',
-              params: { gesture: 0, path: d.live, by: s.clientId },
+              params: {
+                gesture: g.gesture,
+                path: d.live,
+                by: s.clientId,
+                ...(s.user === null ? {} : { by_name: s.user }),
+              },
             });
         }
       }
@@ -1324,15 +1351,30 @@ export class MockEngine {
     this.gestureEntries.delete(key);
     const g = this.gestures.get(key);
     if (g === undefined) throw RpcFailure.notFound('group', '');
+    if (p['commit'] === true && g.paths.length > 0) {
+      // E4: a commit under the show lock is refused; the gesture ends and its live values stay.
+      const lock = this.status.show_lock;
+      if (lock !== undefined && lock !== null && !s.permissions.includes('show_lock')) {
+        this.gestures.delete(key);
+        for (const d of g.paths) if (this.owner.get(d.live) === key) this.owner.delete(d.live);
+        throw new RpcFailure(-32012, 'show lock is on', { code: 'ShowLocked' });
+      }
+    }
     const sets = this.finishGesture(key, g, p['commit'] === true && isRec(p['final']) ? p['final'] : null);
-    this.publish('live.state', this.liveState());
-    if (sets.length === 0) return {};
+    const touched = g.paths.map((d) => d.live);
+    if (sets.length === 0) {
+      this.publishLive(touched);
+      return {};
+    }
     const { patch, entry } = this.execute(sets, this.originOf(c), setBatchLabel(sets.map((x) => x.path)), true, 0, s);
+    // After the commit: the slots fall back to the new document values.
+    this.publishLive(touched);
     return { rev: patch.rev, created: [], undo_entry: entry, diagnostics: [] };
   }
 
   private liveSet(p: Record<string, unknown>, c: Conn): void {
     const s = this.sessionOf(c);
+    const touched: string[] = [];
     const items = Array.isArray(p['items']) ? p['items'] : [p];
     for (const it of items) {
       if (!isRec(it) || typeof it['path'] !== 'string') throw RpcFailure.invalidParams('missing field `path`');
@@ -1342,8 +1384,60 @@ export class MockEngine {
       // A path held by another client's gesture ignores this client's writes.
       if (owner !== undefined && !owner.startsWith(`${String(s.clientId)}:`)) continue;
       this.live.set(path, it['value']);
+      touched.push(path);
     }
+    this.publishLive(touched);
+  }
+
+  /** The value a live slot shows: its override, else the document value (01 §10.6). */
+  liveValueOf(path: string): number | null {
+    const v = this.live.has(path) ? this.live.get(path) : (() => {
+      const b = docBindingOf(this.doc, path);
+      return b === null ? undefined : this.getAt(b.doc);
+    })();
+    if (typeof v === 'number') return v;
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    return null;
+  }
+
+  /** `live.state` plus a `values` frame for the touched slots (the engine's Control tick). */
+  private publishLive(paths: readonly string[]): void {
     this.publish('live.state', this.liveState());
+    const slots = liveSlotsOf(this.doc);
+    const entries: ValuesEntry[] = [];
+    for (const path of paths) {
+      const slot = slots.findIndex((x) => x.path === path);
+      const value = this.liveValueOf(path);
+      if (slot >= 0 && value !== null) entries.push({ slot, value });
+    }
+    if (entries.length > 0) this.emitValues(entries);
+  }
+
+  /**
+   * `live.capture {scope: param}`: the live value becomes the document value
+   * (one undo entry), the override is released (01 §10.6).
+   */
+  private liveCapture(p: Record<string, unknown>, c: Conn): Json {
+    this.checkShowLock(c);
+    const scope = isRec(p['scope']) ? p['scope'] : {};
+    const path = typeof scope['param'] === 'string' ? scope['param'] : null;
+    const paths = path === null ? [...this.live.keys()] : [path];
+    const sets: { path: string; value: Json }[] = [];
+    for (const live of paths) {
+      const b = docBindingOf(this.doc, live);
+      if (b === null || !this.live.has(live)) continue;
+      const v = convertLive(b.conv, this.live.get(live) ?? null);
+      if (v !== undefined && v !== null) sets.push({ path: b.doc, value: v });
+      this.live.delete(live);
+    }
+    if (sets.length === 0) {
+      this.publishLive(paths);
+      return {};
+    }
+    const label = typeof p['label'] === 'string' ? p['label'] : setBatchLabel(sets.map((x) => x.path));
+    const { patch, entry } = this.execute(sets, this.originOf(c), label, true, 0, this.sessionOf(c));
+    this.publishLive(paths);
+    return { rev: patch.rev, undo_entry: entry };
   }
 
   // ------------------------------------------------------------ projects

@@ -67,6 +67,15 @@ export const pad = style([
         transitionDuration: vars.motion.duration.press,
         transitionTimingFunction: vars.motion.easing.press,
       },
+      // Multi-selection (07 §12.4): an inner accent ring that never hides the state glow.
+      '&[data-selected]::before': {
+        content: '""',
+        position: 'absolute',
+        inset: '2px',
+        borderRadius: 'inherit',
+        border: `2px solid ${vars.color.accent.ui}`,
+        pointerEvents: 'none',
+      },
       '&[data-demo-state="focus"]': {
         outline: `${vars.focus.ring} solid ${vars.focus.color}`,
         outlineOffset: vars.focus.offset,
@@ -186,4 +195,15 @@ export const errorCorner = style({
   color: vars.color.text.onAccent,
   fontSize: vars.type.mono.size.xs,
   fontWeight: vars.type.ui.weight.heavy,
+});
+
+/** Live thumbnail / poster layer (07 §12.2): fills the tile under the label, dimmed so text stays legible. */
+export const thumb = style({
+  position: 'absolute',
+  inset: 0,
+  pointerEvents: 'none',
+  opacity: 0.55,
+  selectors: {
+    '[data-state="stopped"] > &': { opacity: 0.35 },
+  },
 });

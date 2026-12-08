@@ -144,7 +144,22 @@ export const faderSlot = style({ display: 'grid', placeItems: 'center', minHeigh
 
 export const meterWell = style([well, { display: 'flex', gap: '2px', padding: '3px', alignSelf: 'center' }]);
 
-export const buttons = style({ display: 'flex', gap: '4px', justifyContent: 'center', width: '100%' });
+export const buttons = style({
+  position: 'relative',
+  display: 'flex',
+  gap: '4px',
+  justifyContent: 'center',
+  width: '100%',
+});
+
+/** A live override on a toggle (mute) floats above the button row, never shifting the strip. */
+export const toggleBadge = style({
+  position: 'absolute',
+  zIndex: 1,
+  bottom: 'calc(100% + 4px)',
+  left: '50%',
+  transform: 'translateX(-50%)',
+});
 
 export const full = style({ width: '100%' });
 
@@ -232,4 +247,10 @@ export const sceneHead = style({
   whiteSpace: 'nowrap',
 });
 
-export const gridNote = style({ marginTop: '8px', fontSize: vars.type.ui.size.sm, color: vars.color.text.muted });
+export const gridNote = style({ flex: 1, minWidth: 0, fontSize: vars.type.ui.size.sm, color: vars.color.text.muted });
+
+/** Note + selection / stop-all actions under the grid. */
+export const gridFooter = style({ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px' });
+
+/** Live thumbnail / poster canvas inside a clip tile (07 §12.3): stretched to the tile. */
+export const clipThumb = style({ display: 'block', width: '100%', height: '100%', objectFit: 'cover' });

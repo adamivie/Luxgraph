@@ -9,6 +9,8 @@ import { WORKSPACE_MODES } from '@/state';
 import { hostRequest, reported } from '../engine/calls';
 import { saveProject } from '../engine/projects';
 import { engine } from '../engine/requests';
+import { showLockNotices } from '../engine/showLockNotices';
+import { showLockOf } from '../engine/useShowLockState';
 import {
   AREA_IDS,
   showPanel,
@@ -61,6 +63,11 @@ export function createBuiltinActions({ services, navigate }: BuiltinDeps): UiAct
     inTextInput: true,
     when: (ctx) => ctx.mode !== m,
     run: () => {
+      // Locked out by the show lock: say why inline instead of switching (07 §14.4).
+      if (m !== 'show' && showLockOf(store.getState()).lockedOut) {
+        showLockNotices(toasts).getState().block(m);
+        return;
+      }
       navigate(MODES[m].path);
     },
   }));

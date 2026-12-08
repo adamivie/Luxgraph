@@ -1,6 +1,7 @@
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
   useMemo,
   useRef,
   useState,
@@ -54,7 +55,7 @@ export interface ClipSlotProps {
   /** Small right-aligned meta text (launch quantize, length). */
   readonly meta?: string;
   /** Queued countdown in beats ("2.3"). */
-  readonly countdown?: string;
+  readonly countdown?: string | undefined;
   /** Loop position 0–1 while playing. */
   readonly progress?: number;
   /** Live glow while playing: track `color_avg` and strip mean (07 §7.4). Static clip colour otherwise. */
@@ -71,6 +72,16 @@ export interface ClipSlotProps {
    */
   readonly onLaunch?: () => void;
   readonly disabled?: boolean;
+  /** Part of a multi-selection (07 §12.4 `Ctrl+click`); drawn as an accent ring and announced. */
+  readonly selected?: boolean;
+  /** Live preview (07 §12.2 thumbnail): a canvas or poster drawn behind the label. */
+  readonly thumb?: ReactNode;
+  /** Roving focus (07 §22.2): the grid owns which tile is tabbable. Default: 0 when launchable. */
+  readonly tabIndex?: number;
+  /** Runs before the pad's own Enter/Space handling; call `preventDefault()` to take the key. */
+  readonly onKeyDown?: (e: ReactKeyboardEvent<HTMLButtonElement>) => void;
+  /** `Ctrl`/`Cmd` + pointerdown toggles the selection instead of launching. */
+  readonly onSelect?: (() => void) | undefined;
   readonly size?: 'grid' | 'show';
   readonly demoState?: DemoState;
   readonly className?: string;
@@ -102,6 +113,11 @@ export function ClipSlot({
   error = false,
   onLaunch,
   disabled = false,
+  selected = false,
+  thumb,
+  tabIndex,
+  onKeyDown: onKeyDownProp,
+  onSelect,
   size = 'grid',
   demoState,
   className,
@@ -143,6 +159,11 @@ export function ClipSlot({
 
   const onPointerDown = (e: ReactPointerEvent<HTMLButtonElement>): void => {
     if (e.button !== 0 || disabled || !interactive) return;
+    if ((e.ctrlKey || e.metaKey) && onSelect !== undefined) {
+      e.preventDefault();
+      onSelect();
+      return;
+    }
     launch();
     setPressing(true);
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -161,6 +182,8 @@ export function ClipSlot({
     style.setProperty(TILT_Y, `${(nx * 2 * max).toFixed(2)}deg`);
   };
   const onKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>): void => {
+    onKeyDownProp?.(e);
+    if (e.defaultPrevented) return;
     if ((e.key === 'Enter' || e.key === ' ') && !e.repeat && interactive) {
       e.preventDefault();
       launch();
@@ -179,10 +202,11 @@ export function ClipSlot({
       data-has-stop={flag(hasStop)}
       data-pressing={flag(pressing)}
       data-disabled={flag(disabled)}
+      data-selected={flag(selected)}
       data-demo-state={demoState}
       {...(state === 'empty' ? { 'aria-label': emptyLabel } : {})}
       aria-disabled={disabled || !interactive || undefined}
-      tabIndex={interactive ? 0 : -1}
+      tabIndex={tabIndex ?? (interactive ? 0 : -1)}
       onPointerDown={onPointerDown}
       onPointerUp={endPress}
       onPointerCancel={endPress}
@@ -203,6 +227,11 @@ export function ClipSlot({
         )
       ) : (
         <>
+          {thumb !== undefined && (
+            <span className={css.thumb} aria-hidden="true">
+              {thumb}
+            </span>
+          )}
           <GlowChip
             className={css.chip}
             color={color}
@@ -222,6 +251,7 @@ export function ClipSlot({
           <span className={css.status}>
             <span aria-hidden="true">{glyph}</span> {stateText}
           </span>
+          {selected && <span className={visuallyHidden}>, selected</span>}
           {playing && <span className={css.progressLine} aria-hidden="true" />}
           {error && (
             <>

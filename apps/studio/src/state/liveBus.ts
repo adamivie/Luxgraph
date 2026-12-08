@@ -66,8 +66,7 @@ function normaliseSession(m: TrackSessionMsg): TrackSession {
 
 function sameSession(a: TrackSession, b: TrackSession | undefined): boolean {
   return (
-    b !== undefined &&
-    a.playing === b.playing &&
+    b?.playing === a.playing &&
     a.queued === b.queued &&
     a.stopping === b.stopping &&
     a.queuedAtBeat === b.queuedAtBeat

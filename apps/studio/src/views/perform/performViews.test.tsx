@@ -3,9 +3,9 @@ import { describe, expect, it } from 'vitest';
 
 import { demoDocument } from '../../../tests/mock-engine/demoProject';
 import { renderShell } from '../../../tests/unit/support/shellHarness';
-import { slotState } from './ClipGrid';
+import { countdownText, moveFocus, slotState } from './ClipGrid';
 import { MetersFeed, parseMetersMsg } from './useMeters';
-import { parseClipsState } from './useClipState';
+import { thumbDecimate, trackThumbSpec } from './useClipThumbnails';
 
 type Rec = Record<string, unknown>;
 
@@ -91,20 +91,46 @@ describe('perform helpers', () => {
     expect(feed.level('/buses/b1')).toBeNull();
   });
 
-  it('derives clip slot states', () => {
+  it('derives clip slot states from the session grid', () => {
     const clip = { clip: { clip: 'c', graph: 'g', name: 'A' }, has_stop: true };
+    const st = (playing: number | null, queued: number | null, stopping = false) => ({
+      track: 't',
+      playing,
+      queued,
+      stopping,
+      queuedAtBeat: null,
+    });
     expect(slotState(undefined, 0, undefined)).toBe('empty');
     expect(slotState({ clip: null, has_stop: true }, 0, undefined)).toBe('empty');
     expect(slotState(clip, 0, undefined)).toBe('stopped');
-    expect(slotState(clip, 1, { track: 't', playing: 1, queued: null })).toBe('playing');
-    expect(slotState(clip, 1, { track: 't', playing: 1, queued: 2 })).toBe('stopping');
-    expect(slotState(clip, 2, { track: 't', playing: 1, queued: 2 })).toBe('queued');
-    expect(parseClipsState({ tracks: [{ track: 't1', playing: 2, queued: -1 }, { nope: 1 }] })?.get('t1')).toEqual({
-      track: 't1',
-      playing: 2,
-      queued: null,
+    expect(slotState(clip, 1, st(1, null))).toBe('playing');
+    expect(slotState(clip, 1, st(1, 2))).toBe('stopping');
+    expect(slotState(clip, 1, st(1, null, true))).toBe('stopping');
+    expect(slotState(clip, 2, st(1, 2))).toBe('queued');
+  });
+
+  it('counts queued launches down in beats and moves the roving focus inside the grid', () => {
+    expect(countdownText(12, 9.7)).toBe('2.3');
+    expect(countdownText(12, 12)).toBeUndefined();
+    expect(countdownText(null, 3)).toBeUndefined();
+    expect(countdownText(4, Number.NaN)).toBeUndefined();
+    expect(moveFocus({ row: 0, col: 0 }, 'ArrowUp', 4, 3)).toEqual({ row: 0, col: 0 });
+    expect(moveFocus({ row: 0, col: 0 }, 'ArrowDown', 4, 3)).toEqual({ row: 1, col: 0 });
+    expect(moveFocus({ row: 1, col: 2 }, 'ArrowRight', 4, 3)).toEqual({ row: 1, col: 2 });
+    expect(moveFocus({ row: 1, col: 2 }, 'Home', 4, 3)).toEqual({ row: 1, col: 0 });
+    expect(moveFocus({ row: 1, col: 0 }, 'End', 4, 3)).toEqual({ row: 1, col: 2 });
+    expect(moveFocus({ row: 1, col: 0 }, 'a', 4, 3)).toBeNull();
+  });
+
+  it('decimates track thumbnails to about 60k pixels, 4 to 16', () => {
+    expect(thumbDecimate(1000)).toBe(4);
+    expect(thumbDecimate(600000)).toBe(10);
+    expect(thumbDecimate(5_000_000)).toBe(16);
+    expect(trackThumbSpec('t1', 4)).toEqual({
+      kind: 'pixels',
+      rate_hz: 15,
+      params: { tap: 'track', track_id: 't1', decimate: 4, format: 'rgb565' },
     });
-    expect(parseClipsState(null)).toBeNull();
   });
 });
 

@@ -12,7 +12,7 @@ import { useCallback, useMemo } from 'react';
 import { useStore } from 'zustand';
 
 import { type ShowLockInfo, type SysConfigSetParams } from '@/model';
-import { hasPermission, reportFailure, useServices } from '@/shell';
+import { hasPermission, reportFailure, useServices, useShowLockState } from '@/shell';
 
 export interface ShowLockApi {
   readonly lock: ShowLockInfo | null;
@@ -28,11 +28,10 @@ const NO_PERMISSIONS: readonly string[] = [];
 
 export function useShowLock(): ShowLockApi {
   const services = useServices();
-  const lock = useStore(services.store, (s) => s.status.engine?.show_lock ?? null);
+  const { lock, exempt } = useShowLockState();
   const live = useStore(services.store, (s) => s.conn.state.kind === 'live');
   const permissions = useStore(services.store, (s) => s.conn.session?.permissions ?? NO_PERMISSIONS);
   const canToggle = live && hasPermission(permissions, 'sys.config');
-  const exempt = hasPermission(permissions, 'show_lock');
 
   const setLocked = useCallback(
     async (locked: boolean): Promise<boolean> => {

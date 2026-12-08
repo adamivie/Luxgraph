@@ -47,7 +47,7 @@ export function useLiveParam(param: ParamPath, docValue: number): LiveParamBindi
     [sync, param],
   );
   const read = useCallback(() => (sync === null ? Number.NaN : sync.bus.readPath(param)), [sync, param]);
-  const readLive = useCallback(() => sync !== null && sync.bus.isLivePath(param), [sync, param]);
+  const readLive = useCallback(() => sync?.bus.isLivePath(param) === true, [sync, param]);
   const resolved = useSyncExternalStore(subscribe, read, read);
   const live = useSyncExternalStore(subscribe, readLive, readLive);
   const subscribeGesture = useCallback(

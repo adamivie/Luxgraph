@@ -316,6 +316,7 @@ impl HubState {
             keep
         });
     }
+}
 
 fn presence_text(
     presence: &std::collections::BTreeMap<u32, crate::proto::PresenceEntry>,
@@ -1230,5 +1231,127 @@ mod tests {
         assert_eq!(t[0]["method"], "engine.status");
         assert!(hub.status().unwrap().armed);
         assert_eq!(hub.current_health().status, HealthStatus::Ok);
+    }
+
+    #[test]
+    fn expired_sessions_are_reported_once_and_cannot_resume() {
+        let hub = Hub::new(
+            HubConfig {
+                session_keep: Duration::from_millis(20),
+                ..HubConfig::default()
+            },
+            Arc::new(Metrics::default()),
+        );
+        let a = attach(&hub);
+        let b = attach(&hub);
+        let (a_id, a_session) = (a.id, a.session);
+        hub.detach(a.id);
+        hub.detach(b.id);
+        assert!(hub.expire_sessions().is_empty(), "still within the window");
+        std::thread::sleep(Duration::from_millis(40));
+        let mut gone = hub.expire_sessions();
+        gone.sort_unstable();
+        assert_eq!(gone, [a_id, b.id]);
+        assert!(hub.expire_sessions().is_empty(), "reported once");
+        let r = hub.attach(
+            ClientKind::Studio,
+            Arc::new(RoleGrant::builtin(Role::Editor, ClientKind::Studio)),
+            Arc::new(Outbox::new(OutboxLimits::default())),
+            Some((a_session, DocRev(0))),
+        );
+        assert_eq!(r.resumed, Some(false));
+        assert_ne!(r.client.id, a_id);
+        // Requeued ids come back on the next call.
+        hub.requeue_expired([a_id]);
+        assert_eq!(hub.expire_sessions(), [a_id]);
+    }
+
+    #[test]
+    fn a_failed_resume_reports_the_replaced_session() {
+        let hub = hub();
+        let a = attach(&hub);
+        let (id, session) = (a.id, a.session);
+        hub.detach(id);
+        // The ring does not reach rev 77: resync required, the old session is gone.
+        let r = hub.attach(
+            ClientKind::Studio,
+            Arc::new(RoleGrant::builtin(Role::Editor, ClientKind::Studio)),
+            Arc::new(Outbox::new(OutboxLimits::default())),
+            Some((session, DocRev(77))),
+        );
+        assert_eq!(r.resumed, Some(false));
+        assert_eq!(hub.expire_sessions(), [id]);
+    }
+
+    #[test]
+    fn display_name_chain_validation_and_resume() {
+        let hub = hub();
+        let grant = RoleGrant::builtin(Role::Editor, ClientKind::Studio);
+        let a = hub
+            .attach(
+                ClientKind::Studio,
+                Arc::new(grant.clone()),
+                Arc::new(Outbox::new(OutboxLimits::default())),
+                None,
+            )
+            .client;
+        assert_eq!(a.display_name(), format!("client {}", a.id.0));
+        a.set_user(Some("lux-studio".to_owned()));
+        assert_eq!(a.display_name(), "lux-studio");
+        let b = hub
+            .attach(
+                ClientKind::Studio,
+                Arc::new(grant.with_label("FOH editor")),
+                Arc::new(Outbox::new(OutboxLimits::default())),
+                None,
+            )
+            .client;
+        b.set_user(Some("lux-studio".to_owned()));
+        assert_eq!(b.display_name(), "FOH editor", "the token name wins over the app name");
+        hub.set_name(&b, "  Operator B  ").unwrap();
+        assert_eq!(hub.display_name(b.id), "Operator B");
+        for bad in ["", "   ", "tab\there", &"x".repeat(65)] {
+            let e = hub.set_name(&b, bad).unwrap_err();
+            assert!(
+                matches!(&e, LuxError::InvalidParams { path: Some(p), .. } if p == "name"),
+                "{bad:?}: {e:?}"
+            );
+        }
+        assert!(hub.set_name(&b, &"é".repeat(64)).is_ok(), "64 characters (128 bytes)");
+        hub.set_name(&b, "Operator B").unwrap();
+        // The name survives a resume.
+        let (id, session) = (b.id, b.session);
+        hub.detach(id);
+        let r = hub.attach(
+            ClientKind::Studio,
+            Arc::new(RoleGrant::builtin(Role::Editor, ClientKind::Studio)),
+            Arc::new(Outbox::new(OutboxLimits::default())),
+            Some((session, DocRev(0))),
+        );
+        assert_eq!(r.resumed, Some(true));
+        assert_eq!(r.client.display_name(), "Operator B");
+        assert_eq!(hub.display_name(ClientId(999)), "client 999");
+    }
+
+    #[test]
+    fn preemption_notice_carries_the_holders_name() {
+        let hub = hub();
+        let a = attach(&hub);
+        let b = attach(&hub);
+        hub.set_name(&b, "Operator B").unwrap();
+        hub.publish(Outbound::GesturePreempted {
+            client: a.id,
+            msg: crate::proto::GesturePreemptedMsg {
+                gesture: 7,
+                path: "/master/intensity".to_owned(),
+                by: b.id.0,
+                by_name: String::new(),
+            },
+        });
+        let t = texts(&a);
+        assert_eq!(t[0]["method"], "gesture.preempted");
+        assert_eq!(t[0]["params"]["gesture"], 7);
+        assert_eq!(t[0]["params"]["by_name"], "Operator B");
+        assert!(texts(&b).is_empty());
     }
 }

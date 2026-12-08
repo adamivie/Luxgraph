@@ -61,8 +61,8 @@ export function clientColor(clientId: number): string {
 
 /** First letter of a display name ("FOH editor" → "F"); "?" for an empty name. */
 export function nameInitial(name: string): string {
-  const first = [...name.trim()][0];
-  return first === undefined ? '?' : first.toLocaleUpperCase();
+  const code = name.trim().codePointAt(0);
+  return code === undefined ? '?' : String.fromCodePoint(code).toLocaleUpperCase();
 }
 
 export interface AvatarProps {

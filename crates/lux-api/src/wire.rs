@@ -613,6 +613,7 @@ mod conformance {
         same::<GestureBeginResult>(&RealGbr {
             owned: vec![true, false],
             preempted: vec![ClientId(2)],
+            taken: Vec::new(),
         });
         let mut final_values = HashMap::new();
         final_values.insert(path, json!(0.5));

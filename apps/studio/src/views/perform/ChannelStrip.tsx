@@ -12,7 +12,15 @@ import { type ReactNode } from 'react';
 
 import { Fader, GlowChip, Knob, Toggle, tokens } from '@/design';
 import { BLEND_MODE_NAMES, groupOf, mixerColor, mixerPaths } from '@/model';
-import { MenuButton, submitSet, useContextMenu, useLiveParam, useServices, useShellUi } from '@/shell';
+import {
+  LiveControlBadges,
+  MenuButton,
+  submitSet,
+  useContextMenu,
+  useLiveParam,
+  useServices,
+  useShellUi,
+} from '@/shell';
 
 import { InsertRack } from './InsertRack';
 import * as css from './perform.css';
@@ -37,6 +45,7 @@ export function ChannelStrip({ track: id, depth = 0 }: ChannelStripProps): React
   const strip = track?.mixer;
   const opacity = useLiveParam(mixerPaths.trackParam(id, 'opacity'), strip?.opacity ?? 1);
   const intensity = useLiveParam(mixerPaths.trackParam(id, 'intensity'), strip?.intensity ?? 1);
+  const muteLive = useLiveParam(mixerPaths.trackParam(id, 'mute'), strip?.mute === true ? 1 : 0);
   const [faderSlot, faderLength] = useFaderLength();
   const glow = useStripGlow({
     color: color || tokens.color.text.muted,
@@ -129,6 +138,8 @@ export function ChannelStrip({ track: id, depth = 0 }: ChannelStripProps): React
         onGestureStart={intensity.onGestureStart}
         onChange={intensity.onChange}
         onGestureEnd={intensity.onGestureEnd}
+        liveOverride={intensity.live}
+        badge={<LiveControlBadges binding={intensity} label={`${name} intensity`} />}
       />
       <div className={css.faderRow}>
         <div ref={faderSlot} className={css.faderSlot} data-focus-key={`param:${mixerPaths.trackParam(id, 'opacity')}`}>
@@ -145,6 +156,7 @@ export function ChannelStrip({ track: id, depth = 0 }: ChannelStripProps): React
             onGestureStart={opacity.onGestureStart}
             onChange={opacity.onChange}
             onGestureEnd={opacity.onGestureEnd}
+            badge={<LiveControlBadges binding={opacity} label={`${name} opacity`} />}
           />
         </div>
         {meters.available && (
@@ -168,6 +180,11 @@ export function ChannelStrip({ track: id, depth = 0 }: ChannelStripProps): React
         >
           M
         </Toggle>
+        {muteLive.live && (
+          <span className={css.toggleBadge}>
+            <LiveControlBadges binding={muteLive} label={`Mute ${name}`} />
+          </span>
+        )}
         <Toggle
           size="compact"
           pressed={strip.solo}

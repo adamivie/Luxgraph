@@ -549,7 +549,7 @@ export class EngineClient {
       this.report({
         outcome: 'resumed',
         at: wall(),
-        replayedPatches: Math.max(0, result.doc_rev - (rev ?? result.doc_rev)),
+        replayedPatches: Math.max(0, result.doc_rev - rev),
         retransmitted: pending.length,
       });
       return;
