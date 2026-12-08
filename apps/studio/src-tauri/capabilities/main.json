@@ -14,6 +14,7 @@
     "allow-engine-connect-remote",
     "allow-engine-pair",
     "allow-quit-decision",
-    "allow-menu-sync"
+    "allow-menu-sync",
+    "allow-device-name"
   ]
 }

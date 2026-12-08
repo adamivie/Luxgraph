@@ -68,6 +68,7 @@ import { expandGraphCommand } from './mockGraph';
 import { expandProjectNodePresetCommand, nodeTapPath, telemetryFramesPayload, telemetryLayout } from './mockNodeEditor';
 import { BUSY_CODE, BUSY_DATA, graphQuery, tapFramePayload, tapSlotsFull } from './mockGraphApi';
 import { MockShaders, type MockShaderState, reflectShader } from './mockShader';
+import { trackTapMessages } from './mockTrackTaps';
 
 type Json = unknown;
 
@@ -535,6 +536,16 @@ export class MockEngine {
     }
   }
 
+  /** Emits frame `seq` on every open track-tap `pixels` stream (or only `only`): the track's scoped output. */
+  emitTrackTaps(seq = 0, only?: number): void {
+    for (const c of this.conns) {
+      for (const [id, st] of c.session?.streams ?? []) {
+        if (st.kind !== 'pixels' || (only !== undefined && id !== only)) continue;
+        for (const m of trackTapMessages(this.doc, st.params, id, seq, this.epoch) ?? []) this.sendBinary(m, c);
+      }
+    }
+  }
+
   /** Emits frame `seq` on every open `node_tap` stream (or only stream `only`): deterministic kind-3 images. */
   emitNodeTaps(seq = 0, only?: number): void {
     for (const c of this.conns) {
@@ -799,6 +810,14 @@ export class MockEngine {
           setTimeout(() => {
             this.emitTelemetryFrames(0, id);
           }, 0);
+        // Track taps (clip thumbnails, polish agent): a few frames of the track's output after the
+        // reply, so the Studio's decoder has its thumbnail layout before one of them arrives.
+        // (Other pixel streams get nothing: `trackTapMessages` answers only track taps.)
+        if (p['kind'] === 'pixels')
+          for (const [i, delay] of [0, 120, 400].entries())
+            setTimeout(() => {
+              this.emitTrackTaps(i, id);
+            }, delay);
         if (p['kind'] === 'values' && this.o.valuesOnOpen === true)
           setTimeout(() => {
             this.emitAllValues();
