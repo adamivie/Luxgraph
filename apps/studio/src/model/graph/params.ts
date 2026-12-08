@@ -251,7 +251,7 @@ export function srgbToLinear(v: number): number {
 
 /** `#RRGGBB` display swatch of a linear RGBW colour (W added to RGB; HDR values above 1 saturate the swatch only). */
 export function colorSwatch(value: Json): string {
-  const c = Array.isArray(value) ? value : [];
+  const c: readonly Json[] = Array.isArray(value) ? (value as readonly Json[]) : [];
   const comp = (i: number): number => {
     const v = c[i];
     const w = c[3];
@@ -277,8 +277,9 @@ export function formatValue(spec: ParamSpec, value: Json): string {
       return spec.options.find((o) => o.key === key)?.label ?? '—';
     }
     case 'color': {
-      const c = normalizeValue(spec, value);
-      if (!Array.isArray(c)) return '—';
+      const n = normalizeValue(spec, value);
+      if (!Array.isArray(n)) return '—';
+      const c = n as readonly Json[];
       const w = c[3];
       const wText = typeof w === 'number' && w !== 0 ? ` · W ${formatNumber(w, 2)}` : '';
       return `${colorSwatch(c)}${wText} · α ${formatNumber(spec.alpha, 2)}`;
@@ -295,14 +296,23 @@ export function formatValue(spec: ParamSpec, value: Json): string {
   }
 }
 
+function jsonRecord(v: Json): Readonly<Record<string, Json>> | null {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Readonly<Record<string, Json>>) : null;
+}
+
 function jsonEqual(a: Json, b: Json): boolean {
   if (a === b) return true;
-  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((x, i) => jsonEqual(x, b[i] ?? null));
-  if (typeof a === 'object' && typeof b === 'object' && a !== null && b !== null && !Array.isArray(a) && !Array.isArray(b)) {
-    const ka = Object.keys(a);
-    return ka.length === Object.keys(b).length && ka.every((k) => k in b && jsonEqual(a[k] ?? null, b[k] ?? null));
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const bb = b as readonly Json[];
+    return (
+      (a as readonly Json[]).length === bb.length && (a as readonly Json[]).every((x, i) => jsonEqual(x, bb[i] ?? null))
+    );
   }
-  return false;
+  const ra = jsonRecord(a);
+  const rb = jsonRecord(b);
+  if (ra === null || rb === null) return false;
+  const ka = Object.keys(ra);
+  return ka.length === Object.keys(rb).length && ka.every((k) => k in rb && jsonEqual(ra[k] ?? null, rb[k] ?? null));
 }
 
 /** True when `value` equals the default (stored values equal to the default are removed: `set_param` with `null`). */

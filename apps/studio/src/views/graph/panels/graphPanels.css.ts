@@ -223,69 +223,6 @@ export const swatchButton = style({
 
 export const colorPopover = style({ display: 'grid', gap: '10px', padding: '12px', width: '280px' });
 
-export const colorWheel = style({
-  position: 'relative',
-  width: '100%',
-  aspectRatio: '1',
-  borderRadius: '50%',
-  touchAction: 'none',
-  cursor: 'crosshair',
-  selectors: focusVisible,
-});
-
-export const colorWheelCanvas = style({ width: '100%', height: '100%', borderRadius: '50%', display: 'block' });
-
-export const colorWheelThumb = style({
-  position: 'absolute',
-  width: '14px',
-  height: '14px',
-  marginLeft: '-7px',
-  marginTop: '-7px',
-  borderRadius: '50%',
-  border: `2px solid ${vars.color.text.primary}`,
-  boxShadow: vars.shadow.raised,
-  pointerEvents: 'none',
-});
-
-export const channelGrid = style({ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '6px' });
-
-export const alphaNote = style({ fontSize: vars.type.ui.size.xs, color: vars.color.text.muted });
-
-// Angle dial (Knob variant in 360° mode).
-export const dial = style({
-  position: 'relative',
-  width: '44px',
-  height: '44px',
-  flex: 'none',
-  borderRadius: '50%',
-  touchAction: 'none',
-  cursor: 'grab',
-  backgroundImage: `radial-gradient(circle at 50% 35%, ${vars.color.cap.top}, ${vars.color.cap.mid} 55%, ${vars.color.cap.bottom})`,
-  boxShadow: `${vars.shadow.edgeRaised}, ${vars.shadow.raised}`,
-  selectors: {
-    ...focusVisible,
-    '&[aria-disabled="true"]': { cursor: 'default', opacity: 0.55 },
-  },
-});
-
-export const dialRing = style([
-  well,
-  { position: 'absolute', inset: '-4px', borderRadius: '50%', zIndex: -1, pointerEvents: 'none' },
-]);
-
-export const dialPointer = style({
-  position: 'absolute',
-  left: '50%',
-  top: '4px',
-  width: '2px',
-  height: '14px',
-  marginLeft: '-1px',
-  borderRadius: '1px',
-  backgroundColor: vars.color.accent.ui,
-  transformOrigin: '50% 18px',
-  pointerEvents: 'none',
-});
-
 // ------------------------------------------------------------------ palette
 
 export const palette = style([
@@ -386,7 +323,11 @@ export const dropBadge = styleVariants({
   explicit: { ...mono, color: vars.color.state.warn },
 });
 
-export const paletteEmpty = style({ padding: '16px 8px', color: vars.color.text.muted, fontSize: vars.type.ui.size.sm });
+export const paletteEmpty = style({
+  padding: '16px 8px',
+  color: vars.color.text.muted,
+  fontSize: vars.type.ui.size.sm,
+});
 
 export const paletteHint = style({ fontSize: vars.type.ui.size.xs, color: vars.color.text.muted, padding: '0 4px' });
 
@@ -415,7 +356,19 @@ export const ghostHeader = style({
 
 export const ghostWire = style({ position: 'absolute', overflow: 'visible', pointerEvents: 'none', left: 0, top: 0 });
 
-export const ghostWirePath = style({ fill: 'none', stroke: vars.color.state.ghost, strokeWidth: 2, strokeDasharray: '6 4' });
+export const ghostWireLabel = style({
+  fill: vars.color.state.ghost,
+  fontFamily: vars.type.mono.family,
+  fontSize: vars.type.mono.size.md,
+  textAnchor: 'middle',
+});
+
+export const ghostWirePath = style({
+  fill: 'none',
+  stroke: vars.color.state.ghost,
+  strokeWidth: 2,
+  strokeDasharray: '6 4',
+});
 
 // ------------------------------------------------------------------ breadcrumb, banner, picker
 
@@ -622,19 +575,34 @@ export const diagTooltip = style({ display: 'flex', flexDirection: 'column', gap
 
 export const edgePanel = style({ display: 'grid', gap: '8px', padding: '12px', minWidth: '260px' });
 
-export const edgeEnds = style({ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)', gap: '6px', alignItems: 'center' });
+export const edgeEnds = style({
+  display: 'grid',
+  gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)',
+  gap: '6px',
+  alignItems: 'center',
+});
 
 export const edgeEnd = style({ display: 'flex', flexDirection: 'column', minWidth: 0, fontSize: vars.type.ui.size.sm });
 
 export const chainList = style({ listStyle: 'none', margin: 0, padding: 0, display: 'grid', gap: '4px' });
 
-export const chainItem = style({ display: 'grid', gridTemplateColumns: '24px minmax(0, 1fr)', gap: '6px', fontSize: vars.type.ui.size.sm });
+export const chainItem = style({
+  display: 'grid',
+  gridTemplateColumns: '24px minmax(0, 1fr)',
+  gap: '6px',
+  fontSize: vars.type.ui.size.sm,
+});
 
 export const actions = style({ display: 'flex', justifyContent: 'flex-end', gap: '6px', flexWrap: 'wrap' });
 
 // ------------------------------------------------------------------ thumbnails
 
-export const thumb = style({ position: 'relative', display: 'block', overflow: 'hidden', borderRadius: vars.radius.sm });
+export const thumb = style({
+  position: 'relative',
+  display: 'block',
+  overflow: 'hidden',
+  borderRadius: vars.radius.sm,
+});
 
 export const thumbCanvas = style({ display: 'block', width: '100%', height: '100%' });
 

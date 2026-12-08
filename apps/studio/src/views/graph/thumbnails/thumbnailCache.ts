@@ -87,7 +87,7 @@ export class ThumbnailCache<B extends BitmapLike = ImageBitmap> {
   /** Marks a key paused (tap closed) without dropping its bitmap. */
   pause(key: string): void {
     const e = this.entries.get(key);
-    if (e === undefined || !e.live) return;
+    if (!e?.live) return;
     this.entries.set(key, { ...e, live: false });
     this.emit(key);
   }

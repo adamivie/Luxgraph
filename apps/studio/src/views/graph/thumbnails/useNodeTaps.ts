@@ -40,7 +40,12 @@ import { getFxMode } from '@/design';
 import { type GraphEditor } from '../graphEditorStore';
 import { graphStoreFor, useCatalogue, useGraphRead, useResolvedTypes } from '../graphContext';
 import { instanceJson } from '../panels/graphNavigation';
-import { type BloomCompositor, createBloomCompositor, THUMBNAIL_BLOOM, THUMBNAIL_BLOOM_LOW_FX } from './bloomCompositor';
+import {
+  type BloomCompositor,
+  createBloomCompositor,
+  THUMBNAIL_BLOOM,
+  THUMBNAIL_BLOOM_LOW_FX,
+} from './bloomCompositor';
 import { imageLuminance, isTapImageError, parseTapImage } from './imageFrame';
 import { decideTaps, DECISION_INTERVAL_MS, desiredTaps, type TapCandidate } from './tapScheduler';
 import { SnapshotStore, ThumbnailCache, thumbKey } from './thumbnailCache';
@@ -105,7 +110,10 @@ export function tapCandidates(args: {
   readonly catalogue: NodeCatalogue;
   readonly types: ResolvedTypes | null;
   readonly visible: readonly EntityId[];
-  readonly editor: Pick<GraphEditor, 'selection' | 'hoverNode' | 'hoverNodeSince' | 'pinned' | 'recentlyEdited' | 'viewport' | 'viewportSize'>;
+  readonly editor: Pick<
+    GraphEditor,
+    'selection' | 'hoverNode' | 'hoverNodeSince' | 'pinned' | 'recentlyEdited' | 'viewport' | 'viewportSize'
+  >;
   readonly cardArea: number;
 }): TapCandidate[] {
   const { graph, catalogue, types, editor } = args;
@@ -172,6 +180,8 @@ export class TapHub {
   private readonly inFlight = new Set<EntityId>();
   private readonly pendingFrame = new Map<EntityId, Uint8Array>();
   private readonly lastSnapshot = new Map<EntityId, number>();
+  /** Preview port per node (candidates and restored snapshots), for `nodeKey`. */
+  private readonly ports = new Map<EntityId, string>();
   private snapshot: NodeTapsState = { open: new Set(), busy: new Set(), cache: this.cache };
   private transport: TapTransport | null = null;
   private unsubError: (() => void) | null = null;
@@ -181,11 +191,13 @@ export class TapHub {
   private readonly snapshots: SnapshotStore | null;
   private readonly makeCompositor: () => BloomCompositor;
 
-  constructor(opts: {
-    readonly now?: () => number;
-    readonly snapshots?: SnapshotStore | null;
-    readonly compositor?: () => BloomCompositor;
-  } = {}) {
+  constructor(
+    opts: {
+      readonly now?: () => number;
+      readonly snapshots?: SnapshotStore | null;
+      readonly compositor?: () => BloomCompositor;
+    } = {},
+  ) {
     this.now = opts.now ?? (() => performance.now());
     this.snapshots = opts.snapshots ?? null;
     this.makeCompositor = opts.compositor ?? createBloomCompositor;
@@ -212,6 +224,12 @@ export class TapHub {
     return thumbKey(this.instanceKey(), node, port);
   }
 
+  /** The cache key of a node's preview port as last scheduled or restored (null before either). */
+  nodeKey(node: EntityId): string | null {
+    const port = this.ports.get(node);
+    return port === undefined ? null : this.keyOf(node, port);
+  }
+
   private instanceKey(): string {
     const i = this.context?.instance ?? null;
     return i === null ? `auto:${this.context?.graph ?? ''}` : JSON.stringify(i);
@@ -230,7 +248,7 @@ export class TapHub {
         const node = (spec.params as { readonly node?: unknown } | undefined)?.node;
         if (typeof node !== 'string') return;
         const t = this.open.get(node);
-        if (t === undefined || t.spec !== spec) return;
+        if (t?.spec !== spec) return;
         // Refused (all slots busy, or the node vanished): drop it; a busy node is retried later.
         this.closeTap(node);
         if (isBusy(err)) this.busyAt.set(node, this.now());
@@ -249,6 +267,7 @@ export class TapHub {
     if (same || (ctx === null && this.context === null)) return;
     this.closeAll();
     this.busyAt.clear();
+    this.ports.clear();
     this.context = ctx;
     this.publish();
   }
@@ -259,9 +278,10 @@ export class TapHub {
     const ctx = this.context;
     if (transport === null || ctx === null) return;
     const want = new Map(desired.map((c) => [c.node, c]));
+    for (const c of desired) this.ports.set(c.node, c.port);
     for (const [node, t] of [...this.open]) {
       const c = want.get(node);
-      if (c === undefined || c.port !== t.port || c.preview !== t.preview) this.closeTap(node);
+      if (c?.port !== t.port || c.preview !== t.preview) this.closeTap(node);
     }
     for (const c of desired) {
       if (this.open.has(c.node)) continue;
@@ -291,6 +311,7 @@ export class TapHub {
     const ctx = this.context;
     if (this.snapshots === null || ctx === null) return;
     for (const { node, port } of nodes) {
+      this.ports.set(node, port);
       const key = this.keyOf(node, port);
       if (this.cache.get(key) !== undefined) continue;
       const img = this.snapshots.load(ctx.graph, node);

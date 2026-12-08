@@ -64,6 +64,7 @@ import { encodeMessage, encodeValuesPayload, KIND, type ValuesEntry } from './lx
 import { expandPatchCommand, MockPatchService, PatchError } from './mockPatch';
 import { clipsStateOf, expandMixerCommand, metersOf } from './mockMixer';
 import { expandStageCommand, stageGeometry, touchesLayout } from './mockStage';
+import { expandGraphCommand } from './mockGraph';
 
 type Json = unknown;
 
@@ -1049,7 +1050,11 @@ export class MockEngine {
     if (cached !== undefined) return cached;
     if (this.readOnly) throw RpcFailure.forbidden('doc.edit (the project is read-only)');
     const commands = Array.isArray(p['commands']) ? p['commands'] : [];
-    if (commands.some((cmd) => isRec(cmd) && (cmd['kind'] === 'stage' || cmd['kind'] === 'mixer')))
+    if (
+      commands.some(
+        (cmd) => isRec(cmd) && (cmd['kind'] === 'stage' || cmd['kind'] === 'mixer' || cmd['kind'] === 'graph'),
+      )
+    )
       return this.applyStage(p, c, commands);
     const sets = commands.map((cmd, index) => {
       if (!isRec(cmd) || cmd['kind'] !== 'set' || !isRec(cmd['args']) || typeof cmd['args']['path'] !== 'string')
@@ -1095,6 +1100,7 @@ export class MockEngine {
             const args = isRec(cmd) ? cmd['args'] : null;
             expanded =
               expandMixerCommand(this.doc, cmd) ??
+              expandGraphCommand(this.doc, cmd) ??
               expandPatchCommand(this.doc, args) ??
               expandStageCommand(this.doc, args);
           } catch (err) {

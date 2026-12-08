@@ -120,6 +120,8 @@ export interface GraphEditorState {
   /** Linked library graph opened from an instance (read-only banner, 07 §8.5). */
   readonly readOnlyReason: string | null;
   readonly viewport: Viewport;
+  /** Level of detail of the viewport zoom (with hysteresis, {@link lodFor}). */
+  readonly lod: Lod;
   readonly viewportSize: { readonly w: number; readonly h: number };
   /** True while the viewport is moving or has moved < 500 ms ago (tap scheduler settle, 07 §8.6). */
   readonly viewportSettledAt: number;
@@ -176,6 +178,7 @@ export function initialGraphEditorState(): GraphEditorState {
     target: null,
     readOnlyReason: null,
     viewport: { x: 0, y: 0, zoom: 1 },
+    lod: 'full',
     viewportSize: { w: 0, h: 0 },
     viewportSettledAt: 0,
     selection: EMPTY_SELECTION,
@@ -260,7 +263,8 @@ export function createGraphEditorStore(initial?: Partial<GraphEditorState>): Gra
       },
       setViewport: (v, at) => {
         if (!Number.isFinite(v.x) || !Number.isFinite(v.y)) return;
-        set({ viewport: { x: v.x, y: v.y, zoom: clampZoom(v.zoom) }, viewportSettledAt: at });
+        const zoom = clampZoom(v.zoom);
+        set({ viewport: { x: v.x, y: v.y, zoom }, lod: lodFor(zoom, get().lod), viewportSettledAt: at });
       },
       setViewportSize: (w, h) => {
         const cur = get().viewportSize;

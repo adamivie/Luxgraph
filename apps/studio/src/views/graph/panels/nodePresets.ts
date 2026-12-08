@@ -64,7 +64,10 @@ export function parseNodePresets(raw: unknown): readonly NodePresetEntry[] | und
 }
 
 /** The library over a prefs store (`get`/`set` of `graph.nodePresets`). */
-export function createNodePresetLibrary(prefs: Prefs, mint: () => string = () => crypto.randomUUID()): NodePresetLibrary {
+export function createNodePresetLibrary(
+  prefs: Prefs,
+  mint: () => string = () => crypto.randomUUID(),
+): NodePresetLibrary {
   const read = (): readonly NodePresetEntry[] => prefs.get(NODE_PRESETS_PREF, parseNodePresets, []);
   return {
     list: (ty) =>

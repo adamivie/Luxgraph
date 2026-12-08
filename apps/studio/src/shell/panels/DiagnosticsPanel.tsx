@@ -22,6 +22,9 @@ export function targetOf(path: string | null | undefined): RevealTarget | null {
   if (track?.[1] !== undefined) return { k: 'track', id: track[1] };
   const ctl = /^\/stage\/controllers\/([^/]+)/.exec(path);
   if (ctl?.[1] !== undefined) return { k: 'controller', id: ctl[1] };
+  // A node of a document graph (M1c-B2 panels agent): the node inspector + editor.
+  const node = /^\/graphs\/([^/]+)\/nodes\/([^/]+)/.exec(path);
+  if (node?.[1] !== undefined && node[2] !== undefined) return { k: 'node', id: node[2], graph: node[1] };
   const graph = /^\/graphs\/([^/]+)/.exec(path);
   if (graph?.[1] !== undefined) return { k: 'graph', id: graph[1] };
   return null;

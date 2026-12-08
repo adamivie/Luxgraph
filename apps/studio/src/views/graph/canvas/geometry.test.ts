@@ -129,8 +129,8 @@ describe('wireGeometry', () => {
           expect(c.c1x).toBeGreaterThan(x0);
           expect(c.c2x).toBeLessThan(x1);
           const start = curvePoint(c, 0);
-        expect(start[0]).toBeCloseTo(x0);
-        expect(start[1]).toBeCloseTo(y0);
+          expect(start[0]).toBeCloseTo(x0);
+          expect(start[1]).toBeCloseTo(y0);
           const end = curvePoint(c, 1);
           expect(end[0]).toBeCloseTo(x1);
           expect(end[1]).toBeCloseTo(y1);
@@ -181,7 +181,7 @@ describe('nodeGeometry', () => {
     expect(full.inputs.map((a) => a.port.key)).toEqual(blend.inputs.map((p) => p.key));
     expect(full.inputs.every((a) => a.dx === 0)).toBe(true);
     expect(full.outputs.every((a) => a.dx === full.w)).toBe(true);
-    expect(full.thumbnail?.kind).toBe('image');
+    expect(full.thumbnail?.kind).toBe('thumb');
     const compact = nodeGeometry(n, blend, [], 'compact', false);
     expect(compact.w).toBe(NODE_METRICS.compactWidth);
     expect(compact.thumbnail).toBeNull();

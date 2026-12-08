@@ -36,8 +36,14 @@ const FALLBACK: string = tokens.color.content[22];
 /** Look of `category`. */
 export function categoryLook(category: NodeCategory): CategoryLook {
   const { swatch, glyph } = LOOKS[category];
-  return { swatch, glyph, color: tokens.color.content[swatch] };
+  return { swatch, glyph, color: tokens.color.content[swatch] ?? FALLBACK };
 }
 
 /** Look of an unknown node type (E0101): muted, with the error glyph. */
 export const UNKNOWN_LOOK: CategoryLook = { swatch: 22, color: FALLBACK, glyph: '?' };
+
+/** Inline style setting the panels' accent variable (`graphPanels.css` `accentVar`) to `color`. */
+export function accentStyle(accentVarRef: string, color: string): Readonly<Record<string, string>> {
+  const name = /^var\((--[^,)\s]+)/.exec(accentVarRef)?.[1];
+  return name === undefined ? {} : { [name]: color };
+}

@@ -549,6 +549,12 @@ function graphsOfView(view: unknown): Rec | null {
   return isRec(g) ? g : null;
 }
 
+/** Reads one node JSON keyed by its own `id` (ghost previews of pending `add_node`s); null when it does not parse. */
+export function readNodeJson(raw: unknown): NodeDoc | null {
+  if (!isRec(raw) || typeof raw['id'] !== 'string') return null;
+  return readNode(raw['id'], raw, `/nodes/${escapePointer(raw['id'])}`).node;
+}
+
 /** Reads `/graphs` of the document view into summaries. */
 export function graphSummaries(view: unknown): readonly GraphSummary[] {
   const graphs = graphsOfView(view);

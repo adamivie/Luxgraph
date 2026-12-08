@@ -16,8 +16,315 @@
  * Owner: canvas agent (composition); panels agent (the panels it mounts).
  */
 
-import { type ReactElement } from 'react';
+import { type ReactElement, useEffect, useMemo, useState } from 'react';
+import { useStore } from 'zustand';
+
+import { Button } from '@/design';
+import {
+  existingTarget,
+  graphSummaries,
+  type GraphSummary,
+  type GraphTarget,
+  newUlid,
+  nodeDisplayName,
+  readGraphAt,
+  targetKey,
+} from '@/model';
+import { parseString, useServices } from '@/shell';
+
+import * as css from './canvas/canvas.css';
+import { GraphCanvas } from './canvas/GraphCanvas';
+import { editBlock, registerGraphActions } from './commands/graphActions';
+import { sendGraphOps } from './commands/graphEdits';
+import {
+  graphStoreFor,
+  useCatalogue,
+  useGraphDiagnostics,
+  useGraphEditor,
+  useGraphRead,
+  useResolvedTypes,
+} from './graphContext';
+import { type FocusedInstance } from './graphEditorStore';
+import { Breadcrumb } from './panels/Breadcrumb';
+import { DiagnosticsGutter } from './panels/DiagnosticsGutter';
+import { useEditBlock } from './panels/editAccess';
+import { ownerLabelOf } from './panels/graphNavigation';
+import { GraphPicker } from './panels/GraphPicker';
+import { NodePalette } from './panels/NodePalette';
+import { PresetBar } from './panels/PresetBar';
+import { SubgraphBanner } from './panels/SubgraphBanner';
+
+/** Prefs key of the last graph opened in this project window. */
+export const LAST_GRAPH_PREF = 'graph.last';
+
+/** The graph to open when the editor has none: shell selection, then the last graph, then the first content graph. */
+export function initialGraph(
+  summaries: readonly GraphSummary[],
+  selected: { readonly k: string; readonly id: string; readonly graph?: string } | null,
+  last: string | null,
+): string | null {
+  const has = (id: string | undefined): id is string => id !== undefined && summaries.some((g) => g.id === id);
+  if (selected?.k === 'graph' && has(selected.id)) return selected.id;
+  if (selected?.k === 'node' && has(selected.graph)) return selected.graph;
+  if (last !== null && has(last)) return last;
+  return (summaries.find((g) => g.kind === 'Content') ?? summaries[0])?.id ?? null;
+}
+
+function instanceLabel(i: FocusedInstance, owner: string | null): string | null {
+  switch (i.kind) {
+    case 'auto':
+      return null;
+    case 'clip':
+    case 'insert':
+      return owner;
+  }
+}
 
 export function GraphMode(): ReactElement {
-  throw new Error('owner: canvas agent');
+  const services = useServices();
+  const store = graphStoreFor(services);
+  const target = useGraphEditor((s) => s.target);
+  const storeReadOnly = useGraphEditor((s) => s.readOnlyReason);
+  const focused = useGraphEditor((s) => s.focusedInstance);
+  const graphsView = useStore(services.store, (s) => s.doc.view['graphs']);
+  const hasDoc = useStore(services.store, (s) => s.doc.rev !== null);
+  const summaries = useMemo(() => graphSummaries({ graphs: graphsView }), [graphsView]);
+  const read = useGraphRead(target);
+  const root = target?.root ?? null;
+  const catalogue = useCatalogue(root);
+  const types = useResolvedTypes(root);
+  const diagnostics = useGraphDiagnostics(root);
+  const block = useEditBlock(storeReadOnly);
+  const [picker, setPicker] = useState(false);
+
+  // Graph actions while the mode is mounted.
+  useEffect(() => registerGraphActions(services, store), [services, store]);
+
+  // Open a graph when there is none; follow the document when the target disappears.
+  useEffect(() => {
+    const view = { graphs: graphsView };
+    if (target === null) {
+      const id = initialGraph(
+        summaries,
+        services.ui.getState().selection,
+        services.prefs.get(LAST_GRAPH_PREF, parseString, ''),
+      );
+      if (id !== null) store.getState().open({ root: id, chain: [] });
+      return;
+    }
+    const exists = existingTarget(view, target);
+    if (exists === null) {
+      const id = initialGraph(summaries, null, null);
+      if (id === null) return;
+      store.getState().open({ root: id, chain: [] });
+    } else if (exists !== target) store.getState().exitTo(exists.chain.length);
+  }, [target, graphsView, summaries, services, store]);
+
+  // Remember the last root graph.
+  useEffect(() => {
+    if (root !== null) services.prefs.set(LAST_GRAPH_PREF, root);
+  }, [root, services]);
+
+  // Editor selection → shell selection (drives the inspector); shell → editor for nodes and graphs.
+  useEffect(() => {
+    const offEditor = store.subscribe((next, prev) => {
+      if (next.selection === prev.selection && next.target === prev.target) return;
+      const t = next.target;
+      if (t === null) return;
+      const p = next.selection.primary;
+      const ref = p === null ? ({ k: 'graph', id: t.root } as const) : ({ k: 'node', id: p, graph: t.root } as const);
+      const cur = services.ui.getState().selection;
+      if (cur?.k === ref.k && cur.id === ref.id) return;
+      services.ui.getState().select(ref);
+    });
+    const offShell = services.ui.subscribe((next, prev) => {
+      const sel = next.selection;
+      if (sel === prev.selection || sel === null) return;
+      const st = store.getState();
+      if (
+        sel.k === 'graph' &&
+        sel.id !== st.target?.root &&
+        readGraphAt(services.store.getState().doc.view, { root: sel.id, chain: [] }) !== null
+      )
+        st.open({ root: sel.id, chain: [] });
+      else if (sel.k === 'node') {
+        if (sel.graph !== st.target?.root) st.open({ root: sel.graph, chain: [] });
+        if (st.selection.primary !== sel.id) store.getState().select({ nodes: [sel.id] }, 'replace', sel.id);
+      }
+    });
+    return () => {
+      offEditor();
+      offShell();
+    };
+  }, [services, store]);
+
+  const names = useMemo(() => crumbNames(graphsView, target), [graphsView, target]);
+  const linkedHost = useLinkedHost(target, storeReadOnly);
+
+  if (!hasDoc || summaries.length === 0) {
+    return (
+      <div className={css.mode}>
+        <div className={css.modeEmpty}>
+          <div className={css.modeEmptyInner}>
+            <h2 className={css.modeTitle}>Content</h2>
+            <span>{hasDoc ? 'This project has no graphs yet.' : 'Open or create a project to edit its graphs.'}</span>
+            {hasDoc && (
+              <Button
+                disabled={editBlock(services, store) !== null}
+                onClick={() => {
+                  const id = newUlid();
+                  void sendGraphOps(
+                    services,
+                    [
+                      {
+                        op: 'add_graph',
+                        graph: {
+                          schema: 'luxgraph/graph@1.0.0',
+                          id,
+                          name: 'Graph',
+                          kind: 'Content',
+                          nodes: {},
+                          edges: {},
+                        },
+                      },
+                    ],
+                    'New graph',
+                    `/graphs`,
+                  ).then((ok) => {
+                    if (ok) store.getState().open({ root: id, chain: [] });
+                  });
+                }}
+              >
+                New graph
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const owner = root === null ? null : ownerLabelOf(services, root);
+  return (
+    <div className={css.mode}>
+      <div className={css.modeHeader}>
+        <h2 className={css.modeTitle}>Content</h2>
+        {target !== null && (
+          <Breadcrumb
+            target={target}
+            names={names}
+            ownerLabel={owner}
+            instanceChip={instanceLabel(focused, owner)}
+            readOnly={block !== null}
+          />
+        )}
+        <span className={css.spacer} />
+        {read !== null && (
+          <span className={css.modeMeta}>
+            {read.graph.nodes.size} {read.graph.nodes.size === 1 ? 'node' : 'nodes'} · {read.graph.edges.size}{' '}
+            {read.graph.edges.size === 1 ? 'wire' : 'wires'} · {read.graph.kind}
+          </span>
+        )}
+        <Button
+          size="compact"
+          aria-expanded={picker}
+          aria-haspopup="dialog"
+          onClick={() => {
+            setPicker((o) => !o);
+          }}
+        >
+          Graphs…
+        </Button>
+      </div>
+      <div>
+        {linkedHost !== null && (
+          <SubgraphBanner
+            host={linkedHost.host}
+            library={linkedHost.library}
+            disabledReason={block === storeReadOnly ? null : block}
+          />
+        )}
+      </div>
+      <div className={css.canvasArea}>
+        <div className={css.canvasMain}>
+          {target !== null && read !== null ? (
+            <GraphCanvas
+              key={targetKey(target)}
+              target={target}
+              read={read}
+              catalogue={catalogue}
+              types={target.chain.length === 0 ? types : null}
+              diagnostics={diagnostics}
+              readOnlyReason={block}
+            />
+          ) : (
+            <div className={css.modeEmpty}>Loading graph…</div>
+          )}
+          {target !== null && read !== null && (
+            <NodePalette catalogue={catalogue} context={read.graph.kind} libraries={libraries(summaries)} />
+          )}
+        </div>
+        {target !== null && <DiagnosticsGutter target={target} diagnostics={diagnostics} />}
+      </div>
+      <div>
+        {target !== null && read !== null && <PresetBar target={target} graph={read.graph} readOnly={block !== null} />}
+      </div>
+      {picker && (
+        <GraphPicker
+          onClose={() => {
+            setPicker(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function libraries(summaries: readonly GraphSummary[]): readonly { readonly id: string; readonly name: string }[] {
+  return summaries.filter((g) => g.kind === 'Library').map((g) => ({ id: g.id, name: g.name }));
+}
+
+/** Breadcrumb names: the root graph's name, then each entered host's display name. */
+function crumbNames(graphs: unknown, target: GraphTarget | null): readonly string[] {
+  if (target === null) return [];
+  const view = { graphs };
+  const out: string[] = [];
+  const rootRead = readGraphAt(view, { root: target.root, chain: [] });
+  out.push(rootRead?.graph.name ?? target.root);
+  target.chain.forEach((host, i) => {
+    const parent = readGraphAt(view, { root: target.root, chain: target.chain.slice(0, i) });
+    const n = parent?.graph.nodes.get(host);
+    out.push(n === undefined ? host : nodeDisplayName(n, undefined));
+  });
+  return out;
+}
+
+interface LinkedHost {
+  readonly host: { readonly graph: string; readonly node: string };
+  readonly library: { readonly id: string; readonly name: string };
+}
+
+/** Finds a document graph with a node linking the library `target` shows (the first, in id order). */
+function linkedHostOf(graphsView: unknown, target: GraphTarget | null, readOnlyReason: string | null): LinkedHost | null {
+  if (target === null || target.chain.length > 0 || readOnlyReason === null) return null;
+  if (typeof graphsView !== 'object' || graphsView === null) return null;
+  const view = { graphs: graphsView };
+  const lib = readGraphAt(view, { root: target.root, chain: [] });
+  if (lib === null) return null;
+  for (const id of Object.keys(graphsView).sort()) {
+    const r = readGraphAt(view, { root: id, chain: [] });
+    if (r === null) continue;
+    for (const n of r.graph.nodes.values()) {
+      if (n.subgraph?.kind === 'linked' && n.subgraph.library === target.root)
+        return { host: { graph: id, node: n.id }, library: { id: target.root, name: lib.graph.name } };
+    }
+  }
+  return null;
+}
+
+/** The linked host the current library graph was opened from (banner), when the editor shows one read-only. */
+function useLinkedHost(target: GraphTarget | null, readOnlyReason: string | null): LinkedHost | null {
+  const services = useServices();
+  const graphsView = useStore(services.store, (s) => s.doc.view['graphs']);
+  return useMemo(() => linkedHostOf(graphsView, target, readOnlyReason), [graphsView, target, readOnlyReason]);
 }

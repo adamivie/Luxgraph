@@ -188,7 +188,11 @@ class GlBloom {
   private size: readonly [number, number] = [0, 0];
   lost = false;
 
-  constructor(canvas: Canvas, gl: WebGL2RenderingContext, programs: readonly [WebGLProgram, WebGLProgram, WebGLProgram]) {
+  constructor(
+    canvas: Canvas,
+    gl: WebGL2RenderingContext,
+    programs: readonly [WebGLProgram, WebGLProgram, WebGLProgram],
+  ) {
     this.canvas = canvas;
     this.gl = gl;
     [this.bright, this.blur, this.composite] = programs;
@@ -302,7 +306,7 @@ class GlBloom {
 function createGl(): GlBloom | null {
   const canvas = makeCanvas();
   if (canvas === null) return null;
-  let gl: WebGL2RenderingContext | null = null;
+  let gl: WebGL2RenderingContext | null;
   try {
     const ctx = canvas.getContext('webgl2', {
       alpha: true,

@@ -17,7 +17,6 @@
 
 import {
   builtinCatalogue,
-  type Diagnostic,
   type EntityId,
   type GraphDiagnosticInfo,
   type GraphQuickFix,
@@ -27,6 +26,9 @@ import {
   withUserTypes,
 } from '@/model';
 import { type ShellServices } from '@/shell';
+
+/** One engine diagnostic (`Diagnostic`, 01 §15). */
+type Diagnostic = GraphDiagnosticInfo['diagnostic'];
 
 /** Refetch debounce after a graph patch (B2 doc §3.4). */
 export const REFETCH_DEBOUNCE_MS = 250;

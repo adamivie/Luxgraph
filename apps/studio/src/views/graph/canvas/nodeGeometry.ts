@@ -24,17 +24,9 @@ import {
 } from '@/model';
 
 import { type Lod } from '../graphEditorStore';
+import { NODE_METRICS, REROUTE_SIZE, SCALAR_STRIP_H } from './metrics';
 
-/** Card metrics (px at zoom 1); the card CSS reads the same values. */
-export const NODE_METRICS = {
-  width: 216,
-  header: 30,
-  portRow: 22,
-  paramRow: 22,
-  thumbnail: { w: 192, h: 108 },
-  padding: 8,
-  compactWidth: 168,
-} as const;
+export { NODE_METRICS, REROUTE_SIZE, SCALAR_STRIP_H } from './metrics';
 
 export interface PortAnchor {
   readonly port: PortKeyDoc;
@@ -50,7 +42,7 @@ export interface PortAnchor {
 }
 
 /** What the thumbnail slot shows: an image tap or a scalar/colour strip (07 §8.6). */
-export type ThumbnailKind = 'image' | 'scalar';
+export type ThumbnailKind = 'thumb' | 'scalar';
 
 export interface NodeGeometry {
   readonly w: number;
@@ -70,11 +62,6 @@ export interface NodeGeometry {
   /** Drawn as a 12 px dot (reroute nodes). */
   readonly dot: boolean;
 }
-
-/** Height of the scalar/colour preview strip (px at zoom 1). */
-export const SCALAR_STRIP_H = 28;
-/** Diameter of a reroute dot. */
-export const REROUTE_SIZE = 12;
 
 /** Extra inputs for nodes whose ports are not in the descriptor (linked subgraphs: the library's interface). */
 export interface GeometryOptions {
@@ -134,7 +121,7 @@ export function thumbnailKindOf(spec: unknown): ThumbnailKind | null {
   const parsed = parsePortTypeSpec(spec);
   if (parsed === null) return null;
   const t = specDefault(parsed);
-  if (isImageType(t)) return 'image';
+  if (isImageType(t)) return 'thumb';
   if (isScalarPreviewType(t)) return 'scalar';
   return null;
 }
@@ -221,7 +208,7 @@ export function nodeGeometry(
   const kind = lod === 'blocks' ? null : thumbnailKindOf(outputs[0]?.spec);
   if (kind !== null && (kind === 'scalar' || lod === 'full')) {
     const tw = w - 2 * M.padding;
-    const th = kind === 'image' ? Math.round((tw * M.thumbnail.h) / M.thumbnail.w) : SCALAR_STRIP_H;
+    const th = kind === 'thumb' ? Math.round((tw * M.thumbnail.h) / M.thumbnail.w) : SCALAR_STRIP_H;
     thumbnail = { dx: M.padding, dy: y + M.padding, w: tw, h: th, kind };
     y += th + 2 * M.padding;
   } else {

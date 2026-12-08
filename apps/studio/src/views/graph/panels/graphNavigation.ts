@@ -168,7 +168,9 @@ export function graphPlaces(view: unknown): readonly GraphPlace[] {
   const used = new Set<EntityId>();
   const out: GraphPlace[] = [];
   const m = mixerOf(view);
-  const order = Array.isArray(m['track_order']) ? (m['track_order'] as unknown[]).filter((x) => typeof x === 'string') : [];
+  const order = Array.isArray(m['track_order'])
+    ? (m['track_order'] as unknown[]).filter((x) => typeof x === 'string')
+    : [];
   const trackIds = [...new Set([...order, ...Object.keys(rec(m['tracks']) ?? {}).sort()])];
   for (const tid of trackIds) {
     const t = trackOf(view, tid);

@@ -15,10 +15,11 @@
  * Owner: canvas agent.
  */
 
-import { type DropClass, type EntityId, type PortLook } from '@/model';
+import { type DropClass, type EntityId, type PortLook, type WireStyle } from '@/model';
 
 import { type Viewport } from '../graphEditorStore';
-import { type WireCurve } from './wireGeometry';
+import { intersects, type Rect, visibleWorld } from './viewportMath';
+import { curveBounds, type WireCurve } from './wireGeometry';
 
 export interface WireDraw {
   readonly id: EntityId;
@@ -34,6 +35,14 @@ export interface WireDraw {
   readonly error: boolean;
 }
 
+/** A node drawn as a coloured block (`blocks` LOD: no DOM cards, 07 §8.1). */
+export interface BlockDraw {
+  readonly id: EntityId;
+  readonly rect: Rect;
+  readonly color: string;
+  readonly selected: boolean;
+}
+
 export interface WireScene {
   readonly viewport: Viewport;
   readonly wires: readonly WireDraw[];
@@ -43,38 +52,185 @@ export interface WireScene {
     readonly look: PortLook | null;
     readonly drop: DropClass | null;
   } | null;
+  readonly blocks: readonly BlockDraw[];
   readonly lowFx: boolean;
   readonly reducedMotion: boolean;
 }
 
+export interface WireTheme {
+  readonly portColors: Readonly<Record<string, string>>;
+  readonly unresolved: string;
+  readonly error: string;
+  readonly ghost: string;
+  readonly selection: string;
+}
+
+/** Core stroke width (screen px) per wire style (07 §8.3). */
+const WIDTH: Readonly<Record<WireStyle, number>> = {
+  thick: 3,
+  medium: 2.2,
+  thin: 1.6,
+  'thin-dashed': 1.6,
+  'thin-dotted': 1.6,
+};
+
+const DASH: Readonly<Record<WireStyle, readonly number[]>> = {
+  thick: [],
+  medium: [],
+  thin: [],
+  'thin-dashed': [6, 4],
+  'thin-dotted': [1.5, 3.5],
+};
+
+/** How long an activity pulse brightens a wire (ms; `glow.pulse.activity`). */
+const PULSE_MS = 460;
+
 export class WireLayer {
-  constructor(
-    _canvas: HTMLCanvasElement,
-    _theme: {
-      readonly portColors: Readonly<Record<string, string>>;
-      readonly unresolved: string;
-      readonly error: string;
-    },
-  ) {
-    throw new Error('owner: canvas agent');
+  readonly #canvas: HTMLCanvasElement;
+  readonly #ctx: CanvasRenderingContext2D | null;
+  readonly #theme: WireTheme;
+  #w = 0;
+  #h = 0;
+  #dpr = 1;
+  #last: WireScene | null = null;
+  #sizeChanged = true;
+  readonly #pulses = new Map<EntityId, number>();
+  #disposed = false;
+
+  constructor(canvas: HTMLCanvasElement, theme: WireTheme) {
+    this.#canvas = canvas;
+    this.#ctx = canvas.getContext('2d');
+    this.#theme = theme;
   }
 
   /** Resizes the backing store (CSS px × DPR). */
-  resize(_w: number, _h: number, _dpr: number): void {
-    throw new Error('owner: canvas agent');
+  resize(w: number, h: number, dpr: number): void {
+    if (w === this.#w && h === this.#h && dpr === this.#dpr) return;
+    this.#w = w;
+    this.#h = h;
+    this.#dpr = dpr;
+    this.#canvas.width = Math.max(1, Math.round(w * dpr));
+    this.#canvas.height = Math.max(1, Math.round(h * dpr));
+    this.#sizeChanged = true;
   }
 
-  /** Draws the scene (call from the frame scheduler; skips when unchanged). */
-  draw(_scene: WireScene): void {
-    throw new Error('owner: canvas agent');
+  /**
+   * Draws the scene (call from the frame scheduler; skips when unchanged).
+   * Returns true while something animates (pulses), so the caller schedules
+   * another frame.
+   */
+  draw(scene: WireScene, now: number = performance.now()): boolean {
+    const ctx = this.#ctx;
+    if (ctx === null || this.#disposed) return false;
+    for (const [id, at] of this.#pulses) if (now - at > PULSE_MS) this.#pulses.delete(id);
+    const animating = !scene.reducedMotion && this.#pulses.size > 0;
+    if (scene === this.#last && !this.#sizeChanged && !animating) return false;
+    this.#last = scene;
+    this.#sizeChanged = false;
+    const { viewport: v } = scene;
+    const k = this.#dpr * v.zoom;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.#canvas.width, this.#canvas.height);
+    ctx.setTransform(k, 0, 0, k, -v.x * k, -v.y * k);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const view = visibleWorld(v, this.#w, this.#h, 32);
+    const px = 1 / v.zoom;
+
+    for (const w of scene.wires) {
+      if (!intersects(curveBounds(w.curve), view)) continue;
+      const style = w.look?.wire ?? 'thin-dashed';
+      const color =
+        w.look === null ? this.#theme.unresolved : (this.#theme.portColors[w.look.color] ?? this.#theme.unresolved);
+      const pulse = scene.reducedMotion ? 0 : this.#pulseLevel(w.id, now);
+      const emphasis = w.selected || w.hovered;
+      let width = WIDTH[style] + (emphasis ? 1 : 0);
+      let alpha = w.ghost === 'remove' ? 0.3 : emphasis ? 1 : 0.82;
+      if (w.ghost === 'create') alpha = 0.75;
+      if (w.error) this.#stroke(ctx, w.curve, this.#theme.error, (width + 4) * px, 0.45, []);
+      if (!scene.lowFx || emphasis)
+        this.#stroke(
+          ctx,
+          w.curve,
+          w.selected ? this.#theme.selection : color,
+          (width * 3.2 + pulse * 4) * px,
+          0.16 + pulse * 0.3,
+          [],
+        );
+      width += pulse * 1.2;
+      alpha = Math.min(1, alpha + pulse * 0.2);
+      const dash = w.ghost === 'create' ? [5, 4] : w.late ? [2, 3] : DASH[style];
+      this.#stroke(
+        ctx,
+        w.curve,
+        w.ghost === 'create' ? this.#theme.ghost : color,
+        width * px,
+        alpha,
+        dash.map((d) => d * px),
+      );
+    }
+
+    if (scene.dragging !== null) {
+      const d = scene.dragging;
+      const color =
+        d.look === null ? this.#theme.unresolved : (this.#theme.portColors[d.look.color] ?? this.#theme.unresolved);
+      const kind = d.drop?.kind;
+      const alpha = kind === 'none' ? 0.35 : 1;
+      const dash = kind === 'explicit' || kind === 'none' ? [6 * px, 4 * px] : [];
+      if (!scene.lowFx) this.#stroke(ctx, d.curve, color, 8 * px, 0.18 * alpha, []);
+      this.#stroke(ctx, d.curve, kind === 'none' ? this.#theme.error : color, 2.4 * px, alpha, dash);
+    }
+
+    for (const b of scene.blocks) {
+      if (!intersects(b.rect, view)) continue;
+      ctx.globalAlpha = 0.9;
+      ctx.fillStyle = b.color;
+      ctx.fillRect(b.rect.x, b.rect.y, b.rect.w, b.rect.h);
+      if (b.selected) {
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = this.#theme.selection;
+        ctx.lineWidth = 2 * px;
+        ctx.setLineDash([]);
+        ctx.strokeRect(b.rect.x, b.rect.y, b.rect.w, b.rect.h);
+      }
+    }
+    ctx.globalAlpha = 1;
+    return animating;
+  }
+
+  #pulseLevel(id: EntityId, now: number): number {
+    const at = this.#pulses.get(id);
+    if (at === undefined) return 0;
+    const t = (now - at) / PULSE_MS;
+    return t >= 1 ? 0 : 1 - t;
+  }
+
+  #stroke(
+    ctx: CanvasRenderingContext2D,
+    c: WireCurve,
+    color: string,
+    width: number,
+    alpha: number,
+    dash: readonly number[],
+  ): void {
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    ctx.moveTo(c.x0, c.y0);
+    ctx.bezierCurveTo(c.c1x, c.c1y, c.c2x, c.c2y, c.x1, c.y1);
+    ctx.stroke();
   }
 
   /** Activity pulse on a wire (source thumbnail/value changed). */
-  pulse(_edge: EntityId, _at: number): void {
-    throw new Error('owner: canvas agent');
+  pulse(edge: EntityId, at: number): void {
+    this.#pulses.set(edge, at);
   }
 
   dispose(): void {
-    throw new Error('owner: canvas agent');
+    this.#disposed = true;
+    this.#pulses.clear();
+    this.#last = null;
   }
 }

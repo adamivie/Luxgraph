@@ -17,6 +17,7 @@ import { CanvasInspector } from './stage/CanvasInspector';
 import { OrgInspector } from './stage/OrgInspector';
 import { PropInspector } from './stage/PropInspector';
 import { StageMode } from './stage/StageMode';
+import { NodeInspector as NodeInspectorView } from './graph/inspector/NodeInspector';
 
 export const WORKBENCH: ShellContributions = {
   modes: { stage: StageMode, output: OutputMode, perform: PerformMode, show: ShowMode },
@@ -27,6 +28,8 @@ export const WORKBENCH: ShellContributions = {
     { kinds: ['canvas'], component: CanvasInspector },
     // Output (patch agent).
     { kinds: ['port'], component: PortInspector },
+    // Node editor (M1c-B2 panels agent).
+    { kinds: ['node'], component: NodeInspectorView },
   ],
 };
 

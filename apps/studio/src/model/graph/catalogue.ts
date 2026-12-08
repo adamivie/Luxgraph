@@ -178,7 +178,7 @@ function parseSpec(v: unknown): ParamSpec | null {
     case 'color': {
       const d = numArray(s['default']);
       const alpha = num(s['alpha']);
-      return d === null || d.length !== 4 || alpha === null ? null : { kind: 'color', default: d, alpha };
+      return d?.length !== 4 || alpha === null ? null : { kind: 'color', default: d, alpha };
     }
     case 'vec': {
       const n = num(s['n']);
@@ -360,12 +360,15 @@ interface TextMatch {
   readonly highlights: readonly (readonly [number, number])[];
 }
 
-function textMatch(tokens: readonly string[], fields: {
-  readonly label: string;
-  readonly ty: string;
-  readonly category: string;
-  readonly doc: string;
-}): TextMatch | null {
+function textMatch(
+  tokens: readonly string[],
+  fields: {
+    readonly label: string;
+    readonly ty: string;
+    readonly category: string;
+    readonly doc: string;
+  },
+): TextMatch | null {
   if (tokens.length === 0) return { score: 1, highlights: [] };
   let total = 0;
   const highlights: [number, number][] = [];

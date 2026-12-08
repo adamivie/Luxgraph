@@ -9,25 +9,84 @@
  * Owner: canvas agent.
  */
 
-import { type ReactElement } from 'react';
+import { memo, type ReactElement, type ReactNode } from 'react';
 
-import { type EntityId, type GraphDoc, type NodeCatalogue, type ResolvedTypes } from '@/model';
+import { type DropClass, type EntityId, type NodeCatalogue, type ResolvedTypes } from '@/model';
 
 import { type NodeDiagnostics } from '../graphContext';
-import { type Lod } from '../graphEditorStore';
-import { type NodeGeometry } from './nodeGeometry';
+import { type Lod, type Viewport } from '../graphEditorStore';
+import * as css from './canvas.css';
+import { NodeCard } from './NodeCard';
+import { connectedOf, type Scene } from './scene';
 
 export interface NodeLayerProps {
-  readonly graph: GraphDoc;
+  readonly graphId: EntityId;
+  readonly scene: Scene;
   readonly catalogue: NodeCatalogue;
   readonly types: ResolvedTypes | null;
   readonly diagnostics: NodeDiagnostics;
-  readonly geometry: ReadonlyMap<EntityId, NodeGeometry>;
+  /** Ids to mount (visible ∪ selected ∪ dragged; empty at `blocks` LOD). */
   readonly visible: readonly EntityId[];
   readonly lod: Lod;
   readonly readOnly: boolean;
+  readonly viewport: Viewport;
+  readonly selected: ReadonlySet<EntityId>;
+  readonly primary: EntityId | null;
+  /** Transient drag offset of the dragged nodes. */
+  readonly drag: { readonly ids: ReadonlySet<EntityId>; readonly dx: number; readonly dy: number } | null;
+  /** Drop classes per node while a wire is dragged (`dir:key` → class). */
+  readonly drops: ReadonlyMap<EntityId, ReadonlyMap<string, DropClass>> | null;
+  readonly tabStop: EntityId | null;
+  readonly pinned: ReadonlySet<EntityId>;
+  /** Nodes whose thumbnail tap is refused (engine preview slots busy). */
+  readonly busy: ReadonlySet<EntityId>;
+  readonly onToggleBypass: (node: EntityId, bypass: boolean) => void;
+  /** Extra world-space content (palette ghost). */
+  readonly children?: ReactNode;
 }
 
-export function NodeLayer(_props: NodeLayerProps): ReactElement {
-  throw new Error('owner: canvas agent');
+const NO_DIAGNOSTICS: readonly never[] = [];
+
+function NodeLayerImpl(props: NodeLayerProps): ReactElement {
+  const { scene, viewport: v, drag } = props;
+  return (
+    <div
+      className={css.nodeLayer}
+      style={{ transform: `scale(${String(v.zoom)}) translate(${String(-v.x)}px, ${String(-v.y)}px)` }}
+    >
+      {props.visible.map((id) => {
+        const node = scene.nodes.get(id);
+        const geometry = scene.geometry.get(id);
+        if (node === undefined || geometry === undefined) return null;
+        const moving = drag?.ids.has(id) === true;
+        return (
+          <NodeCard
+            key={id}
+            graphId={props.graphId}
+            node={node}
+            descriptor={props.catalogue.get(node.ty)}
+            geometry={geometry}
+            types={props.types}
+            diagnostics={props.diagnostics.byNode.get(id) ?? NO_DIAGNOSTICS}
+            lod={props.lod}
+            selected={props.selected.has(id)}
+            primary={props.primary === id}
+            ghost={scene.ghostNodes.get(id) ?? null}
+            readOnly={props.readOnly}
+            connected={connectedOf(scene, id)}
+            drops={props.drops?.get(id) ?? null}
+            offsetX={moving ? drag.dx : 0}
+            offsetY={moving ? drag.dy : 0}
+            tabStop={props.tabStop === id}
+            pinned={props.pinned.has(id)}
+            busy={props.busy.has(id)}
+            onToggleBypass={props.onToggleBypass}
+          />
+        );
+      })}
+      {props.children}
+    </div>
+  );
 }
+
+export const NodeLayer = memo(NodeLayerImpl);
