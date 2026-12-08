@@ -11,6 +11,7 @@
  */
 
 import { type ReactElement, useEffect, useMemo, useState } from 'react';
+import { useStore } from 'zustand';
 
 import { builtinCatalogue, type GraphTarget, readGraphAt } from '@/model';
 import { createShellServices, memoryPrefsBackend, Prefs, ShellProvider } from '@/shell';
@@ -66,6 +67,8 @@ export default function PerfGraph(): ReactElement {
   const target: GraphTarget = useMemo(() => ({ root: GRAPH_ID, chain: [] }), []);
   const read = useMemo(() => readGraphAt(services.store.getState().doc.view, target), [services, target]);
   const [report, setReport] = useState<GraphPerfReport | null>(null);
+  // The LOD is published as it changes (goldens zoom step by step until it flips).
+  const lod = useStore(graphStoreFor(services), (st) => st.lod);
 
   useEffect(() => {
     graphStoreFor(services).getState().open(target);
@@ -113,10 +116,10 @@ export default function PerfGraph(): ReactElement {
           data-testid="graph-perf"
           data-nodes={nodes}
           data-mounted={report?.mounted ?? 0}
-          data-lod={report?.lod ?? 'full'}
+          data-lod={lod}
           data-fps={last ?? 0}
         >
-          {`${String(nodes)} nodes · ${String(read?.graph.edges.size ?? 0)} wires · ${last === undefined ? '—' : String(last)} fps · ${report?.lod ?? '—'} · ${String(report?.mounted ?? 0)} cards`}
+          {`${String(nodes)} nodes · ${String(read?.graph.edges.size ?? 0)} wires · ${last === undefined ? '—' : String(last)} fps · ${lod} · ${String(report?.mounted ?? 0)} cards`}
         </output>
         {read !== null && (
           <div className={css.canvasMain}>

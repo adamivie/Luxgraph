@@ -15,6 +15,8 @@
  * Owner: canvas agent.
  */
 
+import { writeFileSync } from 'node:fs';
+
 import { expect, type Page, test } from '@playwright/test';
 
 interface GraphPerfWindow {
@@ -37,6 +39,9 @@ interface LoopResult {
   readonly longTaskMs: number;
 }
 
+// Trace snapshots run on the page's main thread for every action: they would be measured too.
+test.use({ trace: 'off' });
+
 function p95Budget(): number {
   const raw = process.env['LUX_PERF_GRAPH_P95_MS'];
   const n = raw === undefined ? Number.NaN : Number(raw);
@@ -47,11 +52,38 @@ async function report(page: Page): Promise<GraphPerfWindow['__luxgraphGraphPerf'
   return page.evaluate(() => (window as GraphPerfWindow).__luxgraphGraphPerf);
 }
 
-/** Starts the in-page probes (timer lag, rAF deltas, long tasks) for `ms`; resolves with the stats. */
-function startProbes(page: Page, ms: number): Promise<LoopResult> {
+/**
+ * Runs the scripted pan/zoom loop inside the page for `ms` (wheel events on the canvas every
+ * 16 ms: a horizontal pan, then a zoom wobble across the compact threshold) while probing timer
+ * lag, rAF deltas and long tasks. In-page, so neither CDP round trips nor trace snapshots are
+ * measured.
+ */
+function panZoomLoop(page: Page, ms: number): Promise<LoopResult & { readonly steps: number }> {
   return page.evaluate(
     (duration) =>
-      new Promise<LoopResult>((resolve) => {
+      new Promise<LoopResult & { readonly steps: number }>((resolve) => {
+        const target = document.querySelector('[role="application"]');
+        if (target === null) throw new Error('no canvas');
+        const r = target.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        let steps = 0;
+        const gesture = (): void => {
+          const phase = steps % 40;
+          const pan = phase < 20;
+          target.dispatchEvent(
+            new WheelEvent('wheel', {
+              bubbles: true,
+              cancelable: true,
+              clientX: cx,
+              clientY: cy,
+              deltaMode: 0,
+              deltaX: pan ? (phase < 10 ? 60 : -60) : 0,
+              deltaY: pan ? 0 : phase < 30 ? 120 : -120,
+            }),
+          );
+          steps += 1;
+        };
         const lags: number[] = [];
         const rafs: number[] = [];
         let longTasks = 0;
@@ -87,6 +119,7 @@ function startProbes(page: Page, ms: number): Promise<LoopResult> {
           const now = performance.now();
           lags.push(Math.max(0, now - due));
           if (now - start < duration) {
+            gesture();
             due = now + 16;
             setTimeout(probe, 16);
           } else {
@@ -98,6 +131,7 @@ function startProbes(page: Page, ms: number): Promise<LoopResult> {
               rafFrames: rafs.length,
               longTasks,
               longTaskMs,
+              steps,
             });
           }
         };
@@ -127,25 +161,17 @@ test('a 500-node graph stays interactive through a pan/zoom loop', async ({ page
   for (let i = 0; i < 12; i += 1) await page.mouse.wheel(0, -240);
   await expect.poll(async () => (await report(page))?.lod, { timeout: 10_000 }).toBe('full');
 
-  const probes = startProbes(page, 10_000);
-  const t0 = Date.now();
-  let step = 0;
-  while (Date.now() - t0 < 10_000) {
-    // Pan (horizontal wheel), then a zoom wobble that crosses the compact threshold.
-    const phase = step % 40;
-    if (phase < 20) await page.mouse.wheel(phase < 10 ? 60 : -60, 0);
-    else await page.mouse.wheel(0, phase < 30 ? 120 : -120);
-    step += 1;
-    await page.waitForTimeout(16);
-  }
-  const result = await probes;
+  const result = await panZoomLoop(page, 10_000);
   const final = await report(page);
-  const artifact = { scenario: 'graph-500-pan-zoom', steps: step, ...result, hud: final };
-  await testInfo.attach('graph-perf-500.json', { body: JSON.stringify(artifact, null, 2), contentType: 'application/json' });
+  const artifact = { scenario: 'graph-500-pan-zoom', ...result, hud: final };
+  const body = JSON.stringify(artifact, null, 2);
+  writeFileSync(testInfo.outputPath('graph-perf-500.json'), body);
+  await testInfo.attach('graph-perf-500.json', { body, contentType: 'application/json' });
 
   expect(final?.nodes).toBe(500);
   expect(final?.edges).toBeGreaterThan(550);
   expect(result.lagSamples).toBeGreaterThan(100);
+  expect(result.steps).toBeGreaterThan(100);
   expect(result.rafFrames).toBeGreaterThan(60);
   // Virtualised: never all 500 cards at once.
   expect(final?.mounted ?? 0).toBeLessThan(500);
