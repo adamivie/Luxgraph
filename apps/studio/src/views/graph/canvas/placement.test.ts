@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
-import { freeSpot, NEW_NODE_SIZE, PLACEMENT_GAP } from './placement';
-import { intersects, type Rect } from './viewportMath';
+import { NODE_DESCRIPTORS } from '@/gen/nodes';
+
+import { cardSize, freeSpot, NEW_NODE_SIZE, PLACEMENT_GAP } from './placement';
+import { FIT_MARGIN_PX, fitBounds, intersects, type Rect, revealRect } from './viewportMath';
 
 const occupiedBy =
   (rects: readonly Rect[]) =>
@@ -41,5 +43,40 @@ describe('freeSpot', () => {
 
   it('falls back to the requested point when nothing is free nearby', () => {
     expect(freeSpot([5, 5], () => true)).toEqual([5, 5]);
+  });
+});
+
+describe('cardSize and revealRect (verification fix, M1c B2)', () => {
+  it('measures a full card from its descriptor, taller for more ports', () => {
+    const few = NODE_DESCRIPTORS.find((d) => d.ty === 'lux.gen.solid@1');
+    const many = NODE_DESCRIPTORS.find((d) => d.ty === 'lux.gen.plasma@1');
+    if (few === undefined || many === undefined) throw new Error('missing descriptors');
+    const a = cardSize(few);
+    const b = cardSize(many);
+    expect(a.w).toBeGreaterThan(0);
+    expect(a.h).toBeGreaterThan(0);
+    expect(b.h).toBeGreaterThanOrEqual(a.h);
+  });
+
+  it('leaves the viewport alone when the rect is already visible', () => {
+    const v = { x: 0, y: 0, zoom: 1 };
+    expect(revealRect(v, { x: 100, y: 100, w: 200, h: 100 }, 1000, 800)).toBe(v);
+  });
+
+  it('pans just enough to show a rect below or left of the view, keeping zoom', () => {
+    const v = { x: 0, y: 0, zoom: 1 };
+    const below = revealRect(v, { x: 100, y: 900, w: 200, h: 100 }, 1000, 800);
+    expect(below.zoom).toBe(1);
+    expect(below.x).toBe(0);
+    expect(below.y).toBe(900 + 100 + FIT_MARGIN_PX - 800);
+    const left = revealRect(v, { x: -300, y: 100, w: 200, h: 100 }, 1000, 800);
+    expect(left.x).toBe(-300 - FIT_MARGIN_PX);
+    expect(left.y).toBe(0);
+  });
+
+  it('fits a rect larger than the view', () => {
+    const v = { x: 0, y: 0, zoom: 1 };
+    const big = { x: 0, y: 0, w: 5000, h: 100 };
+    expect(revealRect(v, big, 1000, 800)).toEqual(fitBounds(big, 1000, 800));
   });
 });

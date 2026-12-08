@@ -73,9 +73,6 @@ import { NodeLayer } from './NodeLayer';
 import { portId, shownType } from './NodeCard';
 import { buildScene, type Scene } from './scene';
 import { freeSpot, NEW_NODE_SIZE } from './placement';
-
-/** Frames a reveal request waits for a just-created node to enter the scene. */
-const REVEAL_TRIES = 30;
 import { SpatialIndex } from './spatialIndex';
 import {
   fitBounds,
@@ -90,6 +87,9 @@ import {
 } from './viewportMath';
 import { type BlockDraw, type WireDraw, WireLayer, type WireScene } from './WireLayer';
 import { curveBounds, curvePoint, distanceToCurve, polylineCrosses, wireCurve } from './wireGeometry';
+
+/** Frames a reveal request waits for a just-created node to enter the scene. */
+const REVEAL_TRIES = 30;
 
 export interface GraphCanvasProps {
   readonly target: GraphTarget;
@@ -570,19 +570,22 @@ export function GraphCanvas({
   // A node just created (or jumped to) is brought fully on screen; it may appear in the scene a
   // frame or two after the edit resolves, so the request retries on the next frames.
   const revealNode = useCallback(
-    (node: string, tries: number): void => {
-      const { scene: sc, viewport: v, size: sz } = latest.current;
-      const rect = nodeRect(sc, node);
-      if (rect === null) {
-        if (tries > 0)
-          requestAnimationFrame(() => {
-            revealNode(node, tries - 1);
-          });
-        return;
-      }
-      if (sz.w === 0) return;
-      const next = revealRect(v, rect, sz.w, sz.h);
-      if (next !== v) store.getState().setViewport(next, performance.now());
+    (node: string): void => {
+      const attempt = (tries: number): void => {
+        const { scene: sc, viewport: v, size: sz } = latest.current;
+        const rect = nodeRect(sc, node);
+        if (rect === null) {
+          if (tries > 0)
+            requestAnimationFrame(() => {
+              attempt(tries - 1);
+            });
+          return;
+        }
+        if (sz.w === 0) return;
+        const next = revealRect(v, rect, sz.w, sz.h);
+        if (next !== v) store.getState().setViewport(next, performance.now());
+      };
+      attempt(REVEAL_TRIES);
     },
     [store],
   );
@@ -616,7 +619,7 @@ export function GraphCanvas({
           return;
         }
         if (ev.t === 'reveal') {
-          revealNode(ev.node, REVEAL_TRIES);
+          revealNode(ev.node);
           return;
         }
         const { scene: sc, indexed: ix, selection: sel } = latest.current;

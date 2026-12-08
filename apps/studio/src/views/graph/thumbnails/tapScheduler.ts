@@ -56,6 +56,14 @@ export interface TapDecisionInput {
   readonly gestureActive: boolean;
   /** Nodes whose last open was refused (all slots busy) and when. */
   readonly busy: ReadonlyMap<EntityId, number>;
+  /**
+   * Nodes of the graph (on screen or not). An open tap on a node outside it
+   * (deleted, grouped away, undone) is closed at the next settled decision
+   * even when the set changes by less than {@link MIN_SET_CHANGE}: the engine
+   * would otherwise keep the slot and report the stale tap (`W01-NODE-TAP`).
+   * Omitted: every open tap's node is taken to exist.
+   */
+  readonly exists?: ReadonlySet<EntityId>;
 }
 
 /** 07 §8.6 priority of a candidate at `now`. */
@@ -91,6 +99,10 @@ export function desiredTaps(input: Pick<TapDecisionInput, 'now' | 'candidates' |
 /** The taps to hold open (null = keep the current set). */
 export function decideTaps(input: TapDecisionInput): ReadonlySet<EntityId> | null {
   if (input.gestureActive || input.now - input.viewportSettledAt < SETTLE_MS) return null;
+  const exists = input.exists;
+  // A tap whose node left the graph is always closed (no MIN_SET_CHANGE hysteresis).
+  if (exists !== undefined && [...input.open].some((n) => !exists.has(n)))
+    return new Set(desiredTaps(input).map((c) => c.node));
   const desired = new Set(desiredTaps(input).map((c) => c.node));
   let added = 0;
   let removed = 0;

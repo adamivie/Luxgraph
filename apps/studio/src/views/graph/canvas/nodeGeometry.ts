@@ -207,7 +207,9 @@ export function nodeGeometry(
   let thumbnail: NodeGeometry['thumbnail'] = null;
   // Light is the content (07 VD-5): thumbnails stay at full and compact detail; only the
   // block LOD (zoomed far out, 07 §8 "LOD cards") drops them.
-  const kind = lod === 'blocks' ? null : thumbnailKindOf(outputs[0]?.spec);
+  // Subgraph hosts have no slot: the engine inlines them, so a `node_tap` on the host has no
+  // value to read (the scheduler never taps them, `previewPort`), and an empty box would read as broken.
+  const kind = lod === 'blocks' || node.subgraph !== null ? null : thumbnailKindOf(outputs[0]?.spec);
   if (kind !== null) {
     const tw = w - 2 * M.padding;
     const th = kind === 'thumb' ? Math.round((tw * M.thumbnail.h) / M.thumbnail.w) : SCALAR_STRIP_H;

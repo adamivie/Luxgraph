@@ -50,7 +50,9 @@ export function PlayOnTrackDialog({ graph, graphName, onClose }: PlayOnTrackDial
 
   const submit = async (launch: boolean): Promise<void> => {
     const name = clipName.trim() === '' ? graphName : clipName.trim();
-    const plan = playOnTrackPlan(view, graph, name, choice, { clip: newUlid(), track: newUlid() });
+    // Without clip.launch (clips.v1) the new slot becomes the track's autoplay slot instead.
+    const viaAutoplay = launch && !clips.available;
+    const plan = playOnTrackPlan(view, graph, name, choice, { clip: newUlid(), track: newUlid() }, viaAutoplay);
     if (plan === null) {
       services.toasts.push({ severity: 'warn', message: 'That track no longer exists.', key: 'graph:play' });
       return;
@@ -61,7 +63,7 @@ export function PlayOnTrackDialog({ graph, graphName, onClose }: PlayOnTrackDial
       (await whenDoc(services, hasTrack(plan.track)));
     setBusy(false);
     if (!ok) return;
-    if (launch) clips.launch(plan.track, plan.slot);
+    if (launch && !viaAutoplay) clips.launch(plan.track, plan.slot);
     openGraphIn(services, {
       graph,
       instance: { kind: 'clip', track: plan.track, clip: plan.clip },
@@ -77,15 +79,13 @@ export function PlayOnTrackDialog({ graph, graphName, onClose }: PlayOnTrackDial
     onClose();
   };
 
-  const launchReason = clips.available ? null : clips.unavailableReason;
-
   return (
     <Dialog
       title="Play on a track"
       description={`Adds “${graphName}” as a clip in ${where}. Launch it here or from Perform’s clip grid.`}
       onClose={onClose}
       initialFocus={nameRef}
-      onSubmit={() => void submit(launchReason === null)}
+      onSubmit={() => void submit(true)}
       footer={
         <div className={css.actions}>
           <Button onClick={onClose}>Cancel</Button>
@@ -93,11 +93,15 @@ export function PlayOnTrackDialog({ graph, graphName, onClose }: PlayOnTrackDial
             Add clip
           </Button>
           <Button
-            disabled={busy || launchReason !== null}
-            title={launchReason ?? undefined}
+            disabled={busy}
+            title={
+              clips.available
+                ? 'Add the clip and launch it now'
+                : 'Add the clip as the track’s autoplay slot: it plays at once and whenever the show loads'
+            }
             onClick={() => void submit(true)}
           >
-            Add and launch
+            {clips.available ? 'Add and launch' : 'Add and play'}
           </Button>
         </div>
       }

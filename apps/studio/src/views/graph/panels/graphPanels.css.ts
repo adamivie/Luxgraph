@@ -158,6 +158,10 @@ export const paramRow = style({
   gap: '8px',
   minHeight: vars.touch.buildTarget,
   padding: '2px 0',
+  selectors: {
+    // Vectors get the full row under their label: three axis fields need ~3× a number's width.
+    '&[data-kind^="vec"]': { gridTemplateColumns: 'minmax(0, 1fr) auto', rowGap: '4px' },
+  },
 });
 
 export const paramLabel = style({
@@ -168,7 +172,15 @@ export const paramLabel = style({
   whiteSpace: 'nowrap',
 });
 
-export const paramWidget = style({ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 });
+export const paramWidget = style({
+  display: 'flex',
+  alignItems: 'center',
+  gap: '6px',
+  minWidth: 0,
+  selectors: {
+    [`${paramRow}[data-kind^="vec"] &`]: { gridColumn: '1 / -1', gridRow: 2 },
+  },
+});
 
 export const paramBadges = style({ display: 'flex', alignItems: 'center', gap: '4px' });
 

@@ -104,6 +104,11 @@ export function playOnTrackPlan(
   clipName: string,
   choice: TrackChoice,
   ids: { readonly clip: EntityId; readonly track: EntityId },
+  /**
+   * Make the new slot the track's `autoplay` slot, so it plays as soon as the
+   * mixer recompiles (engines without `clip.launch`, clips.v1).
+   */
+  autoplay = false,
 ): PlayOnTrackPlan | null {
   const slotJson: Json = { clip: { clip: ids.clip, graph, name: clipName }, has_stop: true };
   if (choice.kind === 'new') {
@@ -114,7 +119,13 @@ export function playOnTrackPlan(
       commands: [
         mixerCommand({
           op: 'add_track',
-          track: { id: ids.track, name, color: [...color], clip_slots: [slotJson] },
+          track: {
+            id: ids.track,
+            name,
+            color: [...color],
+            clip_slots: [slotJson],
+            ...(autoplay ? { autoplay: 0 } : {}),
+          },
         }),
       ],
       track: ids.track,
@@ -126,10 +137,15 @@ export function playOnTrackPlan(
   }
   const t = contentTracks(view).find((x) => x.id === choice.track);
   if (t === undefined) return null;
+  const slot = t.clip_slots.length;
+  const autoplayPath = `/mixer/tracks/${t.id}/autoplay`;
   return {
-    commands: [mixerCommand({ op: 'add_clip_slot', track: t.id, slot: slotJson })],
+    commands: [
+      mixerCommand({ op: 'add_clip_slot', track: t.id, slot: slotJson }),
+      ...(autoplay ? [{ kind: 'set', args: { path: autoplayPath, value: slot } } satisfies Command] : []),
+    ],
     track: t.id,
-    slot: t.clip_slots.length,
+    slot,
     clip: ids.clip,
     trackName: t.name,
     ownerLabel: `${t.name} › ${clipName}`,

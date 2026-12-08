@@ -106,6 +106,53 @@ export function expandMixerCommand(doc: Readonly<Record<string, unknown>>, cmd: 
         { path: '/mixer/master/bus_order', value: json(order.filter((x) => x !== id)) },
       ];
     }
+    case 'add_track': {
+      // `Track` JSON with serde defaults; `id` optional; appended to (or inserted into) track_order.
+      const raw = isRec(a['track']) ? a['track'] : {};
+      const id = typeof raw['id'] === 'string' ? raw['id'] : freshId('t');
+      if (isRec(m['tracks']) && m['tracks'][id] !== undefined) throw new Error(`track ${id} already exists`);
+      const graphs = isRec(doc['graphs']) ? doc['graphs'] : {};
+      for (const slot of list(raw['clip_slots'])) {
+        const clip = isRec(slot) ? slot['clip'] : null;
+        if (isRec(clip) && (typeof clip['graph'] !== 'string' || graphs[clip['graph']] === undefined))
+          throw new Error(`unknown graph ${show(isRec(clip) ? clip['graph'] : undefined)}`);
+      }
+      const order = list(m['track_order']);
+      const at = typeof a['index'] === 'number' ? Math.max(0, Math.min(order.length, a['index'])) : order.length;
+      const track = {
+        name: '',
+        color: [255, 255, 255],
+        kind: 'Content',
+        mixer: { opacity: 1, intensity: 1, blend: 'Normal', mute: false, solo: false },
+        inserts: [],
+        sends: {},
+        clip_slots: [],
+        ...raw,
+        id,
+      };
+      return [
+        { path: `/mixer/tracks/${esc(id)}`, value: json(track) },
+        { path: '/mixer/track_order', value: json([...order.slice(0, at), id, ...order.slice(at)]) },
+      ];
+    }
+    case 'add_clip_slot': {
+      const id = a['track'];
+      const t = typeof id === 'string' && isRec(m['tracks']) ? m['tracks'][id] : undefined;
+      if (typeof id !== 'string' || !isRec(t)) throw new Error(`unknown track ${show(id)}`);
+      const slots = list(t['clip_slots']);
+      const slot = isRec(a['slot']) ? a['slot'] : { clip: null, has_stop: true };
+      const clip = slot['clip'];
+      const graphs = isRec(doc['graphs']) ? doc['graphs'] : {};
+      if (isRec(clip) && (typeof clip['graph'] !== 'string' || graphs[clip['graph']] === undefined))
+        throw new Error(`unknown graph ${show(clip['graph'])}`);
+      const at = typeof a['index'] === 'number' ? Math.max(0, Math.min(slots.length, a['index'])) : slots.length;
+      return [
+        {
+          path: `/mixer/tracks/${esc(id)}/clip_slots`,
+          value: json([...slots.slice(0, at), { has_stop: true, ...slot }, ...slots.slice(at)]),
+        },
+      ];
+    }
     case 'move_track': {
       const id = a['track'];
       const order = list(m['track_order']);

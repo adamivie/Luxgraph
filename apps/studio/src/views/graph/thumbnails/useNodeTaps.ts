@@ -528,6 +528,7 @@ export function useNodeTaps(target: GraphTarget | null, visible: readonly Entity
         viewportSettledAt: editor.viewportSettledAt,
         gestureActive: gestureActive(editor),
         busy: hub.busyMap(),
+        exists: new Set(r.graph.nodes.keys()),
       });
       if (decision !== null) {
         const want = desiredTaps({ now: performance.now(), candidates, busy: hub.busyMap() });

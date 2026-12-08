@@ -47,6 +47,7 @@ import {
 } from '@/model';
 import { type Prefs, type ShellServices, useServices } from '@/shell';
 
+import { cardSize } from '../canvas/placement';
 import { emitGraphEvent } from '../commands/graphActions';
 import { type PaletteState, type PortEnd } from '../graphEditorStore';
 import { graphStoreFor, useGraphEditor, useGraphRead, useResolvedTypes } from '../graphContext';
@@ -144,7 +145,13 @@ export function usePaletteHits(
   catalogue: NodeCatalogue,
   context: GraphKind,
   libraries: readonly { readonly id: string; readonly name: string }[],
-): { readonly hits: readonly NodeSearchHit[]; readonly palette: PaletteState; readonly category: NodeCategory | null } {
+): {
+  readonly hits: readonly NodeSearchHit[];
+  readonly palette: PaletteState;
+  readonly category: NodeCategory | null;
+  /** No node takes the wire for this text: the hits are added without one. */
+  readonly unwired: boolean;
+} {
   const services = useServices();
   const palette = useGraphEditor((s) => s.palette);
   const target = useGraphEditor((s) => s.target);
@@ -156,17 +163,23 @@ export function usePaletteHits(
   const fromPort =
     target !== null && target.chain.length > 0 ? undefined : wireFrom(palette.fromPort, graph, catalogue, types);
   const hits = useMemo(() => {
-    if (!palette.open) return [];
+    if (!palette.open) return { list: [], unwired: false };
     const presetSources = catalogue.all.flatMap((d) =>
       presets.list(d.ty).map((p) => ({ id: p.id, name: p.name, ty: p.ty })),
     );
-    return searchNodes(
-      catalogue,
-      { text: q.text, context, category: q.category, ...(fromPort === undefined ? {} : { fromPort }) },
-      { frecency, libraries, presets: presetSources },
-    ).slice(0, PALETTE_MAX_HITS);
+    const run = (port: NodeSearchQuery['fromPort']): readonly NodeSearchHit[] =>
+      searchNodes(
+        catalogue,
+        { text: q.text, context, category: q.category, ...(port === undefined ? {} : { fromPort: port }) },
+        { frecency, libraries, presets: presetSources },
+      ).slice(0, PALETTE_MAX_HITS);
+    const wired = run(fromPort);
+    // A typed search that nothing wireable matches still finds the node (added unwired), the way
+    // TouchDesigner and ComfyUI let you drop any operator and wire it later.
+    if (wired.length > 0 || fromPort === undefined || q.text.trim() === '') return { list: wired, unwired: false };
+    return { list: run(undefined), unwired: true };
   }, [palette.open, catalogue, q.text, q.category, context, fromPort, frecency, libraries, presets]);
-  return { hits, palette, category: q.category };
+  return { hits: hits.list, palette, category: q.category, unwired: hits.unwired };
 }
 
 /** Ghost preview of the active palette row (null while closed / nothing matches), for the canvas world layer. */
@@ -184,9 +197,14 @@ export function usePaletteGhost(
   const from = palette.fromPort === null ? null : anchorOf(palette.fromPort);
   return {
     descriptor: d,
-    at: palette.at,
+    at: placedAt(palette, d),
     wire: from === null || hit.drop === undefined ? null : { from, drop: hit.drop },
   };
+}
+
+/** Where a card of `descriptor` lands: the palette's placement for its real size, else `palette.at`. */
+export function placedAt(palette: PaletteState, descriptor: NodeDescriptor | undefined): readonly [number, number] {
+  return palette.place === null || descriptor === undefined ? palette.at : palette.place(cardSize(descriptor));
 }
 
 function descriptorOf(hit: NodeSearchHit, catalogue: NodeCatalogue): NodeDescriptor | undefined {
@@ -277,7 +295,7 @@ async function createHit(
   const made = creationEdits({
     hit,
     catalogue,
-    at: palette.at,
+    at: placedAt(palette, descriptorOf(hit, catalogue)),
     fromPort: palette.fromPort,
     wire,
     ...(presetValues === undefined ? {} : { presetValues }),
@@ -292,6 +310,7 @@ async function createHit(
   prefsFrecency(services.prefs).note(made.ty);
   store.getState().select({ nodes: [made.node] }, 'replace', made.node);
   store.getState().noteEdited([made.node], performance.now());
+  emitGraphEvent(store, { t: 'reveal', node: made.node });
 }
 
 // ------------------------------------------------------------------ view
@@ -366,7 +385,7 @@ function hitLabel(
 
 export function NodePalette({ catalogue, context, libraries }: NodePaletteProps): ReactElement | null {
   const services = useServices();
-  const { hits, palette, category } = usePaletteHits(catalogue, context, libraries);
+  const { hits, palette, category, unwired } = usePaletteHits(catalogue, context, libraries);
   const target = useGraphEditor((s) => s.target);
   const viewport = useGraphEditor((s) => s.viewport);
   const size = useGraphEditor((s) => s.viewportSize);
@@ -493,6 +512,11 @@ export function NodePalette({ catalogue, context, libraries }: NodePaletteProps)
         ))}
       </div>
       <ul id={listId} role="listbox" aria-label="Nodes" className={css.paletteList}>
+        {unwired && hits.length > 0 && (
+          <li role="presentation" className={css.paletteEmpty}>
+            Nothing here takes this wire; these are added unconnected.
+          </li>
+        )}
         {hits.length === 0 && (
           <li role="presentation" className={css.paletteEmpty}>
             {fromWire ? 'No node accepts this wire for that search.' : 'No node matches.'}

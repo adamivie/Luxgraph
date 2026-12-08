@@ -70,6 +70,26 @@ describe('tap scheduler (07 §8.6, test 8)', () => {
     expect(next?.size).toBe(MAX_TAPS);
   });
 
+  it('closes a tap whose node left the graph even below MIN_SET_CHANGE, once settled', () => {
+    const open = new Set(desiredTaps(input()).map((c) => c.node));
+    // n11 is deleted: one removal, nothing to add (n03 had no room before and still ranks below).
+    const rest = twelve.filter((c) => c.node !== 'n11');
+    const exists = new Set(rest.map((c) => c.node));
+    const kept = new Set(rest.slice(-7).map((c) => c.node));
+    const openWithDead = new Set([...kept, 'n11']);
+    // Without `exists` the single change is held back (the old behaviour: a stale tap stayed).
+    expect(decideTaps(input({ open: openWithDead, candidates: rest.slice(-7) }))).toBeNull();
+    const next = decideTaps(input({ open: openWithDead, candidates: rest.slice(-7), exists }));
+    expect(next).not.toBeNull();
+    expect(next?.has('n11')).toBe(false);
+    // Not while the viewport moves.
+    expect(
+      decideTaps(input({ open: openWithDead, candidates: rest, exists, viewportSettledAt: 10_000 - 1 })),
+    ).toBeNull();
+    // Nothing dead: the usual hysteresis applies.
+    expect(decideTaps(input({ open, exists: new Set(twelve.map((c) => c.node)) }))).toBeNull();
+  });
+
   it('skips nodes refused as busy until the retry delay passes', () => {
     const busy = new Map([['n11', 10_000 - 10]]);
     expect(desiredTaps({ now: 10_000, candidates: twelve, busy }).some((c) => c.node === 'n11')).toBe(false);
