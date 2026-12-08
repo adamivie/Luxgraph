@@ -33,4 +33,5 @@ export {
 export { reportFailure, reported } from './engine/calls';
 export { submitSet } from './engine/edits';
 export { MenuButton, type MenuItem, useContextMenu } from './menus/Menu';
+export { Dialog, type DialogProps } from './dialogs/Dialog';
 export { EmptyState } from './modes/EmptyState';

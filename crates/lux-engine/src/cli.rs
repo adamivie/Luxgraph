@@ -45,6 +45,22 @@ pub enum Command {
     Token(TokenArgs),
     /// Project file tools.
     Project(ProjectArgs),
+    /// Load and compile a project and write every pixel with its position and address as CSV
+    /// (03 §20 `csv_points`): `lux-engine export-points show -o points.csv`.
+    ExportPoints(ExportPointsArgs),
+}
+
+/// `export-points` options.
+#[derive(Debug, Args)]
+pub struct ExportPointsArgs {
+    /// Project directory or `.lux` file.
+    pub project: PathBuf,
+    /// Output file (default: standard output).
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+    /// Render rate in Hz used for the compile (overrides `project.json`).
+    #[arg(long)]
+    pub hz: Option<f32>,
 }
 
 /// `check` options.
@@ -675,6 +691,10 @@ mod tests {
             Cli::try_parse_from(v).unwrap().command
         };
         assert!(matches!(parse(&["check", "show"]), Command::Check(ref c) if !c.json));
+        assert!(matches!(
+            parse(&["export-points", "show", "-o", "p.csv"]),
+            Command::ExportPoints(ref e) if e.out.as_deref() == Some(std::path::Path::new("p.csv"))
+        ));
         match parse(&["ctl", "output.blackout", r#"{"on":true}"#, "--port", "7701"]) {
             Command::Ctl(c) => {
                 assert_eq!(c.method, "output.blackout");

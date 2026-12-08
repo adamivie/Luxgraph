@@ -28,9 +28,18 @@ pub fn method_permission(method: &str) -> Option<&'static str> {
             return None;
         }
         "sys.shutdown" | "sys.config.set" | "auth.pairing.start" => P::SYS_ADMIN,
-        "cmd.apply" | "txn.begin" | "txn.commit" | "txn.abort" | "undo" | "redo"
-        | "history.jump" | "live.capture" | "asset.upload.begin" | "asset.upload.end"
-        | "patch.fix" => P::DOC_EDIT,
+        "cmd.apply"
+        | "txn.begin"
+        | "txn.commit"
+        | "txn.abort"
+        | "undo"
+        | "redo"
+        | "history.jump"
+        | "live.capture"
+        | "asset.upload.begin"
+        | "asset.upload.end"
+        | "patch.fix"
+        | "output.color_order.apply" => P::DOC_EDIT,
         "gesture.begin" | "gesture.update" | "gesture.end" | "live.set" | "live.release"
         | "live.trigger" => P::LIVE_SET,
         m if m.starts_with("transport.") => P::LIVE_TRANSPORT,
@@ -53,6 +62,18 @@ pub fn method_permission(method: &str) -> Option<&'static str> {
 /// [`LuxError::InvalidParams`].
 pub fn parse<T: DeserializeOwned>(v: Value) -> Result<T, LuxError> {
     serde_json::from_value(v).map_err(LuxError::invalid_params)
+}
+
+/// [`parse`], with `null` / absent params meaning `T::default()`.
+///
+/// # Errors
+/// [`LuxError::InvalidParams`].
+pub fn parse_or_default<T: DeserializeOwned + Default>(v: Value) -> Result<T, LuxError> {
+    if v.is_null() {
+        Ok(T::default())
+    } else {
+        parse(v)
+    }
 }
 
 /// Convert between two serde shapes of the same JSON (mirror ↔ real types).
@@ -343,6 +364,30 @@ mod tests {
         assert_eq!(method_permission("doc.snapshot"), Some(Permission::READ));
         assert_eq!(method_permission("patch.lookup"), Some(Permission::READ));
         assert_eq!(method_permission("patch.fix"), Some(Permission::DOC_EDIT));
+        // M1c additions (docs/dev/M1c-frontend.md §5).
+        for m in [
+            "stage.emitters",
+            "stage.selection.resolve",
+            "stage.canvases",
+            "stage.buffer_map",
+            "stage.export_points",
+            "stage.pixel_geometry",
+        ] {
+            assert_eq!(method_permission(m), Some(Permission::READ), "{m}");
+        }
+        assert_eq!(
+            method_permission("output.wire_byte"),
+            Some(Permission::LIVE_OUTPUT)
+        );
+        assert_eq!(
+            method_permission("output.color_order.apply"),
+            Some(Permission::DOC_EDIT)
+        );
+        assert_eq!(
+            method_permission("sys.config.set"),
+            Some(Permission::SYS_ADMIN)
+        );
+        assert_eq!(method_permission("presence.set"), None);
         assert_eq!(
             method_permission("output.test_pattern"),
             Some(Permission::LIVE_OUTPUT)

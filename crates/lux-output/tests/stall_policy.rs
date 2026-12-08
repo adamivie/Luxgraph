@@ -406,3 +406,23 @@ fn replaced_frame_bus_is_used_and_the_old_reader_comes_back() {
     });
     assert_eq!(returned.len(), 1);
 }
+
+/// 04-10: W0424 when the read-back `SO_SNDBUF` is smaller than the socket's burst (the plan's
+/// packets), none when it is large enough or cannot be read back.
+#[test]
+fn send_buffer_smaller_than_the_burst_raises_w0424() {
+    let rx = receiver();
+    let plan = plan_for(rx.local_addr().unwrap().port());
+    let mut pkg = OutputRtPackage::build(Arc::clone(&plan));
+    let w0424 = |pkg: &OutputRtPackage| pkg.diagnostics().iter().filter(|d| d.code == "W0424").count();
+
+    pkg.check_send_buffers_with(|_| Ok(1));
+    assert_eq!(w0424(&pkg), 1, "{:?}", pkg.diagnostics());
+    let msg = &pkg.diagnostics().iter().find(|d| d.code == "W0424").unwrap().message;
+    assert!(msg.contains("send buffer of 1 bytes"), "{msg}");
+
+    pkg.check_send_buffers_with(|_| Ok(usize::MAX));
+    assert_eq!(w0424(&pkg), 0, "{:?}", pkg.diagnostics());
+    pkg.check_send_buffers_with(|_| Err(std::io::Error::other("unsupported")));
+    assert_eq!(w0424(&pkg), 0);
+}

@@ -66,7 +66,22 @@ export {
   type PixelGeometry,
 } from './lxpg';
 export { EmitterBvh, type EmitterBounds, instanceToPixel, pointInPolygon } from './picking';
-export { invert, multiply, project, unproject, type V3 } from './mat4';
+export {
+  add as vadd,
+  cross,
+  dot as vdot,
+  invert,
+  length as vlength,
+  lookAt,
+  multiply,
+  normalize,
+  perspective,
+  project,
+  scale as vscale,
+  sub,
+  unproject,
+  type V3,
+} from './mat4';
 export {
   type ColourMode,
   type EmitterInfoMsg,

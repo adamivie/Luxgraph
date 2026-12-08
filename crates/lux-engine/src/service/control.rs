@@ -99,13 +99,27 @@ pub trait ControlHost: Send {
         Err(unavailable("graph.types"))
     }
 
-    /// `stage.pixel_geometry`: an LXPG blob (07 R2, [`lux_api::lxpg`]).
+    /// `stage.pixel_geometry`: an LXPG blob (07 R2, [`lux_api::lxpg`]); `doc` supplies the
+    /// emitters' design colours.
     ///
     /// # Errors
-    /// Not available.
-    fn pixel_geometry(&self, p: &PixelGeometryParams) -> Result<Vec<u8>, LuxError> {
-        let _ = p;
+    /// Stale versions, unknown canvas, or not available.
+    fn pixel_geometry(&self, doc: &Document, p: &PixelGeometryParams) -> Result<Vec<u8>, LuxError> {
+        let _ = (doc, p);
         Err(unavailable("stage.pixel_geometry"))
+    }
+
+    /// `stage.*` queries (M1c B1, B3–B5, `stage.export_points`); `doc` supplies names.
+    ///
+    /// # Errors
+    /// Stale versions, unknown targets, no show, or not available.
+    fn stage_query(
+        &mut self,
+        doc: &Document,
+        req: &lux_api::stage::StageRequest,
+    ) -> Result<ControlResponse, LuxError> {
+        let _ = (doc, req);
+        Err(unavailable("stage queries"))
     }
 
     /// `params.list`.
@@ -154,6 +168,29 @@ pub trait ControlHost: Send {
     fn identify(&mut self, p: &lux_api::patch::IdentifyParams) -> Result<(), LuxError> {
         let _ = p;
         Err(unavailable("output.identify"))
+    }
+
+    /// `output.wire_byte` (M1c B7a): light one wire byte of a port's first pixel.
+    ///
+    /// # Errors
+    /// Unknown targets, rings full, or not available.
+    fn wire_byte(&mut self, p: &lux_api::patch::WireByteParams) -> Result<(), LuxError> {
+        let _ = p;
+        Err(unavailable("output.wire_byte"))
+    }
+
+    /// `output.color_order.apply` (M1c B7b): the undo label and the commands that write the
+    /// wizard's colour order.
+    ///
+    /// # Errors
+    /// Unknown port, answers that are not a permutation, or not available.
+    fn color_order_apply(
+        &mut self,
+        doc: &Document,
+        p: &lux_api::patch::ColorOrderApplyParams,
+    ) -> Result<(String, Vec<lux_commands::Command>), LuxError> {
+        let _ = (doc, p);
+        Err(unavailable("output.color_order.apply"))
     }
 
     /// Panic or blackout cleared every overlay (Render clears its own; the host forgets its
@@ -408,6 +445,7 @@ impl ControlService {
             compiling: false,
             render_hz: 0.0,
             overlays: Vec::new(),
+            show_lock: None,
         })
     }
 
@@ -632,8 +670,47 @@ impl ControlService {
                 .host
                 .graph_types(self.processor.doc(), p)
                 .map(ControlResponse::Json),
-            RequestBody::PixelGeometry(p) => {
-                self.host.pixel_geometry(p).map(ControlResponse::Bytes)
+            RequestBody::PixelGeometry(p) => self
+                .host
+                .pixel_geometry(self.processor.doc(), p)
+                .map(ControlResponse::Bytes),
+            RequestBody::Stage(q) => self.host.stage_query(self.processor.doc(), q),
+            RequestBody::WireByte(p) => {
+                let r = self.host.wire_byte(p).map(|()| ControlResponse::Empty);
+                self.publish_status();
+                r
+            }
+            RequestBody::ColorOrderApply(p) => {
+                match self.host.color_order_apply(self.processor.doc(), p) {
+                    Ok((label, commands)) => {
+                        if let Err(e) =
+                            lux_api::auth::authorize_commands(&req.grant, commands.iter())
+                        {
+                            req.respond(Err(e));
+                            return;
+                        }
+                        let env = CommandEnvelope {
+                            client,
+                            seq: p.seq,
+                            commands,
+                            label: Some(label),
+                            undo: lux_commands::UndoPolicy::default(),
+                            group: None,
+                            base_rev: None,
+                            dry_run: false,
+                            force: false,
+                        };
+                        let r = self.processor.apply(
+                            env,
+                            &req.origin,
+                            catalog.as_ref(),
+                            session.strict,
+                            now,
+                        );
+                        self.applied(r)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             RequestBody::AssetImport {
                 staged,

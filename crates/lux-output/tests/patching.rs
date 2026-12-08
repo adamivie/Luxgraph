@@ -931,7 +931,12 @@ fn csv_points_from_the_address_map() {
     let geometry: HashMap<_, _> = s
         .props
         .values()
-        .map(|p| (EmitterId::Prop(p.id), Arc::new(prop_geometry(p).expect("geometry"))))
+        .map(|p| {
+            (
+                EmitterId::Prop(p.id),
+                Arc::new(prop_geometry(p).expect("geometry")),
+            )
+        })
         .collect();
     let (pixels, _) = compile_pixel_table(&s, &geometry);
     let csv = lux_stage::points::csv_points(&s, &pixels, &CsvAddresses::new(&m, &s));

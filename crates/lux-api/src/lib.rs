@@ -22,7 +22,8 @@
 //! | [`lxpg`] | LXPG pixel-geometry blob codec |
 //! | [`discovery`] | runtime discovery file and sidecar announcement |
 //! | [`pairing`] | pairing codes and local browser sessions (01 §15.3) |
-//! | [`patch`] | patch-mode wire types: test patterns / identify (07 R10), address queries (09 R18), guardrails and fixes (09 C.5) |
+//! | [`patch`] | patch-mode wire types: test patterns / identify (07 R10), address queries (09 R18), guardrails and fixes (09 C.5), the colour-order wizard (M1c B7) |
+//! | [`stage`] | stage-mode wire types: emitters, selection resolve, canvases, buffer maps (LXBM), `csv_points` export (M1c B1–B5) |
 //! | [`studio`] | the Studio web build served at `/` (07 §2.3) |
 //! | [`wire`] | wire mirrors of command / document types for schema generation |
 //!
@@ -47,6 +48,7 @@ pub mod rpc;
 pub mod schema;
 pub mod server;
 pub mod session;
+pub mod stage;
 pub mod stream;
 pub mod studio;
 pub mod wire;

@@ -12,7 +12,13 @@ import { useStore } from 'zustand';
 import { parseColor, tokens } from '@/design';
 import { readStage, type StageDoc, type StageRead } from '@/model';
 import { type ShellServices, useServices } from '@/shell';
-import { type CameraState, type MainToViewport, type ViewportHost, type ViewportTheme } from '@/viewport';
+import {
+  type CameraState,
+  type MainToViewport,
+  type PixelGeometry,
+  type ViewportHost,
+  type ViewportTheme,
+} from '@/viewport';
 
 import { createStageStore, type StageUi, type StageUiStore } from './stageStore';
 
@@ -90,10 +96,12 @@ export interface ViewportBusState {
   /** Prop id → emitter index. */
   readonly emitterOfProp: ReadonlyMap<string, number>;
   readonly camera: CameraState | null;
+  /** The loaded pixel geometry (positions in wire order; wiring overlay, canvas view). */
+  readonly geometry: PixelGeometry | null;
 }
 
 export class ViewportBus {
-  private state: ViewportBusState = { host: null, ranges: [], emitterOfProp: new Map(), camera: null };
+  private state: ViewportBusState = { host: null, ranges: [], emitterOfProp: new Map(), camera: null, geometry: null };
   private readonly listeners = new Set<() => void>();
 
   readonly get = (): ViewportBusState => this.state;

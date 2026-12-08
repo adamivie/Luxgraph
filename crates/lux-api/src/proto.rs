@@ -286,7 +286,9 @@ pub struct ShowLockInfo {
 }
 
 /// `sys.config.set` params (admin).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
 pub struct SysConfigSetParams {
     /// Engage (`true`) or release (`false`) the show lock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1142,7 +1144,9 @@ impl PixelGeometryParams {
         let f = crate::lxpg::LxpgFields::parse(self.fields.as_deref())
             .map_err(|f| crate::LuxError::invalid_params(format!("unknown field `{f}`")))?;
         if f.has(crate::lxpg::LxpgFields::UV) && self.canvas.is_none() {
-            return Err(crate::LuxError::invalid_params("the `uv` section needs a `canvas`"));
+            return Err(crate::LuxError::invalid_params(
+                "the `uv` section needs a `canvas`",
+            ));
         }
         Ok(f)
     }

@@ -280,7 +280,12 @@ fn buffer_style_override_requests_an_extra_buffer_set() {
         let BufferTarget::Emitter(e) = target else {
             panic!("per-emitter targets only")
         };
-        let i = stage.table().emitter_ids.iter().position(|x| x == e).unwrap();
+        let i = stage
+            .table()
+            .emitter_ids
+            .iter()
+            .position(|x| x == e)
+            .unwrap();
         // `Single`: one row, one cell per wire node.
         assert_eq!(cols.h, 1);
         assert_eq!(cols.pixels.len(), stage.table().emitters[i].len as usize);

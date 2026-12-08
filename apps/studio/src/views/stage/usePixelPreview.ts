@@ -145,6 +145,7 @@ export function usePixelPreview(host: ViewportHost | null): PixelPreviewState {
       setEmitters(fromTable);
       setVersions({ topo: Number(g.topoVersion), geom: Number(g.geomVersion), pixels: g.len });
       bus.update({
+        geometry: g,
         ranges: g.emitters.map((e) => ({ first: e.first, len: e.len })),
         emitterOfProp: new Map(fromTable.flatMap((e) => (e.prop === null ? [] : [[e.prop, e.index] as const]))),
       });

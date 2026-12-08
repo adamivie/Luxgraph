@@ -245,6 +245,29 @@ struct HubState {
     detached: HashMap<Ulid, Detached>,
     ring: PatchRing,
     cache: Cache,
+    /// Engaged show lock (`sys.config.set {show_lock}`), merged into `engine.status`.
+    show_lock: Option<crate::proto::ShowLockInfo>,
+    /// Latest `presence.set` of every connected client.
+    presence: std::collections::BTreeMap<u32, crate::proto::PresenceEntry>,
+}
+
+fn presence_text(
+    presence: &std::collections::BTreeMap<u32, crate::proto::PresenceEntry>,
+) -> String {
+    note(
+        Topic::Presence,
+        &crate::proto::PresenceMsg {
+            clients: presence.values().cloned().collect(),
+        },
+    )
+}
+
+/// Milliseconds since the Unix epoch (0 if the clock is before it).
+#[must_use]
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Result of [`Hub::attach`].
@@ -381,6 +404,8 @@ impl Hub {
     /// Connection closed: keep the session for resume.
     pub fn detach(&self, id: ClientId) {
         let mut st = lock(&self.state);
+        let had_presence = st.presence.remove(&id.0).is_some();
+        let presence = had_presence.then(|| presence_text(&st.presence));
         if let Some(c) = st.clients.remove(&id) {
             let state = std::mem::take(&mut *lock(&c.state));
             st.detached.insert(
@@ -396,6 +421,69 @@ impl Hub {
         self.metrics
             .clients
             .store(st.clients.len() as u64, Ordering::Relaxed);
+        drop(st);
+        if let Some(text) = presence {
+            self.broadcast(Topic::Presence, &text);
+        }
+    }
+
+    /// Engages (`Some`) or releases (`None`) the show lock and republishes `engine.status`.
+    pub fn set_show_lock(&self, lock_info: Option<crate::proto::ShowLockInfo>) {
+        let status = {
+            let mut st = lock(&self.state);
+            st.show_lock = lock_info.clone();
+            st.cache.status.as_ref().map(|s| {
+                let mut s = EngineStatus::clone(s);
+                s.show_lock = lock_info;
+                Arc::new(s)
+            })
+        };
+        if let Some(s) = status {
+            let text = note(Topic::EngineStatus, s.as_ref());
+            lock(&self.state).cache.status = Some(s);
+            self.broadcast(Topic::EngineStatus, &text);
+        }
+    }
+
+    /// The engaged show lock.
+    #[must_use]
+    pub fn show_lock(&self) -> Option<crate::proto::ShowLockInfo> {
+        lock(&self.state).show_lock.clone()
+    }
+
+    /// `Err(ShowLocked)` while the show lock is engaged and `grant` lacks the `show_lock`
+    /// permission (01 §14.4: only admins edit a locked show).
+    ///
+    /// # Errors
+    /// [`LuxError::ShowLocked`].
+    pub fn check_show_lock(&self, grant: &RoleGrant) -> Result<(), LuxError> {
+        if lock(&self.state).show_lock.is_some()
+            && !grant.allows(crate::auth::Permission::SHOW_LOCK)
+        {
+            return Err(LuxError::ShowLocked);
+        }
+        Ok(())
+    }
+
+    /// `status` with the hub's show lock.
+    fn with_show_lock(&self, s: Arc<EngineStatus>) -> Arc<EngineStatus> {
+        let lock_info = lock(&self.state).show_lock.clone();
+        if s.show_lock == lock_info {
+            return s;
+        }
+        let mut s = EngineStatus::clone(&s);
+        s.show_lock = lock_info;
+        Arc::new(s)
+    }
+
+    /// Records one client's presence and fans the snapshot out on `presence`.
+    pub fn set_presence(&self, entry: crate::proto::PresenceEntry) {
+        let text = {
+            let mut st = lock(&self.state);
+            st.presence.insert(entry.client, entry);
+            presence_text(&st.presence)
+        };
+        self.broadcast(Topic::Presence, &text);
     }
 
     /// Connected clients.
@@ -475,6 +563,7 @@ impl Hub {
             Topic::Health => c.status.as_ref().map(|s| note(topic, &self.health(s))),
             Topic::LiveState => c.live_state.as_ref().map(|s| note(topic, s)),
             Topic::Devices => c.devices.clone(),
+            Topic::Presence => Some(presence_text(&st.presence)),
             Topic::CtlSlots | Topic::StageLayout | Topic::TelemetryLayout => {
                 c.show.as_ref().and_then(|s| show_text(topic, s))
             }
@@ -664,6 +753,7 @@ impl Hub {
                 }
             }
             Outbound::Status(s) => {
+                let s = self.with_show_lock(s);
                 let health = note(Topic::Health, &self.health(&s));
                 let text = note(Topic::EngineStatus, s.as_ref());
                 lock(&self.state).cache.status = Some(s);

@@ -16,7 +16,7 @@ import {
   type PixelAddrInfo,
 } from '@/gen/proto';
 
-import { type RunStatus, type RunSummaryInfo, type SeenColor, type UniverseSpanInfo } from '../api';
+import { type RunStatus, type RunSummaryInfo, type SeenColor, type UniverseSpanInfo } from '@/gen/proto';
 import { type EntityId } from '../json';
 import { type Controller, type Port, type StageDoc, type StartAddress } from '../stage/doc';
 

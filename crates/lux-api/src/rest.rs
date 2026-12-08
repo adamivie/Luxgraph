@@ -136,6 +136,9 @@ fn guard(ctx: &Ctx, headers: &HeaderMap, perm: Option<&str>) -> Result<Caller, R
     };
     if let Some(p) = perm {
         grant.require(p).map_err(err)?;
+        if p == Permission::DOC_EDIT {
+            ctx.hub.check_show_lock(&grant).map_err(err)?;
+        }
     }
     Ok(Caller {
         origin: Origin {
@@ -176,6 +179,7 @@ pub(crate) fn routes() -> Router<Arc<Ctx>> {
             post(assets).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/v1/stage/pixel-geometry", get(pixel_geometry))
+        .route("/api/v1/stage/points.csv", get(points_csv))
         .route("/api/v1/pair", post(pair))
         .route("/api/v1/pair/local", post(pair_local))
         .route("/metrics", get(metrics))
@@ -750,6 +754,30 @@ async fn pixel_geometry(
         }
         other => Ok(ok(response_json(other))),
     }
+}
+
+/// `GET /api/v1/stage/points.csv` (03 §20 `csv_points`): the stage's pixels with their
+/// addresses, as a CSV download.
+async fn points_csv(State(ctx): State<Arc<Ctx>>, headers: HeaderMap) -> ApiResult {
+    let c = guard(&ctx, &headers, Some(Permission::READ))?;
+    let body = RequestBody::Stage(crate::stage::StageRequest::ExportPoints);
+    let v = response_json(call(&ctx, &c, body).await?);
+    let csv = v
+        .get("csv")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| err(LuxError::internal("export_points returned no csv")))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"points.csv\"",
+            ),
+        ],
+        csv,
+    )
+        .into_response())
 }
 
 async fn metrics(State(ctx): State<Arc<Ctx>>, headers: HeaderMap) -> ApiResult {

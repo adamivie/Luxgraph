@@ -115,7 +115,9 @@ impl SelectionResolveParams {
     /// [`LuxError::InvalidParams`].
     pub fn validate(&self) -> Result<(), LuxError> {
         if self.text.is_some() == self.expr.is_some() {
-            return Err(LuxError::invalid_params("give exactly one of `text` and `expr`"));
+            return Err(LuxError::invalid_params(
+                "give exactly one of `text` and `expr`",
+            ));
         }
         Ok(())
     }
@@ -298,11 +300,7 @@ pub fn encode_lxbm(w: u32, h: u32, cells: &[(u32, [u32; 2])]) -> Vec<u8> {
     out.extend_from_slice(&LXBM_MAGIC);
     out.extend_from_slice(&w.to_le_bytes());
     out.extend_from_slice(&h.to_le_bytes());
-    out.extend_from_slice(
-        &u32::try_from(cells.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
+    out.extend_from_slice(&u32::try_from(cells.len()).unwrap_or(u32::MAX).to_le_bytes());
     for (px, [x, y]) in cells {
         out.extend_from_slice(&px.to_le_bytes());
         out.extend_from_slice(&u16::try_from(*x).unwrap_or(u16::MAX).to_le_bytes());
@@ -380,12 +378,14 @@ mod tests {
 
     #[test]
     fn wire_shapes() {
-        let t: BufferMapTarget = serde_json::from_value(json!({"prop": "01J0000000000000000000000A"}))
-            .unwrap();
+        let t: BufferMapTarget =
+            serde_json::from_value(json!({"prop": "01J0000000000000000000000A"})).unwrap();
         assert!(matches!(t, BufferMapTarget::Prop(_)));
         assert!(
-            serde_json::from_value::<BufferMapTarget>(json!({"subprop": "01J0000000000000000000000A"}))
-                .is_ok()
+            serde_json::from_value::<BufferMapTarget>(
+                json!({"subprop": "01J0000000000000000000000A"})
+            )
+            .is_ok()
         );
         let p: SelectionResolveParams = serde_json::from_value(json!({"text": "all"})).unwrap();
         assert!(p.validate().is_ok());

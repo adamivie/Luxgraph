@@ -912,50 +912,6 @@ pub fn show_info(show: &CompiledShow, rev: DocRev) -> ShowInfo {
     }
 }
 
-/// `stage.pixel_geometry` of `show` (07 R2): positions (stage space; `pos_local` repeats
-/// them until per-prop local frames are exposed), per-pixel emitter index, flags, emitters.
-#[must_use]
-pub fn pixel_geometry(show: &CompiledShow) -> lux_api::lxpg::PixelGeometry {
-    let table = show.stage.table();
-    let len = table.len as usize;
-    let pos: Vec<[f32; 3]> = table
-        .pos
-        .iter()
-        .take(len)
-        .map(|p| [p[0], p[1], p[2]])
-        .collect();
-    let mut emitter = vec![u32::MAX; len];
-    for (i, e) in table.emitters.iter().enumerate() {
-        let idx = u32::try_from(i).unwrap_or(u32::MAX);
-        let first = e.first as usize;
-        let end = first.saturating_add(e.len as usize).min(len);
-        if let Some(range) = emitter.get_mut(first.min(end)..end) {
-            range.fill(idx);
-        }
-    }
-    let flags: Vec<u8> = table.flags.iter().take(len).copied().collect();
-    let emitters = table
-        .emitters
-        .iter()
-        .map(|e| lux_api::lxpg::EmitterEntry {
-            first: e.first,
-            len: e.len,
-            bulb_m: 0.0,
-            color_rgb: 0x00FF_FFFF,
-            kind: e.kind,
-        })
-        .collect();
-    lux_api::lxpg::PixelGeometry {
-        topo_version: table.topo_version,
-        geom_version: table.geom_version,
-        pos_local: pos.clone(),
-        pos,
-        emitter,
-        flags,
-        emitters,
-    }
-}
-
 /// `graph.types` (07 R8, 01-16) from a compiled show: the resolved port types of the first
 /// instance of `p.graph` (or of the instance whose owner equals `p.instance`).
 ///
@@ -1089,15 +1045,72 @@ impl ControlHost for EngineHost {
         self.core().project_poll(processor)
     }
 
-    fn pixel_geometry(&self, p: &PixelGeometryParams) -> Result<Vec<u8>, LuxError> {
-        let fields = lux_api::lxpg::LxpgFields::parse(p.fields.as_deref())
-            .map_err(LuxError::invalid_params)?;
+    fn pixel_geometry(&self, doc: &Document, p: &PixelGeometryParams) -> Result<Vec<u8>, LuxError> {
+        let fields = p.sections()?;
         let show = self
             .core()
             .engine
             .show()
             .ok_or_else(|| LuxError::internal("no show installed"))?;
-        Ok(pixel_geometry(&show).encode(fields))
+        crate::stage_service::check_versions(show.stage.table(), p.topo, p.geom)?;
+        Ok(crate::stage_service::pixel_geometry(&show, doc, fields, p.canvas)?.encode(fields))
+    }
+
+    fn stage_query(
+        &mut self,
+        doc: &Document,
+        req: &lux_api::stage::StageRequest,
+    ) -> Result<ControlResponse, LuxError> {
+        use lux_api::stage::StageRequest as R;
+        let core = &mut *self.core();
+        let show = core
+            .engine
+            .show()
+            .ok_or_else(|| LuxError::internal("no show installed"))?;
+        let json = |v: Result<Value, serde_json::Error>| {
+            v.map(ControlResponse::Json).map_err(LuxError::internal)
+        };
+        match req {
+            R::Emitters(p) => json(serde_json::to_value(crate::stage_service::emitters(
+                &show, p,
+            )?)),
+            R::SelectionResolve(p) => json(serde_json::to_value(
+                crate::stage_service::selection_resolve(&show, doc, p)?,
+            )),
+            R::Canvases => json(serde_json::to_value(crate::stage_service::canvases(
+                &show, doc,
+            ))),
+            R::BufferMap(p) => {
+                crate::stage_service::buffer_map(&show, doc, p).map(ControlResponse::Bytes)
+            }
+            R::ExportPoints => {
+                let map = core.patch.address_map(&show);
+                json(serde_json::to_value(crate::stage_service::export_points(
+                    &show, doc, &map,
+                )))
+            }
+            _ => Err(LuxError::MethodNotFound {
+                method: "stage request (not available in this engine build)".to_owned(),
+            }),
+        }
+    }
+
+    fn wire_byte(&mut self, p: &lux_api::patch::WireByteParams) -> Result<(), LuxError> {
+        let core = &mut *self.core();
+        core.patch.wire_byte(&mut core.engine, p)
+    }
+
+    fn color_order_apply(
+        &mut self,
+        doc: &Document,
+        p: &lux_api::patch::ColorOrderApplyParams,
+    ) -> Result<(String, Vec<lux_commands::Command>), LuxError> {
+        let show = self
+            .core()
+            .engine
+            .show()
+            .ok_or_else(|| LuxError::internal("no show installed"))?;
+        crate::patch_service::color_order_commands(&show, doc, p)
     }
 
     fn graph_types(

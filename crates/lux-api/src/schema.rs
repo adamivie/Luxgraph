@@ -171,6 +171,34 @@ macro_rules! for_each_type {
         $m!(crate::patch::GuardrailInfo);
         $m!(crate::patch::PatchGuardrailsResult);
         $m!(crate::patch::PatchFixParams);
+        // M1c additions (docs/dev/M1c-frontend.md §5)
+        $m!(crate::patch::RunStatus);
+        $m!(crate::patch::RunKind);
+        $m!(crate::patch::RunStartInfo);
+        $m!(crate::patch::RunSummaryInfo);
+        $m!(crate::patch::UniverseSpanInfo);
+        $m!(crate::patch::WireByteParams);
+        $m!(crate::patch::SeenColor);
+        $m!(crate::patch::ColorOrderApplyParams);
+        $m!(crate::proto::ShowLockInfo);
+        $m!(crate::proto::SysConfigSetParams);
+        $m!(crate::proto::PresenceSetParams);
+        $m!(crate::proto::PresenceEntry);
+        $m!(crate::proto::PresenceMsg);
+        $m!(crate::stage::StageEmittersParams);
+        $m!(crate::stage::StageEmitterKind);
+        $m!(crate::stage::StageEmitterInfo);
+        $m!(crate::stage::StageEmittersResult);
+        $m!(crate::stage::SelectionResolveParams);
+        $m!(crate::stage::SelectionErrorInfo);
+        $m!(crate::stage::SelectionResolved);
+        $m!(crate::stage::SelectionRejected);
+        $m!(crate::stage::SelectionResolveResult);
+        $m!(crate::stage::CanvasInfo);
+        $m!(crate::stage::StageCanvasesResult);
+        $m!(crate::stage::BufferMapTarget);
+        $m!(crate::stage::BufferMapParams);
+        $m!(crate::stage::StageExportPointsResult);
     };
 }
 
@@ -310,6 +338,27 @@ const METHODS: &[(&str, Option<&str>, Option<&str>)] = &[
     ),
     ("patch.guardrails", None, Some("PatchGuardrailsResult")),
     ("patch.fix", Some("PatchFixParams"), Some("ApplyResult")),
+    ("output.wire_byte", Some("WireByteParams"), None),
+    (
+        "output.color_order.apply",
+        Some("ColorOrderApplyParams"),
+        Some("ApplyResult"),
+    ),
+    ("sys.config.set", Some("SysConfigSetParams"), None),
+    ("presence.set", Some("PresenceSetParams"), None),
+    (
+        "stage.emitters",
+        Some("StageEmittersParams"),
+        Some("StageEmittersResult"),
+    ),
+    (
+        "stage.selection.resolve",
+        Some("SelectionResolveParams"),
+        Some("SelectionResolveResult"),
+    ),
+    ("stage.canvases", None, Some("StageCanvasesResult")),
+    ("stage.buffer_map", Some("BufferMapParams"), None),
+    ("stage.export_points", None, Some("StageExportPointsResult")),
     (
         "graph.types",
         Some("GraphTypesParams"),
