@@ -54,7 +54,11 @@
 //! # Real-time rules
 //!
 //! [`GpuShow::render`] allocates nothing in our code: bind groups, uniform staging, readback
-//! entries and the CPU master frame are built by [`build`]. Every call into wgpu runs inside a
+//! entries and the CPU master frame are built by [`build`]. Every pipeline the show records has
+//! been **executed once** before the show reaches Render — by the pipeline cache, the device's
+//! shared pipeline sets and the executor's texture warm-up ([`lux_render::gpu::warm`]) — so a
+//! driver that finishes its compile on first use (lavapipe's LLVM JIT) does so on the Compiler
+//! side, not inside Render's first submit of the epoch. Every call into wgpu runs inside a
 //! [`lux_render::gpu::rt::DriverScope`] (wgpu's own allocations are counted separately, M1d §9).
 //! A lost device is observed through a relaxed atomic; Render then holds the last good frame
 //! and records nothing until Control's CPU recompile lands.
@@ -1469,7 +1473,7 @@ fn instance_kernels(
         let wk = emit_program(vm, &[], &emit).map_err(|e| format!("kernel {ki}: {e}"))?;
         let compiled = cx
             .pipelines
-            .get_or_create(device, &wk, cx.caps)
+            .get_or_create(cx.ctx, &wk, cx.caps)
             .map_err(|e| format!("kernel {ki}: {e}"))?;
         // References in `wk.io` order; inputs resolve through their kernel port.
         let mut refs: Vec<IoRef> = Vec::with_capacity(wk.io.len());
@@ -1639,7 +1643,7 @@ fn instance_kernels(
     // SEAM: shader passes — `gpu_shader::build_shader_passes` (shader agent) extends
     // `pass_builders` with one `raster::ImagePass` per `Step::ShaderImage` node. A node left
     // without a builder sends its graph to the CPU fallback (checked below), never black.
-    crate::gpu_shader::build_shader_passes(program, &plan, device, &mut pass_builders)?;
+    crate::gpu_shader::build_shader_passes(program, &plan, cx.ctx, &mut pass_builders)?;
     for st in &program.steps {
         if let Step::ShaderImage { node, .. } = st
             && !pass_builders.iter().any(|(n, _)| *n == u32::from(*node))
@@ -1901,7 +1905,7 @@ pub fn build(
     let is_insert: Box<[bool]> = insert_io.iter().map(Option::is_some).collect();
     drop(insert_io);
     let mixer = MixerGpu::with_frames(
-        &cx.ctx.device,
+        cx.ctx,
         Arc::clone(&show.mixer),
         pixels,
         sources,

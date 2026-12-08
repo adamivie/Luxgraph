@@ -7,13 +7,15 @@ use lux_graph::GraphProgram;
 use lux_graph::plan::RenderPlan;
 use lux_graph::program::Step;
 use lux_graph::shader::lower::{IMAGE_ENTRY, image_module};
+use lux_render::gpu::GpuContext;
 use lux_render::gpu::executor::GpuPassBuilder;
 use lux_render::gpu::raster::{ImagePass, ImagePassDesc};
 
 /// Appends one `ImagePass` builder per Image shader step of `program` to `out` (keyed by
-/// node slot). Against `device`'s limits, an output larger than `max_texture_dimension_2d` is
+/// node slot). Against `ctx`'s device limits, an output larger than `max_texture_dimension_2d` is
 /// `E0707` and a param block larger than the uniform binding limit is `E0701`; the pipeline is
-/// created here, in an error scope ([`ImagePass::prepare`]), so a module the driver rejects is
+/// created (and executed once with scratch bindings, `lux_render::gpu::warm`) here, in an error
+/// scope ([`ImagePass::prepare`]), so a module the driver rejects is
 /// `E0701` too. All are reported as the build error string, which makes the instance keep the
 /// node's last good version or fall back (02 §10.4).
 ///
@@ -22,10 +24,10 @@ use lux_render::gpu::raster::{ImagePass, ImagePassDesc};
 pub fn build_shader_passes(
     program: &GraphProgram,
     plan: &RenderPlan,
-    device: &wgpu::Device,
+    ctx: &GpuContext,
     out: &mut Vec<(u32, Box<dyn GpuPassBuilder>)>,
 ) -> Result<(), String> {
-    let limits = device.limits();
+    let limits = ctx.device.limits();
     let params_vec4 = program.params.block_len.div_ceil(4);
     let derived_vec4 = program.derived_len.div_ceil(4).max(1);
     let max_uniform = limits.max_uniform_buffer_binding_size;
@@ -77,7 +79,7 @@ pub fn build_shader_passes(
         let output =
             tres(*texture).ok_or_else(|| format!("Image shader node #{node}: bad output"))?;
         let pass = ImagePass::prepare(
-            device,
+            ctx,
             ImagePassDesc {
                 label: format!("lux.shader.image.{}", img.template.h8()),
                 wgsl,

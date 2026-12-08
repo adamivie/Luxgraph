@@ -16,13 +16,15 @@
 
 // The two `Mutex`es in `Shared` are written by wgpu's device-lost / uncaptured-error callbacks
 // (with `try_lock`, never blocking there) and read by Control; `INSTANCES` is only locked by
-// `GpuContext::new` (Control / startup). Render only reads the
+// `GpuContext::new` (Control / startup); `GpuContext::pipelines` only by compile-side threads
+// building a show. Render only reads the
 // `lost` atomic (M1d-interfaces D10), so no lock is ever taken on an RT thread.
 #![allow(
     clippy::disallowed_types,
     reason = "callback-to-Control mailboxes; never touched on Render (D10)"
 )]
 
+use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -152,6 +154,10 @@ struct Shared {
     lost_event: Mutex<Option<DeviceLostEvent>>,
     uncaptured: AtomicU64,
     last_uncaptured: Mutex<Option<String>>,
+    /// Pipeline uses executed by [`super::warm::Warmup::run`].
+    warmed: AtomicU64,
+    /// Warm-up batches wgpu rejected (a warm-up bug; the pipelines stay valid).
+    warm_failures: AtomicU64,
 }
 
 /// Shared device handles (Render submits, Compiler Workers create pipelines).
@@ -170,6 +176,18 @@ pub struct GpuContext {
     timestamps: GpuTimestamps,
     shared: Arc<Shared>,
     system: OnceLock<Result<Arc<SystemKernels>, GpuValidationError>>,
+    /// Device-wide pipeline sets of other modules and crates by type ([`Self::pipelines`]).
+    pipelines: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
+}
+
+/// Counters of the pipeline warm-up ([`super::warm`]) of one device.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct WarmStats {
+    /// Pipeline uses executed off Render.
+    pub warmed: u64,
+    /// Warm-up batches wgpu rejected (expected 0; the pipelines stay valid, their first-use
+    /// cost then lands in the first frame that records them).
+    pub failures: u64,
 }
 
 /// The process's wgpu instances, one per backend set (in practice one: every
@@ -404,6 +422,7 @@ impl GpuContext {
             timestamps,
             shared,
             system: OnceLock::new(),
+            pipelines: Mutex::new(Vec::new()),
         }))
     }
 
@@ -504,8 +523,70 @@ impl GpuContext {
     /// fails and the engine stays on the CPU backend).
     pub fn system_kernels(&self) -> Result<Arc<SystemKernels>, GpuValidationError> {
         self.system
-            .get_or_init(|| SystemKernels::new(&self.device).map(Arc::new))
+            .get_or_init(|| {
+                let k = SystemKernels::new(&self.device)?;
+                // Executed once here (Compiler / Worker), never first on Render (§warm). A
+                // failed warm-up is counted in `warm_stats` and leaves the kernels valid.
+                let _ = k.warm(self);
+                Ok(Arc::new(k))
+            })
             .clone()
+    }
+
+    /// The device-wide pipeline set of type `T` (e.g. the mixer's kernels), created by `init`
+    /// on first use and shared by every later caller (Control / Compiler / Worker; blocking
+    /// the first time). A failed `init` is not stored: the next call tries again. Pipelines of
+    /// a set are warmed by `init` ([`super::warm`]).
+    ///
+    /// # Errors
+    /// What `init` returns.
+    pub fn pipelines<T, E>(&self, init: impl FnOnce(&Self) -> Result<T, E>) -> Result<Arc<T>, E>
+    where
+        T: Any + Send + Sync,
+    {
+        let find = |sets: &[Arc<dyn Any + Send + Sync>]| {
+            sets.iter()
+                .find_map(|s| Arc::clone(s).downcast::<T>().ok())
+        };
+        if let Some(set) = find(&self.lock_pipelines()) {
+            return Ok(set);
+        }
+        // Created outside the lock (pipeline creation and warm-up block); a racing creator's
+        // set wins and this one is dropped.
+        let made = Arc::new(init(self)?);
+        let mut sets = self.lock_pipelines();
+        if let Some(set) = find(&sets) {
+            return Ok(set);
+        }
+        sets.push(Arc::clone(&made) as Arc<dyn Any + Send + Sync>);
+        Ok(made)
+    }
+
+    fn lock_pipelines(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn Any + Send + Sync>>> {
+        // Pushes only: a panic while holding the lock leaves the list consistent.
+        self.pipelines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records a warm-up batch of `uses` pipeline uses (`ok`: executed; else rejected).
+    pub(crate) fn note_warm(&self, uses: u32, ok: bool) {
+        if ok {
+            self.shared
+                .warmed
+                .fetch_add(u64::from(uses), Ordering::Relaxed);
+        } else {
+            self.shared.warm_failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Counters of the pipeline warm-up on this device (tests, `doctor`).
+    #[must_use]
+    pub fn warm_stats(&self) -> WarmStats {
+        WarmStats {
+            warmed: self.shared.warmed.load(Ordering::Relaxed),
+            failures: self.shared.warm_failures.load(Ordering::Relaxed),
+        }
     }
 
     /// Capabilities for a GPU-backend compile.

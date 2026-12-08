@@ -265,17 +265,17 @@ fn pipeline_cache_hits_misses_and_trims() {
     let cache = PipelineCache::new();
     let caps = caps(&gpu);
     let a = cache
-        .get_or_create(&gpu.device, &gain_kernel(), &caps)
+        .get_or_create(&gpu, &gain_kernel(), &caps)
         .expect("a");
     let a2 = cache
-        .get_or_create(&gpu.device, &gain_kernel(), &caps)
+        .get_or_create(&gpu, &gain_kernel(), &caps)
         .expect("a2");
     assert!(std::sync::Arc::ptr_eq(&a, &a2));
     let s = cache.stats();
     assert_eq!((s.hits, s.misses, s.entries), (1, 1, 1));
     cache.trim(2); // generation 0 closes; `a` used in it → kept
     cache
-        .get_or_create(&gpu.device, &plasma_kernel(1), &caps)
+        .get_or_create(&gpu, &plasma_kernel(1), &caps)
         .expect("b");
     cache.trim(2); // gen 1 closes; a (gen 0) still within 2
     assert_eq!(cache.stats().entries, 2);
@@ -288,7 +288,7 @@ fn pipeline_cache_hits_misses_and_trims() {
     // Invalid kernels are errors, never panics, and are not cached.
     let mut bad = gain_kernel();
     bad.source = bad.source.replace("fn main", "fn main_x");
-    assert!(cache.get_or_create(&gpu.device, &bad, &caps).is_err());
+    assert!(cache.get_or_create(&gpu, &bad, &caps).is_err());
     assert_eq!(cache.stats().entries, 0);
 }
 
