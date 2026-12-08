@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
 import { type Json } from '../json';
-import { applyLocalEdits, editAt, editLabel, edgeJson, graphCommand, type LocalEdit, nodeJson } from './commands';
+import {
+  applyLocalEdits,
+  editAt,
+  editLabel,
+  edgeJson,
+  graphCommand,
+  graphCommandAt,
+  type LocalEdit,
+  nodeJson,
+} from './commands';
 import { type GraphDoc, readGraphAt, readGraphJson } from './doc';
 
 const out = (key: string) => ({ dir: 'out', key }) as const;
@@ -105,6 +114,64 @@ describe('editAt', () => {
   });
 });
 
+describe('editAt with graph.at.v1 (M1c-C1 X1)', () => {
+  it('emits the native ops addressed with the host chain, never a set_subgraph rewrite', () => {
+    const chain = ['H', 'H2'];
+    const cmds = editAt(
+      { root: 'G', chain },
+      outer(),
+      [
+        ...EDITS,
+        { kind: 'set_param', node: 'X', param: 'amount', value: 0.25 },
+        { kind: 'disconnect', edge: 'E1' },
+        { kind: 'remove_nodes', nodes: ['N'] },
+        { kind: 'set_label', node: 'X', label: 'Inner' },
+      ],
+      { nativeAt: true },
+    );
+    expect(cmds).toEqual([
+      {
+        kind: 'graph',
+        args: { op: 'add_node', graph: 'G', node: EDITS[0]?.kind === 'add_node' ? EDITS[0].node : null, at: chain },
+      },
+      {
+        kind: 'graph',
+        args: {
+          op: 'connect',
+          graph: 'G',
+          edge: edgeJson({ id: 'E1', from: { node: 'X', port: out('out') }, to: { node: 'N', port: inp('in') } }),
+          at: chain,
+        },
+      },
+      { kind: 'graph', args: { op: 'move_nodes', graph: 'G', moves: [{ node: 'X', pos: [7, 8] }], at: chain } },
+      { kind: 'graph', args: { op: 'set_bypass', graph: 'G', node: 'Y', bypass: true, at: chain } },
+      { kind: 'graph', args: { op: 'set_param', graph: 'G', node: 'X', param: 'amount', value: 0.25, at: chain } },
+      { kind: 'graph', args: { op: 'disconnect', graph: 'G', edge: 'E1', at: chain } },
+      { kind: 'graph', args: { op: 'remove_nodes', graph: 'G', nodes: ['N'], at: chain } },
+      {
+        kind: 'set',
+        args: { path: '/graphs/G/nodes/H/subgraph/Inline/nodes/H2/subgraph/Inline/nodes/X/label', value: 'Inner' },
+      },
+    ]);
+    expect(JSON.stringify(cmds)).not.toContain('set_subgraph');
+  });
+
+  it('is identical to the older path at the root', () => {
+    const edits: LocalEdit[] = [{ kind: 'move_nodes', moves: [{ node: 'A', pos: [1, 2] }] }];
+    expect(editAt({ root: 'G', chain: [] }, outer(), edits, { nativeAt: true })).toEqual(
+      editAt({ root: 'G', chain: [] }, outer(), edits),
+    );
+  });
+
+  it('keeps the set_subgraph rewrite without the feature', () => {
+    const cmds = editAt({ root: 'G', chain: ['H'] }, outer(), [{ kind: 'set_bypass', node: 'Z', bypass: true }], {
+      nativeAt: false,
+    });
+    expect(cmds).toHaveLength(1);
+    expect((cmds[0]?.args as { op: string }).op).toBe('set_subgraph');
+  });
+});
+
 describe('applyLocalEdits', () => {
   it('replaces the edge already feeding an input (one edge per input)', () => {
     const g = applyLocalEdits(INNER2, [
@@ -182,5 +249,23 @@ describe('builders', () => {
     ).toBe('Move 2 nodes');
     expect(editLabel([{ kind: 'remove_nodes', nodes: ['A'] }])).toBe('Delete node');
     expect(editLabel([])).toBe('Edit graph');
+  });
+});
+
+describe('graphCommandAt (M1c-C1 X1)', () => {
+  it('omits `at` for the document graph and adds it as a sibling of `op` inside an inline subgraph', () => {
+    const op = { op: 'remove_node', graph: 'G', node: 'X' } as const;
+    expect(graphCommandAt(op, [])).toEqual(graphCommand(op));
+    expect(graphCommandAt(op, ['H', 'H2'])).toEqual({
+      kind: 'graph',
+      args: { op: 'remove_node', graph: 'G', node: 'X', at: ['H', 'H2'] },
+    });
+  });
+
+  it('carries materialize_converter like any other op', () => {
+    expect(graphCommandAt({ op: 'materialize_converter', graph: 'G', edge: 'E' }, ['H'])).toEqual({
+      kind: 'graph',
+      args: { op: 'materialize_converter', graph: 'G', edge: 'E', at: ['H'] },
+    });
   });
 });

@@ -5,20 +5,21 @@
  *
  * A track preview is a `pixels` stream with `tap: 'track'` (01 §10.5) at 15 Hz,
  * rgb565, decimated so a frame stays near 60 k pixels. Pixels are rasterized
- * in the decode worker, not here: the front-view bins (pixel → image cell) are
+ * in the decode worker, not here: the front-view layout (`thumbGeometry`) is
  * computed once per geometry version from the LXPG positions and posted with
- * `thumb_bins`, and each track stream is switched to thumbnail output with
+ * `thumb_geometry` (the worker frames each track's lit pixels and splats them,
+ * `thumbRaster.ts`), and each track stream is switched to thumbnail output with
  * `thumb_stream` as soon as its id is known (and again after it reopens). At
  * most 8 track streams are open at once; tracks that stop playing release
  * theirs.
  *
- * Owner: design agent.
+ * Owner: design agent (C1: framing, busy and ended previews by the polish agent).
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { type StreamLease, type StreamSpec } from '@/net';
-import { THUMB_HEIGHT, THUMB_WIDTH, thumbBins } from '@/preview';
+import { busyMessage, type ManagedStreamLease, type StreamSpec } from '@/net';
+import { THUMB_HEIGHT, THUMB_WIDTH, thumbGeometry } from '@/preview';
 import { useEngine } from '@/shell';
 import { isLxpgError, parseLxpg } from '@/viewport';
 
@@ -53,11 +54,25 @@ function blobOf(res: unknown): ArrayBuffer | null {
   return null;
 }
 
+/**
+ * Why a playing track has no live preview: the engine refused the tap (`busy`,
+ * with its message naming what is in use; A2 deviation 11) or ended it
+ * (`ended`, e.g. the track was removed; deviation 12). Neither is retried.
+ */
+export interface ThumbStatus {
+  readonly kind: 'busy' | 'ended';
+  readonly message: string;
+}
+
+const BUSY_FALLBACK = 'The engine has no free preview for this track right now.';
+
 export interface ClipThumbnails {
   /** Ref callback for the live canvas of a track's playing tile. */
   readonly attach: (track: string, canvas: HTMLCanvasElement | null) => void;
   /** Poster of a clip (`track:slot`), or undefined. */
   readonly poster: (track: string, slot: number) => ImageBitmap | undefined;
+  /** Why a playing track shows no live preview, or undefined while it streams. */
+  readonly status: (track: string) => ThumbStatus | undefined;
   readonly width: number;
   readonly height: number;
 }
@@ -68,8 +83,9 @@ export function useClipThumbnails(playing: ReadonlyMap<string, number>): ClipThu
   const canvases = useRef(new Map<string, HTMLCanvasElement>());
   const [posters, setPosters] = useState<ReadonlyMap<string, ImageBitmap>>(() => new Map());
   const [geom, setGeom] = useState<{ readonly key: string; readonly len: number } | null>(null);
+  const [statuses, setStatuses] = useState<ReadonlyMap<string, ThumbStatus>>(() => new Map());
 
-  // Geometry → front-view bins in the decoder (refetched on `stage.layout`).
+  // Geometry → front-view layout in the decoder (refetched on `stage.layout`).
   useEffect(() => {
     const decoder = connection?.decoder ?? null;
     if (connection === null || decoder === null) return;
@@ -86,8 +102,20 @@ export function useClipThumbnails(playing: ReadonlyMap<string, number>): ClipThu
           const key = `${String(g.topoVersion)}:${String(g.geomVersion)}`;
           if (key === lastKey) return;
           lastKey = key;
-          const bins = thumbBins(g.pos, g.len, THUMB_WIDTH, THUMB_HEIGHT);
-          decoder.post({ t: 'thumb_bins', key, width: THUMB_WIDTH, height: THUMB_HEIGHT, bins }, [bins.buffer]);
+          const layout = thumbGeometry(g.pos, g.len);
+          decoder.post(
+            {
+              t: 'thumb_geometry',
+              key,
+              width: THUMB_WIDTH,
+              height: THUMB_HEIGHT,
+              uv: layout.uv,
+              extentU: layout.extentU,
+              extentV: layout.extentV,
+              spacing: layout.spacing,
+            },
+            [layout.uv.buffer],
+          );
           setGeom({ key, len: g.len });
         },
         () => {
@@ -116,23 +144,48 @@ export function useClipThumbnails(playing: ReadonlyMap<string, number>): ClipThu
     if (connection === null || decoder === null || geom === null || liveKey === '') return;
     const client = connection.client;
     const decimate = thumbDecimate(geom.len);
-    const leases = new Map<string, StreamLease>();
+    const leases = new Map<string, ManagedStreamLease>();
     const specKeys = new Map<string, string>();
-    for (const track of liveKey.split('\u0000')) {
+    const tracks = liveKey.split('\u0000');
+    const setStatus = (track: string, status: ThumbStatus | null): void => {
+      setStatuses((prev) => {
+        if (status === null ? !prev.has(track) : prev.get(track)?.message === status.message) return prev;
+        const next = new Map(prev);
+        if (status === null) next.delete(track);
+        else next.set(track, status);
+        return next;
+      });
+    };
+    // A (re)started set of previews starts without the old refusals.
+    for (const track of tracks) setStatus(track, null);
+    const unsubEnded: (() => void)[] = [];
+    for (const track of tracks) {
       const spec = trackThumbSpec(track, decimate);
       specKeys.set(JSON.stringify(spec.params), track);
       const lease = client.openStream(spec);
       leases.set(track, lease);
+      unsubEnded.push(
+        lease.onEnded((end) => {
+          setStatus(track, { kind: 'ended', message: end.message });
+        }),
+      );
       const id = lease.streamId();
       if (id !== null) decoder.post({ t: 'thumb_stream', streamId: id, key: geom.key }, []);
     }
+    const unsubErrors = client.onStreamError((spec, err) => {
+      const track = specKeys.get(JSON.stringify(spec.params));
+      if (track === undefined) return;
+      setStatus(track, { kind: 'busy', message: busyMessage(err) ?? BUSY_FALLBACK });
+    });
     const trackOfStream = (streamId: number): string | null => {
       for (const [track, lease] of leases) if (lease.streamId() === streamId) return track;
       return null;
     };
     const unsubIds = client.onStreamId((change, spec, streamId) => {
-      if (change !== 'opened' || !specKeys.has(JSON.stringify(spec.params))) return;
+      const track = specKeys.get(JSON.stringify(spec.params));
+      if (change !== 'opened' || track === undefined) return;
       decoder.post({ t: 'thumb_stream', streamId, key: geom.key }, []);
+      setStatus(track, null);
     });
     const unsubDecoder = decoder.subscribe((msg) => {
       if (msg.t !== 'thumb') return;
@@ -146,6 +199,8 @@ export function useClipThumbnails(playing: ReadonlyMap<string, number>): ClipThu
     });
     return () => {
       unsubIds();
+      unsubErrors();
+      for (const u of unsubEnded) u();
       unsubDecoder();
       for (const lease of leases.values()) lease.release();
     };
@@ -185,5 +240,9 @@ export function useClipThumbnails(playing: ReadonlyMap<string, number>): ClipThu
     else canvases.current.set(track, canvas);
   }, []);
   const poster = useCallback((track: string, slot: number) => posters.get(`${track}:${String(slot)}`), [posters]);
-  return useMemo(() => ({ attach, poster, width: THUMB_WIDTH, height: THUMB_HEIGHT }), [attach, poster]);
+  const status = useCallback((track: string) => statuses.get(track), [statuses]);
+  return useMemo(
+    () => ({ attach, poster, status, width: THUMB_WIDTH, height: THUMB_HEIGHT }),
+    [attach, poster, status],
+  );
 }

@@ -1,6 +1,6 @@
 import { style } from '@vanilla-extract/css';
 
-import { vars } from '@/design';
+import { raisedCard, vars } from '@/design';
 
 export const screen = style({
   display: 'grid',
@@ -30,3 +30,13 @@ export const statusLine = style({
 export const divider = style({ height: '1px', backgroundColor: vars.color.border.faint });
 
 export const rowLabel = style({ flex: '0 0 auto', color: vars.color.text.muted });
+
+/** The web first-run "Name this Studio" prompt: the name form, raised as a card of its own. */
+export const prompt = style([raisedCard, { display: 'grid', gap: '12px', padding: '14px 16px' }]);
+
+export const promptTitle = style({
+  margin: 0,
+  fontSize: vars.type.ui.size.md,
+  fontWeight: vars.type.ui.weight.strong,
+  color: vars.color.text.primary,
+});

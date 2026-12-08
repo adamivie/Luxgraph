@@ -308,3 +308,53 @@ test('unpatching a string and dragging it back onto its port round trips with th
   await expect(run).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test('a controller added by address, and one like it, land in the engine’s document (M1c-C1 §3.10)', async ({
+  page,
+  engine,
+  probe,
+}) => {
+  const errors = trackErrors(page);
+  await openStudio(page, engine, 'output');
+  const devices = page.getByRole('table', { name: 'Controllers' });
+  const before = (await probe.docGet('/stage/controller_order')) as string[];
+
+  await page.getByRole('button', { name: 'Add controller…' }).click();
+  let sheet = page.getByRole('dialog', { name: 'Add controller' });
+  await sheet.getByRole('textbox', { name: 'Name' }).fill('Garage Art-Net');
+  await sheet.getByRole('textbox', { name: 'Address' }).fill('127.0.0.1:6455');
+  await sheet.getByRole('textbox', { name: 'Ports' }).fill('2');
+  await sheet.getByRole('textbox', { name: 'Universes per port' }).fill('2');
+  await sheet.getByRole('textbox', { name: 'First universe' }).fill('10');
+  await sheet.getByRole('button', { name: 'Add controller' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(devices.getByRole('row').filter({ hasText: 'Garage Art-Net' })).toContainText('127.0.0.1:6455');
+
+  // The engine kept the client ULID and stored the ports set_ports sent.
+  await expect
+    .poll(async () => ((await probe.docGet('/stage/controller_order')) as string[]).length)
+    .toBe(before.length + 1);
+  const order = (await probe.docGet('/stage/controller_order')) as string[];
+  const id = order.at(-1) ?? '';
+  expect(id).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
+  expect(await probe.docGet(`/stage/controllers/${id}/transport`)).toEqual({ Udp: { ip: '127.0.0.1', port: 6455 } });
+  const ports = (await probe.docGet(`/stage/controllers/${id}/ports`)) as { addressing: unknown; ic: unknown }[];
+  expect(ports.map((p) => [p.addressing, p.ic])).toEqual([
+    [{ Absolute: { universe: 10, start_channel: 1 } }, 'ws2811'],
+    [{ Absolute: { universe: 12, start_channel: 1 } }, 'ws2811'],
+  ]);
+
+  // Add like this… copies the protocol settings and ports of an existing controller.
+  await devices.getByRole('button', { name: 'Add like this… (Garage Art-Net)' }).click();
+  sheet = page.getByRole('dialog', { name: 'Add a controller like Garage Art-Net' });
+  await sheet.getByRole('textbox', { name: 'Address' }).fill('127.0.0.2');
+  await sheet.getByRole('button', { name: 'Add controller' }).click();
+  await expect(sheet).toBeHidden();
+  await expect
+    .poll(async () => ((await probe.docGet('/stage/controller_order')) as string[]).length)
+    .toBe(before.length + 2);
+  const copy = ((await probe.docGet('/stage/controller_order')) as string[]).at(-1) ?? '';
+  expect(await probe.docGet(`/stage/controllers/${copy}/name`)).toBe('Garage Art-Net 2');
+  expect(await probe.docGet(`/stage/controllers/${copy}/ports`)).toEqual(ports);
+  expect(errors).toEqual([]);
+});

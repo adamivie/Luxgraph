@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 
 use lux_model::doc::asset::Sha256;
 
-use crate::command::{AssetCommand, Command, GraphCommand};
+use crate::command::{AssetCommand, Command, GraphCommand, GraphEdit};
 use crate::envelope::{AnyId, ClientId, GroupRef, Origin, UndoEntryId};
 use crate::handler::CmdError;
 use crate::json;
@@ -521,24 +521,27 @@ fn entry_bytes(e: &UndoEntry) -> u32 {
 fn overwrite_targets(cmd: &Command) -> Option<SmallVec<[DocPath; 2]>> {
     match cmd {
         Command::Set(s) => Some(smallvec::smallvec![s.path.clone()]),
-        Command::Graph(GraphCommand::SetParam {
-            graph, node, param, ..
+        // Inside inline subgraphs the targets are the nested paths (M1c-C1 X1).
+        Command::Graph(GraphEdit {
+            at,
+            cmd: GraphCommand::SetParam {
+                graph, node, param, ..
+            },
         }) => Some(smallvec::smallvec![
-            DocPath::root()
-                .key("graphs")
-                .key(graph.to_string())
+            crate::view::graph_path_at(*graph, at)
                 .key("nodes")
                 .key(node.to_string())
                 .key("params")
                 .key(param.as_str())
         ]),
-        Command::Graph(GraphCommand::MoveNodes { graph, moves }) => Some(
+        Command::Graph(GraphEdit {
+            at,
+            cmd: GraphCommand::MoveNodes { graph, moves },
+        }) => Some(
             moves
                 .iter()
                 .map(|m| {
-                    DocPath::root()
-                        .key("graphs")
-                        .key(graph.to_string())
+                    crate::view::graph_path_at(*graph, at)
                         .key("nodes")
                         .key(m.node.to_string())
                         .key("pos")

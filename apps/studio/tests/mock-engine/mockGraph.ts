@@ -14,6 +14,7 @@
  */
 
 import { type Json } from '../../src/model/json';
+import { materializeConverter } from './mockNodeEditor';
 import { descriptorOf, reflectErrors, shaderType } from './mockShader';
 
 type Rec = Record<string, unknown>;
@@ -49,6 +50,24 @@ function nodeOf(g: Rec, graph: string, id: string): Rec {
   const n = nodesOf(g)[id];
   if (!isRec(n)) throw new Error(`unknown node ${id} in graph ${graph}`);
   return n;
+}
+
+/** Walks `at` (host node ids) into nested inline subgraphs; graph-level ops refuse a non-empty `at`. */
+function resolveAt(root: Rec, graph: string, rootBase: string, at: unknown, op: string): { g: Rec; base: string } {
+  if (at === undefined || at === null) return { g: root, base: rootBase };
+  if (!Array.isArray(at)) throw new Error('at must be an array of node ids');
+  if (at.length > 0 && op === 'remove_graph') throw new Error(`${op} cannot target an inline subgraph (at)`);
+  let g = root;
+  let base = rootBase;
+  for (const raw of at) {
+    const host = str(raw, 'at host');
+    const sub = nodeOf(g, graph, host)['subgraph'];
+    const inline = isRec(sub) ? sub['Inline'] : undefined;
+    if (!isRec(inline)) throw new Error(`node ${host} has no inline subgraph`);
+    g = inline;
+    base = `${base}/nodes/${esc(host)}/subgraph/Inline`;
+  }
+  return { g, base };
 }
 
 /** The single key of a `PortKey` JSON (`{"In": "x"}` → `In:x`), for "same input" comparisons. */
@@ -95,8 +114,8 @@ export function expandGraphCommand(doc: Readonly<Record<string, unknown>>, cmd: 
     return sets;
   }
   const graph = str(a['graph'], 'graph');
-  const g = graphOf(doc, graph);
-  const base = `/graphs/${esc(graph)}`;
+  // `GraphEdit.at` (M1c-C1 X1): the op applies inside the inline subgraph the host chain names.
+  const { g, base } = resolveAt(graphOf(doc, graph), graph, `/graphs/${esc(graph)}`, a['at'], op);
   const nodePath = (id: string): string => `${base}/nodes/${esc(id)}`;
   switch (op) {
     case 'remove_graph':
@@ -300,6 +319,8 @@ export function expandGraphCommand(doc: Readonly<Record<string, unknown>>, cmd: 
       return recallPreset(g, graph, base, str(a['preset'], 'preset'));
     case 'group_into_subgraph':
       return groupIntoSubgraph(g, graph, base, a);
+    case 'materialize_converter':
+      return materializeConverter(g, base, str(a['edge'], 'edge'));
     case 'explode_subgraph':
       return explodeSubgraph(g, graph, base, str(a['node'], 'node'));
     default:

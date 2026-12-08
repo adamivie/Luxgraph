@@ -191,6 +191,18 @@ impl ReadbackRing {
         self.issue_parts(enc, &[(src, len)], epoch);
     }
 
+    /// Records copies of two buffers packed back to back (`(buffer, bytes)` each; the
+    /// timestamp readback's tags and resolved queries). Returns `false` if skipped (ring busy).
+    pub fn issue_two(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        a: (&wgpu::Buffer, u64),
+        b: (&wgpu::Buffer, u64),
+        epoch: Epoch,
+    ) -> bool {
+        self.issue_parts(enc, &[a, b], epoch)
+    }
+
     /// Records a whole frame (`rgbw` plane then `alpha` plane), the layout
     /// [`super::frame::unpack_frame`] reads. Returns `false` if skipped (ring busy).
     pub fn issue_frame(

@@ -18,9 +18,10 @@ import { useStore } from 'zustand';
 
 import { Button, StatusChip, type StateColor } from '@/design';
 import { type ConnState, PairingError } from '@/net';
+import { browserDeviceName, knownBrowserDeviceName } from '@/state';
 
 import { validateEngineUrl } from '../engine/EngineHost';
-import { defaultDisplayName, instanceIdOf, parseString, PREF_KEYS, validateDisplayName } from '../prefs/prefs';
+import { defaultDisplayNameOf, needsNamePrompt, parseString, PREF_KEYS, validateDisplayName } from '../prefs/prefs';
 import { describeReconnect } from '../status/banners';
 import { useEngine, useServices } from '../services';
 import * as ui from '../ui.css';
@@ -59,18 +60,9 @@ function describe(s: ConnState | null): { readonly state: StateColor; readonly t
   }
 }
 
+/** The device name an engine lists for this browser's pairing (`Firefox on Linux`). */
 function deviceName(): string {
-  const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent;
-  const browser = ua.includes('Firefox/')
-    ? 'Firefox'
-    : ua.includes('Edg/')
-      ? 'Edge'
-      : ua.includes('Chrome/')
-        ? 'Chrome'
-        : ua.includes('Safari/')
-          ? 'Safari'
-          : 'Browser';
-  return `Studio (${browser})`;
+  return typeof navigator === 'undefined' ? 'Browser' : browserDeviceName(navigator.userAgent);
 }
 
 const clockTime = (ms: number): string =>
@@ -78,16 +70,35 @@ const clockTime = (ms: number): string =>
 
 /**
  * "Your name" (07 §14.5): shown to other clients (presence, show lock,
- * preemption). Saved on Enter or blur when valid; empty restores the default.
+ * preemption). Saved on Enter or blur when valid; empty restores the default
+ * ("<computer> Studio" on the desktop, "<Browser> on <OS>" on the web).
+ *
+ * On the web the first visit asks instead ("Name this Studio", pre-filled with
+ * "<Browser> on <OS>"): saving or "Not now" ends the prompt for good; the
+ * field stays editable afterwards.
  */
 function DisplayNameField() {
-  const { prefs } = useServices();
-  const fallback = defaultDisplayName(instanceIdOf(prefs));
-  const [value, setValue] = useState(() => prefs.get(PREF_KEYS.displayName, parseString, ''));
+  const { prefs, desktop } = useServices();
+  const fallback = defaultDisplayNameOf(
+    prefs,
+    desktop === null && typeof navigator !== 'undefined' ? knownBrowserDeviceName(navigator.userAgent) : null,
+  );
+  const [prompting, setPrompting] = useState(() => needsNamePrompt(prefs, desktop !== null));
+  const [value, setValue] = useState(() =>
+    prompting ? deviceName() : prefs.get(PREF_KEYS.displayName, parseString, ''),
+  );
   const [error, setError] = useState<string | null>(null);
-  const ids = { input: useId(), hint: useId() };
+  const ids = { input: useId(), hint: useId(), title: useId() };
+  const endPrompt = (): void => {
+    setPrompting(false);
+    prefs.set(PREF_KEYS.namePrompted, true);
+  };
   const save = (): void => {
     if (value.trim() === '') {
+      if (prompting) {
+        setError('Enter a name, or choose Not now.');
+        return;
+      }
       setError(null);
       setValue('');
       prefs.delete(PREF_KEYS.displayName);
@@ -101,9 +112,30 @@ function DisplayNameField() {
     setError(null);
     setValue(v.name);
     if (prefs.get(PREF_KEYS.displayName, parseString, '') !== v.name) prefs.set(PREF_KEYS.displayName, v.name);
+    if (prompting) endPrompt();
   };
+  const notNow = (): void => {
+    setError(null);
+    setValue('');
+    endPrompt();
+  };
+  const hint = prompting
+    ? 'Other Studios see this name next to your edits and when you take a control. You can change it here later.'
+    : 'Other Studios see this name next to your edits and when you take a control.';
   return (
-    <form className={css.form} onSubmit={submitWith(save)} aria-label="Your name">
+    <form
+      className={prompting ? css.prompt : css.form}
+      onSubmit={submitWith(save)}
+      aria-label={prompting ? undefined : 'Your name'}
+      aria-labelledby={prompting ? ids.title : undefined}
+      data-testid="display-name"
+      data-prompt={prompting || undefined}
+    >
+      {prompting && (
+        <h3 id={ids.title} className={css.promptTitle}>
+          Name this Studio
+        </h3>
+      )}
       <div className={ui.field}>
         <label htmlFor={ids.input} className={ui.fieldLabel}>
           Your name
@@ -121,12 +153,18 @@ function DisplayNameField() {
           onChange={(e) => {
             setValue(e.target.value);
           }}
-          onBlur={save}
+          onBlur={prompting ? undefined : save}
         />
         <span id={ids.hint} className={error === null ? ui.fieldHint : ui.fieldError}>
-          {error ?? 'Other Studios see this name next to your edits and when you take a control.'}
+          {error ?? hint}
         </span>
       </div>
+      {prompting && (
+        <div className={ui.actions}>
+          <Button onClick={save}>Use this name</Button>
+          <Button onClick={notNow}>Not now</Button>
+        </div>
+      )}
     </form>
   );
 }

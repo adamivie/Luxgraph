@@ -48,6 +48,26 @@ pub const MAX_DEPTH: usize = 8;
 /// Separator between the inner node id and the inner param key in legacy override keys.
 pub const EXPOSED_SEP: &str = "__";
 
+/// Runtime id of node `node` of the inline graph reached through the host chain `at`
+/// (outermost first), as [`expand`] derives it:
+/// `derived_node_id(h1, derived_node_id(h2, … derived_node_id(hn, node)))`. With `at` empty
+/// the node id itself (M1c-C1 X1: taps, slot paths and diagnostics of inner nodes).
+#[must_use]
+pub fn runtime_node_id(at: &[NodeId], node: NodeId) -> NodeId {
+    at.iter()
+        .rev()
+        .fold(node, |id, host| derived_node_id(*host, id))
+}
+
+/// Runtime id of inner edge `edge` (between ordinary nodes) of the inline graph at `at`, as
+/// [`expand`] derives it (see [`runtime_node_id`]).
+#[must_use]
+pub fn runtime_edge_id(at: &[NodeId], edge: EdgeId) -> EdgeId {
+    at.iter()
+        .rev()
+        .fold(edge, |id, host| derived_edge_id(*host, id))
+}
+
 /// Result of [`expand`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Expansion {

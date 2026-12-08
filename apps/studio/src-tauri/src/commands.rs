@@ -190,6 +190,77 @@ pub fn menu_sync(shell: State<'_, Shell>, state: MenuState) -> Result<(), String
     }
 }
 
+/// Longest device name the Studio uses (`session.set {name}` allows 64 characters; room is
+/// left for the " Studio" suffix).
+const MAX_DEVICE_NAME: usize = 48;
+
+/// Cleans an OS host or computer name for display: trims, drops control characters, keeps
+/// the first label of a dotted host name (`foh-mac.local` → `foh-mac`; an IPv4 address is
+/// kept whole) and limits the length. `None` when nothing usable is left.
+pub fn sanitize_device_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let is_ipv4 = trimmed.parse::<std::net::Ipv4Addr>().is_ok();
+    let base = if is_ipv4 || trimmed.contains(' ') {
+        trimmed
+    } else {
+        trimmed.split('.').next().unwrap_or(trimmed)
+    };
+    let short: String = base.trim().chars().take(MAX_DEVICE_NAME).collect();
+    let short = short.trim();
+    (!short.is_empty() && short != "localhost").then(|| short.to_owned())
+}
+
+/// The OS name of this computer, from the standard library only (no extra crate): the
+/// friendly computer name on macOS (`scutil --get ComputerName`), `COMPUTERNAME` on Windows,
+/// the kernel host name on Linux and other Unixes; `HOSTNAME` as the last resort.
+fn os_device_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            && out.status.success()
+            && let Some(name) = sanitize_device_name(&String::from_utf8_lossy(&out.stdout))
+        {
+            return Some(name);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(name) = std::env::var("COMPUTERNAME")
+            .ok()
+            .and_then(|n| sanitize_device_name(&n))
+        {
+            return Some(name);
+        }
+    }
+    #[cfg(unix)]
+    {
+        for file in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+            if let Some(name) = std::fs::read_to_string(file)
+                .ok()
+                .and_then(|n| sanitize_device_name(&n))
+            {
+                return Some(name);
+            }
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .and_then(|n| sanitize_device_name(&n))
+}
+
+/// `device_name`: this computer's name for the Studio's default display name
+/// (`"<name> Studio"`, C1 polish), or `None` when the OS does not tell.
+#[tauri::command]
+pub async fn device_name() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(os_device_name)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// The invoke handler with every command.
 pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     #[cfg(not(feature = "smoke"))]
@@ -203,7 +274,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
             engine_connect_remote,
             engine_pair,
             quit_decision,
-            menu_sync
+            menu_sync,
+            device_name
         ]
     }
     #[cfg(feature = "smoke")]
@@ -218,6 +290,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
             engine_pair,
             quit_decision,
             menu_sync,
+            device_name,
             crate::smoke::smoke_report
         ]
     }
@@ -253,6 +326,46 @@ mod tests {
             assert_eq!(serde_json::from_str::<QuitChoice>(text).unwrap(), choice);
         }
         assert!(serde_json::from_str::<QuitChoice>("\"exit\"").is_err());
+    }
+
+    #[test]
+    fn device_names_are_cleaned_for_display() {
+        assert_eq!(
+            sanitize_device_name("foh-mac.local\n").as_deref(),
+            Some("foh-mac")
+        );
+        assert_eq!(
+            sanitize_device_name("  Lighting Desk  ").as_deref(),
+            Some("Lighting Desk")
+        );
+        assert_eq!(
+            sanitize_device_name("Max's MacBook Pro").as_deref(),
+            Some("Max's MacBook Pro")
+        );
+        assert_eq!(
+            sanitize_device_name("10.0.0.21").as_deref(),
+            Some("10.0.0.21")
+        );
+        assert_eq!(sanitize_device_name("a\u{7}b").as_deref(), Some("ab"));
+        assert_eq!(sanitize_device_name("").as_deref(), None);
+        assert_eq!(sanitize_device_name(" \t ").as_deref(), None);
+        assert_eq!(
+            sanitize_device_name("localhost.localdomain").as_deref(),
+            None
+        );
+        let long = "x".repeat(200);
+        assert_eq!(
+            sanitize_device_name(&long).map(|n| n.chars().count()),
+            Some(MAX_DEVICE_NAME)
+        );
+    }
+
+    #[test]
+    fn this_computer_has_a_usable_name_or_none() {
+        // Whatever the OS says, the result is display-ready.
+        if let Some(name) = os_device_name() {
+            assert_eq!(sanitize_device_name(&name).as_deref(), Some(name.as_str()));
+        }
     }
 
     #[test]

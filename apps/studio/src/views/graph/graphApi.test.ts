@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest';
 
 import { builtinCatalogue, type NodeDescriptor } from '@/model';
 
-import { REMEMBERED_USER_TYPES, UserTypeMemory, withRememberedTypes } from './graphApi';
+import {
+  diagnosticsAt,
+  indexDiagnostics,
+  REMEMBERED_USER_TYPES,
+  UserTypeMemory,
+  withRememberedTypes,
+} from './graphApi';
 
 function builtin(): NodeDescriptor {
   const d = builtinCatalogue().all[0];
@@ -63,5 +69,39 @@ describe('withRememberedTypes', () => {
     // The palette lists what the engine reports, never remembered types.
     expect(cat.all).toBe(base.all);
     expect(cat.categories).toBe(base.categories);
+  });
+});
+
+describe('diagnosticsAt (M1c-C1 X1)', () => {
+  const diag = (target: string, code = 'E0001') => ({
+    diagnostic: { severity: 'Error' as const, code, message: 'm', target },
+    fixes: [{ label: 'Fix', commands: [] }],
+  });
+  const all = indexDiagnostics(
+    'G',
+    [
+      diag('/graphs/G/nodes/A'),
+      diag('/graphs/G/nodes/H/subgraph/Inline/nodes/X/params/p', 'E0002'),
+      diag('/graphs/G/nodes/H/subgraph/Inline/edges/E', 'E0003'),
+      diag('/graphs/G/nodes/H/subgraph/Inline/nodes/H2/subgraph/Inline/nodes/Y', 'E0004'),
+    ],
+    [],
+  );
+
+  it('keeps the root index as is', () => {
+    expect(diagnosticsAt(all, { root: 'G', chain: [] })).toBe(all);
+    // At the root, inner diagnostics badge their host node.
+    expect(all.byNode.get('H')?.map((d) => d.diagnostic.code)).toEqual(['E0002', 'E0003', 'E0004']);
+  });
+
+  it('indexes the inner nodes and edges of an inline target, nested ones under their host', () => {
+    const inner = diagnosticsAt(all, { root: 'G', chain: ['H'] });
+    expect(inner.all.map((d) => d.diagnostic.code)).toEqual(['E0002', 'E0003', 'E0004']);
+    expect(inner.byNode.get('X')?.[0]?.diagnostic.code).toBe('E0002');
+    expect(inner.byEdge.get('E')?.[0]?.diagnostic.code).toBe('E0003');
+    expect(inner.byNode.get('H2')?.[0]?.diagnostic.code).toBe('E0004');
+    expect(inner.byNode.has('A')).toBe(false);
+    const deeper = diagnosticsAt(all, { root: 'G', chain: ['H', 'H2'] });
+    expect([...deeper.byNode.keys()]).toEqual(['Y']);
   });
 });

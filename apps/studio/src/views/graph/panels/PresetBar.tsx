@@ -28,6 +28,7 @@ import {
 import { Dialog, type MenuItem, useContextMenu, useServices } from '@/shell';
 
 import { useCatalogue, useGraphEditor } from '../graphContext';
+import { GRAPH_FEATURES, useGraphFeature } from '../graphFeatures';
 import { sendGraphOp, useEditBlock } from './editAccess';
 import * as css from './graphPanels.css';
 
@@ -38,6 +39,7 @@ export interface PresetBarProps {
 }
 
 export const SHOW_RECALL_REASON = 'Show mode recalls presets live (morphing), which arrives with M2.';
+/** Engines without `graph.at.v1` (M1c-C1 X1) cannot address an inline subgraph's presets. */
 export const INLINE_PRESET_REASON = 'Presets of an inline subgraph are recalled from its host graph.';
 
 /** Display colour of a preset pad (`color` is sRGB8; presets without one use the UI accent). */
@@ -99,7 +101,8 @@ export function PresetBar({ target, graph, readOnly }: PresetBarProps): ReactEle
   const showBlock = useEditBlock(null);
   const selection = useGraphEditor((s) => s.selection);
   const [editing, setEditing] = useState<{ readonly preset: GraphPresetDoc | null } | null>(null);
-  const inline = target.chain.length > 0;
+  const nativeAt = useGraphFeature(GRAPH_FEATURES.at);
+  const inline = target.chain.length > 0 && !nativeAt;
   const recallBlock = showBlock !== null ? SHOW_RECALL_REASON : inline ? INLINE_PRESET_REASON : null;
   const editBlock = readOnly ? (showBlock ?? 'This graph is read-only.') : inline ? INLINE_PRESET_REASON : null;
 

@@ -37,7 +37,7 @@ import {
   AUTO_APPLY_MS,
   DEFAULT_MEMO,
   flavourOf,
-  graphCommand,
+  graphCommandAt,
   hasErrorDiagnostics,
   isDefaultMemo,
   MEMO_WRITE_MS,
@@ -58,18 +58,20 @@ import { useCatalogue, useGraphEditor, useGraphRead } from '../graphContext';
 import { useEditBlock } from '../panels/editAccess';
 import { type ParamPanelProps } from '../inspector/paramPanels';
 import { onShaderFocusRequest, type ShaderFocusRequest, takeShaderFocus } from './focusRequest';
+import { GRAPH_FEATURES, useGraphFeature } from '../graphFeatures';
 import { ShaderBuildBanner } from './ShaderBuildBanner';
 import { type ShaderEditorHandle, type ShaderViewState } from './editorTypes';
 import * as css from './shaderEditor.css';
 import { ShaderProblems } from './ShaderProblems';
+import { useShaderLayout } from './shaderLayout';
 import { useShaderReflect } from './useShaderReflect';
 import { useShaderStatus } from './useShaderStatus';
 
 const ShaderCodeEditor = lazy(() => import('./ShaderCodeEditor').then((m) => ({ default: m.ShaderCodeEditor })));
 
-/** X1: graph commands cannot address inline subgraphs. */
+/** Engines without `graph.at.v1` (M1c-C1 X1) cannot address inline subgraphs. */
 export const INLINE_SUBGRAPH_REASON =
-  'Shader nodes inside an inline subgraph are edited in its library graph or after exploding it.';
+  'This engine edits shader nodes inside an inline subgraph only in its library graph or after exploding it.';
 
 /** Unknown read-only cause (the inspector said read-only without a reason). */
 const READ_ONLY_REASON = 'This graph is read-only here.';
@@ -144,7 +146,7 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-export function ShaderEditorPanel({ target, node, readOnly }: ParamPanelProps): ReactElement | null {
+export function ShaderEditorPanel({ target, node, readOnly, params }: ParamPanelProps): ReactElement | null {
   const read = useGraphRead(target);
   const catalogue = useCatalogue(target.root);
   const doc = read?.graph.nodes.get(node);
@@ -159,6 +161,7 @@ export function ShaderEditorPanel({ target, node, readOnly }: ParamPanelProps): 
       readOnly={readOnly}
       applied={typeof source === 'string' ? source : ''}
       label={doc.label ?? catalogue.get(doc.ty)?.label ?? null}
+      params={params}
     />
   );
 }
@@ -168,15 +171,18 @@ interface BodyProps extends ParamPanelProps {
   readonly label: string | null;
 }
 
-function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps): ReactElement {
+function ShaderEditorBody({ target, node, readOnly, applied, label, params }: BodyProps): ReactElement {
   const services = useServices();
+  // M1c-C1: 420 px inspector (remembered) or the bottom dock while this editor is shown.
+  const layout = useShaderLayout();
   const ids = useId();
   const hintId = `${ids}-hint`;
   const countId = `${ids}-count`;
   const bannerId = `${ids}-banner`;
   const editorReason = useGraphEditor((s) => (s.target?.root === target.root ? s.readOnlyReason : null));
   const blocked = useEditBlock(editorReason);
-  const inline = target.chain.length > 0;
+  const nativeAt = useGraphFeature(GRAPH_FEATURES.at);
+  const inline = target.chain.length > 0 && !nativeAt;
   const reason = inline ? INLINE_SUBGRAPH_REASON : (blocked ?? (readOnly ? READ_ONLY_REASON : null));
   const projectKey = useStore(services.store, (s) => s.status.engine?.project ?? 'default');
   const key = memoKey(projectKey, target.root, node);
@@ -334,7 +340,10 @@ function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps)
     setChip({ kind: 'applying', source: t });
     setRejection(null);
     try {
-      await sync.submit({ commands: [graphCommand(setShaderSourceOp(target.root, node, t))], label: APPLY_LABEL });
+      await sync.submit({
+        commands: [graphCommandAt(setShaderSourceOp(target.root, node, t), target.chain)],
+        label: APPLY_LABEL,
+      });
     } catch (err) {
       sent.current.delete(t);
       setChip({ kind: 'idle' });
@@ -343,7 +352,7 @@ function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps)
       // R1: place the spans from a fresh reflect of the same text.
       reflect.retry();
     }
-  }, [reason, reflect, applied, conflict, services, target.root, node]);
+  }, [reason, reflect, applied, conflict, services, target.root, target.chain, node]);
   const applyLatest = useRef(apply);
   useLayoutEffect(() => {
     applyLatest.current = apply;
@@ -583,6 +592,19 @@ function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps)
           Live
         </Toggle>
         {applyButton(applyRef)}
+        <Toggle
+          size="compact"
+          pressed={layout.docked}
+          title={
+            layout.docked
+              ? 'Move the editor back to the side inspector'
+              : 'Dock the editor below the canvas (full width, resizable)'
+          }
+          data-testid="shader-dock"
+          onPressedChange={layout.setDocked}
+        >
+          Dock
+        </Toggle>
         <Button
           size="compact"
           aria-label="Open the large editor"
@@ -603,6 +625,8 @@ function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps)
         <kbd className={css.kbd}>Esc</kbd> <kbd className={css.kbd}>Esc</kbd> leave the editor · Ctrl/⌘ Z in the editor
         undoes typing; Undo outside it reverts an apply.
       </p>
+      {/* M1c-C1: the reflected params sit above the problems list. */}
+      {params}
       <ShaderProblems
         diagnostics={problems}
         onReveal={reveal}

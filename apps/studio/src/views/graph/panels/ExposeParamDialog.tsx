@@ -7,7 +7,7 @@
  * param rows (`set_param` on the host node).
  *
  * Inline subgraphs are not document graphs, so on them the change is the one
- * `set_subgraph` rewrite of `editAccess.graphOpAt` (engine gap X1).
+ * `set_subgraph` rewrite of `editAccess.graphOpAt` against engines without `graph.at.v1`.
  *
  * Owner: panels agent.
  */

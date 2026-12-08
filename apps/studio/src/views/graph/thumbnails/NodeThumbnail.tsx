@@ -21,7 +21,7 @@ import { useServices } from '@/shell';
 
 import * as css from '../panels/graphPanels.css';
 import { type ThumbnailEntry } from './thumbnailCache';
-import { tapHubFor } from './useNodeTaps';
+import { BUSY_FALLBACK, tapHubFor } from './useNodeTaps';
 
 export interface NodeThumbnailProps {
   readonly node: EntityId;
@@ -128,6 +128,7 @@ export function NodeThumbnail({ node, label, w, h, kind }: NodeThumbnailProps): 
   );
   const live = state.open.has(node);
   const busy = state.busy.has(node);
+  const busyReason = state.busyReason.get(node) ?? BUSY_FALLBACK;
   const entry = key === null ? undefined : state.cache.get(key);
   const paused = entry !== undefined && (!live || !entry.live);
   const dpr = typeof window === 'undefined' ? 1 : Math.min(2, window.devicePixelRatio || 1);
@@ -143,7 +144,7 @@ export function NodeThumbnail({ node, label, w, h, kind }: NodeThumbnailProps): 
     return state.cache.subscribe(key, redraw);
   }, [state.cache, key, kind, live, hasEntry]);
 
-  const name = `${label} preview${paused ? ', paused' : ''}${busy ? ', engine busy' : ''}`;
+  const name = `${label} preview${paused ? ', paused' : ''}${busy ? `, engine busy: ${busyReason}` : ''}`;
   return (
     <span
       className={css.thumb}
@@ -169,7 +170,7 @@ export function NodeThumbnail({ node, label, w, h, kind }: NodeThumbnailProps): 
         </span>
       )}
       {busy && (
-        <span className={css.thumbBusy} aria-hidden="true" title="All engine preview slots are busy; retrying">
+        <span className={css.thumbBusy} aria-hidden="true" title={busyReason}>
           {STATE_GLYPHS.queued} busy
         </span>
       )}

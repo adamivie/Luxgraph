@@ -183,3 +183,65 @@ async fn node_tap_thumbnails_match_the_cpu_reference() {
 async fn node_tap_thumbnails_match_on_the_gpu_backend() {
     tap_session(GpuMode::Auto, "tap-ws-gpu").await;
 }
+
+/// M1c-C1 X1: a node inside an inline subgraph is tapped by its document id plus the host
+/// chain (`at`), edits addressed with `at` show up in its thumbnails, and removing the host
+/// ends the stream with `stream.closed` naming the node and its subgraph (A2 deviation 12).
+#[tokio::test(flavor = "multi_thread")]
+async fn inline_subgraph_node_tap_streams_and_closes_with_its_host() {
+    const HOST: &str = "01JGD0000000000000000ND0H1";
+    let cap = Capture::start();
+    let home = TempDir::new("tap-ws-inline");
+    let project = golden_project(home.path(), cap.ports, false);
+    let mut reference = Reference::new(&project);
+    let served = Served::start(backend_options(&project, home.path()));
+    let mut c = Client::connect(served.addr, &served.token).await;
+
+    let group = json!({"seq": 1, "commands": [{"kind": "graph", "args": {
+        "op": "group_into_subgraph", "graph": G2, "nodes": [SOLID], "host": HOST, "name": "Fill"
+    }}]});
+    c.ok("cmd.apply", group).await;
+
+    // The document id alone no longer names a node of the graph; with the host chain it does.
+    let flat = c.call("stream.open", tap_params(SOLID, "out")).await;
+    assert!(
+        flat.get("error").is_some(),
+        "grouped node at the root: {flat}"
+    );
+    let mut params = tap_params(SOLID, "out");
+    params["params"]["at"] = json!([HOST]);
+    let r = c.ok("stream.open", params).await;
+    let inner = u16::try_from(r["stream_id"].as_u64().unwrap()).unwrap();
+    let blue = reference.solid([0.0, 0.0, 1.0]);
+    c.node_frame_until(is(inner, &blue)).await;
+
+    let red = json!({"seq": 2, "commands": [{"kind": "graph", "args": {
+        "op": "set_param", "graph": G2, "at": [HOST], "node": SOLID, "param": "color",
+        "value": [1.0, 0.0, 0.0]
+    }}]});
+    c.ok("cmd.apply", red).await;
+    let red = reference.solid([1.0, 0.0, 0.0]);
+    c.node_frame_until(is(inner, &red)).await;
+
+    let remove = json!({"seq": 3, "commands": [{"kind": "graph", "args": {
+        "op": "remove_nodes", "graph": G2, "nodes": [HOST]
+    }}]});
+    c.ok("cmd.apply", remove).await;
+    let note = c.note("stream.closed").await["params"].clone();
+    assert_eq!(note["stream_id"].as_u64(), Some(u64::from(inner)), "{note}");
+    assert_eq!(note["kind"], "node_tap", "{note}");
+    assert_eq!(note["reason"], "target_removed", "{note}");
+    let msg = note["message"].as_str().unwrap();
+    assert!(
+        msg.contains("in subgraph \"Fill\"") && msg.ends_with("was removed"),
+        "{msg}"
+    );
+    assert!(!msg.contains("01JGD"), "ids in {msg}");
+    let closed = c.call("stream.close", json!({"stream_id": inner})).await;
+    assert!(closed.get("error").is_some(), "closed twice: {closed}");
+
+    drop(c);
+    let report = served.stop();
+    drop(cap);
+    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
+}

@@ -39,6 +39,8 @@ import * as css from './canvas.css';
 import { inlineVars } from './inlineVars';
 import { type NodeGeometry, type PortAnchor } from './nodeGeometry';
 import { PortHandle } from './PortHandle';
+import { PerfBadge, samePerfBadge } from '../perf/PerfBadge';
+import { type PerfBadgeModel } from '../perf/perfModel';
 
 export interface NodeCardProps {
   readonly graphId: string;
@@ -63,8 +65,10 @@ export interface NodeCardProps {
   /** Roving tab stop (the focused node of the canvas). */
   readonly tabStop: boolean;
   readonly pinned: boolean;
-  /** The thumbnail tap was refused because the engine's preview slots are all in use (X7). */
-  readonly busy: boolean;
+  /** The engine's reason the node's preview tap is refused (null: not busy; X7). */
+  readonly busy: string | null;
+  /** Perf overlay value (null: overlay off or no data; 07 §8.8 R9). */
+  readonly perf: PerfBadgeModel | null;
   readonly onToggleBypass: (node: string, bypass: boolean) => void;
 }
 
@@ -160,6 +164,8 @@ function NodeCardImpl(props: NodeCardProps): ReactElement {
       className={css.card}
       data-bypassed={node.bypass}
       data-collapsed={g.h <= 30}
+      data-perf-heat={props.perf?.heat}
+      data-perf-kernel={props.perf?.kernel ?? undefined}
       style={inlineVars([[css.accentVar, look.color]], {
         width: g.w,
         height: g.h,
@@ -184,12 +190,12 @@ function NodeCardImpl(props: NodeCardProps): ReactElement {
             ⚲
           </span>
         )}
-        {props.busy && (
+        {props.busy !== null && (
           <span
             className={css.headerGlyph.busy}
             role="img"
-            aria-label="Preview busy"
-            title="Preview busy: all engine preview slots are in use"
+            aria-label={`Preview busy: ${props.busy}`}
+            title={`Preview busy: ${props.busy}`}
           >
             ◌
           </span>
@@ -220,6 +226,7 @@ function NodeCardImpl(props: NodeCardProps): ReactElement {
           </button>
         )}
       </div>
+      {props.perf !== null && <PerfBadge model={props.perf} nodeLabel={name} />}
       {diagnostics.length > 0 && (
         <div className={css.badgeSlot}>
           <NodeDiagnosticBadge nodeLabel={name} diagnostics={diagnostics} />
@@ -294,6 +301,7 @@ function sameProps(a: NodeCardProps, b: NodeCardProps): boolean {
     a.tabStop === b.tabStop &&
     a.pinned === b.pinned &&
     a.busy === b.busy &&
+    samePerfBadge(a.perf, b.perf) &&
     a.onToggleBypass === b.onToggleBypass &&
     a.graphId === b.graphId
   );

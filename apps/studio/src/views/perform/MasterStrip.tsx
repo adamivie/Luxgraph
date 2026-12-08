@@ -37,7 +37,7 @@ export function MasterStrip(): ReactNode {
       <div className={css.stripHead}>
         <span className={css.stripName}>Master</span>
       </div>
-      <div className={css.chips}>
+      <div className={`${css.zone.top} ${css.chips}`}>
         <StatusChip state={armed ? 'armed' : 'ok'} label={armed ? 'Armed' : 'Safe'} lit={armed} />
         {blackout && <StatusChip state="error" label="Blackout" lit />}
       </div>
@@ -83,16 +83,18 @@ export function MasterStrip(): ReactNode {
           </div>
         )}
       </div>
-      <Button
-        variant="safety"
-        className={css.full}
-        aria-pressed={blackout}
-        disabled={!live}
-        title={live ? 'Toggle blackout (Ctrl+Shift+B)' : 'Not connected: blackout cannot be sent'}
-        onClick={() => void runAction(services, 'output.blackout')}
-      >
-        {blackout ? 'Release blackout' : 'Blackout'}
-      </Button>
+      <div className={css.zone.controls}>
+        <Button
+          variant="safety"
+          className={css.full}
+          aria-pressed={blackout}
+          disabled={!live}
+          title={live ? 'Toggle blackout (Ctrl+Shift+B)' : 'Not connected: blackout cannot be sent'}
+          onClick={() => void runAction(services, 'output.blackout')}
+        >
+          {blackout ? 'Release blackout' : 'Blackout'}
+        </Button>
+      </div>
       <InsertRack owner={{ kind: 'master' }} ownerName="Master" inserts={mixer.master.inserts} />
     </section>
   );

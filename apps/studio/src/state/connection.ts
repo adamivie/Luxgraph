@@ -90,6 +90,15 @@ export function browserDeviceName(ua: string = navigator.userAgent): string {
   return os === null ? browser : `${browser} on ${os}`;
 }
 
+/**
+ * The browser's device name as a default display name (`Chrome on Linux`), or null when the user
+ * agent names neither a known browser nor an OS (a bare "Browser" would name nobody).
+ */
+export function knownBrowserDeviceName(ua: string): string | null {
+  const name = browserDeviceName(ua);
+  return name === 'Browser' ? null : name;
+}
+
 function defaultTokens(
   url: string,
   authMode: AuthMode,

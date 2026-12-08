@@ -263,13 +263,21 @@ impl GpuPass for BlendPass {
         }
         let io = &self.io[parity & 1];
         let (pipeline, g0, groups) = (&self.pipeline, &self.g0, self.groups);
+        let owner = enc.owner;
+        let FrameEncoder {
+            encoder,
+            timer,
+            instance,
+            ..
+        } = enc;
+        let timestamp_writes = timer
+            .as_deref_mut()
+            .and_then(|t| t.next_pass(*instance, owner));
         super::rt::driver(|| {
-            let mut pass = enc
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: None,
-                    timestamp_writes: None,
-                });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes,
+            });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, g0, &[]);
             pass.set_bind_group(1, io, &[]);

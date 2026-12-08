@@ -74,39 +74,69 @@ async fn meters_backend_and_tempo_over_the_api() {
     assert_eq!(doc_bpm(&mut c).await, 128.0);
     live_bpm(&mut c, 128.0).await;
 
-    // Tap tempo: four taps about 300 ms apart, written to the document too. The expected tempo
-    // comes from the measured tap times (calls take time under load).
-    let mut at = Vec::new();
-    for _ in 0..4 {
-        at.push(std::time::Instant::now());
-        c.ok("transport.tap_tempo", json!({})).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    let span = at[3].duration_since(at[0]).as_secs_f64() / 3.0;
-    let want = 60.0 / span;
-    let tapped = doc_bpm(&mut c).await;
-    assert!(
-        (tapped - want).abs() < 0.1 * want,
-        "tap tempo wrote {tapped} BPM, taps say {want}"
-    );
+    // Tap tempo: eight taps about 300 ms apart, written to the document too. The expected
+    // tempo comes from the measured tap times (calls take time under load).
+    let entries_before = history(&mut c).await.len();
+    let tapped = tap_run(&mut c, 8).await;
     live_bpm(&mut c, tapped).await;
+    // One run of taps is one history entry "Tap tempo" (M1c-C1 §3.9).
+    let h = history(&mut c).await;
+    assert_eq!(h.len(), entries_before + 1, "{h:?}");
+    assert_eq!(
+        h.iter().filter(|e| e["label"] == "Tap tempo").count(),
+        1,
+        "{h:?}"
+    );
 
-    // Undo the taps (each estimate is one tempo edit): the tempo returns to 128 in the
-    // document and the transport.
-    let mut undos = 0;
-    while doc_bpm(&mut c).await != 128.0 {
-        assert!(
-            undos < 3,
-            "three taps after the first make at most three edits"
-        );
-        c.ok("undo", json!({})).await;
-        undos += 1;
-    }
-    assert!(undos >= 1);
+    // A pause restarts the run: four more taps make a second entry.
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let second = tap_run(&mut c, 4).await;
+    let h = history(&mut c).await;
+    assert_eq!(h.len(), entries_before + 2, "{h:?}");
+    assert_eq!(doc_bpm(&mut c).await, second);
+
+    // Each undo takes back one run: the first run's tempo, then 128 in the document and the
+    // transport.
+    c.ok("undo", json!({})).await;
+    assert_eq!(doc_bpm(&mut c).await, tapped);
+    c.ok("undo", json!({})).await;
+    assert_eq!(doc_bpm(&mut c).await, 128.0);
     live_bpm(&mut c, 128.0).await;
 
     drop(c);
     let report = served.stop();
     assert_eq!(report.render_rt_violations + report.output_rt_violations, 0);
     drop(cap);
+}
+
+/// The history entries (`history.list`).
+async fn history(c: &mut Client) -> Vec<Value> {
+    c.ok("history.list", json!({"limit": 100}))
+        .await
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("history.list is not an array"))
+}
+
+/// Taps `n` times about 300 ms apart and returns the document tempo, checked against the
+/// measured tap times.
+async fn tap_run(c: &mut Client, n: usize) -> f64 {
+    let mut at = Vec::new();
+    for _ in 0..n {
+        at.push(std::time::Instant::now());
+        c.ok("transport.tap_tempo", json!({})).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let intervals = at
+        .windows(2)
+        .map(|w| w[1].duration_since(w[0]).as_secs_f64());
+    let mut sorted: Vec<f64> = intervals.collect();
+    sorted.sort_by(f64::total_cmp);
+    let want = 60.0 / sorted[sorted.len() / 2];
+    let tapped = doc_bpm(c).await;
+    assert!(
+        (tapped - want).abs() < 0.1 * want,
+        "tap tempo wrote {tapped} BPM, taps say {want}"
+    );
+    tapped
 }

@@ -31,7 +31,11 @@ export interface OutputUiState {
   readonly panel: 'strips' | 'universes' | 'guardrails' | 'installer';
   /** The last click-to-address / find-address answer shown in the readout bar. */
   readonly readout: { readonly text: string; readonly tone: 'info' | 'warn' } | null;
+  /** The Add controller sheet: blank, or pre-filled from a controller ("Add like this…"). */
+  readonly addSheet: AddSheetState | null;
 }
+
+export type AddSheetState = { readonly k: 'new' } | { readonly k: 'adopt'; readonly from: string };
 
 export interface OutputUiActions {
   readonly selectController: (id: string | null) => void;
@@ -44,6 +48,7 @@ export interface OutputUiActions {
   readonly setWizard: (state: ColorOrderWizardState | null) => void;
   readonly setPanel: (panel: OutputUiState['panel']) => void;
   readonly setReadout: (readout: OutputUiState['readout']) => void;
+  readonly setAddSheet: (sheet: AddSheetState | null) => void;
 }
 
 export type OutputUi = OutputUiState & OutputUiActions;
@@ -60,6 +65,7 @@ export const OUTPUT_DEFAULTS: OutputUiState = {
   wizard: null,
   panel: 'strips',
   readout: null,
+  addSheet: null,
 };
 
 /** Clamps a test level to 0…1 (1 = full output; there is no lower cap). */
@@ -100,6 +106,9 @@ export function createOutputStore(initial?: Partial<OutputUiState>): OutputUiSto
     },
     setReadout: (readout) => {
       set({ readout });
+    },
+    setAddSheet: (addSheet) => {
+      set({ addSheet });
     },
   }));
 }

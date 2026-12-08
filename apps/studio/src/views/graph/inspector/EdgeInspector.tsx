@@ -2,12 +2,14 @@
  * Edge mini-inspector (07 §8.4): opened from a converter glyph or an edge
  * selection; shows source → destination with resolved types, the converter
  * chain (glyph, label, node type) or the drop class, the latency badge, and
- * "Materialize" (replaces the auto conversion by explicit converter nodes:
- * `add_node` per chain step + `connect`s, one envelope). Disconnect button.
+ * "Materialize" (replaces the auto conversion by explicit converter nodes,
+ * one undo entry: `materialize_converter` with the compiler's derived ids so
+ * converter state survives (M1c-C1 X2), else `add_node` per chain step +
+ * `connect`s). Disconnect button.
  * `EdgeConversionParams` editing waits for the engine's edge `conv` field
  * (not in M1, B2 doc §3.6).
  *
- * Owner: panels agent.
+ * Owner: nodeeditor agent (M1c-C1; panels agent in B2).
  */
 
 import { type ReactElement } from 'react';
@@ -15,17 +17,13 @@ import { type ReactElement } from 'react';
 import { Button } from '@/design';
 import {
   AUTO_CONVERTERS,
-  type AutoConverterName,
   classifyDrop,
   type DropClass,
   type EdgeDoc,
   type EntityId,
   type GraphDoc,
   type GraphTarget,
-  type LocalEdit,
-  newUlid,
   type NodeCatalogue,
-  nodeJson,
   paramPortType,
   parsePortTypeSpec,
   type PortKeyDoc,
@@ -36,7 +34,9 @@ import {
 import { useServices } from '@/shell';
 
 import { useCatalogue, useGraphEditor, useGraphRead, useResolvedTypes } from '../graphContext';
+import { GRAPH_FEATURES, useGraphFeature } from '../graphFeatures';
 import { sendEdits, useEditBlock } from '../panels/editAccess';
+import { materializeBlocked, sendMaterialize } from './materialize';
 import * as css from '../panels/graphPanels.css';
 
 export interface EdgeInspectorProps {
@@ -79,40 +79,6 @@ function typeText(t: PortType | PortTypeSpec | null): string {
   }
 }
 
-/**
- * Edits replacing the auto conversion of `edge` by explicit converter nodes
- * (one per chain step, laid out between the two ends). Null when a converter
- * type is unknown to the catalogue.
- */
-export function materializeEdits(
-  graph: GraphDoc,
-  catalogue: NodeCatalogue,
-  edge: EdgeDoc,
-  chain: readonly AutoConverterName[],
-  mint: () => EntityId = newUlid,
-): readonly LocalEdit[] | null {
-  const a = graph.nodes.get(edge.from.node)?.pos ?? [0, 0];
-  const b = graph.nodes.get(edge.to.node)?.pos ?? [a[0] + 300, a[1]];
-  const edits: LocalEdit[] = [{ kind: 'disconnect', edge: edge.id }];
-  let prev: { node: EntityId; port: PortKeyDoc } = edge.from;
-  for (const [i, name] of chain.entries()) {
-    const ty = AUTO_CONVERTERS[name].nodeType;
-    const d = catalogue.get(ty);
-    const input = d?.inputs[0];
-    const output = d?.outputs[0];
-    if (input === undefined || output === undefined) return null;
-    const id = mint();
-    const t = (i + 1) / (chain.length + 1);
-    edits.push(
-      { kind: 'add_node', node: nodeJson({ id, ty, pos: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] }) },
-      { kind: 'connect', edge: { id: mint(), from: prev, to: { node: id, port: { dir: 'in', key: input.key } } } },
-    );
-    prev = { node: id, port: { dir: 'out', key: output.key } };
-  }
-  edits.push({ kind: 'connect', edge: { id: mint(), from: prev, to: edge.to } });
-  return edits;
-}
-
 function dropSummary(drop: DropClass | null): string {
   if (drop === null) return 'Types not known yet.';
   switch (drop.kind) {
@@ -136,6 +102,7 @@ export function EdgeInspector({ target, edge, onClose }: EdgeInspectorProps): Re
   const types = useResolvedTypes(target.root);
   const readOnly = useGraphEditor((s) => s.readOnlyReason);
   const blocked = useEditBlock(readOnly);
+  const nativeMaterialize = useGraphFeature(GRAPH_FEATURES.materialize);
   if (graph === null) return <p className={css.summary}>The graph is no longer open.</p>;
   const t = target.chain.length === 0 ? types : null;
   const from = endType(graph, catalogue, t, edge.from.node, edge.from.port);
@@ -147,6 +114,7 @@ export function EdgeInspector({ target, edge, onClose }: EdgeInspectorProps): Re
     return n === undefined ? id : (n.label ?? catalogue.get(n.ty)?.label ?? n.ty);
   };
   const chain = drop?.kind === 'auto' ? drop.chain : [];
+  const noMaterialize = chain.length > 0 ? materializeBlocked(nativeMaterialize, chain) : null;
 
   return (
     <div className={css.edgePanel} role="dialog" aria-label="Wire">
@@ -184,15 +152,15 @@ export function EdgeInspector({ target, edge, onClose }: EdgeInspectorProps): Re
         </p>
       )}
       {blocked !== null && <p className={css.summary}>{blocked}</p>}
+      {noMaterialize !== null && <p className={css.summary}>{noMaterialize}</p>}
       <div className={css.actions}>
         {chain.length > 0 && (
           <Button
             size="compact"
-            disabled={blocked !== null}
+            disabled={blocked !== null || noMaterialize !== null}
+            {...(noMaterialize === null ? {} : { title: noMaterialize })}
             onClick={() => {
-              const edits = materializeEdits(graph, catalogue, edge, chain);
-              if (edits === null) return;
-              void sendEdits(services, target, edits, 'Materialize conversion').then((ok) => {
+              void sendMaterialize(services, target, graph, catalogue, edge, chain).then((ok) => {
                 if (ok) onClose();
               });
             }}

@@ -6,7 +6,7 @@
  * Owner: design agent.
  */
 
-import { style, styleVariants } from '@vanilla-extract/css';
+import { globalStyle, style, styleVariants } from '@vanilla-extract/css';
 
 import { glassPanel, raisedCard, vars, well } from '@/design';
 
@@ -18,7 +18,29 @@ export const root = style({
   height: '100%',
   padding: '12px 14px',
   boxSizing: 'border-box',
+  // The body stacks the preview under the mixer when the mode is narrow (a tablet, side panels open).
+  containerType: 'inline-size',
 });
+
+/**
+ * Shared strip rows (C1 polish: every fader the same height). Every strip — track, bus,
+ * master — lays its parts on the same rows; only the fader row stretches, and the rows
+ * whose content varies (inserts, sends) have a fixed height and scroll inside, so a strip
+ * with inserts keeps the same fader as its neighbours. Heights in px.
+ */
+export const STRIP_ROWS = { head: 22, top: 100, controls: 56, inserts: 124, sends: 78 } as const;
+
+const px = (n: number): string => `${String(n)}px`;
+
+/** Below this Perform width the docked preview moves under the mixer (strips + master + preview do not fit). */
+const NARROW_PERFORM = '(max-width: 720px)';
+
+/**
+ * A strip's shortest usable height: its fixed rows (sends included), a fader travel of 180 px,
+ * the five row gaps, its padding and the scroller's bottom gutter. Below this the rows would
+ * draw over each other.
+ */
+const STRIP_MIN_HEIGHT = Object.values(STRIP_ROWS).reduce((sum, row) => sum + row, 0) + 180 + 5 * 8 + 20 + 16;
 
 export const header = style({ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flexWrap: 'wrap' });
 
@@ -41,7 +63,20 @@ export const body = style({
   gridTemplateColumns: 'minmax(0, 1fr) auto',
   gap: '12px',
   minHeight: 0,
+  '@container': {
+    // Stacked, the strips keep a usable height (every row plus a fader travel) and the body
+    // scrolls to the preview, rather than squeezing the strip rows over each other.
+    [NARROW_PERFORM]: {
+      gridTemplateColumns: 'minmax(0, 1fr)',
+      gridTemplateRows: `minmax(${px(STRIP_MIN_HEIGHT)}, 1fr) auto`,
+      overflowY: 'auto',
+    },
+  },
 });
+
+// Stacked, the preview's row keeps the preview's own height (its column has no minimum height of
+// its own, so the strips' row would otherwise take every pixel and the preview would overlap them).
+globalStyle(`${body} > *`, { '@container': { [NARROW_PERFORM]: { minHeight: 'auto' } } });
 
 export const mixer = style({
   display: 'flex',
@@ -52,16 +87,74 @@ export const mixer = style({
   paddingBottom: '6px',
 });
 
-/** Tracks and buses: they scroll sideways; the master strip after them stays in view. */
+/** Holds the strip scroller and its "more" chips (positioned over the faded edges). */
+export const mixerViewport = style({
+  position: 'relative',
+  display: 'flex',
+  flex: '0 1 auto',
+  // Never narrower than one strip: in a tight mode the strips scroll, they do not vanish.
+  minWidth: 'min(150px, 100%)',
+  minHeight: 0,
+});
+
+/**
+ * Tracks and buses: they scroll sideways; the master strip after them stays in view.
+ * Overflow is visible (C1 polish): each edge with more strips past it fades out (a mask,
+ * so the glass and glows fade with it), and a glass scroll thumb is always shown.
+ */
 export const mixerScroll = style({
   display: 'flex',
   alignItems: 'stretch',
   gap: '10px',
-  flex: '0 1 auto',
+  flex: '1 1 auto',
   minWidth: 0,
-  overflowX: 'auto',
+  // Always a scrollbar (also without overflow), so the master dock below can reserve the same
+  // height and every fader lines up (C1 polish).
+  overflowX: 'scroll',
   overflowY: 'hidden',
+  paddingBottom: '10px',
+  scrollbarWidth: 'thin',
+  scrollbarColor: `${vars.color.border.hi} ${vars.color.well.fill}`,
+  selectors: {
+    '&[data-fade="start"]': { maskImage: vars.texture.maskFadeStart, WebkitMaskImage: vars.texture.maskFadeStart },
+    '&[data-fade="end"]': { maskImage: vars.texture.maskFadeEnd, WebkitMaskImage: vars.texture.maskFadeEnd },
+    '&[data-fade="both"]': { maskImage: vars.texture.maskFadeBoth, WebkitMaskImage: vars.texture.maskFadeBoth },
+  },
 });
+
+/**
+ * The master strip's column: the same bottom padding and the same (invisible) thin scrollbar
+ * as the strip scroller, so the master is exactly as tall as the strips and its fader lines up
+ * with theirs whatever the platform's scrollbar thickness. The side padding keeps its glow.
+ */
+export const masterDock = style({
+  display: 'flex',
+  alignItems: 'stretch',
+  flex: '0 0 auto',
+  overflowX: 'scroll',
+  overflowY: 'hidden',
+  padding: '0 4px 10px',
+  margin: '0 -4px',
+  scrollbarWidth: 'thin',
+  scrollbarColor: 'transparent transparent',
+});
+
+/**
+ * "N more →": floats over a faded edge at the strips' name row, clear of the faders and meters
+ * (a chip over the fader travel would take the drag of the strip under it).
+ */
+export const moreChip = style({
+  position: 'absolute',
+  zIndex: 1,
+  top: '8px',
+  whiteSpace: 'nowrap',
+  fontFamily: vars.type.mono.family,
+  fontSize: vars.type.mono.size.sm,
+});
+
+export const moreChipStart = style({ left: '4px' });
+
+export const moreChipEnd = style({ right: '4px' });
 
 export const section = style({ display: 'flex', alignItems: 'stretch', gap: '10px', flex: '0 0 auto' });
 
@@ -81,7 +174,15 @@ export const strip = style([
   {
     position: 'relative',
     display: 'grid',
-    gridTemplateRows: 'auto auto minmax(0, 1fr) auto auto auto auto',
+    gridTemplateAreas: '"head" "top" "fader" "controls" "inserts" "sends"',
+    gridTemplateRows: [
+      px(STRIP_ROWS.head),
+      px(STRIP_ROWS.top),
+      'minmax(0, 1fr)',
+      px(STRIP_ROWS.controls),
+      px(STRIP_ROWS.inserts),
+      px(STRIP_ROWS.sends),
+    ].join(' '),
     gridTemplateColumns: 'minmax(0, 1fr)',
     justifyItems: 'center',
     gap: '8px',
@@ -92,9 +193,36 @@ export const strip = style([
     selectors: {
       '&[data-selected="true"]': { borderColor: vars.color.accent.ui },
       '&[data-muted="true"]': { opacity: 0.72 },
+      // No buses in the mixer: no strip has sends, so the row goes (still the same for all).
+      '[data-sends="none"] &': {
+        gridTemplateRows: [
+          px(STRIP_ROWS.head),
+          px(STRIP_ROWS.top),
+          'minmax(0, 1fr)',
+          px(STRIP_ROWS.controls),
+          px(STRIP_ROWS.inserts),
+          '0px',
+        ].join(' '),
+        rowGap: '8px',
+      },
     },
   },
 ]);
+
+/** Where each part of a strip goes on the shared rows. */
+export const zone = styleVariants({
+  top: { gridArea: 'top', alignSelf: 'center', minHeight: 0 },
+  controls: {
+    gridArea: 'controls',
+    display: 'grid',
+    alignContent: 'start',
+    justifyItems: 'center',
+    gap: '8px',
+    width: '100%',
+    minHeight: 0,
+  },
+  sends: { gridArea: 'sends', width: '100%', minHeight: 0, overflowY: 'auto', overflowX: 'hidden' },
+});
 
 /** Group children sit one step in, under their group's strip. */
 export const depth = styleVariants({
@@ -111,6 +239,7 @@ export const masterStrip = style([strip, { width: '150px', paddingLeft: '8px' }]
 export const stripChip = style({ position: 'absolute', left: '4px', top: '10px', bottom: '10px' });
 
 export const stripHead = style({
+  gridArea: 'head',
   display: 'flex',
   alignItems: 'center',
   gap: '6px',
@@ -154,6 +283,7 @@ export const foldButton = style({
  * "Held by …" stack there, 07 §4.7), so they never cover the knob value or the Safe chip above.
  */
 export const faderRow = style({
+  gridArea: 'fader',
   paddingTop: '28px',
   display: 'flex',
   alignItems: 'flex-end',
@@ -188,9 +318,51 @@ export const full = style({ width: '100%' });
 
 // ------------------------------------------------------------------ inserts / sends
 
-export const rack = style({ display: 'grid', gap: '4px', width: '100%', margin: 0, padding: 0, listStyle: 'none' });
+/** The inserts row: title (with a count chip), then the rack, which scrolls inside the fixed row. */
+export const rackZone = style({
+  gridArea: 'inserts',
+  display: 'grid',
+  gridTemplateRows: 'auto minmax(0, 1fr)',
+  gap: '4px',
+  width: '100%',
+  minHeight: 0,
+});
+
+export const rack = style({
+  display: 'grid',
+  alignContent: 'start',
+  gap: '4px',
+  width: '100%',
+  minHeight: 0,
+  margin: 0,
+  padding: 0,
+  listStyle: 'none',
+  overflowY: 'auto',
+  overflowX: 'hidden',
+  scrollbarWidth: 'thin',
+  scrollbarColor: `${vars.color.border.hi} transparent`,
+});
+
+/** How many inserts a strip has (the rack may show fewer and scroll). */
+export const countChip = style({
+  display: 'inline-grid',
+  placeItems: 'center',
+  minWidth: '16px',
+  height: '14px',
+  marginLeft: '6px',
+  padding: '0 4px',
+  borderRadius: vars.radius.xs,
+  backgroundColor: vars.color.glass.fillSunken,
+  border: `1px solid ${vars.color.border.normal}`,
+  fontFamily: vars.type.mono.family,
+  fontSize: vars.type.mono.size.xs,
+  letterSpacing: 0,
+  color: vars.color.text.primary,
+});
 
 export const rackTitle = style({
+  display: 'flex',
+  alignItems: 'center',
   fontSize: vars.type.ui.size.xs,
   fontWeight: vars.type.ui.weight.strong,
   letterSpacing: '0.06em',
@@ -291,3 +463,19 @@ export const gridFooter = style({ display: 'flex', alignItems: 'center', gap: '8
 
 /** Live thumbnail / poster canvas inside a clip tile (07 §12.3): stretched to the tile. */
 export const clipThumb = style({ display: 'block', width: '100%', height: '100%', objectFit: 'cover' });
+
+/** A playing tile without a live preview (busy or ended): a quiet glyph + words at the bottom edge. */
+export const thumbNote = style({
+  position: 'absolute',
+  zIndex: 1,
+  left: 0,
+  right: 0,
+  bottom: '4px',
+  display: 'flex',
+  justifyContent: 'center',
+  alignItems: 'center',
+  gap: '4px',
+  fontFamily: vars.type.mono.family,
+  fontSize: vars.type.mono.size.xs,
+  color: vars.color.text.secondary,
+});

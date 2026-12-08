@@ -98,6 +98,15 @@ export interface MockEngineServerOptions {
   readonly graphs?: Record<string, unknown>;
   /** Adds clip slots (t1: Intro, Drop, empty; t2: Sweep) for the clip grid scenarios. */
   readonly clipSlots?: boolean;
+  /**
+   * Adds a small prop far from the truss ("Window", 12 px at the stage's corner) and scopes
+   * track t1 to it, so t1's track tap lights a few pixels only (clip thumbnail framing, C1).
+   */
+  readonly scopedTrack?: boolean;
+  /** Adds this many tracks after the demo's three (mixer overflow: edge fade, "N more" chip). */
+  readonly extraTracks?: number;
+  /** Gives track t1 three inserts (strips with and without inserts keep equal fader heights). */
+  readonly inserts?: boolean;
   /** Gesture grace after a drop (01 §10.7; the engine's 2 s). Default 0 = finish at once. */
   readonly gestureGraceMs?: number;
   /** Session keep window for resume (01 §10.9; the engine's `--session-keep-s`). */
@@ -119,6 +128,63 @@ function withClipSlots(doc: Record<string, unknown>): void {
   tracks['t2'] = { ...rec(tracks['t2']), clip_slots: [slot('Sweep')] };
 }
 
+/** A 12-pixel prop at the far corner of the stage, and track t1 scoped to it. */
+function withScopedTrack(doc: Record<string, unknown>): void {
+  const stage = rec(doc['stage']);
+  const props = rec(stage['props']);
+  props['p2'] = {
+    id: 'p2',
+    name: 'Window',
+    model: { type: 'Line', nodes: 12, strings: 1, length_m: 0.3, spacing: 'Centers' },
+    transform: { translation: [4, 0.2, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] },
+  };
+  stage['props'] = props;
+  const order = stage['emitter_order'];
+  if (Array.isArray(order)) stage['emitter_order'] = [...(order as unknown[]), { Prop: 'p2' }];
+  const tracks = rec(rec(doc['mixer'])['tracks']);
+  tracks['t1'] = { ...rec(tracks['t1']), scope: { selection: { Emitter: { Prop: 'p2' } }, invert: false } };
+}
+
+const EXTRA_TRACK_NAMES = ['Ambient', 'Chase', 'Sparkle', 'Pulse', 'Fire', 'Rain', 'Twinkle', 'Wave', 'Glow', 'Flash'];
+
+/** `count` more tracks (t4…), each with its own colour and opacity. */
+function withExtraTracks(doc: Record<string, unknown>, count: number): void {
+  const mixer = rec(doc['mixer']);
+  const tracks = rec(mixer['tracks']);
+  const order = Array.isArray(mixer['track_order']) ? [...(mixer['track_order'] as unknown[])] : [];
+  for (let i = 0; i < count; i++) {
+    const id = `t${String(4 + i)}`;
+    const hue = (i * 47) % 360;
+    tracks[id] = {
+      id,
+      name: EXTRA_TRACK_NAMES[i % EXTRA_TRACK_NAMES.length] ?? `Track ${String(4 + i)}`,
+      color: [
+        Math.round(128 + 127 * Math.cos((hue * Math.PI) / 180)),
+        Math.round(128 + 127 * Math.cos(((hue - 120) * Math.PI) / 180)),
+        Math.round(128 + 127 * Math.cos(((hue + 120) * Math.PI) / 180)),
+      ],
+      source: null,
+      mixer: { opacity: 0.4 + (i % 6) * 0.1, intensity: 1, blend: 'Normal', mute: false, solo: false },
+    };
+    order.push(id);
+  }
+  mixer['tracks'] = tracks;
+  mixer['track_order'] = order;
+}
+
+/** Track t1 gets three inserts. */
+function withInserts(doc: Record<string, unknown>): void {
+  const tracks = rec(rec(doc['mixer'])['tracks']);
+  tracks['t1'] = {
+    ...rec(tracks['t1']),
+    inserts: [
+      { id: 'i1', name: 'Blur', graph: 'g1', bypass: false, mix: 1 },
+      { id: 'i2', name: 'Hue shift', graph: 'g1', bypass: true, mix: 0.5 },
+      { id: 'i3', name: 'Strobe', graph: 'g1', bypass: false, mix: 1 },
+    ],
+  };
+}
+
 export async function startMockEngineServer(opts: MockEngineServerOptions = {}): Promise<MockEngineServer> {
   ensureCloseEvent();
   // Loaded at run time so the e2e TypeScript project does not compile the app's sources.
@@ -130,7 +196,16 @@ export async function startMockEngineServer(opts: MockEngineServerOptions = {}):
   if (opts.graphs !== undefined)
     doc['graphs'] = { ...(doc['graphs'] as Record<string, unknown> | undefined), ...opts.graphs };
   if (opts.clipSlots === true) withClipSlots(doc);
-  const custom = opts.stage !== undefined || opts.graphs !== undefined || opts.clipSlots === true;
+  if (opts.scopedTrack === true) withScopedTrack(doc);
+  if (opts.extraTracks !== undefined) withExtraTracks(doc, opts.extraTracks);
+  if (opts.inserts === true) withInserts(doc);
+  const custom =
+    opts.stage !== undefined ||
+    opts.graphs !== undefined ||
+    opts.clipSlots === true ||
+    opts.scopedTrack === true ||
+    opts.extraTracks !== undefined ||
+    opts.inserts === true;
   const m1a = mod.createM1aEngine({
     valuesOnOpen: true,
     ...(custom ? { doc } : {}),

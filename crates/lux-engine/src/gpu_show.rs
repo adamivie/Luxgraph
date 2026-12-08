@@ -67,7 +67,7 @@ use lux_core::rt::SlotState;
 use lux_core::time::Epoch;
 use lux_graph::caps::{EngineCaps, GpuCaps};
 use lux_graph::fusion::{Domain, FusionPlan};
-use lux_graph::plan::{KernelArg, KernelOut, PlanInput, RenderPlan};
+use lux_graph::plan::{KernelArg, KernelOut, Lifetime, PlanInput, RenderPlan, ResourceDesc};
 use lux_graph::program::{Step, ValueRef};
 use lux_graph::registry::BuiltinOp;
 use lux_graph::state::StateKey;
@@ -84,14 +84,15 @@ use lux_render::gpu::blend_pass::{self, BlendPass, BlendPassDesc};
 use lux_render::gpu::executor::{
     FrameUniform, GpuGraphDesc, GpuGraphRuntime, IoRef, KernelBinding, PixelColumns,
 };
-use lux_render::gpu::frame::unpack_frame;
+use lux_render::gpu::frame::{GpuFrame, unpack_frame};
 use lux_render::gpu::readback::READBACK_DEPTH;
 use lux_render::gpu::remap::{StateGather, upload_remap_table};
 use lux_render::gpu::rt::driver;
 use lux_render::gpu::texture::TexelSet;
+use lux_render::gpu::timer::UNTRACKED;
 use lux_render::gpu::{
-    FrameEncoder, GpuContext, GpuPassBuilder, GpuRecorder, GpuResource, PipelineCache,
-    ReadbackRing, TransientArena,
+    FrameEncoder, GpuContext, GpuPassBuilder, GpuPassTime, GpuRecorder, GpuResource, GpuTimer,
+    GpuTimestamps, PipelineCache, ReadbackRing, TransientArena,
 };
 use lux_render::{GraphRuntime, StateStore};
 use lux_stage::PixelRemap;
@@ -336,6 +337,10 @@ struct GatherSpec {
 pub struct GpuStatePool {
     buffers: HashMap<StateKey, wgpu::Buffer>,
     used: Vec<StateKey>,
+    /// Feedback stores (02 §6.7) by the pair's state key, kept across recompiles so a
+    /// feedback loop keeps its history like the CPU `StateStore` does (M1c-C1 §3.8).
+    frames: HashMap<StateKey, GpuFrame>,
+    used_frames: Vec<StateKey>,
 }
 
 impl GpuStatePool {
@@ -397,16 +402,54 @@ impl GpuStatePool {
         (fresh, src)
     }
 
+    /// The feedback store of pair `key` for `pixels` pixels: the previous build's frame when
+    /// its pixel count matches and `fresh` is false (the loop keeps its history across the
+    /// recompile), else a new zeroed (black) frame that replaces it. The returned frame shares
+    /// the pooled buffers, so the running epoch keeps writing the history the next one reads.
+    fn feedback(
+        &mut self,
+        device: &wgpu::Device,
+        key: StateKey,
+        pixels: u32,
+        fresh: bool,
+    ) -> GpuFrame {
+        self.used_frames.push(key);
+        let frame = match self.frames.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if fresh || e.get().len != pixels {
+                    e.insert(GpuFrame::new(device, pixels));
+                }
+                e.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(GpuFrame::new(device, pixels)),
+        };
+        GpuFrame {
+            rgbw: frame.rgbw.clone(),
+            alpha: frame.alpha.clone(),
+            len: frame.len,
+        }
+    }
+
     /// Drops the buffers the last build did not use (call after each build).
     fn retain_used(&mut self) {
         let used = std::mem::take(&mut self.used);
         self.buffers.retain(|k, _| used.contains(k));
+        let used = std::mem::take(&mut self.used_frames);
+        self.frames.retain(|k, _| used.contains(k));
     }
 
     /// Forgets every buffer (device change).
     pub fn clear(&mut self) {
         self.buffers.clear();
         self.used.clear();
+        self.frames.clear();
+        self.used_frames.clear();
+    }
+
+    /// Number of carried feedback stores.
+    #[must_use]
+    pub fn feedback_len(&self) -> usize {
+        self.frames.len()
     }
 
     /// Number of carried state buffers.
@@ -479,6 +522,8 @@ pub struct GpuShow {
     /// first tick (see the module docs).
     gathers: Box<[StateGather]>,
     gathers_pending: bool,
+    /// Timestamp queries of this epoch (`None` without `TIMESTAMP_QUERY`; M1c-C1 X5).
+    timer: Option<GpuTimer>,
     /// Kept alive with the bind groups that reference them.
     _columns: PixelColumns,
     _masks: Box<[wgpu::Buffer]>,
@@ -507,6 +552,9 @@ pub struct GpuTick<'a, 'f> {
     /// Bits ([`crate::node_tap::binding_bit`]) of the bindings with subscribers: a binding
     /// whose primary instance does not play this tick runs its preview instance instead.
     pub taps_wanted: u32,
+    /// Time this tick's kernels with timestamp queries (a `telemetry_frames` subscriber wants
+    /// node timings; M1c-C1 X5): the frame index to tag the timing with.
+    pub timed: Option<u64>,
 }
 
 impl std::fmt::Debug for GpuTick<'_, '_> {
@@ -645,6 +693,7 @@ impl GpuShow {
             track_taps,
             taps,
             taps_wanted,
+            timed,
         } = t;
 
         // Mixer control step: which instances play this tick, and the mixer uniforms.
@@ -733,7 +782,15 @@ impl GpuShow {
 
         // One encoder: state gathers (first tick only), graphs, mixer (with its inserts) +
         // epilogue, downloads (D7).
-        let mut enc = FrameEncoder::new(&self.ctx.device);
+        let timer = match (timed, self.timer.as_mut()) {
+            (Some(frame), Some(t)) => {
+                t.poll();
+                t.begin(frame);
+                Some(t)
+            }
+            _ => None,
+        };
+        let mut enc = FrameEncoder::timed(&self.ctx.device, timer);
         if self.gathers_pending {
             for g in &self.gathers {
                 g.record(&mut enc);
@@ -745,6 +802,7 @@ impl GpuShow {
                 continue;
             }
             let needed = self.needed.get(i).copied().unwrap_or(false);
+            enc.instance = u32::try_from(i).unwrap_or(UNTRACKED);
             match inst {
                 GpuInstance::Kernels(g) if needed => g.record(&mut enc),
                 GpuInstance::Upload if needed => {}
@@ -756,6 +814,7 @@ impl GpuShow {
                 }
             }
         }
+        enc.instance = UNTRACKED;
         if let Some(w) = track_taps.as_deref() {
             self.taps.assign(w, fx.time.dt);
         }
@@ -821,6 +880,25 @@ impl GpuShow {
             self.taps.publish(w, mixer);
         }
         self.master.view()
+    }
+
+    /// The GPU times of the newest completed timed frame (once per completed frame): each
+    /// timed pass `(instance, owner, ns)` and the frame's span (M1c-C1 X5). RT-safe.
+    pub fn take_gpu_times(&mut self) -> Option<(&[GpuPassTime], u32)> {
+        self.timer.as_mut()?.take()
+    }
+
+    /// Whether this epoch's kernels can be timed (the device has timestamp queries).
+    #[must_use]
+    pub fn timestamps(&self) -> GpuTimestamps {
+        if self.timer.is_some() {
+            GpuTimestamps::Measured
+        } else {
+            match self.ctx.timestamps() {
+                GpuTimestamps::Measured => GpuTimestamps::Unsupported,
+                other => other,
+            }
+        }
     }
 
     /// Number of track tap readback lanes of this epoch (diagnostics and tests).
@@ -1172,7 +1250,10 @@ impl InsertRecorder for InsertKernels<'_> {
         }
         match self.instances.get_mut(i) {
             Some(GpuInstance::Kernels(g)) => {
+                let outer = enc.instance;
+                enc.instance = instance;
                 g.record(enc);
+                enc.instance = outer;
                 true
             }
             _ => false,
@@ -1360,6 +1441,18 @@ fn instance_kernels(
     let mut kernels = Vec::with_capacity(program.kernels.len());
     let mut buffers: Vec<wgpu::Buffer> = Vec::new();
     let mut carried: Vec<(StateKey, GpuResource)> = Vec::new();
+    // Feedback stores (02 §6.7, persistent frame resources keyed by the pair's state key)
+    // carry their history across recompiles like kernel state (M1c-C1 §3.8): an unchanged key
+    // (instance, node, slot, signature) at an unchanged pixel count keeps its buffer. A stage
+    // topology change (pixel remap) starts the loop black, since its rows moved.
+    for pr in &plan.resources {
+        if let (Lifetime::Persistent(key), ResourceDesc::FrameBuf { .. }) = (pr.lifetime, pr.desc)
+            && !carried.iter().any(|(k, _)| *k == key)
+        {
+            let frame = cx.states.feedback(device, key, pixels, cx.remap.is_some());
+            carried.push((key, GpuResource::Frame(frame)));
+        }
+    }
     let mut gathers: Vec<GatherSpec> = Vec::new();
     // Texel tables uploaded once per texture register.
     let mut texel_sets: Vec<Option<PixelColumns>> = vec![None; program.textures.len()];
@@ -1769,8 +1862,7 @@ pub fn build(
             .as_ref()
             .map_or((0, 0), |p| (p.params.defaults.len(), p.control_regs));
         masks.extend(k.buffers.iter().cloned());
-        let input: Vec<&lux_render::gpu::GpuFrame> =
-            insert_io.get(i).copied().flatten().into_iter().collect();
+        let input: Vec<&GpuFrame> = insert_io.get(i).copied().flatten().into_iter().collect();
         let rt = GpuGraphRuntime::build(
             cx.ctx,
             GpuGraphDesc {
@@ -1853,6 +1945,7 @@ pub fn build(
             stats: GpuTickStats::default(),
             gathers_pending: !gathers.is_empty(),
             gathers: gathers.into_boxed_slice(),
+            timer: GpuTimer::new(&cx.ctx.device, &cx.ctx.queue, show.epoch),
             _columns: columns,
             _masks: masks.into_boxed_slice(),
         },

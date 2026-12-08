@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import { renderShell } from '../../../tests/unit/support/shellHarness';
@@ -56,5 +56,62 @@ describe('document snapshot (W1)', () => {
       ok: false,
       reason: '1 edit is still on the way to the engine; try again in a moment.',
     });
+  });
+
+  it('turns available in an open palette once the edit in flight settles, and Enter then saves', async () => {
+    const h = renderShell({ path: '/perform' });
+    await h.connect();
+    await waitFor(() => {
+      expect(snapshotReadiness(h.services.store.getState()).ok).toBe(true);
+    });
+    const op = { seq: 7, sentAt: 0, label: 'Mute Wash', status: 'sent', appliedRev: null } as const;
+    const { store } = h.services;
+    store.setState((s) => ({ doc: { ...s.doc, pending: [op] } }));
+
+    const create = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:snapshot');
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const input = await screen.findByRole('combobox');
+    fireEvent.change(input, { target: { value: 'download document snapshot' } });
+    const option = screen.getByRole('option', { name: /Download document snapshot/ });
+    expect(option).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByRole('combobox')).toBe(input);
+    expect(create).not.toHaveBeenCalled();
+
+    // The edit lands while the palette stays open: nothing else re-renders it.
+    act(() => {
+      store.setState((s) => ({ doc: { ...s.doc, pending: [] } }));
+    });
+    expect(screen.getByRole('option', { name: /Download document snapshot/ })).not.toHaveAttribute('aria-disabled');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    const rev = h.services.store.getState().doc.rev;
+    expect(await screen.findByText(`Saved luxgraph-doc-rev${String(rev)}.json.`)).toBeInTheDocument();
+    expect(screen.queryByRole('combobox')).toBeNull();
+    create.mockRestore();
+    revoke.mockRestore();
+  });
+
+  it('is not run from an open palette when it turned unavailable after the last render', async () => {
+    const h = renderShell({ path: '/perform' });
+    await h.connect();
+    await waitFor(() => {
+      expect(snapshotReadiness(h.services.store.getState()).ok).toBe(true);
+    });
+    const create = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:snapshot');
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const input = await screen.findByRole('combobox');
+    fireEvent.change(input, { target: { value: 'download document snapshot' } });
+    expect(screen.getByRole('option', { name: /Download document snapshot/ })).not.toHaveAttribute('aria-disabled');
+    // An edit goes out between the render and the key press (no re-render in between).
+    const op = { seq: 8, sentAt: 0, label: 'Mute Wash', status: 'sent', appliedRev: null } as const;
+    const { store } = h.services;
+    const s = store.getState();
+    const getState = vi.spyOn(store, 'getState').mockReturnValue({ ...s, doc: { ...s.doc, pending: [op] } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    getState.mockRestore();
+    expect(create).not.toHaveBeenCalled();
+    expect(screen.getByRole('combobox')).toBe(input);
+    create.mockRestore();
   });
 });

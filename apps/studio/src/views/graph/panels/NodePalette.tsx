@@ -139,6 +139,23 @@ export function wireFrom(
   return spec === null ? undefined : { type: spec, direction: dir };
 }
 
+/**
+ * The palette's `fromPort` in the graph being edited. Inside an inline subgraph the palette wires
+ * from the selected port as it does at the root (the edits go to the subgraph's path); the
+ * engine's resolved types cover the document root only, so there the ports' declared types rank
+ * the hits.
+ */
+export function paletteWireFrom(
+  target: GraphTarget | null,
+  fromPort: PortEnd | null,
+  graph: { readonly nodes: ReadonlyMap<EntityId, { readonly ty: string }> } | null,
+  catalogue: NodeCatalogue,
+  types: ResolvedTypes | null,
+): NodeSearchQuery['fromPort'] {
+  const inSubgraph = target !== null && target.chain.length > 0;
+  return wireFrom(fromPort, graph, catalogue, inSubgraph ? null : types);
+}
+
 /** Category filter typed as `cat:` prefix-free text: the palette tabs set it. */
 function categoryOfQuery(text: string): { readonly text: string; readonly category: NodeCategory | null } {
   const m = /^#(\w+)\s*(.*)$/.exec(text);
@@ -170,8 +187,7 @@ export function usePaletteHits(
   const presets = useMemo(() => nodePresetLibraryFor(services), [services]);
   const frecency = useMemo(() => prefsFrecency(services.prefs), [services]);
   const q = categoryOfQuery(palette.query);
-  const fromPort =
-    target !== null && target.chain.length > 0 ? undefined : wireFrom(palette.fromPort, graph, catalogue, types);
+  const fromPort = paletteWireFrom(target, palette.fromPort, graph, catalogue, types);
   const hits = useMemo(() => {
     if (!palette.open) return { list: [], unwired: false };
     const presetSources = catalogue.all.flatMap((d) =>

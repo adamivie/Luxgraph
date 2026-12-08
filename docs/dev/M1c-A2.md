@@ -603,8 +603,11 @@ Port and run numbers in every message are 1-based (targets and `ports/{index}` p
 10. **Session grid order:** `live.state.session` lists tracks with clip slots in mixer
     evaluation order, not document order; entries carry the track id.
 11. **Track tap `Busy` carries no message** (`LuxError::Busy` has only `retry_after_ms`).
+    **Closed in M1c-C1:** `Busy.message` names the resource on every refusal.
 12. **A removed track's tap goes silent** (the protocol has no stream-ended notification);
-    its buffer stays bound until the stream is closed.
+    its buffer stays bound until the stream is closed. **Closed in M1c-C1:** the engine ends
+    the tap with `stream.closed {reason: "target_removed"}` naming the track (`stream.closed.v1`);
+    the Studio drops the tile and does not reopen it (real e2e `c1-graph.spec.ts`).
 13. **Track taps on the GPU backend take turns** (resolved; was a known gap). The GPU mixer
     records a `GpuOp::Tap` before each content strip's composite (`MixerGpu::record_tapped`,
     `GpuStripTap`). `GpuShow` copies a wanted strip's planes into one of a fixed set of
@@ -620,7 +623,9 @@ Port and run numbers in every message are 1-based (targets and `ports/{index}` p
 14. **A live value sent just before a recompile installs can be dropped** (known gap): Render
     discards a `live.set` or `clip.launch` whose epoch is older than the program it is
     running. It was seen once under load. `clips_a2.rs` waits for the new epoch. The fix
-    (Control re-sends live values when it installs a program) is not done.
+    (Control re-sends live values when it installs a program) was not done in A2. **Closed in
+    M1c-C1:** Control re-sends the values that raced the new epoch once Render acknowledges it
+    (`live_a2.rs::set_during_recompile_lands`).
 
 ## 7. Integration status (both halves together)
 
@@ -642,6 +647,6 @@ The real fixtures negotiate `binary.v1`, `presence`, `meters.v1`, `clips.v1` and
 `LUX_REQUIRE_GPU=1` (set in CI, which installs lavapipe) makes the GPU runs fail instead of
 falling back to the CPU. The mock's guardrail messages use the engine's exact 1-based strings.
 
-Remaining known gaps: deviations 11 (`Busy` has no message), 12 (a removed track's tap goes
-silent) and 14 (a live value racing a recompile).
+Remaining known gaps: none of A2's; deviations 11 (`Busy` has no message), 12 (a removed
+track's tap goes silent) and 14 (a live value racing a recompile) are closed in M1c-C1.
 

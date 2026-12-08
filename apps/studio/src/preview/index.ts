@@ -73,10 +73,34 @@ export {
 } from './decodeHost';
 export {
   createThumbScratch,
+  fitWindow,
   rasterThumb,
   THUMB_HEIGHT,
   THUMB_WIDTH,
-  thumbBins,
+  type ThumbGeometry,
+  thumbGeometry,
   type ThumbScratch,
 } from './thumbRaster';
 export { type DecodeWorkerHandle, spawnDecodeWorker } from './decodeWorkerPort';
+export {
+  decodeTelemetryFrames,
+  encodeTelemetryFrames,
+  GPU_NONE,
+  GpuTiming,
+  type GpuTimingCode,
+  gpuNs,
+  isKernelEntry,
+  isTelemetryError,
+  KERNEL_BIT,
+  kernelId,
+  kernelNode,
+  TELEMETRY_HEADER_LEN,
+  TELEMETRY_NODE_LEN,
+  TELEMETRY_RECORD_LEN,
+  TELEMETRY_VERSION,
+  type TelemetryDecodeError,
+  TelemetryFrameFlag,
+  type TelemetryMessage,
+  type TelemetryNodeEntry,
+  type TelemetryRecord,
+} from './telemetryFrames';

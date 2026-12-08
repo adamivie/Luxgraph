@@ -237,7 +237,12 @@ export function tapSlotsFull(openTaps: number): boolean {
 }
 
 /** The `Busy` error data the engine replies with (`LuxError::Busy`). */
-export const BUSY_DATA: Json = { code: 'Busy', retry_after_ms: 1000 };
+export const BUSY_DATA: Json = {
+  code: 'Busy',
+  retry_after_ms: 1000,
+  // dev 11 (M1c-C1): the engine says which resource is exhausted.
+  message: `all ${String(NODE_TAP_SLOTS)} preview slots are in use`,
+};
 
 function hash32(s: string): number {
   let h = 0x811c9dc5;

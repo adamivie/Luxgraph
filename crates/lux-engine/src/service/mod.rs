@@ -22,6 +22,7 @@ use lux_model::doc::graph::NodeTypeRef;
 use serde_json::Value;
 
 mod control;
+pub mod telemetry_frames;
 
 pub use control::{ControlHost, ControlService, NullHost, ProjectDone, ProjectStart};
 
@@ -134,6 +135,21 @@ impl NodeCatalog for RegistryCatalog {
         lux_graph::shader_node::prepare(source)
             .map(|t| lux_graph::NodeType::descriptor(t.as_ref()).ty.to_owned())
             .map_err(|e| format!("E0701: {e}"))
+    }
+
+    fn materialize_converter(
+        &self,
+        graph: &lux_model::doc::graph::Graph,
+        edge: lux_core::id::EdgeId,
+    ) -> Result<lux_commands::MaterializedChain, String> {
+        // Shader nodes are typed by their source: infer with this graph's shader types, as the
+        // compiler does.
+        let (registry, _) = self.0.with_shader_nodes(graph);
+        let c = lux_graph::autoconv::chain_for_edge(graph, &registry, edge)?;
+        Ok(lux_commands::MaterializedChain {
+            nodes: c.nodes,
+            edges: c.edges,
+        })
     }
 
     fn param_default(&self, type_id: &str, param: &str) -> Option<Value> {

@@ -11,7 +11,7 @@ import { useShallow } from 'zustand/react/shallow';
 
 import { grain, ToastRegion, vignette, visuallyHidden } from '@/design';
 import { type Navigate, useNavigate, usePathname } from '@/router';
-import { type WorkspaceMode } from '@/state';
+import { knownBrowserDeviceName, type WorkspaceMode } from '@/state';
 
 import { BannerStack } from './chrome/BannerStack';
 import { StatusBar } from './chrome/StatusBar';
@@ -100,12 +100,17 @@ function useModeSync(services: ShellServices, mode: WorkspaceMode | null): void 
   // Display name (07 §14.5): sent with every session (re)start and whenever it changes.
   useEffect(() => {
     if (connection === null) return;
+    // On the web, an unnamed Studio goes by its browser ("Chrome on Linux"), never a cryptic id.
+    const device =
+      services.desktop === null && typeof navigator !== 'undefined'
+        ? knownBrowserDeviceName(navigator.userAgent)
+        : null;
     const push = (): void => {
-      connection.sync.setName(displayNameOf(services.prefs)).catch(() => undefined);
+      connection.sync.setName(displayNameOf(services.prefs, device)).catch(() => undefined);
     };
     push();
     return services.prefs.subscribe((key) => {
-      if (key === PREF_KEYS.displayName) push();
+      if (key === PREF_KEYS.displayName || key === PREF_KEYS.computerName) push();
     });
   }, [connection, services]);
 }
@@ -192,6 +197,8 @@ export function StudioShell() {
   const { everLive } = useEngine();
   const connectionOpen = useShellUi((s) => s.connectionOpen);
   const setConnectionOpen = useShellUi((s) => s.setConnectionOpen);
+  // Toasts sit just above the status bar's right cluster (C1 polish).
+  const statusBar = useRef<HTMLElement>(null);
 
   useBuiltins(services);
   useGlobalShortcuts(services);
@@ -243,7 +250,7 @@ export function StudioShell() {
             </main>
           </DockLayout>
         </div>
-        <StatusBar />
+        <StatusBar ref={statusBar} />
       </div>
       <CommandPalette />
       <ShellDialogs />
@@ -263,7 +270,7 @@ export function StudioShell() {
         </Dialog>
       )}
       <div className={css.toasts}>
-        <ToastRegion queue={services.toasts} />
+        <ToastRegion queue={services.toasts} anchorRef={statusBar} />
       </div>
       <div className={visuallyHidden} aria-live="polite" role="status">
         {announcement}

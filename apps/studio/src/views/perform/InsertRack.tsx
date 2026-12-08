@@ -142,8 +142,11 @@ export function InsertRack({
   color = tokens.color.text.secondary,
 }: InsertRackProps): ReactNode {
   return (
-    <div className={css.full}>
-      <div className={css.rackTitle}>Inserts</div>
+    <div className={css.rackZone}>
+      <div className={css.rackTitle}>
+        Inserts
+        {inserts.length > 0 && <span className={css.countChip}>{inserts.length}</span>}
+      </div>
       {inserts.length === 0 ? (
         <div className={css.empty}>No inserts</div>
       ) : (

@@ -7,7 +7,7 @@
  * Owner: panels agent.
  */
 
-import { type ComponentType } from 'react';
+import { type ComponentType, type ReactNode } from 'react';
 
 import { type EntityId, type GraphTarget } from '@/model';
 
@@ -17,6 +17,8 @@ export interface ParamPanelProps {
   readonly target: GraphTarget;
   readonly node: EntityId;
   readonly readOnly: boolean;
+  /** The generic param sections, for a panel that places them itself (`ownsParams`). */
+  readonly params?: ReactNode;
 }
 
 export interface ParamPanelContribution {
@@ -25,6 +27,12 @@ export interface ParamPanelContribution {
   readonly component: ComponentType<ParamPanelProps>;
   /** Param keys the panel edits itself (not rendered as generic rows). */
   readonly hidesParams: readonly string[];
+  /**
+   * The panel renders the generic param sections itself (`params` prop) instead
+   * of the inspector rendering them below it (the shader editor puts reflected
+   * params above its problems list, M1c-C1).
+   */
+  readonly ownsParams?: boolean;
 }
 
 /** Registered contributions (append-only at module load; order = render order). */
@@ -34,6 +42,7 @@ export const PARAM_PANELS: readonly ParamPanelContribution[] = [
     matches: (ty) => ty.startsWith('user.shader:'),
     component: ShaderEditorPanel,
     hidesParams: ['source', 'file'],
+    ownsParams: true,
   },
 ];
 

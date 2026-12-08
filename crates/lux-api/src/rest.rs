@@ -90,7 +90,8 @@ impl IntoResponse for ApiError {
         let status =
             StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let mut r = (status, axum::Json(json!({ "error": self.0.to_rpc() }))).into_response();
-        if let LuxError::Busy { retry_after_ms } | LuxError::RateLimited { retry_after_ms } = self.0
+        if let LuxError::Busy { retry_after_ms, .. } | LuxError::RateLimited { retry_after_ms } =
+            self.0
         {
             let secs = retry_after_ms.div_ceil(1000).max(1);
             if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {

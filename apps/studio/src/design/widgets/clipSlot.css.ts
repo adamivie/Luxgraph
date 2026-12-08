@@ -203,13 +203,25 @@ export const errorCorner = style({
   fontWeight: vars.type.ui.weight.heavy,
 });
 
-/** Live thumbnail / poster layer (07 §12.2): fills the tile under the label, dimmed so text stays legible. */
+/**
+ * Live thumbnail / poster layer (07 §12.2): fills the tile under the label.
+ * The light shows near full strength ("light as content", VD-5); a well-coloured
+ * scrim behind the label rows (top and bottom) keeps the text legible instead
+ * of dimming the whole picture. A stopped clip's poster stays dimmed.
+ */
 export const thumb = style({
   position: 'absolute',
   inset: 0,
   pointerEvents: 'none',
-  opacity: 0.55,
+  opacity: 0.92,
   selectors: {
-    '[data-state="stopped"] > &': { opacity: 0.35 },
+    '[data-state="stopped"] > &': { opacity: 0.4 },
+    '&::after': {
+      content: '""',
+      position: 'absolute',
+      inset: 0,
+      backgroundImage: `linear-gradient(to bottom, ${vars.color.well.fill} 0%, transparent 34%, transparent 62%, ${vars.color.well.fill} 100%)`,
+      opacity: 0.78,
+    },
   },
 });

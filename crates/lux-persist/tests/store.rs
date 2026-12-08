@@ -888,3 +888,56 @@ fn m1e_stage_organisation_round_trips() {
     let back = st.open(&path, &OpenOpts::default()).unwrap();
     assert_eq!(back.doc.stage, doc.stage);
 }
+
+/// M1c-C1 X4: project node presets are written to `project.json` only and reload intact (in
+/// the canonical JSON key order, like every id-keyed map of the document), and a project
+/// without presets writes no `node_presets` member.
+#[test]
+fn node_presets_are_saved_in_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = store(tmp.path());
+    let path = tmp.path().join("presets.lux");
+    copy_tree(&example_dir(), &path);
+    let loaded = st.open(&path, &OpenOpts::default()).unwrap();
+    let base = st
+        .save(
+            &loaded.doc,
+            &loaded.location,
+            &loaded.digest,
+            &SaveOpts::default(),
+        )
+        .unwrap();
+    let project_json = fs::read_to_string(path.join("project.json")).unwrap();
+    assert!(!project_json.contains("node_presets"), "{project_json}");
+
+    let mut doc = loaded.doc.clone();
+    for (id, name) in [
+        ("01JD8V7Q9H2N4K6M8P0R2T4V6Z", "Zeta"),
+        ("01JD8V7Q9H2N4K6M8P0R2T4V6A", "Alpha"),
+    ] {
+        let preset: lux_model::doc::preset::NodePreset =
+            serde_json::from_value(serde_json::json!({
+                "id": id, "ty": "lux.gen.solid@1", "name": name,
+                "values": {"color": [1.0, 0.5, 0.0]}
+            }))
+            .unwrap();
+        doc.project.node_presets.insert(preset.id, preset);
+    }
+    let report = st
+        .save(&doc, &loaded.location, &base.digest, &SaveOpts::default())
+        .unwrap();
+    assert_eq!(report.files_written, 1, "only project.json changes");
+    drop(loaded);
+    let back = st.open(&path, &OpenOpts::default()).unwrap();
+    let names: Vec<&str> = back
+        .doc
+        .project
+        .node_presets
+        .values()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(names, ["Alpha", "Zeta"]);
+    let mut want = doc.project.node_presets.clone();
+    want.sort_keys();
+    assert_eq!(back.doc.project.node_presets, want);
+}

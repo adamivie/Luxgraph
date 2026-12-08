@@ -236,9 +236,10 @@ impl Core {
     }
 
     fn submit(&self, job: PersistJob) -> Result<(), LuxError> {
-        self.persist.submit(job).map_err(|_| LuxError::Busy {
-            retry_after_ms: 100,
-        })
+        // A resource refusal names the resource (A2 deviation 11).
+        self.persist
+            .submit(job)
+            .map_err(|_| LuxError::busy_because(100, "the save queue is full"))
     }
 
     /// Sends queued journal lines; `false` if the worker queue is full (kept for later).
@@ -281,7 +282,7 @@ impl Core {
     }
 
     fn show_info(&self, show: &CompiledShow, rev: DocRev) -> Arc<ShowInfo> {
-        Arc::new(show_info(show, rev))
+        Arc::new(show_info_for(show, rev, Some(&self.doc)))
     }
 
     /// One Control iteration of engine-side work.
@@ -600,9 +601,7 @@ impl Core {
             }
         };
         for ev in events {
-            self.engine
-                .send(ev)
-                .map_err(|_| LuxError::Busy { retry_after_ms: 20 })?;
+            self.engine.send(ev).map_err(|_| LuxError::busy(20))?;
         }
         Ok(())
     }
@@ -851,7 +850,9 @@ fn saved(report: SaveReport) -> ProjectDone {
 
 fn save_error(e: SaveError) -> LuxError {
     match e {
-        SaveError::Superseded => LuxError::Busy { retry_after_ms: 0 },
+        SaveError::Superseded => {
+            LuxError::busy_because(0, "a newer save of the project replaced this one")
+        }
         SaveError::ReadOnly => LuxError::Forbidden {
             permission: "project.save (the project is read-only or locked by another engine)"
                 .to_owned(),
@@ -995,9 +996,20 @@ pub fn render_backend_info(
     }
 }
 
-/// API facts of an installed show (`ctl.slots`, `stage.layout`, `telemetry.layout`).
+/// API facts of an installed show (`ctl.slots`, `stage.layout`, `telemetry.layout`), without
+/// the telemetry `origins` (see [`show_info_for`]).
 #[must_use]
 pub fn show_info(show: &CompiledShow, rev: DocRev) -> ShowInfo {
+    show_info_for(show, rev, None)
+}
+
+/// [`show_info`] with each telemetry instance's `origins` resolved against `doc` (the document
+/// the show was compiled from): the inline host chain of every node of a subgraph and the edge
+/// of every hidden converter node (M1c-C1 X1/X5). Instances whose nodes are all document
+/// nodes of their graph keep `origins` empty.
+#[must_use]
+pub fn show_info_for(show: &CompiledShow, rev: DocRev, doc: Option<&Document>) -> ShowInfo {
+    let mut tables: HashMap<lux_core::id::GraphId, crate::origins::Origins> = HashMap::new();
     let slots = (0..show.params.len())
         .filter_map(|i| {
             let slot = SlotId(u32::try_from(i).ok()?);
@@ -1014,28 +1026,40 @@ pub fn show_info(show: &CompiledShow, rev: DocRev) -> ShowInfo {
     // LXB1 / layout epochs carry the low 32 bits.
     #[allow(clippy::cast_possible_truncation)]
     let epoch32 = show.epoch.0 as u32;
-    let instances = show
-        .instances
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, inst)| {
-            let program = show.graphs.get(inst.program as usize)?;
-            Some(TelemetryInstance {
-                idx: u32::try_from(idx).ok()?,
-                owner: serde_json::to_value(inst.owner).unwrap_or(Value::Null),
-                graph: program.graph.to_string(),
-                nodes: program.nodes.iter().map(|n| n.id.to_string()).collect(),
-                kernels: (0..program.kernels.len())
-                    .filter_map(|k| {
-                        Some(KernelInfo {
-                            id: u32::try_from(k).ok()?,
-                            nodes: Vec::new(),
+    let instances =
+        show.instances
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, inst)| {
+                let program = show.graphs.get(inst.program as usize)?;
+                Some(TelemetryInstance {
+                    idx: u32::try_from(idx).ok()?,
+                    owner: serde_json::to_value(inst.owner).unwrap_or(Value::Null),
+                    graph: program.graph.to_string(),
+                    nodes: program.nodes.iter().map(|n| n.id.to_string()).collect(),
+                    kernels: kernel_infos(program),
+                    origins: doc
+                        .and_then(|d| {
+                            let graph = d.graphs.get(&program.graph)?;
+                            let o = tables.entry(program.graph).or_insert_with(|| {
+                                // Converter lookups cost a few hashes per edge: only when the
+                                // program has nodes that are neither document nor inner nodes.
+                                let o = crate::origins::Origins::of(d, graph);
+                                let hidden = program.nodes.iter().any(|n| {
+                                    !graph.nodes.contains_key(&n.id) && o.get(n.id).is_none()
+                                });
+                                if hidden {
+                                    crate::origins::Origins::with_converters(d, graph)
+                                } else {
+                                    o
+                                }
+                            });
+                            telemetry_origins(o, program.graph, &program.nodes)
                         })
-                    })
-                    .collect(),
+                        .unwrap_or_default(),
+                })
             })
-        })
-        .collect();
+            .collect();
     ShowInfo {
         epoch: show.epoch,
         rev,
@@ -1052,6 +1076,69 @@ pub fn show_info(show: &CompiledShow, rev: DocRev) -> ShowInfo {
             instances,
         },
     }
+}
+
+/// The `telemetry.layout` kernels of `program` with the node indices each runs (M1c-C1 X5):
+/// the members of a fused or texel kernel, the node of a one-node kernel.
+fn kernel_infos(program: &lux_graph::GraphProgram) -> Vec<KernelInfo> {
+    use lux_graph::program::Step;
+    let mut out: Vec<KernelInfo> = (0..program.kernels.len())
+        .filter_map(|k| {
+            Some(KernelInfo {
+                id: u32::try_from(k).ok()?,
+                nodes: Vec::new(),
+            })
+        })
+        .collect();
+    for step in &program.steps {
+        let (kernel, nodes): (u16, &[u16]) = match step {
+            Step::Kernel { node, kernel, .. } => (*kernel, std::slice::from_ref(node)),
+            Step::FusedKernel {
+                kernel, members, ..
+            }
+            | Step::TexelKernel {
+                kernel, members, ..
+            } => (*kernel, members.as_slice()),
+            _ => continue,
+        };
+        if let Some(k) = out.get_mut(usize::from(kernel)) {
+            for n in nodes {
+                let n = u32::from(*n);
+                if !k.nodes.contains(&n) {
+                    k.nodes.push(n);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `origins` of a program's nodes (`None` when every node is a node of `graph` itself).
+fn telemetry_origins(
+    origins: &crate::origins::Origins,
+    graph: lux_core::id::GraphId,
+    nodes: &[lux_graph::program::NodeSpec],
+) -> Option<Vec<lux_api::proto::TelemetryNodeOrigin>> {
+    let mut any = false;
+    let out = nodes
+        .iter()
+        .map(|n| match origins.get(n.id) {
+            Some(o) if o.graph == graph => {
+                any = true;
+                lux_api::proto::TelemetryNodeOrigin {
+                    at: o.at.iter().map(ToString::to_string).collect(),
+                    node: o.node.to_string(),
+                    edge: o.edge.map(|e| e.to_string()),
+                }
+            }
+            _ => lux_api::proto::TelemetryNodeOrigin {
+                at: Vec::new(),
+                node: n.id.to_string(),
+                edge: None,
+            },
+        })
+        .collect();
+    any.then_some(out)
 }
 
 /// The GPU rejections of shader versions (02 §10.4) in `show`'s diagnostics at nodes of
@@ -1411,6 +1498,19 @@ impl ControlHost for EngineHost {
 
     fn tick(&mut self, now: Instant) {
         self.core().tick(now);
+    }
+
+    fn set_frame_telemetry(&mut self, on: bool) -> Result<(), LuxError> {
+        self.core().engine.set_frame_telemetry(on);
+        Ok(())
+    }
+
+    fn drain_frame_stats(&mut self, out: &mut Vec<lux_core::rt::FrameStats>) {
+        self.core().engine.drain_frame_stats(out);
+    }
+
+    fn frame_telemetry_info(&self) -> (lux_api::stream::telemetry::GpuTiming, u32) {
+        self.core().engine.frame_telemetry_info()
     }
 
     fn shutdown(&mut self) {
@@ -1990,6 +2090,72 @@ mod tests {
             params
                 .iter()
                 .all(|p| p["path"].as_str().unwrap().starts_with("/master"))
+        );
+    }
+
+    /// M1c-C1 X1/X5: `telemetry.layout` maps a node of an inline subgraph back to its host
+    /// chain and document id.
+    #[test]
+    fn telemetry_origins_name_inner_nodes() {
+        let g1: lux_core::id::GraphId = "01JFG000000000000000GR0001".parse().unwrap();
+        let nd1: lux_core::id::NodeId = "01JFG000000000000000ND0001".parse().unwrap();
+        let host = lux_core::id::NodeId::from_u128(0x4057);
+        let mut p = processor(example());
+        let group: Command = serde_json::from_value(json!({"kind": "graph", "args": {
+            "op": "group_into_subgraph", "graph": g1, "nodes": [nd1], "host": host,
+            "name": "Rainbow FX"
+        }}))
+        .unwrap();
+        let catalog = RegistryCatalog(Arc::new(NodeRegistry::builtin()));
+        p.apply(
+            CommandEnvelope {
+                client: ClientId(7),
+                seq: 1,
+                commands: vec![group],
+                label: None,
+                undo: UndoPolicy::Record,
+                group: None,
+                base_rev: None,
+                dry_run: false,
+                force: false,
+            },
+            &Origin::system(),
+            &catalog,
+            false,
+            Instant::now(),
+        )
+        .unwrap();
+        let doc = p.doc().clone();
+        let prepared = prepare_document(
+            &EngineOptions::new("examples/first-light"),
+            doc.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        let show = prepared.show();
+        let info = show_info_for(show, DocRev(1), Some(&doc));
+        let inst = info
+            .telemetry
+            .instances
+            .iter()
+            .find(|i| i.graph == g1.to_string())
+            .expect("instance of the grouped graph");
+        assert_eq!(inst.origins.len(), inst.nodes.len());
+        let inner = lux_graph::subgraph::runtime_node_id(&[host], nd1).to_string();
+        let i = inst
+            .nodes
+            .iter()
+            .position(|n| *n == inner)
+            .expect("inner node");
+        assert_eq!(inst.origins[i].at, vec![host.to_string()]);
+        assert_eq!(inst.origins[i].node, nd1.to_string());
+        // Without the document (or for a flat graph) there are no origins.
+        assert!(
+            show_info(show, DocRev(1))
+                .telemetry
+                .instances
+                .iter()
+                .all(|i| i.origins.is_empty())
         );
     }
 

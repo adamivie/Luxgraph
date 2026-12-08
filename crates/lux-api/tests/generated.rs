@@ -410,6 +410,136 @@ fn values_fixture() -> (Vec<u8>, Vec<u8>, String) {
     (bin, expected, meta)
 }
 
+/// `telemetry_frames` (LXB1 kind 7, M1c-C1 X5): two messages; the expected decode is JSON
+/// (`fixtures/telemetry/telemetry_frames.json`) for the Studio's TS decoder.
+fn telemetry_fixture() -> (Vec<u8>, String) {
+    use lux_api::stream::frame::{FrameMeta, split};
+    use lux_api::stream::telemetry::{
+        GpuTiming, KERNEL_BIT, NodeFilter, TelemetryHeader, decode, encode, sample_stats,
+    };
+    use lux_core::rt::NodeTiming;
+    let t = |instance, node, cpu_ns, gpu_ns| NodeTiming {
+        instance,
+        node,
+        cpu_ns,
+        gpu_ns,
+    };
+    let mut f1 = sample_stats(120, 7, &[t(0, 2, 41_000, 0), t(0, KERNEL_BIT, 0, 88_000)]);
+    f1.phase_ns = [1_000, 2_000, 0, 130_000, 40_000, 9_000, 3_000, 500];
+    f1.cpu_render_ns = 185_500;
+    f1.gpu_frame_ns = 210_000;
+    f1.wake_lateness_ns = -1_200;
+    f1.events_drained = 3;
+    let mut f2 = sample_stats(121, 7, &[t(1, 0, 12_000, 0)]);
+    f2.flags = lux_core::rt::FrameFlags::LATE;
+    f2.cpu_render_ns = 17_100_000;
+    f2.other_nodes_ns = 2_500;
+    let messages = [
+        (
+            TelemetryHeader {
+                gpu_timing: GpuTiming::Measured,
+                gpu_lag: 2,
+                dropped: 0,
+                frame_budget_ns: 16_666_667,
+            },
+            vec![f1, f2],
+        ),
+        (
+            TelemetryHeader {
+                gpu_timing: GpuTiming::Unsupported,
+                gpu_lag: 0,
+                dropped: 4,
+                frame_budget_ns: 25_000_000,
+            },
+            vec![f2],
+        ),
+    ];
+    let mut bin = Vec::new();
+    let mut json = String::from(
+        "{\n  \"description\": \"telemetry_frames: 2 messages (GPU measured, then unsupported: GPU values 4294967295 = not measured)\",\n  \"messages\": [\n",
+    );
+    let mut payload = Vec::new();
+    let mut out = Vec::new();
+    for (seq, (h, frames)) in messages.iter().enumerate() {
+        encode(h, frames, &NodeFilter::default(), &mut payload);
+        out.clear();
+        split(
+            &FrameMeta {
+                kind: StreamKind::Telemetry,
+                flags: lux_api::stream::FrameFlags(0),
+                stream_id: 5,
+                seq: u32::try_from(seq).unwrap(),
+                epoch_lo: 7,
+                frame_time_ns: 1_000_000 * seq as u64,
+            },
+            &payload,
+            1 << 20,
+            &mut out,
+        )
+        .unwrap();
+        for m in &out {
+            bin.extend_from_slice(m);
+        }
+        let (dh, recs) = decode(&payload).unwrap();
+        let records: Vec<String> = recs
+            .iter()
+            .map(|r| {
+                let nodes: Vec<String> = r
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        format!(
+                            "{{\"instance\": {}, \"node\": {}, \"cpu_ns\": {}, \"gpu_ns\": {}}}",
+                            n.instance, n.node, n.cpu_ns, n.gpu_ns
+                        )
+                    })
+                    .collect();
+                format!(
+                    "        {{\"frame\": {}, \"epoch\": {}, \"wake_lateness_ns\": {}, \"phase_ns\": {:?}, \"arr_ns\": {}, \"cpu_render_ns\": {}, \"gpu_frame_ns\": {}, \"events_drained\": {}, \"events_dropped\": {}, \"flags\": {}, \"other_nodes_ns\": {}, \"nodes\": [{}]}}",
+                    r.frame,
+                    r.epoch,
+                    r.wake_lateness_ns,
+                    r.phase_ns,
+                    r.arr_ns,
+                    r.cpu_render_ns,
+                    r.gpu_frame_ns,
+                    r.events_drained,
+                    r.events_dropped,
+                    r.flags,
+                    r.other_nodes_ns,
+                    nodes.join(", ")
+                )
+            })
+            .collect();
+        let _ = write!(
+            json,
+            "    {{\"gpu_timing\": {}, \"gpu_lag\": {}, \"dropped\": {}, \"frame_budget_ns\": {}, \"records\": [\n{}\n    ]}}{}\n",
+            dh.gpu_timing as u8,
+            dh.gpu_lag,
+            dh.dropped,
+            dh.frame_budget_ns,
+            records.join(",\n"),
+            if seq + 1 < messages.len() { "," } else { "" }
+        );
+    }
+    json.push_str("  ]\n}\n");
+    (bin, json)
+}
+
+#[test]
+fn telemetry_fixture_is_up_to_date() {
+    let dir = repo_root().join("fixtures/telemetry");
+    let (bin, json) = telemetry_fixture();
+    let mut stale = Vec::new();
+    check(&dir.join("telemetry_frames.bin"), &bin, &mut stale);
+    check(
+        &dir.join("telemetry_frames.json"),
+        json.as_bytes(),
+        &mut stale,
+    );
+    finish(&stale);
+}
+
 #[test]
 fn lxb1_fixtures_are_up_to_date() {
     let dir = repo_root().join("fixtures/lxb1");

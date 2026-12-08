@@ -148,7 +148,7 @@ export type {
 } from '@/gen/proto';
 
 /** Protocol version this client speaks (`luxgraph.v1`, minor negotiated in `hello`). */
-export const PROTOCOL: ProtocolVersion = { major: 1, minor: 0 };
+export const PROTOCOL: ProtocolVersion = { major: 1, minor: 1 };
 
 /** `DocRev` (u64 on the wire, below 2⁵³ in practice: 01 §10.2, M1a-interfaces §7). */
 export type DocRev = number;
@@ -167,7 +167,20 @@ export type GestureId = number;
 export type TxnId = number;
 
 /** Features this client asks for (01 §10.2). */
-export const CLIENT_FEATURES: readonly string[] = ['patches.v1', 'binary.v1', 'presence', 'meters.v1', 'clips.v1'];
+export const CLIENT_FEATURES: readonly string[] = [
+  'patches.v1',
+  'binary.v1',
+  'presence',
+  'meters.v1',
+  'clips.v1',
+  // M1c-C1 (node editor): inline subgraph addressing, materialize, project node presets, telemetry.
+  'graph.at.v1',
+  'graph.materialize.v1',
+  'node_presets.v1',
+  'telemetry.frames.v1',
+  // M1c-C1 (A2 deviation 12): the engine ends a stream whose target went away with `stream.closed`.
+  'stream.closed.v1',
+];
 
 /** Every `ClientKind` serde name (`lux-api::wire::ClientKind`). */
 export const CLIENT_KINDS = [

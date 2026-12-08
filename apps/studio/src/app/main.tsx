@@ -14,6 +14,7 @@ import {
   createShellServices,
   type DesktopSession,
   indexedDbPrefsBackend,
+  localStoragePrefsJournal,
   parseString,
   PREF_KEYS,
   Prefs,
@@ -70,11 +71,19 @@ async function start(): Promise<void> {
   const pageEngineUrl = defaultEngineUrl();
 
   const prefs = new Prefs(indexedDbPrefsBackend(), {
+    journal: localStoragePrefsJournal(),
     onError: (err) => {
       console.warn('preferences unavailable; using defaults', err);
     },
   });
   await prefs.load();
+  // Desktop: the default display name is "<computer> Studio" (`device_name`); kept in prefs
+  // so it is there before the shell answers on the next launch.
+  if (desktop !== null)
+    void desktop.deviceName().then((name) => {
+      if (name !== null && prefs.get(PREF_KEYS.computerName, parseString, '') !== name)
+        prefs.set(PREF_KEYS.computerName, name);
+    });
 
   // Pairing mode keeps one encrypted device token per engine host (07 §2.3). The engine that
   // served this page is also asked for a local session (no code on its own machine) and gets
@@ -123,7 +132,7 @@ async function start(): Promise<void> {
     });
 
   addEventListener('pagehide', () => {
-    void prefs.flush();
+    prefs.persistNow();
   });
 
   createRoot(container).render(<App history={createBrowserHistory(import.meta.env.BASE_URL)} services={services} />);

@@ -232,6 +232,12 @@ async fn ninth_track_tap_is_busy() {
         .call("stream.open", track_tap(json!({"track_id": all[8]})))
         .await;
     assert_eq!(e["error"]["code"], BUSY, "{e}");
+    // The refusal names what holds the buffers (A2 deviation 11).
+    let msg = e["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("track preview buffers") && msg.contains("\"Blue\""),
+        "{msg}"
+    );
 
     // Closing the only stream of one track frees a buffer for the ninth.
     // (Blue's stream is its track's only reader.)
@@ -242,6 +248,56 @@ async fn ninth_track_tap_is_busy() {
     assert!(r["error"].is_null(), "{r}");
 
     drop(c);
+    served.stop();
+    drop(cap);
+}
+
+/// A2 deviation 12: removing a tapped track ends its stream with `stream.closed` naming the
+/// track; the id is then free and an undo lets the track be tapped again.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_track_closes_its_stream() {
+    let home = TempDir::new("track-tap-removed");
+    let cap = Capture::start();
+    let proj = golden_project(home.path(), cap.ports, false);
+    let served = Served::start(backend_options(&proj, home.path()));
+
+    let mut tap = Client::connect(served.addr, &served.token).await;
+    let opened = tap
+        .ok("stream.open", track_tap(json!({"track_id": TRACK2})))
+        .await;
+    let stream_id = opened["stream_id"].as_u64().unwrap();
+    tap.pixels_until(blue_only).await;
+
+    let mut editor = Client::connect(served.addr, &served.token).await;
+    let rm = json!({"seq": 1, "commands": [
+        {"kind": "mixer", "args": {"op": "remove_track", "track": TRACK2}}]});
+    editor.ok("cmd.apply", rm).await;
+
+    let note = tap.note("stream.closed").await["params"].clone();
+    assert_eq!(note["stream_id"].as_u64(), Some(stream_id), "{note}");
+    assert_eq!(note["kind"], "pixels", "{note}");
+    assert_eq!(note["reason"], "target_removed", "{note}");
+    assert_eq!(note["message"], "Track \"Blue\" was removed", "{note}");
+    // The id is free: closing it again is NotFound.
+    let e = tap
+        .call("stream.close", json!({"stream_id": stream_id}))
+        .await;
+    assert_eq!(e["error"]["code"], -32004, "{e}");
+    // The editor did not get the notification (only the stream's owner does).
+    assert!(
+        editor
+            .note_within("stream.closed", std::time::Duration::from_millis(300))
+            .await
+            .is_none()
+    );
+
+    // Undo brings the track back; it can be tapped again.
+    editor.ok("undo", json!({})).await;
+    tap.ok("stream.open", track_tap(json!({"track_id": TRACK2})))
+        .await;
+    tap.pixels_until(blue_only).await;
+
+    drop((tap, editor));
     served.stop();
     drop(cap);
 }

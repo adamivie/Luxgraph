@@ -4,11 +4,12 @@
  * generated `Command` type carries graph args as `unknown`; this module is the
  * typed mirror.
  *
- * Graph commands address document graphs only. Edits inside an **inline**
- * subgraph are expressed as one `set_subgraph` on the outermost host carrying
- * the rewritten inline graph ({@link editAt}); docs/dev/M1c-B2-node-editor.md
- * §3.6 records this as an engine gap with the exact command shape that would
- * remove the rewrite.
+ * Graph commands address a document graph, and with the negotiated feature
+ * `graph.at.v1` (M1c-C1 X1) an inline subgraph inside it through `at`, the
+ * host chain ({@link graphCommandAt}). {@link editAt} emits those native ops;
+ * against an older engine it falls back to one `set_subgraph` on the outermost
+ * host carrying the rewritten inline graph (docs/dev/M1c-B2-node-editor.md
+ * §3.6, the B2 engine gap X1).
  *
  * Every gesture is one envelope (one undo entry, 01 §6.5): builders return
  * command lists the caller sends together.
@@ -87,11 +88,28 @@ export type GraphOp =
       readonly params?: Readonly<Record<string, Json>>;
       readonly label?: string;
       readonly index?: number;
+    }
+  | {
+      // M1c-C1 X2 (feature `graph.materialize.v1`): the auto-converter chain of `edge` becomes
+      // real nodes with the compiler's derived ids, so converter state survives.
+      readonly op: 'materialize_converter';
+      readonly graph: EntityId;
+      readonly edge: EntityId;
     };
 
 /** Wraps a graph op in the generic command envelope item (`{kind: "graph", args}`). */
 export function graphCommand(op: GraphOp): Command {
   return { kind: 'graph', args: op };
+}
+
+/**
+ * A graph op addressed inside an inline subgraph (M1c-C1 X1, feature
+ * `graph.at.v1`): `at` is the host chain inside `op.graph`, outermost first, as
+ * a sibling member of `op` on the wire. An empty chain is the plain
+ * {@link graphCommand} (the member is omitted, as the engine does).
+ */
+export function graphCommandAt(op: GraphOp, at: readonly EntityId[]): Command {
+  return at.length === 0 ? graphCommand(op) : { kind: 'graph', args: { ...op, at: [...at] } };
 }
 
 /**
@@ -117,15 +135,31 @@ export type LocalEdit =
   | { readonly kind: 'set_bypass'; readonly node: EntityId; readonly bypass: boolean }
   | { readonly kind: 'set_label'; readonly node: EntityId; readonly label: string | null };
 
+/** How {@link editAt} addresses an inline subgraph target. */
+export interface EditAtOptions {
+  /**
+   * The engine negotiated `graph.at.v1`: inline targets get the same native ops
+   * as a document graph, addressed with `at` (one incremental compile of that
+   * subgraph). False: the B2 `set_subgraph` rewrite (older engines).
+   */
+  readonly nativeAt: boolean;
+}
+
 /**
  * Wire commands for `edits` applied, in order, to the graph `target` points
- * at. `outer` is the document graph (`target.root`) as currently read; for an
- * inline target the edits are applied to a copy of the inner graph JSON and
+ * at. `outer` is the document graph (`target.root`) as currently read. For an
+ * inline target with `nativeAt` the native ops carry `at: target.chain`;
+ * without it the edits are applied to a copy of the inner graph JSON and
  * emitted as one `set_subgraph` on `target.chain[0]` (nested levels rebuilt).
  * Labels use the generic `set` on the node's `label` pointer.
  */
-export function editAt(target: GraphTarget, outer: GraphDoc, edits: readonly LocalEdit[]): readonly Command[] {
-  if (target.chain.length === 0) return edits.flatMap((e) => nativeCommands(target.root, e));
+export function editAt(
+  target: GraphTarget,
+  outer: GraphDoc,
+  edits: readonly LocalEdit[],
+  opts: EditAtOptions = { nativeAt: false },
+): readonly Command[] {
+  if (target.chain.length === 0 || opts.nativeAt) return edits.flatMap((e) => nativeCommands(target, e));
   const params = edits.filter((e): e is Extract<LocalEdit, { kind: 'set_param' }> => e.kind === 'set_param');
   if (params.length === edits.length) {
     return params.map((e): Command => ({
@@ -323,28 +357,30 @@ function withInline(graph: JsonRecord, host: EntityId, inline: JsonRecord): Json
   return { ...graph, nodes: { ...nodes, [host]: { ...node, subgraph: { Inline: inline } } } };
 }
 
-/** The native wire commands of one local edit on a document graph. */
-function nativeCommands(graph: EntityId, e: LocalEdit): readonly Command[] {
+/** The native wire commands of one local edit on the graph `target` points at (`at` = its host chain). */
+function nativeCommands(target: GraphTarget, e: LocalEdit): readonly Command[] {
+  const graph = target.root;
+  const at = (op: GraphOp): Command => graphCommandAt(op, target.chain);
   switch (e.kind) {
     case 'add_node':
-      return [graphCommand({ op: 'add_node', graph, node: e.node })];
+      return [at({ op: 'add_node', graph, node: e.node })];
     case 'remove_nodes':
-      return e.nodes.length === 0 ? [] : [graphCommand({ op: 'remove_nodes', graph, nodes: e.nodes })];
+      return e.nodes.length === 0 ? [] : [at({ op: 'remove_nodes', graph, nodes: e.nodes })];
     case 'connect':
-      return [graphCommand({ op: 'connect', graph, edge: edgeJson(e.edge) })];
+      return [at({ op: 'connect', graph, edge: edgeJson(e.edge) })];
     case 'disconnect':
-      return [graphCommand({ op: 'disconnect', graph, edge: e.edge })];
+      return [at({ op: 'disconnect', graph, edge: e.edge })];
     case 'set_param':
-      return [graphCommand({ op: 'set_param', graph, node: e.node, param: e.param, value: e.value })];
+      return [at({ op: 'set_param', graph, node: e.node, param: e.param, value: e.value })];
     case 'move_nodes':
-      return e.moves.length === 0 ? [] : [graphCommand({ op: 'move_nodes', graph, moves: e.moves })];
+      return e.moves.length === 0 ? [] : [at({ op: 'move_nodes', graph, moves: e.moves })];
     case 'set_bypass':
-      return [graphCommand({ op: 'set_bypass', graph, node: e.node, bypass: e.bypass })];
+      return [at({ op: 'set_bypass', graph, node: e.node, bypass: e.bypass })];
     case 'set_label':
       return [
         {
           kind: 'set',
-          args: { path: `${nodePointer({ root: graph, chain: [] }, e.node)}/label`, value: e.label },
+          args: { path: `${nodePointer(target, e.node)}/label`, value: e.label },
         },
       ];
   }

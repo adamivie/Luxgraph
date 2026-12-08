@@ -190,6 +190,15 @@ export const card = style([
         borderColor: vars.color.state.ghost,
       },
       '&[data-ghost="remove"]': { opacity: 0.4 },
+      // Perf overlay heat (07 §8.8 R9): a tinted edge; the badge's glow chip and number carry the rest.
+      '&[data-perf-heat="cool"]': { borderColor: vars.color.state.ok },
+      '&[data-perf-heat="warm"]': { borderColor: vars.color.state.warn },
+      '&[data-perf-heat="hot"]': { borderColor: vars.color.state.error },
+      // Nodes fused into one kernel share a bracket outline.
+      '&[data-perf-kernel]': {
+        outline: `1px dashed ${vars.color.state.info}`,
+        outlineOffset: '4px',
+      },
       '&[data-dragging="true"]': { zIndex: 2, boxShadow: `${vars.shadow.edgeRaised}, ${vars.shadow.floating}` },
       ...noMotion,
     },

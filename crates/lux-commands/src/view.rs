@@ -28,7 +28,9 @@ use lux_core::id::{
 use lux_model::Document;
 use lux_model::doc::asset::AssetRef;
 use lux_model::doc::canvas::Canvas;
-use lux_model::doc::graph::{Edge, Graph, GraphInterface, GraphKind, GraphSettings, NodeInstance};
+use lux_model::doc::graph::{
+    Edge, Graph, GraphInterface, GraphKind, GraphSettings, NodeInstance, SubgraphRef,
+};
 use lux_model::doc::mixer::{Bus, Master, SessionSettings, Track};
 use lux_model::doc::output::{ColorProfile, PowerModel};
 use lux_model::doc::stage::{Controller, EmitterId, NamedSelection, Prop, StageSettings};
@@ -383,6 +385,93 @@ fn graph<'d>(doc: &'d Document, g: GraphId, path: &DocPath) -> Result<&'d Graph,
 /// Mutable access to a graph (copy-on-write through `Arc::make_mut`).
 pub(crate) fn graph_mut(doc: &mut Document, g: GraphId) -> Option<&mut Graph> {
     doc.graphs.get_mut(&g).map(Arc::make_mut)
+}
+
+/// Why an inline host chain (M1c-C1 X1, `GraphEdit::at`) does not resolve.
+fn host_error(graph: &Graph, host: NodeId, base: &DocPath) -> ValidationReason {
+    match graph.nodes.get(&host) {
+        None => ValidationReason::DanglingId { id: host.cast() },
+        Some(n) => ValidationReason::TypeMismatch {
+            path: base.clone().key("nodes").key(host.to_string()),
+            message: format!(
+                "{} is not an inline subgraph",
+                n.label
+                    .as_deref()
+                    .map_or_else(|| format!("the {} node", n.ty.0), |l| format!("node {l:?}"))
+            ),
+        },
+    }
+}
+
+/// The inline graph reached from document graph `g` through the host chain `at`
+/// (outermost first; `[]` is `g` itself).
+///
+/// # Errors
+/// `DanglingId` for an unknown graph or host, `TypeMismatch` for a host that is not a subgraph
+/// node with inline content.
+pub(crate) fn graph_at<'d>(
+    doc: &'d Document,
+    g: GraphId,
+    at: &[NodeId],
+) -> Result<&'d Graph, ValidationReason> {
+    let mut graph = doc
+        .graphs
+        .get(&g)
+        .map(AsRef::as_ref)
+        .ok_or(ValidationReason::DanglingId { id: g.cast() })?;
+    let mut base = graph_path_at(g, &[]);
+    for host in at {
+        let inner = graph
+            .nodes
+            .get(host)
+            .and_then(|n| n.subgraph.as_ref())
+            .and_then(SubgraphRef::inline)
+            .ok_or_else(|| host_error(graph, *host, &base))?;
+        base = base
+            .key("nodes")
+            .key(host.to_string())
+            .key("subgraph")
+            .key("Inline");
+        graph = inner;
+    }
+    Ok(graph)
+}
+
+/// Mutable access to the inline graph at `at` inside `g` (copy-on-write through the outer
+/// graph's `Arc`; the inline graphs are owned boxes).
+///
+/// # Errors
+/// As [`graph_at`].
+pub(crate) fn graph_at_mut<'d>(
+    doc: &'d mut Document,
+    g: GraphId,
+    at: &[NodeId],
+) -> Result<&'d mut Graph, ValidationReason> {
+    // Validate first (with error paths), then walk mutably.
+    graph_at(doc, g, at)?;
+    let mut graph = graph_mut(doc, g).ok_or(ValidationReason::DanglingId { id: g.cast() })?;
+    for host in at {
+        graph = match graph.nodes.get_mut(host).and_then(|n| n.subgraph.as_mut()) {
+            Some(SubgraphRef::Inline(inner)) => inner.as_mut(),
+            _ => return Err(ValidationReason::DanglingId { id: host.cast() }),
+        };
+    }
+    Ok(graph)
+}
+
+/// Document path of the graph at `at` inside `g`:
+/// `/graphs/{g}/nodes/{h1}/subgraph/Inline/nodes/{h2}/subgraph/Inline/…`.
+#[must_use]
+pub(crate) fn graph_path_at(g: GraphId, at: &[NodeId]) -> DocPath {
+    let mut p = DocPath::root().key("graphs").key(g.to_string());
+    for h in at {
+        p = p
+            .key("nodes")
+            .key(h.to_string())
+            .key("subgraph")
+            .key("Inline");
+    }
+    p
 }
 
 /// Serialize the anchor's whole value.

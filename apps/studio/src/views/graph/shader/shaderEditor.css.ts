@@ -253,11 +253,9 @@ export const problemAt = style({ ...mono, fontSize: vars.type.mono.size.sm, colo
 /** The message gets its own line under severity, code and position (readable in the narrow inspector). */
 export const problemMessage = style({ gridColumn: '2 / -1', overflowWrap: 'anywhere', lineHeight: 1.4 });
 
-export const problemsEmpty = style({
-  margin: 0,
-  padding: '6px 8px',
+export const problemsClean = style({
+  color: vars.color.state.ok,
   fontSize: vars.type.ui.size.sm,
-  color: vars.color.text.muted,
 });
 
 // ------------------------------------------------------------------ syntax (HighlightStyle classes)

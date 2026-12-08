@@ -32,6 +32,8 @@ use lux_graph::quickfix::{QuickFix, diagnose_on};
 use lux_model::Document;
 use serde_json::{Value, json};
 
+use crate::origins::Origins;
+
 /// The built-in registry used for document-side diagnostics.
 fn builtin() -> &'static NodeRegistry {
     static REG: OnceLock<NodeRegistry> = OnceLock::new();
@@ -54,6 +56,28 @@ fn fnv(s: &str) -> u128 {
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     u128::from(h)
+}
+
+/// The command batch of one fix on the inline graph `inner` reached through the host chain
+/// `at` of document graph `graph` (M1c-C1 X1): the commands of [`fix_commands`] on `inner`,
+/// addressed with `graph` and `at`, so a fix inside a subgraph is a plain `cmd.apply` batch.
+#[must_use]
+pub fn fix_commands_at(
+    graph: GraphId,
+    at: &[NodeId],
+    inner: &Graph,
+    fix: &QuickFix,
+    registry: &NodeRegistry,
+) -> Option<Vec<Value>> {
+    let mut commands = fix_commands(inner, fix, registry)?;
+    if !at.is_empty() {
+        for c in &mut commands {
+            let args = c.get_mut("args")?.as_object_mut()?;
+            args.insert("graph".into(), json!(graph));
+            args.insert("at".into(), json!(at));
+        }
+    }
+    Some(commands)
 }
 
 /// The command batch of one fix on `graph`, if it can be expressed.
@@ -152,22 +176,45 @@ pub fn graph_diagnostics(
             .map(|g| g.as_ref().clone())
     };
     let registry = builtin();
+    // Inner nodes of subgraphs: nested targets, fixes addressed with `at` (M1c-C1 X1).
+    let origins = Origins::of(doc, graph);
+    // A diagnostic of a node inside a subgraph gets the fixes of that node in its own inline
+    // graph, addressed with `at`.
+    let fixes_of = |d: &lux_core::Diagnostic, root: &[QuickFix]| -> Vec<GraphQuickFix> {
+        let quick = |f: &QuickFix, commands| GraphQuickFix {
+            label: f.label(),
+            commands,
+        };
+        let Some(o) = d.target.as_deref().and_then(|t| origins.origin_of_path(t)) else {
+            return root
+                .iter()
+                .filter_map(|f| fix_commands(graph, f, registry).map(|c| quick(f, c)))
+                .collect();
+        };
+        let Some(inner) = doc
+            .graphs
+            .get(&o.graph)
+            .and_then(|home| crate::origins::inline_graph(home, &o.at))
+        else {
+            return Vec::new();
+        };
+        let local = origins.localize(d, o, inner.id);
+        lux_graph::quickfix::quick_fixes(&local, inner, registry)
+            .iter()
+            .filter_map(|f| {
+                fix_commands_at(o.graph, &o.at, inner, f, registry).map(|c| quick(f, c))
+            })
+            .collect()
+    };
     let diagnostics = diagnose_on(graph, registry, &resolve, backend)
         .into_iter()
-        .map(|fd| {
+        .map(|mut fd| {
+            let fixes = fixes_of(&fd.diagnostic, &fd.fixes);
+            origins.nest(std::slice::from_mut(&mut fd.diagnostic));
+            crate::names::humanize_all(doc, std::slice::from_mut(&mut fd.diagnostic));
             let diagnostic = serde_json::to_value(&fd.diagnostic)
                 .and_then(serde_json::from_value)
                 .map_err(LuxError::internal)?;
-            let fixes = fd
-                .fixes
-                .iter()
-                .filter_map(|f| {
-                    fix_commands(graph, f, registry).map(|commands| GraphQuickFix {
-                        label: f.label(),
-                        commands,
-                    })
-                })
-                .collect();
             Ok(GraphDiagnosticInfo { diagnostic, fixes })
         })
         .chain(extra.iter().map(|d| {
@@ -458,6 +505,101 @@ mod tests {
         );
     }
 
+    fn apply(p: &mut CommandProcessor, seq: u64, commands: Vec<Command>) {
+        let catalog = RegistryCatalog(std::sync::Arc::new(NodeRegistry::builtin()));
+        p.apply(
+            CommandEnvelope {
+                client: ClientId(1),
+                seq,
+                commands,
+                label: None,
+                undo: UndoPolicy::Record,
+                group: None,
+                base_rev: None,
+                dry_run: false,
+                force: false,
+            },
+            &Origin::system(),
+            &catalog,
+            false,
+            Instant::now(),
+        )
+        .unwrap();
+    }
+
+    /// M1c-C1 X1: a diagnostic of a node inside an inline subgraph targets its nested path,
+    /// and its quick-fix is a batch addressed with `at` that clears it.
+    #[test]
+    fn quick_fixes_inside_subgraphs_are_addressed_with_at() {
+        let gid: GraphId = G1.parse().unwrap();
+        let nid: NodeId = ND1.parse().unwrap();
+        let host = NodeId::from_u128(0x4057);
+        let mut p = CommandProcessor::new(
+            doc(),
+            ProcessorConfig::default(),
+            IdGen::deterministic(1, 1_700_000_000_000),
+        );
+        let group: Command = serde_json::from_value(json!({"kind": "graph", "args": {
+            "op": "group_into_subgraph", "graph": gid, "nodes": [nid], "host": host,
+            "name": "Rainbow FX"
+        }}))
+        .unwrap();
+        apply(&mut p, 1, vec![group]);
+        let mut d = p.doc().clone();
+        let g = std::sync::Arc::make_mut(d.graphs.get_mut(&gid).unwrap());
+        let Some(lux_graph::model::SubgraphRef::Inline(inner)) =
+            g.nodes.get_mut(&host).unwrap().subgraph.as_mut()
+        else {
+            panic!("inline host")
+        };
+        inner.nodes.get_mut(&nid).unwrap().ty = NodeTypeRef("lux.gen.rainbo@1".into());
+
+        let params = GraphDiagnosticsParams { graph: G1.into() };
+        let r: GraphDiagnosticsResult =
+            serde_json::from_value(graph_diagnostics(&d, &params, BackendKind::Cpu, &[]).unwrap())
+                .unwrap();
+        let e = r
+            .diagnostics
+            .iter()
+            .find(|x| x.diagnostic.code == "E0101")
+            .expect("E0101");
+        assert_eq!(
+            e.diagnostic.target.as_deref(),
+            Some(format!("/graphs/{gid}/nodes/{host}/subgraph/Inline/nodes/{nid}").as_str())
+        );
+        let fix = e.fixes.first().expect("fix");
+        assert!(
+            fix.commands
+                .iter()
+                .all(|c| c["args"]["at"] == json!([host]) && c["args"]["graph"] == json!(gid)),
+            "{:?}",
+            fix.commands
+        );
+        let commands: Vec<Command> = fix
+            .commands
+            .iter()
+            .map(|c| serde_json::from_value(c.clone()).unwrap())
+            .collect();
+        let mut p2 = CommandProcessor::new(
+            d,
+            ProcessorConfig::default(),
+            IdGen::deterministic(2, 1_700_000_000_000),
+        );
+        apply(&mut p2, 1, commands);
+        let after: GraphDiagnosticsResult = serde_json::from_value(
+            graph_diagnostics(p2.doc(), &params, BackendKind::Cpu, &[]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            after
+                .diagnostics
+                .iter()
+                .all(|x| x.diagnostic.code != "E0101"),
+            "{:?}",
+            after.diagnostics
+        );
+    }
+
     const PIXEL: &str = "//! lux.param gain : f32 = 0.5 range(0, 2)
 struct Params { gain: f32 }
 @group(0) @binding(0) var<uniform> params: Params;
@@ -650,8 +792,10 @@ fn field(ctx: LuxCtx) -> vec4<f32> {
 
     #[test]
     fn shader_status_on_cpu_and_for_suspects() {
-        // A source no other test uses: the suspect set is process-global.
-        let src = PIXEL.replace("0.5 range", "0.3125 range");
+        // The suspect set is process-global and keyed by the semantic hash, which ignores
+        // `//!` directive lines: the WGSL body must differ from every other test's source,
+        // or a test running in parallel sees its own shader as suspect.
+        let src = PIXEL.replace("params.gain, 0.0, 0.0", "params.gain, 0.3125, 0.0");
         let node = shader_node(920, &src);
         let cpu = status_of(vec![node.clone()], BackendKind::Cpu, &[]);
         assert_eq!(cpu.backend, lux_api::proto::RenderBackendKind::Cpu);

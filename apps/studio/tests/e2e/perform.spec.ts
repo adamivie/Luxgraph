@@ -95,6 +95,10 @@ async function downloadSnapshot(
   await page.keyboard.press('Control+k');
   await page.getByRole('combobox').fill('Download document snapshot');
   await expect(page.getByRole('option').first()).toContainText('Download document snapshot');
+  // Wait until it is available, as a user would: it can be briefly off while the engine catches up.
+  await expect(
+    page.getByRole('dialog', { name: 'Search palette' }).getByRole('option', { selected: true }),
+  ).not.toHaveAttribute('aria-disabled', 'true');
   const download = page.waitForEvent('download');
   await page.keyboard.press('Enter');
   const file = await download;
@@ -130,6 +134,10 @@ test('exit 3: a fader drag is one undo entry and undo restores the value', async
   await page.keyboard.press('Control+k');
   await page.getByRole('combobox').fill('undo');
   await expect(page.getByRole('option').first()).toContainText('Undo');
+  // Wait until it is available, as a user would: it can be briefly off while the engine catches up.
+  await expect(
+    page.getByRole('dialog', { name: 'Search palette' }).getByRole('option', { selected: true }),
+  ).not.toHaveAttribute('aria-disabled', 'true');
   await page.keyboard.press('Enter');
   await expect.poll(() => engine.m1a.engine.getAt('/mixer/tracks/t2/mixer/opacity')).toBe(1);
   await expect(page.getByRole('slider', { name: 'Beams opacity' })).toHaveAttribute('aria-valuenow', '1');
@@ -333,6 +341,51 @@ test('clips launch on press, open a live thumbnail and stop from the grid', asyn
     await page.keyboard.press('Shift+Escape');
     await expect(grid.locator('button[data-state="playing"]')).toHaveCount(0);
     expect(engine.m1a.engine.allReceived('clip.stop').at(-1)?.params).toEqual({});
+    expect(errors).toEqual([]);
+  } finally {
+    await engine.close();
+  }
+});
+
+test('the clip thumbnail of a scoped track is framed on its lit pixels (C1)', async ({ page }) => {
+  // Track t1 lights only "Window", 12 pixels at the stage's corner: the tile frames them.
+  const engine = await startMockEngineServer({ clipSlots: true, scopedTrack: true });
+  try {
+    const errors = trackErrors(page);
+    await connect(page, engine);
+    await page.getByRole('radio', { name: 'Clips' }).click();
+    const grid = page.getByRole('table', { name: 'Clip grid' });
+    await grid.getByRole('button', { name: /Drop/ }).click();
+    const thumb = page.getByTestId('clip-thumb-t1');
+    await expect(thumb).toBeAttached();
+    // The lit pixels' bounds across the tile, as fractions of its width: [left, right].
+    const litBounds = (): Promise<readonly [number, number]> =>
+      thumb.evaluate((el): [number, number] => {
+        if (!(el instanceof HTMLCanvasElement)) return [0, 0];
+        const ctx = el.getContext('2d');
+        if (ctx === null) return [0, 0];
+        const { data } = ctx.getImageData(0, 0, el.width, el.height);
+        let lo = el.width;
+        let hi = -1;
+        for (let i = 0; i < data.length; i += 4) {
+          if ((data[i] ?? 0) + (data[i + 1] ?? 0) + (data[i + 2] ?? 0) <= 60) continue;
+          const x = (i / 4) % el.width;
+          lo = Math.min(lo, x);
+          hi = Math.max(hi, x);
+        }
+        return hi < lo ? [0, 0] : [lo / el.width, (hi + 1) / el.width];
+      });
+    // Unframed, the 0.3 m line sits at the tile's right edge (centre ≈ 0.94, span ≈ 0.11);
+    // framed, it is centred and spans about a fifth of the tile.
+    await expect
+      .poll(
+        async () => {
+          const [lo, hi] = await litBounds();
+          return hi - lo > 0.16 && Math.abs((lo + hi) / 2 - 0.5) < 0.1;
+        },
+        { message: 'the scoped track is framed in its tile', timeout: 10_000 },
+      )
+      .toBe(true);
     expect(errors).toEqual([]);
   } finally {
     await engine.close();

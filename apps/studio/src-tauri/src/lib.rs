@@ -9,6 +9,7 @@
 //! * [`menu`]: native menus; items emit `menu://command` with a Studio command id.
 //! * [`quit`]: quit-with-show-running (the webview decides, the shell enforces a timeout).
 //! * [`events`]: event names and payloads shared with `src/platform/events.ts`.
+//! * [`theme`]: dark native chrome (window theme, GTK menu bar).
 
 pub mod commands;
 pub mod events;
@@ -16,6 +17,7 @@ pub mod menu;
 pub mod quit;
 #[cfg(feature = "smoke")]
 pub mod smoke;
+pub mod theme;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -162,6 +164,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .cloned()
         .ok_or("tauri.conf.json has no main window")?;
     let window = WebviewWindowBuilder::from_config(&handle, &config)?.build()?;
+    // Dark native chrome (title bar, menus) whatever the system default (`theme`).
+    if let Err(e) = window.set_theme(Some(tauri::Theme::Dark)) {
+        tracing::warn!(error = %e, "cannot set the dark window theme");
+    }
     window.show()?;
     Ok(())
 }
@@ -170,6 +176,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 /// dialog, the sidecar manager in managed state, native menus, the IPC handler, and the
 /// close/exit hooks that route quitting through [`quit`].
 pub fn run() -> ExitCode {
+    // Before anything else (it changes the environment; no thread exists yet).
+    theme::prefer_dark_gtk();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("LUX_STUDIO_LOG")

@@ -28,6 +28,10 @@ pub enum Phase {
     Other = 7,
 }
 
+/// `gpu_ns` / `gpu_frame_ns` value meaning "not measured" (a measured 0 and "unknown" differ;
+/// the `telemetry_frames` payload's `GPU_NONE`).
+pub const GPU_NONE: u32 = u32::MAX;
+
 /// Timing of one node instance.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeTiming {
@@ -37,8 +41,21 @@ pub struct NodeTiming {
     pub node: u32,
     /// CPU time.
     pub cpu_ns: u32,
-    /// GPU time (0 on CPU backend).
+    /// GPU time ([`GPU_NONE`] when not measured; 0 on the CPU backend in older producers).
     pub gpu_ns: u32,
+}
+
+impl NodeTiming {
+    /// CPU plus measured GPU time: the rank of the entry among a frame's node timings.
+    #[must_use]
+    pub const fn cost(&self) -> u64 {
+        let gpu = if self.gpu_ns == GPU_NONE {
+            0
+        } else {
+            self.gpu_ns as u64
+        };
+        self.cpu_ns as u64 + gpu
+    }
 }
 
 /// Statistics of one rendered frame.
@@ -114,19 +131,62 @@ impl FrameStats {
             self.node_count += 1;
             return;
         }
-        let (min_i, min_ns) = self
+        let (min_i, min_cost) = self
             .nodes
             .iter()
             .enumerate()
-            .map(|(i, x)| (i, x.cpu_ns))
-            .min_by_key(|&(_, ns)| ns)
+            .map(|(i, x)| (i, x.cost()))
+            .min_by_key(|&(_, c)| c)
             .unwrap_or((0, 0));
-        if t.cpu_ns > min_ns {
-            self.other_nodes_ns = self.other_nodes_ns.saturating_add(min_ns);
+        if t.cost() > min_cost {
+            let evicted = self.nodes[min_i].cpu_ns;
+            self.other_nodes_ns = self.other_nodes_ns.saturating_add(evicted);
             self.nodes[min_i] = t;
         } else {
             self.other_nodes_ns = self.other_nodes_ns.saturating_add(t.cpu_ns);
         }
+    }
+
+    /// Adds a CPU time to the entry of `(instance, node)`, or records a new entry (GPU time
+    /// not measured) when the frame has none. O(64), no allocation.
+    pub fn add_cpu(&mut self, instance: u32, node: u32, cpu_ns: u32) {
+        let n = usize::from(self.node_count);
+        if let Some(e) = self.nodes[..n]
+            .iter_mut()
+            .find(|e| e.instance == instance && e.node == node)
+        {
+            e.cpu_ns = e.cpu_ns.saturating_add(cpu_ns);
+            return;
+        }
+        self.record_node(NodeTiming {
+            instance,
+            node,
+            cpu_ns,
+            gpu_ns: GPU_NONE,
+        });
+    }
+
+    /// Adds a measured GPU time to the entry of `(instance, node)`, or records a GPU-only
+    /// entry (CPU time 0) when the frame has none. O(64), no allocation.
+    pub fn add_gpu(&mut self, instance: u32, node: u32, gpu_ns: u32) {
+        let n = usize::from(self.node_count);
+        if let Some(e) = self.nodes[..n]
+            .iter_mut()
+            .find(|e| e.instance == instance && e.node == node)
+        {
+            e.gpu_ns = if e.gpu_ns == GPU_NONE {
+                gpu_ns
+            } else {
+                e.gpu_ns.saturating_add(gpu_ns).min(GPU_NONE - 1)
+            };
+            return;
+        }
+        self.record_node(NodeTiming {
+            instance,
+            node,
+            cpu_ns: 0,
+            gpu_ns,
+        });
     }
 
     /// Valid node timings.
@@ -157,5 +217,41 @@ mod tests {
         assert_eq!(s.other_nodes_ns, (0..36).sum::<u32>());
         s.add_phase(Phase::Mixer, 5);
         assert_eq!(s.phase_ns[4], 5);
+    }
+
+    #[test]
+    fn gpu_times_merge_into_their_entry_and_rank() {
+        let mut s = FrameStats::new(FrameIndex(1), Epoch(1));
+        s.record_node(NodeTiming {
+            instance: 2,
+            node: 7,
+            cpu_ns: 10,
+            gpu_ns: GPU_NONE,
+        });
+        s.add_gpu(2, 7, 500);
+        s.add_gpu(2, 7, 100);
+        s.add_gpu(3, 1, 40);
+        s.add_cpu(3, 1, 5);
+        assert_eq!(s.nodes().len(), 2);
+        assert_eq!(s.nodes()[0].gpu_ns, 600);
+        assert_eq!(
+            s.nodes()[1],
+            NodeTiming {
+                instance: 3,
+                node: 1,
+                cpu_ns: 5,
+                gpu_ns: 40
+            }
+        );
+        // A full frame keeps the GPU-heavy entry over cheap CPU-only ones.
+        for i in 0..70u32 {
+            s.record_node(NodeTiming {
+                instance: 0,
+                node: i,
+                cpu_ns: 20,
+                gpu_ns: GPU_NONE,
+            });
+        }
+        assert!(s.nodes().iter().any(|n| n.instance == 2 && n.gpu_ns == 600));
     }
 }

@@ -7,7 +7,7 @@ import { FIRST_LIGHT_PIXELS, GPU_WANTED } from './fixtures/engine';
 import { LuxRecv } from './fixtures/luxRecv';
 import { decodePng } from './fixtures/png';
 import { type EngineProbe, type PixelFrame } from './fixtures/probe';
-import { expect, openStudio, palette, projectButton, test, trackErrors } from './fixtures/test';
+import { dragWire, expect, openStudio, palette, projectButton, test, trackErrors } from './fixtures/test';
 
 /**
  * A user shader on the real engine, end to end (M1c-B3 integration; docs/dev/M1c-B3.md §9):
@@ -121,21 +121,6 @@ async function docValue(probe: EngineProbe, path: string): Promise<unknown> {
 async function shaderIds(probe: EngineProbe): Promise<string[]> {
   const nodes = rec(await probe.docGet(`/graphs/${G}/nodes`));
   return Object.keys(nodes).filter((id) => String(rec(nodes[id])['ty']).startsWith('user.shader:'));
-}
-
-/** Drags a wire between two ports in small steps (the canvas classifies the drop live). */
-async function dragWire(page: Page, from: Locator, to: Locator): Promise<void> {
-  const a = await from.boundingBox();
-  const b = await to.boundingBox();
-  if (a === null || b === null) throw new Error('ports have no layout boxes');
-  const ax = a.x + a.width / 2;
-  const ay = a.y + a.height / 2;
-  const bx = b.x + b.width / 2;
-  const by = b.y + b.height / 2;
-  await page.mouse.move(ax, ay);
-  await page.mouse.down();
-  for (let i = 1; i <= 12; i += 1) await page.mouse.move(ax + ((bx - ax) * i) / 12, ay + ((by - ay) * i) / 12);
-  await page.mouse.up();
 }
 
 /** Replaces the whole editor text the way a user does (select all, type). */

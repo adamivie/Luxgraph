@@ -69,6 +69,7 @@ pub(crate) fn id_occurrences(doc: &Document, id: AnyId) -> usize {
             .sum::<usize>()
         + count(&mut doc.mixer.master.inserts.iter().map(|i| i.id.to_u128()))
         + count(&mut doc.assets.keys().map(|k| k.to_u128()))
+        + count(&mut doc.project.node_presets.keys().map(|k| k.to_u128()))
 }
 
 /// `true` if `id` names any entity of the document.

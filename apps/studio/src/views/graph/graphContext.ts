@@ -25,6 +25,7 @@ import {
 import { type ShellServices, useServices } from '@/shell';
 
 import {
+  diagnosticsAt,
   EMPTY_DIAGNOSTICS,
   graphApiFor,
   type GraphQueryStore,
@@ -98,6 +99,14 @@ export type NodeDiagnostics = GraphApiDiagnostics;
 /** `graph.diagnostics` of the root graph, refetched (debounced 250 ms) after each graph patch and each `diag` message. */
 export function useGraphDiagnostics(graph: EntityId | null): NodeDiagnostics {
   return useGraphQuery('diagnostics', graph, null);
+}
+
+/** The diagnostics of the graph `target` points at (inline subgraphs: those under its pointer, M1c-C1 X1). */
+export function useTargetDiagnostics(target: GraphTarget | null): NodeDiagnostics {
+  const all = useGraphDiagnostics(target?.root ?? null);
+  const key = target === null ? null : targetKey(target);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- `key` captures `target` by value.
+  return useMemo(() => (target === null ? all : diagnosticsAt(all, target)), [all, key]);
 }
 
 interface QueryValues {

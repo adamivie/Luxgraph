@@ -31,6 +31,7 @@ import {
   type UniverseSpanInfo,
 } from '../../src/gen/proto';
 import { type Json } from '../../src/model/json';
+import { newUlid } from '../../src/model/ulid';
 import { orderFromAnswers, portChannels, stringNodeCount, universeLayout } from '../../src/model/patch/view';
 import { type Controller, type PortRun, type StartAddress } from '../../src/model/stage/doc';
 import { modelNodeCount } from '../../src/model/stage/models';
@@ -104,9 +105,55 @@ function runRef(v: unknown): RunRefJson {
   return { controller: v['controller'], port: v['port'], index: v['index'] };
 }
 
+function controllersOf(doc: unknown): Rec {
+  const c = stageOf(doc)['controllers'];
+  return isRec(c) ? c : {};
+}
+
+const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+const PROTOCOL_TYPES = new Set(['ArtNet', 'Sacn', 'Ddp']);
+
+/**
+ * `add_controller` like `lux-commands` (M1c-C1 §3.10): a client ULID or a generated one,
+ * a UDP transport with an IP address (the engine's `IpAddr`), a known protocol type, ports
+ * with distinct numbers; appended to `controller_order` at `index` when given.
+ */
+function addController(doc: unknown, cmd: Rec): StageSet[] {
+  const c = isRec(cmd['controller']) ? cmd['controller'] : {};
+  const raw = c['id'];
+  const id = raw === undefined ? newUlid() : typeof raw === 'string' ? raw : JSON.stringify(raw);
+  if (!ULID.test(id))
+    throw new Error(`type mismatch at /stage/controllers/id: invalid ULID ${JSON.stringify(c['id'])}`);
+  if (id in controllersOf(doc)) throw new Error(`controller ${id} already exists`);
+  if (typeof c['name'] !== 'string' || c['name'].trim() === '') throw new Error('a controller needs a name');
+  const transport = c['transport'];
+  if (transport !== 'Virtual') {
+    const udp = isRec(transport) && isRec(transport['Udp']) ? transport['Udp'] : null;
+    if (udp === null || typeof udp['ip'] !== 'string' || !IPV4.test(udp['ip']))
+      throw new Error(`type mismatch at /stage/controllers/${id}/transport: invalid IP address`);
+  }
+  const protocol = isRec(c['output']) && isRec(c['output']['protocol']) ? c['output']['protocol']['type'] : undefined;
+  if (typeof protocol !== 'string' || !PROTOCOL_TYPES.has(protocol))
+    throw new Error(`type mismatch at /stage/controllers/${id}/output/protocol: unknown protocol`);
+  const entity: Rec = { ports: [], enabled: true, tags: [], ...c, id };
+  const sets: StageSet[] = [{ path: `/stage/controllers/${esc(id)}`, value: entity as Json }];
+  const index = cmd['index'];
+  if (typeof index === 'number') {
+    const order = stageOf(doc)['controller_order'];
+    const list = Array.isArray(order) ? [...(order as Json[])] : [];
+    if (!Number.isInteger(index) || index < 0 || index > list.length)
+      throw new Error(`index ${String(index)} is out of range (0..=${String(list.length)})`);
+    list.splice(index, 0, id);
+    sets.push({ path: '/stage/controller_order', value: list });
+  }
+  return sets;
+}
+
 /**
  * Expands the patch `StageCommand`s (`patch_run`, `unpatch_run`, `move_run`,
- * `set_start_address`, `set_ports`); `null` for other ops. Throws a message for
+ * `set_start_address`, `set_ports`, `add_controller`, `remove_controller`); `null` for
+ * other ops. Throws a message for
  * invalid ones (the engine's `ValidationFailed`).
  */
 export function expandPatchCommand(doc: unknown, cmd: unknown): StageSet[] | null {
@@ -170,8 +217,32 @@ export function expandPatchCommand(doc: unknown, cmd: unknown): StageSet[] | nul
       runs[r.index] = { String: { ...run['String'], start } };
       return [{ path: runsPath(r.controller, pos), value: runs as Json }];
     }
-    case 'set_ports':
-      return [{ path: `/stage/controllers/${esc(String(cmd['controller']))}/ports`, value: cmd['ports'] as Json }];
+    case 'set_ports': {
+      const c = String(cmd['controller']);
+      if (!isRec(controllersOf(doc)[c])) throw new Error(`no controller ${c}`);
+      const ports = Array.isArray(cmd['ports']) ? cmd['ports'] : [];
+      const seen = new Set<unknown>();
+      ports.forEach((port, i) => {
+        const index = isRec(port) ? port['index'] : undefined;
+        if (seen.has(index))
+          throw new Error(
+            `type mismatch at /stage/controllers/${c}/ports/${String(i)}/index: port number ${String(index)} is used twice`,
+          );
+        seen.add(index);
+      });
+      return [{ path: `/stage/controllers/${esc(c)}/ports`, value: ports as Json }];
+    }
+    case 'add_controller':
+      return addController(doc, cmd);
+    case 'remove_controller': {
+      const c = String(cmd['controller']);
+      if (!isRec(controllersOf(doc)[c])) throw new Error(`no controller ${c}`);
+      const order = stageOf(doc)['controller_order'];
+      return [
+        { path: `/stage/controllers/${esc(c)}`, value: undefined },
+        { path: '/stage/controller_order', value: (Array.isArray(order) ? order : []).filter((x) => x !== c) as Json },
+      ];
+    }
     default:
       return null;
   }

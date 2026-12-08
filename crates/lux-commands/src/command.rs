@@ -41,8 +41,8 @@ pub enum Command {
     Project(ProjectCommand),
     /// Stage edits (03).
     Stage(StageCommand),
-    /// Graph edits (02).
-    Graph(GraphCommand),
+    /// Graph edits (02), optionally addressed inside an inline subgraph ([`GraphEdit::at`]).
+    Graph(GraphEdit),
     /// Mixer topology edits (05).
     Mixer(MixerCommand),
     /// Asset registry edits (06 §16.7).
@@ -57,6 +57,13 @@ pub enum Command {
 }
 
 impl Command {
+    /// A graph command on the document graph itself (`at` empty). Every handler builds its
+    /// graph inverses with this; the graph handler re-addresses them to the command's `at`.
+    #[must_use]
+    pub fn graph(cmd: GraphCommand) -> Self {
+        Self::Graph(GraphEdit::root(cmd))
+    }
+
     /// Short human label used to derive a default undo label ("Set opacity", "Add node").
     #[must_use]
     pub fn label(&self) -> String {
@@ -112,6 +119,8 @@ impl Command {
                 }
                 ProjectCommand::Rename { .. } => ("Rename", "project"),
                 ProjectCommand::SetMeta { .. } => ("Edit", "project info"),
+                ProjectCommand::SaveNodePreset { .. } => ("Save", "node preset"),
+                ProjectCommand::DeleteNodePreset { .. } => ("Delete", "node preset"),
             },
             Self::Stage(c) => match c {
                 StageCommand::AddProp { .. } => ("Add", "prop"),
@@ -153,7 +162,7 @@ impl Command {
                 StageCommand::SetStartAddress { .. } => ("Set", "start address"),
                 StageCommand::MoveRun { .. } => ("Move", "run"),
             },
-            Self::Graph(c) => match c {
+            Self::Graph(c) => match &c.cmd {
                 GraphCommand::AddGraph { .. } => ("Add", "graph"),
                 GraphCommand::RemoveGraph { .. } => ("Remove", "graph"),
                 GraphCommand::ReplaceGraph { .. } => ("Replace", "graph"),
@@ -176,6 +185,7 @@ impl Command {
                 GraphCommand::ApplyNodePreset { .. } => ("Apply", "node preset"),
                 GraphCommand::SetShaderSource { .. } => ("Edit", "shader"),
                 GraphCommand::AddShaderNode { .. } => ("Add", "shader node"),
+                GraphCommand::MaterializeConverter { .. } => ("Materialize", "converter"),
             },
             Self::Mixer(c) => match c {
                 MixerCommand::AddTrack { .. } => ("Add", "track"),
@@ -291,6 +301,23 @@ pub enum ProjectCommand {
         /// New description.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
+    },
+    /// Store (or replace, by id) a project node preset (`NodePreset` JSON, 02 §16.1; `id`
+    /// optional → server-generated) at `/project/node_presets/{id}` (M1c-C1 X4). The node type
+    /// must exist and every value is validated against the type's params. Inverse: replacing
+    /// restores the old preset at its position; adding is undone by `DeleteNodePreset`.
+    SaveNodePreset {
+        /// `NodePreset` JSON.
+        preset: Value,
+        /// Position in the library order (append, or keep the position when replacing, if
+        /// `None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Delete a project node preset. Inverse: `SaveNodePreset` with the old preset and index.
+    DeleteNodePreset {
+        /// Preset.
+        preset: PresetId,
     },
 }
 
@@ -610,6 +637,60 @@ impl GraphOrder {
     }
 }
 
+/// Host chain of an inline subgraph, outermost first: `[]` addresses the document graph,
+/// `[h1]` the inline graph of subgraph node `h1` of that graph, `[h1, h2]` the inline graph of
+/// node `h2` inside it, and so on (M1c-C1 X1). Every host must be a subgraph node with
+/// `SubgraphRef::Inline` content; a linked subgraph is edited in its library graph instead.
+pub type SubgraphPath = Vec<NodeId>;
+
+/// A [`GraphCommand`] with its target graph (M1c-C1 X1, the M1c-B2 proposal).
+///
+/// On the wire `at` is a sibling member of `op` and is omitted when empty, so the JSON of a
+/// command on a document graph is unchanged:
+/// `{"op": "add_node", "graph": G, "at": [H], "node": {…}}` adds a node to the inline graph of
+/// subgraph node `H` of graph `G`. `graph` always names the outermost (document) graph.
+///
+/// Rules (the graph handler enforces them):
+/// * every inverse the command produces carries the same `at` (exact, undoable);
+/// * `add_graph` / `remove_graph` reject a non-empty `at`; `replace_graph` with `at` replaces
+///   the inline graph (the payload id must equal the inline graph's id);
+/// * the dirt is the outermost graph's, with the compile limited to that subgraph's
+///   instances (incremental compile of the changed inline graph only);
+/// * live param edits inside the inline graph keep the value fast path (their slot path is
+///   the nested param path, 02 §21 item 2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GraphEdit {
+    /// Inline host chain inside `graph` (empty: the document graph).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at: SubgraphPath,
+    /// The command.
+    #[serde(flatten)]
+    pub cmd: GraphCommand,
+}
+
+impl GraphEdit {
+    /// `cmd` on the document graph itself.
+    #[must_use]
+    pub const fn root(cmd: GraphCommand) -> Self {
+        Self {
+            at: Vec::new(),
+            cmd,
+        }
+    }
+
+    /// `cmd` inside the inline subgraph reached through `at`.
+    #[must_use]
+    pub const fn at(at: SubgraphPath, cmd: GraphCommand) -> Self {
+        Self { at, cmd }
+    }
+}
+
+impl From<GraphCommand> for GraphEdit {
+    fn from(cmd: GraphCommand) -> Self {
+        Self::root(cmd)
+    }
+}
+
 /// Graph commands (02 §4.7, M1a subset).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -848,6 +929,19 @@ pub enum GraphCommand {
         /// Position in the graph's node order (append if `None`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<u32>,
+    },
+    /// Turn the auto-converter chain of `edge` into real nodes (02 §3.6, §4.7
+    /// `MaterializeConverter`, M1c-C1 X2). The new nodes take exactly the ids the compiler
+    /// derives for the hidden converter nodes (`hash(edge, tag)`, `lux_graph::autoconv`), and
+    /// the chain edges the derived hidden edge ids, so the converters' state (e.g.
+    /// `EdgeDetect`'s previous bit) survives. `edge` is removed. Rejected if the edge needs no
+    /// converter node. Inverse: `RemoveNodes` of the converter nodes (which removes the chain
+    /// edges) then `Connect` of the original edge at its old index.
+    MaterializeConverter {
+        /// Graph.
+        graph: GraphId,
+        /// The edge carrying the auto-converter.
+        edge: EdgeId,
     },
 }
 

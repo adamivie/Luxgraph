@@ -75,7 +75,7 @@ impl Fixture {
                 CommandEnvelope {
                     client: ClientId(1),
                     seq: self.seq,
-                    commands: vec![Command::Graph(cmd)],
+                    commands: vec![Command::graph(cmd)],
                     label: None,
                     undo: UndoPolicy::Record,
                     group: None,

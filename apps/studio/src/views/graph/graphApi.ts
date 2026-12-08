@@ -21,6 +21,8 @@ import {
   type EntityId,
   type GraphDiagnosticInfo,
   type GraphQuickFix,
+  graphPointer,
+  type GraphTarget,
   indexResolvedTypes,
   type NodeCatalogue,
   type NodeDescriptor,
@@ -153,6 +155,41 @@ export function indexDiagnostics(
       list.push(info);
       m.set(t.id, list);
     }
+  }
+  return { byNode, byEdge, other, all };
+}
+
+function unescapePointer(seg: string): string {
+  return seg.replace(/~1/g, '/').replace(/~0/g, '~');
+}
+
+/**
+ * The diagnostics of the graph `target` points at (M1c-C1 X1). At the root
+ * this is `all` as indexed; inside an inline subgraph only the diagnostics
+ * whose nested target (`/graphs/g/nodes/H/subgraph/Inline/nodes/n/…`) lies
+ * under the subgraph's pointer, indexed by the inner node / edge they name.
+ * Outside a subgraph the engine attributes them to the host node instead.
+ */
+export function diagnosticsAt(d: NodeDiagnostics, target: GraphTarget): NodeDiagnostics {
+  if (target.chain.length === 0) return d;
+  const prefix = `${graphPointer(target)}/`;
+  const byNode = new Map<EntityId, GraphDiagnosticInfo[]>();
+  const byEdge = new Map<EntityId, GraphDiagnosticInfo[]>();
+  const all: GraphDiagnosticInfo[] = [];
+  const other: GraphDiagnosticInfo[] = [];
+  for (const info of d.all) {
+    const t = info.diagnostic.target;
+    if (typeof t !== 'string' || !t.startsWith(prefix)) continue;
+    all.push(info);
+    const [kind, raw] = t.slice(prefix.length).split('/');
+    const id = raw === undefined || raw === '' ? null : unescapePointer(raw);
+    // A target deeper in a nested subgraph names its host here (`nodes/H2/subgraph/…`).
+    if (id !== null && (kind === 'nodes' || kind === 'edges')) {
+      const m = kind === 'nodes' ? byNode : byEdge;
+      const list = m.get(id) ?? [];
+      list.push(info);
+      m.set(id, list);
+    } else other.push(info);
   }
   return { byNode, byEdge, other, all };
 }

@@ -728,6 +728,27 @@ pub struct GpuGraphRuntime {
     texel_copies: Box<[Option<TexelCopy>]>,
     parity: usize,
     pixels: u32,
+    /// Per kernel: the owner its GPU time is reported under (`telemetry_frames`, M1c-C1 X5),
+    /// matching the CPU timings ([`crate::runtime::step_owner`]): the node of a one-node
+    /// kernel, else `KERNEL_BIT | kernel`.
+    kernel_owner: Box<[u32]>,
+}
+
+/// The telemetry owner of each kernel of `program` (see `GpuGraphRuntime::kernel_owner`).
+fn kernel_owners(program: Option<&GraphProgram>, kernels: usize) -> Box<[u32]> {
+    let mut out: Box<[u32]> = (0..kernels)
+        .map(|k| crate::runtime::KERNEL_BIT | u32::try_from(k).unwrap_or(u32::MAX >> 1))
+        .collect();
+    if let Some(p) = program {
+        for step in &p.steps {
+            if let lux_graph::program::Step::Kernel { node, kernel, .. } = step
+                && let Some(o) = out.get_mut(usize::from(*kernel))
+            {
+                *o = u32::from(*node);
+            }
+        }
+    }
+    out
 }
 
 impl GpuGraphRuntime {
@@ -1270,8 +1291,10 @@ impl GpuGraphRuntime {
             });
             UploadBelt::new(device, bytes, writes)
         };
+        let kernel_owner = kernel_owners(program.as_deref(), kernels.len());
         Ok(Self {
             kernels: kernels.iter().map(|k| Arc::clone(&k.kernel)).collect(),
+            kernel_owner,
             program,
             plan,
             exported,
@@ -1723,6 +1746,7 @@ impl GpuRecorder for GpuGraphRuntime {
                 PlanStep::Upload { src, dst } => self.upload(src, dst),
                 PlanStep::Fill { src, dst } => self.fill(src, dst),
                 PlanStep::GpuPass { node } => {
+                    enc.owner = node;
                     let parity = self.parity;
                     if let Some((_, pass)) = self.passes.iter_mut().find(|(n, _)| *n == node) {
                         pass.record_with(enc, parity);
@@ -1765,6 +1789,11 @@ impl GpuRecorder for GpuGraphRuntime {
                         self.invocations.get(k),
                     ) {
                         let [g0, g1, g2] = &bg[self.parity];
+                        enc.owner = self
+                            .kernel_owner
+                            .get(k)
+                            .copied()
+                            .unwrap_or(crate::runtime::KERNEL_BIT | kernel);
                         enc.dispatch(kern, [g0, g1, g2], *inv);
                     }
                     if let Some(Some(copy)) = self.texel_copies.get(k) {
@@ -1811,13 +1840,21 @@ impl GpuRecorder for GpuGraphRuntime {
                         if groups > 0 {
                             let bg = &bgs[self.parity];
                             let pipeline = &self.sanitize_pipeline;
+                            let FrameEncoder {
+                                encoder,
+                                timer,
+                                instance,
+                                ..
+                            } = &mut *enc;
+                            let timestamp_writes = timer
+                                .as_deref_mut()
+                                .and_then(|t| t.next_pass(*instance, super::timer::UNTRACKED));
                             driver(|| {
                                 let mut pass =
-                                    enc.encoder
-                                        .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                            label: None,
-                                            timestamp_writes: None,
-                                        });
+                                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                        label: None,
+                                        timestamp_writes,
+                                    });
                                 pass.set_pipeline(pipeline);
                                 pass.set_bind_group(0, bg, &[]);
                                 pass.dispatch_workgroups(groups, 1, 1);

@@ -188,6 +188,23 @@ describe('createTauriDesktopHost', () => {
     ]);
   });
 
+  it('asks the shell for the computer name, and answers null when it cannot tell', async () => {
+    const named = createTauriDesktopHost(fakeIpc({ device_name: () => '  FOH-Mac ' }).ipc);
+    expect(await named.deviceName()).toBe('FOH-Mac');
+    expect(await createTauriDesktopHost(fakeIpc({ device_name: () => null }).ipc).deviceName()).toBeNull();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const failing = createTauriDesktopHost(
+      fakeIpc({
+        device_name: () => {
+          throw new Error('command device_name not allowed');
+        },
+      }).ipc,
+    );
+    expect(await failing.deviceName()).toBeNull();
+    expect(warn).toHaveBeenCalledOnce();
+    warn.mockRestore();
+  });
+
   it('returns the endpoint, and the status as a DesktopError when not attached', async () => {
     let attached = false;
     const f = fakeIpc();

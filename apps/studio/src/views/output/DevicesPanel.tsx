@@ -106,6 +106,12 @@ function ControllerRow({
       disabled: !c.enabled,
     },
     { label: 'Show in inspector', onSelect: select },
+    {
+      label: 'Add like this…',
+      onSelect: () => {
+        output.getState().setAddSheet({ k: 'adopt', from: c.id });
+      },
+    },
   ]);
   const detail = (health?.reasons ?? []).map(reasonText).join(', ');
   const protocol = PROTOCOL_LABELS[controllerProtocol(c)];
@@ -152,16 +158,27 @@ function ControllerRow({
         </Toggle>
       </td>
       <td className={css.td}>
-        <Button
-          size="compact"
-          disabled={!c.enabled}
-          aria-label={`Identify ${c.name}`}
-          onClick={() => {
-            identifyController(services, c);
-          }}
-        >
-          Identify
-        </Button>
+        <span className={css.toolGroup}>
+          <Button
+            size="compact"
+            disabled={!c.enabled}
+            aria-label={`Identify ${c.name}`}
+            onClick={() => {
+              identifyController(services, c);
+            }}
+          >
+            Identify
+          </Button>
+          <Button
+            size="compact"
+            title="Add like this…: same protocol settings and ports, a new address"
+            onClick={() => {
+              output.getState().setAddSheet({ k: 'adopt', from: c.id });
+            }}
+          >
+            Add like this… <span className={css.srOnly}>({c.name})</span>
+          </Button>
+        </span>
       </td>
     </tr>
   );
@@ -169,11 +186,26 @@ function ControllerRow({
 
 export function DevicesPanel(): ReactNode {
   const data = usePatchData();
+  const output = useOutputStoreApi();
   const selected = useOutputUi((s) => s.controller);
   const shellSel = useShellUi((s) => s.selection);
   const current = selected ?? (shellSel?.k === 'controller' || shellSel?.k === 'port' ? shellSel.id : null);
   if (data.controllers.length === 0)
-    return <p className={css.hint}>This project does not send to any lighting controller yet.</p>;
+    return (
+      <div className={css.body}>
+        <p className={css.hint}>This project does not send to any lighting controller yet.</p>
+        <div className={css.fixRow}>
+          <Button
+            size="compact"
+            onClick={() => {
+              output.getState().setAddSheet({ k: 'new' });
+            }}
+          >
+            Add a controller by address…
+          </Button>
+        </div>
+      </div>
+    );
   return (
     <table className={css.table} aria-label="Controllers">
       <thead>
@@ -184,7 +216,7 @@ export function DevicesPanel(): ReactNode {
             </th>
           ))}
           <th className={css.th} scope="col">
-            <span className={css.srOnly}>Identify</span>
+            <span className={css.srOnly}>Actions</span>
           </th>
         </tr>
       </thead>

@@ -47,7 +47,8 @@ function cardProps(node: NodeDoc, over: Partial<NodeCardProps> = {}): NodeCardPr
     offsetY: 0,
     tabStop: true,
     pinned: false,
-    busy: false,
+    busy: null,
+    perf: null,
     onToggleBypass: () => undefined,
     ...over,
   };

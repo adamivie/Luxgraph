@@ -30,7 +30,13 @@ declare global {
 }
 
 /** Installed before the bundle runs (`page.addInitScript`). */
-function installFakeTauri(init: { readonly status: RustStatus; readonly token: string; readonly log: string }): void {
+function installFakeTauri(init: {
+  readonly status: RustStatus;
+  readonly token: string;
+  readonly log: string;
+  /** `engine_restart` fails with this message (null: it succeeds). */
+  readonly restartError: string | null;
+}): void {
   // Tauri rejects `invoke` with the command's serialized error value (not an `Error`).
   const reject = (value: unknown): Promise<never> =>
     Promise.resolve().then(() => {
@@ -92,7 +98,10 @@ function installFakeTauri(init: { readonly status: RustStatus; readonly token: s
             : reject(s);
         case 'engine_logs_tail':
           return Promise.resolve(init.log);
+        case 'device_name':
+          return Promise.resolve('FOH-Mac');
         case 'engine_restart':
+          return init.restartError === null ? Promise.resolve(null) : reject(init.restartError);
         case 'engine_stop':
         case 'engine_connect_remote':
         case 'quit_decision':
@@ -125,10 +134,15 @@ function attached(url: string): RustStatus {
   return { state: 'attached', url, pid: 48213, spawned_by_us: true, project: '/shows/Demo Show', safe_mode: false };
 }
 
-async function open(page: Page, status: RustStatus, path = '/perform'): Promise<void> {
+async function open(
+  page: Page,
+  status: RustStatus,
+  path = '/perform',
+  restartError: string | null = null,
+): Promise<void> {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  await page.addInitScript(installFakeTauri, { status, token: 'test-token', log: ENGINE_LOG });
+  await page.addInitScript(installFakeTauri, { status, token: 'test-token', log: ENGINE_LOG, restartError });
   await page.goto(path);
   await page.evaluate(async () => {
     await document.fonts.ready;
@@ -204,4 +218,70 @@ test('desktop: quitting with outputs armed asks, keep is the default', async ({ 
       page.evaluate(() => window.__fakeShell?.calls.filter((c) => c.cmd === 'quit_decision').map((c) => c.args) ?? []),
     )
     .toEqual([{ choice: 'asking' }, { choice: 'keep_engine' }]);
+});
+
+test('desktop: a toast steps aside from the open engine popover', async ({ page, engine }) => {
+  await open(page, attached(engine.url), '/perform', 'the engine is saving the project');
+  await expect(page.getByRole('group', { name: 'Mixer' })).toBeVisible();
+  await page.getByTestId('engine-sidecar-chip').getByRole('button').click();
+  const pop = page.getByRole('dialog', { name: 'Engine' });
+  await pop.getByRole('button', { name: 'Restart', exact: true }).click();
+  const toast = page.getByText('Restart failed: the engine is saving the project.');
+  await expect(toast).toBeVisible();
+  const region = page.locator('[data-placement]').filter({ has: toast });
+  await expect(region).toHaveAttribute('data-placement', 'beside-popover');
+  // Neither covers the other: the popover keeps its buttons usable.
+  const p = await pop.boundingBox();
+  const t = await region.boundingBox();
+  expect(p).not.toBeNull();
+  expect(t).not.toBeNull();
+  if (p === null || t === null) return;
+  const overlapX = Math.min(p.x + p.width, t.x + t.width) - Math.max(p.x, t.x);
+  const overlapY = Math.min(p.y + p.height, t.y + t.height) - Math.max(p.y, t.y);
+  expect(overlapX <= 0 || overlapY <= 0).toBe(true);
+  // Both layers and their surroundings, on whole pixels.
+  const pad = 16;
+  const x = Math.max(0, Math.floor(Math.min(p.x, t.x) - pad));
+  const y = Math.max(0, Math.floor(Math.min(p.y, t.y) - pad));
+  const right = Math.min(1440, Math.ceil(Math.max(p.x + p.width, t.x + t.width) + pad));
+  const bottom = Math.min(900, Math.ceil(Math.max(p.y + p.height, t.y + t.height) + pad));
+  await expect(page).toHaveScreenshot('desktop-chip-popover-toast.png', {
+    clip: { x, y, width: right - x, height: bottom - y },
+    mask: [pop.getByTestId('engine-address')],
+  });
+});
+
+test('desktop: the Studio is named after the computer and never asks', async ({ page, engine }) => {
+  await open(page, attached(engine.url));
+  await expect(page.getByRole('group', { name: 'Mixer' })).toBeVisible();
+  await expect
+    .poll(() =>
+      engine.m1a.engine
+        .allReceived('session.set')
+        .map((m) =>
+          typeof m.params === 'object' && m.params !== null ? (Reflect.get(m.params, 'name') as unknown) : undefined,
+        ),
+    )
+    .toContain('FOH-Mac Studio');
+  await page.getByRole('button', { name: /^Project: / }).click();
+  await page.getByRole('menuitem', { name: 'Engine connection…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Engine connection' });
+  await expect(dialog.getByRole('textbox', { name: 'Your name' })).toHaveAttribute('placeholder', 'FOH-Mac Studio');
+  await expect(dialog.getByRole('form', { name: 'Name this Studio' })).toHaveCount(0);
+});
+
+test('web: the first-run "Name this Studio" prompt on the connection screen', async ({ page }) => {
+  // No desktop shell here: the web build, first visit, no engine yet.
+  await page.goto('/');
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+  });
+  const prompt = page.getByRole('form', { name: 'Name this Studio' });
+  await expect(prompt).toBeVisible();
+  const field = prompt.getByRole('textbox', { name: 'Your name' });
+  // The pre-fill names the browser and OS of whoever runs the suite: pin it for the golden.
+  await field.fill('Chrome on Linux');
+  await field.blur();
+  await expect(page.getByText('Connect to an engine').locator('..')).toHaveScreenshot('desktop-web-name-prompt.png');
+  expect(await axeViolations(page, '[data-testid="display-name"]')).toEqual([]);
 });

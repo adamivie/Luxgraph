@@ -587,7 +587,7 @@ impl Conn {
                 };
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.ctx.metrics.throttled.fetch_add(1, Ordering::Relaxed);
-                    self.respond(Some(id), Err(LuxError::Busy { retry_after_ms: 50 }));
+                    self.respond(Some(id), Err(LuxError::busy(50)));
                     return;
                 };
                 let outbox = self.client.outbox.clone();
@@ -633,9 +633,7 @@ impl Conn {
                         Ok(Err(_)) => {
                             Err(LuxError::internal("the control thread dropped a request"))
                         }
-                        Err(_) => Err(LuxError::Busy {
-                            retry_after_ms: 1000,
-                        }),
+                        Err(_) => Err(LuxError::busy(1000)),
                     }
                 }))
             }
@@ -1242,8 +1240,11 @@ impl Conn {
                     params: p.params,
                 };
                 // `node_tap` and track-tap `pixels` streams bind engine resources that can be
-                // refused (Busy, unknown track): wait for Control's answer.
-                if spec.kind == StreamKind::NodeTap || is_track_tap(&spec) {
+                // refused (Busy, unknown track), and `telemetry_frames` needs an engine that
+                // times frames: wait for Control's answer.
+                if matches!(spec.kind, StreamKind::NodeTap | StreamKind::Telemetry)
+                    || is_track_tap(&spec)
+                {
                     return self.open_node_tap(stream_id, spec);
                 }
                 self.open_stream_with_id(stream_id, spec)?;
@@ -1410,10 +1411,18 @@ impl Conn {
         if !(spec.rate_hz.is_finite() && spec.rate_hz > 0.0 && spec.rate_hz <= 240.0) {
             return Err(LuxError::invalid_params("rate_hz must be within (0, 240]"));
         }
-        if spec.kind == StreamKind::NodeTap {
-            let _: NodeTapParams = parse(spec.params.clone())?;
-        } else {
-            let _: PixelsStreamParams = parse(spec.params.clone())?;
+        match spec.kind {
+            StreamKind::NodeTap => {
+                let _: NodeTapParams = parse(spec.params.clone())?;
+            }
+            StreamKind::Telemetry => {
+                if !spec.params.is_null() {
+                    let _: crate::proto::TelemetryFramesParams = parse(spec.params.clone())?;
+                }
+            }
+            _ => {
+                let _: PixelsStreamParams = parse(spec.params.clone())?;
+            }
         }
         self.client.add_stream(OpenStream {
             stream_id,
@@ -1458,9 +1467,7 @@ impl Conn {
                         RequestBody::StreamClose { stream_id },
                         false,
                     );
-                    Err(LuxError::Busy {
-                        retry_after_ms: 1000,
-                    })
+                    Err(LuxError::busy(1000))
                 }
             };
             match r {
@@ -1525,9 +1532,7 @@ impl Conn {
             )));
         }
         if self.uploads.len() >= 4 {
-            return Reply::Now(Err(LuxError::Busy {
-                retry_after_ms: 1000,
-            }));
+            return Reply::Now(Err(LuxError::busy(1000)));
         }
         let upload_id = self.next_upload;
         self.next_upload = self.next_upload.checked_add(1).unwrap_or(1);

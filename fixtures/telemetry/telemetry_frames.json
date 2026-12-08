@@ -1,0 +1,12 @@
+{
+  "description": "telemetry_frames: 2 messages (GPU measured, then unsupported: GPU values 4294967295 = not measured)",
+  "messages": [
+    {"gpu_timing": 1, "gpu_lag": 2, "dropped": 0, "frame_budget_ns": 16666667, "records": [
+        {"frame": 120, "epoch": 7, "wake_lateness_ns": -1200, "phase_ns": [1000, 2000, 0, 130000, 40000, 9000, 3000, 500], "arr_ns": 0, "cpu_render_ns": 185500, "gpu_frame_ns": 210000, "events_drained": 3, "events_dropped": 0, "flags": 0, "other_nodes_ns": 0, "nodes": [{"instance": 0, "node": 2147483648, "cpu_ns": 0, "gpu_ns": 88000}, {"instance": 0, "node": 2, "cpu_ns": 41000, "gpu_ns": 0}]},
+        {"frame": 121, "epoch": 7, "wake_lateness_ns": 0, "phase_ns": [0, 0, 0, 0, 0, 0, 0, 0], "arr_ns": 0, "cpu_render_ns": 17100000, "gpu_frame_ns": 0, "events_drained": 0, "events_dropped": 0, "flags": 1, "other_nodes_ns": 2500, "nodes": [{"instance": 1, "node": 0, "cpu_ns": 12000, "gpu_ns": 0}]}
+    ]},
+    {"gpu_timing": 2, "gpu_lag": 0, "dropped": 4, "frame_budget_ns": 25000000, "records": [
+        {"frame": 121, "epoch": 7, "wake_lateness_ns": 0, "phase_ns": [0, 0, 0, 0, 0, 0, 0, 0], "arr_ns": 0, "cpu_render_ns": 17100000, "gpu_frame_ns": 4294967295, "events_drained": 0, "events_dropped": 0, "flags": 1, "other_nodes_ns": 2500, "nodes": [{"instance": 1, "node": 0, "cpu_ns": 12000, "gpu_ns": 4294967295}]}
+    ]}
+  ]
+}

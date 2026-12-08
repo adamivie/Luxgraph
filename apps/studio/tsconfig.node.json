@@ -18,6 +18,7 @@
     "src/preview/lz4.ts",
     "src/preview/pixelDecoder.ts",
     "src/preview/liveStreams.ts",
+    "src/preview/telemetryFrames.ts",
     "src-tauri/scripts"
   ]
 }

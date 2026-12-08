@@ -34,5 +34,5 @@ pub use os::{ProcessRtReport, process_rt_setup};
 pub use overrides::{FrameFlags, OutputOverrides, StallPolicyRt};
 pub use ring::FixedRing;
 pub use slot::{SlotId, SlotState, SlotTable, Smoothing};
-pub use stats::{FrameStats, NodeTiming};
+pub use stats::{FrameStats, GPU_NONE, NodeTiming};
 pub use thread::{PromotionResult, RtParams, ThreadClass, promote_current_thread};

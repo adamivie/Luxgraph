@@ -48,6 +48,7 @@ export function BusStrip({ bus: id }: BusStripProps): ReactNode {
       className={css.busStrip}
       aria-label={`Bus ${name}`}
       data-testid={`bus-${id}`}
+      data-mixer-strip
       data-muted={bus.mixer.mute || undefined}
     >
       <GlowChip color={color} source={glow} shape="bar" className={css.stripChip} />
@@ -81,15 +82,17 @@ export function BusStrip({ bus: id }: BusStripProps): ReactNode {
           />
         )}
       </div>
-      <div className={css.buttons}>
-        <Toggle
-          size="compact"
-          pressed={bus.mixer.mute}
-          aria-label={`Mute bus ${name}`}
-          onPressedChange={(on) => void submitSet(services, mixerPaths.busStrip(id, 'mute'), on, `Mute bus ${name}`)}
-        >
-          M
-        </Toggle>
+      <div className={css.zone.controls}>
+        <div className={css.buttons}>
+          <Toggle
+            size="compact"
+            pressed={bus.mixer.mute}
+            aria-label={`Mute bus ${name}`}
+            onPressedChange={(on) => void submitSet(services, mixerPaths.busStrip(id, 'mute'), on, `Mute bus ${name}`)}
+          >
+            M
+          </Toggle>
+        </div>
       </div>
       <InsertRack owner={{ kind: 'bus', id }} ownerName={name} inserts={bus.inserts} color={color} />
       <SendKnobs owner={{ kind: 'bus', id }} ownerName={name} sends={bus.sends} buses={mixer.buses} />

@@ -194,7 +194,9 @@ test('the large editor keeps the draft; two Escapes release the keyboard; axe pa
   await page.keyboard.press('Escape');
   await expect(editor).not.toBeFocused();
 
-  await panel.getByRole('button', { name: /Problems/ }).click();
+  // M1c-C1: with nothing to list, the problems area is one summary line (no toggle).
+  await expect(panel.getByTestId('shader-problem-count')).toHaveText('No problems');
+  await expect(panel.getByRole('button', { name: /Problems/ })).toHaveCount(0);
   const results = await new AxeBuilder({ page }).include('main').analyze();
   expect(results.violations.map((v) => `${v.id}: ${v.help}`)).toEqual([]);
 });
@@ -220,4 +222,29 @@ test('the editor keeps the page fixed and its gutter opaque over horizontally sc
   const gutterBg = await panel.locator('.cm-gutters').evaluate((el) => getComputedStyle(el).backgroundColor);
   expect(gutterBg).toMatch(/^rgb\(/);
   expect(await page.evaluate(() => document.scrollingElement?.scrollTop ?? -1)).toBe(0);
+});
+
+test('a shader node opens the inspector 420 px wide; Dock moves the editor below the canvas and back (M1c-C1)', async ({
+  page,
+  engine,
+}) => {
+  await connect(page, engine);
+  const canvas = await openGraph(page, 'Shaders');
+  await addFieldShader(page, engine, canvas);
+  const panel = page.getByTestId('shader-editor');
+  const right = page.getByRole('region', { name: 'Right panels' });
+  await expect(right.getByTestId('shader-editor')).toBeVisible();
+  await expect.poll(async () => (await right.boundingBox())?.width ?? 0).toBe(420);
+
+  const dock = panel.getByTestId('shader-dock');
+  await dock.click();
+  await expect(dock).toHaveAttribute('aria-pressed', 'true');
+  const bottom = page.getByRole('region', { name: 'Bottom panels' });
+  await expect(bottom.getByTestId('shader-editor')).toBeVisible();
+  const canvasBox = await canvas.boundingBox();
+  const bottomBox = await bottom.boundingBox();
+  expect((bottomBox?.y ?? 0) >= (canvasBox?.y ?? 0) + (canvasBox?.height ?? 0) - 1).toBe(true);
+
+  await bottom.getByTestId('shader-dock').click();
+  await expect(right.getByTestId('shader-editor')).toBeVisible();
 });

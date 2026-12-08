@@ -91,6 +91,21 @@ export function ShaderProblems({
     e.preventDefault();
   };
 
+  // M1c-C1: nothing to list → one summary line, no toggle.
+  if (sorted.length === 0)
+    return (
+      <div className={css.problems} data-empty="">
+        <div className={css.problemsHeader}>
+          <span className={css.problemsClean} aria-hidden="true">
+            ✓
+          </span>
+          <span id={countId} aria-live="polite" data-testid="shader-problem-count">
+            {count}
+          </span>
+        </div>
+      </div>
+    );
+
   return (
     <div className={css.problems}>
       <div className={css.problemsHeader}>
@@ -108,38 +123,33 @@ export function ShaderProblems({
           {count}
         </span>
       </div>
-      {open &&
-        (sorted.length === 0 ? (
-          <p className={css.problemsEmpty}>The engine reports nothing for this source.</p>
-        ) : (
-          <ul ref={list} className={css.problemList} role="listbox" aria-label="Shader problems" onKeyDown={onKeyDown}>
-            {sorted.map((d, i) => (
-              <li
-                key={key(d, i)}
-                role="option"
-                aria-selected={i === current}
-                tabIndex={i === current ? 0 : -1}
-                className={css.problem}
-                data-severity={d.severity}
-                onClick={() => {
-                  setActive(i);
-                  onReveal(d);
-                }}
-              >
-                <span className={css.problemGlyph[d.severity]} aria-hidden="true">
-                  {SEVERITY_GLYPH[d.severity]}
-                </span>
-                <span className={css.problemCode}>
-                  {d.severity === 'Info' ? 'Note' : d.severity} {d.code}
-                </span>
-                <span className={css.problemAt}>
-                  {d.span === undefined || d.span === null ? '—' : spanLabel(d.span)}
-                </span>
-                <span className={css.problemMessage}>{d.message}</span>
-              </li>
-            ))}
-          </ul>
-        ))}
+      {open && (
+        <ul ref={list} className={css.problemList} role="listbox" aria-label="Shader problems" onKeyDown={onKeyDown}>
+          {sorted.map((d, i) => (
+            <li
+              key={key(d, i)}
+              role="option"
+              aria-selected={i === current}
+              tabIndex={i === current ? 0 : -1}
+              className={css.problem}
+              data-severity={d.severity}
+              onClick={() => {
+                setActive(i);
+                onReveal(d);
+              }}
+            >
+              <span className={css.problemGlyph[d.severity]} aria-hidden="true">
+                {SEVERITY_GLYPH[d.severity]}
+              </span>
+              <span className={css.problemCode}>
+                {d.severity === 'Info' ? 'Note' : d.severity} {d.code}
+              </span>
+              <span className={css.problemAt}>{d.span === undefined || d.span === null ? '—' : spanLabel(d.span)}</span>
+              <span className={css.problemMessage}>{d.message}</span>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

@@ -18,6 +18,8 @@ export interface FakeDesktopHost extends DesktopHost {
   /** Token `endpoint()` hands out. */
   token: string;
   log: string;
+  /** What `deviceName()` answers (the computer's name, or null). */
+  computerName: string | null;
 }
 
 export function attached(
@@ -53,6 +55,7 @@ export function createFakeDesktopHost(
     answers,
     token: 'test-token',
     log: 'engine started\nlistening on 127.0.0.1:7700',
+    computerName: 'FOH-Mac',
     smokeMode,
     setStatus(s) {
       status = s;
@@ -114,6 +117,10 @@ export function createFakeDesktopHost(
     answerQuit: (choice) => {
       answers.push(choice);
       return Promise.resolve();
+    },
+    deviceName: () => {
+      calls.push({ cmd: 'device_name', args: null });
+      return Promise.resolve(host.computerName);
     },
     reportSmoke: (ok, detail) => {
       calls.push({ cmd: 'smoke_report', args: { ok, detail } });

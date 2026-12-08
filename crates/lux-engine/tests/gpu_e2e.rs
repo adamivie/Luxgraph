@@ -141,6 +141,42 @@ fn feedback_runs_on_the_gpu_identically_to_the_cpu() {
 
 /// A project whose graphs are all kernels renders identically on both backends, frame by
 /// frame, through the engine's Render tick (graphs → mixer → epilogue on the GPU, one submit).
+/// M1c-C1 §3.8: a recompile that keeps the feedback pair's state key (here a param edit
+/// compiled as a full recompile, so the GPU half is rebuilt) keeps the GPU loop's history,
+/// exactly as the CPU `StateStore` keeps it: the GPU matches the CPU frame by frame across
+/// the swap. Before the carry-over the new GPU half started its trails from black.
+#[test]
+fn feedback_history_survives_a_param_recompile() {
+    let Some(ctx) = gpu_or_skip("feedback_history_survives_a_param_recompile") else {
+        return;
+    };
+    let dir = TempDir::new("gpu-feedback-recompile");
+    let project = feedback_project(dir.path());
+    let gpu = prepared(&project, Some(&ctx));
+    assert_eq!(gpu.show().backend, BackendKind::Gpu);
+    let graph: lux_core::id::GraphId = "01JFG000000000000000GR0001".parse().unwrap();
+    let node: lux_core::id::NodeId = "01JFG000000000000000ND0002".parse().unwrap();
+    let edit = move |doc: &mut lux_model::Document| {
+        let g = Arc::make_mut(doc.graphs.get_mut(&graph).unwrap());
+        let n = g.nodes.get_mut(&node).unwrap();
+        n.params.insert(
+            lux_model::doc::graph::ParamKey("mix".into()),
+            lux_model::doc::graph::ParamValue(json!(0.7)),
+        );
+    };
+    let check = |s: &lux_engine::show::ShowSwap| {
+        assert!(s.gpu.is_some(), "the recompile rebuilds the GPU half");
+        assert!(s.pixel_remap.is_none());
+    };
+    let at = FRAMES / 2;
+    let cpu = render_with_edit(prepared(&project, None), FRAMES, at, &edit, None, &|_| {});
+    let gpu = render_with_edit(gpu, FRAMES, at, &edit, None, &check);
+    // The loop holds history at the swap: the first frame after it is far from a cold start.
+    let lit = |f: &[[f32; 5]]| f.iter().map(|p| p[0] + p[1] + p[2]).sum::<f32>();
+    assert!(lit(&gpu[at]) > 0.0);
+    assert_parity("feedback across a recompile", &cpu, &gpu);
+}
+
 #[test]
 fn kernel_project_renders_identically_on_cpu_and_gpu() {
     let Some(ctx) = gpu_or_skip("kernel_project_renders_identically_on_cpu_and_gpu") else {

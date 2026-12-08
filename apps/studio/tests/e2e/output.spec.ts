@@ -155,3 +155,47 @@ test('downloads the installer sheet as CSV', async ({ page, engine }) => {
   expect(lines[1]).toBe('"1","1","Truss","1","50","U1.1","U1.150","WS2811","R G B","0 / 0",""');
   expect(errors).toEqual([]);
 });
+
+test('adds a controller by address, then one like it (M1c-C1 §3.10)', async ({ page, engine }) => {
+  const errors = trackErrors(page);
+  await openOutput(page, engine);
+  const devices = page.getByRole('table', { name: 'Controllers' });
+
+  await page.getByRole('button', { name: 'Add controller…' }).click();
+  let sheet = page.getByRole('dialog', { name: 'Add controller' });
+  await sheet.getByRole('textbox', { name: 'Name' }).fill('Roofline');
+  await sheet.getByRole('radio', { name: 'sACN' }).click();
+  await sheet.getByRole('textbox', { name: 'Address' }).fill('10.0.0.60:5569');
+  await sheet.getByRole('textbox', { name: 'Ports' }).fill('2');
+  await sheet.getByRole('textbox', { name: 'Universes per port' }).fill('3');
+  const applied = engine.m1a.engine.allReceived('cmd.apply').length;
+  await sheet.getByRole('button', { name: 'Add controller' }).click();
+  await expect(sheet).toBeHidden();
+  // One envelope: add_controller (client ULID) then set_ports.
+  const sent = engine.m1a.engine.allReceived('cmd.apply').slice(applied);
+  expect(sent).toHaveLength(1);
+  const commands = (sent[0]?.params as { commands: { args: { op: string } }[] }).commands;
+  expect(commands.map((c) => c.args.op)).toEqual(['add_controller', 'set_ports']);
+  const row = devices.getByRole('row').filter({ hasText: 'Roofline' });
+  await expect(row).toContainText('sACN');
+  await expect(row).toContainText('10.0.0.60:5569');
+  await expect(row).toContainText('No report');
+  await expect(row.getByRole('button', { name: 'Select controller Roofline' })).toHaveAttribute('aria-pressed', 'true');
+
+  // Add like this…: same protocol and ports, a new address.
+  await devices.getByRole('button', { name: 'Add like this… (Roofline)' }).click();
+  sheet = page.getByRole('dialog', { name: 'Add a controller like Roofline' });
+  await expect(sheet.getByRole('textbox', { name: 'Name' })).toHaveValue('Roofline 2');
+  await expect(sheet.getByRole('textbox', { name: 'Address' })).toBeFocused();
+  await expect(sheet.getByRole('textbox', { name: 'Universes per port' })).toHaveValue('3');
+  await sheet.getByRole('textbox', { name: 'Address' }).fill('10.0.0.61');
+  await sheet.getByRole('button', { name: 'Add controller' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(devices.getByRole('row').filter({ hasText: 'Roofline 2' })).toContainText('10.0.0.61');
+
+  // Undo removes the copy only.
+  await page.keyboard.press('Control+z');
+  await expect(devices.getByRole('row').filter({ hasText: 'Roofline 2' })).toHaveCount(0);
+  await expect(devices.getByRole('row').filter({ hasText: 'Roofline' })).toHaveCount(1);
+  expect(errors).toEqual([]);
+});

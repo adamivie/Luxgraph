@@ -1,7 +1,7 @@
 import { type Page } from '@playwright/test';
 
 import { type EngineProbe } from './fixtures/probe';
-import { expect, openStudio, test, trackErrors } from './fixtures/test';
+import { dragWire, expect, openStudio, test, trackErrors } from './fixtures/test';
 
 /**
  * The node editor against the real engine (CPU backend; 07 §27.6 tests 2 and
@@ -12,8 +12,8 @@ import { expect, openStudio, test, trackErrors } from './fixtures/test';
  *   and the engine's "required input not connected" diagnostic (E0103)
  *   clears — checked on the engine with `doc.get` and `graph.diagnostics`;
  * - test 8: with 12 visible nodes the Studio holds at most 8 `node_tap`
- *   streams (counted on the wire, and the engine refuses a probe's taps once
- *   its 8 slots are taken); a scripted pan opens and closes none; selecting a
+ *   streams (counted on the wire; the engine's budget is per session, so a
+ *   probe still gets its own 8 before Busy); a scripted pan opens and closes none; selecting a
  *   node changes the set after settle.
  *
  * Owner: panels agent.
@@ -105,7 +105,7 @@ function watchTaps(page: Page): {
   return { opens: () => [...opens], closes: () => closes, held: () => live.size };
 }
 
-/** How many `node_tap` streams a probe can still open before the engine answers Busy. */
+/** How many `node_tap` streams a probe can still open before the engine answers Busy (with a message). */
 async function freeTapSlots(probe: EngineProbe, graph: string, nodeId: string): Promise<number> {
   const opened: number[] = [];
   try {
@@ -159,16 +159,7 @@ test('07 §27.6 test 2: palette → ghost → solid; Field<Color> → Frame show
   };
   await expect.poll(codes, { message: 'the engine reports the unconnected Blur input' }).toContain('E0103');
 
-  const from = page.locator(`[data-port="${source}|out|out"]`);
-  const to = blur.locator('[data-port$="|in|in"]');
-  const a = await from.boundingBox();
-  const b = await to.boundingBox();
-  if (a === null || b === null) throw new Error('ports have no boxes');
-  await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
-  await page.mouse.down();
-  for (let i = 1; i <= 10; i += 1)
-    await page.mouse.move(a.x + a.width / 2 + ((b.x - a.x) * i) / 10, a.y + a.height / 2 + ((b.y - a.y) * i) / 10);
-  await page.mouse.up();
+  await dragWire(page, page.locator(`[data-port="${source}|out|out"]`), blur.locator('[data-port$="|in|in"]'));
 
   const glyph = page.getByLabel(/^Converter .*Rasteri[sz]e/);
   await expect(glyph).toBeVisible();
@@ -217,9 +208,10 @@ test('07 §27.6 test 8: 12 visible nodes → ≤ 8 node taps; none change during
   await page.waitForTimeout(1500);
   const held = taps.held();
   expect(held).toBeLessThanOrEqual(8);
-  // The engine agrees: its 8 global slots minus the Studio's leave the rest for the probe.
+  // The engine's budget is per session (M1c-C1 X7: 8 taps per session and instance from a
+  // 16-slot pool): the Studio's taps leave another session its full 8.
   const first = ids[0] ?? '';
-  expect(await freeTapSlots(probe, graph, first)).toBe(8 - held);
+  expect(await freeTapSlots(probe, graph, first)).toBe(8);
 
   // A scripted pan: no stream opens or closes while it runs.
   const opens = taps.opens().length;

@@ -17,6 +17,7 @@ import { EmptyState, type ShellServices, useServices, useShellUi } from '@/shell
 
 import { useStageDoc } from '../stage/stageContext';
 import { ActiveTestsChip } from './ActiveTestsChip';
+import { AddControllerHost } from './AddControllerSheet';
 import { DevicesPanel, isSending } from './DevicesPanel';
 import { FindAddress } from './FindAddress';
 import { GuardrailsPanel } from './GuardrailsPanel';
@@ -235,6 +236,15 @@ export function OutputMode(): ReactNode {
       <section className={`${css.panel} ${css.devicesPanel}`} aria-label="Devices">
         <div className={css.panelHeader}>
           <h3 className={css.panelTitle}>Controllers</h3>
+          <span className={css.spacer} />
+          <Button
+            size="compact"
+            onClick={() => {
+              output.getState().setAddSheet({ k: 'new' });
+            }}
+          >
+            Add controller…
+          </Button>
         </div>
         <div className={css.scroll}>
           <DevicesPanel />
@@ -281,6 +291,7 @@ export function OutputMode(): ReactNode {
       </section>
 
       <ReadoutBar />
+      <AddControllerHost />
     </div>
   );
 }

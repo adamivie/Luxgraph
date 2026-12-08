@@ -427,6 +427,14 @@ pub enum Outbound {
         /// Payload.
         msg: GesturePreemptedMsg,
     },
+    /// `stream.closed` for the owner of a stream the engine ended (A2 deviation 12). The hub
+    /// frees the stream on that connection before it delivers the notification.
+    StreamClosed {
+        /// The stream's client.
+        client: ClientId,
+        /// Payload.
+        msg: crate::proto::StreamClosedMsg,
+    },
 }
 
 /// API-visible facts about the installed show (one per epoch).
@@ -527,7 +535,7 @@ pub trait EngineHandle: Send + Sync + 'static {
 pub fn submit(tx: &ControlTx, req: ControlRequest) -> Result<(), LuxError> {
     match tx.try_send(req) {
         Ok(()) => Ok(()),
-        Err(crossbeam_channel::TrySendError::Full(_)) => Err(LuxError::Busy { retry_after_ms: 50 }),
+        Err(crossbeam_channel::TrySendError::Full(_)) => Err(LuxError::busy(50)),
         Err(crossbeam_channel::TrySendError::Disconnected(_)) => Err(LuxError::Internal {
             message: "control thread is not running".to_owned(),
             incident: lux_commands::AnyId::from_u128(0),

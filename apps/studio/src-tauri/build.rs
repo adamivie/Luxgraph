@@ -15,6 +15,7 @@ const COMMANDS: &[&str] = &[
     "engine_pair",
     "quit_decision",
     "menu_sync",
+    "device_name",
     "smoke_report",
 ];
 

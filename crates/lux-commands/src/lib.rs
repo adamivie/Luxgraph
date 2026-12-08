@@ -46,8 +46,8 @@ mod tests;
 mod testutil;
 
 pub use command::{
-    AssetCommand, Command, GraphCommand, ListOp, MixerCommand, NodeMove, ProjectCommand,
-    SetProperty, StageCommand,
+    AssetCommand, Command, GraphCommand, GraphEdit, ListOp, MixerCommand, NodeMove, ProjectCommand,
+    SetProperty, StageCommand, SubgraphPath,
 };
 pub use envelope::{
     AnyId, ApplyResult, ClientId, CommandEnvelope, GestureId, GroupRef, Origin, TxnId, UndoEntryId,
@@ -57,8 +57,8 @@ pub use gesture::{
     GestureBegin, GestureBeginResult, GestureEnd, GestureFinish, GestureTable, Preempted,
 };
 pub use handler::{
-    Applied, ApplyCx, Change, CmdError, CommandHandler, DocLimits, NodeCatalog, ParamCheck,
-    ParamCheckError, ValidationReason,
+    Applied, ApplyCx, Change, CmdError, CommandHandler, DocLimits, MaterializedChain, NodeCatalog,
+    ParamCheck, ParamCheckError, ValidationReason,
 };
 pub use live::{LiveOp, OutputOp, SlotResolver, TransportOp};
 pub use patch::{DocPatch, PatchError, PatchOp, PatchOrigin};

@@ -32,7 +32,7 @@ describe('EngineClient', () => {
     expect(order.indexOf('sub.add')).toBeLessThan(order.indexOf('doc.snapshot'));
     const hello = h.engine.allReceived('session.hello')[0]?.params as Record<string, unknown>;
     expect(hello['auth']).toEqual({ token: 'test-token' });
-    expect(hello['protocol']).toEqual({ major: 1, minor: 0 });
+    expect(hello['protocol']).toEqual({ major: 1, minor: 1 });
     expect(hello['resume']).toBeUndefined();
     expect(h.client.session?.session).toBe('S1');
   });

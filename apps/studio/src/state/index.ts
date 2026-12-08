@@ -7,6 +7,7 @@
  */
 export {
   browserDeviceName,
+  knownBrowserDeviceName,
   createEngineConnection,
   defaultEngineUrl,
   type EngineConnection,

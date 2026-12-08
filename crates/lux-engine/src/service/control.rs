@@ -9,6 +9,7 @@ use lux_api::LuxError;
 use lux_api::control::{ControlResponse, ProjectRequest, ReplyTx, RequestBody};
 use lux_api::proto::{
     EngineStatus, GesturePreemptedMsg, GraphTypesParams, PixelGeometryParams, PixelsStreamParams,
+    StreamClosedMsg, StreamClosedReason,
 };
 use lux_api::stream::StreamKind;
 use lux_api::{ControlRequest, EngineHandle as _, Outbound};
@@ -278,6 +279,30 @@ pub trait ControlHost: Send {
         Err(unavailable("patch.fix"))
     }
 
+    /// Turns frame telemetry for `telemetry_frames` streams on or off (01 §17.1; M1c-C1 X5):
+    /// per-node timing on Render and frame stats kept for [`ControlHost::drain_frame_stats`].
+    ///
+    /// # Errors
+    /// Not available (the default): `telemetry_frames` streams are refused.
+    fn set_frame_telemetry(&mut self, on: bool) -> Result<(), LuxError> {
+        if on {
+            Err(unavailable("telemetry_frames streams"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Moves the frame stats kept since the last call into `out` (oldest first).
+    fn drain_frame_stats(&mut self, out: &mut Vec<lux_core::rt::FrameStats>) {
+        let _ = out;
+    }
+
+    /// The `telemetry_frames` header facts: how GPU times are measured and the frame budget
+    /// (ns).
+    fn frame_telemetry_info(&self) -> (lux_api::stream::telemetry::GpuTiming, u32) {
+        (lux_api::stream::telemetry::GpuTiming::CpuBackend, 0)
+    }
+
     /// Called once per service iteration (≈ every 10 ms when idle).
     fn tick(&mut self, now: Instant) {
         let _ = now;
@@ -349,6 +374,8 @@ pub struct ControlService {
     tap: lux_show::tap_tempo::TapTempo,
     /// Time base of the tap timestamps.
     tap_base: Instant,
+    /// Number of the current tap-tempo run (one history entry per run, M1c-C1 §3.9).
+    tap_run: u64,
     /// Shader file hot reload (02 §10.4); `None` if the watcher thread could not start.
     shaders: Option<crate::shader_watch::ShaderWatch>,
     /// Document rev the shader watch set was last synced at (`None` after a project request,
@@ -363,6 +390,14 @@ pub struct ControlService {
     node_taps: NodeTapRegistry,
     /// Track preview taps of `pixels` streams (E7, 07 §12.3).
     track_taps: TrackTapRegistry,
+    /// Display name of each connected session (`Origin::user`, the hub's display name), for
+    /// refusals that name who holds a resource (M1c-C1 X7).
+    client_names: HashMap<ClientId, String>,
+    /// The document as of the last check of the open taps' targets: a removed target is named
+    /// from it in `stream.closed` (A2 deviation 12).
+    tap_doc: Document,
+    /// Open `telemetry_frames` streams (M1c-C1 X5).
+    telemetry: super::telemetry_frames::TelemetryStreams,
 }
 
 /// Prepared shader types kept beyond the document's own (recent edits stay warm for undo).
@@ -434,6 +469,7 @@ impl ControlService {
         preview: Option<Sender<PreviewCmd>>,
     ) -> Self {
         link.publish_rev(processor.doc().rev);
+        let tap_doc = processor.doc().clone();
         let mut service = Self {
             requests,
             outbound,
@@ -450,6 +486,7 @@ impl ControlService {
             pending_projects: HashMap::new(),
             tap: lux_show::tap_tempo::TapTempo::new(),
             tap_base: Instant::now(),
+            tap_run: 0,
             shaders: crate::shader_watch::ShaderWatch::start()
                 .map_err(|e| tracing::warn!("shader hot reload unavailable: {e}"))
                 .ok(),
@@ -457,6 +494,9 @@ impl ControlService {
             shader_rejects: HashMap::new(),
             node_taps: NodeTapRegistry::default(),
             track_taps: TrackTapRegistry::default(),
+            client_names: HashMap::new(),
+            telemetry: super::telemetry_frames::TelemetryStreams::default(),
+            tap_doc,
         };
         // The hub replays the latest history state to every new subscriber; publish the boot
         // state (empty, or the recovered journal's) so a client never keeps a stale one from
@@ -499,6 +539,16 @@ impl ControlService {
             self.publish_outcome(&o);
         }
         self.host.tick(now);
+        if self.telemetry.active() {
+            let info = self.host.frame_telemetry_info();
+            let host = &mut self.host;
+            self.telemetry
+                .pump(now, |out| host.drain_frame_stats(out), info);
+            if !self.telemetry.active() {
+                // Every subscriber's connection went away.
+                let _ = self.host.set_frame_telemetry(false);
+            }
+        }
         self.reload_shaders(now);
         for (token, r) in self.host.project_poll(&mut self.processor) {
             let reply = self.pending_projects.remove(&token).flatten();
@@ -548,7 +598,7 @@ impl ControlService {
             let env = CommandEnvelope {
                 client: ClientId::SYSTEM,
                 seq: 0,
-                commands: vec![lux_commands::Command::Graph(
+                commands: vec![lux_commands::Command::graph(
                     lux_commands::GraphCommand::SetShaderSource {
                         graph: r.graph,
                         node: r.node,
@@ -658,6 +708,7 @@ impl ControlService {
         if let Some(p) = &o.patch {
             self.dirty = true;
             self.send(Outbound::Patch(Arc::new(p.clone())));
+            self.close_vanished_streams(StreamClosedReason::TargetRemoved);
         }
         if o.history_changed {
             self.send_history();
@@ -668,6 +719,65 @@ impl ControlService {
                 &Origin::system(),
                 &LiveOp::ReleaseLive { path: path.clone() },
             );
+        }
+    }
+
+    /// Ends the engine-side streams whose target left the document (A2 deviation 12): track
+    /// taps of removed tracks and node taps of removed graphs, hosts or nodes. Each frees its
+    /// preview slot, stops on the Preview thread and gets `stream.closed`, whose message names
+    /// the target as it was before the change.
+    fn close_vanished_streams(&mut self, reason: StreamClosedReason) {
+        let doc = self.processor.doc().clone();
+        let before = std::mem::replace(&mut self.tap_doc, doc.clone());
+        if self.track_taps.bound() == 0 && self.node_taps.is_empty() {
+            return;
+        }
+        let names = crate::names::Names::new(&before);
+        let what = |name: String| match reason {
+            StreamClosedReason::ProjectClosed => {
+                format!("{} is not in the opened project", capitalized(&name))
+            }
+            _ => format!("{} was removed", capitalized(&name)),
+        };
+        let mut ended: Vec<(ClientId, StreamClosedMsg)> = Vec::new();
+        for (client, stream_id, track) in self.track_taps.vanished(&doc) {
+            self.track_taps.close(client, stream_id);
+            ended.push((
+                client,
+                StreamClosedMsg {
+                    stream_id,
+                    kind: StreamKind::Pixels,
+                    reason,
+                    message: what(names.track(track)),
+                },
+            ));
+        }
+        let nodes = self.node_taps.vanished(&doc);
+        for (client, stream_id, r) in &nodes {
+            self.node_taps.close(*client, *stream_id);
+            ended.push((
+                *client,
+                StreamClosedMsg {
+                    stream_id: *stream_id,
+                    kind: StreamKind::NodeTap,
+                    reason,
+                    message: what(names.node(r.graph, &r.at, r.document_node())),
+                },
+            ));
+        }
+        if !nodes.is_empty()
+            && let Err(e) = self.host.set_node_taps(self.node_taps.requests())
+        {
+            tracing::warn!("node_tap slots not released: {e}");
+        }
+        for (client, msg) in ended {
+            if let Err(e) = self.preview_cmd(PreviewCmd::Close {
+                client,
+                stream_id: msg.stream_id,
+            }) {
+                tracing::debug!(stream = msg.stream_id, "closing an ended stream: {e}");
+            }
+            self.send(Outbound::StreamClosed { client, msg });
         }
     }
 
@@ -721,6 +831,11 @@ impl ControlService {
     fn handle(&mut self, req: ControlRequest) {
         let now = Instant::now();
         let client = req.client;
+        if let Some(name) = &req.origin.user
+            && self.client_names.get(&client).map(String::as_str) != Some(name.as_str())
+        {
+            self.client_names.insert(client, name.to_string());
+        }
         let session = self.clients.get(&client).copied().unwrap_or_default();
         let fire_and_forget = req.reply.is_none();
         let catalog = self.catalog.clone();
@@ -732,6 +847,7 @@ impl ControlService {
             }
             RequestBody::SessionExpired => {
                 self.clients.remove(&client);
+                self.client_names.remove(&client);
                 self.processor.forget_client(client);
                 Ok(ControlResponse::Empty)
             }
@@ -745,6 +861,12 @@ impl ControlService {
                     let _ = p.try_send(PreviewCmd::CloseClient { client });
                 }
                 self.track_taps.close_client(client);
+                if self.telemetry.active() {
+                    self.telemetry.close_client(client);
+                    if !self.telemetry.active() {
+                        let _ = self.host.set_frame_telemetry(false);
+                    }
+                }
                 if self.node_taps.close_client(client) > 0
                     && let Err(e) = self.host.set_node_taps(self.node_taps.requests())
                 {
@@ -1067,6 +1189,19 @@ impl ControlService {
             } => self.stream_open(client, *stream_id, spec, sink.clone()),
             RequestBody::StreamUpdate {
                 stream_id,
+                rate_hz,
+                params,
+                ..
+            } if self.telemetry.contains(client, *stream_id) => params
+                .as_ref()
+                .map(super::telemetry_frames::parse_params)
+                .transpose()
+                .map(|p| {
+                    self.telemetry.update(client, *stream_id, *rate_hz, p);
+                    ControlResponse::Empty
+                }),
+            RequestBody::StreamUpdate {
+                stream_id,
                 force_keyframe,
                 rate_hz,
                 params,
@@ -1098,6 +1233,15 @@ impl ControlService {
                         params,
                     })
                 })
+            }
+            RequestBody::StreamClose { stream_id }
+                if self.telemetry.contains(client, *stream_id) =>
+            {
+                self.telemetry.close(client, *stream_id);
+                if !self.telemetry.active() {
+                    let _ = self.host.set_frame_telemetry(false);
+                }
+                Ok(ControlResponse::Empty)
             }
             RequestBody::StreamClose { stream_id } => {
                 self.track_taps.close(client, *stream_id);
@@ -1206,14 +1350,19 @@ impl ControlService {
             // The tempo is document state (`/project/settings/bpm`, undoable and saved): the
             // command's batch reaches Render through `ControlHost::on_batch`.
             LiveOp::Transport(TransportOp::SetBpm { bpm }) => {
-                return self.set_doc_bpm(origin, *bpm);
+                return self.set_doc_bpm(origin, *bpm, None);
             }
             LiveOp::Transport(TransportOp::TapTempo) => {
                 let t = lux_core::MonoNs(
                     u64::try_from(self.tap_base.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 );
-                return match self.tap.tap(t) {
-                    Some(bpm) => self.set_doc_bpm(origin, bpm),
+                let bpm = self.tap.tap(t);
+                if self.tap.taps() == 1 {
+                    // The tap started a new run (first tap, or a restart after a pause).
+                    self.tap_run = self.tap_run.wrapping_add(1);
+                }
+                return match bpm {
+                    Some(bpm) => self.set_doc_bpm(origin, bpm, Some(self.tap_run)),
                     None => Ok(ControlResponse::Empty),
                 };
             }
@@ -1334,7 +1483,16 @@ impl ControlService {
     }
 
     /// Writes `bpm` to `/project/settings/bpm` as one undoable command from `origin`.
-    fn set_doc_bpm(&mut self, origin: &Origin, bpm: f64) -> Result<ControlResponse, LuxError> {
+    /// Sets `/project/settings/bpm`. The tempos of one tap run (`tap_run`) merge into one
+    /// history entry "Tap tempo" whose undo restores the tempo before the run (M1c-C1 §3.9):
+    /// they share an undo group of the tapping client, a gesture id outside the range clients
+    /// use ([`TAP_RUN_GROUP`]).
+    fn set_doc_bpm(
+        &mut self,
+        origin: &Origin,
+        bpm: f64,
+        tap_run: Option<u64>,
+    ) -> Result<ControlResponse, LuxError> {
         if !bpm.is_finite() {
             return Err(LuxError::invalid_params("bpm must be a finite number"));
         }
@@ -1350,9 +1508,18 @@ impl ControlService {
                     patch: serde_json::json!({ "bpm": bpm }),
                 },
             )],
-            label: Some("Set tempo".to_owned()),
+            label: Some(
+                if tap_run.is_some() {
+                    "Tap tempo"
+                } else {
+                    "Set tempo"
+                }
+                .to_owned(),
+            ),
             undo: lux_commands::UndoPolicy::default(),
-            group: None,
+            group: tap_run.map(|run| {
+                lux_commands::GroupRef::Gesture(lux_commands::GestureId(TAP_RUN_GROUP | run))
+            }),
             base_rev: None,
             dry_run: false,
             force: false,
@@ -1422,6 +1589,7 @@ impl ControlService {
                 reason: "project_open",
             });
             self.send_history();
+            self.close_vanished_streams(StreamClosedReason::ProjectClosed);
         }
         if let Some(report) = done.saved {
             self.dirty = false;
@@ -1441,8 +1609,7 @@ impl ControlService {
             .preview
             .as_ref()
             .ok_or_else(|| unavailable("pixel preview"))?;
-        p.try_send(cmd)
-            .map_err(|_| LuxError::Busy { retry_after_ms: 50 })?;
+        p.try_send(cmd).map_err(|_| LuxError::busy(50))?;
         Ok(ControlResponse::Empty)
     }
 
@@ -1493,6 +1660,19 @@ impl ControlService {
                     }
                 }
             }
+            StreamKind::Telemetry => {
+                let params = super::telemetry_frames::parse_params(&spec.params)?;
+                self.host.set_frame_telemetry(true)?;
+                self.telemetry.open(
+                    client,
+                    stream_id,
+                    params,
+                    spec.rate_hz,
+                    sink,
+                    Instant::now(),
+                );
+                Ok(ControlResponse::StreamOpened { stream_id })
+            }
             _ => Err(unavailable(&format!("{:?} streams", spec.kind))),
         }
     }
@@ -1514,7 +1694,11 @@ impl ControlService {
             return Err(unavailable("pixel preview"));
         }
         let track = resolve_track(self.processor.doc(), &params)?;
-        let grant = self.track_taps.open(client, stream_id, track)?;
+        let doc = self.processor.doc();
+        let names = crate::names::Names::new(doc);
+        let grant = self
+            .track_taps
+            .open(client, stream_id, track, &|t| names.track(t))?;
         if let Err(e) = self.preview_cmd(PreviewCmd::BindTrack {
             slot: grant.slot,
             binding: grant.binding,
@@ -1538,7 +1722,14 @@ impl ControlService {
             return Err(unavailable("node_tap streams (no preview thread)"));
         }
         self.host.check_node_tap(self.processor.doc(), tap)?;
-        let request = self.node_taps.open(client, stream_id, tap)?;
+        let names = &self.client_names;
+        let name_of = |c: ClientId| {
+            names
+                .get(&c)
+                .cloned()
+                .unwrap_or_else(|| format!("client {}", c.0))
+        };
+        let request = self.node_taps.open(client, stream_id, tap, &name_of)?;
         if let Err(e) = self.host.set_node_taps(self.node_taps.requests()) {
             self.node_tap_unbind(client, stream_id);
             return Err(e);
@@ -1574,6 +1765,18 @@ impl ControlService {
         })
         .map(|_| ())
     }
+}
+
+/// Undo-group gesture ids of tap-tempo runs: the run number with the top bit set, a range the
+/// Studio's gesture counters never reach, so a run does not merge into a client's gesture.
+const TAP_RUN_GROUP: u64 = 1 << 63;
+
+/// `name` with its first letter in upper case (`track "Glow"` → `Track "Glow"`).
+fn capitalized(name: &str) -> String {
+    let mut c = name.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 /// The content track `id` with clip slots (`NotFound` / `InvalidParams` naming `track`).
