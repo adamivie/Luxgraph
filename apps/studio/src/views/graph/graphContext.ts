@@ -28,6 +28,7 @@ import {
   EMPTY_DIAGNOSTICS,
   graphApiFor,
   type GraphQueryStore,
+  withRememberedTypes,
   type NodeDiagnostics as GraphApiDiagnostics,
 } from './graphApi';
 import { createGraphEditorStore, type GraphEditor, type GraphEditorStore } from './graphEditorStore';
@@ -77,7 +78,11 @@ export function useGraphRead(target: GraphTarget | null): GraphRead | null {
 
 /** Built-in catalogue plus the user types of the current root graph (`graph.node_types`, refetched when its shader nodes change). */
 export function useCatalogue(graph: EntityId | null): NodeCatalogue {
-  return useGraphQuery('nodeTypes', graph, null);
+  const services = useServices();
+  const fetched = useGraphQuery('nodeTypes', graph, null);
+  const memory = graphApiFor(services).userTypes;
+  const remembered = useSyncExternalStore(memory.subscribe, memory.snapshot, memory.snapshot);
+  return useMemo(() => withRememberedTypes(fetched, remembered), [fetched, remembered]);
 }
 
 /** `graph.types` of the root graph for the focused instance, refetched on `diag`/compile epochs. */

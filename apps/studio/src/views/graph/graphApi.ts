@@ -23,6 +23,7 @@ import {
   type GraphQuickFix,
   indexResolvedTypes,
   type NodeCatalogue,
+  type NodeDescriptor,
   type ResolvedTypes,
   withUserTypes,
 } from '@/model';
@@ -200,10 +201,13 @@ export class GraphQueryStore<T> {
   private readonly services: ShellServices;
   private readonly query: GraphQuery<T>;
   private readonly entries = new Map<string, Entry<T>>();
+  private readonly onValue: ((value: T) => void) | null;
 
-  constructor(services: ShellServices, query: GraphQuery<T>) {
+  /** `onValue` sees every parsed answer (the node types store feeds {@link UserTypeMemory}). */
+  constructor(services: ShellServices, query: GraphQuery<T>, onValue: ((value: T) => void) | null = null) {
     this.services = services;
     this.query = query;
+    this.onValue = onValue;
   }
 
   private static key(graph: EntityId, instance: unknown): string {
@@ -265,6 +269,7 @@ export class GraphQueryStore<T> {
         (res) => {
           if (seq !== entry.seq) return;
           fetched = this.query.parse(graph, res);
+          this.onValue?.(fetched);
           publish();
         },
         () => {
@@ -335,10 +340,66 @@ const NODE_TYPES_QUERY: GraphQuery<NodeCatalogue> = {
   },
 };
 
+/** User type descriptors a window remembers for catalogue lookups (LRU). */
+export const REMEMBERED_USER_TYPES = 64;
+
+/**
+ * The user type descriptors (`user.*`, e.g. `user.shader:<sha256>`) this window has seen: every
+ * `graph.node_types` answer, and the reflected descriptor of each shader source the editor
+ * applies. A document patch that changes a node's `ty` (a shader apply, its undo or redo)
+ * arrives before the debounced `graph.node_types` refetch; `useCatalogue` falls back to this
+ * memory for lookups in that gap, so the node card and the inspector never flash "Unknown type".
+ * Lookups only: the palette lists what the engine reports for the graph, never remembered types.
+ */
+export class UserTypeMemory {
+  private readonly map = new Map<string, NodeDescriptor>();
+  private snap: ReadonlyMap<string, NodeDescriptor> = new Map();
+  private readonly listeners = new Set<() => void>();
+
+  /** Adds (or refreshes the recency of) user descriptors; built-ins are ignored. */
+  remember(descriptors: readonly NodeDescriptor[]): void {
+    let changed = false;
+    for (const d of descriptors) {
+      if (!d.ty.startsWith('user.')) continue;
+      const had = this.map.get(d.ty);
+      this.map.delete(d.ty);
+      this.map.set(d.ty, had ?? d);
+      if (had === undefined) changed = true;
+    }
+    for (const oldest of this.map.keys()) {
+      if (this.map.size <= REMEMBERED_USER_TYPES) break;
+      this.map.delete(oldest);
+    }
+    if (!changed) return;
+    this.snap = new Map(this.map);
+    for (const l of [...this.listeners]) l();
+  }
+
+  /** The remembered descriptors by type; a new map on every addition (for `useSyncExternalStore`). */
+  readonly snapshot = (): ReadonlyMap<string, NodeDescriptor> => this.snap;
+
+  readonly subscribe = (fn: () => void): (() => void) => {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  };
+}
+
+/** `base` whose lookups fall back to `remembered` (its list and palette categories are unchanged). */
+export function withRememberedTypes(
+  base: NodeCatalogue,
+  remembered: ReadonlyMap<string, NodeDescriptor>,
+): NodeCatalogue {
+  if (remembered.size === 0) return base;
+  return { get: (ty) => base.get(ty) ?? remembered.get(ty), all: base.all, categories: base.categories };
+}
+
 interface Stores {
   readonly types: GraphQueryStore<ResolvedTypes | null>;
   readonly diagnostics: GraphQueryStore<NodeDiagnostics>;
   readonly nodeTypes: GraphQueryStore<NodeCatalogue>;
+  readonly userTypes: UserTypeMemory;
 }
 
 const perWindow = new WeakMap<ShellServices, Stores>();
@@ -347,10 +408,14 @@ const perWindow = new WeakMap<ShellServices, Stores>();
 export function graphApiFor(services: ShellServices): Stores {
   let s = perWindow.get(services);
   if (s === undefined) {
+    const userTypes = new UserTypeMemory();
     s = {
       types: new GraphQueryStore(services, TYPES_QUERY),
       diagnostics: new GraphQueryStore(services, DIAG_QUERY),
-      nodeTypes: new GraphQueryStore(services, NODE_TYPES_QUERY),
+      nodeTypes: new GraphQueryStore(services, NODE_TYPES_QUERY, (catalogue) => {
+        userTypes.remember(catalogue.all);
+      }),
+      userTypes,
     };
     perWindow.set(services, s);
   }

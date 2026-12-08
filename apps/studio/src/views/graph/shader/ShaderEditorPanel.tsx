@@ -44,6 +44,7 @@ import {
   memoKey,
   memoKeyParts,
   memoProjectPrefix,
+  parseDescriptor,
   parseMemo,
   type ReflectState,
   setShaderSourceOp,
@@ -52,6 +53,7 @@ import {
 } from '@/model';
 import { reportFailure, type ShellServices, useServices } from '@/shell';
 
+import { graphApiFor } from '../graphApi';
 import { useCatalogue, useGraphEditor, useGraphRead } from '../graphContext';
 import { useEditBlock } from '../panels/editAccess';
 import { type ParamPanelProps } from '../inspector/paramPanels';
@@ -321,6 +323,13 @@ function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps)
       });
       return;
     }
+    // The node's new type is known before `graph.node_types` refetches (no "Unknown type" flash).
+    const { ty, descriptor } = flushed.result;
+    const parsed =
+      typeof ty !== 'string' || typeof descriptor !== 'object' || descriptor === null
+        ? null
+        : parseDescriptor({ ...descriptor, ty });
+    if (parsed !== null) graphApiFor(services).userTypes.remember([parsed]);
     sent.current.add(t);
     setChip({ kind: 'applying', source: t });
     setRejection(null);

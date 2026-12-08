@@ -34,8 +34,11 @@ const marker = (glyph: string, color: string) =>
 /** The editor theme (dark). */
 export const shaderEditorTheme = EditorView.theme(
   {
+    // `&` is the theme's scope class, which CodeMirror also puts on the tooltip container it
+    // appends to `document.body` (`tooltips({ parent })`): a height there would stretch the
+    // page (the whole app scrolled). Only the editor itself fills its well.
+    '&.cm-editor': { height: '100%' },
     '&': {
-      height: '100%',
       color: vars.color.syntax.variable,
       backgroundColor: 'transparent',
       fontFamily: vars.type.mono.family,
@@ -53,8 +56,10 @@ export const shaderEditorTheme = EditorView.theme(
       { backgroundColor: vars.color.syntax.selection },
     '.cm-activeLine': { backgroundColor: vars.color.syntax.activeLine },
     '.cm-activeLineGutter': { backgroundColor: vars.color.syntax.activeLine, color: vars.color.text.primary },
+    // Opaque: the gutter is sticky, and text scrolled horizontally passes beneath it (a
+    // transparent gutter would draw line numbers over the code).
     '.cm-gutters': {
-      backgroundColor: 'transparent',
+      backgroundColor: vars.color.well.fill,
       color: vars.color.text.muted,
       borderRight: `1px solid ${vars.color.border.faint}`,
     },

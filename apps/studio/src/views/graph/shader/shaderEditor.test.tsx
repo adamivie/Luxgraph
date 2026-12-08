@@ -151,6 +151,41 @@ describe('WGSL shader editor panel', () => {
     );
   });
 
+  it('never shows the node as an unknown type between an apply and the node types refetch', async () => {
+    const h = shaderShell();
+    const view = await openEditor(h);
+    fireEvent.click(screen.getByRole('button', { name: 'Live' }));
+    let flashed = false;
+    const observer = new MutationObserver(() => {
+      if (document.body.textContent.includes('Unknown type')) flashed = true;
+    });
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+    try {
+      const next = FIELD.replace('0.25 range', '0.75 range');
+      replaceAll(view, next);
+      await screen.findByText('● Unapplied changes', {}, { timeout: 3000 });
+      act(() => {
+        fireEvent.keyDown(view.contentDOM, { key: 'Enter', ctrlKey: true });
+      });
+      await screen.findByText('✓ Applied', {}, { timeout: 3000 });
+      expect(h.m1a.engine.getAt(`/graphs/g2/nodes/${NODE}/ty`)).toBe(shaderType(next));
+      // Past the debounced `graph.node_types` refetch, then an engine undo back to the old type.
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 400));
+        await h.services.host.connection?.client.request('undo', {});
+      });
+      await waitFor(() => {
+        expect(view.state.doc.toString()).toBe(FIELD);
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 400));
+      });
+    } finally {
+      observer.disconnect();
+    }
+    expect(flashed).toBe(false);
+  });
+
   it('keeps a draft when the source changes elsewhere and offers to load it', async () => {
     const h = shaderShell();
     const view = await openEditor(h);

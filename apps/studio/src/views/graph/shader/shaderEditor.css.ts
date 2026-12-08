@@ -250,7 +250,8 @@ export const problemCode = style({ ...mono, fontSize: vars.type.mono.size.sm, co
 
 export const problemAt = style({ ...mono, fontSize: vars.type.mono.size.sm, color: vars.color.text.muted });
 
-export const problemMessage = style({ overflowWrap: 'anywhere', lineHeight: 1.4 });
+/** The message gets its own line under severity, code and position (readable in the narrow inspector). */
+export const problemMessage = style({ gridColumn: '2 / -1', overflowWrap: 'anywhere', lineHeight: 1.4 });
 
 export const problemsEmpty = style({
   margin: 0,
