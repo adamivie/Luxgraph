@@ -198,3 +198,26 @@ test('the large editor keeps the draft; two Escapes release the keyboard; axe pa
   const results = await new AxeBuilder({ page }).include('main').analyze();
   expect(results.violations.map((v) => `${v.id}: ${v.help}`)).toEqual([]);
 });
+
+test('the editor keeps the page fixed and its gutter opaque over horizontally scrolled code', async ({
+  page,
+  engine,
+}) => {
+  await connect(page, engine);
+  const canvas = await openGraph(page, 'Shaders');
+  await addFieldShader(page, engine, canvas);
+  const panel = page.getByTestId('shader-editor');
+  // CodeMirror's tooltip container (appended to <body> with the theme's scope class) must not
+  // take room: the Studio is a fixed full-window app, the document never scrolls.
+  const page0 = await page.evaluate(() => [document.documentElement.scrollHeight, window.innerHeight]);
+  expect(page0[0]).toBe(page0[1]);
+  // A long line scrolls under the sticky gutter: the gutter is painted, the code does not show through.
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(`\n// ${'wide '.repeat(60)}`);
+  await page.keyboard.press('End');
+  const scroller = panel.locator('.cm-scroller');
+  await expect.poll(() => scroller.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+  const gutterBg = await panel.locator('.cm-gutters').evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(gutterBg).toMatch(/^rgb\(/);
+  expect(await page.evaluate(() => document.scrollingElement?.scrollTop ?? -1)).toBe(0);
+});

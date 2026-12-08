@@ -31,6 +31,27 @@ const TONE: Readonly<Record<BuildBanner['tone'], StatusBannerTone>> = {
   info: 'info',
 };
 
+/**
+ * What the user is told after `engine.gpu_retry` (`GpuRetryResult {started, detail}`): the
+ * banner itself only changes once the engine is back on the GPU, so a retry that could not
+ * start (e.g. the engine runs with `--gpu off`) says why instead of doing nothing visible.
+ */
+export function retryNote(
+  method: string,
+  res: unknown,
+): { readonly severity: 'info' | 'warn'; readonly message: string } | null {
+  if (method !== 'engine.gpu_retry' || typeof res !== 'object' || res === null) return null;
+  const r = res as Readonly<Record<string, unknown>>;
+  const detail = typeof r['detail'] === 'string' && r['detail'] !== '' ? r['detail'] : null;
+  if (r['started'] === true) {
+    return { severity: 'info', message: `Retrying the GPU${detail === null ? '' : `: ${detail}`}.` };
+  }
+  if (r['started'] === false) {
+    return { severity: 'warn', message: `The GPU was not retried${detail === null ? '.' : `: ${detail}.`}` };
+  }
+  return null;
+}
+
 export function ShaderBuildBanner({
   status,
   readOnlyReason,
@@ -51,8 +72,10 @@ export function ShaderBuildBanner({
     }
     setBusy(true);
     client.request(method, params).then(
-      () => {
+      (res: unknown) => {
         setBusy(false);
+        const note = retryNote(method, res);
+        if (note !== null) services.toasts.push({ ...note, key: 'shader:gpu-retry' });
         onChanged?.();
       },
       (err: unknown) => {

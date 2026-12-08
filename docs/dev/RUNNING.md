@@ -129,12 +129,14 @@ sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-
 export CARGO_TARGET_DIR=$PWD/target                             # every cargo command
 pnpm install && pnpm -C apps/studio build                       # the Studio build the app embeds
 node apps/studio/src-tauri/scripts/stage-engine.mjs             # build + stage lux-engine as the sidecar
-(cd apps/studio/src-tauri && cargo run)                         # the app: spawns or attaches to an engine
-(cd apps/studio/src-tauri && cargo run -- ~/shows/tonight)      # …with a project
+cd apps/studio/src-tauri
+cargo run --features custom-protocol                            # the app: spawns or attaches to an engine
+cargo run --features custom-protocol -- ~/shows/tonight         # …with a project
 ```
 
-Rebuild `dist/` before `cargo run` after Studio changes: a debug build of the app embeds it
-(`pnpm tauri:dev` serves it from Vite instead).
+`--features custom-protocol` embeds `dist/` (rebuild it after Studio changes). Without the
+feature a debug build loads the Vite dev server (`build.devUrl`, http://localhost:5173) and,
+with none running, shows "Could not connect to localhost"; `pnpm tauri:dev` starts both.
 
 **Spawn or attach.** With no engine running for this user, the app starts its own (chip
 "Engine: running", popover "Connected to the engine."). To try attach mode, start an engine

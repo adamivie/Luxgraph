@@ -7,6 +7,7 @@ import { type Diagnostic } from '@/gen/proto';
 import { LineIndex, shaderTemplates } from '@/model';
 
 import { sortDiagnostics } from './diagnosticOrder';
+import { retryNote } from './ShaderBuildBanner';
 import { nodeOfTarget } from './focusRequest';
 import { minimalChange } from './ShaderCodeEditor';
 import { shaderCompletionSource } from './shaderCompletions';
@@ -188,5 +189,22 @@ describe('palette templates', () => {
     expect(templateFlavour(templateType('image'))).toBe('image');
     expect(templateFlavour('lux.gen.solid@1')).toBeNull();
     expect(templateDescriptorJson(t, null)).toBeNull();
+  });
+});
+
+describe('Retry GPU feedback', () => {
+  it('says why a retry did not start, and that one did', () => {
+    expect(retryNote('engine.gpu_retry', { started: false, detail: 'the engine was started with --gpu off' })).toEqual({
+      severity: 'warn',
+      message: 'The GPU was not retried: the engine was started with --gpu off.',
+    });
+    expect(retryNote('engine.gpu_retry', { started: true, detail: 'creating a GPU device in the background' })).toEqual(
+      {
+        severity: 'info',
+        message: 'Retrying the GPU: creating a GPU device in the background.',
+      },
+    );
+    expect(retryNote('shader.enable', { was_suspect: true })).toBeNull();
+    expect(retryNote('engine.gpu_retry', null)).toBeNull();
   });
 });

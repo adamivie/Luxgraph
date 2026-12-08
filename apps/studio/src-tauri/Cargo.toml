@@ -85,11 +85,15 @@ tauri-plugin-window-state = "2.5.1"
 tauri-plugin-dialog = "2.9.0"
 
 [features]
+# Embeds the Studio build (`../dist`) and serves it on `tauri://localhost`, as `tauri build`
+# does. Without it a debug build loads `build.devUrl` (the Vite dev server of `pnpm tauri:dev`),
+# so a plain `cargo run` needs `--features custom-protocol` (RUNNING.md §0, desktop app).
+custom-protocol = ["tauri/custom-protocol"]
 # Compiles the `smoke_report` IPC command and `LUX_STUDIO_SMOKE` exit path used by the
 # headless launch check (docs/dev/M1c-B3.md §4.9). Never enabled in release bundles. It also
-# embeds the Studio build (`tauri/custom-protocol`, what `tauri build` enables), so the check
-# runs the bundled assets on `tauri://localhost` rather than the Vite dev server.
-smoke = ["tauri/custom-protocol"]
+# embeds the Studio build (`custom-protocol`), so the check runs the bundled assets on
+# `tauri://localhost` rather than the Vite dev server.
+smoke = ["custom-protocol"]
 
 [lints]
 workspace = true

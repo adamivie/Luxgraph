@@ -5,7 +5,7 @@
 //! ```text
 //! Probing ──runtime file valid & pid alive & /health ok──► Attached{spawned_by_us:false}
 //! Probing ──no file / stale──► Spawning ──runtime file of our pid & /health ok within 10 s──► Attached{spawned_by_us:true}
-//! Spawning ──timeout / exit 0,3,4,5 / spawn error──► Failed (log tail, "Start in safe mode")
+//! Spawning ──timeout / exit 0,2,3,4,5 / spawn error──► Failed (log tail, "Start in safe mode")
 //! Spawning ──other exit (crash)──► Restarting (restart policy below)
 //! Attached ──exit≠0 or /health fails 3× (1 s apart), spawned_by_us──► Restarting{n}
 //! Restarting ──after backoff 1 s, 2 s, 4 s──► Spawning
@@ -28,6 +28,9 @@ use crate::{Endpoint, SidecarError};
 pub mod exit {
     /// Clean shutdown (`sys.shutdown`, SIGTERM).
     pub const OK: i32 = 0;
+    /// Bad arguments or an unusable default project directory (e.g. "exists but is not a
+    /// LuxGraph project"): the same start fails the same way, so it is never retried.
+    pub const USAGE: i32 = 2;
     /// The port could not be bound.
     pub const BIND: i32 = 3;
     /// The project is locked by another engine.
@@ -575,7 +578,7 @@ impl Machine {
                 if let Some(e) = Self::exit_error(code) {
                     return self.fail(e, Vec::new());
                 }
-                if code == Some(exit::OK) {
+                if code == Some(exit::OK) || code == Some(exit::USAGE) {
                     return self.fail(SidecarError::ExitedEarly(code), Vec::new());
                 }
                 self.crashed(code, Vec::new(), now)
@@ -915,6 +918,7 @@ mod tests {
             (4, SidecarError::ProjectLocked),
             (5, SidecarError::ProjectUnloadable),
             (0, SidecarError::ExitedEarly(Some(0))),
+            (2, SidecarError::ExitedEarly(Some(2))),
         ] {
             let t0 = Instant::now();
             let mut m = Machine::new(cfg());

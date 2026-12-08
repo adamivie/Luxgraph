@@ -383,7 +383,7 @@ Members:
 ```
 Probing ──runtime file valid & pid alive & /health ok──► Attached{spawned_by_us:false}
 Probing ──no file / stale──► Spawning ──runtime file of our pid + /health ok within 10 s──► Attached{spawned_by_us:true}
-Spawning ──timeout / exit 3,4,5 / spawn error──► Failed(reason, log tail)        "Start" / "Start in safe mode" / log
+Spawning ──timeout / exit 0,2,3,4,5 / spawn error──► Failed(reason, log tail)    "Start" / "Start in safe mode" / log
 Attached ──exit≠0 or /health fails 3× (1 s apart), spawned_by_us──► Restarting{n} ──backoff 1 s, 2 s, 4 s──► Spawning
 Restarting ──more than 3 restarts within 120 s──► Failed(CrashLoop)
 Attached ──exit 0 (sys.shutdown)──► Stopped                                       "Start engine"
@@ -406,7 +406,9 @@ any ──"Connect to remote engine…"──► External{url}
   exits. Readiness = the runtime file whose `pid` is the child's appears in the runtime dir
   and `/health` answers (the stdout announce line is in the log for humans).
 * **Engine exit codes** (RUNNING §7): 0 clean → `Stopped`; 3 bind / 4 locked / 5 unloadable →
-  `Failed` immediately (restarting cannot help); 70 (gave up after in-process restarts) and
+  `Failed` immediately (restarting cannot help); 2 (usage: e.g. the default project directory
+  exists but is not a project) during start → `Failed` immediately (verification fix: it used
+  to crash-loop three times first); 70 (gave up after in-process restarts) and
   signals → restart policy. Safe mode on restart is the engine's own crash-loop decision (01
   §16.5); the user can force it with "Restart in safe mode".
 * **Health** (`health.rs`): `GET http://127.0.0.1:<port>/api/v1/health`, 1 s timeout, ureq
