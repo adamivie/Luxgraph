@@ -42,7 +42,13 @@ export type DecoderInMsg =
   /** The stream was (re)opened: forget its keyframe and seq. */
   | { readonly t: 'reset_stream'; readonly streamId: number }
   /** The stream was closed: free its decoder and pool. */
-  | { readonly t: 'close_stream'; readonly streamId: number };
+  | { readonly t: 'close_stream'; readonly streamId: number }
+  /**
+   * A consumer of the stream went away without returning its buffers (a viewport worker
+   * that was terminated holds them for good): forget them, so the pool can allocate again.
+   * The decoder state is kept, so the stream carries on with its next frame.
+   */
+  | { readonly t: 'reclaim'; readonly streamId: number };
 
 export interface DecodedFrameMsg {
   readonly t: 'pixels';
@@ -230,6 +236,11 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
         case 'close_stream':
           streams.delete(msg.streamId);
           return;
+        case 'reclaim': {
+          const s = streams.get(msg.streamId);
+          if (s !== undefined) s.allocated = s.free.length;
+          return;
+        }
       }
     },
     stats() {

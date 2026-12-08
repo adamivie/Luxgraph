@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { tokens } from '../tokens';
 import { litSegments, PeakHold, segmentLayout } from './meterMath';
-import { dragValue, keyboardValue, snap, stepDecimals, wheelValue } from './slider';
+import { dragValue, keyboardValue, snap, stepDecimals, wheelValue } from './valueRange';
 import { createToastQueue, type Timers, toastDuration } from './toastQueue';
 import { formatValue, parseValueInput } from './valueFormat';
 

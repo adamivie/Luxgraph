@@ -1,4 +1,4 @@
-import { snap, stepDecimals, type ValueRange } from './slider';
+import { snap, stepDecimals, type ValueRange } from './valueRange';
 
 /**
  * Typed numeric entry with units for `ValueField` (07 §7.3): parsing what the

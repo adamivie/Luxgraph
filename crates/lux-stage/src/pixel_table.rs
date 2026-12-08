@@ -20,9 +20,25 @@ use crate::hash::{StableHasher, emitter_hash, mix64};
 use crate::transform::{Affine3, resolve_assemblies};
 
 /// Topology version: changes when N, order or identity of pixels changes.
+///
+/// A content hash cut to [`VERSION_BITS`] bits (see [`version_of`]).
 pub type TopologyVersion = u64;
 /// Geometry version: changes when any position changes.
+///
+/// A content hash cut to [`VERSION_BITS`] bits (see [`version_of`]).
 pub type GeometryVersion = u64;
+
+/// Width of [`TopologyVersion`] and [`GeometryVersion`]. Versions travel as JSON numbers
+/// (`stage.layout`, `stage.emitters`, `Conflict` details, 06 C-5) and clients send them back
+/// for stale checks; 53 bits round-trip exactly through an IEEE-754 double (a JavaScript
+/// `number`), so a version read in the Studio compares equal on the engine.
+pub const VERSION_BITS: u32 = 53;
+
+/// The version for a finished content hash: its low [`VERSION_BITS`] bits.
+#[must_use]
+pub const fn version_of(hash: u64) -> u64 {
+    hash & ((1 << VERSION_BITS) - 1)
+}
 
 /// `PixelTable::flags` bits (03 §8.1 `PixelFlags`).
 pub mod pixel_flags {
@@ -274,10 +290,10 @@ impl PixelTable {
     pub fn empty() -> Self {
         let mut h = StableHasher::new();
         h.u32(0);
-        let topo_version = h.finish();
+        let topo_version = version_of(h.finish());
         Self {
             topo_version,
-            geom_version: StableHasher::new().u64(topo_version).finish(),
+            geom_version: version_of(StableHasher::new().u64(topo_version).finish()),
             len: 0,
             padded_len: 0,
             pos: AlignedBuf::filled(0, [0.0; 4]),
@@ -747,13 +763,13 @@ pub fn compile_pixel_table(
     for &p in &strand_list {
         h.u32(p);
     }
-    let topo_version = h.finish();
+    let topo_version = version_of(h.finish());
     let mut g = StableHasher::new();
     g.u64(topo_version);
     for p in &pos {
         g.f32(p[0]).f32(p[1]).f32(p[2]);
     }
-    let geom_version = g.finish();
+    let geom_version = version_of(g.finish());
 
     let table = PixelTable {
         topo_version,
@@ -1015,6 +1031,13 @@ mod tests {
             (t1.topo_version, t1.geom_version),
             (t4.topo_version, t4.geom_version)
         );
+        // Versions are JSON numbers a JavaScript client sends back: they fit in 53 bits.
+        for t in [&t1, &t2, &t3, &PixelTable::empty()] {
+            assert!(t.topo_version < 1 << VERSION_BITS);
+            assert!(t.geom_version < 1 << VERSION_BITS);
+            assert_eq!(t.topo_version as f64 as u64, t.topo_version);
+            assert_eq!(t.geom_version as f64 as u64, t.geom_version);
+        }
         // Seeds follow identity, not index.
         let pr = t3
             .emitter(&EmitterId::Prop(crate::test_util::pid(1)))

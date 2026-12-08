@@ -68,6 +68,26 @@ describe('decode host', () => {
     }
   });
 
+  it('reclaim forgets buffers a vanished consumer kept, so the stream delivers again', () => {
+    const { out, host, send } = setup();
+    for (const t of [0, 1, 2]) send(t);
+    // The consumer (a terminated viewport worker) never returns these three buffers.
+    send(3);
+    expect(out.filter((m) => m.t === 'pixels')).toHaveLength(3);
+    expect(host.stats()).toEqual([{ streamId: 3, delivered: 3, poolStarved: 1 }]);
+    host.handle({ t: 'reclaim', streamId: 3 });
+    const raw = send(4);
+    const last = out.at(-1);
+    expect(last?.t).toBe('pixels');
+    if (last?.t === 'pixels') expect(new Uint8Array(last.buffer, 0, last.length)).toEqual(raw);
+    expect(host.stats()).toEqual([{ streamId: 3, delivered: 4, poolStarved: 1 }]);
+    // The budget holds again: three new buffers in flight, the next frame is dropped.
+    for (const t of [5, 6]) send(t);
+    send(7);
+    expect(host.stats()).toEqual([{ streamId: 3, delivered: 6, poolStarved: 2 }]);
+    host.handle({ t: 'reclaim', streamId: 99 });
+  });
+
   it('asks for a keyframe after a lost frame', () => {
     const { out, host, enc } = setup();
     const msgs = [0, 1, 2].map((t) => enc.encode(gradientFrame(50, 3, t), 0n));

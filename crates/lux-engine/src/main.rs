@@ -41,6 +41,7 @@ fn main() -> ExitCode {
         Command::Doctor(args) => lux_engine::control::doctor(args),
         Command::Token(args) => lux_engine::control::token(args),
         Command::Project(args) => lux_engine::control::project(args),
+        Command::ExportPoints(args) => lux_engine::control::export_points(args),
     };
     match result {
         Ok(()) => ExitCode::from(exit::OK),

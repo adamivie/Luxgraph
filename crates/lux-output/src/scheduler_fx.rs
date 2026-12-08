@@ -5,6 +5,7 @@
 //! Overlays never touch the latch: each packet body is transformed into a preallocated
 //! scratch slot and that slot is sent, so a held frame is never dimmed twice.
 
+use std::io;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 
@@ -193,6 +194,15 @@ impl OutputRtPackage {
     /// request) is smaller than the largest burst it has to absorb: all FrameLocked devices on
     /// the socket fire together, plus the largest FreeRun device (04 §11.3).
     pub(super) fn check_send_buffers(&mut self) {
+        self.check_send_buffers_with(UdpSender::send_buffer_size);
+    }
+
+    /// The W0424 check of [`Self::build`] against an explicit read-back of each socket's
+    /// `SO_SNDBUF` (`actual`), replacing earlier W0424 findings. The OS floors and caps the
+    /// requested size differently on every platform, so tests drive the check through this to
+    /// raise (or not raise) W0424 the same way everywhere.
+    pub fn check_send_buffers_with(&mut self, actual: impl Fn(&UdpSender) -> io::Result<usize>) {
+        self.diagnostics.retain(|d| d.code != "W0424");
         for (si, sock) in self.sockets.iter().enumerate() {
             let mut locked = 0usize;
             let mut free_max = 0usize;
@@ -218,7 +228,7 @@ impl OutputRtPackage {
             if names == 0 || burst == 0 {
                 continue;
             }
-            match sock.send_buffer_size() {
+            match actual(sock) {
                 Ok(actual) if actual < burst => self.diagnostics.push(
                     Diagnostic::warning(
                         "W0424",

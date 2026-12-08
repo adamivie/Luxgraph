@@ -299,6 +299,7 @@ mod tests {
                 group: None,
                 base_rev: None,
                 dry_run: false,
+                force: false,
             },
             &Origin::system(),
             &catalog,

@@ -636,6 +636,43 @@ pub fn check(args: &CheckArgs) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// `lux-engine export-points` (03 §20 `csv_points`): compiles the project offline and writes
+/// every pixel's emitter, wire node, world position, strand and address (universe/channel, or
+/// the stream byte for DDP) as CSV.
+///
+/// # Errors
+/// Load / compile failures, or [`EngineError::Io`] writing the output.
+pub fn export_points(args: &crate::cli::ExportPointsArgs) -> Result<(), EngineError> {
+    let opts = EngineOptions {
+        hz: args.hz,
+        ..EngineOptions::new(&args.project)
+    };
+    let prepared = prepare(&opts)?;
+    log_diagnostics(prepared.diagnostics());
+    let show = prepared.show();
+    let map = lux_output::address::AddressMap::build(
+        &show.output_plan,
+        &show.stage.patch,
+        show.stage.table().len,
+    );
+    let csv = crate::stage_service::export_points(show, &prepared.document, &map).csv;
+    match &args.out {
+        Some(path) => std::fs::write(path, csv).map_err(|source| EngineError::Io {
+            context: format!("writing {}", path.display()),
+            source,
+        }),
+        None => {
+            use std::io::Write as _;
+            std::io::stdout()
+                .write_all(csv.as_bytes())
+                .map_err(|source| EngineError::Io {
+                    context: "writing standard output".to_owned(),
+                    source,
+                })
+        }
+    }
+}
+
 fn print_diagnostic(d: &lux_core::Diagnostic) {
     let target = d
         .target

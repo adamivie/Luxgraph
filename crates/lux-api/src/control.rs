@@ -259,6 +259,13 @@ pub enum RequestBody {
     Patch(crate::patch::PatchRequest),
     /// `patch.fix` (09 C.5): apply a guardrail's one-click fix as one undoable batch.
     PatchFix(crate::patch::PatchFixParams),
+    /// `output.wire_byte` (M1c B7a): light one wire byte of a port's first pixel.
+    WireByte(crate::patch::WireByteParams),
+    /// `output.color_order.apply` (M1c B7b): write the wizard's colour order as one batch.
+    ColorOrderApply(crate::patch::ColorOrderApplyParams),
+    /// `stage.emitters` / `stage.selection.resolve` / `stage.canvases` / `stage.buffer_map` /
+    /// `stage.export_points` (M1c B1, B3–B5).
+    Stage(crate::stage::StageRequest),
     /// `stream.open` (`pixels`, `node_tap`, …; `values` streams are served by the API):
     /// the API allocates `stream_id` (unique per connection, stable across a resume) and the
     /// engine's Preview thread feeds encoded frames for it into `sink`.

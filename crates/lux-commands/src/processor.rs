@@ -227,6 +227,7 @@ impl CommandProcessor {
             limits: &self.config.limits,
             strict,
             replay: false,
+            force: env.force,
             warnings: Vec::new(),
         };
         let (before, exec) = execute(&mut self.doc, &env.commands, &mut cx)?;
@@ -363,6 +364,7 @@ impl CommandProcessor {
             limits: &self.config.limits,
             strict: false,
             replay: true,
+            force: false,
             warnings: Vec::new(),
         };
         let (_, mut exec) = execute(&mut self.doc, commands, &mut cx)?;
@@ -391,6 +393,7 @@ impl CommandProcessor {
             group: None,
             base_rev: Some(base_rev),
             dry_run: false,
+            force: false,
         };
         let outcome = BatchOutcome {
             result: ApplyResult {
@@ -688,6 +691,7 @@ impl CommandProcessor {
                 group: Some(group),
                 base_rev: None,
                 dry_run: false,
+                force: false,
             };
             match self.apply_batch(env, origin, catalog, false, now) {
                 Ok(o) => outcome = Some(o),

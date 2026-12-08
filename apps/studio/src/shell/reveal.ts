@@ -54,7 +54,23 @@ export function useReveal(): (t: RevealTarget) => void {
           ui.getState().select({ k: 'track', id: t.k === 'track' ? t.id : t.track });
           break;
         case 'controller':
+        case 'port':
           navigate(MODES.output.path);
+          ui.getState().select(t);
+          break;
+        case 'bus':
+          navigate(MODES.perform.path);
+          ui.getState().select(t);
+          break;
+        case 'prop':
+        case 'group':
+        case 'assembly':
+        case 'subprop':
+        case 'canvas':
+        case 'scenery':
+        case 'view':
+        case 'selection':
+          navigate(MODES.stage.path);
           ui.getState().select(t);
           break;
         case 'graph':

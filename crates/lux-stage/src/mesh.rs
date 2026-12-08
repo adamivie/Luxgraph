@@ -15,6 +15,18 @@
 //!
 //! Vertices are deduplicated by position within [`DEDUP_TOLERANCE`] **file units** (0.1 mm for
 //! metre files such as glTF), keeping the first occurrence, so file order is preserved.
+//!
+//! **Texture coordinates** ([`load_mesh`], for `CustomUv { source: MeshUv }` canvases, 03
+//! §10.2) use the OBJ convention: origin at the bottom-left of the image, `v` up.
+//!
+//! - **OBJ:** `vt u v` lines, attached to a vertex by the first face corner `f v/vt…` that
+//!   names both (global, 1-based or negative relative indices).
+//! - **PLY:** the vertex element's `u`/`v`, `s`/`t` or `texture_u`/`texture_v` properties.
+//! - **glTF:** the primitive's `TEXCOORD_0` accessor: float, or normalized unsigned byte /
+//!   short, `VEC2`; glTF's top-left origin is flipped (`v' = 1 − v`).
+//!
+//! A vertex without coordinates has `uv: None`. A deduplicated vertex keeps the coordinates
+//! of its first occurrence that has some.
 
 use std::collections::HashMap;
 
@@ -44,12 +56,36 @@ fn bad(msg: impl Into<String>) -> MeshError {
     MeshError::Malformed(msg.into())
 }
 
+/// One mesh vertex: position in file units and its texture coordinates, if the file has
+/// them (OBJ convention, see the module docs).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct MeshVertex {
+    /// Position (file units).
+    pub pos: [f32; 3],
+    /// Texture coordinates.
+    pub uv: Option<[f32; 2]>,
+}
+
+impl MeshVertex {
+    const fn at(pos: [f32; 3]) -> Self {
+        Self { pos, uv: None }
+    }
+}
+
 /// Loads the deduplicated vertices of mesh `index` (file units; the caller applies
 /// `unit_scale`).
 ///
 /// # Errors
 /// [`MeshError`].
 pub fn load_vertices(bytes: &[u8], index: u32) -> Result<Vec<[f32; 3]>, MeshError> {
+    Ok(load_mesh(bytes, index)?.iter().map(|v| v.pos).collect())
+}
+
+/// [`load_vertices`] with texture coordinates.
+///
+/// # Errors
+/// [`MeshError`].
+pub fn load_mesh(bytes: &[u8], index: u32) -> Result<Vec<MeshVertex>, MeshError> {
     let raw = if bytes.starts_with(b"glTF") {
         glb(bytes, index)?
     } else if bytes.starts_with(b"ply") {
@@ -71,14 +107,16 @@ pub fn load_vertices(bytes: &[u8], index: u32) -> Result<Vec<[f32; 3]>, MeshErro
     Ok(dedup(&raw))
 }
 
-/// Keeps the first of every cluster of vertices closer than [`DEDUP_TOLERANCE`].
-fn dedup(v: &[[f32; 3]]) -> Vec<[f32; 3]> {
+/// Keeps the first of every cluster of vertices closer than [`DEDUP_TOLERANCE`]; a kept vertex
+/// without texture coordinates takes those of the first later duplicate that has some.
+fn dedup(v: &[MeshVertex]) -> Vec<MeshVertex> {
     let tol = f64::from(DEDUP_TOLERANCE);
     #[allow(clippy::cast_possible_truncation)] // quantised grid key
     let key = |p: [f32; 3]| p.map(|c| (f64::from(c) / tol).floor() as i64);
     let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
-    let mut out: Vec<[f32; 3]> = Vec::new();
-    'outer: for &p in v {
+    let mut out: Vec<MeshVertex> = Vec::new();
+    'outer: for &vert in v {
+        let p = vert.pos;
         let k = key(p);
         for dx in -1..=1 {
             for dy in -1..=1 {
@@ -91,11 +129,17 @@ fn dedup(v: &[[f32; 3]]) -> Vec<[f32; 3]> {
                         continue;
                     };
                     for &i in list {
-                        let q = out[i as usize];
+                        let Some(kept) = out.get_mut(i as usize) else {
+                            continue;
+                        };
+                        let q = kept.pos;
                         let d2: f64 = (0..3)
                             .map(|a| (f64::from(p[a]) - f64::from(q[a])).powi(2))
                             .sum();
                         if d2 <= tol * tol {
+                            if kept.uv.is_none() {
+                                kept.uv = vert.uv;
+                            }
                             continue 'outer;
                         }
                     }
@@ -104,9 +148,13 @@ fn dedup(v: &[[f32; 3]]) -> Vec<[f32; 3]> {
         }
         let i = u32::try_from(out.len()).unwrap_or(u32::MAX);
         grid.entry(k).or_default().push(i);
-        out.push(p);
+        out.push(vert);
     }
     out
+}
+
+fn check_uv(uv: [f32; 2]) -> Option<[f32; 2]> {
+    uv.iter().all(|c| c.is_finite()).then_some(uv)
 }
 
 fn check_vertex(p: [f32; 3]) -> Result<[f32; 3], MeshError> {
@@ -126,10 +174,22 @@ fn looks_like_obj(t: &str) -> bool {
     })
 }
 
-fn obj(text: &str, index: u32) -> Result<Vec<[f32; 3]>, MeshError> {
+/// A 1-based (or negative, relative to the current count) OBJ index → 0-based.
+fn obj_index(s: &str, count: usize) -> Option<usize> {
+    let i: i64 = s.parse().ok()?;
+    match i {
+        0 => None,
+        i if i > 0 => usize::try_from(i - 1).ok().filter(|&i| i < count),
+        i => count.checked_sub(usize::try_from(i.unsigned_abs()).ok()?),
+    }
+}
+
+fn obj(text: &str, index: u32) -> Result<Vec<MeshVertex>, MeshError> {
     let mut mesh = 0u32;
     let mut seen_object = false;
-    let mut out = Vec::new();
+    // Every vertex of the file (face indices are global), with its mesh.
+    let mut all: Vec<(u32, MeshVertex)> = Vec::new();
+    let mut texcoords: Vec<[f32; 2]> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let mut it = line.split_whitespace();
         match it.next() {
@@ -139,7 +199,7 @@ fn obj(text: &str, index: u32) -> Result<Vec<[f32; 3]>, MeshError> {
                 }
                 seen_object = true;
             }
-            Some("v") if mesh == index => {
+            Some("v") => {
                 let mut p = [0.0f32; 3];
                 for c in &mut p {
                     *c = it
@@ -147,9 +207,36 @@ fn obj(text: &str, index: u32) -> Result<Vec<[f32; 3]>, MeshError> {
                         .and_then(|s| s.parse().ok())
                         .ok_or_else(|| bad(format!("line {}: bad vertex", n + 1)))?;
                 }
-                out.push(check_vertex(p)?);
-                if out.len() > MAX_MESH_VERTICES {
+                all.push((mesh, MeshVertex::at(check_vertex(p)?)));
+                if all.len() > MAX_MESH_VERTICES {
                     return Err(bad("too many vertices"));
+                }
+            }
+            Some("vt") => {
+                let u = it.next().and_then(|s| s.parse().ok());
+                let v = it.next().and_then(|s| s.parse().ok()).or(Some(0.0));
+                let (Some(u), Some(v)) = (u, v) else {
+                    return Err(bad(format!("line {}: bad texture coordinate", n + 1)));
+                };
+                texcoords.push([u, v]);
+                if texcoords.len() > MAX_MESH_VERTICES {
+                    return Err(bad("too many texture coordinates"));
+                }
+            }
+            Some("f") => {
+                for corner in it {
+                    let mut parts = corner.split('/');
+                    let vi = parts.next().and_then(|s| obj_index(s, all.len()));
+                    let ti = parts
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .and_then(|s| obj_index(s, texcoords.len()));
+                    if let (Some(vi), Some(ti)) = (vi, ti)
+                        && let Some((_, vert)) = all.get_mut(vi)
+                        && vert.uv.is_none()
+                    {
+                        vert.uv = texcoords.get(ti).copied().and_then(check_uv);
+                    }
                 }
             }
             _ => {}
@@ -158,7 +245,11 @@ fn obj(text: &str, index: u32) -> Result<Vec<[f32; 3]>, MeshError> {
     if index > mesh {
         return Err(MeshError::NoMesh(index));
     }
-    Ok(out)
+    Ok(all
+        .into_iter()
+        .filter(|(m, _)| *m == index)
+        .map(|(_, v)| v)
+        .collect())
 }
 
 // ---------------------------------------------------------------- PLY
@@ -239,7 +330,7 @@ struct PlyElement {
     has_list: bool,
 }
 
-fn ply(bytes: &[u8]) -> Result<Vec<[f32; 3]>, MeshError> {
+fn ply(bytes: &[u8]) -> Result<Vec<MeshVertex>, MeshError> {
     // Header is ASCII up to and including "end_header\n".
     let end = bytes
         .windows(10)
@@ -319,6 +410,12 @@ fn ply(bytes: &[u8]) -> Result<Vec<[f32; 3]>, MeshError> {
             .ok_or_else(|| bad(format!("vertex has no {n}")))
     };
     let axes = [find("x")?, find("y")?, find("z")?];
+    let uv_axes = [("u", "v"), ("s", "t"), ("texture_u", "texture_v")]
+        .iter()
+        .find_map(|(u, v)| {
+            let at = |n: &str| ve.props.iter().position(|p| p.0 == n);
+            Some([at(u)?, at(v)?])
+        });
     let mut out = Vec::with_capacity(ve.count);
     #[allow(clippy::cast_possible_truncation)] // file values → f32 positions
     match format {
@@ -336,11 +433,16 @@ fn ply(bytes: &[u8]) -> Result<Vec<[f32; 3]>, MeshError> {
                     .collect::<Result<_, _>>()
                     .map_err(|_| bad("bad vertex value"))?;
                 let get = |i: usize| vals.get(i).copied().ok_or_else(|| bad("short vertex row"));
-                out.push(check_vertex([
+                let pos = check_vertex([
                     get(axes[0])? as f32,
                     get(axes[1])? as f32,
                     get(axes[2])? as f32,
-                ])?);
+                ])?;
+                let uv = match uv_axes {
+                    Some([u, v]) => check_uv([get(u)? as f32, get(v)? as f32]),
+                    None => None,
+                };
+                out.push(MeshVertex { pos, uv });
             }
         }
         PlyFormat::Le | PlyFormat::Be => {
@@ -362,11 +464,13 @@ fn ply(bytes: &[u8]) -> Result<Vec<[f32; 3]>, MeshError> {
             }
             for r in 0..ve.count {
                 let base = start + r * row;
-                let v = axes.map(|a| {
+                let read = |a: usize| {
                     let o = base + offsets[a];
                     ve.props[a].1.read(&bytes[o..], be) as f32
-                });
-                out.push(check_vertex(v)?);
+                };
+                let pos = check_vertex(axes.map(read))?;
+                let uv = uv_axes.and_then(|uv| check_uv(uv.map(read)));
+                out.push(MeshVertex { pos, uv });
             }
         }
     }
@@ -382,7 +486,7 @@ fn le_u32(b: &[u8], at: usize) -> Result<u32, MeshError> {
     Ok(u32::from_le_bytes(a))
 }
 
-fn glb(bytes: &[u8], index: u32) -> Result<Vec<[f32; 3]>, MeshError> {
+fn glb(bytes: &[u8], index: u32) -> Result<Vec<MeshVertex>, MeshError> {
     if le_u32(bytes, 4)? != 2 {
         return Err(MeshError::Format);
     }
@@ -421,27 +525,140 @@ fn opt_usize(v: Option<&serde_json::Value>, what: &str) -> Result<usize, MeshErr
     }
 }
 
-fn gltf_json(text: &str, glb_bin: Option<&[u8]>, index: u32) -> Result<Vec<[f32; 3]>, MeshError> {
+/// Buffer access of one glTF document (decoded `data:` buffers are cached).
+struct GltfBuffers<'a> {
+    accessors: &'a [serde_json::Value],
+    views: &'a [serde_json::Value],
+    buffers: &'a [serde_json::Value],
+    glb_bin: Option<&'a [u8]>,
+    decoded: HashMap<usize, Vec<u8>>,
+}
+
+impl GltfBuffers<'_> {
+    /// Reads accessor `ai` as `N` components per element, normalised to `f32`: `FLOAT`, and
+    /// with `allow_normalized` also normalized `UNSIGNED_BYTE` / `UNSIGNED_SHORT`
+    /// (glTF 2.0 §3.11). `None` elements are absent (no buffer view: all zeros).
+    fn read<const N: usize>(
+        &mut self,
+        ai: usize,
+        ty: &str,
+        allow_normalized: bool,
+        limit: usize,
+    ) -> Result<Vec<[f32; N]>, MeshError> {
+        let acc = self
+            .accessors
+            .get(ai)
+            .ok_or_else(|| bad("accessor out of range"))?;
+        if acc.get("type").and_then(serde_json::Value::as_str) != Some(ty) {
+            return Err(bad(format!("accessor {ai} must be {ty}")));
+        }
+        let normalized = acc
+            .get("normalized")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let (comp, scale) = match acc.get("componentType").and_then(serde_json::Value::as_u64) {
+            Some(5126) => (4usize, None),
+            Some(5121) if allow_normalized && normalized => (1, Some(255.0f32)),
+            Some(5123) if allow_normalized && normalized => (2, Some(65_535.0f32)),
+            _ => {
+                return Err(bad(format!(
+                    "accessor {ai} has an unsupported component type"
+                )));
+            }
+        };
+        let count = as_usize(acc.get("count"), "accessor count")?;
+        if count > limit {
+            return Err(bad("too many vertices"));
+        }
+        let Some(vi) = acc.get("bufferView") else {
+            // No buffer view: all zeros (glTF 2.0 §3.6.2.3).
+            return Ok(vec![[0.0f32; N]; count]);
+        };
+        let vi = as_usize(Some(vi), "bufferView")?;
+        let view = self
+            .views
+            .get(vi)
+            .ok_or_else(|| bad("bufferView out of range"))?;
+        let bi = as_usize(view.get("buffer"), "buffer")?;
+        let view_off = opt_usize(view.get("byteOffset"), "byteOffset")?;
+        let view_len = as_usize(view.get("byteLength"), "byteLength")?;
+        let elem = comp * N;
+        // Vertex attribute elements are 4-byte aligned (glTF 2.0 §3.6.2.4).
+        let stride = match opt_usize(view.get("byteStride"), "byteStride")? {
+            0 => elem.next_multiple_of(4),
+            s => s,
+        };
+        if stride < elem {
+            return Err(bad("byteStride below the element size"));
+        }
+        let acc_off = opt_usize(acc.get("byteOffset"), "accessor byteOffset")?;
+        let glb = self
+            .glb_bin
+            .filter(|_| bi == 0 && self.buffers.first().and_then(|b| b.get("uri")).is_none());
+        let buffer: &[u8] = match glb {
+            Some(b) => b,
+            None => {
+                if let std::collections::hash_map::Entry::Vacant(e) = self.decoded.entry(bi) {
+                    let uri = self
+                        .buffers
+                        .get(bi)
+                        .and_then(|b| b.get("uri"))
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| bad("buffer has no uri"))?;
+                    e.insert(data_uri(uri)?);
+                }
+                self.decoded.get(&bi).map(Vec::as_slice).unwrap_or_default()
+            }
+        };
+        let view_bytes = buffer
+            .get(view_off..view_off.saturating_add(view_len))
+            .ok_or_else(|| bad("bufferView exceeds buffer"))?;
+        let mut out = Vec::with_capacity(count);
+        for k in 0..count {
+            let o = acc_off.saturating_add(k.saturating_mul(stride));
+            let e = view_bytes
+                .get(o..o.saturating_add(elem))
+                .ok_or_else(|| bad("accessor exceeds bufferView"))?;
+            let mut v = [0.0f32; N];
+            for (c, slot) in v.iter_mut().enumerate() {
+                let b = e
+                    .get(c * comp..(c + 1) * comp)
+                    .ok_or_else(|| bad("accessor exceeds bufferView"))?;
+                *slot = match (comp, scale) {
+                    (1, Some(s)) => f32::from(b[0]) / s,
+                    (2, Some(s)) => f32::from(u16::from_le_bytes([b[0], b[1]])) / s,
+                    _ => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                };
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+}
+
+fn gltf_json(text: &str, glb_bin: Option<&[u8]>, index: u32) -> Result<Vec<MeshVertex>, MeshError> {
     let doc: serde_json::Value =
         serde_json::from_str(text).map_err(|e| bad(format!("glTF JSON: {e}")))?;
     let list = |k: &str| doc.get(k).and_then(serde_json::Value::as_array);
     let meshes = list("meshes").ok_or(MeshError::NoMesh(index))?;
     let mesh = meshes.get(index as usize).ok_or(MeshError::NoMesh(index))?;
-    let accessors = list("accessors").ok_or_else(|| bad("no accessors"))?;
-    let views = list("bufferViews").ok_or_else(|| bad("no bufferViews"))?;
-    let buffers = list("buffers").ok_or_else(|| bad("no buffers"))?;
-    let mut decoded: HashMap<usize, Vec<u8>> = HashMap::new();
-    let mut out = Vec::new();
+    let mut bufs = GltfBuffers {
+        accessors: list("accessors").ok_or_else(|| bad("no accessors"))?,
+        views: list("bufferViews").ok_or_else(|| bad("no bufferViews"))?,
+        buffers: list("buffers").ok_or_else(|| bad("no buffers"))?,
+        glb_bin,
+        decoded: HashMap::new(),
+    };
+    let mut out: Vec<MeshVertex> = Vec::new();
     let prims = mesh
         .get("primitives")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| bad("mesh has no primitives"))?;
     for prim in prims {
-        let ai = as_usize(
-            prim.get("attributes").and_then(|a| a.get("POSITION")),
-            "POSITION",
-        )?;
-        let acc = accessors
+        let attrs = prim.get("attributes");
+        let ai = as_usize(attrs.and_then(|a| a.get("POSITION")), "POSITION")?;
+        let acc = bufs
+            .accessors
             .get(ai)
             .ok_or_else(|| bad("accessor out of range"))?;
         if acc.get("componentType").and_then(serde_json::Value::as_u64) != Some(5126)
@@ -449,58 +666,28 @@ fn gltf_json(text: &str, glb_bin: Option<&[u8]>, index: u32) -> Result<Vec<[f32;
         {
             return Err(bad("POSITION must be float VEC3"));
         }
-        let count = as_usize(acc.get("count"), "accessor count")?;
-        if count.saturating_add(out.len()) > MAX_MESH_VERTICES {
-            return Err(bad("too many vertices"));
-        }
-        let Some(vi) = acc.get("bufferView") else {
-            // No buffer view: all zeros (glTF 2.0 §3.6.2.3).
-            out.extend(std::iter::repeat_n([0.0f32; 3], count));
-            continue;
-        };
-        let vi = as_usize(Some(vi), "bufferView")?;
-        let view = views
-            .get(vi)
-            .ok_or_else(|| bad("bufferView out of range"))?;
-        let bi = as_usize(view.get("buffer"), "buffer")?;
-        let view_off = opt_usize(view.get("byteOffset"), "byteOffset")?;
-        let view_len = as_usize(view.get("byteLength"), "byteLength")?;
-        let stride = match opt_usize(view.get("byteStride"), "byteStride")? {
-            0 => 12,
-            s => s,
-        };
-        if stride < 12 {
-            return Err(bad("byteStride below 12"));
-        }
-        let acc_off = opt_usize(acc.get("byteOffset"), "accessor byteOffset")?;
-        let buffer: &[u8] = match (bi, glb_bin) {
-            (0, Some(b)) if buffers.first().and_then(|b| b.get("uri")).is_none() => b,
-            _ => {
-                if let std::collections::hash_map::Entry::Vacant(e) = decoded.entry(bi) {
-                    let uri = buffers
-                        .get(bi)
-                        .and_then(|b| b.get("uri"))
-                        .and_then(serde_json::Value::as_str)
-                        .ok_or_else(|| bad("buffer has no uri"))?;
-                    e.insert(data_uri(uri)?);
+        let limit = MAX_MESH_VERTICES.saturating_sub(out.len());
+        let pos = bufs.read::<3>(ai, "VEC3", false, limit)?;
+        let uv = match attrs.and_then(|a| a.get("TEXCOORD_0")) {
+            Some(t) => {
+                let ti = as_usize(Some(t), "TEXCOORD_0")?;
+                let uv = bufs.read::<2>(ti, "VEC2", true, MAX_MESH_VERTICES)?;
+                if uv.len() != pos.len() {
+                    return Err(bad("TEXCOORD_0 and POSITION counts differ"));
                 }
-                decoded.get(&bi).map(Vec::as_slice).unwrap_or_default()
+                Some(uv)
             }
+            None => None,
         };
-        let view_bytes = buffer
-            .get(view_off..view_off.saturating_add(view_len))
-            .ok_or_else(|| bad("bufferView exceeds buffer"))?;
-        for k in 0..count {
-            let o = acc_off.saturating_add(k.saturating_mul(stride));
-            let s = view_bytes
-                .get(o..o.saturating_add(12))
-                .ok_or_else(|| bad("accessor exceeds bufferView"))?;
-            let (f, _) = s.as_chunks::<4>();
-            out.push(check_vertex([
-                f32::from_le_bytes(f[0]),
-                f32::from_le_bytes(f[1]),
-                f32::from_le_bytes(f[2]),
-            ])?);
+        for (k, p) in pos.into_iter().enumerate() {
+            let uv = uv
+                .as_ref()
+                .and_then(|t| t.get(k))
+                .and_then(|t| check_uv([t[0], 1.0 - t[1]]));
+            out.push(MeshVertex {
+                pos: check_vertex(p)?,
+                uv,
+            });
         }
     }
     Ok(out)
@@ -665,6 +852,134 @@ mod tests {
         assert!(load_vertices(&glb, 0).is_err());
     }
 
+    fn uvs(v: &[MeshVertex]) -> Vec<Option<[f32; 2]>> {
+        v.iter().map(|v| v.uv).collect()
+    }
+
+    #[test]
+    fn obj_texture_coordinates_follow_face_corners() {
+        // Vertex 3 is named by a face corner without a vt; vertex 4 only by a negative index.
+        let text = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nvt 0.25 0.5\nvt 0.75 1\nvt 0.1 0.2\n\
+                    f 1/1 2/2/1 3\nf -1/-1 1/3\nv 0.00001 0 0\nf 5/3 2 3\n";
+        let m = load_mesh(text.as_bytes(), 0).unwrap();
+        // The duplicate of vertex 1 is merged; vertex 1 keeps its first coordinates.
+        assert_eq!(m.len(), 4);
+        assert_eq!(
+            uvs(&m),
+            vec![Some([0.25, 0.5]), Some([0.75, 1.0]), None, Some([0.1, 0.2])]
+        );
+        // Global indices across objects: the face of object 1 names vertices of object 0.
+        let two = "o a\nv 0 0 0\nvt 0.5 0.5\no b\nv 3 3 3\nf 2/1 1/1\n";
+        assert_eq!(
+            uvs(&load_mesh(two.as_bytes(), 1).unwrap()),
+            vec![Some([0.5, 0.5])]
+        );
+        assert_eq!(
+            uvs(&load_mesh(two.as_bytes(), 0).unwrap()),
+            vec![Some([0.5, 0.5])]
+        );
+        // Out-of-range and zero indices are ignored, never a panic.
+        let odd = "v 0 0 0\nvt 1 1\nf 0/1 9/1 1/9 -5/-5\n";
+        assert_eq!(uvs(&load_mesh(odd.as_bytes(), 0).unwrap()), vec![None]);
+        assert!(load_mesh(b"v 0 0 0\nvt x\n", 0).is_err());
+    }
+
+    #[test]
+    fn ply_texture_coordinates() {
+        for (u, v) in [("u", "v"), ("s", "t"), ("texture_u", "texture_v")] {
+            let ascii = format!(
+                "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float {u}\nproperty float {v}\nend_header\n0 0 0 0 0\n1 0 0 1 0\n0 1 0 0 1\n"
+            );
+            let m = load_mesh(ascii.as_bytes(), 0).unwrap();
+            assert_eq!(
+                uvs(&m),
+                vec![Some([0.0, 0.0]), Some([1.0, 0.0]), Some([0.0, 1.0])],
+                "{u}/{v}"
+            );
+        }
+        let mut b = b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nproperty ushort s\nproperty ushort t\nend_header\n".to_vec();
+        for c in [1.0f32, 2.0, 3.0] {
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+        b.extend_from_slice(&3u16.to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes());
+        let m = load_mesh(&b, 0).unwrap();
+        assert_eq!(
+            m,
+            vec![MeshVertex {
+                pos: [1.0, 2.0, 3.0],
+                uv: Some([3.0, 4.0])
+            }]
+        );
+        // No coordinates: `None`, positions unchanged.
+        let plain = "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n1 2 3\n";
+        assert_eq!(uvs(&load_mesh(plain.as_bytes(), 0).unwrap()), vec![None]);
+    }
+
+    /// A glTF document: positions (float VEC3) then texture coordinates as `uv_type`
+    /// (5126 float, 5123 normalized ushort, 5121 normalized ubyte) in one data-URI buffer.
+    fn gltf_uv_doc(uv_type: u32, uv: &[[f32; 2]]) -> String {
+        let mut bin = tri_bin(0);
+        let pos_len = bin.len();
+        let (comp, stride) = match uv_type {
+            5126 => (4, 8),
+            5123 => (2, 4),
+            _ => (1, 4),
+        };
+        for t in uv {
+            let start = bin.len();
+            for c in t {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                match comp {
+                    4 => bin.extend_from_slice(&c.to_le_bytes()),
+                    2 => bin.extend_from_slice(&((c * 65_535.0).round() as u16).to_le_bytes()),
+                    _ => bin.push((c * 255.0).round() as u8),
+                }
+            }
+            bin.resize(start + stride, 0);
+        }
+        let len = bin.len();
+        let uri = format!("data:application/octet-stream;base64,{}", encode64(&bin));
+        let uv_len = len - pos_len;
+        let norm = if uv_type == 5126 {
+            ""
+        } else {
+            r#","normalized":true"#
+        };
+        format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"uri":"{uri}","byteLength":{len}}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{pos_len}}},
+                           {{"buffer":0,"byteOffset":{pos_len},"byteLength":{uv_len},"byteStride":{stride}}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                         {{"bufferView":1,"componentType":{uv_type},"count":{n},"type":"VEC2"{norm}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}}}}]}}]}}"#,
+            n = uv.len()
+        )
+    }
+
+    #[test]
+    fn gltf_texcoord_0_is_flipped_to_bottom_left() {
+        let uv = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        // glTF (0, 0) is the top-left corner: v' = 1 − v.
+        let want = vec![Some([0.0, 1.0]), Some([1.0, 1.0]), Some([0.0, 0.0])];
+        for ty in [5126, 5123, 5121] {
+            let doc = gltf_uv_doc(ty, &uv);
+            let m = load_mesh(doc.as_bytes(), 0).unwrap();
+            assert_eq!(uvs(&m), want, "component type {ty}");
+            assert_eq!(m.iter().map(|v| v.pos).collect::<Vec<_>>(), TRI.to_vec());
+        }
+        // A count mismatch is malformed; a non-normalized integer type is unsupported.
+        let doc = gltf_uv_doc(5126, &uv[..2]);
+        assert!(load_mesh(doc.as_bytes(), 0).is_err());
+        let doc = gltf_uv_doc(5123, &uv).replace(r#","normalized":true"#, "");
+        assert!(load_mesh(doc.as_bytes(), 0).is_err());
+        // Without TEXCOORD_0 every vertex has `None`.
+        let bin = tri_bin(0);
+        let uri = format!("data:application/octet-stream;base64,{}", encode64(&bin));
+        let plain = gltf_doc(Some(&uri), bin.len(), 12);
+        assert_eq!(uvs(&load_mesh(plain.as_bytes(), 0).unwrap()), vec![None; 3]);
+    }
+
     #[test]
     fn base64_round_trip() {
         for n in 0..10u8 {
@@ -688,15 +1003,18 @@ mod tests {
         #[test]
         fn dedup_keeps_first_and_separates(points in prop::collection::vec(
             prop::array::uniform3(-10i32..10), 0..60)) {
-            let v: Vec<[f32; 3]> = points.iter().map(|p| p.map(|c| c as f32 * 0.01)).collect();
-            let d = dedup(&v);
+            let v: Vec<MeshVertex> = points
+                .iter()
+                .map(|p| MeshVertex::at(p.map(|c| c as f32 * 0.01)))
+                .collect();
+            let d: Vec<[f32; 3]> = dedup(&v).iter().map(|v| v.pos).collect();
             for (i, a) in d.iter().enumerate() {
                 for b in &d[i + 1..] {
                     prop_assert!(a != b);
                 }
             }
             for p in &v {
-                prop_assert!(d.contains(p));
+                prop_assert!(d.contains(&p.pos));
             }
         }
     }

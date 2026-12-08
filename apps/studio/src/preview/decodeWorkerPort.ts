@@ -2,7 +2,7 @@ import { type DecoderInMsg, type DecoderOutMsg } from './decodeHost';
 
 /** Main-thread handle to the decode worker. */
 export interface DecodeWorkerHandle {
-  /** Control messages: `release`, `geometry_epoch`, `reset_stream`, `close_stream`. */
+  /** Control messages: `release`, `geometry_epoch`, `reset_stream`, `close_stream`, `reclaim`. */
   readonly post: (msg: Exclude<DecoderInMsg, { t: 'frame' }>, transfer?: Transferable[]) => void;
   /** Hands over the port on which encoded frames arrive (its other end goes to the net worker). */
   readonly attachInput: (port: MessagePort) => void;

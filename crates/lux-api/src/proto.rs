@@ -6,7 +6,9 @@
 //! `schema.get`). Document payloads stay canonical JSON (`unknown` in TS).
 //!
 //! `u64` fields (revs, epochs, nanoseconds) are emitted as TS `number`: they stay below 2^53
-//! in practice (M1a-interfaces §7).
+//! in practice (M1a-interfaces §7). Stage topology / geometry versions are content hashes cut
+//! to 53 bits by construction (`lux_stage::VERSION_BITS`), so a client can send one back for a
+//! stale check and it compares exactly.
 
 use std::collections::BTreeSet;
 
@@ -270,6 +272,73 @@ pub struct EngineStatus {
     /// Active test-pattern / identify overlays (04 §10.8.1; absent when none).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<crate::patch::ActiveOverlay>,
+    /// Show lock (01 §14.4, 07 §14), set by the API from `sys.config.set`; absent when off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_lock: Option<ShowLockInfo>,
+}
+
+/// An engaged show lock: document edits are refused (`ShowLocked`) for clients without the
+/// `show_lock` permission until an admin releases it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShowLockInfo {
+    /// Client that engaged the lock.
+    pub by: u32,
+    /// Its display name.
+    pub name: String,
+    /// When, in milliseconds since the Unix epoch.
+    #[specta(type = Number)]
+    pub since_ms: u64,
+}
+
+/// `sys.config.set` params (admin).
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct SysConfigSetParams {
+    /// Engage (`true`) or release (`false`) the show lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_lock: Option<bool>,
+}
+
+/// `presence.set` params: what this client is looking at, fanned out on `presence`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct PresenceSetParams {
+    /// Workspace / mode (`"stage"`, `"patch"`, …).
+    pub mode: String,
+    /// Selected objects (`SelRef` JSON, opaque to the engine).
+    #[serde(default)]
+    #[specta(type = Vec<Unknown>)]
+    pub selection: Vec<Value>,
+    /// Camera (opaque to the engine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Unknown>)]
+    pub camera: Option<Value>,
+}
+
+/// One client's presence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct PresenceEntry {
+    /// Client.
+    pub client: u32,
+    /// Display name.
+    pub name: String,
+    /// Workspace / mode.
+    pub mode: String,
+    /// Selected objects.
+    #[specta(type = Vec<Unknown>)]
+    pub selection: Vec<Value>,
+    /// Camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Unknown>)]
+    pub camera: Option<Value>,
+}
+
+/// `presence` topic: every connected client's latest presence (a full snapshot, so
+/// latest-wins delivery never loses a client).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct PresenceMsg {
+    /// Clients in id order.
+    pub clients: Vec<PresenceEntry>,
 }
 
 /// Render backend kind (01 §8.4).
@@ -1215,9 +1284,32 @@ pub struct PixelGeometryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[specta(type = Option<Number>)]
     pub geom: Option<u64>,
-    /// Comma-separated optional fields (`pos` is always present): `emitter`, `flags`.
+    /// Comma-separated sections: `pos`, `emitter`, `flags`, `pos_local`, `node`,
+    /// `native_xy`, `uv` (default `pos,emitter,flags`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<String>,
+    /// Canvas whose uv the `uv` section carries (required with `uv`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<String>)]
+    #[schemars(with = "Option<String>")]
+    pub canvas: Option<lux_core::id::CanvasId>,
+}
+
+impl PixelGeometryParams {
+    /// The requested sections.
+    ///
+    /// # Errors
+    /// [`crate::LuxError::InvalidParams`] for an unknown section, or `uv` without `canvas`.
+    pub fn sections(&self) -> Result<crate::lxpg::LxpgFields, crate::LuxError> {
+        let f = crate::lxpg::LxpgFields::parse(self.fields.as_deref())
+            .map_err(|f| crate::LuxError::invalid_params(format!("unknown field `{f}`")))?;
+        if f.has(crate::lxpg::LxpgFields::UV) && self.canvas.is_none() {
+            return Err(crate::LuxError::invalid_params(
+                "the `uv` section needs a `canvas`",
+            ));
+        }
+        Ok(f)
+    }
 }
 
 /// `params.list` params.

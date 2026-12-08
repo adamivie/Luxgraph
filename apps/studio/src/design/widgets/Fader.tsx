@@ -5,7 +5,7 @@ import { type GlowSource } from '../glow/GlowDriver';
 import { glowInlineStyle, useGlow } from '../glow/useGlow';
 import { tokens } from '../tokens';
 import * as css from './fader.css';
-import { fromNorm, toNorm, type ValueRange } from './slider';
+import { fromNorm, toNorm, type ValueRange } from './valueRange';
 import { cx, type DemoState, flag, inlineVars } from './types';
 import { useSliderInput } from './useSliderInput';
 

@@ -13,10 +13,18 @@
 //! **What runs on the stage side.** Generated geometry is cached per prop by
 //! `(model, hidden_nodes, reverse)`, so a transform edit regenerates nothing; the table pass,
 //! kNN, buffers and canvases are linear in the pixel count and are rebuilt from the cached
-//! geometry. The patch `Arc`s are reused when the topology is unchanged. The result is therefore
-//! the *same value* a full compile produces (property-tested), and the savings of the fast path
-//! are downstream: [`StageChange::is_geometry_only`] tells the engine to skip the state remap,
-//! keep the output plan and upload `GeometryOnly`.
+//! geometry. The patch `Arc`s are reused when the topology is unchanged. The savings of the fast
+//! path are downstream: [`StageChange::is_geometry_only`] tells the engine to skip the state
+//! remap, keep the output plan and upload `GeometryOnly`.
+//!
+//! **The invariant.** A compile is a pure function of the stage *and* the canvas Auto
+//! resolution history ([`crate::canvas::CanvasHistory`], 03 L10/Q9: a recomputed Auto size is
+//! adopted only above a 25 % change, so the size depends on what was adopted before). Every
+//! other cache is transparent. The property test therefore states: an incremental compile is
+//! the *same value* as a fresh full compile seeded with the same history
+//! ([`StageCompiler::with_canvas_history`]); and against a history-free compile, the only
+//! difference allowed is an Auto canvas size kept within 25 % of the fresh one, with
+//! everything else of that slot following from it.
 //!
 //! **Owner:** stage agent (M1e).
 
@@ -122,15 +130,38 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::doc::{EmitterId, Prop};
+    use crate::canvas::{AUTO_HYSTERESIS, CanvasSlotData};
+    use crate::doc::{
+        AspectPolicy, Canvas, CanvasBounds, CanvasProjection, CanvasResolution, EdgeMode,
+        EmitterId, FootprintMode, Prop, SelectionExpr,
+    };
     use crate::test_util::{line, matrix, pid, stage};
 
+    const CANVAS: u128 = 77;
+
     fn base() -> Stage {
-        stage(vec![
+        let mut s = stage(vec![
             line(1, "A", 6, 2, &["x"]),
             matrix(2, "M", 3, 4, 1),
             line(3, "B", 4, 1, &[]),
-        ])
+        ]);
+        let id = lux_core::id::CanvasId::from_u128(CANVAS);
+        s.canvases.insert(
+            id,
+            Canvas {
+                id,
+                name: "Front".into(),
+                members: SelectionExpr::All,
+                projection: CanvasProjection::default(),
+                bounds: CanvasBounds::Fit { margin: 0.0 },
+                resolution: CanvasResolution::Auto { max: 512 },
+                aspect: AspectPolicy::Fit,
+                filter: None,
+                footprint: FootprintMode::Knn,
+                edge: EdgeMode::Clamp,
+            },
+        );
+        s
     }
 
     #[derive(Clone, Debug)]
@@ -141,6 +172,12 @@ mod tests {
         Disable(u128, bool),
         Reorder,
         Retag(u128),
+        /// Line length (spacing) change: moves the Auto canvas size by `percent`.
+        Stretch(u128, u8),
+        /// Canvas margin edit (definition change: adopts the fresh size).
+        Margin(u8),
+        /// `FitCanvasToMembers`: freeze the current fit bounds.
+        FitToMembers,
     }
 
     fn arb_edit() -> impl Strategy<Value = Edit> {
@@ -151,7 +188,16 @@ mod tests {
             (1u128..4, any::<bool>()).prop_map(|(p, b)| Edit::Disable(p, b)),
             Just(Edit::Reorder),
             (1u128..4).prop_map(Edit::Retag),
+            (prop_oneof![Just(1u128), Just(3)], 70u8..160).prop_map(|(p, pc)| Edit::Stretch(p, pc)),
+            (0u8..4).prop_map(Edit::Margin),
+            Just(Edit::FitToMembers),
         ]
+    }
+
+    fn canvas_mut(s: &mut Stage) -> &mut Canvas {
+        s.canvases
+            .get_mut(&lux_core::id::CanvasId::from_u128(CANVAS))
+            .unwrap()
     }
 
     fn prop_mut(s: &mut Stage, p: u128) -> &mut Prop {
@@ -192,8 +238,43 @@ mod tests {
                 prop_mut(s, *p).tags.push(crate::doc::Tag("y".into()));
                 d.membership = true;
             }
+            Edit::Stretch(p, pc) => {
+                if let crate::doc::PropModel::Line(l) = &mut prop_mut(s, *p).model {
+                    l.length_m *= f32::from(*pc) / 100.0;
+                }
+                d.geometry.insert(EmitterId::Prop(pid(*p)));
+            }
+            Edit::Margin(m) => {
+                canvas_mut(s).bounds = CanvasBounds::Fit {
+                    margin: f32::from(*m) * 0.05,
+                };
+                d.canvases.insert(lux_core::id::CanvasId::from_u128(CANVAS));
+            }
+            Edit::FitToMembers => {
+                let fit = StageCompiler::new().compile(s).canvases.slots[0].fit_bounds;
+                canvas_mut(s).bounds = CanvasBounds::Fixed {
+                    min: fit[0],
+                    max: fit[1],
+                };
+                d.canvases.insert(lux_core::id::CanvasId::from_u128(CANVAS));
+            }
         }
         d
+    }
+
+    /// Hysteresis bound: `adopted` is `fresh`, or within 25 % of it on both axes.
+    fn within_hysteresis(slot: &CanvasSlotData) -> Result<(), TestCaseError> {
+        let adopted = slot.sampling.size;
+        let fresh = slot.auto_fresh.unwrap_or(adopted);
+        for a in 0..2 {
+            #[allow(clippy::cast_precision_loss)]
+            let (p, f) = (adopted[a] as f32, fresh[a] as f32);
+            prop_assert!(
+                (f - p).abs() <= AUTO_HYSTERESIS * p,
+                "adopted {adopted:?} vs fresh {fresh:?}"
+            );
+        }
+        Ok(())
     }
 
     fn same(a: &CompiledStage, b: &CompiledStage) -> Result<(), TestCaseError> {
@@ -213,20 +294,42 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
-        /// Incremental compiles through random edit sequences equal fresh full compiles, and
-        /// the reported change matches the versions.
+        /// Incremental compiles through random edit sequences equal fresh full compiles seeded
+        /// with the same canvas history; against history-free compiles they differ at most by
+        /// Auto canvas sizes kept within the 25 % hysteresis; and the reported change matches
+        /// the versions.
         #[test]
-        fn incremental_equals_full(edits in prop::collection::vec(arb_edit(), 1..8)) {
+        fn incremental_equals_full(edits in prop::collection::vec(arb_edit(), 1..10)) {
             let mut s = base();
             let mut inc = StageCompiler::new();
             let all = StageDirtyDetail { topology: true, ..StageDirtyDetail::default() };
             let (mut last, first) = inc.compile_incremental(&StageCompileCx { stage: &s, detail: &all });
             prop_assert!(first.topology);
+            same(&last, &StageCompiler::new().compile(&s))?;
             for e in &edits {
                 let d = apply(&mut s, e);
+                let history = inc.canvas_history();
                 let (next, change) = inc.compile_incremental(&StageCompileCx { stage: &s, detail: &d });
-                let full = StageCompiler::new().compile(&s);
+                // 1. The invariant: equal to a full compile with the same history.
+                let full = StageCompiler::new().with_canvas_history(history).compile(&s);
                 same(&next, &full)?;
+                // 2. Against a history-free compile: only the hysteresis may differ.
+                let fresh = StageCompiler::new().compile(&s);
+                prop_assert_eq!(next.canvases.slots.len(), fresh.canvases.slots.len());
+                for (a, b) in next.canvases.slots.iter().zip(&fresh.canvases.slots) {
+                    prop_assert_eq!(a.auto_fresh, b.auto_fresh, "fresh sizes ignore history");
+                    prop_assert_eq!(b.auto_fresh, Some(b.sampling.size));
+                    within_hysteresis(a)?;
+                    if a.sampling.size == b.sampling.size {
+                        prop_assert_eq!(a, b, "same adopted size, same slot");
+                    }
+                }
+                // 3. A definition edit always adopts the fresh size.
+                if matches!(e, Edit::Margin(_) | Edit::FitToMembers)
+                    && last.canvases.slots[0].def_hash != next.canvases.slots[0].def_hash
+                {
+                    prop_assert_eq!(next.canvases.slots[0].auto_fresh, Some(next.canvases.slots[0].sampling.size));
+                }
                 prop_assert_eq!(change.topology, last.table().topo_version != next.table().topo_version);
                 if matches!(e, Edit::Move(..)) {
                     prop_assert!(change.is_geometry_only() || change.is_empty() || !change.topology);

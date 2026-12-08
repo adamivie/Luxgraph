@@ -313,3 +313,6 @@ export const viewportPanel = style({
   height: '100px',
   padding: '14px',
 });
+
+/** Fixed-height frame for the tree list demo (the tree virtualises inside it). */
+export const treeBox = style({ width: '300px', height: '220px', display: 'grid' });

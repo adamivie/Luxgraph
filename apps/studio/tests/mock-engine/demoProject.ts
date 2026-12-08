@@ -26,7 +26,14 @@ export function demoDocument(name = 'Demo Show'): Record<string, Json> {
   return {
     project: { name, notes: '' },
     stage: {
-      props: { p1: { id: 'p1', name: 'Truss' } },
+      props: {
+        p1: {
+          id: 'p1',
+          name: 'Truss',
+          model: { type: 'Line', nodes: 50, strings: 1, length_m: 2, spacing: 'Centers' },
+          transform: { translation: [0, 2, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] },
+        },
+      },
       controllers: {
         c1: {
           id: 'c1',
@@ -34,7 +41,15 @@ export function demoDocument(name = 'Demo Show'): Record<string, Json> {
           enabled: true,
           transport: { Udp: { ip: '10.0.0.21', port: 6454 } },
           output: { protocol: { type: 'ArtNet', sync: true }, brightness: 1 },
-          ports: [{}, {}],
+          ports: [
+            {
+              index: 0,
+              ic: 'ws2811',
+              max_pixels: 1024,
+              runs: [{ String: { emitter: { Prop: 'p1' }, string: 0, nodes: null, mirror: false } }],
+            },
+            { index: 1, ic: 'ws2812b', max_pixels: 1024, runs: [] },
+          ],
         },
         c2: {
           id: 'c2',
@@ -42,7 +57,7 @@ export function demoDocument(name = 'Demo Show'): Record<string, Json> {
           enabled: false,
           transport: 'Virtual',
           output: { protocol: { type: 'Ddp' }, brightness: 1 },
-          ports: [{}],
+          ports: [{ index: 0, ic: 'ws2812b', addressing: 'PortNative', runs: [] }],
         },
       },
       controller_order: ['c1', 'c2'],

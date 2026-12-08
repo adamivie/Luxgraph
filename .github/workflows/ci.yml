@@ -141,6 +141,7 @@ jobs:
       - run: pnpm -C apps/studio lint
       - run: pnpm -C apps/studio typecheck
       - run: pnpm -C apps/studio test
+      - run: pnpm -C apps/studio build
 
   # e2e + visual goldens run inside the pinned official Playwright image: the
   # goldens are pixel-compared (07 §7.11), and fonts/Skia/SwiftShader output
@@ -184,8 +185,14 @@ jobs:
   # examples/first-light, serving this Studio build on its own origin; the page
   # connects by itself, and the tests check the engine's document, its decoded
   # pixel stream, restarts, a second tab, the Vite dev proxy and the UDP output
-  # received by tools/lux-recv. Functional, not pixel-golden, so it runs on the
-  # plain runner with Playwright's Chromium.
+  # received by tools/lux-recv. M1c-A flows (docs/dev/M1c-frontend.md §12):
+  # the stage editor (geometry fast path, topology remap, undo/redo, save and
+  # reopen, click-to-address, engine-resolved selections, canvases, place and
+  # delete), the live 3D preview, the patching UI on the wire (test patterns,
+  # walk pixels, colour-order wizard, universe map, find, guardrails), and
+  # Perform/Show (fader gestures, blend, mute, show lock across clients,
+  # Show blackout). Functional, not pixel-golden, so it runs on the plain
+  # runner with Playwright's Chromium.
   studio-real:
     name: studio e2e (real engine)
     runs-on: ubuntu-latest

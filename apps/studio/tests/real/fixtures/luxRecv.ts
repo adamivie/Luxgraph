@@ -18,24 +18,38 @@ import { ENGINE_BIN, type EngineProcess, RECV_BIN } from './engine';
 import { decodePng } from './png';
 
 const run = promisify(execFile);
+/**
+ * Default PNG size: enough to see which parts of the show are lit. lux-recv draws each LED as a
+ * dot in layout order, so where LEDs are closer than a PNG pixel a later dark LED paints over a
+ * lit neighbour; tests that check single LEDs use {@link LED_PNG_SIZE}.
+ */
 const PNG_SIZE = 96;
+/** PNG size at which every First Light LED keeps a PNG pixel of its own (roofline: ~1.6 px apart). */
+export const LED_PNG_SIZE = 512;
 
 export interface ReceivedFrame {
   /** 1-based frame number lux-recv assigned. */
   readonly n: number;
   /** Sum of every RGB byte of the PNG (black background, so 0 = all LEDs dark). */
   readonly sum: number;
+  /** PNG pixels with any lit channel (a single LED covers a few of them). */
+  readonly lit: number;
+  /** Mean x of the lit PNG pixels, 0 (left) … 1 (right); null when nothing is lit. */
+  readonly litX: number | null;
 }
 
 export class LuxRecv {
   private readonly proc: ChildProcess;
   private readonly dir: string;
+  /** Square PNG size in pixels. */
+  readonly size: number;
   private output = '';
   private exitCode: number | null = null;
 
-  private constructor(proc: ChildProcess, dir: string) {
+  private constructor(proc: ChildProcess, dir: string, size: number) {
     this.proc = proc;
     this.dir = dir;
+    this.size = size;
     const onData = (chunk: Buffer): void => {
       this.output += chunk.toString('utf8');
     };
@@ -47,7 +61,7 @@ export class LuxRecv {
   }
 
   /** Exports the project's receiver layout and starts listening; resolves once every socket is bound. */
-  static async start(engine: EngineProcess): Promise<LuxRecv> {
+  static async start(engine: EngineProcess, size = PNG_SIZE): Promise<LuxRecv> {
     const base = join(engine.root, 'lux-recv');
     const frames = join(base, 'frames');
     mkdirSync(frames, { recursive: true });
@@ -55,10 +69,10 @@ export class LuxRecv {
     await run(ENGINE_BIN, ['validate', '--project', engine.project, '--export-layout', layout], {
       env: { ...process.env, NO_COLOR: '1' },
     });
-    const proc = spawn(RECV_BIN, ['--layout', layout, '--png', frames, '--size', String(PNG_SIZE)], {
+    const proc = spawn(RECV_BIN, ['--layout', layout, '--png', frames, '--size', String(size)], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const recv = new LuxRecv(proc, frames);
+    const recv = new LuxRecv(proc, frames, size);
     const deadline = Date.now() + 15_000;
     // One "listening for <proto>" line per protocol in the layout (sACN, Art-Net, DDP).
     while ((recv.output.match(/listening for /g) ?? []).length < 3) {
@@ -85,10 +99,21 @@ export class LuxRecv {
       if (f === undefined) continue;
       try {
         const img = decodePng(readFileSync(join(this.dir, f.name)));
-        if (img.width !== PNG_SIZE || img.height !== PNG_SIZE) throw new Error('unexpected PNG size');
+        if (img.width !== this.size || img.height !== this.size) throw new Error('unexpected PNG size');
         let sum = 0;
-        for (const b of img.rgb) sum += b;
-        return { n: f.n, sum };
+        let lit = 0;
+        let xs = 0;
+        for (let px = 0; px < img.width * img.height; px++) {
+          const r = img.rgb[px * 3] ?? 0;
+          const g = img.rgb[px * 3 + 1] ?? 0;
+          const b = img.rgb[px * 3 + 2] ?? 0;
+          sum += r + g + b;
+          if (r + g + b > 0) {
+            lit++;
+            xs += (px % img.width) / (img.width - 1);
+          }
+        }
+        return { n: f.n, sum, lit, litX: lit === 0 ? null : xs / lit };
       } catch {
         // Still being written: use the previous frame.
       }

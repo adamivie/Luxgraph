@@ -59,6 +59,13 @@ describe('eslint.config.js: module boundaries', () => {
     ['src/shell/a.ts', '@/net/core'],
     ['src/shell/a.ts', '../net/core'],
     ['src/shell/a.ts', '@/shell'],
+    ['src/shell/a.ts', '@/views'],
+    ['src/model/a.ts', 'react'],
+    ['src/model/a.ts', '@/state'],
+    ['src/viewport/a.ts', 'react'],
+    ['src/viewport/a.ts', '@/design'],
+    ['src/viewport/a.ts', '@/net'],
+    ['src/views/a.ts', '@/routes'],
   ])('%s may not import %s', async (file, spec) => {
     expect(await ruleIds(file, imp(spec))).toEqual(['no-restricted-imports']);
   });
@@ -72,6 +79,12 @@ describe('eslint.config.js: module boundaries', () => {
     ['src/routes/a.ts', '@/shell'],
     ['src/app/a.ts', '@/routes'],
     ['src/design/a.ts', '@/router'],
+    ['src/model/a.ts', '@/net'],
+    ['src/viewport/a.ts', '@/preview'],
+    ['src/views/a.ts', '@/shell'],
+    ['src/views/a.ts', '@/model'],
+    ['src/views/a.ts', '@/viewport'],
+    ['src/routes/a.ts', '@/views'],
   ])('%s may import %s', async (file, spec) => {
     expect(await ruleIds(file, imp(spec))).toEqual([]);
   });

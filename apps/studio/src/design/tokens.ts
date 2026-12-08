@@ -49,6 +49,7 @@ export const tokens = {
     text: { primary: '#E8EAF0', secondary: '#A3A8B8', muted: '#8C92A4', onAccent: '#0A0C10' },
     accent: { ui: '#5CB8FF', focus: '#7CC4FF' }, // UI chrome accent (fixed) and focus ring
     led: { off: '#2A2E3A' }, // unlit LED / beat lamp
+    axis: { x: '#FF5D6C', y: '#3DDC97', z: '#5CB8FF' }, // vector axes (Vec3Field labels, gizmo handles; 07 §9.2)
     lift: '#FFFFFF', // glow chip cores mix toward this by coreLift × g (§7.3)
     state: {
       // semantic; each has an icon+shape too (§22.1)

@@ -159,7 +159,7 @@ export type GestureId = number;
 export type TxnId = number;
 
 /** Features this client asks for (01 §10.2). */
-export const CLIENT_FEATURES: readonly string[] = ['patches.v1', 'binary.v1', 'presence'];
+export const CLIENT_FEATURES: readonly string[] = ['patches.v1', 'binary.v1', 'presence', 'meters.v1', 'clips.v1'];
 
 /** Every `ClientKind` serde name (`lux-api::wire::ClientKind`). */
 export const CLIENT_KINDS = [

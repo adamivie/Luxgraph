@@ -39,6 +39,7 @@ pub mod shader_guard;
 pub mod shader_watch;
 pub mod show;
 pub mod signals;
+pub mod stage_service;
 pub mod studio;
 pub mod supervisor;
 pub mod telemetry;

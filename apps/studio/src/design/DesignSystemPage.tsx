@@ -11,6 +11,12 @@ import {
   MetersSection,
   PadsSection,
 } from './page/ControlSections';
+import {
+  InspectorFieldsSection,
+  SegmentedSlidersSection,
+  ToolButtonsSection,
+  TreePerfSection,
+} from './page/EditorSections';
 import { ChipsSection, FeedbackSection } from './page/FeedbackSections';
 import { GlowSection, MotionSection, ViewportGlassSection } from './page/GlowSection';
 import * as css from './page/page.css';
@@ -122,6 +128,14 @@ export default function DesignSystemPage() {
         <div className={css.grid2}>
           <FieldsSection />
           <MetersSection engine={engine} />
+        </div>
+        <div className={css.grid2}>
+          <SegmentedSlidersSection />
+          <ToolButtonsSection />
+        </div>
+        <div className={css.grid2}>
+          <InspectorFieldsSection />
+          <TreePerfSection />
         </div>
         <ChipsSection engine={engine} intensity={running ? tokens.glow.level.active : level} />
         <FeedbackSection />

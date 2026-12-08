@@ -26,7 +26,12 @@ const MODULE_DEPS = {
   preview: ['design'],
   state: ['net', 'preview'],
   shell: ['design', 'net', 'preview', 'state', 'router'],
-  routes: ['shell', 'design', 'router'],
+  // M1c (docs/dev/M1c-frontend.md §2): pure Document read models + command builders; the 3D/2D
+  // viewport renderer (worker code); the mode views, injected into the shell by `routes`.
+  model: ['net'],
+  viewport: ['preview'],
+  views: ['design', 'net', 'preview', 'state', 'router', 'shell', 'model', 'viewport'],
+  routes: ['shell', 'design', 'router', 'views'],
   app: ['routes', 'router', 'design', 'state', 'shell', 'net', 'preview'],
 };
 const MODULES = Object.keys(MODULE_DEPS);
@@ -36,6 +41,8 @@ const MODULES = Object.keys(MODULE_DEPS);
 const MODULE_BANNED_PACKAGES = {
   net: ['react', 'react-dom', 'zustand', '@vanilla-extract/css'],
   preview: ['react', 'react-dom', 'zustand'],
+  model: ['react', 'react-dom', 'zustand', '@vanilla-extract/css'],
+  viewport: ['react', 'react-dom', 'zustand', '@vanilla-extract/css'],
 };
 
 /**

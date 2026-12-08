@@ -21,7 +21,15 @@ auditor did not write the M1c-B1 code. **Row 02-21 moves from PASS to PARTIAL** 
 
 ### B.1 Gates
 
-GATES_TBD
+| Gate | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` (1.97) | clean |
+| `cargo +stable clippy --workspace --all-targets -- -D warnings` | clean |
+| `LUX_REQUIRE_GPU=1 cargo test --workspace --all-targets --locked --no-fail-fast` | 86 binaries, **1092 passed**, 0 failed, 1 ignored (the `process` helper, by design); before this audit 85 binaries, 1081 passed |
+| `cargo test --workspace --doc --locked` | 4 passed, 0 failed, 1 ignored |
+| `cargo test --release -p lux-engine --test zero_alloc --locked` | 11 passed |
+| `apps/studio`: `pnpm lint && pnpm typecheck && pnpm test` | clean, clean, 49 files / 1059 tests passed |
 
 ### B.2 Spec 02 §10 item by item
 

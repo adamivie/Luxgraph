@@ -19,11 +19,28 @@ import { type ConnectionFactory, EngineHost, type EngineSnapshot } from './engin
 import { defaultLayout, type LayoutState } from './layout/layoutModel';
 import { memoryPrefsBackend, Prefs } from './prefs/prefs';
 
-/** What the inspector shows (07 §6.3, the subset with M1 views). */
+/**
+ * What the inspector shows (07 §6.3, the subset with M1 views). Kinds without
+ * a built-in inspector are rendered by an inspector the mode views contribute
+ * (`ShellContributions.inspectors`, docs/dev/M1c-frontend.md §2.3).
+ */
 export type SelRef =
   | { readonly k: 'track'; readonly id: string }
   | { readonly k: 'controller'; readonly id: string }
-  | { readonly k: 'graph'; readonly id: string };
+  | { readonly k: 'graph'; readonly id: string }
+  | { readonly k: 'prop'; readonly id: string }
+  | { readonly k: 'group'; readonly id: string }
+  | { readonly k: 'assembly'; readonly id: string }
+  | { readonly k: 'subprop'; readonly id: string }
+  | { readonly k: 'canvas'; readonly id: string }
+  | { readonly k: 'scenery'; readonly id: string }
+  | { readonly k: 'view'; readonly id: string }
+  | { readonly k: 'selection'; readonly id: string }
+  | { readonly k: 'bus'; readonly id: string }
+  /** A physical port (`Port.index`, the number shown on the strip; 07 §11.3). */
+  | { readonly k: 'port'; readonly id: string; readonly port: number };
+
+export type SelKind = SelRef['k'];
 
 export type DialogKind = 'project.new' | 'project.open' | 'project.saveAs' | 'project.recover' | 'shortcuts';
 

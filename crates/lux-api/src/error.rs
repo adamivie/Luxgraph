@@ -36,6 +36,16 @@ pub enum ConflictDetail {
         /// Path.
         path: String,
     },
+    /// The request names a topology (or geometry) version other than the installed table's
+    /// (`stage.emitters {topo}`, `stage.pixel_geometry {topo, geom}`).
+    Stage {
+        /// Version the client expected.
+        #[specta(type = Number)]
+        expected: u64,
+        /// Installed version.
+        #[specta(type = Number)]
+        current: u64,
+    },
 }
 
 /// API error (01 §21).
