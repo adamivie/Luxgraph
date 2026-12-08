@@ -637,3 +637,168 @@ fn history_listing_and_labels() {
     assert!(list[0].redo && !list[1].redo);
     assert_eq!(p.history().list(1).len(), 1);
 }
+
+/// 09 C.2/C.5 patch commands: exact inverses through undo/redo, validation errors.
+#[test]
+fn patch_commands_set_start_and_move_run() {
+    let mut p = processor();
+    let start = p.doc().clone();
+    let run0 = json!({"controller": CT1, "port": 0, "index": 0});
+    // Pin, then back through undo.
+    apply_at(
+        &mut p,
+        1,
+        1,
+        vec![cmd(
+            json!({"kind": "stage", "args": {"op": "set_start_address", "run": run0,
+            "start": {"kind": "pin", "universe": 3, "channel": 7}}}),
+        )],
+        Instant::now(),
+    )
+    .unwrap();
+    let c: lux_core::id::ControllerId = CT1.parse().unwrap();
+    let run = &p.doc().stage.controllers[&c].ports[0].runs[0];
+    assert!(matches!(
+        run,
+        lux_model::doc::stage::PortRun::String {
+            start: lux_model::doc::patch::StartAddress::Pin {
+                universe: 3,
+                channel: 7
+            },
+            ..
+        }
+    ));
+    p.undo(UndoScope::Global, &origin(1), &AnyCatalog, Instant::now())
+        .unwrap();
+    assert_same(p.doc(), &start);
+    p.redo(&origin(1), &AnyCatalog, Instant::now()).unwrap();
+    p.undo(UndoScope::Global, &origin(1), &AnyCatalog, Instant::now())
+        .unwrap();
+    assert_same(p.doc(), &start);
+
+    // Invalid pin channel and gap runs are rejected.
+    let bad = apply_at(
+        &mut p,
+        1,
+        2,
+        vec![cmd(
+            json!({"kind": "stage", "args": {"op": "set_start_address", "run": run0,
+            "start": {"kind": "pin", "universe": 3, "channel": 0}}}),
+        )],
+        Instant::now(),
+    );
+    assert!(bad.is_err());
+
+    // Move the run to a second, empty port and back through undo.
+    let ports = json!([
+        {"index": 0, "ic": "ws2811", "runs": [
+            {"String": {"emitter": {"Prop": PR1}, "string": 0}},
+            {"Gap": {"nodes": 2}}
+        ]},
+        {"index": 1, "ic": "ws2811", "runs": []}
+    ]);
+    apply_at(
+        &mut p,
+        1,
+        3,
+        vec![cmd(json!({"kind": "stage", "args": {"op": "set_ports", "controller": CT1, "ports": ports}}))],
+        Instant::now(),
+    )
+    .unwrap();
+    let before_move = p.doc().clone();
+    apply_at(
+        &mut p,
+        1,
+        4,
+        vec![cmd(json!({"kind": "stage", "args": {"op": "move_run",
+            "from": {"controller": CT1, "port": 0, "index": 0},
+            "to": {"controller": CT1, "port": 1, "index": 0}}}))],
+        Instant::now(),
+    )
+    .unwrap();
+    let ports = &p.doc().stage.controllers[&c].ports;
+    assert_eq!(ports[0].runs.len(), 1);
+    assert_eq!(ports[1].runs.len(), 1);
+    assert!(matches!(
+        ports[1].runs[0],
+        lux_model::doc::stage::PortRun::String { .. }
+    ));
+    p.undo(UndoScope::Global, &origin(1), &AnyCatalog, Instant::now())
+        .unwrap();
+    assert_same(p.doc(), &before_move);
+    // Out-of-range target index.
+    let bad = apply_at(
+        &mut p,
+        1,
+        5,
+        vec![cmd(json!({"kind": "stage", "args": {"op": "move_run",
+            "from": {"controller": CT1, "port": 0, "index": 0},
+            "to": {"controller": CT1, "port": 1, "index": 5}}}))],
+        Instant::now(),
+    );
+    assert!(bad.is_err());
+    assert_same(p.doc(), &before_move);
+    // Same-port move (reorder) round-trips.
+    apply_at(
+        &mut p,
+        1,
+        6,
+        vec![cmd(json!({"kind": "stage", "args": {"op": "move_run",
+            "from": {"controller": CT1, "port": 0, "index": 0},
+            "to": {"controller": CT1, "port": 0, "index": 1}}}))],
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(matches!(
+        p.doc().stage.controllers[&c].ports[0].runs[1],
+        lux_model::doc::stage::PortRun::String { .. }
+    ));
+    p.undo(UndoScope::Global, &origin(1), &AnyCatalog, Instant::now())
+        .unwrap();
+    assert_same(p.doc(), &before_move);
+}
+
+#[test]
+fn white_amount_of_an_inline_default_profile_is_a_live_value() {
+    let mut p = processor();
+    let base = format!("/stage/controllers/{CT1}/output/color_default");
+    apply_at(
+        &mut p,
+        1,
+        1,
+        vec![cmd(
+            json!({"kind": "set", "args": {"path": base, "value": {"Inline": {}}}}),
+        )],
+        Instant::now(),
+    )
+    .unwrap();
+    let out = apply_at(
+        &mut p,
+        1,
+        2,
+        vec![cmd(
+            json!({"kind": "set", "args": {"path": format!("{base}/Inline/extraction/amount"), "value": 0.25}}),
+        )],
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(!out.dirty.needs_compile(), "{:?}", out.dirty);
+    assert_eq!(out.dirty.value_updates.len(), 1);
+    assert_eq!(
+        out.dirty.value_updates[0].0.as_str(),
+        format!("/outputs/{CT1}/white_amount")
+    );
+    assert_eq!(out.dirty.value_updates[0].1, json!(0.25));
+    // Other profile fields still rebuild the controller's plan.
+    let out = apply_at(
+        &mut p,
+        1,
+        3,
+        vec![cmd(
+            json!({"kind": "set", "args": {"path": format!("{base}/Inline/extraction/mode"), "value": "Off"}}),
+        )],
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(out.dirty.needs_compile());
+}

@@ -48,9 +48,14 @@ use lux_core::{Clock, Diagnostic, Severity};
 use lux_graph::NodeRegistry;
 use lux_ic::IcDb;
 use lux_model::Document;
+use lux_output::render_overlay::{
+    OverlayCoverage, OverlayInstall, OverlayTarget, RenderOverlay, RenderOverlayCmd, coverage,
+};
 use lux_output::scheduler::{OutputCounters, OutputCountersSnapshot, PackageMirror};
+use lux_output::test_pattern::TestPattern;
 use lux_output::{
-    FrameOut, OutputCmd, OutputCmdReturn, OutputRtPackage, OutputScheduler, frame_bus,
+    AdaptiveOffset, FrameOut, OffsetEstimator, OutputCmd, OutputCmdReturn, OutputRtPackage,
+    OutputScheduler, frame_bus,
 };
 use lux_render::gpu::GpuOptions;
 use lux_render::pool::build_render_pool;
@@ -90,6 +95,8 @@ pub const STATS_RING: usize = 4096;
 pub const OUTPUT_PKG_RING: usize = 4;
 /// Capacity of the other Control → Output command ring (and its return ring).
 pub const OUTPUT_CMD_RING: usize = 64;
+/// Capacity of the Control → Render overlay ring (test patterns, identify; M1e).
+pub const OVERLAY_RING: usize = 8;
 /// How long [`Engine::publish`] waits for Output to take a new package before sending the
 /// swap anyway.
 pub const PACKAGE_HANDOVER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -660,6 +667,8 @@ pub struct Engine {
     out_packages: rtrb::Producer<Box<OutputRtPackage>>,
     out_retired: rtrb::Consumer<Box<OutputRtPackage>>,
     out_cmds: rtrb::Producer<OutputCmd>,
+    /// Test-pattern / identify overlays to Render (M1e).
+    overlays: rtrb::Producer<RenderOverlayCmd>,
     out_returns: rtrb::Consumer<OutputCmdReturn>,
     epoch_ack: Arc<AtomicU64>,
     overrides: Arc<OutputOverrides>,
@@ -709,6 +718,11 @@ pub struct Engine {
     reset_pending: bool,
     /// Blackout state last reported (SIGUSR1 toggles it from a signal handler).
     blackout_seen: bool,
+    /// Render-time estimator feeding the Output scheduler's adaptive FrameLocked offset
+    /// (04 §10.4, `OffsetSel::Adaptive`).
+    offset_est: OffsetEstimator,
+    /// Shared adaptive offset read by the Output scheduler.
+    adaptive_offset: Arc<AdaptiveOffset>,
     telemetry: Telemetry,
     describe: Arc<CompiledShow>,
     /// Render backend (Control-owned, 01 §8.4); a loss switches it to the CPU for good.
@@ -856,13 +870,15 @@ impl Engine {
 
         // Output: the package is built here (sockets opened off the RT threads, 04 §10.7) and
         // installed before Render publishes the epoch's first frame.
+        let adaptive_offset = Arc::new(AdaptiveOffset::new(OffsetEstimator::MIN_NS));
         let pkg = Box::new(OutputRtPackage::build(Arc::clone(&show.output_plan)));
         log_diagnostics(pkg.diagnostics());
         let pkg_mirror = Some(pkg.mirror());
         let output_health = (Arc::clone(&show.output_plan), pkg.health());
         let mut scheduler =
             OutputScheduler::new(bus_r, Arc::clone(&overrides), Arc::clone(&counters))
-                .with_stop(Arc::clone(&output_stop));
+                .with_stop(Arc::clone(&output_stop))
+                .with_adaptive_offset(Arc::clone(&adaptive_offset));
         scheduler.install(pkg);
 
         // Publish the first epoch: ArcSwap for Control-side readers, then the swap ring.
@@ -877,6 +893,7 @@ impl Engine {
         }
 
         // Render.
+        let (overlay_tx, overlay_rx) = rtrb::RingBuffer::new(OVERLAY_RING);
         let pool = build_render_pool(opts.threads)?;
         let io = RenderIo {
             swaps: swap_rx,
@@ -890,6 +907,8 @@ impl Engine {
             rt_violations: Arc::clone(&render_violations),
             preview: preview_in,
             readback: Some(rb_in),
+            overlays: Some(overlay_rx),
+            overrides: Some(Arc::clone(&overrides)),
         };
         let renderer = Renderer::new(RtState::new(bpm), io, Arc::clone(&clock), render_hz);
         let render = RenderThread::spawn(renderer, pool, render_hz)?;
@@ -922,6 +941,7 @@ impl Engine {
             out_packages: pkg_tx,
             out_retired: pkg_ret_rx,
             out_cmds: cmd_tx,
+            overlays: overlay_tx,
             out_returns: cmd_ret_rx,
             epoch_ack,
             overrides,
@@ -958,6 +978,8 @@ impl Engine {
             readback_strips,
             reset_pending: false,
             blackout_seen: false,
+            offset_est: OffsetEstimator::new(),
+            adaptive_offset,
             telemetry: Telemetry::new(opts.summary_interval),
             describe: show,
             backend,
@@ -971,6 +993,67 @@ impl Engine {
     #[must_use]
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stop)
+    }
+
+    /// Starts a test pattern / identify overlay on `target` (04 §10.8.1, 09 C.5): Render
+    /// overrides the covered pixels of the master frame from the next tick until
+    /// [`Engine::stop_test_pattern`], a panic or a blackout. `level` is the user-set
+    /// brightness in `[0, 1]` (no cap is applied). The coverage is taken from the current
+    /// show's patch; after a recompile that grows the PixelTable call this again.
+    ///
+    /// # Errors
+    /// [`EngineError::RingFull`] if Render has not drained earlier overlay commands.
+    pub fn start_test_pattern(
+        &mut self,
+        target: OverlayTarget,
+        pattern: TestPattern,
+        level: f32,
+    ) -> Result<(), EngineError> {
+        let Some(show) = self.show() else {
+            return Ok(());
+        };
+        self.start_overlay(coverage(&show.stage.patch, target), pattern, level)
+    }
+
+    /// Starts a Render overlay of `pattern` on exactly the pixels of `covered` (prop
+    /// identify and other targets the [`OverlayTarget`]s do not express). Same lifetime rules
+    /// as [`Engine::start_test_pattern`].
+    ///
+    /// # Errors
+    /// [`EngineError::RingFull`] if Render has not drained earlier overlay commands.
+    pub fn start_overlay(
+        &mut self,
+        covered: OverlayCoverage,
+        pattern: TestPattern,
+        level: f32,
+    ) -> Result<(), EngineError> {
+        let Some(show) = self.show() else {
+            return Ok(());
+        };
+        let overlay = RenderOverlay {
+            pattern,
+            coverage: covered,
+            level: if level.is_finite() {
+                level.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            since: self.clock.now(),
+        };
+        let install = OverlayInstall::new(overlay, show.pixel_count());
+        self.overlays
+            .push(RenderOverlayCmd::Install(Box::new(install)))
+            .map_err(|_| EngineError::RingFull("render overlay"))
+    }
+
+    /// Stops the test pattern / identify overlay started by [`Engine::start_test_pattern`].
+    ///
+    /// # Errors
+    /// [`EngineError::RingFull`] if Render has not drained earlier overlay commands.
+    pub fn stop_test_pattern(&mut self) -> Result<(), EngineError> {
+        self.overlays
+            .push(RenderOverlayCmd::Clear)
+            .map_err(|_| EngineError::RingFull("render overlay"))
     }
 
     /// Output overrides (armed, blackout, freeze, dims).
@@ -1235,6 +1318,14 @@ impl Engine {
             p.note_stage(&show);
         }
         log_diagnostics(show.diagnostics.iter());
+        if swap.geometry_only && Arc::ptr_eq(&show.output_plan, &self.output_health.0) {
+            // Geometry fast path: same epoch and output plan, Output keeps its package.
+            self.current.store(Some(Arc::clone(&show)));
+            self.swaps
+                .push(swap)
+                .map_err(|_| EngineError::RingFull("swap"))?;
+            return Ok(show);
+        }
         let pkg = Box::new(OutputRtPackage::build_with(
             Arc::clone(&show.output_plan),
             self.pkg_mirror.as_ref(),
@@ -1319,6 +1410,7 @@ impl Engine {
                     }
                 }
                 Retired::Encoded(bufs) => self.bury(Tomb::Encoded(bufs)),
+                item @ Retired::Overlay(_) => self.bury(Tomb::Render(item)),
             }
         }
         while let Ok(pkg) = self.out_retired.pop() {
@@ -1326,6 +1418,15 @@ impl Engine {
         }
         while let Ok(s) = self.stats.pop() {
             self.telemetry.on_stats(&s);
+            self.offset_est.record(s.cpu_render_ns);
+        }
+        let period_ns = if self.render_hz.is_finite() && self.render_hz > 0.0 {
+            (1.0e9 / f64::from(self.render_hz)) as u64
+        } else {
+            0
+        };
+        if let Some(ns) = self.offset_est.maybe_update(self.clock.now(), period_ns) {
+            self.adaptive_offset.set(ns);
         }
         let show = self.show().unwrap_or_else(|| Arc::clone(&self.describe));
         let mut fresh = Vec::new();
@@ -1641,6 +1742,9 @@ impl Engine {
             .push(OutputCmd::ReplaceBus(Box::new(bus_r)))
             .map_err(|_| EngineError::RingFull("output command"))?;
 
+        // A fresh overlay ring: an overlay installed in the abandoned Render is gone with it.
+        let (overlay_tx, overlay_rx) = rtrb::RingBuffer::new(OVERLAY_RING);
+        self.overlays = overlay_tx;
         let pool = build_render_pool(self.threads)?;
         let io = RenderIo {
             swaps: swap_rx,
@@ -1654,6 +1758,8 @@ impl Engine {
             rt_violations: Arc::clone(&self.render_violations),
             preview,
             readback: Some(rb_in),
+            overlays: Some(overlay_rx),
+            overrides: Some(Arc::clone(&self.overrides)),
         };
         let renderer = Renderer::new(
             RtState::new(self.bpm),

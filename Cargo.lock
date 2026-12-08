@@ -1154,6 +1154,7 @@ dependencies = [
  "indexmap",
  "lux-core",
  "lux-model",
+ "lux-stage",
  "proptest",
  "serde",
  "serde_json",
@@ -1379,6 +1380,7 @@ dependencies = [
 name = "lux-stage"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "lux-core",
  "lux-ic",
  "lux-model",

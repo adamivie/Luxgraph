@@ -165,6 +165,53 @@ pub trait ControlHost: Send {
         None
     }
 
+    /// `output.test_pattern` (07 R10): start or stop a Render overlay.
+    ///
+    /// # Errors
+    /// Unknown targets, Render not draining, or not available.
+    fn test_pattern(&mut self, p: &lux_api::patch::TestPatternParams) -> Result<(), LuxError> {
+        let _ = p;
+        Err(unavailable("output.test_pattern"))
+    }
+
+    /// `output.identify` (07 R10): emergency identify on Output or prop identify on Render.
+    ///
+    /// # Errors
+    /// Unknown targets, rings full, or not available.
+    fn identify(&mut self, p: &lux_api::patch::IdentifyParams) -> Result<(), LuxError> {
+        let _ = p;
+        Err(unavailable("output.identify"))
+    }
+
+    /// Panic or blackout cleared every overlay (Render clears its own; the host forgets its
+    /// bookkeeping and stops the Output identify).
+    fn overlays_cleared(&mut self) {}
+
+    /// `patch.lookup` / `patch.find` / `patch.summary` / `patch.guardrails` (09 C.3, C.5).
+    ///
+    /// # Errors
+    /// Unknown controllers, no show, or not available.
+    fn patch_query(
+        &mut self,
+        doc: &Document,
+        req: &lux_api::patch::PatchRequest,
+    ) -> Result<Value, LuxError> {
+        let _ = (doc, req);
+        Err(unavailable("patch queries"))
+    }
+
+    /// `patch.fix`: the undo label and the commands of a guardrail fix of the installed plan.
+    ///
+    /// # Errors
+    /// Unknown guardrail / fix, or not available.
+    fn patch_fix(
+        &mut self,
+        p: &lux_api::patch::PatchFixParams,
+    ) -> Result<(String, Vec<lux_commands::Command>), LuxError> {
+        let _ = p;
+        Err(unavailable("patch.fix"))
+    }
+
     /// Called once per service iteration (≈ every 10 ms when idle).
     fn tick(&mut self, now: Instant) {
         let _ = now;
@@ -452,6 +499,7 @@ impl ControlService {
             compiling: false,
             render_hz: 0.0,
             backend: None,
+            overlays: Vec::new(),
         })
     }
 
@@ -752,6 +800,47 @@ impl ControlService {
                     stream_id: *stream_id,
                 })
             }
+            RequestBody::TestPattern(p) => {
+                let r = self.host.test_pattern(p).map(|()| ControlResponse::Empty);
+                self.publish_status();
+                r
+            }
+            RequestBody::Identify(p) => {
+                let r = self.host.identify(p).map(|()| ControlResponse::Empty);
+                self.publish_status();
+                r
+            }
+            RequestBody::Patch(q) => self
+                .host
+                .patch_query(self.processor.doc(), q)
+                .map(ControlResponse::Json),
+            RequestBody::PatchFix(p) => match self.host.patch_fix(p) {
+                Ok((label, commands)) => {
+                    if let Err(e) = lux_api::auth::authorize_commands(&req.grant, commands.iter()) {
+                        req.respond(Err(e));
+                        return;
+                    }
+                    let env = CommandEnvelope {
+                        client,
+                        seq: p.seq,
+                        commands,
+                        label: Some(label),
+                        undo: lux_commands::UndoPolicy::default(),
+                        group: None,
+                        base_rev: None,
+                        dry_run: false,
+                    };
+                    let r = self.processor.apply(
+                        env,
+                        &req.origin,
+                        catalog.as_ref(),
+                        session.strict,
+                        now,
+                    );
+                    self.applied(r)
+                }
+                Err(e) => Err(e),
+            },
             RequestBody::Shutdown => {
                 self.host.shutdown();
                 self.stop = true;
@@ -789,7 +878,12 @@ impl ControlService {
                 match o {
                     OutputOp::Arm => ov.set_armed(true),
                     OutputOp::Disarm => ov.set_armed(false),
-                    OutputOp::Blackout { on } => ov.set_blackout(*on),
+                    OutputOp::Blackout { on } => {
+                        ov.set_blackout(*on);
+                        if *on {
+                            self.host.overlays_cleared();
+                        }
+                    }
                     OutputOp::Freeze { on } => ov.set_freeze(*on),
                     OutputOp::MasterDim { level } => ov.set_master_dim(*level),
                     _ => return Err(unavailable("output op")),
@@ -814,11 +908,18 @@ impl ControlService {
             LiveOp::Panic => {
                 // Panic: dark now, and every live override released (01 §16.2).
                 ov.set_blackout(true);
-                self.publish_status();
                 let _ = self
                     .host
                     .live(origin, &LiveOp::ReleaseAllLive { scope: None });
-                return Ok(ControlResponse::Empty);
+                // Render: release live values, reset node state, clear the overlay (01 §16.3).
+                let panic = self.host.live(origin, &LiveOp::Panic);
+                self.host.overlays_cleared();
+                self.publish_status();
+                return panic.map(|()| ControlResponse::Empty).or_else(|e| match e {
+                    // Hosts without Render (tests) still black out.
+                    LuxError::MethodNotFound { .. } => Ok(ControlResponse::Empty),
+                    other => Err(other),
+                });
             }
             _ => {}
         }

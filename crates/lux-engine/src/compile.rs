@@ -24,17 +24,18 @@ use lux_ic::IcDb;
 use lux_mixer::{
     DefaultScopes, InstanceLookup, MixerCompileCx, MixerRt, StageScopesProvider, compile_mixer_with,
 };
-use lux_model::{Document, ParamPath, ParamTableBuilder};
+use lux_model::{DirtyClass, DirtySet, Document, ParamPath, ParamTableBuilder};
 use lux_output::{EncodedBuffers, OutputPlanner, PlanCx, PlannerStats, resolve_layout};
 use lux_render::GraphRuntime;
-use lux_render::gpu::{GpuContext, PipelineCache};
+use lux_render::gpu::{GpuContext, PipelineCache, StageGpu};
+use lux_stage::gpu::StageUploadPlan;
 use lux_stage::{StageCompiler, export_layout};
 
 use crate::compiler::graph_cache::{
     CachedGraph, GraphCache, GraphCacheKey, ReusableCompile, ReuseStats,
 };
 use crate::compiler::graveyard::Graveyard;
-use crate::gpu_show::{GpuBuildCx, GpuShow, GpuStatePool, Latency, codes as gpu_codes};
+use crate::gpu_show::{GpuBuildCx, GpuRemap, GpuShow, GpuStatePool, Latency, codes as gpu_codes};
 use crate::node_tap::{NodeTapRequest, TapInstance, TapPlan};
 use crate::show::{CompiledShow, ProgramInstance, ShowSwap};
 use crate::workers::{JobHandle, WorkerPool};
@@ -90,6 +91,9 @@ pub struct ShowCompiler {
     reuse: ReuseStats,
     /// Open `node_tap` previews (01-10); each instance's tap set is part of its cache key.
     node_taps: Vec<NodeTapRequest>,
+    /// The `node_tap` set `prev` was compiled with: a geometry swap reuses `prev`'s instances
+    /// and tap bindings, so it is only taken while the set is unchanged.
+    prev_taps: Vec<NodeTapRequest>,
     /// Fusion mode for every graph (02 §6.11).
     fusion: FusionMode,
     ics: IcDb,
@@ -106,10 +110,27 @@ pub struct ShowCompiler {
     epoch_floor: Epoch,
     /// `(arena bytes, devices)` of the frame-bus buffers currently in circulation.
     encoded_capacity: Option<(usize, usize)>,
+    /// Diagnostics of the last full compile that are not stage diagnostics (graphs, mixer,
+    /// output plan, render rate): a geometry swap keeps them and replaces the stage's.
+    other_diagnostics: Arc<[Diagnostic]>,
     /// GPU backend (`None`: every epoch renders on the CPU).
     gpu: Option<GpuCompile>,
     /// Track scope resolution (05-9; [`DefaultScopes`] unless replaced by the stage, M1e).
     scopes: Arc<dyn StageScopesProvider>,
+}
+
+/// True if `dirty` allows the geometry fast path (03 K6, §8.3; 01 §7 STAGE row): only
+/// positions changed (`StageDirtyDetail::is_geometry_only`), nothing outside the stage is
+/// structurally dirty, and no controller's plan must be rebuilt. Value-only updates may ride
+/// along (they never compile).
+#[must_use]
+pub fn is_geometry_only(dirty: &DirtySet) -> bool {
+    let structural = dirty.classes.difference(DirtyClass::VALUE_ONLY);
+    structural == DirtyClass::STAGE
+        && dirty.stage.is_geometry_only()
+        && dirty.graphs.is_empty()
+        && dirty.controllers.is_empty()
+        && dirty.arrangement.is_empty()
 }
 
 /// Compile-side state of the GPU backend (01 §8.4): device, pipeline cache and the carried
@@ -120,6 +141,9 @@ struct GpuCompile {
     pipelines: Arc<PipelineCache>,
     states: GpuStatePool,
     latency: Latency,
+    /// Resident stage buffers (bind group 1, M1e StageGpu): updated in place for a
+    /// geometry-only edit, re-uploaded for a topology edit.
+    stage: StageGpu,
 }
 
 impl ShowCompiler {
@@ -133,6 +157,7 @@ impl ShowCompiler {
             generation: 0,
             reuse: ReuseStats::default(),
             node_taps: Vec::new(),
+            prev_taps: Vec::new(),
             fusion: FusionMode::On,
             ics,
             stage: StageCompiler::new(),
@@ -143,6 +168,7 @@ impl ShowCompiler {
             force_fresh: HashSet::new(),
             epoch_floor: Epoch::BOOT,
             encoded_capacity: None,
+            other_diagnostics: Arc::from(Vec::new()),
             gpu: None,
             scopes: Arc::new(DefaultScopes),
         }
@@ -163,6 +189,7 @@ impl ShowCompiler {
             (Some(ctx), Some(g)) if Arc::ptr_eq(&ctx, &g.ctx) => g.latency = latency,
             (Some(ctx), _) => {
                 self.gpu = Some(GpuCompile {
+                    stage: StageGpu::new(Arc::clone(&ctx)),
                     ctx,
                     pipelines: Arc::new(PipelineCache::new()),
                     states: GpuStatePool::default(),
@@ -194,6 +221,7 @@ impl ShowCompiler {
     fn build_gpu(
         &mut self,
         show: &mut CompiledShow,
+        remap: Option<&GpuRemap>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Box<GpuShow>> {
         let g = self.gpu.as_mut()?;
@@ -207,6 +235,33 @@ impl ShowCompiler {
             );
             return None;
         }
+        // Bind group 1: bring the resident stage buffers to this table (geometry in place,
+        // topology as a new set; the previous set stays alive with the running epoch's bind
+        // groups and is retired through `GpuContext::retire`).
+        let table = show.stage.table();
+        let columns = match g.stage.sync(table) {
+            Ok(_) => g.stage.columns_for(table),
+            Err(e) => {
+                diagnostics.push(
+                    Diagnostic::warning(
+                        gpu_codes::GPU_BUILD,
+                        format!("this epoch renders on the CPU: stage upload failed: {e}"),
+                    )
+                    .with_epoch(show.epoch),
+                );
+                return None;
+            }
+        };
+        let Some(columns) = columns else {
+            diagnostics.push(
+                Diagnostic::warning(
+                    gpu_codes::GPU_BUILD,
+                    "this epoch renders on the CPU: the stage buffers are not resident",
+                )
+                .with_epoch(show.epoch),
+            );
+            return None;
+        };
         let threads = u16::try_from(self.workers.threads()).unwrap_or(u16::MAX);
         let caps = g
             .ctx
@@ -217,6 +272,8 @@ impl ShowCompiler {
             caps: &caps,
             states: &mut g.states,
             latency: g.latency,
+            columns,
+            remap,
         };
         let built = crate::gpu_show::build(&mut cx, show);
         g.pipelines.trim(PIPELINE_KEEP_EPOCHS);
@@ -324,9 +381,29 @@ impl ShowCompiler {
         epoch: Option<Epoch>,
         cancel: &AtomicBool,
     ) -> Result<ShowSwap, CompileError> {
+        self.compile_dirty(doc, render_hz, epoch, None, cancel)
+    }
+
+    /// [`Self::compile_with`] knowing the job's accumulated dirt (01 §7.5). A geometry-only
+    /// edit ([`is_geometry_only`]) whose stage compile keeps the topology and the patch takes
+    /// the **geometry fast path** (03 K6, §8.3): the swap carries the new stage only
+    /// ([`ShowSwap::geometry_only`]), keeping the epoch, the graph programs and runtimes, the
+    /// param table and slots, every node state (no remap) and the output plan and package (no
+    /// plan rebuild). Anything else is a full compile.
+    ///
+    /// # Errors
+    /// As [`Self::compile_with`].
+    pub fn compile_dirty(
+        &mut self,
+        doc: &Document,
+        render_hz: f32,
+        epoch: Option<Epoch>,
+        dirty: Option<&DirtySet>,
+        cancel: &AtomicBool,
+    ) -> Result<ShowSwap, CompileError> {
         // RT-AUDIT: not an RT path; the catch_unwind scope is the 01 §19.4 compile-job guard.
         let r = catch_unwind(AssertUnwindSafe(|| {
-            self.compile_inner(doc, render_hz, epoch, cancel)
+            self.compile_inner(doc, render_hz, epoch, dirty, cancel)
         }));
         match r {
             Ok(Some(swap)) => Ok(swap),
@@ -372,6 +449,7 @@ impl ShowCompiler {
         doc: &Document,
         render_hz: f32,
         requested: Option<Epoch>,
+        dirty: Option<&DirtySet>,
         cancel: &AtomicBool,
     ) -> Option<ShowSwap> {
         let floor = self.prev.as_ref().map_or(self.epoch_floor, |p| p.epoch);
@@ -394,7 +472,23 @@ impl ShowCompiler {
         if cancelled() {
             return None;
         }
+        if dirty.is_some_and(is_geometry_only)
+            && let Some(prev) = self.prev.clone()
+            && prev.render_hz.to_bits() == render_hz.to_bits()
+            && prev.stage.table().topo_version == stage.table().topo_version
+            && Arc::ptr_eq(&prev.stage.patch, &stage.patch)
+            // Tap changes recompile the tapped instances (their tap set is in the cache key).
+            && self.node_taps == self.prev_taps
+            // A GPU epoch keeps its GPU half (positions are updated in place through
+            // `StageGpu`); after a device loss the CPU recompile must not be skipped.
+            && (prev.backend == BackendKind::Cpu || self.backend() == BackendKind::Gpu)
+            && self.sync_stage_geometry(&prev, &stage)
+        {
+            return Some(self.geometry_swap(doc, &prev, stage));
+        }
+        let other_from = diagnostics.len();
         diagnostics.extend(stage.diagnostics.iter().cloned());
+        let stage_end = diagnostics.len();
         let pixels = stage.table().len as usize;
 
         // Graph instances (02): every playable clip of every track (clip slots, or the M0 fixed
@@ -694,6 +788,16 @@ impl ShowCompiler {
             }
         }
 
+        // Per-pixel state follows its pixels across a topology change (03 §9.4, E14).
+        let pixel_remap = crate::remap::plan_pixel_remap(
+            self.prev.as_ref().map(|p| p.stage.table()),
+            stage.table(),
+            stage.remap.as_ref(),
+            &self.prev_state_keys,
+            &state_entries,
+            &mut planned,
+        );
+
         // Runtimes (preallocated here; Render only moves them in).
         let runtimes: Box<[GraphRuntime]> = programs
             .iter()
@@ -743,10 +847,22 @@ impl ShowCompiler {
         if cancelled() {
             return None;
         }
-        let gpu = self.build_gpu(&mut show, &mut diagnostics);
+        let gpu_remap = pixel_remap
+            .as_ref()
+            .filter(|_| self.gpu.is_some())
+            .map(|r| GpuRemap::new(r, &self.prev_state_keys, &planned.plan.keys));
+        let gpu = self.build_gpu(&mut show, gpu_remap.as_ref(), &mut diagnostics);
+        // Everything but the stage's own diagnostics (render rate, graphs, mixer, output plan,
+        // GPU backend): a later geometry swap keeps these and replaces the stage's.
+        self.other_diagnostics = diagnostics[..other_from]
+            .iter()
+            .chain(&diagnostics[stage_end..])
+            .cloned()
+            .collect();
         show.diagnostics = diagnostics.into();
         let show = Arc::new(show);
         self.prev = Some(Arc::clone(&show));
+        self.prev_taps.clone_from(&node_taps);
         let prev_state_keys: Arc<[StateKey]> = Arc::from(std::mem::replace(
             &mut self.prev_state_keys,
             planned.plan.keys.clone(),
@@ -757,6 +873,7 @@ impl ShowCompiler {
             migrations: planned.plan.migrate.clone(),
             state_plan: planned.plan,
             new_states: planned.new_states,
+            pixel_remap,
             new_slots,
             slot_carry,
             runtimes,
@@ -765,8 +882,90 @@ impl ShowCompiler {
             prev_state_keys,
             applied: false,
             taps: crate::show::SwapTaps::default(),
+            geometry_only: false,
             gpu,
         })
+    }
+
+    /// GPU side of the geometry fast path: a GPU epoch keeps its GPU half, so its stage
+    /// buffers must carry the new geometry before the swap is published. Writes the header,
+    /// positions and emitter ranges in place (one belt submission on this thread, ordered
+    /// before Render's next submit). `false` (full recompile) if that is not possible.
+    fn sync_stage_geometry(
+        &mut self,
+        prev: &CompiledShow,
+        stage: &lux_stage::CompiledStage,
+    ) -> bool {
+        if prev.backend == BackendKind::Cpu {
+            return true;
+        }
+        let Some(g) = self.gpu.as_mut() else {
+            return false;
+        };
+        match g.stage.sync(stage.table()) {
+            Ok(StageUploadPlan::GeometryOnly | StageUploadPlan::Unchanged) => true,
+            Ok(StageUploadPlan::Full) => {
+                // The kept GPU half binds the old set: rebuild it.
+                tracing::debug!("geometry edit needed a full stage upload: recompiling");
+                false
+            }
+            Err(e) => {
+                tracing::warn!("in-place stage geometry upload failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// The geometry fast path: `prev` with the new `stage` (same epoch, programs, params,
+    /// states and output plan). Render swaps the show `Arc` only, so running effects keep
+    /// their state and values and Output keeps its package (03 L1: "pixels move next
+    /// frame(s); running effects keep state").
+    fn geometry_swap(
+        &mut self,
+        doc: &Document,
+        prev: &Arc<CompiledShow>,
+        stage: Arc<lux_stage::CompiledStage>,
+    ) -> ShowSwap {
+        let mut layout = export_layout(&doc.stage, stage.table(), &stage.patch);
+        resolve_layout(&prev.output_plan, &mut layout);
+        let diagnostics: Arc<[Diagnostic]> = stage
+            .diagnostics
+            .iter()
+            .map(|d| d.clone().with_epoch(prev.epoch))
+            .chain(self.other_diagnostics.iter().cloned())
+            .collect();
+        let show = Arc::new(CompiledShow {
+            epoch: prev.epoch,
+            render_hz: prev.render_hz,
+            stage,
+            graphs: Arc::clone(&prev.graphs),
+            instances: Arc::clone(&prev.instances),
+            mixer: Arc::clone(&prev.mixer),
+            params: Arc::clone(&prev.params),
+            output_plan: Arc::clone(&prev.output_plan),
+            layout: Arc::new(layout),
+            diagnostics,
+            backend: prev.backend,
+            node_taps: Arc::clone(&prev.node_taps),
+        });
+        self.prev = Some(Arc::clone(&show));
+        ShowSwap {
+            show,
+            state_plan: lux_graph::state::StatePlan::default(),
+            new_states: Box::default(),
+            migrations: Box::default(),
+            pixel_remap: None,
+            new_slots: Box::default(),
+            slot_carry: Box::default(),
+            runtimes: Box::default(),
+            mixer: None,
+            encoded: None,
+            prev_state_keys: Arc::from(Vec::new()),
+            applied: false,
+            taps: crate::show::SwapTaps::default(),
+            geometry_only: true,
+            gpu: None,
+        }
     }
 }
 

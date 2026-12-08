@@ -20,16 +20,21 @@
 
 use std::sync::Arc;
 
+use lux_core::id::{AssemblyId, CanvasId, GroupId};
 use lux_core::id::{
     AssetId, BusId, ColorProfileId, ControllerId, EdgeId, GraphId, NodeId, PropId, SelectionId,
     TrackId,
 };
 use lux_model::Document;
 use lux_model::doc::asset::AssetRef;
+use lux_model::doc::canvas::Canvas;
 use lux_model::doc::graph::{Edge, Graph, GraphInterface, GraphKind, GraphSettings, NodeInstance};
 use lux_model::doc::mixer::{Bus, Master, SessionSettings, Track};
 use lux_model::doc::output::{ColorProfile, PowerModel};
 use lux_model::doc::stage::{Controller, EmitterId, NamedSelection, Prop, StageSettings};
+use lux_model::doc::stage_org::{
+    Assembly, Group, Scenery, SceneryId, SubProp, SubPropId, View, ViewId,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -49,6 +54,8 @@ pub(crate) enum StageField {
     ControllerOrder,
     /// `/stage/power`.
     Power,
+    /// `/stage/canvas_order` (M1e).
+    CanvasOrder,
 }
 
 /// Plain fields of `/mixer`.
@@ -104,6 +111,18 @@ pub(crate) enum Anchor {
     Controller(ControllerId),
     /// `/stage/color_profiles/{id}`.
     ColorProfile(ColorProfileId),
+    /// `/stage/assemblies/{id}` (M1e).
+    Assembly(AssemblyId),
+    /// `/stage/groups/{id}` (M1e).
+    Group(GroupId),
+    /// `/stage/subprops/{id}` (M1e).
+    SubProp(SubPropId),
+    /// `/stage/canvases/{id}` (M1e).
+    Canvas(CanvasId),
+    /// `/stage/scenery/{id}` (M1e).
+    Scenery(SceneryId),
+    /// `/stage/views/{id}` (M1e).
+    View(ViewId),
     /// A plain graph field.
     Graph(GraphId, GraphField),
     /// `/graphs/{g}/nodes/{n}`.
@@ -146,6 +165,12 @@ enum Section {
     StageSelections,
     StageControllers,
     StageColorProfiles,
+    StageAssemblies,
+    StageGroups,
+    StageSubProps,
+    StageCanvases,
+    StageScenery,
+    StageViews,
     Graphs,
     Graph(GraphId),
     GraphNodes(GraphId),
@@ -206,6 +231,27 @@ fn locate(path: &DocPath) -> Result<Where<'_>, ValidationReason> {
                         return anchored(Anchor::Stage(StageField::ControllerOrder), 2);
                     }
                     Some("power") => return anchored(Anchor::Stage(StageField::Power), 2),
+                    Some("canvas_order") => {
+                        return anchored(Anchor::Stage(StageField::CanvasOrder), 2);
+                    }
+                    Some("assemblies") => (Section::StageAssemblies, |p, seg| {
+                        id_seg(seg, p).map(Anchor::Assembly)
+                    }),
+                    Some("groups") => (Section::StageGroups, |p, seg| {
+                        id_seg(seg, p).map(Anchor::Group)
+                    }),
+                    Some("subprops") => (Section::StageSubProps, |p, seg| {
+                        id_seg(seg, p).map(Anchor::SubProp)
+                    }),
+                    Some("canvases") => (Section::StageCanvases, |p, seg| {
+                        id_seg(seg, p).map(Anchor::Canvas)
+                    }),
+                    Some("scenery") => (Section::StageScenery, |p, seg| {
+                        id_seg(seg, p).map(Anchor::Scenery)
+                    }),
+                    Some("views") => (Section::StageViews, |p, seg| {
+                        id_seg(seg, p).map(Anchor::View)
+                    }),
                     Some("props") => (Section::StageProps, |p, seg| {
                         id_seg(seg, p).map(Anchor::Prop)
                     }),
@@ -352,6 +398,13 @@ pub(crate) fn read_anchor(
         Anchor::Stage(StageField::EmitterOrder) => to_json(&doc.stage.emitter_order, path),
         Anchor::Stage(StageField::ControllerOrder) => to_json(&doc.stage.controller_order, path),
         Anchor::Stage(StageField::Power) => to_json(&doc.stage.power, path),
+        Anchor::Stage(StageField::CanvasOrder) => to_json(&doc.stage.canvas_order, path),
+        Anchor::Assembly(id) => to_json(doc.stage.assemblies.get(&id).ok_or_else(missing)?, path),
+        Anchor::Group(id) => to_json(doc.stage.groups.get(&id).ok_or_else(missing)?, path),
+        Anchor::SubProp(id) => to_json(doc.stage.subprops.get(&id).ok_or_else(missing)?, path),
+        Anchor::Canvas(id) => to_json(doc.stage.canvases.get(&id).ok_or_else(missing)?, path),
+        Anchor::Scenery(id) => to_json(doc.stage.scenery.get(&id).ok_or_else(missing)?, path),
+        Anchor::View(id) => to_json(doc.stage.views.get(&id).ok_or_else(missing)?, path),
         Anchor::Prop(id) => to_json(doc.stage.props.get(&id).ok_or_else(missing)?, path),
         Anchor::Selection(id) => to_json(doc.stage.selections.get(&id).ok_or_else(missing)?, path),
         Anchor::Controller(id) => {
@@ -429,6 +482,13 @@ pub(crate) enum Decoded {
     EmitterOrder(imbl::Vector<EmitterId>),
     ControllerOrder(imbl::Vector<ControllerId>),
     Power(Box<PowerModel>),
+    CanvasOrder(imbl::Vector<CanvasId>),
+    Assembly(Box<Assembly>),
+    Group(Box<Group>),
+    SubProp(Box<SubProp>),
+    Canvas(Box<Canvas>),
+    Scenery(Box<Scenery>),
+    View(Box<View>),
     Prop(Box<Prop>),
     Selection(Box<NamedSelection>),
     Controller(Box<Controller>),
@@ -483,6 +543,48 @@ pub(crate) fn decode_anchor(
         Anchor::Stage(StageField::Power) => {
             let (t, s) = decode(v, path)?;
             (Decoded::Power(Box::new(t)), s)
+        }
+        Anchor::Stage(StageField::CanvasOrder) => {
+            let (t, s) = decode(v, path)?;
+            (Decoded::CanvasOrder(t), s)
+        }
+        Anchor::Assembly(id) => {
+            doc.stage.assemblies.get(&id).ok_or_else(missing)?;
+            let (t, s): (Assembly, _) = decode(v, path)?;
+            check_id(t.id, id, path)?;
+            (Decoded::Assembly(Box::new(t)), s)
+        }
+        Anchor::Group(id) => {
+            doc.stage.groups.get(&id).ok_or_else(missing)?;
+            let (t, s): (Group, _) = decode(v, path)?;
+            check_id(t.id, id, path)?;
+            (Decoded::Group(Box::new(t)), s)
+        }
+        Anchor::SubProp(id) => {
+            let old = doc.stage.subprops.get(&id).ok_or_else(missing)?;
+            let (t, s): (SubProp, _) = decode(v, path)?;
+            check_id(t.id, id, path)?;
+            // The parent prop is identity (references name `(prop, sub)`).
+            check_id(t.prop, old.prop, path)?;
+            (Decoded::SubProp(Box::new(t)), s)
+        }
+        Anchor::Canvas(id) => {
+            doc.stage.canvases.get(&id).ok_or_else(missing)?;
+            let (t, s): (Canvas, _) = decode(v, path)?;
+            check_id(t.id, id, path)?;
+            (Decoded::Canvas(Box::new(t)), s)
+        }
+        Anchor::Scenery(id) => {
+            doc.stage.scenery.get(&id).ok_or_else(missing)?;
+            let (t, s): (Scenery, _) = decode(v, path)?;
+            check_id(t.id, id, path)?;
+            (Decoded::Scenery(Box::new(t)), s)
+        }
+        Anchor::View(id) => {
+            doc.stage.views.get(&id).ok_or_else(missing)?;
+            let (t, s): (View, _) = decode(v, path)?;
+            check_id(t.id, id, path)?;
+            (Decoded::View(Box::new(t)), s)
         }
         Anchor::Prop(id) => {
             doc.stage.props.get(&id).ok_or_else(missing)?;
@@ -603,6 +705,27 @@ pub(crate) fn store_anchor(
             doc.stage.controller_order = t;
         }
         (Anchor::Stage(StageField::Power), Decoded::Power(t)) => doc.stage.power = *t,
+        (Anchor::Stage(StageField::CanvasOrder), Decoded::CanvasOrder(t)) => {
+            doc.stage.canvas_order = t;
+        }
+        (Anchor::Assembly(id), Decoded::Assembly(t)) => {
+            *doc.stage.assemblies.get_mut(&id).ok_or_else(missing)? = *t;
+        }
+        (Anchor::Group(id), Decoded::Group(t)) => {
+            *doc.stage.groups.get_mut(&id).ok_or_else(missing)? = *t;
+        }
+        (Anchor::SubProp(id), Decoded::SubProp(t)) => {
+            *doc.stage.subprops.get_mut(&id).ok_or_else(missing)? = *t;
+        }
+        (Anchor::Canvas(id), Decoded::Canvas(t)) => {
+            *doc.stage.canvases.get_mut(&id).ok_or_else(missing)? = *t;
+        }
+        (Anchor::Scenery(id), Decoded::Scenery(t)) => {
+            *doc.stage.scenery.get_mut(&id).ok_or_else(missing)? = *t;
+        }
+        (Anchor::View(id), Decoded::View(t)) => {
+            *doc.stage.views.get_mut(&id).ok_or_else(missing)? = *t;
+        }
         (Anchor::Prop(id), Decoded::Prop(t)) => {
             *doc.stage.props.get_mut(&id).ok_or_else(missing)? = *t;
         }
@@ -667,7 +790,13 @@ pub(crate) fn is_read_only(anchor: Anchor, rest: &[Seg]) -> bool {
         | Anchor::Selection(_)
         | Anchor::Controller(_)
         | Anchor::Track(_)
+        | Anchor::Assembly(_)
+        | Anchor::Group(_)
+        | Anchor::Canvas(_)
+        | Anchor::Scenery(_)
+        | Anchor::View(_)
         | Anchor::Bus(_) => first == Some("id"),
+        Anchor::SubProp(_) => matches!(first, Some("id" | "prop")),
         Anchor::ColorProfile(_) => matches!(first, Some("id")),
         Anchor::Node(..) => matches!(first, Some("id" | "ty")),
         // Edge endpoints change only through Connect/Disconnect (one edge per input).
@@ -695,6 +824,12 @@ fn section_value(
         Section::StageSelections => to_json(&doc.stage.selections, path),
         Section::StageControllers => to_json(&doc.stage.controllers, path),
         Section::StageColorProfiles => to_json(&doc.stage.color_profiles, path),
+        Section::StageAssemblies => to_json(&doc.stage.assemblies, path),
+        Section::StageGroups => to_json(&doc.stage.groups, path),
+        Section::StageSubProps => to_json(&doc.stage.subprops, path),
+        Section::StageCanvases => to_json(&doc.stage.canvases, path),
+        Section::StageScenery => to_json(&doc.stage.scenery, path),
+        Section::StageViews => to_json(&doc.stage.views, path),
         Section::Graphs => graphs_value(doc, path),
         Section::Graph(g) => to_json(graph(doc, g, path)?, path),
         Section::GraphNodes(g) => to_json(&graph(doc, g, path)?.nodes, path),

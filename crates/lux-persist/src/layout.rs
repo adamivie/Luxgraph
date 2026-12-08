@@ -16,6 +16,10 @@ pub const PROPS_JSON: &str = "stage/props.json";
 pub const CONTROLLERS_JSON: &str = "stage/controllers.json";
 /// `stage/groups.json` (saved selections).
 pub const GROUPS_JSON: &str = "stage/groups.json";
+/// `stage/canvases.json` (M1e: canvases and their slot order).
+pub const CANVASES_JSON: &str = "stage/canvases.json";
+/// `stage/scenery.json` (M1e: scenery objects and named views).
+pub const SCENERY_JSON: &str = "stage/scenery.json";
 /// `stage/color_profiles.json`.
 pub const COLOR_PROFILES_JSON: &str = "stage/color_profiles.json";
 /// `stage/power.json`.
@@ -317,15 +321,15 @@ pub fn classify(rel: &str) -> PathClass {
         PROPS_JSON => return PathClass::Managed(kind::PROPS),
         CONTROLLERS_JSON => return PathClass::Managed(kind::CONTROLLERS),
         GROUPS_JSON => return PathClass::Managed(kind::GROUPS),
+        CANVASES_JSON => return PathClass::Managed(kind::CANVASES),
+        SCENERY_JSON => return PathClass::Managed(kind::SCENERY),
         COLOR_PROFILES_JSON => return PathClass::Managed(kind::COLOR_PROFILES),
         POWER_JSON => return PathClass::Managed(kind::POWER),
         MIXER_JSON => return PathClass::Managed(kind::MIXER),
         ASSET_INDEX => return PathClass::Managed(kind::ASSETS),
         TEMPLATE_JSON => return PathClass::Reserved,
         "stage/fixtures.json" => return PathClass::Later(kind::FIXTURES),
-        "stage/canvases.json" => return PathClass::Later(kind::CANVASES),
         "stage/surfaces.json" => return PathClass::Later(kind::SURFACES),
-        "stage/scenery.json" => return PathClass::Later(kind::SCENERY),
         "stage/ic_overrides.json" => return PathClass::Later(kind::IC_DB),
         "performance/scenes.json" => return PathClass::Later(kind::SCENES),
         "performance/cues.json" => return PathClass::Later(kind::CUES),

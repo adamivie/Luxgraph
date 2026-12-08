@@ -66,6 +66,8 @@ fn line(n: u128, nodes: u32) -> Prop {
         tags: Default::default(),
         enabled: true,
         notes: String::new(),
+        locked: false,
+        buffer_style: None,
     }
 }
 
@@ -90,6 +92,7 @@ fn port(prop: u128, ic: &str, universe: u16) -> Port {
             string: 0,
             nodes: None,
             mirror: false,
+            start: Default::default(),
         }],
     }
 }
@@ -109,6 +112,7 @@ fn sacn_controller(n: u128, prop: u128, universe: u16, rx_port: u16) -> Controll
         ports: vec![port(prop, "ws2811", universe)],
         enabled: true,
         tags: Default::default(),
+        vendor: None,
     }
 }
 

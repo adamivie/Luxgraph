@@ -13,6 +13,7 @@ use lux_core::id::GraphId;
 use lux_model::Document;
 use lux_model::doc::graph::PortRef;
 use lux_model::doc::stage::{EmitterId, PortRun, SelectionExpr};
+use lux_model::doc::stage_org::GroupMember;
 
 use crate::handler::Change;
 use crate::path::{DocPath, Seg};
@@ -75,8 +76,14 @@ impl Scope {
                     None => true,
                     // Entity add/remove/replace of props (port runs, selections and order
                     // lists reference them).
-                    Some("props") => len <= 3,
+                    Some("props") => len <= 3 || key(3) == Some("parent"),
                     Some("emitter_order" | "controller_order" | "selections") => true,
+                    // M1e organisation entities reference props, subprops, groups and
+                    // assemblies anywhere inside them; the check is cheap.
+                    Some(
+                        "assemblies" | "groups" | "subprops" | "canvases" | "canvas_order"
+                        | "scenery",
+                    ) => true,
                     Some("controllers") => len <= 3 || key(3) == Some("ports"),
                     _ => false,
                 };
@@ -123,14 +130,139 @@ impl Scope {
 
 fn selection_refs(e: &SelectionExpr, out: &mut Vec<EmitterId>) {
     match e {
-        SelectionExpr::Emitter(id) => out.push(*id),
+        SelectionExpr::Emitter(id) | SelectionExpr::Strand(id, _) => out.push(*id),
+        SelectionExpr::Slice(s) => out.push(s.emitter),
         SelectionExpr::Not(x) => selection_refs(x, out),
         SelectionExpr::And(v) | SelectionExpr::Or(v) => {
             for x in v {
                 selection_refs(x, out);
             }
         }
+        SelectionExpr::Diff(a, b) => {
+            selection_refs(a, out);
+            selection_refs(b, out);
+        }
         _ => {}
+    }
+}
+
+/// Dangling M1e entity references of a selection expression (groups, subprops, assemblies,
+/// canvases, saved selections, controllers).
+fn org_refs(doc: &Document, e: &SelectionExpr, what: &str, out: &mut BTreeSet<String>) {
+    let st = &doc.stage;
+    match e {
+        SelectionExpr::Group(g) if !st.groups.contains_key(g) => {
+            out.insert(format!("{what} names missing group {g}"));
+        }
+        SelectionExpr::SubProp(p, sp) if st.subprops.get(sp).is_none_or(|x| x.prop != *p) => {
+            out.insert(format!("{what} names missing subprop {p}/{sp}"));
+        }
+        SelectionExpr::Assembly(a) if !st.assemblies.contains_key(a) => {
+            out.insert(format!("{what} names missing assembly {a}"));
+        }
+        SelectionExpr::Canvas(c) if !st.canvases.contains_key(c) => {
+            out.insert(format!("{what} names missing canvas {c}"));
+        }
+        SelectionExpr::Saved(s) if !st.selections.contains_key(s) => {
+            out.insert(format!("{what} names missing selection {s}"));
+        }
+        SelectionExpr::ControllerPort(c, _) if !st.controllers.contains_key(c) => {
+            out.insert(format!("{what} names missing controller {c}"));
+        }
+        SelectionExpr::Not(x) => org_refs(doc, x, what, out),
+        SelectionExpr::And(v) | SelectionExpr::Or(v) => {
+            for x in v {
+                org_refs(doc, x, what, out);
+            }
+        }
+        SelectionExpr::Diff(a, b) => {
+            org_refs(doc, a, what, out);
+            org_refs(doc, b, what, out);
+        }
+        _ => {}
+    }
+}
+
+/// Reference violations of the M1e organisation entities.
+fn org_violations(doc: &Document, out: &mut BTreeSet<String>) {
+    let st = &doc.stage;
+    for c in &st.canvas_order {
+        if !st.canvases.contains_key(c) {
+            out.insert(format!("canvas_order names missing canvas {c}"));
+        }
+    }
+    for (aid, a) in &st.assemblies {
+        if a.id != *aid {
+            out.insert(format!("assembly {aid} carries id {}", a.id));
+        }
+        if let Some(p) = a.parent
+            && !st.assemblies.contains_key(&p)
+        {
+            out.insert(format!("assembly {aid} has missing parent {p}"));
+        }
+    }
+    for (pid, p) in &st.props {
+        if let Some(a) = p.parent
+            && !st.assemblies.contains_key(&a)
+        {
+            out.insert(format!("prop {pid} has missing parent {a}"));
+        }
+    }
+    for (sid, s) in &st.scenery {
+        if s.id != *sid {
+            out.insert(format!("scenery {sid} carries id {}", s.id));
+        }
+        if let Some(a) = s.parent
+            && !st.assemblies.contains_key(&a)
+        {
+            out.insert(format!("scenery {sid} has missing parent {a}"));
+        }
+    }
+    for (sid, s) in &st.subprops {
+        if s.id != *sid {
+            out.insert(format!("subprop {sid} carries id {}", s.id));
+        }
+        if !st.props.contains_key(&s.prop) {
+            out.insert(format!("subprop {sid} belongs to missing prop {}", s.prop));
+        }
+    }
+    for (gid, g) in &st.groups {
+        if g.id != *gid {
+            out.insert(format!("group {gid} carries id {}", g.id));
+        }
+        for m in &g.members {
+            match m {
+                GroupMember::Emitter { id } if !emitter_exists(doc, id) => {
+                    out.insert(format!("group {gid} names missing emitter {id:?}"));
+                }
+                GroupMember::SubProp { prop, sub }
+                    if st.subprops.get(sub).is_none_or(|x| x.prop != *prop) =>
+                {
+                    out.insert(format!("group {gid} names missing subprop {prop}/{sub}"));
+                }
+                GroupMember::Group { id } if !st.groups.contains_key(id) => {
+                    out.insert(format!("group {gid} names missing group {id}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    for (cid, c) in &st.canvases {
+        if c.id != *cid {
+            out.insert(format!("canvas {cid} carries id {}", c.id));
+        }
+        let what = format!("canvas {cid}");
+        let mut refs = Vec::new();
+        selection_refs(&c.members, &mut refs);
+        for e in refs {
+            if !emitter_exists(doc, &e) {
+                out.insert(format!("{what} names missing emitter {e:?}"));
+            }
+        }
+        org_refs(doc, &c.members, &what, out);
+    }
+    for (sid, s) in &st.selections {
+        org_refs(doc, &s.expr, &format!("selection {sid}"), out);
     }
 }
 
@@ -186,6 +318,7 @@ pub(crate) fn violations(doc: &Document, scope: &Scope) -> BTreeSet<String> {
                 out.insert(format!("prop {pid} carries id {}", p.id));
             }
         }
+        org_violations(doc, &mut out);
         for (sid, s) in &st.selections {
             let mut refs = Vec::new();
             selection_refs(&s.expr, &mut refs);

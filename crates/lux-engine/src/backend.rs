@@ -59,6 +59,7 @@ use crate::engine::{
 };
 use crate::node_tap::{NodeTapRequest, ParsedTap, TAP_DEBOUNCE};
 use crate::params::resolve_value;
+use crate::patch_service::PatchService;
 use crate::preview_bus::PreviewThread;
 use crate::readback::ReadbackPublisher;
 use crate::recent::RecentProjects;
@@ -173,6 +174,8 @@ struct Core {
     taps_changed_at: Option<Instant>,
     /// Node registry (`node_tap` port validation).
     registry: Arc<NodeRegistry>,
+    /// Patch mode: address maps, guardrail fixes, test-pattern / identify overlays (M1e).
+    patch: PatchService,
 }
 
 /// Recently used projects: the file of [`BackendOptions::recent`], else this run only.
@@ -323,6 +326,7 @@ impl Core {
                 }
             }
         }
+        self.patch.tick(&mut self.engine, now);
         if self.readback.due(now)
             && let Some(rb) = self.engine.latest_readback()
             && self.readback.offer(rb, now)
@@ -390,6 +394,7 @@ impl Core {
                 if reason == CompileReason::Reset {
                     self.engine.restore_live();
                 }
+                self.patch.on_install(&mut self.engine, &show);
             }
             Err(swap) => self.pending_install = Some((swap, rev, reason)),
         }
@@ -582,6 +587,7 @@ impl Core {
             self.engine.backend(),
             self.engine.show().as_deref(),
         ));
+        base.overlays = self.patch.active();
         base
     }
 
@@ -1266,6 +1272,46 @@ impl ControlHost for EngineHost {
         Ok(())
     }
 
+    fn test_pattern(&mut self, p: &lux_api::patch::TestPatternParams) -> Result<(), LuxError> {
+        let core = &mut *self.core();
+        core.patch.test_pattern(&mut core.engine, p)
+    }
+
+    fn identify(&mut self, p: &lux_api::patch::IdentifyParams) -> Result<(), LuxError> {
+        let core = &mut *self.core();
+        core.patch.identify(&mut core.engine, p, Instant::now())
+    }
+
+    fn overlays_cleared(&mut self) {
+        let core = &mut *self.core();
+        core.patch.clear(&mut core.engine);
+    }
+
+    fn patch_query(
+        &mut self,
+        doc: &Document,
+        req: &lux_api::patch::PatchRequest,
+    ) -> Result<Value, LuxError> {
+        let core = &mut *self.core();
+        let show = core
+            .engine
+            .show()
+            .ok_or_else(|| LuxError::internal("no show installed"))?;
+        core.patch.query(&show, doc, req)
+    }
+
+    fn patch_fix(
+        &mut self,
+        p: &lux_api::patch::PatchFixParams,
+    ) -> Result<(String, Vec<lux_commands::Command>), LuxError> {
+        let show = self
+            .core()
+            .engine
+            .show()
+            .ok_or_else(|| LuxError::internal("no show installed"))?;
+        crate::patch_service::fix_commands(&show, p)
+    }
+
     fn tick(&mut self, now: Instant) {
         self.core().tick(now);
     }
@@ -1527,6 +1573,7 @@ impl Backend {
             node_taps: Arc::from([]),
             taps_changed_at: None,
             registry: Arc::clone(&catalog.0),
+            patch: PatchService::new(),
         };
         if let Some(loc) = &core.location {
             let name = core.doc.project.name.clone();

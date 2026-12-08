@@ -7,7 +7,7 @@
 
 use lux_graph::FrameRef;
 use lux_graph::ir::{Insn, MAX_VREGS, Op, PixelAttr, Src, VmProgram, math};
-use lux_stage::PixelTable;
+use lux_stage::{PixelTable, norm_coord, unit_coord};
 
 use crate::texture::CpuImage;
 
@@ -172,52 +172,36 @@ fn map2(d: &mut Lane, a: &Lane, b: &Lane, len: usize, f: impl Fn(f32, f32) -> f3
 }
 
 fn attr(env: &KernelEnv<'_>, at: PixelAttr, base: usize, d: &mut Lane, len: usize) {
+    // The same helpers produce the StageGpu columns and header (`lux_stage::gpu`), so both
+    // backends see bit-identical per-pixel attributes.
     let t = env.table;
     let n = env.n;
-    let span = |k: usize| {
-        let ext = t.bounds.max[k] - t.bounds.min[k];
-        if ext > 1.0e-6 {
-            (t.bounds.min[k], 1.0 / ext)
-        } else {
-            (t.bounds.min[k], 0.0)
-        }
-    };
     let pos = |p: usize| t.pos.get(p).copied().unwrap_or([0.0; 4]);
     let topo = |p: usize| t.topo.get(p).copied().unwrap_or([0; 4]);
     let plen = |p: usize| t.emitters.get(topo(p)[0] as usize).map_or(1, |e| e.len);
     let slen = |p: usize| t.strands.get(topo(p)[2] as usize).map_or(1, |s| s.len);
-    let unit = |i: u32, len: u32| i as f32 / len.saturating_sub(1).max(1) as f32;
+    let spans = [t.norm_span(0), t.norm_span(1), t.norm_span(2)];
     for (l, out) in d.iter_mut().enumerate().take(len) {
         let p = base + l;
         *out = match at {
             PixelAttr::PosX => pos(p)[0],
             PixelAttr::PosY => pos(p)[1],
             PixelAttr::PosZ => pos(p)[2],
-            PixelAttr::PosNormX | PixelAttr::PosNormY | PixelAttr::PosNormZ => {
-                let k = match at {
-                    PixelAttr::PosNormX => 0,
-                    PixelAttr::PosNormY => 1,
-                    _ => 2,
-                };
-                let (min, inv) = span(k);
-                if inv == 0.0 {
-                    0.5
-                } else {
-                    (pos(p)[k] - min) * inv
-                }
-            }
+            PixelAttr::PosNormX => norm_coord(pos(p)[0], spans[0]),
+            PixelAttr::PosNormY => norm_coord(pos(p)[1], spans[1]),
+            PixelAttr::PosNormZ => norm_coord(pos(p)[2], spans[2]),
             PixelAttr::PixelIndex => p as f32,
-            PixelAttr::PixelU => unit(p as u32, n),
+            PixelAttr::PixelU => unit_coord(p as u32, n),
             PixelAttr::PixelCount => n as f32,
             PixelAttr::PixelRand => pos(p)[3],
             PixelAttr::PropIndex => topo(p)[0] as f32,
             PixelAttr::PropLocal => topo(p)[1] as f32,
             PixelAttr::PropLen => plen(p) as f32,
-            PixelAttr::PropU => unit(topo(p)[1], plen(p)),
+            PixelAttr::PropU => unit_coord(topo(p)[1], plen(p)),
             PixelAttr::StrandId => topo(p)[2] as f32,
             PixelAttr::StrandIndex => topo(p)[3] as f32,
             PixelAttr::StrandLen => slen(p) as f32,
-            PixelAttr::StrandU => unit(topo(p)[3], slen(p)),
+            PixelAttr::StrandU => unit_coord(topo(p)[3], slen(p)),
         };
     }
 }

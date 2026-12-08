@@ -252,7 +252,13 @@ impl Client {
         let f = self.re.push(b).unwrap()?;
         let header = f.header;
         let payload = f.payload.to_vec();
-        let d = self.dec.decode(&header, &payload).unwrap();
+        // A dropped keyframe (the client was busy elsewhere): skip deltas until the next
+        // periodic keyframe.
+        let d = match self.dec.decode(&header, &payload) {
+            Ok(d) => d,
+            Err(lux_api::stream::pixels::PixelDecodeError::NeedKeyframe) => return None,
+            Err(e) => panic!("pixels frame: {e}"),
+        };
         Some(Pixels {
             epoch: header.epoch_lo,
             rgb: d.data.as_chunks::<3>().0.to_vec(),

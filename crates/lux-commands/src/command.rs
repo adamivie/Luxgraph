@@ -12,12 +12,17 @@
 
 use std::collections::BTreeMap;
 
+use lux_core::id::{AssemblyId, CanvasId, GroupId, SelectionId};
 use lux_core::id::{
     AssetId, BusId, ControllerId, EdgeId, GraphId, InsertId, NodeId, PresetId, PropId, TrackId,
 };
 use lux_model::doc::asset::{AssetRef, AssetStorage};
 use lux_model::doc::mixer::{ClipSlot, InsertOwner, Send, SendOwner, SlotClip, TrackScope};
-use lux_model::doc::stage::Transform3;
+use lux_model::doc::patch::StartAddress;
+use lux_model::doc::stage::{EmitterId, NodeRangeSet, Transform3};
+use lux_model::doc::stage_org::{SceneryId, SubPropId, ViewId};
+
+use crate::stage_ops::{AlignMode, ImportFormat, Plane, RunRef, TaggableId, TransformTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -118,6 +123,35 @@ impl Command {
                 StageCommand::SetPorts { .. } => ("Edit", "ports"),
                 StageCommand::PatchRun { .. } => ("Patch", "run"),
                 StageCommand::UnpatchRun { .. } => ("Unpatch", "run"),
+                StageCommand::NudgeTransform { .. } => ("Nudge", "prop"),
+                StageCommand::SetPixelPositions { .. } => ("Edit", "pixel positions"),
+                StageCommand::SetHiddenNodes { .. } => ("Edit", "hidden nodes"),
+                StageCommand::ReorderEmitters { .. } => ("Reorder", "props"),
+                StageCommand::DuplicateEmitters { .. } => ("Duplicate", "props"),
+                StageCommand::Mirror { .. } => ("Mirror", "props"),
+                StageCommand::Align { .. } => ("Align", "props"),
+                StageCommand::ConvertToPointCloud { .. } => ("Convert", "prop to points"),
+                StageCommand::AddAssembly { .. } => ("Add", "assembly"),
+                StageCommand::RemoveAssembly { .. } => ("Remove", "assembly"),
+                StageCommand::SetParent { .. } => ("Re-parent", "item"),
+                StageCommand::AddGroup { .. } => ("Add", "group"),
+                StageCommand::RemoveGroup { .. } => ("Remove", "group"),
+                StageCommand::SetGroupMembers { .. } => ("Edit", "group"),
+                StageCommand::AddSubProp { .. } => ("Add", "subprop"),
+                StageCommand::RemoveSubProp { .. } => ("Remove", "subprop"),
+                StageCommand::SetTags { .. } => ("Edit", "tags"),
+                StageCommand::SaveSelection { .. } => ("Save", "selection"),
+                StageCommand::RemoveSelection { .. } => ("Remove", "selection"),
+                StageCommand::AddCanvas { .. } => ("Add", "canvas"),
+                StageCommand::RemoveCanvas { .. } => ("Remove", "canvas"),
+                StageCommand::FitCanvasToMembers { .. } => ("Fit", "canvas"),
+                StageCommand::AddScenery { .. } => ("Add", "scenery"),
+                StageCommand::RemoveScenery { .. } => ("Remove", "scenery"),
+                StageCommand::AddView { .. } => ("Add", "view"),
+                StageCommand::RemoveView { .. } => ("Remove", "view"),
+                StageCommand::Import { .. } => ("Import", "stage data"),
+                StageCommand::SetStartAddress { .. } => ("Set", "start address"),
+                StageCommand::MoveRun { .. } => ("Move", "run"),
             },
             Self::Graph(c) => match c {
                 GraphCommand::AddGraph { .. } => ("Add", "graph"),
@@ -335,6 +369,199 @@ pub enum StageCommand {
         port: u16,
         /// Position in the port's `runs`.
         index: u32,
+    },
+    // ---- M1e (03 §16.1, 09 C.5). Inverses are listed per variant. ----------------------------
+    /// Add `delta` (metres) to the translation of several props. Inverse: `NudgeTransform`
+    /// with `−delta`. Geometry-only dirt.
+    NudgeTransform {
+        /// Props.
+        props: Vec<PropId>,
+        /// Offset.
+        delta: [f32; 3],
+    },
+    /// Replace the local positions of a point-cloud prop (`None` = hidden). Inverse: the old
+    /// positions. Geometry-only dirt when the count is unchanged, topology otherwise.
+    SetPixelPositions {
+        /// Prop (must be a `PointCloud` with inline points).
+        prop: PropId,
+        /// Positions in wire order.
+        positions: Vec<Option<[f32; 3]>>,
+    },
+    /// Replace a prop's hidden nodes. Inverse: the old set. Topology dirt.
+    SetHiddenNodes {
+        /// Prop.
+        prop: PropId,
+        /// Model node ranges.
+        hidden: NodeRangeSet,
+    },
+    /// Replace `emitter_order` (must be a permutation of the listed emitters). Inverse: the
+    /// old order. Topology dirt (rows move; state follows via PixelRemap).
+    ReorderEmitters {
+        /// New order.
+        order: Vec<EmitterId>,
+    },
+    /// Duplicate props with new ids/names, offset by `offset`. Inverse: `RemoveProp` per copy.
+    DuplicateEmitters {
+        /// Props.
+        props: Vec<PropId>,
+        /// Offset of the copies.
+        offset: [f32; 3],
+        /// Ids for the copies (client-supplied; generated when shorter than `props`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<PropId>,
+    },
+    /// Mirror props' transforms across a plane through their common centre (scale sign flip +
+    /// position reflection). Inverse: `SetTransform` with the old transforms.
+    Mirror {
+        /// Props.
+        props: Vec<PropId>,
+        /// Plane.
+        plane: Plane,
+    },
+    /// Align / distribute props. Inverse: `SetTransform` with the old transforms.
+    Align {
+        /// Props (the first is the anchor for align modes).
+        props: Vec<PropId>,
+        /// Mode.
+        mode: AlignMode,
+    },
+    /// Replace a parametric model by an equivalent `PointCloud` (same wire order, positions
+    /// baked). Inverse: `SetModel` with the old model.
+    ConvertToPointCloud {
+        /// Prop.
+        prop: PropId,
+    },
+    /// Add an assembly (`Assembly` JSON). Inverse: `RemoveAssembly`.
+    AddAssembly {
+        /// Assembly JSON.
+        assembly: Value,
+    },
+    /// Remove an assembly; children are re-parented to its parent keeping world transforms.
+    /// Inverse: `AddAssembly` + `SetParent` per child (captured).
+    RemoveAssembly {
+        /// Assembly.
+        assembly: AssemblyId,
+    },
+    /// Re-parent a prop, assembly or scenery object. Inverse: `SetParent` with the old parent
+    /// (and the old local transform when `keep_world`).
+    SetParent {
+        /// Target.
+        target: TransformTarget,
+        /// New parent.
+        parent: Option<AssemblyId>,
+        /// Recompute the local transform so the world transform is unchanged.
+        #[serde(default)]
+        keep_world: bool,
+    },
+    /// Add a group (`Group` JSON). Inverse: `RemoveGroup`.
+    AddGroup {
+        /// Group JSON.
+        group: Value,
+    },
+    /// Remove a group (references in other groups and selections are captured and removed).
+    /// Inverse: `AddGroup` + restored references.
+    RemoveGroup {
+        /// Group.
+        group: GroupId,
+    },
+    /// Replace a group's members (`Vec<GroupMember>` JSON; cycles rejected). Inverse: the old
+    /// members. Membership dirt.
+    SetGroupMembers {
+        /// Group.
+        group: GroupId,
+        /// Members JSON.
+        members: Value,
+    },
+    /// Add a subprop (`SubProp` JSON). Inverse: `RemoveSubProp`.
+    AddSubProp {
+        /// Subprop JSON.
+        subprop: Value,
+    },
+    /// Remove a subprop. Inverse: `AddSubProp` + restored references.
+    RemoveSubProp {
+        /// Subprop.
+        subprop: SubPropId,
+    },
+    /// Replace the tags of a prop, controller or group. Inverse: the old tags.
+    SetTags {
+        /// Target.
+        target: TaggableId,
+        /// Tags (validated `[a-z0-9_\-/.]+`).
+        tags: Vec<String>,
+    },
+    /// Save a selection (`NamedSelection` JSON). Inverse: `RemoveSelection`.
+    SaveSelection {
+        /// Selection JSON.
+        selection: Value,
+    },
+    /// Remove a saved selection. Inverse: `SaveSelection`.
+    RemoveSelection {
+        /// Selection.
+        selection: SelectionId,
+    },
+    /// Add a canvas (`Canvas` JSON). Inverse: `RemoveCanvas`.
+    AddCanvas {
+        /// Canvas JSON.
+        canvas: Value,
+        /// Position in `canvas_order`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// Remove a canvas (graphs naming it fall back to the default canvas with `S0140`).
+    /// Inverse: `AddCanvas` at the old index.
+    RemoveCanvas {
+        /// Canvas.
+        canvas: CanvasId,
+    },
+    /// Freeze a canvas' bounds to its members' current fit (`Fit` → `Fixed`). Inverse: `Set`
+    /// of the old bounds.
+    FitCanvasToMembers {
+        /// Canvas.
+        canvas: CanvasId,
+    },
+    /// Add a scenery object (`Scenery` JSON). Inverse: `RemoveScenery`.
+    AddScenery {
+        /// Scenery JSON.
+        scenery: Value,
+    },
+    /// Remove a scenery object. Inverse: `AddScenery`.
+    RemoveScenery {
+        /// Scenery.
+        scenery: SceneryId,
+    },
+    /// Add a named view (`View` JSON). Inverse: `RemoveView`. No compile dirt.
+    AddView {
+        /// View JSON.
+        view: Value,
+    },
+    /// Remove a named view. Inverse: `AddView`.
+    RemoveView {
+        /// View.
+        view: ViewId,
+    },
+    /// Import inline data (≤ 1 MiB; larger imports go through an asset and the same handler).
+    /// Expands to the `Add*` commands it performs; inverse: their inverses in reverse order.
+    Import {
+        /// Format.
+        format: ImportFormat,
+        /// File text.
+        data: String,
+    },
+    /// Set the start address of one port run (09 C.2; the "Set to Auto" fixes of S0806 and
+    /// S0807). Inverse: the old start address.
+    SetStartAddress {
+        /// Run.
+        run: RunRef,
+        /// New start.
+        start: StartAddress,
+    },
+    /// Move a run to another port/position (09 C.5 "Move to next free port" fix of S0809).
+    /// Inverse: `MoveRun` back.
+    MoveRun {
+        /// Current position.
+        from: RunRef,
+        /// New position (`index` = len appends).
+        to: RunRef,
     },
 }
 

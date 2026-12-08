@@ -267,6 +267,9 @@ pub struct EngineStatus {
     /// Backend the current epoch renders on (absent from engines that do not report it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<RenderBackendInfo>,
+    /// Active test-pattern / identify overlays (04 §10.8.1; absent when none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<crate::patch::ActiveOverlay>,
 }
 
 /// Render backend kind (01 §8.4).

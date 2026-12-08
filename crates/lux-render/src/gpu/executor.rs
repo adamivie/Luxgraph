@@ -117,6 +117,10 @@ pub struct SystemKernels {
     pub sanitize: wgpu::ComputePipeline,
     /// Its bind group layout (rgbw rw, alpha rw).
     pub sanitize_layout: wgpu::BindGroupLayout,
+    /// Per-pixel state gather through a `PixelRemap` ([`super::remap`]).
+    pub gather: wgpu::ComputePipeline,
+    /// Its bind group layout (uniform, new_to_old, src, dst).
+    pub gather_layout: wgpu::BindGroupLayout,
 }
 
 impl SystemKernels {
@@ -160,9 +164,12 @@ impl SystemKernels {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
+            let (gather, gather_layout) = super::remap::create_pipeline(device);
             Self {
                 sanitize,
                 sanitize_layout,
+                gather,
+                gather_layout,
             }
         })
     }

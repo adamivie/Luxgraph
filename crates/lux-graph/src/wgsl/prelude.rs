@@ -69,6 +69,11 @@ fn quot_perturbed(k: i32) -> String {
 }
 
 const PRELUDE: &str = r"// ---- LuxGraph prelude (lux_graph::wgsl::prelude) ----
+// Normalised coordinate (`lux_stage::norm_coord`): `(p - mn) * inv`, or 0.5 on a degenerate
+// axis. Subtraction and multiplication only, so it is bit-identical to the CPU VM.
+fn lx_norm(p: f32, mn: f32, inv: f32) -> f32 {
+    return select((p - mn) * inv, 0.5, inv == 0.0);
+}
 fn lx_pcg(v: u32) -> u32 {
     let state = v * 747796405u + 2891336453u;
     let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;

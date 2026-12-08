@@ -1,11 +1,16 @@
-//! Selections (03 §7): text query parsing (M0: `all`, `prop:`, `tag:` with `| & !` and
-//! parentheses) and resolution to a [`PixelSet`].
+//! Selections (03 §7): the text query language (every M1 atom, `| - & !`, parentheses and
+//! node slices), its canonical rendering, and resolution to a [`PixelSet`].
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
-use lux_model::doc::stage::{EmitterId, SelectionExpr, Stage};
+use lux_core::id::{ControllerId, PropId};
+use lux_model::doc::stage::{EmitterId, OrdF32, PortRun, SelectionExpr, SliceItem, Stage};
 
+use crate::doc::SubPropId;
+use crate::org::{flatten_group, member_pixels, strand_pixels, subprop_pixels};
 use crate::pixel_table::PixelTable;
+use crate::transform::props_under;
 
 /// Half-open pixel range `[start, start + len)`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -26,7 +31,8 @@ impl Range32 {
 
 /// A resolved set of global pixel indices (03 §7.5; 02's `PixelSet`).
 ///
-/// M0 resolution produces `Empty`, `All` or `Ranges`; `Bitset` is used for region queries (M1).
+/// Resolution produces `Empty`, `All` or `Ranges`; `Bitset` when the result is fragmented
+/// (typically `region` queries).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PixelSet {
     /// No pixels.
@@ -167,23 +173,56 @@ impl SelectionParseError {
     }
 }
 
-/// Parses an M0 selection query into an AST, resolving exact prop names to ids against `stage`
+/// Model type names accepted by `model:` (= [`PropModel::type_name`]).
+///
+/// [`PropModel::type_name`]: lux_model::doc::stage::PropModel::type_name
+pub const MODEL_TYPES: [&str; 17] = [
+    "line",
+    "matrix",
+    "arches",
+    "circle",
+    "tree",
+    "star",
+    "spinner",
+    "icicles",
+    "wreath",
+    "window_frame",
+    "candy_cane",
+    "polyline",
+    "custom_grid",
+    "cube",
+    "sphere",
+    "point_cloud",
+    "mesh",
+];
+
+/// Maximum nesting of `saved:` / `canvas:` references followed during resolution (deeper
+/// references, including cycles, select nothing).
+pub const MAX_SELECTION_DEPTH: u32 = 16;
+
+/// Parses a selection query into an AST, resolving exact names to ids against `stage`
 /// (03 §7.4; names are resolved once, globs stay dynamic).
 ///
-/// Grammar (precedence `!` > `&` > `|`, all left-associative):
+/// Grammar (precedence `!` > `&` > `-` > `|`, all left-associative):
 /// ```text
-/// expr  = inter { "|" inter } ;
-/// inter = unary { "&" unary } ;
-/// unary = "!" unary | "(" expr ")" | atom ;
-/// atom  = "all" | "none" | "prop:" name | "tag:" tagpat ;
-/// name  = bare | "\"" … "\"" ;    (* `*` and `?` glob; `\` escapes inside globs *)
+/// expr   = diff { "|" diff } ;
+/// diff   = inter { "-" inter } ;
+/// inter  = unary { "&" unary } ;
+/// unary  = "!" unary | "(" expr ")" | atom ;
+/// atom   = "all" | "none"
+///        | "prop:" name [ "[" int [ ".." int ] "]" ]   (* node slice [a, b) of one prop *)
+///        | "tag:" tagpat | "group:" name | "sub:" "Prop/Sub" | "assembly:" name
+///        | ("model:" | "type:") modeltype | "canvas:" name | ("saved:" | "sel:") name
+///        | ("port:" | "controller:") name "/" int | "strand:" name "/" int
+///        | "region(" num "," num "," num "," num "," num "," num ")"   (* min xyz, max xyz *)
+///        | "region:box(" … ")" ;
+/// name   = bare | "\"" … "\"" ;   (* `*` / `?` glob only for prop:; `\` escapes *)
 /// ```
-/// `prop:` with an exact name (no unescaped `*`/`?`) must match exactly one prop,
-/// case-insensitively; `tag:roof` matches `roof` and `roof/…`.
+/// Exact names match case-insensitively and must be unique. The canonical text
+/// ([`render_selection`]) uses `model:`, `saved:`, `port:` and `region(…)`.
 ///
 /// # Errors
-/// [`SelectionParseError`] on syntax errors, unknown or ambiguous exact prop names, and
-/// selection features outside M0 (groups, regions, slices, `-`, …).
+/// [`SelectionParseError`] on syntax errors and unknown or ambiguous names.
 pub fn parse_selection(text: &str, stage: &Stage) -> Result<SelectionExpr, SelectionParseError> {
     let tokens = lex(text)?;
     let mut p = Parser {
@@ -206,13 +245,19 @@ pub fn parse_selection(text: &str, stage: &Stage) -> Result<SelectionExpr, Selec
 enum TokKind {
     Or,
     And,
+    Minus,
     Not,
     Open,
     Close,
-    /// `kind:` atom with its raw (glob-syntax) argument.
-    Atom(String, String),
+    /// `kind:` atom with its raw (glob-syntax) argument and an optional `/n` suffix after a
+    /// quoted argument.
+    Atom(String, String, Option<String>),
     /// Bare word without `:`.
     Word(String),
+    /// Raw text between `[` and `]`.
+    Slice(String),
+    /// Raw text between `(` and `)` of `region(…)` / `region:box(…)`.
+    Region(String),
 }
 
 impl TokKind {
@@ -220,11 +265,14 @@ impl TokKind {
         match self {
             Self::Or => "'|'".into(),
             Self::And => "'&'".into(),
+            Self::Minus => "'-'".into(),
             Self::Not => "'!'".into(),
             Self::Open => "'('".into(),
             Self::Close => "')'".into(),
-            Self::Atom(k, a) => format!("'{k}:{a}'"),
+            Self::Atom(k, a, _) => format!("'{k}:{a}'"),
             Self::Word(w) => format!("'{w}'"),
+            Self::Slice(s) => format!("'[{s}]'"),
+            Self::Region(r) => format!("'region({r})'"),
         }
     }
 }
@@ -239,6 +287,40 @@ fn is_bare(c: char) -> bool {
     !c.is_whitespace() && !matches!(c, '|' | '&' | '!' | '(' | ')' | '"' | ':' | '[' | ']')
 }
 
+type Chars<'a> = std::iter::Peekable<std::str::CharIndices<'a>>;
+
+/// Reads raw text up to `close` (exclusive), consuming the delimiter.
+fn raw_until(
+    it: &mut Chars<'_>,
+    open_pos: usize,
+    close: char,
+) -> Result<String, SelectionParseError> {
+    let mut s = String::new();
+    for (_, c) in it.by_ref() {
+        if c == close {
+            return Ok(s);
+        }
+        s.push(c);
+    }
+    Err(SelectionParseError::new(
+        open_pos,
+        format!("missing '{close}'"),
+    ))
+}
+
+fn bare_word(it: &mut Chars<'_>) -> String {
+    let mut word = String::new();
+    while let Some(&(_, c)) = it.peek() {
+        if !is_bare(c) {
+            break;
+        }
+        word.push(c);
+        it.next();
+    }
+    word
+}
+
+#[allow(clippy::too_many_lines)]
 fn lex(text: &str) -> Result<Vec<Tok>, SelectionParseError> {
     let mut out = Vec::new();
     let mut it = text.char_indices().peekable();
@@ -249,6 +331,7 @@ fn lex(text: &str) -> Result<Vec<Tok>, SelectionParseError> {
             '!' => Some(TokKind::Not),
             '(' => Some(TokKind::Open),
             ')' => Some(TokKind::Close),
+            '-' => Some(TokKind::Minus),
             _ => None,
         };
         if c.is_whitespace() {
@@ -264,34 +347,36 @@ fn lex(text: &str) -> Result<Vec<Tok>, SelectionParseError> {
             '"' => {
                 return Err(SelectionParseError::new(
                     pos,
-                    "a quoted name must follow `prop:`",
+                    "a quoted name must follow a `kind:` prefix",
                 ));
             }
             '[' => {
-                return Err(SelectionParseError::new(
+                it.next();
+                let s = raw_until(&mut it, pos, ']')?;
+                out.push(Tok {
+                    kind: TokKind::Slice(s),
                     pos,
-                    "slices (`[…]`) are not supported yet",
-                ));
+                });
+                continue;
             }
             ':' | ']' => return Err(SelectionParseError::new(pos, format!("unexpected '{c}'"))),
             _ => {}
         }
-        let mut word = String::new();
-        while let Some(&(_, c)) = it.peek() {
-            if !is_bare(c) {
-                break;
-            }
-            word.push(c);
+        let word = bare_word(&mut it);
+        if word.eq_ignore_ascii_case("region")
+            && let Some(&(open, '(')) = it.peek()
+        {
             it.next();
-        }
-        if word == "-" {
-            return Err(SelectionParseError::new(
+            let s = raw_until(&mut it, open, ')')?;
+            out.push(Tok {
+                kind: TokKind::Region(s),
                 pos,
-                "the difference operator '-' is not supported yet; write `a & !b`",
-            ));
+            });
+            continue;
         }
         if let Some(&(cpos, ':')) = it.peek() {
             it.next();
+            let mut suffix = None;
             let arg = match it.peek() {
                 Some(&(qpos, '"')) => {
                     it.next();
@@ -317,19 +402,13 @@ fn lex(text: &str) -> Result<Vec<Tok>, SelectionParseError> {
                     if !closed {
                         return Err(SelectionParseError::new(qpos, "unterminated quoted name"));
                     }
-                    arg
-                }
-                _ => {
-                    let mut arg = String::new();
-                    while let Some(&(_, c)) = it.peek() {
-                        if !is_bare(c) {
-                            break;
-                        }
-                        arg.push(c);
+                    if let Some(&(_, '/')) = it.peek() {
                         it.next();
+                        suffix = Some(bare_word(&mut it));
                     }
                     arg
                 }
+                _ => bare_word(&mut it),
             };
             if arg.is_empty() {
                 return Err(SelectionParseError::new(
@@ -337,8 +416,20 @@ fn lex(text: &str) -> Result<Vec<Tok>, SelectionParseError> {
                     format!("`{word}:` needs a name or pattern"),
                 ));
             }
+            if word.eq_ignore_ascii_case("region") && arg.eq_ignore_ascii_case("box") {
+                if let Some(&(open, '(')) = it.peek() {
+                    it.next();
+                    let s = raw_until(&mut it, open, ')')?;
+                    out.push(Tok {
+                        kind: TokKind::Region(s),
+                        pos,
+                    });
+                    continue;
+                }
+                return Err(SelectionParseError::new(pos, "expected `region:box(…)`"));
+            }
             out.push(Tok {
-                kind: TokKind::Atom(word, arg),
+                kind: TokKind::Atom(word, arg, suffix),
                 pos,
             });
         } else {
@@ -373,11 +464,20 @@ impl Parser<'_> {
     }
 
     fn union(&mut self) -> Result<SelectionExpr, SelectionParseError> {
-        let mut items = vec![self.inter()?];
+        let mut items = vec![self.diff()?];
         while self.eat(&TokKind::Or) {
-            items.push(self.inter()?);
+            items.push(self.diff()?);
         }
         Ok(flatten(items, true))
+    }
+
+    fn diff(&mut self) -> Result<SelectionExpr, SelectionParseError> {
+        let mut acc = self.inter()?;
+        while self.eat(&TokKind::Minus) {
+            let rhs = self.inter()?;
+            acc = SelectionExpr::Diff(Box::new(acc), Box::new(rhs));
+        }
+        Ok(acc)
     }
 
     fn inter(&mut self) -> Result<SelectionExpr, SelectionParseError> {
@@ -405,46 +505,119 @@ impl Parser<'_> {
             }
             TokKind::Word(w) if w.eq_ignore_ascii_case("all") => Ok(SelectionExpr::All),
             TokKind::Word(w) if w.eq_ignore_ascii_case("none") => Ok(SelectionExpr::None),
-            TokKind::Atom(kind, arg) => self.atom(tok.pos, &kind, arg),
+            TokKind::Region(r) => region(tok.pos, &r),
+            TokKind::Atom(kind, arg, suffix) => {
+                let e = self.atom(tok.pos, &kind, arg, suffix)?;
+                match self.peek().cloned() {
+                    Some(Tok {
+                        kind: TokKind::Slice(s),
+                        pos,
+                    }) => {
+                        self.at += 1;
+                        let SelectionExpr::Emitter(emitter) = e else {
+                            return Err(SelectionParseError::new(
+                                pos,
+                                "a slice `[a..b]` must follow an exact `prop:` name",
+                            ));
+                        };
+                        let (start, end) = slice(pos, &s)?;
+                        Ok(SelectionExpr::Slice(SliceItem {
+                            emitter,
+                            start,
+                            end,
+                        }))
+                    }
+                    _ => Ok(e),
+                }
+            }
             other => Err(SelectionParseError::new(
                 tok.pos,
                 format!(
-                    "expected `all`, `none`, `prop:`, `tag:`, '!' or '(' but found {}",
+                    "expected `all`, `none`, an atom such as `prop:` or `tag:`, '!' or '(' but found {}",
                     other.describe()
                 ),
             )),
         }
     }
 
+    /// Exact, unique, case-insensitive name lookup over `items`.
+    fn unique<'s, K: Copy>(
+        pos: usize,
+        what: &str,
+        arg: &str,
+        items: impl Iterator<Item = (K, &'s str)>,
+    ) -> Result<K, SelectionParseError> {
+        if has_glob(arg) {
+            return Err(SelectionParseError::new(
+                pos,
+                format!("`{what}:` takes an exact name, not a pattern"),
+            ));
+        }
+        let name = unescape_glob(arg);
+        let lower = name.to_lowercase();
+        let mut found = items.filter(|(_, n)| n.to_lowercase() == lower);
+        match (found.next(), found.next()) {
+            (Some((id, _)), None) => Ok(id),
+            (None, _) => Err(SelectionParseError::new(
+                pos,
+                format!("no {what} is named {name:?}"),
+            )),
+            (Some(_), Some(_)) => Err(SelectionParseError::new(
+                pos,
+                format!("more than one {what} is named {name:?}"),
+            )),
+        }
+    }
+
+    /// `(name, n)` of `port:` / `strand:` arguments (`"Name"/n` or bare `Name/n`).
+    fn name_and_index(
+        pos: usize,
+        kind: &str,
+        arg: String,
+        suffix: Option<String>,
+    ) -> Result<(String, u32), SelectionParseError> {
+        let (name, num) = match suffix {
+            Some(s) => (arg, s),
+            None => match arg.rsplit_once('/') {
+                Some((a, b)) => (a.to_owned(), b.to_owned()),
+                None => {
+                    return Err(SelectionParseError::new(
+                        pos,
+                        format!("`{kind}:` needs `\"Name\"/number`"),
+                    ));
+                }
+            },
+        };
+        let n = num.parse::<u32>().map_err(|_| {
+            SelectionParseError::new(pos, format!("`{kind}:` index {num:?} is not a number"))
+        })?;
+        Ok((name, n))
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn atom(
         &self,
         pos: usize,
         kind: &str,
         arg: String,
+        suffix: Option<String>,
     ) -> Result<SelectionExpr, SelectionParseError> {
-        match kind.to_ascii_lowercase().as_str() {
+        let kind_lower = kind.to_ascii_lowercase();
+        if suffix.is_some() && !matches!(kind_lower.as_str(), "port" | "controller" | "strand") {
+            return Err(SelectionParseError::new(
+                pos,
+                format!("`{kind}:` does not take a `/n` suffix"),
+            ));
+        }
+        let stage = self.stage;
+        let props = || stage.props.iter().map(|(id, p)| (*id, p.name.as_str()));
+        match kind_lower.as_str() {
             "prop" => {
                 if has_glob(&arg) {
                     return Ok(SelectionExpr::NameGlob(arg.into()));
                 }
-                let name = unescape_glob(&arg);
-                let lower = name.to_lowercase();
-                let mut found = self
-                    .stage
-                    .props
-                    .iter()
-                    .filter(|(_, p)| p.name.to_lowercase() == lower);
-                match (found.next(), found.next()) {
-                    (Some((id, _)), None) => Ok(SelectionExpr::Emitter(EmitterId::Prop(*id))),
-                    (None, _) => Err(SelectionParseError::new(
-                        pos,
-                        format!("no prop is named {name:?}"),
-                    )),
-                    (Some(_), Some(_)) => Err(SelectionParseError::new(
-                        pos,
-                        format!("more than one prop is named {name:?}"),
-                    )),
-                }
+                let id = Self::unique(pos, "prop", &arg, props())?;
+                Ok(SelectionExpr::Emitter(EmitterId::Prop(id)))
             }
             "tag" => {
                 let pat = arg.to_lowercase();
@@ -458,10 +631,91 @@ impl Parser<'_> {
                 }
                 Ok(SelectionExpr::Tag(pat.into()))
             }
-            "fixture" | "group" | "sub" | "assembly" | "type" | "canvas" | "sel" | "controller"
-            | "strand" | "region" | "id" => Err(SelectionParseError::new(
+            "group" => Ok(SelectionExpr::Group(Self::unique(
                 pos,
-                format!("`{kind}:` selections are not supported yet (M0: all, none, prop:, tag:)"),
+                "group",
+                &arg,
+                stage.groups.iter().map(|(id, g)| (*id, g.name.as_str())),
+            )?)),
+            "assembly" => Ok(SelectionExpr::Assembly(Self::unique(
+                pos,
+                "assembly",
+                &arg,
+                stage
+                    .assemblies
+                    .iter()
+                    .map(|(id, a)| (*id, a.name.as_str())),
+            )?)),
+            "canvas" => Ok(SelectionExpr::Canvas(Self::unique(
+                pos,
+                "canvas",
+                &arg,
+                stage.canvases.iter().map(|(id, c)| (*id, c.name.as_str())),
+            )?)),
+            "saved" | "sel" => Ok(SelectionExpr::Saved(Self::unique(
+                pos,
+                "saved selection",
+                &arg,
+                stage
+                    .selections
+                    .iter()
+                    .map(|(id, s)| (*id, s.name.as_str())),
+            )?)),
+            "sub" => {
+                let full: Vec<((PropId, SubPropId), String)> = stage
+                    .subprops
+                    .iter()
+                    .filter_map(|(sid, sp)| {
+                        let prop = stage.props.get(&sp.prop)?;
+                        Some(((sp.prop, *sid), format!("{}/{}", prop.name, sp.name)))
+                    })
+                    .collect();
+                let (p, s) = Self::unique(
+                    pos,
+                    "subprop",
+                    &arg,
+                    full.iter().map(|(k, n)| (*k, n.as_str())),
+                )?;
+                Ok(SelectionExpr::SubProp(p, s))
+            }
+            "model" | "type" => {
+                let t = arg.to_ascii_lowercase();
+                if MODEL_TYPES.contains(&t.as_str()) {
+                    Ok(SelectionExpr::ModelType(t.into()))
+                } else {
+                    Err(SelectionParseError::new(
+                        pos,
+                        format!(
+                            "unknown model type {arg:?} (one of {})",
+                            MODEL_TYPES.join(", ")
+                        ),
+                    ))
+                }
+            }
+            "port" | "controller" => {
+                let (name, n) = Self::name_and_index(pos, kind, arg, suffix)?;
+                let port = u16::try_from(n).map_err(|_| {
+                    SelectionParseError::new(pos, format!("port {n} is out of range"))
+                })?;
+                let id = Self::unique(
+                    pos,
+                    "controller",
+                    &name,
+                    stage
+                        .controllers
+                        .iter()
+                        .map(|(id, c)| (*id, c.name.as_str())),
+                )?;
+                Ok(SelectionExpr::ControllerPort(id, port))
+            }
+            "strand" => {
+                let (name, n) = Self::name_and_index(pos, kind, arg, suffix)?;
+                let id = Self::unique(pos, "prop", &name, props())?;
+                Ok(SelectionExpr::Strand(EmitterId::Prop(id), n))
+            }
+            "fixture" | "id" => Err(SelectionParseError::new(
+                pos,
+                format!("`{kind}:` selections are not supported yet"),
             )),
             _ => Err(SelectionParseError::new(
                 pos,
@@ -469,6 +723,58 @@ impl Parser<'_> {
             )),
         }
     }
+}
+
+/// Parses `a..b` (or `a` = `a..a+1`) of a slice.
+fn slice(pos: usize, s: &str) -> Result<(u32, u32), SelectionParseError> {
+    let num = |t: &str| {
+        t.trim()
+            .parse::<u32>()
+            .map_err(|_| SelectionParseError::new(pos, format!("bad slice bound {:?}", t.trim())))
+    };
+    let (start, end) = match s.split_once("..") {
+        Some((a, b)) => (num(a)?, num(b)?),
+        None => {
+            let a = num(s)?;
+            (a, a.saturating_add(1))
+        }
+    };
+    if end < start {
+        return Err(SelectionParseError::new(
+            pos,
+            format!("slice {start}..{end} is reversed"),
+        ));
+    }
+    Ok((start, end))
+}
+
+/// Parses the six numbers of `region(…)`.
+fn region(pos: usize, s: &str) -> Result<SelectionExpr, SelectionParseError> {
+    let v: Vec<f32> = s
+        .split(',')
+        .map(|t| {
+            let t = t.trim();
+            t.parse::<f32>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| SelectionParseError::new(pos, format!("bad region number {t:?}")))
+        })
+        .collect::<Result<_, _>>()?;
+    let [x0, y0, z0, x1, y1, z1] = v.as_slice() else {
+        return Err(SelectionParseError::new(
+            pos,
+            format!(
+                "region needs 6 numbers (min xyz, max xyz), found {}",
+                v.len()
+            ),
+        ));
+    };
+    // Canonical −0 → +0 (OrdF32 compares bits).
+    let c = |f: f32| OrdF32(if f == 0.0 { 0.0 } else { f });
+    Ok(SelectionExpr::Region {
+        min: [c(*x0), c(*y0), c(*z0)],
+        max: [c(*x1), c(*y1), c(*z1)],
+    })
 }
 
 /// Builds `Or`/`And`, flattening nested operators of the same kind.
@@ -595,8 +901,9 @@ pub fn tag_matches(pattern: &str, tag: &str) -> bool {
         .any(|(i, _)| glob_match(pattern, &tag[..i]))
 }
 
-/// Renders the canonical text form of an expression with current prop names (03 §7.4); the
-/// result parses back to the same AST as long as prop names are unique.
+/// Renders the canonical text form of an expression with current names (03 §7.4); the result
+/// parses back to the same AST as long as names are unique. References to deleted entities
+/// render as `kind:"<missing …>"` (which does not parse).
 #[must_use]
 pub fn render_selection(expr: &SelectionExpr, stage: &Stage) -> String {
     let mut out = String::new();
@@ -615,19 +922,23 @@ fn quote(glob_text: &str, out: &mut String) {
     out.push('"');
 }
 
-/// `level`: 0 = top/or operand, 1 = and operand, 2 = not operand.
+fn named(out: &mut String, kind: &str, name: Option<&str>, missing: &dyn std::fmt::Display) {
+    out.push_str(kind);
+    out.push(':');
+    match name {
+        Some(n) => quote(&escape_glob(n), out),
+        None => quote(&format!("<missing {missing}>"), out),
+    }
+}
+
+/// `level`: 0 = top, 1 = `|` operand / `-` left operand, 2 = `-` right operand, 3 = `&` or
+/// `!` operand.
 fn render(e: &SelectionExpr, stage: &Stage, out: &mut String, level: u8) {
+    let prop_name = |id: &PropId| stage.props.get(id).map(|p| p.name.as_str());
     match e {
         SelectionExpr::All => out.push_str("all"),
         SelectionExpr::None => out.push_str("none"),
-        SelectionExpr::Emitter(EmitterId::Prop(id)) => {
-            out.push_str("prop:");
-            let name = stage
-                .props
-                .get(id)
-                .map_or_else(|| format!("<missing prop {id}>"), |p| p.name.clone());
-            quote(&escape_glob(&name), out);
-        }
+        SelectionExpr::Emitter(EmitterId::Prop(id)) => named(out, "prop", prop_name(id), id),
         SelectionExpr::Emitter(EmitterId::Fixture(id)) => {
             out.push_str("fixture:");
             quote(&id.to_string(), out);
@@ -640,14 +951,91 @@ fn render(e: &SelectionExpr, stage: &Stage, out: &mut String, level: u8) {
             out.push_str("tag:");
             out.push_str(t);
         }
+        SelectionExpr::Group(id) => named(
+            out,
+            "group",
+            stage.groups.get(id).map(|g| g.name.as_str()),
+            id,
+        ),
+        SelectionExpr::Assembly(id) => named(
+            out,
+            "assembly",
+            stage.assemblies.get(id).map(|a| a.name.as_str()),
+            id,
+        ),
+        SelectionExpr::Canvas(id) => named(
+            out,
+            "canvas",
+            stage.canvases.get(id).map(|c| c.name.as_str()),
+            id,
+        ),
+        SelectionExpr::Saved(id) => named(
+            out,
+            "saved",
+            stage.selections.get(id).map(|s| s.name.as_str()),
+            id,
+        ),
+        SelectionExpr::SubProp(p, s) => {
+            let full = match (prop_name(p), stage.subprops.get(s)) {
+                (Some(pn), Some(sp)) => Some(format!("{pn}/{}", sp.name)),
+                _ => None,
+            };
+            named(out, "sub", full.as_deref(), s);
+        }
+        SelectionExpr::ModelType(t) => {
+            out.push_str("model:");
+            out.push_str(t);
+        }
+        SelectionExpr::ControllerPort(c, port) => {
+            named(
+                out,
+                "port",
+                stage.controllers.get(c).map(|c| c.name.as_str()),
+                c,
+            );
+            let _ = write!(out, "/{port}");
+        }
+        SelectionExpr::Strand(e, k) => {
+            match e {
+                EmitterId::Prop(id) => named(out, "strand", prop_name(id), id),
+                EmitterId::Fixture(id) => named(out, "strand", None, id),
+            }
+            let _ = write!(out, "/{k}");
+        }
+        SelectionExpr::Slice(s) => {
+            match s.emitter {
+                EmitterId::Prop(id) => named(out, "prop", prop_name(&id), &id),
+                EmitterId::Fixture(id) => named(out, "prop", None, &id),
+            }
+            let _ = write!(out, "[{}..{}]", s.start, s.end);
+        }
+        SelectionExpr::Region { min, max } => {
+            let _ = write!(
+                out,
+                "region({}, {}, {}, {}, {}, {})",
+                min[0].0, min[1].0, min[2].0, max[0].0, max[1].0, max[2].0
+            );
+        }
         SelectionExpr::Not(x) => {
             out.push('!');
-            render(x, stage, out, 2);
+            render(x, stage, out, 3);
+        }
+        SelectionExpr::Diff(a, b) => {
+            let wrap = level >= 2;
+            if wrap {
+                out.push('(');
+            }
+            render(a, stage, out, 1);
+            out.push_str(" - ");
+            render(b, stage, out, 2);
+            if wrap {
+                out.push(')');
+            }
         }
         SelectionExpr::And(v) | SelectionExpr::Or(v) => {
             let or = matches!(e, SelectionExpr::Or(_));
-            let (sep, my_level) = if or { (" | ", 0) } else { (" & ", 1) };
-            let wrap = level > my_level || v.is_empty();
+            let (sep, child, wrap_at) = if or { (" | ", 1, 1) } else { (" & ", 3, 3) };
+            let wrap = level >= wrap_at || v.is_empty();
             if wrap {
                 out.push('(');
             }
@@ -658,7 +1046,7 @@ fn render(e: &SelectionExpr, stage: &Stage, out: &mut String, level: u8) {
                 if i > 0 {
                     out.push_str(sep);
                 }
-                render(x, stage, out, my_level + 1);
+                render(x, stage, out, child);
             }
             if wrap {
                 out.push(')');
@@ -668,13 +1056,27 @@ fn render(e: &SelectionExpr, stage: &Stage, out: &mut String, level: u8) {
     }
 }
 
-/// Resolves an expression to a pixel set over `table` (03 §7.5). M0 atoms are emitter-granular,
-/// so the result is `Empty`, `All` or `Ranges`. Emitters absent from the table (disabled,
-/// deleted) select nothing; expression kinds this milestone does not know select nothing.
+/// Resolves an expression to a pixel set over `table` (03 §7.5). Emitter-granular atoms produce
+/// ranges; a result with more than 64 ranges and more than `n / 64` ranges (typically a
+/// `region`) is stored as a bitset. Emitters absent from the table (disabled, deleted) and
+/// references to deleted entities select nothing.
 #[must_use]
 pub fn resolve(expr: &SelectionExpr, stage: &Stage, table: &PixelTable) -> PixelSet {
-    let ranges = eval(expr, stage, table);
-    PixelSet::from_ranges(ranges, table.len)
+    let ranges = eval(expr, stage, table, 0);
+    let n = table.len;
+    if ranges.len() > 64 && ranges.len() as u64 > u64::from(n / 64) {
+        let mut words = vec![0u64; n.div_ceil(64) as usize];
+        for r in &ranges {
+            for i in r.start..r.end().min(n) {
+                words[(i / 64) as usize] |= 1 << (i % 64);
+            }
+        }
+        return PixelSet::Bitset {
+            n,
+            words: words.into(),
+        };
+    }
+    PixelSet::from_ranges(ranges, n)
 }
 
 fn emitter_ranges(
@@ -702,8 +1104,59 @@ fn emitter_ranges(
     out
 }
 
-fn eval(expr: &SelectionExpr, stage: &Stage, table: &PixelTable) -> Vec<Range32> {
+/// Normalised ranges of an arbitrary pixel list.
+fn pixels_to_ranges(mut px: Vec<u32>) -> Vec<Range32> {
+    px.sort_unstable();
+    px.dedup();
+    let mut out: Vec<Range32> = Vec::new();
+    for p in px {
+        match out.last_mut() {
+            Some(last) if last.end() == p => last.len += 1,
+            _ => out.push(Range32 { start: p, len: 1 }),
+        }
+    }
+    out
+}
+
+/// Pixels of the controller port `(c, port)` per the document's port runs.
+fn port_pixels(stage: &Stage, table: &PixelTable, c: ControllerId, port: u16) -> Vec<u32> {
+    let Some(ctrl) = stage.controllers.get(&c) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in ctrl.ports.iter().filter(|p| p.index == port) {
+        for run in &p.runs {
+            let PortRun::String {
+                emitter,
+                string,
+                nodes,
+                ..
+            } = run
+            else {
+                continue;
+            };
+            let Some(layout) = table
+                .emitter_index(emitter)
+                .and_then(|i| table.wire.get(i as usize))
+            else {
+                continue;
+            };
+            let Some(span) = layout.strings.get(usize::from(*string)) else {
+                continue;
+            };
+            let (a, b) = match nodes {
+                Some(r) => (r.start.min(span.len), r.end.min(span.len)),
+                None => (0, span.len),
+            };
+            out.extend((a..b).filter_map(|k| layout.pixel_of(span.first_node.saturating_add(k))));
+        }
+    }
+    out
+}
+
+fn eval(expr: &SelectionExpr, stage: &Stage, table: &PixelTable, depth: u32) -> Vec<Range32> {
     let n = table.len;
+    let sub = |e: &SelectionExpr| eval(e, stage, table, depth);
     match expr {
         SelectionExpr::All => full(n),
         SelectionExpr::None => Vec::new(),
@@ -727,21 +1180,90 @@ fn eval(expr: &SelectionExpr, stage: &Stage, table: &PixelTable) -> Vec<Range32>
                 p.tags.iter().any(|tag| tag_matches(&t, &tag.0))
             })
         }
-        SelectionExpr::Not(x) => complement(&eval(x, stage, table), n),
+        SelectionExpr::ModelType(t) => {
+            let t = t.to_lowercase();
+            emitter_ranges(stage, table, |p| p.model.type_name() == t)
+        }
+        SelectionExpr::Group(g) => pixels_to_ranges(
+            flatten_group(stage, *g)
+                .into_iter()
+                .flat_map(|m| member_pixels(stage, table, m))
+                .collect(),
+        ),
+        SelectionExpr::SubProp(p, s) => pixels_to_ranges(subprop_pixels(stage, table, *p, *s)),
+        SelectionExpr::Assembly(a) => {
+            let under: std::collections::HashSet<EmitterId> =
+                props_under(stage, *a).into_iter().collect();
+            emitter_ranges(stage, table, |p| under.contains(&EmitterId::Prop(p.id)))
+        }
+        SelectionExpr::Canvas(c) => match stage.canvases.get(c) {
+            Some(canvas) if depth < MAX_SELECTION_DEPTH => {
+                eval(&canvas.members, stage, table, depth + 1)
+            }
+            _ => Vec::new(),
+        },
+        SelectionExpr::Saved(s) => match stage.selections.get(s) {
+            Some(saved) if depth < MAX_SELECTION_DEPTH => {
+                eval(&saved.expr, stage, table, depth + 1)
+            }
+            _ => Vec::new(),
+        },
+        SelectionExpr::ControllerPort(c, port) => {
+            pixels_to_ranges(port_pixels(stage, table, *c, *port))
+        }
+        SelectionExpr::Region { min, max } => {
+            let mut out: Vec<Range32> = Vec::new();
+            for i in 0..n {
+                let Some(p) = table.position(i) else { continue };
+                let inside = (0..3).all(|a| min[a].0 <= p[a] && p[a] <= max[a].0);
+                if inside {
+                    match out.last_mut() {
+                        Some(last) if last.end() == i => last.len += 1,
+                        _ => out.push(Range32 { start: i, len: 1 }),
+                    }
+                }
+            }
+            out
+        }
+        SelectionExpr::Strand(e, k) => {
+            let Some(r) = table.emitter(e) else {
+                return Vec::new();
+            };
+            if *k >= r.strand_count {
+                return Vec::new();
+            }
+            pixels_to_ranges(strand_pixels(table, r.strand_first + k))
+        }
+        SelectionExpr::Slice(s) => {
+            let Some(layout) = table
+                .emitter_index(&s.emitter)
+                .and_then(|i| table.wire.get(i as usize))
+            else {
+                return Vec::new();
+            };
+            let end = s.end.min(layout.node_count);
+            pixels_to_ranges(
+                (s.start.min(end)..end)
+                    .filter_map(|w| layout.pixel_of(w))
+                    .collect(),
+            )
+        }
+        SelectionExpr::Diff(a, b) => intersect(&sub(a), &complement(&sub(b), n)),
+        SelectionExpr::Not(x) => complement(&sub(x), n),
         SelectionExpr::And(v) => {
             let mut acc = full(n);
             for x in v {
                 if acc.is_empty() {
                     break;
                 }
-                acc = intersect(&acc, &eval(x, stage, table));
+                acc = intersect(&acc, &sub(x));
             }
             acc
         }
         SelectionExpr::Or(v) => {
             let mut acc = Vec::new();
             for x in v {
-                acc = union(&acc, &eval(x, stage, table));
+                acc = union(&acc, &sub(x));
             }
             acc
         }
@@ -952,7 +1474,9 @@ mod tests {
             ("tag:a |", 7),
             ("(tag:a", 6),
             ("tag:a )", 6),
-            ("tag:a - tag:b", 6),
+            ("tag:a - ", 8),
+            ("prop:\"Off\"[3..1]", 10),
+            ("region(1, 2)", 0),
             ("group:x", 0),
             ("tag:a[1..2]", 5),
             ("prop:\"open", 5),
@@ -1119,6 +1643,407 @@ mod tests {
             let text = render_selection(&a, &s);
             let back = parse_selection(&text, &s).unwrap();
             prop_assert_eq!(set(&back), set(&a), "{}", text);
+        }
+    }
+    // ---------------------------------------------------------------- M1e atoms
+
+    use lux_core::id::{AssemblyId, CanvasId, GroupId, SelectionId};
+    use lux_model::doc::stage::NamedSelection;
+    use smallvec::smallvec;
+
+    use crate::doc::{
+        Assembly, Canvas, Group, GroupBufferStyle, GroupMember, NodeRangeSet, SubProp,
+        SubPropBuffer, SubPropNodes,
+    };
+    use crate::org::subprop_wire_nodes;
+    use crate::test_util::{controller, matrix, port, with_controllers};
+
+    const G: u128 = 100;
+    const G2: u128 = 101;
+    const SUB: u128 = 200;
+    const ASM: u128 = 300;
+    const ASM2: u128 = 301;
+    const CANVAS: u128 = 400;
+    const SAVED: u128 = 500;
+    const SAVED_LOOP: u128 = 501;
+
+    /// demo_stage plus a 3×4 matrix "Mat" (strands = strings), groups, a subprop, nested
+    /// assemblies, a canvas, saved selections (one self-referencing) and a controller.
+    fn org_stage() -> Stage {
+        let mut s = demo_stage();
+        let m = matrix(7, "Mat", 3, 4, 1);
+        s.emitter_order.push_back(EmitterId::Prop(m.id));
+        s.props.insert(m.id, m);
+        let gid = GroupId::from_u128(G);
+        let g2 = GroupId::from_u128(G2);
+        s.groups.insert(
+            gid,
+            Group {
+                id: gid,
+                name: "Front Yard".into(),
+                members: vec![
+                    GroupMember::Emitter {
+                        id: EmitterId::Prop(pid(3)),
+                    },
+                    GroupMember::Group { id: g2 },
+                ],
+                buffer: GroupBufferStyle::Default,
+                tags: smallvec![],
+            },
+        );
+        s.groups.insert(
+            g2,
+            Group {
+                id: g2,
+                name: "Inner".into(),
+                members: vec![
+                    GroupMember::SubProp {
+                        prop: pid(1),
+                        sub: SubPropId::from_u128(SUB),
+                    },
+                    GroupMember::Group { id: gid },
+                ],
+                buffer: GroupBufferStyle::Default,
+                tags: smallvec![],
+            },
+        );
+        s.subprops.insert(
+            SubPropId::from_u128(SUB),
+            SubProp {
+                id: SubPropId::from_u128(SUB),
+                prop: pid(1),
+                name: "Tip".into(),
+                nodes: SubPropNodes::Ranges {
+                    nodes: NodeRangeSet(smallvec![2..4, 8..20]),
+                },
+                buffer: SubPropBuffer::Line,
+            },
+        );
+        let a = AssemblyId::from_u128(ASM);
+        let a2 = AssemblyId::from_u128(ASM2);
+        s.assemblies.insert(
+            a,
+            Assembly {
+                id: a,
+                name: "House".into(),
+                parent: None,
+                transform: Default::default(),
+                locked: false,
+            },
+        );
+        s.assemblies.insert(
+            a2,
+            Assembly {
+                id: a2,
+                name: "Porch".into(),
+                parent: Some(a),
+                transform: Default::default(),
+                locked: false,
+            },
+        );
+        s.props.get_mut(&pid(2)).unwrap().parent = Some(a);
+        s.props.get_mut(&pid(4)).unwrap().parent = Some(a2);
+        s.canvases.insert(
+            CanvasId::from_u128(CANVAS),
+            Canvas {
+                id: CanvasId::from_u128(CANVAS),
+                name: "Roof Canvas".into(),
+                members: SelectionExpr::Tag("roof".into()),
+                projection: Default::default(),
+                bounds: Default::default(),
+                resolution: Default::default(),
+                aspect: Default::default(),
+                filter: None,
+                footprint: Default::default(),
+                edge: Default::default(),
+            },
+        );
+        s.selections.insert(
+            SelectionId::from_u128(SAVED),
+            NamedSelection {
+                id: SelectionId::from_u128(SAVED),
+                name: "Warm Arches".into(),
+                expr: SelectionExpr::And(vec![
+                    SelectionExpr::Tag("arch".into()),
+                    SelectionExpr::Tag("warm".into()),
+                ]),
+            },
+        );
+        s.selections.insert(
+            SelectionId::from_u128(SAVED_LOOP),
+            NamedSelection {
+                id: SelectionId::from_u128(SAVED_LOOP),
+                name: "Loop".into(),
+                expr: SelectionExpr::Or(vec![
+                    SelectionExpr::Saved(SelectionId::from_u128(SAVED_LOOP)),
+                    SelectionExpr::Emitter(EmitterId::Prop(pid(6))),
+                ]),
+            },
+        );
+        let mut r = crate::test_util::run(2, 0);
+        if let PortRun::String { nodes, .. } = &mut r {
+            *nodes = Some(3..6);
+        }
+        with_controllers(
+            s,
+            vec![controller(
+                1,
+                vec![
+                    port(1, vec![crate::test_util::run(3, 0), r]),
+                    port(2, vec![crate::test_util::run(7, 1)]),
+                ],
+            )],
+        )
+    }
+
+    fn org_sel(text: &str) -> Vec<Range32> {
+        let s = org_stage();
+        let c = StageCompiler::new().compile(&s);
+        let e = parse_selection(text, &s).unwrap();
+        resolve(&e, &s, c.table()).iter_ranges().collect()
+    }
+
+    #[test]
+    fn m1_atoms_resolve() {
+        // Pixels: Roof Left 0..10, Roof Right 10..20, Arch 1 20..25, Arch 2 25..30,
+        // Star 30..33, Mat 33..45.
+        assert_eq!(
+            org_sel(r#"group:"front yard""#),
+            [r(2, 2), r(8, 2), r(20, 5)]
+        );
+        assert_eq!(org_sel(r#"sub:"Roof Left/Tip""#), [r(2, 2), r(8, 2)]);
+        assert_eq!(org_sel("assembly:House"), [r(10, 10), r(25, 5)]);
+        assert_eq!(org_sel("assembly:Porch"), [r(25, 5)]);
+        assert_eq!(org_sel("model:matrix"), [r(33, 12)]);
+        assert_eq!(org_sel("type:line"), [r(0, 33)]);
+        assert_eq!(org_sel(r#"canvas:"Roof Canvas""#), [r(0, 20)]);
+        assert_eq!(org_sel(r#"saved:"Warm Arches""#), [r(25, 5)]);
+        assert_eq!(org_sel("sel:Loop"), [r(30, 3)]);
+        assert_eq!(org_sel(r#"port:"c1"/1"#), [r(13, 3), r(20, 5)]);
+        assert_eq!(org_sel("controller:c1/2"), [r(37, 4)]);
+        assert_eq!(org_sel(r#"strand:"Mat"/2"#), [r(41, 4)]);
+        assert_eq!(org_sel(r#"prop:"Roof Left"[2..5]"#), [r(2, 3)]);
+        assert_eq!(org_sel(r#"prop:"Roof Left"[7]"#), [r(7, 1)]);
+        assert_eq!(org_sel("tag:roof - tag:warm"), [r(10, 10)]);
+        assert_eq!(org_sel("tag:roof - tag:warm - prop:\"Roof Right\""), []);
+        assert_eq!(org_sel("all - tag:roof | tag:warm"), [r(0, 10), r(20, 25)]);
+        // Line n sits at y = n: region y ∈ [1.5, 3.5] → Roof Right (y=2) and Arch 1 (y=3).
+        assert_eq!(org_sel("region(-10, 1.5, -1, 10, 3.5, 1)"), [r(10, 15)]);
+        assert_eq!(org_sel("region:box(-10, 1.5, -1, 10, 3.5, 1)"), [r(10, 15)]);
+    }
+
+    #[test]
+    fn m1_atom_errors() {
+        let s = org_stage();
+        for (text, pos) in [
+            ("group:Nope", 0),
+            ("group:\"Front*\"", 0),
+            ("model:teapot", 0),
+            ("port:c1", 0),
+            ("port:\"c1\"/x", 0),
+            ("strand:\"Mat\"", 0),
+            ("tag:roof/2[1]", 10),
+            ("group:\"Inner\"/3", 0),
+            ("region(1,2,3,4,5,nan)", 0),
+            ("region(1,2,3", 6),
+        ] {
+            let e = parse_selection(text, &s).unwrap_err();
+            assert_eq!(e.pos, pos, "{text:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn region_is_a_bitset_when_fragmented() {
+        // 200 single-node props alternating y = 0 / y = 1: a y-band selects every other pixel.
+        let props: Vec<Prop> = (0..200u128)
+            .map(|i| {
+                let mut p = line(1000 + i, &format!("p{i}"), 1, 1, &[]);
+                p.transform.translation = [0.0, (i % 2) as f32, 0.0];
+                p
+            })
+            .collect();
+        let s = stage(props);
+        let c = StageCompiler::new().compile(&s);
+        let e = parse_selection("region(-1, 0.5, -1, 1, 1.5, 1)", &s).unwrap();
+        let ps = resolve(&e, &s, c.table());
+        assert!(matches!(ps, PixelSet::Bitset { .. }));
+        assert_eq!(ps.len(), 100);
+        assert!(ps.contains(1) && !ps.contains(0));
+    }
+
+    /// Canonical form the parser produces: same-kind And/Or children flattened.
+    fn canon(e: SelectionExpr) -> SelectionExpr {
+        match e {
+            SelectionExpr::Or(v) => flatten(v.into_iter().map(canon).collect(), true),
+            SelectionExpr::And(v) => flatten(v.into_iter().map(canon).collect(), false),
+            SelectionExpr::Not(x) => SelectionExpr::Not(Box::new(canon(*x))),
+            SelectionExpr::Diff(a, b) => {
+                SelectionExpr::Diff(Box::new(canon(*a)), Box::new(canon(*b)))
+            }
+            other => other,
+        }
+    }
+
+    fn arb_m1_expr() -> impl Strategy<Value = SelectionExpr> {
+        let leaf = prop_oneof![
+            arb_expr(),
+            Just(SelectionExpr::Group(GroupId::from_u128(G))),
+            Just(SelectionExpr::Group(GroupId::from_u128(G2))),
+            Just(SelectionExpr::SubProp(pid(1), SubPropId::from_u128(SUB))),
+            Just(SelectionExpr::Assembly(AssemblyId::from_u128(ASM))),
+            Just(SelectionExpr::Assembly(AssemblyId::from_u128(ASM2))),
+            prop_oneof![Just("line"), Just("matrix"), Just("tree")]
+                .prop_map(|t| SelectionExpr::ModelType(t.into())),
+            Just(SelectionExpr::Canvas(CanvasId::from_u128(CANVAS))),
+            Just(SelectionExpr::Saved(SelectionId::from_u128(SAVED))),
+            Just(SelectionExpr::Saved(SelectionId::from_u128(SAVED_LOOP))),
+            (1u16..4).prop_map(|p| SelectionExpr::ControllerPort(cid_(1), p)),
+            (prop_oneof![Just(1u128), Just(7)], 0u32..5)
+                .prop_map(|(p, k)| SelectionExpr::Strand(EmitterId::Prop(pid(p)), k)),
+            (prop_oneof![Just(1u128), Just(7)], 0u32..15, 0u32..6).prop_map(|(p, a, l)| {
+                SelectionExpr::Slice(SliceItem {
+                    emitter: EmitterId::Prop(pid(p)),
+                    start: a,
+                    end: a + l,
+                })
+            }),
+            (
+                prop::array::uniform3(-4i8..8),
+                prop::array::uniform3(0i8..8)
+            )
+                .prop_map(|(a, d)| {
+                    let f = |x: i8| OrdF32(f32::from(x) * 0.75);
+                    SelectionExpr::Region {
+                        min: a.map(f),
+                        max: [0, 1, 2].map(|k| f(a[k].saturating_add(d[k]))),
+                    }
+                }),
+        ];
+        leaf.prop_recursive(4, 24, 3, |inner| {
+            prop_oneof![
+                inner.clone().prop_map(|e| SelectionExpr::Not(Box::new(e))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| SelectionExpr::Diff(Box::new(a), Box::new(b))),
+                proptest::collection::vec(inner.clone(), 2..4).prop_map(SelectionExpr::And),
+                proptest::collection::vec(inner, 2..4).prop_map(SelectionExpr::Or),
+            ]
+        })
+        .prop_map(canon)
+    }
+
+    fn cid_(n: u128) -> ControllerId {
+        crate::test_util::cid(n)
+    }
+
+    /// Independent per-pixel oracle for every atom.
+    fn oracle_m1(e: &SelectionExpr, s: &Stage, t: &PixelTable, i: u32, depth: u32) -> bool {
+        let id = t.identity[i as usize];
+        let emitter = t.emitter_ids[id.emitter as usize];
+        let EmitterId::Prop(p) = emitter else {
+            return false;
+        };
+        let prop = &s.props[&p];
+        let rec = |x: &SelectionExpr| oracle_m1(x, s, t, i, depth);
+        match e {
+            SelectionExpr::All => true,
+            SelectionExpr::None => false,
+            SelectionExpr::Emitter(x) => *x == emitter,
+            SelectionExpr::Tag(_) | SelectionExpr::NameGlob(_) => oracle(e, Some(prop), i, t.len),
+            SelectionExpr::ModelType(m) => prop.model.type_name() == m.as_str(),
+            SelectionExpr::Group(g) => flatten_group(s, *g).iter().any(|m| match m {
+                crate::org::FlatMember::Emitter(x) => *x == emitter,
+                crate::org::FlatMember::SubProp(pp, sp) => {
+                    *pp == p && subprop_wire_nodes(s, t, *pp, *sp).contains(&id.wire)
+                }
+            }),
+            SelectionExpr::SubProp(pp, sp) => {
+                *pp == p && subprop_wire_nodes(s, t, *pp, *sp).contains(&id.wire)
+            }
+            SelectionExpr::Assembly(a) => {
+                let mut cur = prop.parent;
+                let mut hops = 0;
+                while let Some(x) = cur {
+                    if x == *a {
+                        return true;
+                    }
+                    hops += 1;
+                    if hops > 64 {
+                        break;
+                    }
+                    cur = s.assemblies.get(&x).and_then(|y| y.parent);
+                }
+                false
+            }
+            SelectionExpr::Canvas(c) => {
+                depth < MAX_SELECTION_DEPTH
+                    && s.canvases
+                        .get(c)
+                        .is_some_and(|c| oracle_m1(&c.members, s, t, i, depth + 1))
+            }
+            SelectionExpr::Saved(x) => {
+                depth < MAX_SELECTION_DEPTH
+                    && s.selections
+                        .get(x)
+                        .is_some_and(|x| oracle_m1(&x.expr, s, t, i, depth + 1))
+            }
+            SelectionExpr::ControllerPort(c, port) => s.controllers[c]
+                .ports
+                .iter()
+                .filter(|q| q.index == *port)
+                .flat_map(|q| &q.runs)
+                .any(|run| match run {
+                    PortRun::String {
+                        emitter: re,
+                        string,
+                        nodes,
+                        ..
+                    } if *re == emitter => {
+                        let span = t.wire[id.emitter as usize].strings[usize::from(*string)];
+                        let (a, b) = nodes.clone().map_or((0, span.len), |n| (n.start, n.end));
+                        id.wire >= span.first_node + a
+                            && id.wire < span.first_node + b.min(span.len)
+                    }
+                    _ => false,
+                }),
+            SelectionExpr::Region { min, max } => {
+                let q = t.position(i).unwrap();
+                (0..3).all(|a| min[a].0 <= q[a] && q[a] <= max[a].0)
+            }
+            SelectionExpr::Strand(x, k) => {
+                *x == emitter && {
+                    let r = &t.emitters[id.emitter as usize];
+                    *k < r.strand_count && t.topo[i as usize][2] == r.strand_first + k
+                }
+            }
+            SelectionExpr::Slice(sl) => {
+                sl.emitter == emitter && sl.start <= id.wire && id.wire < sl.end
+            }
+            SelectionExpr::Diff(a, b) => rec(a) && !rec(b),
+            SelectionExpr::Not(x) => !rec(x),
+            SelectionExpr::And(v) => v.iter().all(rec),
+            SelectionExpr::Or(v) => v.iter().any(rec),
+            _ => false,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+
+        /// `parse ∘ render` is the identity on canonical ASTs, and resolution agrees with the
+        /// per-pixel oracle for every M1 atom.
+        #[test]
+        fn m1_parse_render_and_oracle(e in arb_m1_expr()) {
+            let s = org_stage();
+            let c = StageCompiler::new().compile(&s);
+            let t = c.table();
+            let text = render_selection(&e, &s);
+            let back = parse_selection(&text, &s);
+            prop_assert_eq!(back.as_ref(), Ok(&e), "{}", text);
+            let ps = resolve(&e, &s, t);
+            for i in 0..t.len {
+                prop_assert_eq!(ps.contains(i), oracle_m1(&e, &s, t, i, 0), "pixel {} of {}", i, text);
+            }
+            prop_assert_eq!(ps.len(), (0..t.len).filter(|&i| ps.contains(i)).count() as u32);
         }
     }
 }

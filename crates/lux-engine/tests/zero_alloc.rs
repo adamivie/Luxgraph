@@ -482,3 +482,104 @@ fn edit_storm_with_node_taps_open_is_allocation_free() {
     assert_eq!(report.render_rt_violations, 0, "render thread allocated");
     assert_eq!(report.output_rt_violations, 0, "output thread allocated");
 }
+
+/// M1e stage edit storm on the serving engine: geometry nudges (geometry swaps: same epoch,
+/// show `Arc` exchange only), hidden-node toggles (topology: new epoch, PixelRemap) and
+/// start-address pins (output-plan rebuild, new package) while a pixels stream is open and
+/// output is armed. Render and Output must still not allocate.
+#[test]
+fn serving_engine_stage_edit_storm_is_allocation_free() {
+    use common::ids::{C_SACN, LINE, MATRIX};
+    use common::ws::{Client, Served, backend_options};
+    use serde_json::json;
+    let cap = Capture::start();
+    let home = TempDir::new("za-storm");
+    let project = golden_project(home.path(), cap.ports, true);
+    let mut opts = backend_options(&project, home.path());
+    // The GPU backend when an adapter exists (lavapipe in CI): geometry nudges then go
+    // through `StageGpu` in place and topology edits remap the GPU per-pixel state too.
+    opts.engine.gpu = lux_engine::GpuMode::Auto;
+    opts.engine.arm = true;
+    opts.engine.play = true;
+    opts.engine.threads = 2;
+    let served = Served::start(opts);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut c = Client::connect(served.addr, &served.token).await;
+        c.ok(
+            "stream.open",
+            json!({"kind": "pixels", "rate_hz": 60, "params": {"format": "rgb8"}}),
+        )
+        .await;
+        c.pixels().await;
+        for seq in 1..=90_u64 {
+            // Render overlays (09 C.6 / 04 §10.8.1) interleaved with the edits: they must
+            // install, follow recompiles and clear without Render allocating.
+            match seq % 10 {
+                5 => {
+                    c.ok(
+                        "output.test_pattern",
+                        json!({"pattern": {"kind": "solid_b"}, "on": seq % 20 == 5}),
+                    )
+                    .await;
+                }
+                9 => {
+                    c.ok(
+                        "output.identify",
+                        json!({"target": {"prop": LINE}, "on": seq % 20 == 9}),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+            let args = match seq % 10 {
+                3 => json!({"op": "set_hidden_nodes", "prop": LINE,
+                            "hidden": if seq % 20 == 3 { json!([{"start": 0, "end": 2}]) } else { json!([]) }}),
+                7 => json!({"op": "set_start_address",
+                            "run": {"controller": C_SACN, "port": 0, "index": 0},
+                            "start": {"kind": "pin", "universe": 7 + (seq % 3), "channel": 1}}),
+                _ => json!({"op": "nudge_transform",
+                            "props": if seq % 2 == 0 { json!([LINE]) } else { json!([MATRIX]) },
+                            "delta": [0.01, 0.0, 0.0]}),
+            };
+            c.ok(
+                "cmd.apply",
+                json!({"seq": seq, "commands": [{"kind": "stage", "args": args}]}),
+            )
+            .await;
+            c.pixels().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Let the last compile install and run.
+        for _ in 0..20 {
+            c.pixels().await;
+        }
+        // An overlay cleared by panic: the old overlay goes back through the Graveyard.
+        c.ok(
+            "output.test_pattern",
+            json!({"pattern": {"kind": "solid_b"}, "on": true}),
+        )
+        .await;
+        for _ in 0..5 {
+            c.pixels().await;
+        }
+        c.ok("panic", json!({})).await;
+        for _ in 0..5 {
+            c.pixels().await;
+        }
+    });
+    let report = served.stop();
+    drop(cap);
+    assert!(report.totals.frames > 20, "{report:?}");
+    assert!(report.output.packets > 0, "{report:?}");
+    assert_eq!(
+        report.output.leaked_retirements, 0,
+        "retired output packages must reach the Graveyard, never leak: {report:?}"
+    );
+    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
+    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+}

@@ -5,8 +5,10 @@
 //! native) white point, `GamutMode::{Preserve, Clip}`, identity look curve, explicit-W merge
 //! and greedy W extraction (`ExtractMode::{Off, Accurate}`, uncalibrated W = (1,1,1)),
 //! `EncodeCurve::{Linear, ReceiverGamma}`, 8-bit wire depth, no dithering and default safety
-//! caps. Anything else is reported as [`ColorCompileError::Unsupported`]; the plan compiler
-//! then falls back to the default profile and emits a diagnostic.
+//! caps. M1e adds `Calibration::Gains` (diagonal white balance, stage 3) and
+//! `LookCurve::Gamma` (stage 2). Anything else is reported as
+//! [`ColorCompileError::Unsupported`]; the plan compiler then falls back to the default
+//! profile and emits a diagnostic.
 
 use lux_ic::{BitDepth, ChannelLayout, Emitter, IcSpec};
 use lux_model::doc::output::{
@@ -54,7 +56,9 @@ pub enum EncodeRt {
 /// Compiled colour program for one (profile × IC layout) pair.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColorProgram {
-    /// Stage 3 matrix (identity for Native).
+    /// Stage 2 look curve exponent (`c^g` per channel; `None` = identity).
+    pub look_gamma: Option<f32>,
+    /// Stage 3 matrix (identity for Native, diagonal for Gains).
     pub m: [[f32; 3]; 3],
     /// Stage 4.
     pub gamut: GamutMode,
@@ -141,7 +145,13 @@ fn build(
     // Stage 3: calibration and white point.
     let m = match profile.calibration {
         Calibration::Native => IDENTITY,
-        _ => return Err(Unsupported("calibration other than Native (M1)")),
+        Calibration::Gains { r, g, b } => {
+            if ![r, g, b].iter().all(|x| x.is_finite() && *x >= 0.0) {
+                return Err(Invalid("calibration gains must be finite and non-negative"));
+            }
+            [[r, 0.0, 0.0], [0.0, g, 0.0], [0.0, 0.0, b]]
+        }
+        _ => return Err(Unsupported("calibration other than Native / Gains (M3)")),
     };
     match profile.white_point {
         WhitePointSel::D65 | WhitePointSel::Native => {}
@@ -151,9 +161,15 @@ fn build(
     }
 
     // Stage 2: look curve.
-    if profile.look != LookCurve::Identity {
-        return Err(Unsupported("look curves (M1)"));
-    }
+    let look_gamma = match profile.look {
+        LookCurve::Identity => None,
+        LookCurve::Gamma(g) => {
+            if !(g.is_finite() && g > 0.0) {
+                return Err(Invalid("look gamma must be a positive number"));
+            }
+            ((g - 1.0).abs() >= f32::EPSILON).then_some(g)
+        }
+    };
 
     // Stage 4: gamut.
     let gamut = match profile.gamut {
@@ -213,6 +229,7 @@ fn build(
     }
 
     Ok(ColorProgram {
+        look_gamma,
         m,
         gamut,
         extract,
@@ -295,9 +312,19 @@ mod tests {
         ));
         prof.encode = EncodeCurve::Linear;
         prof.look = LookCurve::Gamma(2.2);
+        assert_eq!(
+            compile_color_program(&prof, &rgbw, &l).unwrap().look_gamma,
+            Some(2.2)
+        );
+        prof.look = LookCurve::Gamma(1.0);
+        assert_eq!(
+            compile_color_program(&prof, &rgbw, &l).unwrap().look_gamma,
+            None
+        );
+        prof.look = LookCurve::Gamma(0.0);
         assert!(matches!(
             compile_color_program(&prof, &rgbw, &l),
-            Err(ColorCompileError::Unsupported(_))
+            Err(ColorCompileError::Invalid(_))
         ));
         prof.look = LookCurve::Identity;
         prof.calibration = Calibration::Gains {
@@ -305,7 +332,20 @@ mod tests {
             g: 0.9,
             b: 0.8,
         };
-        assert!(compile_color_program(&prof, &rgbw, &l).is_err());
+        assert_eq!(
+            compile_color_program(&prof, &rgbw, &l).unwrap().m,
+            [[1.0, 0.0, 0.0], [0.0, 0.9, 0.0], [0.0, 0.0, 0.8]]
+        );
+        prof.calibration = Calibration::Gains {
+            r: -1.0,
+            g: 0.9,
+            b: f32::NAN,
+        };
+        assert!(matches!(
+            compile_color_program(&prof, &rgbw, &l),
+            Err(ColorCompileError::Invalid(_))
+        ));
+        prof.calibration = Calibration::Native;
 
         // Layout from another IC.
         let rgb_layout = ic("ws2811").layout(Some(&ColorOrder::Rgb), None).unwrap();

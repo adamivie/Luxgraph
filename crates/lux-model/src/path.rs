@@ -96,6 +96,13 @@ impl ParamPath {
         Self::from_trusted(format!("/outputs/{controller}/brightness"))
     }
 
+    /// `/outputs/{controller}/white_amount` (04 §6 stage 5, M1 item 04-7): live extraction
+    /// amount of the controller's default colour profile.
+    #[must_use]
+    pub fn output_white_amount(controller: ControllerId) -> Self {
+        Self::from_trusted(format!("/outputs/{controller}/white_amount"))
+    }
+
     /// `/outputs/{controller}/ports/{port_index}/brightness` (04 §3, errata E4).
     #[must_use]
     pub fn port_brightness(controller: ControllerId, port_index: u16) -> Self {

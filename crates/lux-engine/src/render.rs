@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use lux_color::LinearPlanes;
 use lux_core::clock::{FrameGrid, GridPacer};
+use lux_core::rt::OutputOverrides;
 use lux_core::rt::stats::Phase;
 use lux_core::rt::{
     ControlEvent, FixedRing, FrameFlags, FrameStats, Heartbeat, RtEvent, RtSection, SlotState,
@@ -34,6 +35,7 @@ use lux_core::time::{DeltaNs, Epoch, FrameIndex, MonoNs};
 use lux_core::{Clock, rt_log};
 use lux_graph::{FrameCtx, FrameMut, FrameRef};
 use lux_mixer::{MixCx, MixerRt, TrackSource, TransportCx};
+use lux_output::render_overlay::{OverlayInstall, RenderOverlayCmd, RenderOverlayState};
 use lux_output::{EncodedBuffers, FrameBusWriter, install_black, run_color_pass};
 use lux_render::{GraphRuntime, StateStore};
 use lux_show::TransportState;
@@ -106,6 +108,8 @@ pub enum Retired {
     },
     /// Frame-bus buffers replaced after the plan grew (01 §8.2).
     Encoded(Box<[EncodedBuffers; 3]>),
+    /// A test-pattern / identify overlay that was replaced or cleared (panic, blackout, stop).
+    Overlay(Box<OverlayInstall>),
 }
 
 /// Channels and shared handles of the Render thread.
@@ -133,6 +137,10 @@ pub struct RenderIo {
     pub preview: Option<PreviewInput>,
     /// Readback (C8): resolved slot values, live masks and transport, every tick.
     pub readback: Option<ReadbackInput>,
+    /// Test-pattern / identify overlays (Control → Render, M1e). `None` offline.
+    pub overlays: Option<rtrb::Consumer<RenderOverlayCmd>>,
+    /// Output overrides, read for blackout: an active blackout clears the overlay.
+    pub overrides: Option<Arc<OutputOverrides>>,
 }
 
 /// Counters a [`Renderer`] keeps across ticks (diagnostics; not shared).
@@ -207,6 +215,10 @@ pub struct Renderer {
     last_frame_time: Option<MonoNs>,
     pending_rate: Option<f32>,
     counters: RenderCounters,
+    /// Active test-pattern / identify overlay (applied after the mixer).
+    overlay: RenderOverlayState,
+    /// A Panic event was applied this tick (clears the overlay).
+    panic_seen: bool,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -235,6 +247,8 @@ impl Renderer {
             last_frame_time: None,
             pending_rate: None,
             counters: RenderCounters::default(),
+            overlay: RenderOverlayState::default(),
+            panic_seen: false,
         }
     }
 
@@ -336,7 +350,15 @@ impl Renderer {
         stats.arr_ns = ns_between(t_drain_a, t_advance);
 
         // 2. Remaining events, then the dezipper.
+        self.drain_overlays();
         let discarded = self.apply_events(frame);
+        let blackout = self.io.overrides.as_ref().is_some_and(|o| o.blackout());
+        if mem::take(&mut self.panic_seen) || blackout {
+            // 01 §16.3 / 04 §10.8.1: panic and blackout stop test patterns and identify.
+            if let Some(o) = self.overlay.clear() {
+                self.retire(Retired::Overlay(o));
+            }
+        }
         stats.events_dropped = u16::try_from(discarded).unwrap_or(u16::MAX);
         if discarded > 0 {
             self.counters.events_discarded += u64::from(discarded);
@@ -469,12 +491,15 @@ impl Renderer {
                 // template (bounded copy, once per buffer per epoch).
                 install_black(plan, &mut back.encoded);
             }
-            let planes = LinearPlanes {
-                r: master.r,
-                g: master.g,
-                b: master.b,
-                w: master.w,
-            };
+            let planes = self.overlay.apply_planes(
+                frame_time,
+                LinearPlanes {
+                    r: master.r,
+                    g: master.g,
+                    b: master.b,
+                    w: master.w,
+                },
+            );
             run_color_pass(plan, planes, slots.as_slice(), &mut back.encoded);
         } else {
             rt_log!(
@@ -572,9 +597,28 @@ impl Renderer {
     /// Step 0 (01 §7.6 `apply_swap`): exchanges every part with the package's, so the box
     /// returns to Control holding the previous epoch. Allocation-free.
     fn apply_swap(&mut self, mut sw: Box<ShowSwap>, frame: FrameIndex) {
+        if sw.geometry_only {
+            // Geometry fast path: new positions, everything else stays (same epoch).
+            sw.applied = true;
+            let old_show = self.state.show.replace(Arc::clone(&sw.show));
+            let epoch = self.state.epoch;
+            if sw.taps.preview.is_some() {
+                mem::swap(&mut self.io.preview, &mut sw.taps.preview);
+            }
+            if sw.taps.readback.is_some() {
+                mem::swap(&mut self.io.readback, &mut sw.taps.readback);
+            }
+            self.counters.swaps += 1;
+            self.emit(RtEvent::SwapApplied { epoch, frame });
+            self.retire(Retired::Swap { swap: sw, old_show });
+            return;
+        }
         // Node state: carry per plan; the old store's leftovers go back in the box.
         let fresh = mem::take(&mut sw.new_states);
         sw.new_states = self.state.store.install(&sw.state_plan, fresh);
+        if let Some(remap) = &sw.pixel_remap {
+            crate::remap::run_jobs(remap, &sw.new_states, &mut self.state.store);
+        }
         sw.applied = true;
 
         // Slots: carry live values by path hash.
@@ -701,6 +745,7 @@ impl Renderer {
                     release_all(self.state.slots.as_mut_slice(), frame);
                     let n = u32::try_from(self.state.store.len()).unwrap_or(u32::MAX);
                     self.state.store.reset(0..n);
+                    self.panic_seen = true;
                     Some(())
                 }
                 // Triggers have no M0 consumer; later variants are not produced in M0.
@@ -720,6 +765,15 @@ impl Renderer {
     }
 
     /// Sends a retirement to Control; parks it locally if the ring is full (01 §7.6).
+    /// Applies queued overlay commands, retiring replaced overlays.
+    fn drain_overlays(&mut self) {
+        while let Some(cmd) = self.io.overlays.as_mut().and_then(|r| r.pop().ok()) {
+            if let Some(old) = self.overlay.apply_cmd(cmd) {
+                self.retire(Retired::Overlay(old));
+            }
+        }
+    }
+
     fn retire(&mut self, item: Retired) {
         let item = match self.io.retired.push(item) {
             Ok(()) => return,

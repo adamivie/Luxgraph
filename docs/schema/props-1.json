@@ -23,6 +23,328 @@
     "schema"
   ],
   "$defs": {
+    "ArcParams": {
+      "description": "Arches (03 §5.4): `arches` identical elliptical arcs side by side.",
+      "type": "object",
+      "properties": {
+        "arc_deg": {
+          "description": "Angular span of each arch in degrees (1..=360).",
+          "type": "number",
+          "format": "float",
+          "default": 180.0
+        },
+        "arches": {
+          "description": "Number of arches (≥ 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "gap_m": {
+          "description": "Gap between arches in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 0.20000000298023224
+        },
+        "height_m": {
+          "description": "Height of one arch in metres (apex above the feet).",
+          "type": "number",
+          "format": "float",
+          "default": 1.0
+        },
+        "layers": {
+          "description": "Concentric layers per arch (xLights \"layered arches\"; 03 §5.4 VERIFY).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "nodes_per_arch": {
+          "description": "Nodes per arch (≥ 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 50,
+          "minimum": 0
+        },
+        "spacing": {
+          "description": "Node spacing along each arc.",
+          "$ref": "#/$defs/Spacing",
+          "default": "Centers"
+        },
+        "width_m": {
+          "description": "Width of one arch in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 2.0
+        }
+      }
+    },
+    "Axis": {
+      "description": "A coordinate axis.",
+      "oneOf": [
+        {
+          "description": "X.",
+          "type": "string",
+          "const": "X"
+        },
+        {
+          "description": "Y.",
+          "type": "string",
+          "const": "Y"
+        },
+        {
+          "description": "Z.",
+          "type": "string",
+          "const": "Z"
+        }
+      ]
+    },
+    "BufferBase": {
+      "description": "Base of a per-prop buffer (03 §8.1).",
+      "oneOf": [
+        {
+          "description": "The model's native grid (`Line`: n × 1, `Matrix`: w × h, tree: strands × nodes, …).",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "Orthographic projection of world positions onto the XY plane (front view).",
+          "type": "string",
+          "const": "front"
+        },
+        {
+          "description": "Projection onto the XZ plane (top view).",
+          "type": "string",
+          "const": "top"
+        },
+        {
+          "description": "Projection onto the ZY plane (side view).",
+          "type": "string",
+          "const": "side"
+        },
+        {
+          "description": "One row in wire order.",
+          "type": "string",
+          "const": "single"
+        }
+      ]
+    },
+    "BufferStyle": {
+      "description": "How an emitter (or group / subprop) is presented as a 2D buffer to effects (03 §8).",
+      "type": "object",
+      "properties": {
+        "base": {
+          "description": "Base.",
+          "$ref": "#/$defs/BufferBase",
+          "default": "native"
+        },
+        "cell": {
+          "description": "Cell size (projected bases only).",
+          "$ref": "#/$defs/CellSize",
+          "default": {
+            "kind": "auto"
+          }
+        },
+        "transform": {
+          "description": "Transform.",
+          "$ref": "#/$defs/BufferTransform",
+          "default": "none"
+        }
+      }
+    },
+    "BufferTransform": {
+      "description": "Transform applied on top of the base grid (03 §8.2).",
+      "oneOf": [
+        {
+          "description": "None.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "90° clockwise.",
+          "type": "string",
+          "const": "rotate90"
+        },
+        {
+          "description": "180°.",
+          "type": "string",
+          "const": "rotate180"
+        },
+        {
+          "description": "270° clockwise.",
+          "type": "string",
+          "const": "rotate270"
+        },
+        {
+          "description": "Mirror horizontally.",
+          "type": "string",
+          "const": "flip_h"
+        },
+        {
+          "description": "Mirror vertically.",
+          "type": "string",
+          "const": "flip_v"
+        }
+      ]
+    },
+    "CandyCaneParams": {
+      "description": "Candy canes (03 §5.11): shaft line + half-circle hook, spaced by arc length.",
+      "type": "object",
+      "properties": {
+        "canes": {
+          "description": "Canes (≥ 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "gap_m": {
+          "description": "Gap between canes in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 0.20000000298023224
+        },
+        "height_m": {
+          "description": "Height in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 1.0
+        },
+        "hook_ratio": {
+          "description": "Hook width / height.",
+          "type": "number",
+          "format": "float",
+          "default": 0.4000000059604645
+        },
+        "nodes_per_cane": {
+          "description": "Nodes per cane (≥ 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 50,
+          "minimum": 0
+        },
+        "reverse_hook": {
+          "description": "Hook opens to the other side.",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "CellSize": {
+      "description": "Cell size for projected bases (03 §8.1).",
+      "oneOf": [
+        {
+          "description": "Median nearest-neighbour distance of the pixels (default).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "auto"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Fixed cell size in metres.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "metres"
+            },
+            "m": {
+              "description": "Size.",
+              "type": "number",
+              "format": "float"
+            }
+          },
+          "required": [
+            "kind",
+            "m"
+          ]
+        },
+        {
+          "description": "Fixed grid resolution (`w × h` cells over the bounds).",
+          "type": "object",
+          "properties": {
+            "h": {
+              "description": "Height.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "grid"
+            },
+            "w": {
+              "description": "Width.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "w",
+            "h"
+          ]
+        }
+      ]
+    },
+    "CircleParams": {
+      "description": "Circle / ring (03 §5.5); also the payload of `Wreath` (§5.11).",
+      "type": "object",
+      "properties": {
+        "inner_ratio": {
+          "description": "Innermost ring radius / outer radius (rings evenly spaced in radius).",
+          "type": "number",
+          "format": "float",
+          "default": 0.30000001192092896
+        },
+        "inside_out": {
+          "description": "Wire starts at the innermost ring.",
+          "type": "boolean",
+          "default": false
+        },
+        "outer_diameter_m": {
+          "description": "Outer diameter in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 1.0
+        },
+        "rings": {
+          "description": "Node counts per ring, outermost first (each ≥ 1, at least one ring).",
+          "type": "array",
+          "default": [
+            50
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "spacing": {
+          "description": "Spacing (`Centers` offsets by half a step).",
+          "$ref": "#/$defs/Spacing",
+          "default": "Centers"
+        },
+        "start_angle_deg": {
+          "description": "Angle of node 0 in degrees (90 = top).",
+          "type": "number",
+          "format": "float",
+          "default": 90.0
+        },
+        "winding": {
+          "description": "Winding.",
+          "$ref": "#/$defs/Winding",
+          "default": "Cw"
+        }
+      }
+    },
     "ColorModel": {
       "description": "What a prop physically emits (03 §4.1). M0: Rgb, Rgbw, Single.",
       "oneOf": [
@@ -109,6 +431,379 @@
         }
       ]
     },
+    "Corner3": {
+      "description": "Start corner of a cube: which end of each axis node 0 is at.",
+      "type": "object",
+      "properties": {
+        "x_max": {
+          "description": "Starts at max x.",
+          "type": "boolean",
+          "default": false
+        },
+        "y_max": {
+          "description": "Starts at max y.",
+          "type": "boolean",
+          "default": false
+        },
+        "z_max": {
+          "description": "Starts at max z (front).",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "CornerMode": {
+      "description": "Nodes at polyline corners.",
+      "oneOf": [
+        {
+          "description": "One node exactly at the corner, shared by both segments.",
+          "type": "string",
+          "const": "Shared"
+        },
+        {
+          "description": "No node at corners.",
+          "type": "string",
+          "const": "None"
+        },
+        {
+          "description": "A node at the end of one segment and at the start of the next.",
+          "type": "string",
+          "const": "Both"
+        }
+      ]
+    },
+    "CubeParams": {
+      "description": "Cube / 3D matrix (03 §5.14).",
+      "type": "object",
+      "properties": {
+        "depth": {
+          "description": "Nodes along Z.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 8,
+          "minimum": 0
+        },
+        "height": {
+          "description": "Nodes along Y.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 8,
+          "minimum": 0
+        },
+        "pitch_m": {
+          "description": "Pitch per axis in metres.",
+          "type": "array",
+          "default": [
+            0.05000000074505806,
+            0.05000000074505806,
+            0.05000000074505806
+          ],
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        },
+        "strings": {
+          "description": "Strings (equal split of the node sequence, remainder on the last).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "width": {
+          "description": "Nodes along X.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 8,
+          "minimum": 0
+        },
+        "wiring": {
+          "description": "Wiring.",
+          "$ref": "#/$defs/CubeWiring",
+          "default": {
+            "layer_axis": "Z",
+            "start": {
+              "x_max": false,
+              "y_max": false,
+              "z_max": false
+            },
+            "strand_axis": "X",
+            "zigzag_layers": false,
+            "zigzag_strands": true
+          }
+        }
+      }
+    },
+    "CubeWiring": {
+      "description": "Cube wiring (03 §5.14).",
+      "type": "object",
+      "properties": {
+        "layer_axis": {
+          "description": "Axis along which layers stack (≠ `strand_axis`).",
+          "$ref": "#/$defs/Axis",
+          "default": "Z"
+        },
+        "start": {
+          "description": "Start corner.",
+          "$ref": "#/$defs/Corner3",
+          "default": {
+            "x_max": false,
+            "y_max": false,
+            "z_max": false
+          }
+        },
+        "strand_axis": {
+          "description": "Axis along which strands run.",
+          "$ref": "#/$defs/Axis",
+          "default": "X"
+        },
+        "zigzag_layers": {
+          "description": "Serpentine layers.",
+          "type": "boolean",
+          "default": false
+        },
+        "zigzag_strands": {
+          "description": "Serpentine strands within a layer.",
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "CustomGridParams": {
+      "description": "Custom grid, xLights `CustomModel` style (03 §5.13).",
+      "type": "object",
+      "properties": {
+        "cell_size_m": {
+          "description": "Physical cell pitch (x, y, layer z) in metres.",
+          "type": "array",
+          "default": [
+            0.0333000011742115,
+            0.0333000011742115,
+            0.0333000011742115
+          ],
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        },
+        "cells": {
+          "description": "Cells.",
+          "$ref": "#/$defs/GridCells",
+          "default": {
+            "Sparse": []
+          }
+        },
+        "depth": {
+          "description": "Layers (≥ 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "height": {
+          "description": "Height in cells.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "node_count": {
+          "description": "Node count (default: the largest node number in the grid).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "strand_hint": {
+          "description": "Strand lengths in node order (`None` = one strand).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "strings": {
+          "description": "String split as node counts (empty = one string).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "width": {
+          "description": "Width in cells.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        }
+      }
+    },
+    "DropPath": {
+      "description": "How an icicle drop is wired (03 §5.10, VERIFY against xLights).",
+      "oneOf": [
+        {
+          "description": "Down and back up: `2·d` nodes per drop.",
+          "type": "string",
+          "const": "DownUp"
+        },
+        {
+          "description": "Down only; data jumps back to the top: `d` nodes per drop.",
+          "type": "string",
+          "const": "DownOnly"
+        }
+      ]
+    },
+    "GridCell": {
+      "description": "One cell of a sparse custom grid (0-based coordinates, 1-based node number).",
+      "type": "object",
+      "properties": {
+        "node": {
+          "description": "Node number, 1-based.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "x": {
+          "description": "Column.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "y": {
+          "description": "Row (0 = top, xLights text order).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "z": {
+          "description": "Layer.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "z",
+        "node"
+      ]
+    },
+    "GridCells": {
+      "description": "Cells of a custom grid (03 §5.13).",
+      "oneOf": [
+        {
+          "description": "`depth × height × width` node numbers (1-based, 0 = empty), row 0 = top; ≤ 4 M cells.",
+          "type": "object",
+          "properties": {
+            "Dense": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Dense"
+          ]
+        },
+        {
+          "description": "Explicit cells.",
+          "type": "object",
+          "properties": {
+            "Sparse": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/GridCell"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Sparse"
+          ]
+        }
+      ]
+    },
+    "IciclesParams": {
+      "description": "Icicles (03 §5.10).",
+      "type": "object",
+      "properties": {
+        "drop_path": {
+          "description": "Drop wiring.",
+          "$ref": "#/$defs/DropPath",
+          "default": "DownOnly"
+        },
+        "drop_pattern": {
+          "description": "Node counts per drop, cycled (each ≥ 1, non-empty).",
+          "type": "array",
+          "default": [
+            3,
+            4,
+            5,
+            4
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "drop_spacing_m": {
+          "description": "Horizontal distance between drops (`None` = derived from width and drop count).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "default": null
+        },
+        "max_drop_m": {
+          "description": "Length of the longest drop in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 0.4000000059604645
+        },
+        "nodes_per_string": {
+          "description": "Nodes per string.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 100,
+          "minimum": 0
+        },
+        "strings": {
+          "description": "Strings (≥ 1), laid out side by side.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "width_m": {
+          "description": "Horizontal span of one string in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 3.0
+        }
+      }
+    },
     "LineParams": {
       "description": "Line parameters.",
       "type": "object",
@@ -158,6 +853,17 @@
           "$ref": "#/$defs/Orientation",
           "default": "Horizontal"
         },
+        "panels": {
+          "description": "Panel tiling (03 §5.6, M1e). When set, `layout`/`orientation`/`start`/`zigzag`\ndescribe nothing: the node map comes from the tiling.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PanelTiling"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "pitch_m": {
           "description": "Pitch override (wins over `size_m`).",
           "type": [
@@ -198,6 +904,180 @@
         }
       }
     },
+    "MatrixWiring": {
+      "description": "Wiring of a rectangular grid of `w × h` cells (one matrix panel, or the panel chain over\nthe panel grid; 03 §5.6 \"Panel tiling\").",
+      "type": "object",
+      "properties": {
+        "h": {
+          "description": "Height in cells (≥ 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 16,
+          "minimum": 0
+        },
+        "orientation": {
+          "description": "Strands are rows or columns.",
+          "$ref": "#/$defs/Orientation",
+          "default": "Horizontal"
+        },
+        "start": {
+          "description": "Corner of cell 0.",
+          "$ref": "#/$defs/Corner",
+          "default": "BottomLeft"
+        },
+        "w": {
+          "description": "Width in cells (≥ 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 16,
+          "minimum": 0
+        },
+        "zigzag": {
+          "description": "Serpentine wiring.",
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "MeshPixelMode": {
+      "description": "How a mesh becomes pixels (03 §5.17). M1: `Vertices`; `SurfaceSampled` and `Lines` are M3.",
+      "oneOf": [
+        {
+          "description": "Each vertex (deduplicated by position within 0.1 mm) is a node.",
+          "type": "object",
+          "properties": {
+            "Vertices": {
+              "type": "object",
+              "properties": {
+                "order": {
+                  "description": "Node order.",
+                  "$ref": "#/$defs/VertexOrder",
+                  "default": "FileOrder"
+                }
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Vertices"
+          ]
+        }
+      ]
+    },
+    "MeshPropParams": {
+      "description": "Imported mesh prop (03 §5.17).",
+      "type": "object",
+      "properties": {
+        "asset": {
+          "description": "glTF 2.0 / OBJ / PLY asset.",
+          "$ref": "#/$defs/Ulid"
+        },
+        "mesh_index": {
+          "description": "Mesh index for multi-mesh files.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "mode": {
+          "description": "Pixel mode.",
+          "$ref": "#/$defs/MeshPixelMode",
+          "default": {
+            "Vertices": {
+              "order": "FileOrder"
+            }
+          }
+        },
+        "unit_scale": {
+          "description": "File units → metres (glTF is metres; OBJ/PLY are unitless).",
+          "type": "number",
+          "format": "float",
+          "default": 1.0
+        }
+      },
+      "required": [
+        "asset"
+      ]
+    },
+    "NodeAssignment": {
+      "description": "How polyline nodes are distributed (03 §5.12).",
+      "oneOf": [
+        {
+          "description": "Uniform by arc length over all lit segments.",
+          "type": "object",
+          "properties": {
+            "Total": {
+              "type": "object",
+              "properties": {
+                "nodes": {
+                  "description": "Node count.",
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "nodes"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Total"
+          ]
+        },
+        {
+          "description": "Exact count per lit segment.",
+          "type": "object",
+          "properties": {
+            "PerSegment": {
+              "type": "object",
+              "properties": {
+                "nodes": {
+                  "description": "Node counts.",
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0
+                  }
+                }
+              },
+              "required": [
+                "nodes"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "PerSegment"
+          ]
+        },
+        {
+          "description": "Count derived from length.",
+          "type": "object",
+          "properties": {
+            "Pitch": {
+              "type": "object",
+              "properties": {
+                "pitch_m": {
+                  "description": "Pitch in metres.",
+                  "type": "number",
+                  "format": "float"
+                }
+              },
+              "required": [
+                "pitch_m"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Pitch"
+          ]
+        }
+      ]
+    },
     "NodeRangeSet": {
       "description": "Sorted, merged, non-overlapping node ranges.",
       "type": "array",
@@ -220,10 +1100,368 @@
         }
       ]
     },
+    "PanelTiling": {
+      "description": "A matrix built from identical panels (03 §5.6): node `n` → panel `n / (pw·ph)` placed by\n`chain`, cell `n % (pw·ph)` placed by `panel`, rotated by `per_panel_rotation`.",
+      "type": "object",
+      "properties": {
+        "chain": {
+          "description": "Order of the panels along the data chain (`w`/`h` ignored: the panel grid is\n`panels_x × panels_y`).",
+          "$ref": "#/$defs/MatrixWiring",
+          "default": {
+            "h": 16,
+            "orientation": "Horizontal",
+            "start": "BottomLeft",
+            "w": 16,
+            "zigzag": true
+          }
+        },
+        "panel": {
+          "description": "Wiring inside one panel (`w × h` = panel size in pixels).",
+          "$ref": "#/$defs/MatrixWiring",
+          "default": {
+            "h": 16,
+            "orientation": "Horizontal",
+            "start": "BottomLeft",
+            "w": 16,
+            "zigzag": true
+          }
+        },
+        "panels_x": {
+          "description": "Panel grid width (panels, ≥ 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "panels_y": {
+          "description": "Panel grid height (panels, ≥ 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "per_panel_rotation": {
+          "description": "Quarter turns (0..=3) per panel, in chain order (irregular installs). `None` = all 0.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "integer",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "PointCloudParams": {
+      "description": "Point cloud (03 §5.16).",
+      "type": "object",
+      "properties": {
+        "native": {
+          "description": "Native buffer.",
+          "$ref": "#/$defs/PointNative",
+          "default": "Index"
+        },
+        "normals": {
+          "description": "Per-node unit normals (same length as the points; `None` = no normals).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            },
+            "maxItems": 3,
+            "minItems": 3
+          }
+        },
+        "points": {
+          "description": "Positions per node (local metres).",
+          "$ref": "#/$defs/PointData",
+          "default": {
+            "Inline": []
+          }
+        },
+        "provenance": {
+          "description": "Provenance.",
+          "$ref": "#/$defs/PointProvenance",
+          "default": "Manual"
+        },
+        "strands": {
+          "description": "Strand lengths in node order (`None` = auto, 03 §5.16.1).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "strings": {
+          "description": "String split as node counts (empty = one string).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "PointData": {
+      "description": "Point positions of a point cloud (03 §5.16), per node in wire order. `None` = unknown\nposition (hidden node).",
+      "oneOf": [
+        {
+          "description": "Inline (≤ 4096 points; larger clouds use an asset, L2 `S0120`).",
+          "type": "object",
+          "properties": {
+            "Inline": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "number",
+                  "format": "float"
+                },
+                "maxItems": 3,
+                "minItems": 3
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Inline"
+          ]
+        },
+        {
+          "description": "`.lxpts` binary asset (03 §19.3).",
+          "type": "object",
+          "properties": {
+            "Asset": {
+              "$ref": "#/$defs/Ulid"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Asset"
+          ]
+        }
+      ]
+    },
+    "PointNative": {
+      "description": "Native buffer of a point cloud.",
+      "oneOf": [
+        {
+          "description": "Rasterise the front projection with this cell size (metres).",
+          "type": "object",
+          "properties": {
+            "ProjectFront": {
+              "type": "object",
+              "properties": {
+                "cell_m": {
+                  "description": "Cell size in metres.",
+                  "type": "number",
+                  "format": "float"
+                }
+              },
+              "required": [
+                "cell_m"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "ProjectFront"
+          ]
+        },
+        {
+          "description": "`W = node_count, H = 1`, `x` = wire index.",
+          "type": "string",
+          "const": "Index"
+        },
+        {
+          "description": "Explicit `(x, y)` per node.",
+          "type": "object",
+          "properties": {
+            "Explicit": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "maxItems": 2,
+                "minItems": 2
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Explicit"
+          ]
+        }
+      ]
+    },
+    "PointProvenance": {
+      "description": "Where the points came from.",
+      "oneOf": [
+        {
+          "description": "Typed or drawn.",
+          "type": "string",
+          "const": "Manual"
+        },
+        {
+          "description": "CSV / JSON point list import (03 §14.4).",
+          "type": "string",
+          "const": "Csv"
+        },
+        {
+          "description": "Camera scan (08, M5).",
+          "type": "object",
+          "properties": {
+            "Scan": {
+              "type": "object",
+              "properties": {
+                "scan_id": {
+                  "description": "Scan session id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "scan_id"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Scan"
+          ]
+        }
+      ]
+    },
+    "PolyVertex": {
+      "description": "A polyline vertex (03 §5.12), local metres. Bézier handles are absolute local positions.",
+      "type": "object",
+      "properties": {
+        "break_after": {
+          "description": "The segment after this vertex has no nodes (data jumps).",
+          "type": "boolean",
+          "default": false
+        },
+        "handle_in": {
+          "description": "Incoming handle.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        },
+        "handle_out": {
+          "description": "Outgoing handle.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        },
+        "p": {
+          "description": "Position.",
+          "type": "array",
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        }
+      }
+    },
+    "PolylineParams": {
+      "description": "Polyline (03 §5.12).",
+      "type": "object",
+      "properties": {
+        "corner_nodes": {
+          "description": "Corner nodes.",
+          "$ref": "#/$defs/CornerMode",
+          "default": "None"
+        },
+        "node_assignment": {
+          "description": "Node distribution.",
+          "$ref": "#/$defs/NodeAssignment",
+          "default": {
+            "Total": {
+              "nodes": 50
+            }
+          }
+        },
+        "strings": {
+          "description": "String split as node counts (empty = one string).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "vertices": {
+          "description": "Vertices (≥ 2).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PolyVertex"
+          }
+        }
+      }
+    },
     "Prop": {
       "description": "A prop (03 §4.1).",
       "type": "object",
       "properties": {
+        "buffer_style": {
+          "description": "Buffer style override (03 §8, M1e; `None` = model default).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BufferStyle"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "color_model": {
           "description": "Emission model.",
           "$ref": "#/$defs/ColorModel",
@@ -250,6 +1488,10 @@
           "default": 1,
           "maximum": 65535,
           "minimum": 0
+        },
+        "locked": {
+          "description": "Locked against canvas edits (M1e; commands still apply).",
+          "type": "boolean"
         },
         "model": {
           "description": "Geometry model.",
@@ -348,6 +1590,216 @@
           "required": [
             "type"
           ]
+        },
+        {
+          "description": "Arches (03 §5.4, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Arches"
+            }
+          },
+          "$ref": "#/$defs/ArcParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Circle / rings (03 §5.5, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Circle"
+            }
+          },
+          "$ref": "#/$defs/CircleParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Tree (03 §5.7, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Tree"
+            }
+          },
+          "$ref": "#/$defs/TreeParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Star (03 §5.8, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Star"
+            }
+          },
+          "$ref": "#/$defs/StarParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Spinner (03 §5.9, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Spinner"
+            }
+          },
+          "$ref": "#/$defs/SpinnerParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Icicles (03 §5.10, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Icicles"
+            }
+          },
+          "$ref": "#/$defs/IciclesParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Wreath = circle preset (03 §5.11, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Wreath"
+            }
+          },
+          "$ref": "#/$defs/CircleParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Window frame (03 §5.11, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "WindowFrame"
+            }
+          },
+          "$ref": "#/$defs/WindowFrameParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Candy canes (03 §5.11, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "CandyCane"
+            }
+          },
+          "$ref": "#/$defs/CandyCaneParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Polyline (03 §5.12, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Polyline"
+            }
+          },
+          "$ref": "#/$defs/PolylineParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Custom grid (03 §5.13, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "CustomGrid"
+            }
+          },
+          "$ref": "#/$defs/CustomGridParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Cube (03 §5.14, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Cube"
+            }
+          },
+          "$ref": "#/$defs/CubeParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Sphere (03 §5.15, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Sphere"
+            }
+          },
+          "$ref": "#/$defs/SphereParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Point cloud (03 §5.16, M1e).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "PointCloud"
+            }
+          },
+          "$ref": "#/$defs/PointCloudParams",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Imported mesh (03 §5.17, M1e: `Vertices` mode).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Mesh"
+            }
+          },
+          "$ref": "#/$defs/MeshPropParams",
+          "required": [
+            "type"
+          ]
         }
       ]
     },
@@ -370,6 +1822,44 @@
         "end"
       ]
     },
+    "RingNodes": {
+      "description": "Nodes per sphere ring.",
+      "oneOf": [
+        {
+          "description": "Same count on every ring.",
+          "type": "object",
+          "properties": {
+            "Constant": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Constant"
+          ]
+        },
+        {
+          "description": "Per ring, top first (length = `rings`).",
+          "type": "object",
+          "properties": {
+            "PerRing": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "PerRing"
+          ]
+        }
+      ]
+    },
     "Spacing": {
       "description": "Node spacing along a line.",
       "oneOf": [
@@ -384,6 +1874,164 @@
           "const": "Endpoints"
         }
       ]
+    },
+    "SphereParams": {
+      "description": "Sphere (03 §5.15).",
+      "type": "object",
+      "properties": {
+        "diameter_m": {
+          "description": "Diameter in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 1.0
+        },
+        "nodes": {
+          "description": "Nodes per ring.",
+          "$ref": "#/$defs/RingNodes",
+          "default": {
+            "Constant": 20
+          }
+        },
+        "rings": {
+          "description": "Latitude bands (≥ 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 10,
+          "minimum": 0
+        },
+        "start": {
+          "description": "Where node 0 is.",
+          "$ref": "#/$defs/VerticalStart",
+          "default": "Top"
+        },
+        "winding": {
+          "description": "Winding (seen from +Y).",
+          "$ref": "#/$defs/Winding",
+          "default": "Cw"
+        },
+        "zigzag": {
+          "description": "Alternate ring direction.",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "SpinnerParams": {
+      "description": "Spinner (03 §5.9). `layout.strands_per_string` is the arm count per string.",
+      "type": "object",
+      "properties": {
+        "arc_deg": {
+          "description": "Angular coverage of all arms in degrees.",
+          "type": "number",
+          "format": "float",
+          "default": 360.0
+        },
+        "diameter_m": {
+          "description": "Diameter in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 1.0
+        },
+        "hollow": {
+          "description": "Inner radius fraction where arms start.",
+          "type": "number",
+          "format": "float",
+          "default": 0.20000000298023224
+        },
+        "layout": {
+          "description": "`strings × nodes_per_string × arms_per_string`.",
+          "$ref": "#/$defs/StringLayout",
+          "default": {
+            "nodes_per_string": 60,
+            "strands_per_string": 6,
+            "strings": 1
+          }
+        },
+        "start_angle_deg": {
+          "description": "Angle of arm 0 in degrees.",
+          "type": "number",
+          "format": "float",
+          "default": 90.0
+        },
+        "winding": {
+          "description": "Winding.",
+          "$ref": "#/$defs/Winding",
+          "default": "Cw"
+        },
+        "zigzag": {
+          "description": "Odd arms run inward.",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "StarParams": {
+      "description": "Star (03 §5.8).",
+      "type": "object",
+      "properties": {
+        "inner_ratio": {
+          "description": "Inner vertex radius / outer radius.",
+          "type": "number",
+          "format": "float",
+          "default": 0.38199999928474426
+        },
+        "layer_nodes": {
+          "description": "Explicit node count per layer (same length as `layers`).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "layers": {
+          "description": "Relative sizes of concentric stars, outer first (each in `(0, 1]`).",
+          "type": "array",
+          "default": [
+            1.0
+          ],
+          "items": {
+            "type": "number",
+            "format": "float"
+          }
+        },
+        "nodes": {
+          "description": "Nodes per layer along the outline (used when `layer_nodes` is `None`).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 100,
+          "minimum": 0
+        },
+        "outer_diameter_m": {
+          "description": "Outer diameter in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 1.0
+        },
+        "points": {
+          "description": "Star points (≥ 2).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 5,
+          "minimum": 0
+        },
+        "start_vertex": {
+          "description": "Outline vertex of node 0 (0 = top outer vertex; vertices alternate outer/inner in\n`winding` order). xLights \"Starting Location\" names map onto this index (VERIFY list).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "winding": {
+          "description": "Winding.",
+          "$ref": "#/$defs/Winding",
+          "default": "Cw"
+        }
+      }
     },
     "StringLayout": {
       "description": "`strings × nodes_per_string × strands_per_string` (xLights parm1/2/3).",
@@ -475,10 +2123,168 @@
         }
       }
     },
+    "TreeKind": {
+      "description": "Tree shape (03 §5.7).",
+      "oneOf": [
+        {
+          "description": "Full cone around +Y.",
+          "type": "string",
+          "const": "Round360"
+        },
+        {
+          "description": "Flat tree in the XY plane.",
+          "type": "string",
+          "const": "Flat"
+        },
+        {
+          "description": "Ribbon tree (03 §5.7 VERIFY xLights geometry).",
+          "type": "string",
+          "const": "Ribbon"
+        }
+      ]
+    },
+    "TreeParams": {
+      "description": "Tree (03 §5.7).",
+      "type": "object",
+      "properties": {
+        "base_diameter_m": {
+          "description": "Base diameter in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 2.0
+        },
+        "degrees": {
+          "description": "Angular coverage in degrees.",
+          "type": "number",
+          "format": "float",
+          "default": 360.0
+        },
+        "height_m": {
+          "description": "Height in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 3.0
+        },
+        "kind": {
+          "description": "Shape.",
+          "$ref": "#/$defs/TreeKind",
+          "default": "Round360"
+        },
+        "layout": {
+          "description": "`strings × nodes_per_string × strands_per_string`.",
+          "$ref": "#/$defs/StringLayout",
+          "default": {
+            "nodes_per_string": 50,
+            "strands_per_string": 1,
+            "strings": 16
+          }
+        },
+        "rotation_deg": {
+          "description": "Rotation of the first strand in degrees.",
+          "type": "number",
+          "format": "float",
+          "default": 0.0
+        },
+        "spiral_turns": {
+          "description": "Full turns each strand twists bottom → top.",
+          "type": "number",
+          "format": "float",
+          "default": 0.0
+        },
+        "start": {
+          "description": "Where strand 0's first node is.",
+          "$ref": "#/$defs/VerticalStart",
+          "default": "Bottom"
+        },
+        "top_ratio": {
+          "description": "Top radius / base radius (0 = cone apex).",
+          "type": "number",
+          "format": "float",
+          "default": 0.0
+        },
+        "winding": {
+          "description": "Strand order around the tree, seen from above.",
+          "$ref": "#/$defs/Winding",
+          "default": "Ccw"
+        },
+        "zigzag": {
+          "description": "Alternating strand direction.",
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
     "Ulid": {
       "description": "ULID, 26 characters of Crockford base32",
       "type": "string",
       "pattern": "^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$"
+    },
+    "VertexOrder": {
+      "description": "Node order of a `Vertices` mesh prop.",
+      "oneOf": [
+        {
+          "description": "Order of (deduplicated) vertices in the file.",
+          "type": "string",
+          "const": "FileOrder"
+        },
+        {
+          "description": "Explicit vertex indices.",
+          "type": "object",
+          "properties": {
+            "Path": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Path"
+          ]
+        },
+        {
+          "description": "Greedy nearest-neighbour chain from `start`.",
+          "type": "object",
+          "properties": {
+            "NearestNeighbourChain": {
+              "type": "object",
+              "properties": {
+                "start": {
+                  "description": "First vertex.",
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "start"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "NearestNeighbourChain"
+          ]
+        }
+      ]
+    },
+    "VerticalStart": {
+      "description": "Which end of a vertical strand node 0 is at.",
+      "oneOf": [
+        {
+          "description": "Bottom.",
+          "type": "string",
+          "const": "Bottom"
+        },
+        {
+          "description": "Top.",
+          "type": "string",
+          "const": "Top"
+        }
+      ]
     },
     "WhiteSpec": {
       "description": "White channel description for RGBW props.",
@@ -506,6 +2312,70 @@
           },
           "maxItems": 2,
           "minItems": 2
+        }
+      }
+    },
+    "Winding": {
+      "description": "Direction of travel around a circle, viewed from +Z (or from above for trees).",
+      "oneOf": [
+        {
+          "description": "Counter-clockwise.",
+          "type": "string",
+          "const": "Ccw"
+        },
+        {
+          "description": "Clockwise.",
+          "type": "string",
+          "const": "Cw"
+        }
+      ]
+    },
+    "WindowFrameParams": {
+      "description": "Window frame (03 §5.11): rectangle perimeter, four strands (top, right, bottom, left).",
+      "type": "object",
+      "properties": {
+        "bottom": {
+          "description": "Nodes along the bottom (0 = open bottom).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 30,
+          "minimum": 0
+        },
+        "height_m": {
+          "description": "Height in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 1.2999999523162842
+        },
+        "sides": {
+          "description": "Nodes along each side.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 40,
+          "minimum": 0
+        },
+        "start": {
+          "description": "Corner of node 0.",
+          "$ref": "#/$defs/Corner",
+          "default": "BottomLeft"
+        },
+        "top": {
+          "description": "Nodes along the top.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 30,
+          "minimum": 0
+        },
+        "width_m": {
+          "description": "Width in metres.",
+          "type": "number",
+          "format": "float",
+          "default": 1.0
+        },
+        "winding": {
+          "description": "Direction around the perimeter.",
+          "$ref": "#/$defs/Winding",
+          "default": "Cw"
         }
       }
     }

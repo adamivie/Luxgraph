@@ -9,8 +9,10 @@
 //!   against each other by golden tests (`tests/wgsl_math_goldens.rs`, graph owner).
 //! * [`emit_kernel`]: one fused kernel → WGSL text + source map (line ranges → node ids for
 //!   `E0701`).
-//! * [`CanvasEmitter`]: extension point for M1e canvas WGSL (stage canvases project a texture
-//!   onto pixels; the M1e stage owner implements it, codegen calls it while emitting `Project`).
+//! * [`CanvasEmitter`] / [`canvas`]: the M1e canvas WGSL seam. `lux_stage::CanvasTables`
+//!   implements the emitter; [`canvas::emit_canvas_module`] declares the `canvas_params`
+//!   uniform array and every slot's `canvas_{k}_project` / `canvas_{k}_unproject` functions,
+//!   and [`canvas::emit_projection_kernel`] builds point-projection kernels from them.
 //!
 //! **Emission.** Codegen walks the very [`VmProgram`] the CPU VM runs (uniform section, then
 //! varying section, then the five outputs), one WGSL statement per instruction over
@@ -18,6 +20,7 @@
 //! [`crate::ir::math::apply`], so both backends share one semantics.
 
 pub mod abi;
+pub mod canvas;
 pub mod prelude;
 
 use std::fmt::Write as _;
@@ -79,18 +82,27 @@ pub enum CodegenError {
     Canvas(String),
 }
 
-/// Extension point for stage canvases (M1e, 03 canvases / 09). Implemented by the M1e stage
-/// owner; codegen calls it when it lowers `Project` / `TexAsField` against a canvas.
+/// Source of canvas projection WGSL (M1e, 03 §10.2–§10.6): implemented by
+/// `lux_stage::CanvasTables` (see [`canvas`]). Slots are numbered `0..slot_count()` in
+/// `Stage.canvas_order`; slot `k`'s parameters are element `k` of the `canvas_params` uniform
+/// array ([`abi::CANVAS_PARAMS_BINDING`]).
 pub trait CanvasEmitter: Send + Sync {
-    /// WGSL function `fn canvas_uv_<id>(p: PixelCtx) -> vec2<f32>` for canvas `canvas`.
+    /// Number of canvas slots (the length of `canvas_params`).
+    fn slot_count(&self) -> u32;
+
+    /// Appends slot `slot`'s WGSL functions: `canvas_{slot}_project(p: vec3<f32>) ->
+    /// vec3<f32>` and, when [`Self::has_unproject`], `canvas_{slot}_unproject(uv: vec2<f32>)
+    /// -> vec3<f32>`.
     ///
     /// # Errors
-    /// [`CodegenError::Canvas`] if the canvas cannot be emitted.
-    fn emit_uv_fn(
-        &self,
-        canvas: lux_core::id::CanvasId,
-        out: &mut String,
-    ) -> Result<(), CodegenError>;
+    /// [`CodegenError::Canvas`] if the slot does not exist.
+    fn emit_slot(&self, slot: u32, out: &mut String) -> Result<(), CodegenError>;
+
+    /// Whether slot `slot` defines `canvas_{slot}_unproject` (planar and polar projections).
+    fn has_unproject(&self, slot: u32) -> bool;
+
+    /// The `canvas_params` array as std140 bytes (`slot_count() × 112`).
+    fn params_bytes(&self) -> Vec<u8>;
 }
 
 /// Inputs of one emission.
@@ -178,10 +190,10 @@ fn attr_expr(a: PixelAttr) -> &'static str {
         PixelAttr::PosY => "px_pos[i].y",
         PixelAttr::PosZ => "px_pos[i].z",
         PixelAttr::PixelRand => "px_pos[i].w",
-        PixelAttr::PosNormX => "px_norm[i].x",
-        PixelAttr::PosNormY => "px_norm[i].y",
-        PixelAttr::PosNormZ => "px_norm[i].z",
-        PixelAttr::PixelU => "px_norm[i].w",
+        PixelAttr::PosNormX => "lx_norm(px_pos[i].x, stage.bounds_min.x, stage.inv_extent.x)",
+        PixelAttr::PosNormY => "lx_norm(px_pos[i].y, stage.bounds_min.y, stage.inv_extent.y)",
+        PixelAttr::PosNormZ => "lx_norm(px_pos[i].z, stage.bounds_min.z, stage.inv_extent.z)",
+        PixelAttr::PixelU => "px_u[i]",
         PixelAttr::PixelIndex => "f32(i)",
         PixelAttr::PixelCount => "f32(frame_u.n)",
         PixelAttr::PropIndex => "f32(px_topo[i].x)",
@@ -192,6 +204,77 @@ fn attr_expr(a: PixelAttr) -> &'static str {
         PixelAttr::PropU => "px_lens[i].y",
         PixelAttr::StrandLen => "px_lens[i].z",
         PixelAttr::StrandU => "px_lens[i].w",
+    }
+}
+
+/// StageGpu buffers (group 1) an attribute reads.
+fn attr_buffers(a: PixelAttr) -> &'static [abi::StageBufferKind] {
+    use abi::StageBufferKind as K;
+    match a {
+        PixelAttr::PosX | PixelAttr::PosY | PixelAttr::PosZ | PixelAttr::PixelRand => &[K::Pos],
+        PixelAttr::PosNormX | PixelAttr::PosNormY | PixelAttr::PosNormZ => &[K::Header, K::Pos],
+        PixelAttr::PixelU => &[K::PixelU],
+        PixelAttr::PixelIndex | PixelAttr::PixelCount => &[],
+        PixelAttr::PropIndex
+        | PixelAttr::PropLocal
+        | PixelAttr::StrandId
+        | PixelAttr::StrandIndex => &[K::Topo],
+        PixelAttr::PropLen | PixelAttr::PropU | PixelAttr::StrandLen | PixelAttr::StrandU => {
+            &[K::Lens]
+        }
+    }
+}
+
+/// The group-1 (StageGpu) buffers `prog` reads, in binding order.
+fn pixel_buffers(prog: &VmProgram) -> Vec<abi::StageBufferKind> {
+    let mut used: Vec<abi::StageBufferKind> = prog
+        .uniform
+        .iter()
+        .chain(prog.varying.iter())
+        .filter_map(|i| match i.op {
+            Op::Attr(a) => Some(attr_buffers(a)),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    used.sort_unstable();
+    used.dedup();
+    used
+}
+
+/// Declaration of one group-1 binding (the struct a binding needs is declared with it).
+fn write_pixel_binding(w: &mut String, kind: abi::StageBufferKind) {
+    use abi::StageBufferKind as K;
+    let g1 = abi::GROUP_PIXELS;
+    let b = kind.binding();
+    let decl = match kind {
+        K::Header => {
+            w.push_str(lux_stage::gpu::WGSL_STAGE_HEADER);
+            "var<uniform> stage: StageHeader"
+        }
+        K::Pos => "var<storage, read> px_pos: array<vec4<f32>>",
+        K::Topo => "var<storage, read> px_topo: array<vec4<u32>>",
+        K::Emitters => {
+            w.push_str(lux_stage::gpu::WGSL_EMITTER_RANGE);
+            "var<storage, read> stage_emitters: array<EmitterRange>"
+        }
+        K::Strands => {
+            w.push_str(lux_stage::gpu::WGSL_STRAND_RANGE);
+            "var<storage, read> stage_strands: array<StrandRange>"
+        }
+        K::StrandList => "var<storage, read> stage_strand_list: array<u32>",
+        K::Lens => "var<storage, read> px_lens: array<vec4<f32>>",
+        K::PixelU => "var<storage, read> px_u: array<f32>",
+    };
+    let _ = writeln!(w, "@group({g1}) @binding({b}) {decl};");
+}
+
+/// Declares the whole StageGpu bind group (every binding; for tests and tools that bind the
+/// complete group, e.g. layout reflection). Generated kernels declare only what they read.
+pub fn write_stage_bindings(w: &mut String) {
+    for kind in abi::StageBufferKind::ALL {
+        write_pixel_binding(w, kind);
     }
 }
 
@@ -286,14 +369,18 @@ pub fn emit_program(
         io.push(abi::IoBinding::State);
     }
     io.push(abi::IoBinding::FrameOut);
-    // Group 0 (params, domain_idx, derived, ctl) + group 1 (4 pixel columns) + group 2.
-    let needed: u32 = 8 + io
-        .iter()
-        .map(|b| match b {
-            abi::IoBinding::TextureIn | abi::IoBinding::TextureOut => 0,
-            b => b.bindings(),
-        })
-        .sum::<u32>();
+    let pixels = pixel_buffers(prog);
+    // Group 0 (params, domain_idx, derived, ctl) + the StageGpu buffers read (group 1; the
+    // header is a uniform) + group 2.
+    let pixel_storage = pixels.iter().filter(|k| !k.is_uniform()).count();
+    let needed: u32 = 4
+        + u32::try_from(pixel_storage).unwrap_or(u32::MAX)
+        + io.iter()
+            .map(|b| match b {
+                abi::IoBinding::TextureIn | abi::IoBinding::TextureOut => 0,
+                b => b.bindings(),
+            })
+            .sum::<u32>();
     let max = cx.caps.max_storage_buffers_per_stage;
     if needed > max {
         return Err(CodegenError::TooManyBuffers { needed, max });
@@ -301,21 +388,21 @@ pub fn emit_program(
     let mut w = String::with_capacity(16 * 1024);
     prelude::write_source(&mut w);
     let g0 = abi::GROUP_UNIFORMS;
-    let g1 = abi::GROUP_PIXELS;
     let g2 = abi::GROUP_IO;
     let _ = write!(
         w,
-        "struct FrameU {{ t: f32, dt: f32, beat: f32, frame_idx: u32, n: u32, pad: vec3<u32> }}\n\
+        "const STAGE_LAYOUT_VERSION: u32 = {}u;\n\
+         struct FrameU {{ t: f32, dt: f32, beat: f32, frame_idx: u32, n: u32, pad: vec3<u32> }}\n\
          @group({g0}) @binding(0) var<storage, read> params: array<f32>;\n\
          @group({g0}) @binding(1) var<uniform> frame_u: FrameU;\n\
          @group({g0}) @binding(2) var<storage, read> domain_idx: array<u32>;\n\
          @group({g0}) @binding(3) var<storage, read> derived: array<f32>;\n\
-         @group({g0}) @binding(4) var<storage, read> ctl: array<vec4<f32>>;\n\
-         @group({g1}) @binding(0) var<storage, read> px_pos: array<vec4<f32>>;\n\
-         @group({g1}) @binding(1) var<storage, read> px_norm: array<vec4<f32>>;\n\
-         @group({g1}) @binding(2) var<storage, read> px_topo: array<vec4<u32>>;\n\
-         @group({g1}) @binding(3) var<storage, read> px_lens: array<vec4<f32>>;\n"
+         @group({g0}) @binding(4) var<storage, read> ctl: array<vec4<f32>>;\n",
+        abi::STAGE_LAYOUT_VERSION
     );
+    for kind in pixels {
+        write_pixel_binding(&mut w, kind);
+    }
     let mut b = 0u32;
     for p in &frames {
         let _ = writeln!(

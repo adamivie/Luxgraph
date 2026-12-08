@@ -874,10 +874,11 @@ The limiter scale multiplies duty **before** the encode curve (stage 9). If the 
 pub struct SafetyCaps {
     pub max_duty: [f32; 7],          // per emitter (e.g. W ≤ 0.8 for thermal), default 1
     pub max_pixel_sum: Option<f32>,  // Σ duty per pixel (e.g. 2.0 on RGBW = no full-white-on-all), scales pixel
-    pub identify_max: f32,           // brightness of identify/test patterns (default 0.25)
+    pub identify_max: f32,           // brightness of identify/test patterns, [0, 1] (default 1.0 = 100 %)
 }
 ```
 
+* `identify_max` defaults to **1.0 (100 %)**: the user does not want brightness caps, so identify and test patterns run at full brightness unless the user lowers the value (still adjustable in `[0, 1]`). It is always serialized, so a project that saved another value (e.g. the earlier default 0.25) keeps it. The `FullWhite` hold-to-confirm with estimated amps (§10.8.1, 07 R10) is a power check and is unaffected.
 * Caps are applied as pixel-uniform scaling (hue-preserving), except `max_duty`, which clamps per channel.
 * Caps cannot be overridden by modulation. They are document-only values (non-modulatable params).
 * Flash/strobe limiting is **05**'s strobe limiter, applied to the master Frame before the colour pipeline (SC-05-9). 04 has no limiter-multiplier input (ERRATA E8); 04 owns only per-output brightness, safety caps and power limiting.

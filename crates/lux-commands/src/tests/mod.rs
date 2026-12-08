@@ -6,6 +6,7 @@
 mod golden;
 mod props;
 mod scenarios;
+mod stage_m1e;
 mod subgraphs;
 
 use std::time::Instant;

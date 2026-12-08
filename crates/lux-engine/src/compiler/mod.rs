@@ -466,7 +466,13 @@ pub fn run_job(compiler: &mut ShowCompiler, job: CompileJob) -> CompileOutcome {
         compiler.force_fresh(instance, node);
     }
     let result = compiler
-        .compile_with(&job.doc, job.render_hz, Some(job.epoch), &job.cancel)
+        .compile_dirty(
+            &job.doc,
+            job.render_hz,
+            Some(job.epoch),
+            (job.reason == CompileReason::Edit).then_some(&job.dirty),
+            &job.cancel,
+        )
         .map(Box::new);
     let cancelled = matches!(result, Err(CompileError::Cancelled));
     if let Err(e) = &result {

@@ -1,11 +1,19 @@
-//! Output plan (04 §4), M0 subset.
+//! Output plan (04 §4) with 09 Part C addressing (M1e).
 //!
 //! [`compile_output_plan`] turns 03's [`PatchTable`] (errata E4) into per-device packet byte
 //! ranges in one encoded arena:
 //!
-//! * universe protocols (Art-Net, sACN): pixels never straddle universes; pixels per universe
-//!   are `floor(channels_per_universe / bytes_per_px)` or the `rgb_/rgbw_pixels_per_universe`
-//!   override (defaults 170 RGB / 128 RGBW, 04 §4.5); one data packet per used universe;
+//! * universe protocols (Art-Net, sACN): pixels per universe are
+//!   `floor(channels_per_universe / bytes_per_px)` or the `rgb_/rgbw_pixels_per_universe`
+//!   override (defaults 170 RGB / 128 RGBW, 04 §4.5); with `split_pixels` the channels are
+//!   packed back to back and a pixel may straddle two universes (09 C.2); one data packet per
+//!   used universe;
+//! * address resolution (09 C.2, in port order): a port's first run starts at its
+//!   `PortAddressing` (`Sequential`: after the highest universe used by earlier ports with
+//!   `PortAlignment::NewUniverse`, at the next free channel with `Continue`); later runs
+//!   continue at the next pixel boundary; `StartAddress::Pin` moves the cursor; `Auto` runs
+//!   never overlap a claimed run (they restart after it); a pinned run that overlaps an
+//!   earlier run is not output ([`RunStatus::Overlaps`], guardrail S0806);
 //! * DDP: the device's ports form one byte stream (byte offset = running sum, 03 §12.2, 04
 //!   §8.3b) cut into whole-pixel packets of at most `max_payload` bytes, push on the last;
 //! * `Dark` patch segments (nulls, gaps, hidden nodes) advance the cursor and stay zero from
@@ -17,7 +25,6 @@
 //! | Code | Severity | Meaning |
 //! |---|---|---|
 //! | E0400 | error | invalid or unsupported protocol / device settings (device dropped) |
-//! | E0401 | error | overlapping channel ranges on a device (later port dropped) |
 //! | E0402 | error | Art-Net port-address > 32767 (port dropped) |
 //! | E0403 | error | sACN universe outside 1..=63999 (port dropped) |
 //! | E0405 | error | patch refers to a controller/pixel that does not exist (dropped) |
@@ -26,6 +33,10 @@
 //! | W0425 | warning | setting not supported in this milestone; a fallback is used |
 //! | I0440 | info | pixels of the PixelTable that no output sends |
 //! | I0441 | info | virtual controller (not sent) |
+//! | S0806–S0809 | error/warning | 09 C.5 patch guardrails ([`crate::guardrails`], with fixes in [`OutputPlan::guardrails`]) |
+//!
+//! 04's E0401 (overlapping channels on a device) is superseded by 09 C.5's S0806 at run
+//! granularity: the later run is dark, the earlier one and the rest of the port keep working.
 //!
 //! E0400, E0405 (here: unknown controller), W0425 and I0441 are local refinements of 04 §4.7
 //! for M0; the others are 04's codes.
@@ -43,13 +54,15 @@ use lux_core::rt::SlotId;
 use lux_core::time::Epoch;
 use lux_ic::{BitDepth, ChannelLayout, Emitter, IcDb, IcSpec};
 use lux_model::doc::output::{
-    ColorProfile, ColorProfileRef, DdpTypeSel, Destination, DeviceTiming, Grouping, InterfaceSel,
-    OffsetSel, Pacing, ProtocolSettings, SacnTransport, UniverseLayout,
+    ColorProfile, ColorProfileRef, DdpTypeSel, Destination, DeviceTiming, ExtractMode, Grouping,
+    InterfaceSel, OffsetSel, Pacing, PortAlignment, ProtocolSettings, SacnTransport,
+    UniverseLayout,
 };
+use lux_model::doc::patch::StartAddress;
 use lux_model::doc::stage::{Controller, PortAddressing, Stage, Transport};
 use lux_model::{ParamMetaRt, ParamPath, ParamTableBuilder};
 use lux_stage::export::{LayoutJson, LayoutWire, WireAddress};
-use lux_stage::{PatchController, PatchPort, PatchSegment, PatchTable, PixelTable};
+use lux_stage::{PatchController, PatchPort, PatchRun, PatchSegment, PatchTable, PixelTable};
 
 use crate::encode::{
     ArtNetEncoder, DdpEncoder, EncodeError, EncoderKind, SacnEncoder, artnet, ddp, sacn,
@@ -79,6 +92,9 @@ pub struct OutputPlan {
     pub diagnostics: Arc<[Diagnostic]>,
     /// Statistics.
     pub stats: PlanStats,
+    /// Patch guardrails S0806–S0809 with their one-click fixes (09 C.5); their diagnostics
+    /// are also in `diagnostics`.
+    pub guardrails: Arc<[crate::guardrails::Guardrail]>,
 }
 
 impl OutputPlan {
@@ -109,6 +125,10 @@ pub struct BrightnessRt {
     pub port: Option<SlotId>,
     /// Constant factor.
     pub fixed: f32,
+    /// `/outputs/{controllerId}/white_amount`: live stage-5 extraction amount, for ports of an
+    /// RGBW program with extraction on that use the controller's default profile (`None`
+    /// keeps the compiled amount).
+    pub white: Option<SlotId>,
 }
 
 /// Device send timing (resolved).
@@ -116,8 +136,10 @@ pub struct BrightnessRt {
 pub enum DeviceTimingRt {
     /// Every render frame, `offset_ns` after the frame deadline.
     FrameLocked {
-        /// Offset.
+        /// Offset (with `adaptive`: the value used until Control publishes one).
         offset_ns: u64,
+        /// Follow the scheduler's adaptive offset (`OffsetSel::Adaptive`, 01 §4.5).
+        adaptive: bool,
     },
     /// Own grid.
     FreeRun {
@@ -159,6 +181,126 @@ pub struct PortPlan {
     pub order: String,
     /// Origin of node 0.
     pub origin: PortOrigin,
+    /// Address origins along the port, ascending by `node`: the first is `origin`, every
+    /// valid `StartAddress::Pin` starts a new one (09 C.2).
+    pub addr: Box<[AddrRun]>,
+    /// Wire nodes of the port (nulls and gaps included).
+    pub wire_nodes: u32,
+    /// Hull of the port's bytes relative to the device payload (identify by port). With
+    /// pins the hull may include bytes of other ports placed between its runs.
+    pub bytes: Range<u32>,
+}
+
+impl PortPlan {
+    /// Address of wire node `n` of the port (first byte of the node), following pins.
+    #[must_use]
+    pub fn node_address(&self, n: u32) -> Option<NodeAddress> {
+        let k = self.addr.partition_point(|a| a.node <= n);
+        let a = self.addr.get(k.checked_sub(1)?)?;
+        a.origin
+            .node_address(n - a.node, u32::from(self.bytes_per_px))
+    }
+
+    /// The address run containing wire node `n` and the nodes left in it (`None` = to the
+    /// end of the port).
+    fn addr_run(&self, n: u32) -> Option<(&AddrRun, Option<u32>)> {
+        let k = self.addr.partition_point(|a| a.node <= n);
+        let a = self.addr.get(k.checked_sub(1)?)?;
+        let left = self.addr.get(k).map(|b| b.node.saturating_sub(n));
+        Some((a, left))
+    }
+}
+
+/// A stretch of a port's wire nodes addressed from one origin (09 C.2).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AddrRun {
+    /// First wire node.
+    pub node: u32,
+    /// Address of that node.
+    pub origin: PortOrigin,
+}
+
+/// Channels `[start, end)` (0-based bytes) of one universe (byte space: `universe` 0, a
+/// stream byte range).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ChannelInterval {
+    /// Universe.
+    pub universe: u32,
+    /// First byte.
+    pub start: u32,
+    /// One past the last byte.
+    pub end: u32,
+}
+
+impl ChannelInterval {
+    /// True if the two intervals share a byte of the same universe.
+    #[must_use]
+    pub fn overlaps(&self, o: &Self) -> bool {
+        self.universe == o.universe && self.start < o.end && o.start < self.end
+    }
+}
+
+/// Where a run's channels are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunPlace {
+    /// Universe channels, ascending.
+    Universes(Box<[ChannelInterval]>),
+    /// Byte range of the device stream (DDP).
+    Bytes(Range<u32>),
+}
+
+impl RunPlace {
+    /// First universe (`None` for byte space or an empty run).
+    #[must_use]
+    pub fn first_universe(&self) -> Option<u32> {
+        match self {
+            Self::Universes(iv) => iv.first().map(|i| i.universe),
+            Self::Bytes(_) => None,
+        }
+    }
+
+    /// Last universe (`None` for byte space or an empty run).
+    #[must_use]
+    pub fn last_universe(&self) -> Option<u32> {
+        match self {
+            Self::Universes(iv) => iv.last().map(|i| i.universe),
+            Self::Bytes(_) => None,
+        }
+    }
+}
+
+/// Output status of a run.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RunStatus {
+    /// Sent.
+    Output,
+    /// Overlaps channels of an earlier run of the same device and is not sent (09 C.5:
+    /// the later run is dark, the earlier one keeps working; guardrail S0806).
+    Overlaps {
+        /// Port of the earlier run.
+        port: u16,
+        /// Index of the earlier run in its port's `runs`.
+        run: u32,
+    },
+}
+
+/// One `PortRun::String` as resolved by the plan (09 C.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunPlan {
+    /// Physical port.
+    pub port: u16,
+    /// Index in the document `Port.runs`.
+    pub run: u32,
+    /// Wire offset of the first node on the port.
+    pub node: u32,
+    /// Wire nodes.
+    pub nodes: u32,
+    /// Requested start address.
+    pub start: StartAddress,
+    /// Resolved channels.
+    pub place: RunPlace,
+    /// Output status.
+    pub status: RunStatus,
 }
 
 /// Address origin of a port's node 0.
@@ -170,8 +312,11 @@ pub enum PortOrigin {
         universe: u32,
         /// 0-based byte offset in the universe.
         ch: u32,
-        /// Usable bytes per universe (`pixels_per_universe · bytes_per_px`).
+        /// Usable bytes per universe (`pixels_per_universe · bytes_per_px`; with `split`
+        /// the channels per universe).
         cap: u32,
+        /// Pixels continue across universe boundaries (`UniverseLayout.split_pixels`).
+        split: bool,
     },
     /// Byte stream (DDP): node 0 at byte `offset`.
     Bytes {
@@ -189,7 +334,25 @@ impl PortOrigin {
                 let off = u64::from(offset) + u64::from(n) * u64::from(bpp);
                 u32::try_from(off).ok().map(NodeAddress::Bytes)
             }
-            Self::Universe { universe, ch, cap } => {
+            Self::Universe {
+                universe,
+                ch,
+                cap,
+                split: true,
+            } => {
+                if bpp == 0 || cap == 0 {
+                    return None;
+                }
+                let at = u64::from(ch) + u64::from(n) * u64::from(bpp);
+                let du = u32::try_from(at / u64::from(cap)).ok()?;
+                Some(NodeAddress::Universe {
+                    universe: universe.checked_add(du)?,
+                    ch: u32::try_from(at % u64::from(cap)).ok()?,
+                })
+            }
+            Self::Universe {
+                universe, ch, cap, ..
+            } => {
                 if bpp == 0 || cap < bpp {
                     return None;
                 }
@@ -266,6 +429,10 @@ pub struct DevicePlan {
     pub max_hz: f32,
     /// Port placement (layout export).
     pub ports: Box<[PortPlan]>,
+    /// String runs in resolution order (port order, then wire order) with their resolved
+    /// channels (09 C.2) and overlap status (09 C.5); input of the guardrails and the
+    /// address map.
+    pub runs: Box<[RunPlan]>,
 }
 
 impl DevicePlan {
@@ -382,6 +549,8 @@ type ProgramKey = (String, ChannelLayout);
 struct LocalBright {
     controller: (ParamPath, f32),
     port: (ParamPath, f32),
+    /// Live extraction amount (path, document value), see [`BrightnessRt::white`].
+    white: Option<(ParamPath, f32)>,
 }
 
 /// One device compiled in isolation (04 §4.1 per `PatchController`): everything needed to place
@@ -593,7 +762,20 @@ impl OutputPlanner {
             }
         }
         self.stats = stats;
-        asm.finish()
+        let mut plan = asm.finish();
+        // 09 C.5 guardrails (cross-device: evaluated on the assembled plan every compile).
+        let guards = crate::guardrails::check(stage, &plan);
+        if !guards.is_empty() {
+            let mut diags: Vec<Diagnostic> = plan.diagnostics.to_vec();
+            diags.extend(
+                guards
+                    .iter()
+                    .map(|g| g.diagnostic.clone().with_epoch(cx.epoch)),
+            );
+            plan.diagnostics = diags.into();
+            plan.guardrails = guards.into();
+        }
+        plan
     }
 }
 
@@ -861,40 +1043,45 @@ impl UnitBuilder<'_, '_> {
                 target.clone(),
             );
         }
-        if p.layout.split_pixels {
+        Some(p)
+    }
+
+    /// Whether `split_pixels` can be honoured for this protocol layout: a split stream is
+    /// encoded contiguously across consecutive universe payloads, which needs every payload
+    /// to be exactly `channels_per_universe` long (Art-Net pads odd lengths; a full-universe
+    /// layout pads to 512). Otherwise W0425 and whole pixels per universe.
+    fn split_supported(&mut self, c: &Controller, p: &Proto) -> bool {
+        let Space::Universes { artnet, .. } = p.space else {
+            return false;
+        };
+        let cpu = u32::from(p.layout.channels_per_universe);
+        let ok = (cpu == 512 || !p.layout.always_full_universe) && (!artnet || cpu % 2 == 0);
+        if !ok {
             self.warn(
                 "W0425",
                 format!(
-                    "controller {:?}: split_pixels is not supported yet; pixels never straddle universes",
+                    "controller {:?}: split_pixels needs an even channels_per_universe (Art-Net) and no full-universe padding below 512 channels; pixels are not split",
                     c.name
                 ),
-                target,
+                controller_target(c.id),
             );
         }
-        Some(p)
+        ok
     }
 
     fn timing(&mut self, c: &Controller) -> Option<(DeviceTimingRt, f32)> {
         let target = controller_target(c.id);
         match &c.output.timing {
             DeviceTiming::FrameLocked { offset } => {
-                let us = match offset {
-                    OffsetSel::FixedUs(us) => *us,
-                    OffsetSel::Adaptive => {
-                        self.warn(
-                            "W0425",
-                            format!(
-                                "controller {:?}: adaptive send offset is not supported yet; a fixed offset of 0 µs is used",
-                                c.name
-                            ),
-                            target,
-                        );
-                        0
-                    }
+                let (offset_ns, adaptive) = match offset {
+                    OffsetSel::FixedUs(us) => (u64::from(*us) * 1_000, false),
+                    // 01 §4.5: p99(render) + 1 ms, published by Control at run time.
+                    OffsetSel::Adaptive => (crate::overlay::OffsetEstimator::MIN_NS, true),
                 };
                 Some((
                     DeviceTimingRt::FrameLocked {
-                        offset_ns: u64::from(us) * 1_000,
+                        offset_ns,
+                        adaptive,
                     },
                     self.cx.render_hz,
                 ))
@@ -1139,8 +1326,24 @@ impl UnitBuilder<'_, '_> {
             self.error("E0400", "too many channel layouts".into(), target);
             return None;
         };
+        // Live extraction amount (stage 5): ports using the controller's default profile with
+        // a greedy (RGBW) program and extraction on.
+        let greedy = self
+            .programs
+            .get(usize::from(color))
+            .is_some_and(|(_, p)| matches!(p.extract, lux_color::ExtractPlan::Greedy { .. }));
+        let white = (greedy
+            && pp.params.output.color.is_none()
+            && profile.extraction.mode != ExtractMode::Off)
+            .then(|| {
+                (
+                    ParamPath::output_white_amount(c.id),
+                    profile.extraction.amount,
+                )
+            });
         // Brightness: output · port (stage 1, errata E8); slots are allocated at assembly.
         let lb = LocalBright {
+            white,
             controller: (ParamPath::output_brightness(c.id), c.output.brightness),
             port: (
                 ParamPath::port_brightness(c.id, pp.index),
@@ -1253,10 +1456,16 @@ impl Assembler<'_, '_> {
             let mut fixed = 1.0f32;
             let controller = self.brightness_slot(&lb.controller.0, lb.controller.1, &mut fixed);
             let port = self.brightness_slot(&lb.port.0, lb.port.1, &mut fixed);
+            let white = lb.white.as_ref().and_then(|(path, doc)| {
+                // A white slot that cannot be allocated keeps the compiled amount.
+                let mut unused = 1.0f32;
+                self.brightness_slot(path, *doc, &mut unused)
+            });
             let rt = BrightnessRt {
                 controller,
                 port,
                 fixed,
+                white,
             };
             let i = if let Some(i) = self.brightness.iter().position(|b| *b == rt) {
                 i
@@ -1334,8 +1543,161 @@ impl Assembler<'_, '_> {
             arena_bytes: self.arena.div_ceil(ARENA_ALIGN) * ARENA_ALIGN,
             diagnostics: self.diags.into(),
             stats: self.stats,
+            guardrails: Arc::default(),
         }
     }
+}
+
+/// Universe-space placement geometry of one port.
+#[derive(Copy, Clone, Debug)]
+struct UniGeo {
+    bpp: u32,
+    /// Usable bytes per universe.
+    cap: u32,
+    split: bool,
+}
+
+impl UniGeo {
+    fn origin(&self, (universe, ch): (u32, u32)) -> PortOrigin {
+        PortOrigin::Universe {
+            universe,
+            ch,
+            cap: self.cap,
+            split: self.split,
+        }
+    }
+
+    /// Places `n` nodes from `cur`, appending `(universe, byte, nodes)` placements and
+    /// advancing `cur` (09 C.2: without split a pixel that does not fit starts the next
+    /// universe; with split a placement runs on across universes). `None` on overflow.
+    fn place(&self, cur: &mut (u32, u32), n: u32, out: &mut Vec<(u32, u32, u32)>) -> Option<()> {
+        if n == 0 || self.bpp == 0 || self.cap == 0 {
+            return Some(());
+        }
+        if self.split {
+            if cur.1 >= self.cap {
+                *cur = (cur.0.checked_add(1)?, 0);
+            }
+            out.push((cur.0, cur.1, n));
+            let at = u64::from(cur.1) + u64::from(n) * u64::from(self.bpp);
+            let du = u32::try_from(at / u64::from(self.cap)).ok()?;
+            *cur = (
+                cur.0.checked_add(du)?,
+                u32::try_from(at % u64::from(self.cap)).ok()?,
+            );
+            return Some(());
+        }
+        let mut done = 0;
+        while done < n {
+            let room = self.cap.saturating_sub(cur.1) / self.bpp;
+            if room == 0 {
+                *cur = (cur.0.checked_add(1)?, 0);
+                continue;
+            }
+            let take = room.min(n - done);
+            out.push((cur.0, cur.1, take));
+            cur.1 += take * self.bpp;
+            done += take;
+        }
+        Some(())
+    }
+
+    /// Channel intervals of a placement.
+    fn intervals(&self, universe: u32, at: u32, nodes: u32, out: &mut Vec<ChannelInterval>) {
+        let mut u = universe;
+        let mut a = at;
+        let mut left = u64::from(nodes) * u64::from(self.bpp);
+        while left > 0 {
+            let room = u64::from(self.cap.saturating_sub(a));
+            if room == 0 {
+                // Only reachable with split (non-split placements never start at the cap).
+                let Some(next) = u.checked_add(1) else { return };
+                u = next;
+                a = 0;
+                continue;
+            }
+            let take = left.min(room);
+            let end = a + u32::try_from(take).unwrap_or(u32::MAX);
+            match out.last_mut() {
+                Some(l) if l.universe == u && l.end == a => l.end = end,
+                _ => out.push(ChannelInterval {
+                    universe: u,
+                    start: a,
+                    end,
+                }),
+            }
+            left -= take;
+            a = end;
+        }
+    }
+}
+
+/// Starts a new address origin at wire node `node` (replacing one already starting there).
+fn set_origin(addr: &mut Vec<AddrRun>, node: u32, origin: PortOrigin) {
+    match addr.last_mut() {
+        Some(a) if a.node == node => a.origin = origin,
+        _ => addr.push(AddrRun { node, origin }),
+    }
+}
+
+/// A stretch of a port's wire nodes: one string run (`mark`) or the filler between runs
+/// (nulls, gaps).
+#[derive(Copy, Clone, Debug)]
+struct Chunk<'a> {
+    node: u32,
+    nodes: u32,
+    mark: Option<&'a PatchRun>,
+}
+
+/// Partitions a port's wire nodes into run and filler chunks, ascending.
+fn port_chunks(pp: &PatchPort) -> Vec<Chunk<'_>> {
+    let mut out = Vec::with_capacity(pp.runs.len() * 2 + 1);
+    let mut at = 0u32;
+    for m in &pp.runs {
+        let node = m.node.min(pp.wire_nodes);
+        if node > at {
+            out.push(Chunk {
+                node: at,
+                nodes: node - at,
+                mark: None,
+            });
+        }
+        let start = node.max(at);
+        let end = node.saturating_add(m.nodes).min(pp.wire_nodes).max(start);
+        out.push(Chunk {
+            node: start,
+            nodes: end - start,
+            mark: Some(m),
+        });
+        at = end;
+    }
+    if pp.wire_nodes > at {
+        out.push(Chunk {
+            node: at,
+            nodes: pp.wire_nodes - at,
+            mark: None,
+        });
+    }
+    out
+}
+
+/// The segment pieces covering wire nodes `[node, node + nodes)`: `(segment, offset in the
+/// segment, nodes)`.
+fn segment_slices(
+    pp: &PatchPort,
+    node: u32,
+    nodes: u32,
+) -> impl Iterator<Item = (&PatchSegment, u32, u32)> {
+    let end = node.saturating_add(nodes);
+    let mut at = 0u32;
+    pp.segments.iter().filter_map(move |seg| {
+        let s = at;
+        let e = at.saturating_add(seg.nodes());
+        at = e;
+        let a = s.max(node);
+        let b = e.min(end);
+        (a < b).then(|| (seg, a - s, b - a))
+    })
 }
 
 /// Placement state of a universe-space device.
@@ -1343,14 +1705,6 @@ impl Assembler<'_, '_> {
 struct UniverseUse {
     /// Byte intervals `[a, b)` per universe.
     used: BTreeMap<u32, Vec<(u32, u32)>>,
-}
-
-impl UniverseUse {
-    fn overlaps(&self, u: u32, a: u32, b: u32) -> bool {
-        self.used
-            .get(&u)
-            .is_some_and(|v| v.iter().any(|&(x, y)| a < y && x < b))
-    }
 }
 
 impl UnitBuilder<'_, '_> {
@@ -1424,15 +1778,19 @@ impl UnitBuilder<'_, '_> {
 
         let mut pieces: Vec<Piece> = Vec::new();
         let mut port_plans: Vec<PortPlan> = Vec::new();
+        // Channel intervals of every port plan (index = `port_plans` index), for `PortPlan.bytes`.
+        let mut port_spans: Vec<Vec<ChannelInterval>> = Vec::new();
+        let mut runs: Vec<RunPlan> = Vec::new();
         let mut max_hz = f32::INFINITY;
         let mut uses = UniverseUse::default();
-        let mut cursor_u: (u32, u32) = match proto.space {
-            Space::Universes { first, .. } => (first, 0),
-            Space::Bytes => (0, 0),
-        };
+        // Channels claimed by output runs: `(interval, port, run)` (09 C.5 overlap rule).
+        let mut claimed: Vec<(ChannelInterval, u16, u32)> = Vec::new();
+        // Highest end `(universe, byte)` of everything placed so far (09 C.2 `Sequential`).
+        let mut hi: Option<(u32, u32)> = None;
         let mut cursor_b: u64 = 0;
         let mut bpp_lcm = 1u32;
         let mut colour_counts: Vec<usize> = Vec::new();
+        let split = proto.layout.split_pixels && self.split_supported(c, &proto);
 
         for pp in &pc.ports {
             let ptarget = port_target(c.id, pp.index);
@@ -1446,9 +1804,7 @@ impl UnitBuilder<'_, '_> {
                 .iter()
                 .filter(|e| !matches!(e, Emitter::Fixed(_)))
                 .count();
-            let mut local_pieces: Vec<Piece> = Vec::new();
-            let mut ok = true;
-            let make_piece = |seg: &PatchSegment, done: u32, take: u32, universe: u32, off: u32| {
+            let piece_of = |seg: &PatchSegment, done: u32, take: u32, universe: u32, off: u32| {
                 let PatchSegment::Pixels { step, .. } = *seg else {
                     return None;
                 };
@@ -1464,7 +1820,8 @@ impl UnitBuilder<'_, '_> {
                     bright: cfg.bright,
                 })
             };
-            let origin = match proto.space {
+            let chunks = port_chunks(pp);
+            let (origin, addr, local_pieces, local_runs, spans) = match proto.space {
                 Space::Universes {
                     first,
                     last,
@@ -1484,18 +1841,32 @@ impl UnitBuilder<'_, '_> {
                             continue;
                         }
                     };
-                    let cap = ppu * bpp;
+                    let cpu = u32::from(proto.layout.channels_per_universe);
+                    // Split streams pack channels back to back; otherwise whole pixels only.
+                    let (cap, port_split) = if split && bpp <= cpu {
+                        (cpu, true)
+                    } else {
+                        (ppu * bpp, false)
+                    };
+                    let fresh = |h: Option<(u32, u32)>| match h {
+                        None => (first, 0),
+                        Some((u, 0)) => (u, 0),
+                        Some((u, _)) => (u.saturating_add(1), 0),
+                    };
                     let start = match pp.addressing {
-                        PortAddressing::Sequential => cursor_u,
+                        PortAddressing::Sequential => match proto.layout.port_alignment {
+                            PortAlignment::NewUniverse => fresh(hi),
+                            PortAlignment::Continue => hi.unwrap_or((first, 0)),
+                        },
                         PortAddressing::Absolute {
                             universe,
                             start_channel,
                         } => {
-                            if start_channel == 0 || start_channel > 512 {
+                            if start_channel == 0 || u32::from(start_channel) > cpu {
                                 self.error(
                                     "E0400",
                                     format!(
-                                        "controller {:?} port {}: start channel {start_channel} is outside 1..=512; the port is not output",
+                                        "controller {:?} port {}: start channel {start_channel} is outside 1..={cpu}; the port is not output",
                                         c.name, pp.index
                                     ),
                                     ptarget,
@@ -1504,86 +1875,168 @@ impl UnitBuilder<'_, '_> {
                             }
                             (u32::from(universe), u32::from(start_channel) - 1)
                         }
-                        PortAddressing::PortNative => {
-                            if cursor_u.1 == 0 {
-                                cursor_u
+                        PortAddressing::PortNative => fresh(hi),
+                    };
+                    let geo = UniGeo {
+                        bpp,
+                        cap,
+                        split: port_split,
+                    };
+                    let mut cur = start;
+                    let mut addr = vec![AddrRun {
+                        node: 0,
+                        origin: geo.origin(cur),
+                    }];
+                    let mut local_pieces: Vec<Piece> = Vec::new();
+                    let mut local_runs: Vec<RunPlan> = Vec::new();
+                    let mut local_claims: Vec<(ChannelInterval, u16, u32)> = Vec::new();
+                    let mut spans: Vec<ChannelInterval> = Vec::new();
+                    let mut ok = true;
+                    let mut placed: Vec<(u32, u32, u32)> = Vec::new();
+                    let mut first_run = true;
+                    'chunks: for ch in &chunks {
+                        // The first run of an absolute port is explicitly addressed like a pin.
+                        let mut pinned = ch.mark.is_some()
+                            && first_run
+                            && matches!(pp.addressing, PortAddressing::Absolute { .. });
+                        if ch.mark.is_some() {
+                            first_run = false;
+                        }
+                        if let Some(m) = ch.mark
+                            && let StartAddress::Pin { universe, channel } = m.start
+                        {
+                            let u = u32::from(universe);
+                            if channel == 0 || u32::from(channel) > cpu || u < first || u > last {
+                                self.error(
+                                    "E0400",
+                                    format!(
+                                        "controller {:?} port {} run {}: pinned start U{universe}.{channel} is outside universes {first}..={last}, channels 1..={cpu}; the run is placed automatically",
+                                        c.name, pp.index, m.run
+                                    ),
+                                    format!("{ptarget}/runs/{}", m.run),
+                                );
                             } else {
-                                (cursor_u.0 + 1, 0)
+                                pinned = true;
+                                cur = (u, u32::from(channel) - 1);
+                                set_origin(&mut addr, ch.node, geo.origin(cur));
                             }
                         }
-                    };
-                    let (mut u, mut ch) = start;
-                    let mut intervals: Vec<(u32, u32, u32)> = Vec::new();
-                    'segs: for seg in &pp.segments {
-                        let n = seg.nodes();
-                        let mut done = 0;
-                        while done < n {
-                            let room = cap.saturating_sub(ch) / bpp;
-                            if room == 0 {
-                                u += 1;
-                                ch = 0;
-                                continue;
-                            }
-                            if u < first || u > last {
-                                let (code, what) = if artnet {
-                                    ("E0402", "Art-Net port-address 0..=32767")
-                                } else {
-                                    ("E0403", "sACN universes 1..=63999")
-                                };
-                                self.error(
-                                    code,
-                                    format!(
-                                        "controller {:?} port {}: universe {u} is outside {what}; the port is not output",
-                                        c.name, pp.index
-                                    ),
-                                    ptarget.clone(),
-                                );
-                                ok = false;
-                                break 'segs;
-                            }
-                            let take = room.min(n - done);
-                            let end = ch + take * bpp;
-                            match intervals.last_mut() {
-                                Some((lu, _, b)) if *lu == u && *b == ch => *b = end,
-                                _ => intervals.push((u, ch, end)),
-                            }
-                            if let PatchSegment::Pixels { .. } = seg {
-                                match make_piece(seg, done, take, u, ch) {
-                                    Some(p) => local_pieces.push(p),
-                                    None => ok = false,
+                        // Auto runs never overlap (09 C.1): on a collision with a claimed run
+                        // the run restarts right after it. Each retry starts past a distinct
+                        // claimed interval, so the loop ends.
+                        let mut chunk_pieces: Vec<Piece> = Vec::new();
+                        let mut chunk_iv: Vec<ChannelInterval> = Vec::new();
+                        loop {
+                            chunk_pieces.clear();
+                            chunk_iv.clear();
+                            for (seg, off, n) in segment_slices(pp, ch.node, ch.nodes) {
+                                placed.clear();
+                                if geo.place(&mut cur, n, &mut placed).is_none() {
+                                    // Address space overflow: reported by the range check.
+                                    placed.push((u32::MAX, 0, 0));
+                                }
+                                let mut done = 0;
+                                for &(u, at, take) in &placed {
+                                    if u < first || u > last {
+                                        let (code, what) = if artnet {
+                                            ("E0402", "Art-Net port-address 0..=32767")
+                                        } else {
+                                            ("E0403", "sACN universes 1..=63999")
+                                        };
+                                        self.error(
+                                            code,
+                                            format!(
+                                                "controller {:?} port {}: universe {u} is outside {what}; the port is not output",
+                                                c.name, pp.index
+                                            ),
+                                            ptarget.clone(),
+                                        );
+                                        ok = false;
+                                        break 'chunks;
+                                    }
+                                    geo.intervals(u, at, take, &mut chunk_iv);
+                                    if matches!(seg, PatchSegment::Pixels { .. }) {
+                                        match piece_of(seg, off + done, take, u, at) {
+                                            Some(p) => chunk_pieces.push(p),
+                                            None => {
+                                                ok = false;
+                                                break 'chunks;
+                                            }
+                                        }
+                                    }
+                                    done += take;
                                 }
                             }
-                            ch = end;
-                            done += take;
+                            if ch.mark.is_none() || pinned {
+                                break;
+                            }
+                            let hit = chunk_iv.iter().find_map(|iv| {
+                                claimed
+                                    .iter()
+                                    .chain(local_claims.iter())
+                                    .map(|(c2, ..)| *c2)
+                                    .find(|c2| c2.overlaps(iv))
+                            });
+                            let Some(hit) = hit else { break };
+                            cur = if hit.end >= cap {
+                                (hit.universe.saturating_add(1), 0)
+                            } else {
+                                (hit.universe, hit.end)
+                            };
+                            set_origin(&mut addr, ch.node, geo.origin(cur));
                         }
+                        let Some(m) = ch.mark else {
+                            spans.extend(chunk_iv);
+                            continue;
+                        };
+                        let hit = chunk_iv.iter().find_map(|iv| {
+                            claimed
+                                .iter()
+                                .chain(local_claims.iter())
+                                .find(|(c2, ..)| c2.overlaps(iv))
+                                .map(|&(_, port, run)| (port, run))
+                        });
+                        let status = match hit {
+                            Some((port, run)) => RunStatus::Overlaps { port, run },
+                            None => {
+                                local_claims
+                                    .extend(chunk_iv.iter().map(|iv| (*iv, pp.index, m.run)));
+                                spans.extend(chunk_iv.iter().copied());
+                                local_pieces.append(&mut chunk_pieces);
+                                RunStatus::Output
+                            }
+                        };
+                        local_runs.push(RunPlan {
+                            port: pp.index,
+                            run: m.run,
+                            node: m.node,
+                            nodes: m.nodes,
+                            start: m.start,
+                            place: RunPlace::Universes(chunk_iv.into()),
+                            status,
+                        });
                     }
                     if !ok {
                         continue;
                     }
-                    if let Some(&(u, _, _)) =
-                        intervals.iter().find(|(u, a, b)| uses.overlaps(*u, *a, *b))
-                    {
-                        self.error(
-                            "E0401",
-                            format!(
-                                "controller {:?} port {}: channels in universe {u} overlap an earlier port; the port is not output",
-                                c.name, pp.index
-                            ),
-                            ptarget,
-                        );
-                        continue;
+                    claimed.extend(local_claims);
+                    for iv in &spans {
+                        uses.used
+                            .entry(iv.universe)
+                            .or_default()
+                            .push((iv.start, iv.end));
+                        let end = (iv.universe, iv.end);
+                        let end = if iv.end >= cap {
+                            (iv.universe.saturating_add(1), 0)
+                        } else {
+                            end
+                        };
+                        if hi.is_none_or(|h| end > h) {
+                            hi = Some(end);
+                        }
                     }
-                    for (u, a, b) in intervals {
-                        uses.used.entry(u).or_default().push((a, b));
-                    }
-                    if (u, ch) > cursor_u {
-                        cursor_u = (u, ch);
-                    }
-                    PortOrigin::Universe {
-                        universe: start.0,
-                        ch: start.1,
-                        cap,
-                    }
+                    let origin = addr.first().map_or_else(|| geo.origin(start), |a| a.origin);
+                    (origin, addr, local_pieces, local_runs, spans)
                 }
                 Space::Bytes => {
                     if matches!(pp.addressing, PortAddressing::Absolute { .. }) {
@@ -1597,12 +2050,14 @@ impl UnitBuilder<'_, '_> {
                         );
                     }
                     let start = cursor_b;
+                    let mut ok = true;
+                    let mut local_pieces: Vec<Piece> = Vec::new();
                     let mut b = cursor_b;
                     for seg in &pp.segments {
                         let n = seg.nodes();
                         if let PatchSegment::Pixels { .. } = seg {
                             let off = u32::try_from(b).unwrap_or(u32::MAX);
-                            match make_piece(seg, 0, n, 0, off) {
+                            match piece_of(seg, 0, n, 0, off) {
                                 Some(p) => local_pieces.push(p),
                                 None => ok = false,
                             }
@@ -1623,15 +2078,50 @@ impl UnitBuilder<'_, '_> {
                     if !ok {
                         continue;
                     }
+                    let mut local_runs = Vec::new();
+                    for ch in &chunks {
+                        let Some(m) = ch.mark else { continue };
+                        if !m.start.is_auto() {
+                            self.warn(
+                                "W0425",
+                                format!(
+                                    "controller {:?} port {} run {}: pinned universe/channel has no meaning for DDP; the run continues the byte stream",
+                                    c.name, pp.index, m.run
+                                ),
+                                format!("{ptarget}/runs/{}", m.run),
+                            );
+                        }
+                        let a = start32.saturating_add(m.node.saturating_mul(bpp));
+                        let e = a.saturating_add(m.nodes.saturating_mul(bpp));
+                        local_runs.push(RunPlan {
+                            port: pp.index,
+                            run: m.run,
+                            node: m.node,
+                            nodes: m.nodes,
+                            start: m.start,
+                            place: RunPlace::Bytes(a..e),
+                            status: RunStatus::Output,
+                        });
+                    }
                     cursor_b = b;
                     bpp_lcm = lcm(bpp_lcm, bpp);
                     colour_counts.push(colour);
-                    PortOrigin::Bytes { offset: start32 }
+                    let origin = PortOrigin::Bytes { offset: start32 };
+                    let end32 = u32::try_from(b).unwrap_or(u32::MAX);
+                    let spans = vec![ChannelInterval {
+                        universe: 0,
+                        start: start32,
+                        end: end32,
+                    }];
+                    (
+                        origin,
+                        vec![AddrRun { node: 0, origin }],
+                        local_pieces,
+                        local_runs,
+                        spans,
+                    )
                 }
             };
-            if !ok {
-                continue;
-            }
             // Pixel bounds (the patch is compiled from the same table; checked defensively).
             let n_px = self.pixels.len;
             let in_bounds = |p: &Piece| {
@@ -1672,7 +2162,12 @@ impl UnitBuilder<'_, '_> {
                 bytes_per_px: cfg.layout.bytes_per_px,
                 order: order_letters(&cfg.layout.emitters),
                 origin,
+                addr: addr.into(),
+                wire_nodes: pp.wire_nodes,
+                bytes: 0..0,
             });
+            port_spans.push(spans);
+            runs.extend(local_runs);
             pieces.extend(local_pieces);
         }
 
@@ -1808,6 +2303,28 @@ impl UnitBuilder<'_, '_> {
             _ => dest,
         });
 
+        // Port byte hulls (payload-relative; identify by port, 04 §10.8).
+        for (pp, spans) in port_plans.iter_mut().zip(&port_spans) {
+            let mut lo = u32::MAX;
+            let mut hi_b = 0u32;
+            for iv in spans {
+                let base = match proto.space {
+                    Space::Universes { .. } => match region_of.get(&iv.universe) {
+                        Some(&r) => r,
+                        None => continue,
+                    },
+                    Space::Bytes => 0,
+                };
+                lo = lo.min(base.saturating_add(iv.start));
+                hi_b = hi_b.max(base.saturating_add(iv.end));
+            }
+            pp.bytes = if lo < hi_b {
+                lo..hi_b.min(payload_len)
+            } else {
+                0..0
+            };
+        }
+
         // Segments relative to the device region (placed by the assembler).
         let mut segments = Vec::with_capacity(pieces.len());
         for p in &pieces {
@@ -1866,6 +2383,7 @@ impl UnitBuilder<'_, '_> {
             sync_dest,
             max_hz,
             ports: port_plans.into(),
+            runs: runs.into(),
         };
         Some(DeviceUnit {
             plan,
@@ -1913,8 +2431,9 @@ pub fn resolve_layout(plan: &OutputPlan, layout: &mut LayoutJson) {
             PortOrigin::Universe { .. } => {
                 let mut k = 0u32;
                 while k < w.count {
-                    let Some(NodeAddress::Universe { universe, ch }) =
-                        port.origin.node_address(w.node_offset + k, bpp)
+                    let node = w.node_offset + k;
+                    let (Some((arun, left)), Some(NodeAddress::Universe { universe, ch })) =
+                        (port.addr_run(node), port.node_address(node))
                     else {
                         out.push(LayoutWire {
                             address: WireAddress::Unresolved,
@@ -1922,16 +2441,22 @@ pub fn resolve_layout(plan: &OutputPlan, layout: &mut LayoutJson) {
                         });
                         break;
                     };
-                    // Pixels left in this universe from `ch`.
-                    let cap = match port.origin {
-                        PortOrigin::Universe { cap, .. } => cap,
-                        PortOrigin::Bytes { .. } => 0,
+                    // Pixels that start in this universe from `ch`.
+                    let (cap, split) = match arun.origin {
+                        PortOrigin::Universe { cap, split, .. } => (cap, split),
+                        PortOrigin::Bytes { .. } => (0, false),
                     };
-                    let room = (cap.saturating_sub(ch) / bpp.max(1)).max(1);
-                    let n = room.min(w.count - k);
+                    let rest = cap.saturating_sub(ch);
+                    let room = if split {
+                        rest.div_ceil(bpp.max(1))
+                    } else {
+                        rest / bpp.max(1)
+                    }
+                    .max(1);
+                    let n = room.min(w.count - k).min(left.unwrap_or(u32::MAX).max(1));
                     let first = i64::from(w.pixel_first) + i64::from(w.step) * i64::from(k);
                     out.push(LayoutWire {
-                        node_offset: w.node_offset + k,
+                        node_offset: node,
                         pixel_first: u32::try_from(first).unwrap_or(0),
                         count: n,
                         address: WireAddress::Universe {
@@ -1959,6 +2484,7 @@ mod tests {
             universe: 1,
             ch: 3,
             cap: 510,
+            split: false,
         };
         assert_eq!(
             o.node_address(0, 3),

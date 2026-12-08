@@ -39,6 +39,21 @@
     "schema"
   ],
   "$defs": {
+    "DisplayUnits": {
+      "description": "Units shown in the UI (03 §3; storage is always metres).",
+      "oneOf": [
+        {
+          "description": "Metres / centimetres.",
+          "type": "string",
+          "const": "metric"
+        },
+        {
+          "description": "Feet / inches.",
+          "type": "string",
+          "const": "imperial"
+        }
+      ]
+    },
     "EmitterId": {
       "description": "Anything that emits light and owns PixelTable rows.",
       "oneOf": [
@@ -70,15 +85,93 @@
         }
       ]
     },
+    "ProjFilter": {
+      "description": "Texture filter used when sampling the canvas at a pixel (03 §10.5).",
+      "oneOf": [
+        {
+          "description": "Nearest texel.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "nearest"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Bilinear.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "bilinear"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Box area filter over the pixel's footprint, `taps × taps` samples.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "area"
+            },
+            "taps": {
+              "description": "Taps per axis (1..=8).",
+              "type": "integer",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "taps"
+          ]
+        }
+      ]
+    },
     "StageSettings": {
       "description": "Stage settings.",
       "type": "object",
       "properties": {
+        "default_canvas": {
+          "description": "Canvas used by graphs that name none (03 §10.1; `None` = implicit front canvas).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ulid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_projection_filter": {
+          "description": "Filter for canvases without their own (03 §10.5).",
+          "$ref": "#/$defs/ProjFilter"
+        },
+        "display_units": {
+          "description": "UI units (storage is metres; M1e).",
+          "$ref": "#/$defs/DisplayUnits"
+        },
         "floor_y": {
           "description": "Floor height (preview only).",
           "type": "number",
           "format": "float",
           "default": 0.0
+        },
+        "knn_k": {
+          "description": "Neighbour count of the stage kNN table (03 §9.3; 1..=16).",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
         },
         "max_pixels": {
           "description": "Soft pixel limit (warning above, error above 2×).",

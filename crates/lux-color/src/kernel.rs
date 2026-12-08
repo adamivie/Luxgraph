@@ -1,6 +1,6 @@
 //! CPU colour kernels (04 §5.10), M0 stage order (04 §5.1, errata E16):
 //!
-//! brightness (`output · port · prop`, errata E8) → look curve (identity in M0) → calibration
+//! brightness (`output · port · prop`, errata E8) → look curve (`c^g`, M1) → calibration
 //! matrix → gamut / over-range map → explicit-W merge + greedy W extraction → encode curve →
 //! 8-bit quantize → pack in wire order (04 §5.1 stages 1–5 and 10–12).
 //!
@@ -93,13 +93,51 @@ fn limit_over(mode: &GamutMode, c: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// Live parameters of one segment, resolved from slots by the colour pass (04 §6, M1 item
+/// 04-7): they change without recompiling the [`ColorProgram`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SegmentLive {
+    /// Stage 1 brightness: output · port · prop (errata E8).
+    pub brightness: f32,
+    /// Stage 5 extraction amount (`/outputs/{controllerId}/white_amount`), replacing the
+    /// program's compiled amount for greedy (RGBW) programs; `None` keeps the compiled one.
+    /// Ignored by RGB programs.
+    pub white_amount: Option<f32>,
+}
+
+impl SegmentLive {
+    /// Brightness only (the compiled extraction amount).
+    #[must_use]
+    pub const fn brightness(brightness: f32) -> Self {
+        Self {
+            brightness,
+            white_amount: None,
+        }
+    }
+}
+
 /// Stages 1–5 for one pixel: returns emitter duties `[r, g, b, w]` in `[0, 1]` (w is 0 for
 /// RGB programs, whose explicit W is merged into RGB).
 #[inline]
 #[must_use]
 pub fn pixel_duties(prog: &ColorProgram, rgbw: [f32; 4], brightness: f32) -> [f32; 4] {
-    let k = finite_or_zero(brightness).max(0.0);
-    let [r, g, b, w] = rgbw.map(|x| finite_or_zero(x) * k);
+    pixel_duties_live(prog, rgbw, SegmentLive::brightness(brightness))
+}
+
+/// [`pixel_duties`] with live parameters.
+#[inline]
+#[must_use]
+pub fn pixel_duties_live(prog: &ColorProgram, rgbw: [f32; 4], live: SegmentLive) -> [f32; 4] {
+    let k = finite_or_zero(live.brightness).max(0.0);
+    let [mut r, mut g, mut b, w] = rgbw.map(|x| finite_or_zero(x) * k);
+    // Stage 2: look curve on the colour channels (negatives pass through unchanged).
+    if let Some(gamma) = prog.look_gamma {
+        for c in [&mut r, &mut g, &mut b] {
+            if *c > 0.0 {
+                *c = c.powf(gamma);
+            }
+        }
+    }
     // Stage 3.
     let c = mat_mul(&prog.m, [r, g, b]).map(finite_or_zero);
     // Stage 4.
@@ -117,6 +155,9 @@ pub fn pixel_duties(prog: &ColorProgram, rgbw: [f32; 4], brightness: f32) -> [f3
             [c[0], c[1], c[2], 0.0]
         }
         ExtractPlan::Greedy { w_vec, amount } => {
+            let amount = live
+                .white_amount
+                .map_or(amount, |a| finite_or_zero(a).clamp(0.0, 1.0));
             let mut w_emit = w_req.min(1.0);
             let excess = w_req - w_emit;
             if excess > 0.0 {
@@ -168,7 +209,13 @@ pub fn encode_code8(encode: &EncodeRt, duty: f32) -> u8 {
 /// than the layout leaves the excess slots unwritten.
 #[inline]
 pub fn encode_pixel(prog: &ColorProgram, rgbw: [f32; 4], brightness: f32, out: &mut [u8]) {
-    let d = pixel_duties(prog, rgbw, brightness);
+    encode_pixel_live(prog, rgbw, SegmentLive::brightness(brightness), out);
+}
+
+/// [`encode_pixel`] with live parameters.
+#[inline]
+pub fn encode_pixel_live(prog: &ColorProgram, rgbw: [f32; 4], live: SegmentLive, out: &mut [u8]) {
+    let d = pixel_duties_live(prog, rgbw, live);
     let codes = [
         encode_code8(&prog.encode, d[0]),
         encode_code8(&prog.encode, d[1]),
@@ -204,6 +251,30 @@ pub fn encode_segment(
     out: &mut [u8],
     dst_stride: usize,
 ) {
+    encode_segment_live(
+        prog,
+        planes,
+        pix_start,
+        pix_step,
+        count,
+        SegmentLive::brightness(brightness),
+        out,
+        dst_stride,
+    );
+}
+
+/// [`encode_segment`] with live parameters (the colour pass resolves them from slots).
+#[allow(clippy::too_many_arguments)] // mirrors `encode_segment`
+pub fn encode_segment_live(
+    prog: &ColorProgram,
+    planes: LinearPlanes<'_>,
+    pix_start: u32,
+    pix_step: i32,
+    count: u32,
+    live: SegmentLive,
+    out: &mut [u8],
+    dst_stride: usize,
+) {
     let bpp = usize::from(prog.layout.bytes_per_px);
     if bpp == 0 || dst_stride < bpp {
         return;
@@ -215,7 +286,7 @@ pub fn encode_segment(
             break;
         };
         let rgbw = usize::try_from(pix).map_or([0.0; 4], |p| planes.get(p));
-        encode_pixel(prog, rgbw, brightness, dst);
+        encode_pixel_live(prog, rgbw, live, dst);
         pix += step;
     }
 }
@@ -241,6 +312,69 @@ mod tests {
         let mut out = vec![0u8; usize::from(p.layout.bytes_per_px)];
         encode_pixel(p, rgbw, k, &mut out);
         out
+    }
+
+    #[test]
+    fn live_white_amount_replaces_the_compiled_amount() {
+        let p = prog("sk6812_rgbw", None, &ColorProfile::default());
+        let c = [0.6, 0.4, 0.2, 0.0];
+        let at = |a: Option<f32>| {
+            pixel_duties_live(
+                &p,
+                c,
+                SegmentLive {
+                    brightness: 1.0,
+                    white_amount: a,
+                },
+            )
+        };
+        let close = |x: [f32; 4], y: [f32; 4]| x.iter().zip(y).all(|(a, b)| (a - b).abs() < 1e-5);
+        // Compiled amount 1: all common white goes to W.
+        assert!(close(at(None), [0.4, 0.2, 0.0, 0.2]), "{:?}", at(None));
+        assert!(close(at(Some(1.0)), at(None)));
+        assert!(
+            close(at(Some(0.5)), [0.5, 0.3, 0.1, 0.1]),
+            "{:?}",
+            at(Some(0.5))
+        );
+        assert!(close(at(Some(0.0)), [0.6, 0.4, 0.2, 0.0]));
+        // Out-of-range and NaN live values clamp / read as 0.
+        assert!(close(at(Some(7.0)), at(Some(1.0))));
+        assert!(close(at(Some(f32::NAN)), at(Some(0.0))));
+        // RGB programs ignore it.
+        let rgb = prog("ws2811", None, &ColorProfile::default());
+        let live = SegmentLive {
+            brightness: 1.0,
+            white_amount: Some(0.0),
+        };
+        assert_eq!(pixel_duties_live(&rgb, c, live), pixel_duties(&rgb, c, 1.0));
+        // Encoded through the segment kernel.
+        let mut out = [0u8; 4];
+        let planes_r = [0.6f32];
+        let planes_g = [0.4f32];
+        let planes_b = [0.2f32];
+        let planes_w = [0.0f32];
+        let planes = LinearPlanes {
+            r: &planes_r,
+            g: &planes_g,
+            b: &planes_b,
+            w: &planes_w,
+        };
+        encode_segment_live(
+            &p,
+            planes,
+            0,
+            1,
+            1,
+            SegmentLive {
+                brightness: 1.0,
+                white_amount: Some(0.5),
+            },
+            &mut out,
+            4,
+        );
+        // sk6812 RGBW wire order GRBW, linear encode.
+        assert_eq!(out, [77, 128, 26, 26]);
     }
 
     #[test]
@@ -316,6 +450,32 @@ mod tests {
         let p = prog("generic_rgb8", None, &prof);
         // 0.25^(1/2) = 0.5 → 128.
         assert_eq!(px(&p, [0.25, 0.0, 1.0, 0.0], 1.0), [128, 0, 255]);
+    }
+
+    #[test]
+    fn gains_and_look_gamma_goldens() {
+        use lux_model::doc::output::{Calibration, LookCurve};
+        // ws2811 with RGB order: wire = [r, g, b].
+        let gains = ColorProfile {
+            calibration: Calibration::Gains {
+                r: 1.0,
+                g: 0.5,
+                b: 0.25,
+            },
+            ..ColorProfile::default()
+        };
+        let p = prog("ws2811", Some(ColorOrder::Rgb), &gains);
+        assert_eq!(px(&p, [1.0, 1.0, 1.0, 0.0], 1.0), [255, 128, 64]);
+        // Explicit W on an RGB device merges as the calibrated white.
+        assert_eq!(px(&p, [0.0, 0.0, 0.0, 1.0], 1.0), [255, 128, 64]);
+        let look = ColorProfile {
+            look: LookCurve::Gamma(2.0),
+            ..ColorProfile::default()
+        };
+        let p = prog("ws2811", Some(ColorOrder::Rgb), &look);
+        // 0.5^2 = 0.25 → 64; brightness is applied before the curve (stage 1 → 2).
+        assert_eq!(px(&p, [0.5, 1.0, 0.0, 0.0], 1.0), [64, 255, 0]);
+        assert_eq!(px(&p, [1.0, 0.0, 0.0, 0.0], 0.5), [64, 0, 0]);
     }
 
     #[test]

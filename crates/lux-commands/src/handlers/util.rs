@@ -26,6 +26,12 @@ pub(crate) fn id_occurrences(doc: &Document, id: AnyId) -> usize {
         + count(&mut doc.stage.controllers.keys().map(|k| k.to_u128()))
         + count(&mut doc.stage.selections.keys().map(|k| k.to_u128()))
         + count(&mut doc.stage.color_profiles.keys().map(|k| k.to_u128()))
+        + count(&mut doc.stage.assemblies.keys().map(|k| k.to_u128()))
+        + count(&mut doc.stage.groups.keys().map(|k| k.to_u128()))
+        + count(&mut doc.stage.subprops.keys().map(|k| k.to_u128()))
+        + count(&mut doc.stage.canvases.keys().map(|k| k.to_u128()))
+        + count(&mut doc.stage.scenery.keys().map(|k| k.to_u128()))
+        + count(&mut doc.stage.views.keys().map(|k| k.to_u128()))
         + doc
             .graphs
             .iter()

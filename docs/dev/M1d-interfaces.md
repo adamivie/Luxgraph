@@ -32,7 +32,8 @@ Spec references use the form `02 §6.11` (document 02, section 6.11).
 * Studio editors (M1c).
 
 The interfaces below leave room for both. Canvas WGSL plugs into codegen through
-`CanvasEmitter` (§5), and `StageGpu` uploads through `GpuContext` (§3.2).
+`CanvasEmitter` (§6), and `StageGpu` uploads through `GpuContext` (§3.2). Both seams are
+wired since the M1d/M1e merge (§11).
 
 ---
 
@@ -175,7 +176,7 @@ That applies when the graph owner exports descriptors (02-20) and when TS types 
 | `fusion.rs` | `MATERIALIZE_THRESHOLD`=24, `WARP_DUP_LIMIT`=64, `MAX_KERNEL_OPS`=4096, `FusionMode {On, Off}`, `FusionConfig`, `Domain {Pixels, Texels{w,h}}`, `MaterializeReason` (M1–M6 + Stateful + FusionOff), `MatId`, `Materialized`, `FusionGroup`, `FusionPlan`, `FusionVertex`, `plan_fusion(vertices, cfg)` (`InlineCost` removed, see V10) | 02 §6.11 | graph |
 | `plan.rs` | `StepIdx`, `KernelId`, `ResSlot`, `ReadbackRingId`, `FeedbackId`, `TexFmt`, `BufUsage`, `ResourceDesc`, `Lifetime`, `PlanStep` (ReadbackConsume, Control, ComposeParams, Cpu, CpuKernel, Upload, GpuPass, GpuKernel, Clear, ReadbackIssue, FeedbackSwap, Fill, FeedbackRead, FeedbackWrite, InputFrame, Sanitize), `KernelArg`/`KernelOut`/`KernelIo` (GPU bindings per kernel), `PlannedResource`, `RenderPlan`, `PlanInput`, `RenderPlan::build`, `allocate` (linear scan, invariant A1) | 02 §6.12–6.13 | graph |
 | `wgsl/mod.rs` | `WgslKernel { source, entry, io, workgroup, source_map }`, `CodegenError`, `CanvasEmitter`, `EmitCx`, `emit_kernel` (`bodies[i]` = program of `plan.groups[i]`), `emit_program(prog, nodes, cx)`, `validate(source)` (naga) | 02 §7.4, §6.14 | graph |
-| `wgsl/abi.rs` | `GROUP_UNIFORMS`/`GROUP_PIXELS`/`GROUP_IO`, `ENTRY_POINT`, `WORKGROUP_PIXELS`=256, `WORKGROUP_TEXELS`=16, `MAX_STORAGE_BUFFERS`=8, `FRAME_BYTES_PER_PIXEL`=12, `IoBinding` (+`Mask`, `bindings()`, `tag()`); group 0 adds `derived` (3) and `ctl` (4), group 1 is `px_pos`/`px_norm`/`px_topo`/`px_lens` | 02 §7.4 | graph |
+| `wgsl/abi.rs` | `GROUP_UNIFORMS`/`GROUP_PIXELS`/`GROUP_IO`, `ENTRY_POINT`, `WORKGROUP_PIXELS`=256, `WORKGROUP_TEXELS`=16, `MAX_STORAGE_BUFFERS`=8, `FRAME_BYTES_PER_PIXEL`=12, `IoBinding` (+`Mask`, `bindings()`, `tag()`); group 0 adds `derived` (3), `ctl` (4) and `canvas_params` (`CANVAS_PARAMS_BINDING` = 5, uniform); group 1 is the M1e StageGpu set, layout v2 (`STAGE_LAYOUT_VERSION`, `StageBufferKind`; §11) | 02 §7.4 | graph |
 | `wgsl/prelude.rs` | `source()`: the WGSL twins of `ir::math` | 02 §7.4–7.5 | graph |
 | `shader_node.rs` | `ShaderKind {Field, Pixel, Image, Compute}`, `Directive`, `ShaderReflection`, `ShaderError`, `parse_directives`, `reflect`, `ShaderNodeType` | 02 §10 | graph |
 | `preset.rs` | `NodePreset`, `PresetEffect`, `classify(graph, registry, node, preset)` | 02 §16 | graph |
@@ -237,7 +238,14 @@ M0 behaviour and existing tests unchanged):
 | `blend_gpu.rs` | `wgsl_library`, `wgsl_fn(mode)` | 05 §5.3–5.5 | mixer |
 
 `M1e` adds `gpu/stage.rs` (`StageGpu`: PixelTable column upload into bind group 1) and owns it.
-It consumes `GpuContext` and `wgsl::abi::GROUP_PIXELS`.
+It consumes `GpuContext` and `wgsl::abi::GROUP_PIXELS`. Since the merge (§11):
+
+| File | Types / functions | Spec | Owner |
+|---|---|---|---|
+| `gpu/stage.rs` | `StageGpu::{new, sync, buffers, columns_for, stats}` (implements `lux_stage::gpu::StageGpuSink` on `GpuContext`), `StageBuffers::{get, columns, generation}`, `StageGpuStats { full, geometry, writes, belt_fallbacks }` | 03 §9.5 | M1e |
+| `gpu/remap.rs` | `GATHER_WGSL`, `upload_remap_table`, `StateGather::{new, record}` (GPU twin of `lux_stage::gather_rows`; built-in pipeline in `SystemKernels`) | 03 §9.4 | M1e |
+| `gpu/upload.rs` | `UploadBelt::is_ready` (added) | — | gpu |
+| `gpu/encoder.rs` | `FrameEncoder::dispatch_system` (added: 2-D dispatch of a built-in pipeline) | — | gpu |
 
 ### 3.3 `lux-mixer` (`crates/lux-mixer/src`)
 
@@ -391,9 +399,13 @@ first executed kernel containing it).
   * Fusion then treats them like any other node: `Project` fused with its consumers is one
     kernel (the 02 §6.11 table example).
 * **Splat** is M2 and returns `ConversionError::NotInMilestone`.
-* **M1e canvases** plug in through `wgsl::CanvasEmitter::emit_uv_fn`. Codegen calls it when
-  lowering `Project` against a canvas. Before M1e, `EmitCx.canvas` is `None` and only the
-  stage UV column is used.
+* **M1e canvases** plug in through `wgsl::CanvasEmitter` (`slot_count`, `emit_slot`,
+  `has_unproject`, `params_bytes`; implemented by `lux_stage::CanvasTables` and
+  `wgsl::canvas::CanvasSlots`). `wgsl::canvas::emit_canvas_module` declares `CanvasParams`,
+  `canvas_params` (group 0 binding 5) and every slot's `canvas_{k}_project`/`_unproject`;
+  `emit_projection_kernel` builds point-projection kernels through the regular pipeline path.
+  Pixel kernels still read the uv the stage compiler precomputed; `EmitCx.canvas` is set to the
+  stage's canvases when it has any (§11).
 
 ## 7. Mixer GPU kernels in the render plan
 
@@ -538,7 +550,61 @@ These connect to the M1a compiler thread and `lux-api`.
 | V19 | Clip launch quantize source | `MixerRt::run_with(&MixCx { dt_s, transport })`; launches adopt immediately on the first frame of an epoch; `run` (no transport) launches immediately | Render passes the frame's transport snapshot; recompiles never delay what plays |
 | V20 | §3.4 `GpuSwap` | `GpuShow` (`lux_engine::gpu_show`): hybrid per instance; the control part of every graph (Control/ComposeParams, `GraphRuntime::eval_controls`) runs on the CPU each tick and is uploaded; kernel steps, `Fill`, `Clear`, `Sanitize` and `Rasterize` (new `PlanStep::Copy`) run on the GPU. Instances with CPU nodes, built-in blend, feedback or textures run on the CPU and are uploaded (`I01-GPU-FALLBACK`). Mixer inserts keep the whole show on the CPU | Kernel parity first; every unsupported construct still renders, reported, never silent |
 | V21 | 02 §7.4 `FrameU` | `{ t, dt, beat, frame_idx, n, pad: vec3<u32> }` (48 bytes), matching the executor's `FrameUniform`; group 0 adds `derived` (b3, storage) and per-kernel `ctl` (b4, storage `vec4` per control port) | Codegen and executor disagreed; one layout now |
+| V23 | 02 §7.4 group 1 = `px_pos`/`px_norm`/`px_topo`/`px_lens` | Group 1 is the M1e StageGpu set (layout v2, §11): header uniform (b0), `px_pos` (b1), `px_topo` (b2), emitter/strand ranges (b3–b5), derived `px_lens` (b6) and `px_u` (b7). `PosNorm` is `lx_norm(p, bounds_min, inv_extent)` in the kernel, not a column | A geometry edit then rewrites three buffers in place and keeps every bind group; no quotient is evaluated per pixel on the GPU |
 | V22 | 01 §8.4 GPU latency | Live Render uses pipelined readback (LED frame one tick behind the submit, never waits); offline / tests use `Latency::Synchronous` | Render must never block on the GPU |
+
+## 11. M1e seams as wired (M1d/M1e merge)
+
+**Bind group 1, StageGpu layout v2** (`lux_stage::gpu`, `STAGE_GPU_LAYOUT_VERSION` = 2, emitted as
+the WGSL constant `STAGE_LAYOUT_VERSION`):
+
+| binding | buffer | WGSL | written by a geometry edit |
+|---|---|---|---|
+| 0 | header (96 B) | `var<uniform> stage: StageHeader` (counts, versions, bounds, `inv_extent`) | yes |
+| 1 | positions | `px_pos: array<vec4<f32>>` (w = per-pixel random) | yes |
+| 2 | topology | `px_topo: array<vec4<u32>>` | – |
+| 3 | emitter ranges (96 B) | `stage_emitters: array<EmitterRange>` | yes |
+| 4 | strand ranges (32 B) | `stage_strands: array<StrandRange>` | – |
+| 5 | strand list | `stage_strand_list: array<u32>` | – |
+| 6 | derived lengths | `px_lens: array<vec4<f32>>` (prop len, prop u, strand len, strand u) | – |
+| 7 | derived pixel u | `px_u: array<f32>` | – |
+
+* Kernels declare only the group-1 bindings they read (`wgsl::pixel_buffers`); `reflect` checks
+  binding 0 is a uniform and 1–7 read-only storage (`StageBufferKind::from_binding`).
+* `PosNorm*` = `lx_norm(px_pos[i].c, stage.bounds_min.c, stage.inv_extent.c)` (prelude): one
+  subtraction and one multiplication, bit-identical to the CPU VM, which uses the same
+  `PixelTable::norm_span` constants. `PixelU`/lengths are quotients computed once on the CPU
+  (`lux_stage::unit_coord`), so no per-pixel quotient runs on the GPU (Precision contract).
+
+**`StageGpu`** (`lux_render::gpu::stage`) lives in the compiler's GPU state
+(`lux_engine::compile::GpuCompile.stage`) and runs on the Compiler thread only:
+
+* `sync(table)` packs with `lux_stage::gpu::pack_upload` against the resident versions and applies
+  the plan. All copies of one upload go through one `UploadBelt` slot into one command buffer and
+  one submit, so a frame sees either the old or the new geometry. If every slot is in flight it
+  waits (bounded, Compiler thread) instead of falling back to `write_buffer`. No Render work, no
+  per-frame allocation.
+* `GeometryOnly`: header, positions and emitter ranges rewritten **in place** (size-checked,
+  `SizeChanged`; `NoBase` before a first upload). `Full`: a new set; the previous one and replaced
+  belts go to `GpuContext::retire`. Running epochs keep their own handles in their bind groups.
+* `build_gpu` syncs before building and binds `columns_for(table)` (never a stale set). The
+  geometry fast path keeps the GPU half only after an in-place sync succeeded; otherwise, or
+  after a device loss, it does a full compile.
+
+**PixelRemap on the GPU.** `GpuRemap` (from the swap's `PixelRemapSwap`, keyed by `StateKey`):
+remapped per-pixel states get a **fresh** zeroed buffer (the pool no longer reuses a buffer whose
+rows sit at old pixel indices) and a `StateGather` from the previous epoch's buffer. The gathers
+are recorded once at the start of the new `GpuShow`'s first tick, the same tick in which the CPU
+gathers its own state. Rows without a source, or old buffers of another length, stay fresh, as on
+the CPU.
+
+**Tests:** `lux-render/tests/gpu_stage.rs` (device bytes == `CpuStageMirror` after full, geometry
+and topology uploads; in-place identity; contract errors; naga-reflected struct offsets == packer;
+layout version), `lux-render/tests/gpu_canvas.rs` (project/unproject parity for the five kinds
+under the Precision contract), `lux-engine/tests/gpu_e2e.rs`
+(`geometry_edit_on_gpu_keeps_the_gpu_half_and_matches_cpu`,
+`emitter_reorder_on_gpu_remaps_per_pixel_state_like_cpu`), and the lux-graph unit tests that
+validate the canvas module and projection kernels with naga.
 
 ## Completion (mixer: 05-6, 05-9, 05-11, 05-12, 05-14, tempo, backend status)
 

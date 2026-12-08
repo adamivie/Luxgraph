@@ -80,7 +80,7 @@ pub struct TestPatternOverlay {
     pub count: u32,
     /// Start time (chase phase).
     pub since: MonoNs,
-    /// Brightness cap (`SafetyCaps.identify_max`, default 0.25), clamped to `[0, 1]`.
+    /// Brightness cap (`SafetyCaps.identify_max`, default 1.0), clamped to `[0, 1]`.
     pub max: f32,
 }
 

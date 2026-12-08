@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use lux_core::Id;
-use lux_core::id::{ClipId, ControllerId, GraphId, NodeId, PropId, TrackId};
+use lux_core::id::{AssemblyId, CanvasId, ClipId, ControllerId, GraphId, NodeId, PropId, TrackId};
 use lux_model::doc::graph::BlendMode;
 use lux_model::doc::stage::{EmitterId, PortRun};
 use lux_model::path::MixerField as LiveMixerField;
@@ -137,6 +137,55 @@ pub(crate) fn membership_dirt(prop: Option<PropId>) -> DirtySet {
     d
 }
 
+/// Props whose world transform depends on assembly `a` (directly or through nested
+/// assemblies). Cycle-safe (a malformed parent chain stops after the assembly count).
+pub(crate) fn props_under_assembly(doc: &Document, a: AssemblyId) -> BTreeSet<PropId> {
+    let limit = doc.stage.assemblies.len() + 1;
+    let under = |mut p: Option<AssemblyId>| {
+        for _ in 0..limit {
+            match p {
+                Some(x) if x == a => return true,
+                Some(x) => p = doc.stage.assemblies.get(&x).and_then(|y| y.parent),
+                None => return false,
+            }
+        }
+        false
+    };
+    doc.stage
+        .props
+        .iter()
+        .filter(|(_, p)| under(p.parent))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Dirt of a transform/parent change of assembly `a`: geometry of every prop below it, and
+/// membership (`assembly:` selections may change when the parent chain changes).
+pub(crate) fn assembly_dirt(doc: &Document, a: AssemblyId, membership: bool) -> DirtySet {
+    let mut d = with(DirtyClass::STAGE);
+    for p in props_under_assembly(doc, a) {
+        d.props.insert(p);
+        d.stage.geometry.insert(EmitterId::Prop(p));
+    }
+    d.stage.membership = membership;
+    d
+}
+
+/// Dirt of a change to canvas `id` (definition, membership or slot order).
+pub(crate) fn canvas_dirt(id: CanvasId) -> DirtySet {
+    let mut d = with(DirtyClass::STAGE);
+    d.stage.canvases.insert(id);
+    d
+}
+
+/// Dirt of a canvas slot-order change: every canvas changes slot.
+pub(crate) fn canvas_order_dirt(doc: &Document) -> DirtySet {
+    let mut d = with(DirtyClass::STAGE);
+    d.stage.membership = true;
+    d.stage.canvases.extend(doc.stage.canvases.keys().copied());
+    d
+}
+
 /// Dirt of an output-plan change of one controller.
 pub(crate) fn controller_dirt(id: ControllerId) -> DirtySet {
     let mut d = with(DirtyClass::OUTPUT_PLAN);
@@ -209,6 +258,7 @@ pub(crate) fn classify(doc: &Document, anchor: Anchor, rest: &[Seg]) -> Class {
                     ("stage/controller_order", with(DirtyClass::OUTPUT_PLAN))
                 }
                 StageField::Power => ("stage/power", with(DirtyClass::OUTPUT_PLAN)),
+                StageField::CanvasOrder => ("stage/canvas_order", canvas_order_dirt(doc)),
             };
             class.touched = pseudo(name);
             class.dirty = dirty;
@@ -220,7 +270,13 @@ pub(crate) fn classify(doc: &Document, anchor: Anchor, rest: &[Seg]) -> Class {
                     class.coalesce = CoalesceKind::MovePropTransform;
                     prop_geometry_dirt(id)
                 }
-                Some("parent" | "lights_per_node") => prop_geometry_dirt(id),
+                Some("lights_per_node") => prop_geometry_dirt(id),
+                Some("parent") => {
+                    // `assembly:` selections follow the parent chain.
+                    let mut d = prop_geometry_dirt(id);
+                    d.stage.membership = true;
+                    d
+                }
                 Some("model")
                     if matches!(
                         key(rest.get(1)),
@@ -246,6 +302,57 @@ pub(crate) fn classify(doc: &Document, anchor: Anchor, rest: &[Seg]) -> Class {
                 class.dirty = membership_dirt(None);
             }
         }
+        Anchor::Assembly(id) => {
+            class.touched = any(id);
+            match first {
+                Some("name") => rename(&mut class),
+                Some("locked") => {}
+                Some("transform") => {
+                    class.coalesce = CoalesceKind::MovePropTransform;
+                    class.dirty = assembly_dirt(doc, id, false);
+                }
+                _ => class.dirty = assembly_dirt(doc, id, true),
+            }
+        }
+        Anchor::Group(id) => {
+            class.touched = any(id);
+            if first == Some("name") {
+                rename(&mut class);
+            } else {
+                class.dirty = membership_dirt(None);
+            }
+        }
+        Anchor::SubProp(id) => {
+            class.touched = any(id);
+            if first == Some("name") {
+                rename(&mut class);
+            } else {
+                class.dirty = membership_dirt(doc.stage.subprops.get(&id).map(|s| s.prop));
+            }
+        }
+        Anchor::Canvas(id) => {
+            class.touched = any(id);
+            if first == Some("name") {
+                rename(&mut class);
+            } else {
+                class.dirty = canvas_dirt(id);
+            }
+        }
+        Anchor::Scenery(id) => {
+            // Preview only: no compile dirt (03 §6.5).
+            class.touched = any(id);
+            if first == Some("name") {
+                rename(&mut class);
+            } else if first == Some("transform") {
+                class.coalesce = CoalesceKind::MovePropTransform;
+            }
+        }
+        Anchor::View(id) => {
+            class.touched = any(id);
+            if first == Some("name") {
+                rename(&mut class);
+            }
+        }
         Anchor::Controller(id) => {
             class.touched = any(id);
             match (first, rest.len()) {
@@ -254,6 +361,18 @@ pub(crate) fn classify(doc: &Document, anchor: Anchor, rest: &[Seg]) -> Class {
                 (Some("output"), 2) if key(rest.get(1)) == Some("brightness") => {
                     class.dirty = with(DirtyClass::VALUE_ONLY);
                     class.live = Some(LiveTarget::Direct(ParamPath::output_brightness(id)));
+                    class.range = Some((0.0, 1.0));
+                }
+                // The default profile's extraction amount is live (04 §6 stage 5, M1 04-7):
+                // the output plan reads `/outputs/{c}/white_amount` for every port using it.
+                (Some("output"), 5)
+                    if key(rest.get(1)) == Some("color_default")
+                        && key(rest.get(2)) == Some("Inline")
+                        && key(rest.get(3)) == Some("extraction")
+                        && key(rest.get(4)) == Some("amount") =>
+                {
+                    class.dirty = with(DirtyClass::VALUE_ONLY);
+                    class.live = Some(LiveTarget::Direct(ParamPath::output_white_amount(id)));
                     class.range = Some((0.0, 1.0));
                 }
                 (Some("ports"), 4)
@@ -483,6 +602,29 @@ pub(crate) fn doc_path_for_param(doc: &Document, p: &ParamPath) -> Option<(DocPa
                     .key(c.to_string())
                     .key("output")
                     .key("brightness"),
+                LiveToDoc::Same,
+            ))
+        }
+        ["outputs", c, "white_amount"] => {
+            let c: ControllerId = id(c)?.cast();
+            let ctl = doc.stage.controllers.get(&c)?;
+            // Only an inline default profile has a document home for the live value.
+            if !matches!(
+                ctl.output.color_default,
+                lux_model::doc::output::ColorProfileRef::Inline(_)
+            ) {
+                return None;
+            }
+            Some((
+                DocPath::root()
+                    .key("stage")
+                    .key("controllers")
+                    .key(c.to_string())
+                    .key("output")
+                    .key("color_default")
+                    .key("Inline")
+                    .key("extraction")
+                    .key("amount"),
                 LiveToDoc::Same,
             ))
         }

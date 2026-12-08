@@ -7,9 +7,11 @@
 //! executor cannot drift apart silently:
 //!
 //! * group 0 ([`abi::GROUP_UNIFORMS`]): binding 0 `Params` uniform, binding 1 `Frame` uniform,
-//!   binding 2 `domain_idx` read-only storage; a kernel declares only what it uses;
-//! * group 1 ([`abi::GROUP_PIXELS`]): binding `b` is PixelTable column `b` (read-only storage),
-//!   provided by the stage upload (`PixelColumns`; M1e `StageGpu`);
+//!   binding 2 `domain_idx` read-only storage, binding 5 `canvas_params` uniform (canvas
+//!   projection kernels); a kernel declares only what it uses;
+//! * group 1 ([`abi::GROUP_PIXELS`]): the M1e StageGpu bind group (`lux_stage::gpu`): binding 0
+//!   the header uniform, bindings 1..=7 read-only storage, provided by
+//!   [`super::stage::StageGpu`] as [`super::PixelColumns`];
 //! * group 2 ([`abi::GROUP_IO`]): consecutive bindings from 0 in the order of
 //!   [`WgslKernel::io`], each [`IoBinding`] expanding to the slots of [`io_expansion`]
 //!   (`FrameIn` → rgbw + α read-only, `FrameOut` → rgbw + α read-write, `FieldIn` → 1 read-only,
@@ -373,23 +375,34 @@ pub fn reflect(
         let ok = matches!(
             (b.binding, &b.kind),
             (0, BindingKind::Uniform { .. } | BindingKind::StorageRead)
-                | (1, BindingKind::Uniform { .. })
+                | (1 | abi::CANVAS_PARAMS_BINDING, BindingKind::Uniform { .. })
                 | (2..=4, BindingKind::StorageRead)
         );
         if !ok {
             return Err(GpuValidationError::Layout(format!(
                 "group 0 binding {} (`{}`) must be Params(0) uniform or read-only storage, \
-                 Frame(1) uniform, or domain_idx(2)/derived(3)/ctl(4) read-only storage",
-                b.binding, b.name
+                 Frame(1) uniform, domain_idx(2)/derived(3)/ctl(4) read-only storage or \
+                 canvas_params({}) uniform",
+                b.binding,
+                b.name,
+                abi::CANVAS_PARAMS_BINDING
             )));
         }
     }
-    // Group 1: read-only PixelTable columns.
+    // Group 1: the StageGpu bind group (M1e layout): the header uniform, read-only columns.
     for b in &groups[abi::GROUP_PIXELS as usize] {
-        if b.kind != BindingKind::StorageRead {
+        let ok = match abi::StageBufferKind::from_binding(b.binding) {
+            Some(k) if k.is_uniform() => matches!(b.kind, BindingKind::Uniform { .. }),
+            Some(_) => b.kind == BindingKind::StorageRead,
+            None => false,
+        };
+        if !ok {
             return Err(GpuValidationError::Layout(format!(
-                "group 1 binding {} (`{}`) must be a read-only storage column",
-                b.binding, b.name
+                "group 1 binding {} (`{}`) is not a StageGpu binding of layout version {} \
+                 (0: header uniform, 1..=7: read-only storage)",
+                b.binding,
+                b.name,
+                abi::STAGE_LAYOUT_VERSION
             )));
         }
     }
