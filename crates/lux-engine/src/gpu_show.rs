@@ -95,8 +95,8 @@ use lux_render::gpu::{
 use lux_render::{GraphRuntime, StateStore};
 use lux_stage::PixelRemap;
 
-use crate::preview_bus::TRACK_SLOTS;
 use crate::node_tap::NodeTapBinding;
+use crate::preview_bus::TRACK_SLOTS;
 use crate::show::CompiledShow;
 use crate::track_tap::TrackTapWriter;
 
