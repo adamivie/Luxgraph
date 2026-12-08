@@ -145,7 +145,7 @@ test('track graph from Perform: palette + auto converter, params of five kinds, 
   await selectNode(page, 'Rainbow');
   await canvasOf(page).focus();
   await page.keyboard.press('Tab');
-  const pal = page.getByRole('dialog', { name: 'Add node' });
+  const pal = page.getByRole('dialog', { name: /^Add (a )?node/ });
   await pal.getByRole('combobox', { name: 'Search nodes' }).fill('blur');
   await expect(page.locator('[data-ghost="lux.fx.blur@1"]')).toBeVisible();
   await page.keyboard.press('Enter');
