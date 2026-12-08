@@ -161,7 +161,12 @@ function CanvasPlot({ c }: { readonly c: Canvas }) {
     const x1 = xs.length > 0 ? Math.max(...xs) : 1;
     const y0 = ys.length > 0 ? Math.min(...ys) : 0;
     const y1 = ys.length > 0 ? Math.max(...ys) : 1;
-    const s = Math.min((SIZE_W - 2 * PAD) / Math.max(1e-9, x1 - x0), (SIZE_H - 2 * PAD) / Math.max(1e-9, y1 - y0));
+    // A flat extent (e.g. a straight line seen edge-on) is plotted against the other axis.
+    const span = Math.max(x1 - x0, y1 - y0, 1e-6);
+    const s = Math.min(
+      (SIZE_W - 2 * PAD) / Math.max(span * 0.05, x1 - x0),
+      (SIZE_H - 2 * PAD) / Math.max(span * 0.05, y1 - y0),
+    );
     const ox = (SIZE_W - (x1 - x0) * s) / 2 - x0 * s;
     const oy = (SIZE_H - (y1 - y0) * s) / 2 - y0 * s;
     return {

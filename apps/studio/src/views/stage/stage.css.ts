@@ -119,7 +119,14 @@ export const marquee = style({
   pointerEvents: 'none',
 });
 
-export const gizmo = style({ position: 'absolute', inset: 0, overflow: 'visible', pointerEvents: 'none' });
+export const gizmo = style({
+  position: 'absolute',
+  inset: 0,
+  width: '100%',
+  height: '100%',
+  overflow: 'visible',
+  pointerEvents: 'none',
+});
 
 export const gizmoHandle = style({
   pointerEvents: 'auto',

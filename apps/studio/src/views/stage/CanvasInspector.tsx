@@ -130,7 +130,7 @@ function CanvasForm({ c, info }: { readonly c: Canvas; readonly info: CanvasInfo
         <SelectionBuilder
           key={membersText}
           initial={membersText}
-          label="Members"
+          label="Member query"
           onApply={(expr) => {
             set('members', expr, 'Canvas members');
           }}

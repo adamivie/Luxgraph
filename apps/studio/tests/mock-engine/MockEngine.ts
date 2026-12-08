@@ -61,6 +61,7 @@ import {
 
 import { convertLive, type DocBinding, docBindingOf, demoDocument, emptyDocument, liveSlotsOf } from './demoProject';
 import { encodeMessage, encodeValuesPayload, KIND, type ValuesEntry } from './lxb1Encoder';
+import { expandPatchCommand, MockPatchService, PatchError } from './mockPatch';
 import { expandStageCommand, stageGeometry, touchesLayout } from './mockStage';
 
 type Json = unknown;
@@ -310,6 +311,8 @@ export class MockEngine {
   transport: TransportSnap = { playing: false, bpm: 120, beat: 0, at_ns: 0 };
   /** The last `devices` payload (published by the engine's device monitor; tests set it). */
   devices: Json = null;
+  /** Patch mode: R18 queries, guardrails, test-pattern / identify overlays (patch agent). */
+  readonly patch = new MockPatchService();
   /** `project.list_recent`, newest first (`recent.rs`: opened, created or saved under a new name). */
   readonly recent: { path: string; name: string; opened_ms: number }[] = [];
   private readonly undoStack: UndoEntry[] = [];
@@ -707,14 +710,79 @@ export class MockEngine {
         return {};
       case 'output.blackout':
         if (typeof p['on'] !== 'boolean') throw RpcFailure.invalidParams('missing field `on`');
+        if (p['on']) this.patch.clear();
         this.setStatus({ blackout: p['on'] });
+        this.syncOverlays();
         return {};
       case 'panic':
+        this.patch.clear();
         this.setStatus({ blackout: true, armed: false });
+        this.syncOverlays();
         return {};
+      case 'patch.lookup':
+      case 'patch.find':
+      case 'patch.summary':
+      case 'patch.guardrails':
+      case 'patch.fix':
+      case 'output.test_pattern':
+      case 'output.identify':
+      case 'output.wire_byte':
+      case 'output.color_order.apply':
+        return this.patchRequest(method, p, c);
       default:
         throw new RpcFailure(-32601, `method not found: ${method}`, { code: 'MethodNotFound', method });
     }
+  }
+
+  /** `patch.*` and the patch-mode overlays (patch agent). */
+  private patchRequest(method: string, p: Record<string, unknown>, c: Conn): Json {
+    try {
+      switch (method) {
+        case 'patch.lookup':
+          return this.patch.lookup(this.doc, this.epoch, p);
+        case 'patch.find':
+          return this.patch.find(this.doc, this.epoch, p);
+        case 'patch.summary':
+          return this.patch.summary(this.doc, this.epoch, p);
+        case 'patch.guardrails':
+          return this.patch.guardrails(this.doc, this.epoch);
+        case 'patch.fix': {
+          const { label, commands } = this.patch.fix(this.doc, p);
+          return this.applyStage({ seq: p['seq'] ?? 0, label, commands }, c, commands);
+        }
+        case 'output.color_order.apply': {
+          const { label, path, value } = this.patch.colorOrder(this.doc, p);
+          const commands = [{ kind: 'set', args: { path, value } }];
+          return this.applyStage({ seq: p['seq'] ?? 0, label, commands }, c, commands);
+        }
+        case 'output.test_pattern':
+          this.patch.testPattern(this.doc, p);
+          break;
+        case 'output.identify':
+          this.patch.identify(this.doc, p);
+          break;
+        case 'output.wire_byte':
+          this.patch.wireByte(this.doc, p);
+          break;
+      }
+    } catch (err) {
+      if (err instanceof PatchError)
+        throw err.kind === 'NotFound' ? RpcFailure.notFound(err.what, err.message) : RpcFailure.invalidParams(err.message);
+      throw err;
+    }
+    this.syncOverlays();
+    return null;
+  }
+
+  /** `engine.status.overlays` follows the active overlays (absent when none, like the engine). */
+  private syncOverlays(): void {
+    const overlays = this.patch.overlays();
+    const next: EngineStatus = { ...this.status, doc_rev: this.rev, epoch: this.epoch };
+    if (overlays.length === 0) delete next.overlays;
+    else next.overlays = overlays;
+    if (JSON.stringify(next) === JSON.stringify(this.status)) return;
+    this.status = next;
+    this.publish('engine.status', next);
   }
 
   private sessionOf(c: Conn): Session {
@@ -924,7 +992,8 @@ export class MockEngine {
           expanded = [{ path: cmd['args']['path'], value: cmd['args']['value'] }];
         else {
           try {
-            expanded = expandStageCommand(this.doc, isRec(cmd) ? cmd['args'] : null);
+            const args = isRec(cmd) ? cmd['args'] : null;
+            expanded = expandPatchCommand(this.doc, args) ?? expandStageCommand(this.doc, args);
           } catch (err) {
             throw new RpcFailure(-32010, 'validation failed', {
               code: 'ValidationFailed',

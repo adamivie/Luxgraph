@@ -2,8 +2,8 @@
  * `/__perf/stage` harness (docs/dev/M1c-frontend.md §7): mounts a real
  * viewport, uploads a deterministic synthetic stage (1 M pixels by default,
  * `?pixels=` overrides) and feeds it a moving plasma as decoded `pixels`
- * frames every animation frame, exactly as the decimated preview stream
- * does. The renderer's own stats are published on `data-*` attributes and
+ * frames at 60 Hz from a timer, as the network-driven decimated preview
+ * stream delivers them (independent of the display rate). The renderer's own stats are published on `data-*` attributes and
  * `window.__luxgraphPerf` for the Playwright perf test.
  *
  * Owner: stage agent.
@@ -11,7 +11,14 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { type CameraState, gradientColours, syntheticColours, syntheticStage, type ViewportStats, type ViewportToMain } from '@/viewport';
+import {
+  type CameraState,
+  gradientColours,
+  syntheticColours,
+  syntheticStage,
+  type ViewportStats,
+  type ViewportToMain,
+} from '@/viewport';
 
 import * as s from './stage.css';
 import { useViewportHost } from './useViewportHost';
@@ -19,6 +26,8 @@ import { useViewportHost } from './useViewportHost';
 /** Pre-rendered frames cycled through (copying is cheaper than shading 1 M pixels per frame on the main thread). */
 const FRAME_RING = 8;
 const DEFAULT_PIXELS = 1_000_000;
+/** The preview stream's rate (07 §5.4: up to 60 Hz). */
+const STREAM_HZ = 60;
 
 const PERF_CAMERA: CameraState = {
   kind: 'perspective',
@@ -40,7 +49,7 @@ interface PerfReport {
 declare global {
   interface Window {
     __luxgraphPerf?: PerfReport;
-    /** Frames fed so far, updated every animation frame. */
+    /** Frames fed so far, updated on every send. */
     __luxgraphFramesSent?: number;
   }
 }
@@ -102,7 +111,16 @@ export default function PerfStage(): React.JSX.Element {
       const out = new Uint8Array(stage.len * 3);
       gradientColours(stage.len, out);
       host.send(
-        { t: 'pixels', epoch: 1, format: 'rgb8', first: 0, count: stage.len, decimate: 1, data: out.buffer, stale: false },
+        {
+          t: 'pixels',
+          epoch: 1,
+          format: 'rgb8',
+          first: 0,
+          count: stage.len,
+          decimate: 1,
+          data: out.buffer,
+          stale: false,
+        },
         [out.buffer],
       );
       sent.current = 1;
@@ -114,7 +132,6 @@ export default function PerfStage(): React.JSX.Element {
       syntheticColours(stage.len, 1, k * 4, out);
       ring.push(out);
     }
-    let raf = 0;
     let n = 0;
     const tick = (): void => {
       const src = ring[n % FRAME_RING];
@@ -128,11 +145,10 @@ export default function PerfStage(): React.JSX.Element {
       n += 1;
       sent.current = n;
       window.__luxgraphFramesSent = n;
-      raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
+    const timer = setInterval(tick, 1000 / STREAM_HZ);
     return () => {
-      cancelAnimationFrame(raf);
+      clearInterval(timer);
     };
   }, [host, pixels, gradient]);
 

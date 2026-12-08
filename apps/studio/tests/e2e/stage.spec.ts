@@ -131,7 +131,10 @@ test('adds a canvas, opens it in 2D and goes back to 3D', async ({ page, engine 
   await openStage(page, engine);
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(page.getByRole('list', { name: 'Canvases' })).toContainText('Canvas 1');
-  await page.getByRole('list', { name: 'Canvases' }).getByRole('button', { name: /Canvas 1/ }).dblclick();
+  await page
+    .getByRole('list', { name: 'Canvases' })
+    .getByRole('button', { name: /Canvas 1/ })
+    .dblclick();
   await expect(page.getByRole('group', { name: 'Canvas Canvas 1' })).toBeVisible();
   await page.getByRole('button', { name: 'Back to 3D' }).click();
   await expect(page.getByRole('application', { name: 'Stage viewport' })).toBeVisible();

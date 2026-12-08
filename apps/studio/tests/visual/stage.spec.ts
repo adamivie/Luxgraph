@@ -21,8 +21,41 @@ const test = base.extend<{ engine: MockEngineServer }>({
   },
 });
 
-async function openStage(page: Page, engine: MockEngineServer): Promise<void> {
+/**
+ * Pins full effects (pref `view.fx`), so the automatic low-FX switch (07 §7.5),
+ * which SwiftShader's slow 3D frames can trigger at any moment, never changes
+ * the picture or raises its toast mid-shot.
+ */
+async function pinFullEffects(page: Page): Promise<void> {
   await page.goto('/stage');
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open('luxgraph-prefs', 1);
+        open.onupgradeneeded = () => {
+          if (!open.result.objectStoreNames.contains('prefs')) open.result.createObjectStore('prefs');
+        };
+        open.onerror = () => {
+          reject(open.error ?? new Error('prefs database'));
+        };
+        open.onsuccess = () => {
+          const tx = open.result.transaction('prefs', 'readwrite');
+          tx.objectStore('prefs').put('normal', 'view.fx');
+          tx.oncomplete = () => {
+            open.result.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            reject(tx.error ?? new Error('prefs write'));
+          };
+        };
+      }),
+  );
+  await page.reload();
+}
+
+async function openStage(page: Page, engine: MockEngineServer): Promise<void> {
+  await pinFullEffects(page);
   await page.getByRole('textbox', { name: 'Engine address' }).fill(engine.url);
   await page.getByRole('button', { name: 'Connect' }).click();
   await page.getByLabel('Or an access token').fill('test-token');
@@ -37,7 +70,14 @@ async function openStage(page: Page, engine: MockEngineServer): Promise<void> {
 async function shot(page: Page, name: string): Promise<void> {
   // Move the pointer off the viewport so no hover readout is captured.
   await page.mouse.move(1, 1);
-  await expect(page).toHaveScreenshot(name, { mask: [page.locator('canvas[data-viewport]')] });
+  await expect(page).toHaveScreenshot(name, {
+    mask: [
+      page.locator('canvas[data-viewport]'),
+      // Run-dependent values: the engine round-trip time and the mock engine's port.
+      page.getByRole('status', { name: 'Engine status' }),
+      page.getByTitle('Engine endpoint'),
+    ],
+  });
 }
 
 test('stage workspace: props list, toolbar and viewport chrome', async ({ page, engine }) => {
@@ -52,6 +92,16 @@ test('stage prop inspector with the wiring overlay', async ({ page, engine }) =>
   await shot(page, 'stage-prop-inspector.png');
 });
 
+test('stage wiring overlay', async ({ page, engine }) => {
+  await openStage(page, engine);
+  await page.getByRole('tree', { name: 'Props by assembly' }).getByRole('treeitem', { name: /Truss/ }).click();
+  const wiring = page.getByRole('region', { name: 'Wiring' });
+  await wiring.scrollIntoViewIfNeeded();
+  await expect(wiring.getByRole('img', { name: /Wiring of Truss: 50 nodes/ })).toBeVisible();
+  await page.mouse.move(1, 1);
+  await expect(wiring).toHaveScreenshot('stage-wiring.png');
+});
+
 test('stage selection builder error', async ({ page, engine }) => {
   await openStage(page, engine);
   await page.getByRole('button', { name: 'Select by query…' }).click();
@@ -63,7 +113,10 @@ test('stage selection builder error', async ({ page, engine }) => {
 test('stage canvas 2D view', async ({ page, engine }) => {
   await openStage(page, engine);
   await page.getByRole('button', { name: 'Add', exact: true }).click();
-  await page.getByRole('list', { name: 'Canvases' }).getByRole('button', { name: /Canvas 1/ }).dblclick();
+  await page
+    .getByRole('list', { name: 'Canvases' })
+    .getByRole('button', { name: /Canvas 1/ })
+    .dblclick();
   await expect(page.getByRole('group', { name: 'Canvas Canvas 1' })).toBeVisible();
   await page.waitForTimeout(300);
   await shot(page, 'stage-canvas-view.png');
@@ -80,7 +133,8 @@ test('stage import review', async ({ page, engine }) => {
   });
   await dialog.getByRole('button', { name: 'Check import' }).click();
   await expect(dialog.getByLabel('Import review')).toBeVisible();
-  await shot(page, 'stage-import-review.png');
+  await page.mouse.move(1, 1);
+  await expect(dialog).toHaveScreenshot('stage-import-review.png');
 });
 
 test('stage workspace has no axe violations', async ({ page, engine }) => {

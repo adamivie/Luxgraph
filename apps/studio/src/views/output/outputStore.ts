@@ -2,12 +2,13 @@
  * Output mode UI state (local): selected controller / port / run, the active
  * test target, walk position, find-address query, which panels are open and
  * the colour order wizard state. A vanilla Zustand store created by
- * `OutputMode`. Test levels default to 100% (no caps).
+ * `OutputMode` (one per window, `outputStoreFor`). Test levels default to
+ * 100% (no caps).
  *
  * Owner: patch agent.
  */
 
-import { type StoreApi } from 'zustand/vanilla';
+import { createStore, type StoreApi } from 'zustand/vanilla';
 
 import { type ColorOrderWizardState, type RunRef } from '@/model';
 
@@ -45,6 +46,53 @@ export interface OutputUiActions {
 export type OutputUi = OutputUiState & OutputUiActions;
 export type OutputUiStore = StoreApi<OutputUi>;
 
-export function createOutputStore(_initial?: Partial<OutputUiState>): OutputUiStore {
-  throw new Error('owner: patch agent');
+export const OUTPUT_DEFAULTS: OutputUiState = {
+  controller: null,
+  port: null,
+  run: null,
+  testTarget: { k: 'all' },
+  testLevel: 1,
+  walk: null,
+  find: '',
+  wizard: null,
+  panel: 'strips',
+};
+
+/** Clamps a test level to 0…1 (1 = full output; there is no lower cap). */
+function level(v: number): number {
+  return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 1;
+}
+
+export function createOutputStore(initial?: Partial<OutputUiState>): OutputUiStore {
+  return createStore<OutputUi>()((set) => ({
+    ...OUTPUT_DEFAULTS,
+    ...initial,
+    selectController: (controller) => {
+      set((s) => (s.controller === controller ? s : { controller, port: null, run: null }));
+    },
+    selectPort: (controller, port) => {
+      set({ controller, port, run: null });
+    },
+    selectRun: (run) => {
+      set(run === null ? { run } : { run, controller: run.controller, port: run.port });
+    },
+    setTestTarget: (testTarget) => {
+      set({ testTarget });
+    },
+    setTestLevel: (v) => {
+      set({ testLevel: level(v) });
+    },
+    setWalk: (walk) => {
+      set({ walk });
+    },
+    setFind: (find) => {
+      set({ find });
+    },
+    setWizard: (wizard) => {
+      set({ wizard });
+    },
+    setPanel: (panel) => {
+      set({ panel });
+    },
+  }));
 }
