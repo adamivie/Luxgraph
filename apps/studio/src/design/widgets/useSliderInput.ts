@@ -65,6 +65,13 @@ interface Drag {
   anchorValue: number;
   anchorPos: number;
   fine: boolean;
+  /**
+   * Pixels per full range, fixed at pointerdown. A layout change during the
+   * drag (a banner appearing, a panel resizing the fader) must not rescale the
+   * distance the pointer has already travelled: the value would jump under a
+   * still pointer and a full-length drag would stop short of the end.
+   */
+  readonly pxPerRange: number;
 }
 
 export function useSliderInput(options: SliderInputOptions): SliderInput {
@@ -135,6 +142,7 @@ export function useSliderInput(options: SliderInputOptions): SliderInput {
         anchorValue: current.current,
         anchorPos: axisPos(e),
         fine: e.shiftKey,
+        pxPerRange: o.pxPerRange,
       };
       setDragging(true);
     },
@@ -147,7 +155,7 @@ export function useSliderInput(options: SliderInputOptions): SliderInput {
         d.anchorPos = axisPos(e);
         d.fine = e.shiftKey;
       }
-      emit(dragValue(d.anchorValue, axisPos(e) - d.anchorPos, o.range, o.pxPerRange, d.fine));
+      emit(dragValue(d.anchorValue, axisPos(e) - d.anchorPos, o.range, d.pxPerRange, d.fine));
     },
     onPointerUp: (e) => {
       if (drag.current?.pointerId !== e.pointerId) return;
