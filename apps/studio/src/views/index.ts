@@ -108,5 +108,29 @@ export { type MetersState, useMeters } from './perform/useMeters';
 export { ShowMode } from './show/ShowMode';
 export { type ShowLockApi, useShowLock } from './show/useShowLock';
 
+// Content: node editor (M1c part B, docs/dev/M1c-B2-node-editor.md). Not in WORKBENCH until it
+// renders for real (§3.2 rule): canvas agent registers `modes.content`, panels agent the
+// `{kinds: ['node'], component: NodeInspector}` inspector.
+export { GraphMode } from './graph/GraphMode';
+export { NodeInspector } from './graph/inspector/NodeInspector';
+export { type ParamPanelContribution, type ParamPanelProps, PARAM_PANELS } from './graph/inspector/paramPanels';
+export {
+  createGraphEditorStore,
+  type FocusedInstance,
+  type GraphEditor,
+  type GraphEditorStore,
+  type GraphSelection,
+  type Interaction,
+  type Viewport,
+} from './graph/graphEditorStore';
+export { graphStoreFor, useGraphEditor } from './graph/graphContext';
+export {
+  graphOfClipSlot,
+  graphOfInsert,
+  graphOfTrack,
+  type GraphOpenRequest,
+  useOpenGraph,
+} from './graph/panels/graphNavigation';
+
 /** The `/__perf/stage` renderer harness, code-split (loaded only by its route). */
 export const loadPerfStage = (): Promise<{ default: ComponentType }> => import('./stage/PerfStage');

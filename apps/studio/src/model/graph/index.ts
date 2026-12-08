@@ -28,5 +28,11 @@ export {
   type NodeTapPreview,
   type PortTypeInfo,
 } from '@/gen/proto';
-export { type NodeCategory, type NodeDescriptor, type ParamDescriptor, type ParamSpec, type PortDescriptor } from '@/gen/nodes';
+export {
+  type NodeCategory,
+  type NodeDescriptor,
+  type ParamDescriptor,
+  type ParamSpec,
+  type PortDescriptor,
+} from '@/gen/nodes';
 export { AUTO_CONVERTERS, type AutoConverterName, type ConversionPlan, PLAN } from '@/gen/compat';

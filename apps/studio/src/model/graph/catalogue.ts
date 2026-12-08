@@ -18,7 +18,11 @@ export interface NodeCatalogue {
   readonly get: (ty: string) => NodeDescriptor | undefined;
   readonly all: readonly NodeDescriptor[];
   /** Palette categories in display order, each with its descriptors sorted by label. */
-  readonly categories: readonly { readonly category: NodeCategory; readonly label: string; readonly nodes: readonly NodeDescriptor[] }[];
+  readonly categories: readonly {
+    readonly category: NodeCategory;
+    readonly label: string;
+    readonly nodes: readonly NodeDescriptor[];
+  }[];
 }
 
 /** Palette order and labels of the 02 §5.3 categories. */

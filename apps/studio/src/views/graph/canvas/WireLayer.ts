@@ -38,13 +38,24 @@ export interface WireScene {
   readonly viewport: Viewport;
   readonly wires: readonly WireDraw[];
   /** The wire being dragged, with the class of the port under the pointer. */
-  readonly dragging: { readonly curve: WireCurve; readonly look: PortLook | null; readonly drop: DropClass | null } | null;
+  readonly dragging: {
+    readonly curve: WireCurve;
+    readonly look: PortLook | null;
+    readonly drop: DropClass | null;
+  } | null;
   readonly lowFx: boolean;
   readonly reducedMotion: boolean;
 }
 
 export class WireLayer {
-  constructor(_canvas: HTMLCanvasElement, _theme: { readonly portColors: Readonly<Record<string, string>>; readonly unresolved: string; readonly error: string }) {
+  constructor(
+    _canvas: HTMLCanvasElement,
+    _theme: {
+      readonly portColors: Readonly<Record<string, string>>;
+      readonly unresolved: string;
+      readonly error: string;
+    },
+  ) {
     throw new Error('owner: canvas agent');
   }
 

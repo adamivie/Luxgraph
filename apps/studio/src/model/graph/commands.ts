@@ -30,24 +30,45 @@ export interface NodeMoveArg {
 export type GraphOp =
   | { readonly op: 'add_graph'; readonly graph: Json }
   | { readonly op: 'remove_graph'; readonly graph: EntityId }
-  | { readonly op: 'replace_graph'; readonly graph: Json; readonly order?: { readonly nodes: readonly EntityId[]; readonly edges: readonly EntityId[] } }
+  | {
+      readonly op: 'replace_graph';
+      readonly graph: Json;
+      readonly order?: { readonly nodes: readonly EntityId[]; readonly edges: readonly EntityId[] };
+    }
   | { readonly op: 'add_node'; readonly graph: EntityId; readonly node: Json; readonly index?: number }
   | { readonly op: 'remove_node'; readonly graph: EntityId; readonly node: EntityId }
   | { readonly op: 'remove_nodes'; readonly graph: EntityId; readonly nodes: readonly EntityId[] }
   | { readonly op: 'connect'; readonly graph: EntityId; readonly edge: Json; readonly index?: number }
   | { readonly op: 'disconnect'; readonly graph: EntityId; readonly edge: EntityId }
-  | { readonly op: 'set_param'; readonly graph: EntityId; readonly node: EntityId; readonly param: string; readonly value: Json | null }
+  | {
+      readonly op: 'set_param';
+      readonly graph: EntityId;
+      readonly node: EntityId;
+      readonly param: string;
+      readonly value: Json | null;
+    }
   | { readonly op: 'move_nodes'; readonly graph: EntityId; readonly moves: readonly NodeMoveArg[] }
   | { readonly op: 'set_bypass'; readonly graph: EntityId; readonly node: EntityId; readonly bypass: boolean }
   | { readonly op: 'set_subgraph'; readonly graph: EntityId; readonly node: EntityId; readonly subgraph: Json | null }
   | { readonly op: 'expose_param'; readonly graph: EntityId; readonly param: Json; readonly index?: number }
   | { readonly op: 'unexpose_param'; readonly graph: EntityId; readonly key: string }
-  | { readonly op: 'group_into_subgraph'; readonly graph: EntityId; readonly nodes: readonly EntityId[]; readonly host?: EntityId; readonly name: string }
+  | {
+      readonly op: 'group_into_subgraph';
+      readonly graph: EntityId;
+      readonly nodes: readonly EntityId[];
+      readonly host?: EntityId;
+      readonly name: string;
+    }
   | { readonly op: 'explode_subgraph'; readonly graph: EntityId; readonly node: EntityId }
   | { readonly op: 'save_preset'; readonly graph: EntityId; readonly preset: Json; readonly index?: number }
   | { readonly op: 'delete_preset'; readonly graph: EntityId; readonly preset: EntityId }
   | { readonly op: 'recall_preset'; readonly graph: EntityId; readonly preset: EntityId }
-  | { readonly op: 'apply_node_preset'; readonly graph: EntityId; readonly node: EntityId; readonly values: Readonly<Record<string, Json | null>> }
+  | {
+      readonly op: 'apply_node_preset';
+      readonly graph: EntityId;
+      readonly node: EntityId;
+      readonly values: Readonly<Record<string, Json | null>>;
+    }
   | { readonly op: 'set_shader_source'; readonly graph: EntityId; readonly node: EntityId; readonly source: string };
 
 /** Wraps a graph op in the generic command envelope item (`{kind: "graph", args}`). */
@@ -64,7 +85,14 @@ export function graphCommand(_op: GraphOp): Command {
 export type LocalEdit =
   | { readonly kind: 'add_node'; readonly node: Json }
   | { readonly kind: 'remove_nodes'; readonly nodes: readonly EntityId[] }
-  | { readonly kind: 'connect'; readonly edge: { readonly id: EntityId; readonly from: { readonly node: EntityId; readonly port: PortKeyDoc }; readonly to: { readonly node: EntityId; readonly port: PortKeyDoc } } }
+  | {
+      readonly kind: 'connect';
+      readonly edge: {
+        readonly id: EntityId;
+        readonly from: { readonly node: EntityId; readonly port: PortKeyDoc };
+        readonly to: { readonly node: EntityId; readonly port: PortKeyDoc };
+      };
+    }
   | { readonly kind: 'disconnect'; readonly edge: EntityId }
   | { readonly kind: 'set_param'; readonly node: EntityId; readonly param: string; readonly value: Json | null }
   | { readonly kind: 'move_nodes'; readonly moves: readonly NodeMoveArg[] }
@@ -83,7 +111,10 @@ export function editAt(_target: GraphTarget, _outer: GraphDoc, _edits: readonly 
 }
 
 /** Pure application of local edits to a graph JSON (used by {@link editAt} and by predictions). */
-export function applyLocalEdits(_graph: Readonly<Record<string, Json>>, _edits: readonly LocalEdit[]): Readonly<Record<string, Json>> {
+export function applyLocalEdits(
+  _graph: Readonly<Record<string, Json>>,
+  _edits: readonly LocalEdit[],
+): Readonly<Record<string, Json>> {
   throw new Error('owner: canvas agent');
 }
 

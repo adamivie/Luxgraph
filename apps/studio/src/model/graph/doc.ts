@@ -34,8 +34,7 @@ export interface PortRefDoc {
 
 /** `SubgraphRef` (02 §4.3). */
 export type SubgraphRefDoc =
-  | { readonly kind: 'inline'; readonly graph: GraphDoc }
-  | { readonly kind: 'linked'; readonly library: EntityId };
+  { readonly kind: 'inline'; readonly graph: GraphDoc } | { readonly kind: 'linked'; readonly library: EntityId };
 
 /** `NodeInstance`. `params` keeps the stored (non-default) values only. */
 export interface NodeDoc {

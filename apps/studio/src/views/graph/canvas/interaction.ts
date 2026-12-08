@@ -19,7 +19,17 @@ import { type DropClass, type EntityId, type LocalEdit } from '@/model';
 import { type GraphSelection, type Interaction, type PortEnd, type Viewport } from '../graphEditorStore';
 
 export type CanvasEvent =
-  | { readonly type: 'pointer-down'; readonly button: number; readonly sx: number; readonly sy: number; readonly target: HitTarget; readonly shift: boolean; readonly mod: boolean; readonly alt: boolean; readonly space: boolean }
+  | {
+      readonly type: 'pointer-down';
+      readonly button: number;
+      readonly sx: number;
+      readonly sy: number;
+      readonly target: HitTarget;
+      readonly shift: boolean;
+      readonly mod: boolean;
+      readonly alt: boolean;
+      readonly space: boolean;
+    }
   | { readonly type: 'pointer-move'; readonly sx: number; readonly sy: number; readonly over: HitTarget }
   | { readonly type: 'pointer-up'; readonly sx: number; readonly sy: number; readonly over: HitTarget }
   | { readonly type: 'cancel' }
@@ -47,10 +57,21 @@ export interface StepContext {
 }
 
 export type Effect =
-  | { readonly kind: 'select'; readonly nodes: readonly EntityId[]; readonly edges: readonly EntityId[]; readonly mode: 'replace' | 'add' | 'toggle' }
+  | {
+      readonly kind: 'select';
+      readonly nodes: readonly EntityId[];
+      readonly edges: readonly EntityId[];
+      readonly mode: 'replace' | 'add' | 'toggle';
+    }
   | { readonly kind: 'viewport'; readonly viewport: Viewport }
   | { readonly kind: 'edit'; readonly label: string; readonly edits: readonly LocalEdit[] }
-  | { readonly kind: 'explicit-converter'; readonly from: PortEnd; readonly to: PortEnd; readonly nodeType: string; readonly label: string }
+  | {
+      readonly kind: 'explicit-converter';
+      readonly from: PortEnd;
+      readonly to: PortEnd;
+      readonly nodeType: string;
+      readonly label: string;
+    }
   | { readonly kind: 'palette'; readonly at: readonly [number, number]; readonly fromPort: PortEnd | null }
   | { readonly kind: 'enter-subgraph'; readonly host: EntityId }
   | { readonly kind: 'edge-inspector'; readonly edge: EntityId }
@@ -68,7 +89,11 @@ export function step(
 export function snapPosition(
   _x: number,
   _y: number,
-  _ctx: { readonly snap: boolean; readonly gridPx: number; readonly neighbours: readonly { readonly x: number; readonly y: number }[] },
+  _ctx: {
+    readonly snap: boolean;
+    readonly gridPx: number;
+    readonly neighbours: readonly { readonly x: number; readonly y: number }[];
+  },
 ): readonly [number, number] {
   throw new Error('owner: canvas agent');
 }

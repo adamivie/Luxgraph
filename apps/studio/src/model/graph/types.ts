@@ -108,7 +108,10 @@ export type DropClass =
   | { readonly kind: 'none'; readonly code: 'E0201' | 'E0202' | 'E0301'; readonly message: string };
 
 /** The generated plan of `from → to` (`E0201` when the matrix has no entry). */
-export function planOf(_from: PortType, _to: PortType): ConversionPlan | { readonly ok: false; readonly code: 'E0201'; readonly message: string } {
+export function planOf(
+  _from: PortType,
+  _to: PortType,
+): ConversionPlan | { readonly ok: false; readonly code: 'E0201'; readonly message: string } {
   throw new Error('owner: canvas agent');
 }
 
@@ -142,6 +145,9 @@ export interface ResolvedPort {
 }
 
 /** Indexes a `GraphTypesResult` (`ports[]`, `resolved` as `PortType` JSON). */
-export function indexResolvedTypes(_result: { readonly epoch: number; readonly ports: readonly Json[] | readonly unknown[] }): ResolvedTypes {
+export function indexResolvedTypes(_result: {
+  readonly epoch: number;
+  readonly ports: readonly Json[] | readonly unknown[];
+}): ResolvedTypes {
   throw new Error('owner: canvas agent');
 }

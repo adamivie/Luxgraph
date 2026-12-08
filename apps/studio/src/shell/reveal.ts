@@ -74,6 +74,7 @@ export function useReveal(): (t: RevealTarget) => void {
           ui.getState().select(t);
           break;
         case 'graph':
+        case 'node':
           navigate(MODES.content.path);
           ui.getState().select(t);
           break;

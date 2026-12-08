@@ -54,7 +54,14 @@ export interface PortEnd {
 export type Interaction =
   | { readonly kind: 'idle' }
   | { readonly kind: 'pan'; readonly startX: number; readonly startY: number; readonly origin: Viewport }
-  | { readonly kind: 'marquee'; readonly x0: number; readonly y0: number; readonly x1: number; readonly y1: number; readonly mode: 'replace' | 'add' | 'toggle' }
+  | {
+      readonly kind: 'marquee';
+      readonly x0: number;
+      readonly y0: number;
+      readonly x1: number;
+      readonly y1: number;
+      readonly mode: 'replace' | 'add' | 'toggle';
+    }
   | {
       readonly kind: 'drag-nodes';
       readonly nodes: readonly EntityId[];
@@ -124,7 +131,10 @@ export interface GraphEditorState {
 }
 
 export interface GraphEditorActions {
-  readonly open: (target: GraphTarget, opts?: { readonly readOnlyReason?: string | null; readonly instance?: FocusedInstance }) => void;
+  readonly open: (
+    target: GraphTarget,
+    opts?: { readonly readOnlyReason?: string | null; readonly instance?: FocusedInstance },
+  ) => void;
   /** Enter an inline subgraph host (breadcrumb push). */
   readonly enter: (host: EntityId) => void;
   /** Breadcrumb pop to `depth` (0 = root graph). */
