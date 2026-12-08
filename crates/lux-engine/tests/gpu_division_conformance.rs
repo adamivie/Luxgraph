@@ -100,9 +100,14 @@ fn catalogue_parity_holds_when_the_gpu_divides_within_wgsl_accuracy() {
         // the multiples are representable): the snap must not depend on how the GPU rounds
         // `v / step`. (A non-dyadic step such as 0.1 has no exactly representable multiples;
         // a value within half an ULP of one is ambiguous in f32 on any backend.)
-        for (k, (mode, step)) in [("floor", 0.25), ("ceil", 0.25), ("round", 0.5), ("ceil", 0.0625)]
-            .into_iter()
-            .enumerate()
+        for (k, (mode, step)) in [
+            ("floor", 0.25),
+            ("ceil", 0.25),
+            ("round", 0.5),
+            ("ceil", 0.0625),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let name = format!("solid -> quantize {mode} {step}, quotient {ulps:+} ULP");
             let project = chain_project(

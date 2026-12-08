@@ -132,7 +132,8 @@ fn quantize_snaps_exactly_per_pixel_and_at_control_rate() {
     // Step 0 passes through.
     let mut g = G::default();
     solid(&mut g, 1, [0.3, 0.375, 1.0]);
-    g.node(2, "ctl.quantize", json!({"step": 0.0})).input(1, "out", 2, "in");
+    g.node(2, "ctl.quantize", json!({"step": 0.0}))
+        .input(1, "out", 2, "in");
     g.output(2, "out");
     let p = px0(&g);
     assert!(close(p[0], 0.3) && close(p[1], 0.375), "{p:?}");
@@ -140,8 +141,10 @@ fn quantize_snaps_exactly_per_pixel_and_at_control_rate() {
     // 1.25 + (-0.5) = 0.75 drives the intensity.
     let mut g = G::default();
     g.node(1, "ctl.math", json!({"op": "sub", "a": 0.125, "b": 0.5}));
-    g.node(2, "ctl.quantize", json!({"step": 0.25})).input(1, "out", 2, "in");
-    g.node(3, "ctl.math", json!({"op": "add", "b": 1.25})).input(2, "out", 3, "a");
+    g.node(2, "ctl.quantize", json!({"step": 0.25}))
+        .input(1, "out", 2, "in");
+    g.node(3, "ctl.math", json!({"op": "add", "b": 1.25}))
+        .input(2, "out", 3, "a");
     g.node(4, "gen.solid", json!({"color": [1.0, 1.0, 1.0]}))
         .param(3, "out", 4, "intensity");
     g.output(4, "out");

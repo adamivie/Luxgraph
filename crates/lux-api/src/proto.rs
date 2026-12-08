@@ -936,7 +936,8 @@ pub struct MeterLevels {
 /// One strip's meter in `meters`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
 pub struct StripMeterMsg {
-    /// Strip document path: `/tracks/{id}`, `/buses/{id}` or `/master`.
+    /// Strip document path: `/tracks/{id}` or `/buses/{id}` (the master is reported as
+    /// `master_pre` / `master_post` of [`MetersMsg`], not as a strip).
     pub path: String,
     /// Post-gain levels (silent or skipped strips meter zero).
     pub levels: MeterLevels,

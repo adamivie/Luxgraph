@@ -29,7 +29,7 @@ use common::ws::{Client, NodeFrame, Served, backend_options};
 use common::{Capture, Ports, TempDir, copy_dir, retarget};
 use gpu_parity::{assert_parity, prepared, render};
 use lux_core::id::NodeId;
-use lux_core::rt::{ControlEvent, SourceTag};
+use lux_core::rt::{ControlEvent, RtGuardAlloc, SourceTag};
 use lux_engine::gpu_show::GpuInstance;
 use lux_engine::{GpuMode, Offline};
 use lux_graph::GraphOwner;
@@ -37,7 +37,13 @@ use lux_graph::caps::BackendKind;
 use lux_model::ParamPath;
 use lux_model::doc::graph::derived_node_id;
 use lux_render::gpu::testenv::gpu_or_skip;
+
 use serde_json::{Value, json};
+
+/// Counts allocations inside real-time sections, so the engine's `rt_violations` (asserted 0
+/// after the API run) are measured here and not vacuously zero.
+#[global_allocator]
+static GLOBAL: RtGuardAlloc = RtGuardAlloc::system();
 
 /// Ids of `examples/neon-garden`.
 mod ids {

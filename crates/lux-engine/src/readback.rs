@@ -165,6 +165,9 @@ impl Readback {
                         .strip_paths
                         .iter()
                         .zip(self.meters.strips.iter())
+                        // Unnamed strips (the master, metered as `master_pre` /
+                        // `master_post`) are not listed.
+                        .filter(|(path, _)| !path.is_empty())
                         .map(|(path, m)| StripMeterMsg {
                             path: path.clone(),
                             levels: levels(m),
@@ -207,7 +210,8 @@ pub fn readback_buffer_for(
     triple_buffer::triple_buffer(&Readback::for_show(slots, strip_paths))
 }
 
-/// Document path of each strip of `program`, in meter order.
+/// Document path of each strip of `program`, in meter order (empty for the master strip,
+/// which [`MetersMsg`] reports as `master_pre` / `master_post` instead of a strip).
 #[must_use]
 pub fn strip_paths(program: &MixerProgram) -> Arc<[String]> {
     program
@@ -215,7 +219,9 @@ pub fn strip_paths(program: &MixerProgram) -> Arc<[String]> {
         .iter()
         .map(|s| match (s.kind, s.track, s.bus) {
             (StripKind::Bus, _, Some(b)) => format!("/buses/{b}"),
-            (StripKind::Master, _, _) => "/master".to_owned(),
+            // The master strip's own meter slot is never filled: the master is metered as
+            // `master_pre` / `master_post`, so it gets no path and is not listed.
+            (StripKind::Master, _, _) => String::new(),
             (_, Some(t), _) => format!("/tracks/{t}"),
             _ => String::new(),
         })
@@ -319,14 +325,14 @@ mod tests {
 
     #[test]
     fn meters_are_copied_and_named() {
-        let mut rb = Readback::for_show(2, Arc::from(vec!["/tracks/a".to_owned()]));
+        let mut rb = Readback::for_show(2, Arc::from(vec!["/tracks/a".to_owned(), String::new()]));
         let m = |v: f32| StripMeter {
             mean: v,
             peak: 2.0 * v,
             color_avg: [v; 3],
         };
         let block = MeterBlock {
-            strips: vec![m(0.25)].into_boxed_slice(),
+            strips: vec![m(0.25), m(0.0)].into_boxed_slice(),
             master_pre: m(0.5),
             master_post: m(0.75),
         };
@@ -335,6 +341,11 @@ mod tests {
         let got = snap.meters.expect("meters");
         assert_eq!(got.strips[0].path, "/tracks/a");
         assert_eq!(got.strips[0].levels.peak, 0.5);
+        assert_eq!(
+            got.strips.len(),
+            1,
+            "the unnamed master strip is not listed"
+        );
         assert_eq!(got.master_post.mean, 0.75);
         // Another epoch's strip count is ignored, never partially copied.
         rb.fill_meters(Some(&MeterBlock::default()));
