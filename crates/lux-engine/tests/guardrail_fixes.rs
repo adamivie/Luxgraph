@@ -191,6 +191,7 @@ fn every_fix_clears(doc: &Document, code: &str, fixes: usize) {
                 group: None,
                 base_rev: None,
                 dry_run: false,
+                force: false,
             },
             &origin,
             &catalog,

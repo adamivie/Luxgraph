@@ -61,6 +61,9 @@ import {
 
 import { convertLive, type DocBinding, docBindingOf, demoDocument, emptyDocument, liveSlotsOf } from './demoProject';
 import { encodeMessage, encodeValuesPayload, KIND, type ValuesEntry } from './lxb1Encoder';
+import { expandPatchCommand, MockPatchService, PatchError } from './mockPatch';
+import { clipsStateOf, expandMixerCommand, metersOf } from './mockMixer';
+import { expandStageCommand, stageGeometry, touchesLayout } from './mockStage';
 
 type Json = unknown;
 
@@ -77,6 +80,8 @@ interface Session {
   readonly kind: ClientKind;
   user: string | null;
   readonly dedupe: Map<number, ApplyResult>;
+  /** Granted permissions (01 §15.2); fixed at hello. */
+  readonly permissions: readonly string[];
   readonly subs: Map<number, Sub>;
   readonly streams: Map<number, { kind: string; params: unknown; forceKeyframes: number }>;
   conn: Conn | null;
@@ -183,6 +188,8 @@ export interface MockEngineOptions {
   readonly serverMinor?: number;
   readonly supportedMajors?: readonly number[];
   readonly permissions?: readonly string[];
+  /** Negotiable features the engine advertises (default: all the mock serves). */
+  readonly features?: readonly string[];
 }
 
 export type MethodHandler = (params: unknown, conn: Conn) => Json;
@@ -261,8 +268,9 @@ interface UndoEntry {
   readonly label: string;
   readonly origin: Origin;
   readonly at: number;
-  readonly forward: readonly PatchOp[];
-  readonly inverse: readonly PatchOp[];
+  /** Mutable so a gesture's grouped commands coalesce into one entry. */
+  readonly forward: PatchOp[];
+  readonly inverse: PatchOp[];
 }
 
 interface OpenGesture {
@@ -281,7 +289,13 @@ const DEFAULT_PERMISSIONS = [
   'live.output',
   'project.open',
   'project.save',
+  // Perform / Show (design agent): clip launch and the show lock (admin).
+  'live.launch',
+  'sys.config',
 ];
+
+/** Features the mock serves (01 §10.2); `meters.v1` / `clips.v1` back the Perform views (design agent). */
+const DEFAULT_FEATURES = ['patches.v1', 'binary.v1', 'meters.v1', 'clips.v1'];
 
 export class MockEngine {
   doc: Record<string, Json>;
@@ -304,15 +318,25 @@ export class MockEngine {
   /** The open project's location (null: untitled). */
   projectPath: string | null;
   readOnly = false;
+  /** Per-client permissions (tests: an operator and an admin on one engine); null = the defaults. */
+  permissionsFor: ((clientId: number) => readonly string[] | undefined) | null = null;
+  /** Clip transport (B10 emulation): playing slot per track. */
+  readonly clipsPlaying = new Map<string, number>();
   status: EngineStatus;
   transport: TransportSnap = { playing: false, bpm: 120, beat: 0, at_ns: 0 };
   /** The last `devices` payload (published by the engine's device monitor; tests set it). */
   devices: Json = null;
+  /** Patch mode: R18 queries, guardrails, test-pattern / identify overlays (patch agent). */
+  readonly patch = new MockPatchService();
   /** `project.list_recent`, newest first (`recent.rs`: opened, created or saved under a new name). */
   readonly recent: { path: string; name: string; opened_ms: number }[] = [];
   private readonly undoStack: UndoEntry[] = [];
   private readonly redoStack: UndoEntry[] = [];
   private nextEntry = 1;
+  /** Open gesture key → the undo entry its grouped commands coalesce into (stage agent). */
+  private readonly gestureEntries = new Map<string, number>();
+  private stageTopo = 1n;
+  private stageGeom = 1n;
   private readonly held: (() => void)[] = [];
   private nextClientId = FIRST_CLIENT_ID;
   private nextSession = 1;
@@ -621,14 +645,18 @@ export class MockEngine {
       case 'doc.get':
         return { rev: this.rev, value: this.getAt(typeof p['path'] === 'string' ? p['path'] : '') };
       case 'cmd.apply':
+        this.checkShowLock(c);
         return this.apply(p, c);
       case 'undo':
+        this.checkShowLock(c);
         return this.undo(this.originOf(c));
       case 'redo':
+        this.checkShowLock(c);
         return this.redo(this.originOf(c));
       case 'history.list':
         return this.historyList(typeof p['limit'] === 'number' ? p['limit'] : 100);
       case 'history.jump':
+        this.checkShowLock(c);
         return this.historyJump(Number(p['entry']), this.originOf(c));
       case 'sub.add':
         return this.subAdd(p, c);
@@ -654,6 +682,8 @@ export class MockEngine {
         if (p['force_keyframe'] === true) st.forceKeyframes++;
         return {};
       }
+      case 'stage.pixel_geometry':
+        return this.pixelGeometry();
       case 'gesture.begin':
         return this.gestureBegin(p, c);
       case 'gesture.end':
@@ -699,14 +729,86 @@ export class MockEngine {
         return {};
       case 'output.blackout':
         if (typeof p['on'] !== 'boolean') throw RpcFailure.invalidParams('missing field `on`');
+        if (p['on']) this.patch.clear();
         this.setStatus({ blackout: p['on'] });
+        this.syncOverlays();
         return {};
+      case 'sys.config.set':
+        return this.sysConfigSet(p, c);
+      case 'clip.launch':
+      case 'clip.stop':
+        return this.clipCall(method, p, c);
       case 'panic':
+        this.patch.clear();
         this.setStatus({ blackout: true, armed: false });
+        this.syncOverlays();
         return {};
+      case 'patch.lookup':
+      case 'patch.find':
+      case 'patch.summary':
+      case 'patch.guardrails':
+      case 'patch.fix':
+      case 'output.test_pattern':
+      case 'output.identify':
+      case 'output.wire_byte':
+      case 'output.color_order.apply':
+        return this.patchRequest(method, p, c);
       default:
         throw new RpcFailure(-32601, `method not found: ${method}`, { code: 'MethodNotFound', method });
     }
+  }
+
+  /** `patch.*` and the patch-mode overlays (patch agent). */
+  private patchRequest(method: string, p: Record<string, unknown>, c: Conn): Json {
+    try {
+      switch (method) {
+        case 'patch.lookup':
+          return this.patch.lookup(this.doc, this.epoch, p);
+        case 'patch.find':
+          return this.patch.find(this.doc, this.epoch, p);
+        case 'patch.summary':
+          return this.patch.summary(this.doc, this.epoch, p);
+        case 'patch.guardrails':
+          return this.patch.guardrails(this.doc, this.epoch);
+        case 'patch.fix': {
+          const { label, commands } = this.patch.fix(this.doc, p);
+          return this.applyStage({ seq: p['seq'] ?? 0, label, commands }, c, commands);
+        }
+        case 'output.color_order.apply': {
+          const { label, path, value } = this.patch.colorOrder(this.doc, p);
+          const commands = [{ kind: 'set', args: { path, value } }];
+          return this.applyStage({ seq: p['seq'] ?? 0, label, commands }, c, commands);
+        }
+        case 'output.test_pattern':
+          this.patch.testPattern(this.doc, p);
+          break;
+        case 'output.identify':
+          this.patch.identify(this.doc, p);
+          break;
+        case 'output.wire_byte':
+          this.patch.wireByte(this.doc, p);
+          break;
+      }
+    } catch (err) {
+      if (err instanceof PatchError)
+        throw err.kind === 'NotFound'
+          ? RpcFailure.notFound(err.what, err.message)
+          : RpcFailure.invalidParams(err.message);
+      throw err;
+    }
+    this.syncOverlays();
+    return null;
+  }
+
+  /** `engine.status.overlays` follows the active overlays (absent when none, like the engine). */
+  private syncOverlays(): void {
+    const overlays = this.patch.overlays();
+    const next: EngineStatus = { ...this.status, doc_rev: this.rev, epoch: this.epoch };
+    if (overlays.length === 0) delete next.overlays;
+    else next.overlays = overlays;
+    if (JSON.stringify(next) === JSON.stringify(this.status)) return;
+    this.status = next;
+    this.publish('engine.status', next);
   }
 
   private sessionOf(c: Conn): Session {
@@ -763,6 +865,7 @@ export class MockEngine {
         kind,
         user: null,
         dedupe: new Map(),
+        permissions: [...(this.permissionsFor?.(this.nextClientId - 1) ?? this.o.permissions ?? DEFAULT_PERMISSIONS)],
         subs: new Map(),
         streams: new Map(),
         conn: null,
@@ -787,8 +890,10 @@ export class MockEngine {
       server: { name: 'lux-engine', version: '0.1.0-mock', build: null, os: 'linux-x86_64' },
       protocol,
       role: 'owner',
-      permissions: [...(this.o.permissions ?? DEFAULT_PERMISSIONS)],
-      features: ['patches.v1', 'binary.v1'],
+      permissions: [...session.permissions],
+      features: (this.o.features ?? DEFAULT_FEATURES).filter(
+        (f) => !Array.isArray(p['features']) || (p['features'] as unknown[]).includes(f),
+      ),
       doc_rev: this.rev,
       show_epoch: this.epoch,
       ...(resume === undefined ? {} : { resume }),
@@ -801,11 +906,80 @@ export class MockEngine {
     };
   }
 
+  /** `ShowLocked` (-32012) for doc edits while the show lock is on and the session lacks `show_lock`. */
+  private checkShowLock(c: Conn): void {
+    const lock = this.status.show_lock;
+    if (lock === undefined || lock === null) return;
+    if (this.sessionOf(c).permissions.includes('show_lock')) return;
+    throw new RpcFailure(-32012, 'show lock is on', { code: 'ShowLocked' });
+  }
+
+  /** `sys.config.set {show_lock}` (admin: `sys.config`). */
+  private sysConfigSet(p: Record<string, unknown>, c: Conn): Json {
+    const s = this.sessionOf(c);
+    if (!s.permissions.includes('sys.config')) throw RpcFailure.forbidden('sys.config');
+    const on = p['show_lock'];
+    if (on === true) {
+      if (this.status.show_lock === undefined || this.status.show_lock === null)
+        this.setStatus({
+          show_lock: { by: s.clientId, name: s.user ?? `client ${String(s.clientId)}`, since_ms: this.wall() },
+        });
+    } else if (on === false) {
+      const { show_lock: _released, ...rest } = this.status;
+      this.status = { ...rest, doc_rev: this.rev, epoch: this.epoch };
+      this.publish('engine.status', this.status);
+    }
+    return {};
+  }
+
+  /** `clip.launch` / `clip.stop` (B10 emulation, `live.launch`): immediate launch, no quantize. */
+  private clipCall(method: string, p: Record<string, unknown>, c: Conn): Json {
+    if (!this.sessionOf(c).permissions.includes('live.launch')) throw RpcFailure.forbidden('live.launch');
+    const mixer = isRec(this.doc['mixer']) ? this.doc['mixer'] : {};
+    const tracks = isRec(mixer['tracks']) ? mixer['tracks'] : {};
+    const track = p['track'];
+    if (track !== undefined && (typeof track !== 'string' || !isRec(tracks[track])))
+      throw RpcFailure.notFound('track', JSON.stringify(track));
+    if (method === 'clip.launch') {
+      const slot = p['slot'];
+      if (typeof track !== 'string' || typeof slot !== 'number' || !Number.isInteger(slot) || slot < 0)
+        throw RpcFailure.invalidParams('clip.launch needs track and slot');
+      const t = tracks[track];
+      const slots: unknown[] = isRec(t) && Array.isArray(t['clip_slots']) ? (t['clip_slots'] as unknown[]) : [];
+      const target = slots[slot];
+      if (!isRec(target) || !isRec(target['clip'])) throw RpcFailure.notFound('clip slot', `${track}/${String(slot)}`);
+      this.clipsPlaying.set(track, slot);
+    } else if (typeof track === 'string') this.clipsPlaying.delete(track);
+    else this.clipsPlaying.clear();
+    this.notifyTopic('clips.state', clipsStateOf(this.epoch, this.clipsPlaying));
+    return {};
+  }
+
+  /** Publishes on a topic outside the generated `Topic` union (M1d / B10 emulation). */
+  private notifyTopic(topic: string, params: Json): void {
+    for (const s of this.sessions.values()) {
+      if (s.conn === null || ![...s.subs.values()].some((x) => x.topic === topic)) continue;
+      this.send(s.conn, { jsonrpc: '2.0', method: topic, params });
+    }
+  }
+
+  /** Re-publishes the derived meters after a document change (design agent). */
+  private publishMeters(): void {
+    this.notifyTopic('meters', metersOf(this.doc, this.epoch));
+  }
+
   private subAdd(p: Record<string, unknown>, c: Conn): SubRef {
     const s = this.sessionOf(c);
     const topic = String(p['topic']) as Topic;
     const id = this.nextSub++;
     s.subs.set(id, { topic });
+    // M1d / B10 emulation topics (design agent): their current value, then on change.
+    const extra: string = topic;
+    if (extra === 'meters' || extra === 'clips.state') {
+      const msg = extra === 'meters' ? metersOf(this.doc, this.epoch) : clipsStateOf(this.epoch, this.clipsPlaying);
+      this.send(c, { jsonrpc: '2.0', method: extra, params: msg });
+      return { sub: id };
+    }
     // `hub.rs` `send_current`: state-like topics deliver their cached value at once.
     const current = this.currentOf(topic);
     if (current !== undefined) this.send(c, { jsonrpc: '2.0', method: topic, params: current });
@@ -875,6 +1049,8 @@ export class MockEngine {
     if (cached !== undefined) return cached;
     if (this.readOnly) throw RpcFailure.forbidden('doc.edit (the project is read-only)');
     const commands = Array.isArray(p['commands']) ? p['commands'] : [];
+    if (commands.some((cmd) => isRec(cmd) && (cmd['kind'] === 'stage' || cmd['kind'] === 'mixer')))
+      return this.applyStage(p, c, commands);
     const sets = commands.map((cmd, index) => {
       if (!isRec(cmd) || cmd['kind'] !== 'set' || !isRec(cmd['args']) || typeof cmd['args']['path'] !== 'string')
         throw RpcFailure.invalidParams('unsupported command');
@@ -890,10 +1066,77 @@ export class MockEngine {
     });
     const label = typeof p['label'] === 'string' ? p['label'] : setBatchLabel(sets.map((x) => x.path));
     const origin = this.originOf(c);
-    const { patch, entry } = this.execute(sets, origin, label, p['undo'] !== 'skip', seq, s);
+    const { patch, entry } = this.execute(sets, origin, label, p['undo'] !== 'skip', seq, s, this.groupKey(p, s));
     const result: ApplyResult = { rev: patch.rev, created: [], undo_entry: entry, diagnostics: [] };
     if (seq !== 0) s.dedupe.set(seq, result);
     return result;
+  }
+
+  /** The open gesture an envelope's `group` names, if any. */
+  private groupKey(p: Record<string, unknown>, s: Session): string | null {
+    const g = p['group'];
+    if (!isRec(g) || typeof g['gesture'] !== 'number') return null;
+    return `${String(s.clientId)}:${String(g['gesture'])}`;
+  }
+
+  /** `cmd.apply` with stage commands: expanded in order against the evolving document (stage agent). */
+  private applyStage(p: Record<string, unknown>, c: Conn, commands: readonly unknown[]): ApplyResult {
+    const s = this.sessionOf(c);
+    const seq = Number(p['seq']);
+    const before = clone(this.doc);
+    const sets: { path: string; value: Json }[] = [];
+    try {
+      commands.forEach((cmd, index) => {
+        let expanded: { path: string; value: Json }[];
+        if (isRec(cmd) && cmd['kind'] === 'set' && isRec(cmd['args']) && typeof cmd['args']['path'] === 'string')
+          expanded = [{ path: cmd['args']['path'], value: cmd['args']['value'] }];
+        else {
+          try {
+            const args = isRec(cmd) ? cmd['args'] : null;
+            expanded =
+              expandMixerCommand(this.doc, cmd) ??
+              expandPatchCommand(this.doc, args) ??
+              expandStageCommand(this.doc, args);
+          } catch (err) {
+            throw new RpcFailure(-32010, 'validation failed', {
+              code: 'ValidationFailed',
+              index,
+              reason: { Other: { message: err instanceof Error ? err.message : String(err) } },
+            });
+          }
+        }
+        // Later commands see earlier ones (the engine applies a batch sequentially).
+        for (const x of expanded)
+          this.applyOp(
+            x.value === undefined ? { op: 'remove', path: x.path } : { op: 'add', path: x.path, value: x.value },
+          );
+        sets.push(...expanded);
+      });
+    } finally {
+      this.doc = before;
+    }
+    if (p['dry_run'] === true) return { rev: this.rev, created: [], undo_entry: null, diagnostics: [] };
+    const label = typeof p['label'] === 'string' ? p['label'] : 'Edit stage';
+    const { patch, entry } = this.execute(
+      sets,
+      this.originOf(c),
+      label,
+      p['undo'] !== 'skip',
+      seq,
+      s,
+      this.groupKey(p, s),
+    );
+    const result: ApplyResult = { rev: patch.rev, created: [], undo_entry: entry, diagnostics: [] };
+    if (seq !== 0) s.dedupe.set(seq, result);
+    return result;
+  }
+
+  /** `stage.pixel_geometry`: LXPG of the current props (base64 over WS). */
+  private pixelGeometry(): Json {
+    const buf = new Uint8Array(stageGeometry(this.doc, this.stageTopo, this.stageGeom));
+    let bin = '';
+    for (const b of buf) bin += String.fromCharCode(b);
+    return { encoding: 'base64', data: btoa(bin) };
   }
 
   /** Applies `set`s as one batch: one patch, optionally one undo entry. */
@@ -904,6 +1147,7 @@ export class MockEngine {
     record: boolean,
     seq: number | null,
     originSession: Session | null,
+    group: string | null = null,
   ): { patch: MockPatch; entry: number | null } {
     const forward: PatchOp[] = [];
     const inverse: PatchOp[] = [];
@@ -911,6 +1155,15 @@ export class MockEngine {
     try {
       for (const { path, value } of sets) {
         const prev = this.getAt(path);
+        if (value === undefined) {
+          // A stage removal (stage agent).
+          if (prev === undefined) continue;
+          const op: PatchOp = { op: 'remove', path };
+          inverse.unshift({ op: 'add', path, value: clone(prev) });
+          this.applyOp(op);
+          forward.push(op);
+          continue;
+        }
         const op: PatchOp = prev === undefined ? { op: 'add', path, value } : { op: 'replace', path, value };
         inverse.unshift(prev === undefined ? { op: 'remove', path } : { op: 'replace', path, value: clone(prev) });
         this.applyOp(op);
@@ -922,14 +1175,28 @@ export class MockEngine {
     }
     const patchOrigin: PatchOrigin = { client: origin.client, kind: origin.kind, label, seq };
     const patch = this.commitPatch(forward, patchOrigin, originSession);
+    if (forward.some((op) => touchesLayout(op.path))) {
+      this.stageTopo += 1n;
+      this.stageGeom += 1n;
+      this.publish('stage.layout', { topo_version: Number(this.stageTopo), geom_version: Number(this.stageGeom) });
+    }
     let entry: number | null = null;
-    if (record) {
+    const open = group === null ? undefined : this.gestureEntries.get(group);
+    const top = this.undoStack[this.undoStack.length - 1];
+    if (record && open !== undefined && top?.id === open) {
+      // One undo entry per gesture: grouped commands coalesce (01 §6.5).
+      entry = open;
+      top.forward.push(...forward);
+      top.inverse.unshift(...inverse);
+    } else if (record) {
       entry = this.nextEntry++;
+      if (group !== null) this.gestureEntries.set(group, entry);
       this.undoStack.push({ id: entry, label, origin, at: this.wall(), forward, inverse });
       this.redoStack.length = 0;
       this.publish('history.changed', this.historyChanged());
     }
     this.setStatus({ dirty: true });
+    if (forward.some((op) => op.path.startsWith('/mixer/'))) this.publishMeters();
     return { patch, entry };
   }
 
@@ -1054,6 +1321,7 @@ export class MockEngine {
   private gestureEnd(p: Record<string, unknown>, c: Conn): ApplyResult | Record<string, never> {
     const s = this.sessionOf(c);
     const key = `${String(s.clientId)}:${String(gestureIdOf(p))}`;
+    this.gestureEntries.delete(key);
     const g = this.gestures.get(key);
     if (g === undefined) throw RpcFailure.notFound('group', '');
     const sets = this.finishGesture(key, g, p['commit'] === true && isRec(p['final']) ? p['final'] : null);

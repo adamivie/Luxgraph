@@ -9,6 +9,9 @@
 //! | `output.test_pattern` | a Render overlay ([`Engine::start_overlay`]) on the controller / port / everything |
 //! | `output.identify {controller, port?}` | the emergency identify on Output (`OutputCmd::Identify`, works while Render is stalled) |
 //! | `output.identify {target: {prop}}` | a Render overlay on the prop's patched pixels |
+//! | `output.test_pattern {target: {prop}}` | a Render overlay on the prop's patched pixels, numbered along the prop's wire nodes (M1c B6) |
+//! | `output.wire_byte` | a Render overlay lighting one colour component of the port's first pixel: the component the plan's wire order puts on byte `byte`, so exactly that wire byte is lit (M1c B7a) |
+//! | `output.color_order.apply` | [`color_order_commands`]: the wizard answers → `Set …/color_order`, applied as one batch (M1c B7b) |
 //!
 //! Overlays end on request, after `duration_s` (identify; default 10 s), on panic and on
 //! blackout (Render clears its overlay itself on both; [`PatchService::clear`] /
@@ -25,17 +28,20 @@ use lux_api::patch::{
     ActiveOverlay, AddrPartInfo, ControllerSummaryInfo, GuardrailInfo, IdentifyParams,
     PatchFindParams, PatchFindResult, PatchFixInfo, PatchFixParams, PatchGuardrailsResult,
     PatchLookupResult, PatchRequest, PatchSummaryParams, PatchSummaryResult, PixelAddrInfo,
-    PortSummaryInfo, TestPattern as WirePattern, TestPatternParams, UniverseUseInfo,
-    component_letter,
+    PortSummaryInfo, RunKind, RunStartInfo, RunStatus as RunStatusInfo, RunSummaryInfo,
+    SeenColor as WireSeen, TestPattern as WirePattern, TestPatternParams, UniverseSpanInfo,
+    UniverseUseInfo, WireByteParams, component_letter,
 };
 use lux_commands::{Command, DocPath, SetProperty, StageCommand, stage_ops::RunRef};
 use lux_core::id::{ControllerId, PropId};
 use lux_core::time::Epoch;
 use lux_model::Document;
-use lux_model::doc::stage::EmitterId;
+use lux_model::doc::patch::StartAddress;
+use lux_model::doc::stage::{EmitterId, PortRun};
 use lux_output::OutputCmd;
 use lux_output::address::{AddrPart, AddressMap};
 use lux_output::guardrails::{FixEdit, Guardrail, RunAt};
+use lux_output::plan::{DevicePlan, NodeAddress, RunStatus};
 use lux_output::render_overlay::{OverlayCoverage, OverlaySpan, OverlayTarget, coverage};
 use lux_output::test_pattern::TestPattern;
 use lux_stage::{PatchTable, PixelTable};
@@ -51,6 +57,17 @@ enum RenderTarget {
     Pattern(OverlayTarget),
     /// `output.identify {target: {prop}}`.
     Prop(PropId),
+    /// `output.test_pattern {target: {prop}}`.
+    PropPattern(PropId),
+    /// `output.wire_byte`: the port's first pixel.
+    WireByte {
+        /// Controller.
+        controller: ControllerId,
+        /// Port.
+        port: u16,
+        /// Wire byte.
+        byte: u8,
+    },
 }
 
 /// The active Render overlay as Control requested it.
@@ -323,7 +340,7 @@ impl PatchService {
             }
             PatchRequest::Summary(p) => {
                 let map = self.address_map(show);
-                serde_json::to_value(summary(&map, doc, epoch, p)?)
+                serde_json::to_value(summary(&map, show, doc, epoch, p)?)
             }
             PatchRequest::Guardrails => {
                 serde_json::to_value(guardrails(&show.output_plan.guardrails, epoch))
@@ -350,32 +367,56 @@ impl PatchService {
         if !p.on {
             if matches!(
                 self.render.as_ref().map(|r| &r.target),
-                Some(RenderTarget::Pattern(_))
+                Some(RenderTarget::Pattern(_) | RenderTarget::PropPattern(_))
             ) {
                 self.stop_render(engine)?;
             }
             return Ok(());
         }
-        let target = match (p.controller, p.port) {
-            (None, _) => OverlayTarget::All,
-            (Some(c), port) => {
+        let target = match (p.controller, p.port, &p.target) {
+            (None, _, Some(t)) => RenderTarget::PropPattern(t.prop),
+            (None, _, None) => RenderTarget::Pattern(OverlayTarget::All),
+            (Some(c), port, _) => {
                 check_controller(&show, c, port)?;
-                port.map_or(OverlayTarget::Controller(c), |port| {
+                RenderTarget::Pattern(port.map_or(OverlayTarget::Controller(c), |port| {
                     OverlayTarget::Port(c, port)
-                })
+                }))
             }
         };
         let wire = p
             .pattern
             .ok_or_else(|| LuxError::invalid_params("missing `pattern`"))?;
-        self.start_render(
-            engine,
-            &show,
-            RenderTarget::Pattern(target),
-            wire,
-            p.level.unwrap_or(1.0),
-            None,
-        )
+        self.start_render(engine, &show, target, wire, p.level.unwrap_or(1.0), None)
+    }
+
+    /// `output.wire_byte` (colour-order wizard): lights wire byte `p.byte` of the port's first
+    /// pixel at full level. The Render overlay sets the one colour component that the plan's
+    /// wire order sends on that byte, so the user sees what the hardware does with the byte
+    /// whatever the document's colour order claims. Ends with `on: false`, panic and blackout.
+    ///
+    /// # Errors
+    /// `NotFound` for an unknown controller / port, `InvalidParams` for a byte the port does
+    /// not have, `Busy` if Render is not draining.
+    pub fn wire_byte(&mut self, engine: &mut Engine, p: &WireByteParams) -> Result<(), LuxError> {
+        p.validate()?;
+        let show = engine.show().ok_or_else(no_show)?;
+        let target = RenderTarget::WireByte {
+            controller: p.controller,
+            port: p.port,
+            byte: p.byte,
+        };
+        if !p.on {
+            if matches!(
+                self.render.as_ref().map(|r| &r.target),
+                Some(RenderTarget::WireByte { .. })
+            ) {
+                self.stop_render(engine)?;
+            }
+            return Ok(());
+        }
+        check_controller(&show, p.controller, Some(p.port))?;
+        let wire = wire_byte_pattern(&show, p.controller, p.port, p.byte)?;
+        self.start_render(engine, &show, target, wire, 1.0, None)
     }
 
     /// `output.identify`.
@@ -472,6 +513,30 @@ impl PatchService {
                     return Err(LuxError::invalid_params("the prop has no patched pixels"));
                 }
                 Ok(c)
+            }
+            RenderTarget::PropPattern(prop) => {
+                let c = Self::render_coverage(show, &RenderTarget::Prop(*prop))?;
+                Ok(prop_wire_coverage(show.stage.table(), &c))
+            }
+            RenderTarget::WireByte {
+                controller, port, ..
+            } => {
+                let c = coverage(&show.stage.patch, OverlayTarget::Port(*controller, *port));
+                let first = c
+                    .spans
+                    .iter()
+                    .filter(|s| s.len > 0)
+                    .min_by_key(|s| s.node)
+                    .ok_or_else(|| LuxError::invalid_params("the port has no patched pixels"))?;
+                Ok(OverlayCoverage {
+                    spans: vec![OverlaySpan {
+                        first_pixel: first.first_pixel,
+                        len: 1,
+                        step: 1,
+                        node: 0,
+                        nodes: 1,
+                    }],
+                })
             }
         }
     }
@@ -598,6 +663,22 @@ impl PatchService {
                     prop: Some(*p),
                     pattern: Some(r.wire),
                 },
+                RenderTarget::PropPattern(p) => ActiveOverlay {
+                    kind: "test_pattern".to_owned(),
+                    controller: None,
+                    port: None,
+                    prop: Some(*p),
+                    pattern: Some(r.wire),
+                },
+                RenderTarget::WireByte {
+                    controller, port, ..
+                } => ActiveOverlay {
+                    kind: "wire_byte".to_owned(),
+                    controller: Some(*controller),
+                    port: Some(*port),
+                    prop: None,
+                    pattern: Some(r.wire),
+                },
                 RenderTarget::Pattern(t) => {
                     let (controller, port) = match *t {
                         OverlayTarget::All => (None, None),
@@ -622,6 +703,331 @@ impl PatchService {
     pub fn render_pattern(&self) -> Option<TestPattern> {
         self.render.as_ref().map(|r| r.pattern)
     }
+}
+
+/// `covered` (one prop's pixels) re-numbered along the prop's wire nodes: one span per run of
+/// pixels with consecutive table indices and consecutive wire nodes, `node` = the wire node and
+/// `nodes` = the prop's node count, so `single_node.k` lights the prop's node `k` and the
+/// other patterns run along the prop rather than along each port run.
+#[must_use]
+pub fn prop_wire_coverage(table: &PixelTable, covered: &OverlayCoverage) -> OverlayCoverage {
+    let mut pixels: Vec<u32> = covered
+        .spans
+        .iter()
+        .flat_map(|s| {
+            (0..s.len).filter_map(move |k| {
+                let off = i64::from(k) * i64::from(s.step);
+                u32::try_from(i64::from(s.first_pixel) + off).ok()
+            })
+        })
+        .collect();
+    pixels.sort_unstable();
+    pixels.dedup();
+    let node_count = |px: u32| {
+        let id = table.identity.get(px as usize)?;
+        table
+            .emitters
+            .get(id.emitter as usize)
+            .map(|e| e.node_count)
+    };
+    let mut spans: Vec<OverlaySpan> = Vec::new();
+    for px in pixels {
+        let Some(wire) = table.identity.get(px as usize).map(|id| id.wire) else {
+            continue;
+        };
+        if let Some(last) = spans.last_mut()
+            && last.first_pixel.checked_add(last.len) == Some(px)
+            && last.node.checked_add(last.len) == Some(wire)
+        {
+            last.len += 1;
+            continue;
+        }
+        spans.push(OverlaySpan {
+            first_pixel: px,
+            len: 1,
+            step: 1,
+            node: wire,
+            nodes: node_count(px).unwrap_or(1).max(1),
+        });
+    }
+    OverlayCoverage { spans }
+}
+
+/// The solid pattern that lights exactly wire byte `byte` of `controller`/`port`: the colour
+/// component the plan's wire order (`PortPlan.order`, e.g. `"GRB"`) sends on that byte.
+///
+/// # Errors
+/// `NotFound` for an unknown port, `InvalidParams` for a byte the pixel does not have or a
+/// component the wizard cannot light on its own.
+pub fn wire_byte_pattern(
+    show: &CompiledShow,
+    controller: ControllerId,
+    port: u16,
+    byte: u8,
+) -> Result<WirePattern, LuxError> {
+    let order = port_order(show, controller, port)?;
+    match order.chars().nth(usize::from(byte)) {
+        Some('R') => Ok(WirePattern::SolidR),
+        Some('G') => Ok(WirePattern::SolidG),
+        Some('B') => Ok(WirePattern::SolidB),
+        Some('W') => Ok(WirePattern::SolidW),
+        Some(c) => Err(LuxError::invalid_params(format!(
+            "wire byte {byte} carries `{c}`, which the colour-order wizard cannot light alone"
+        ))),
+        None => Err(LuxError::invalid_params(format!(
+            "the port's pixels have {} bytes; there is no byte {byte}",
+            order.chars().count()
+        ))),
+    }
+}
+
+/// Wire order letters of a port in the installed plan.
+fn port_order(
+    show: &CompiledShow,
+    controller: ControllerId,
+    port: u16,
+) -> Result<String, LuxError> {
+    show.output_plan
+        .device_index(controller)
+        .and_then(|d| show.output_plan.devices.get(d))
+        .and_then(|d| d.ports.iter().find(|p| p.index == port))
+        .map(|p| p.order.clone())
+        .ok_or_else(|| LuxError::NotFound {
+            what: "port".to_owned(),
+            id: format!("{controller}/{port}"),
+        })
+}
+
+/// The undo label and the command of `output.color_order.apply`: the wizard answers (one per
+/// wire byte of the port's IC, whose emitters are the plan's wire order letters) → the colour
+/// order, written to the port's `color_order` in one `Set`.
+///
+/// # Errors
+/// `NotFound` for an unknown controller / port, `InvalidParams` with the wizard's reason when
+/// the answers are not a permutation of the IC's emitters.
+pub fn color_order_commands(
+    show: &CompiledShow,
+    doc: &Document,
+    p: &lux_api::patch::ColorOrderApplyParams,
+) -> Result<(String, Vec<Command>), LuxError> {
+    use lux_ic::Emitter;
+    use lux_output::color_order::{SeenColor, order_from_answers};
+    let order = port_order(show, p.controller, p.port)?;
+    let emitters: Vec<Emitter> = order
+        .chars()
+        .map(|c| match c {
+            'R' => Ok(Emitter::R),
+            'G' => Ok(Emitter::G),
+            'B' => Ok(Emitter::B),
+            'W' => Ok(Emitter::W),
+            other => Err(LuxError::invalid_params(format!(
+                "the port's IC has a `{other}` channel the wizard cannot identify"
+            ))),
+        })
+        .collect::<Result<_, _>>()?;
+    let answers: Vec<SeenColor> = p
+        .answers
+        .iter()
+        .map(|a| match a {
+            WireSeen::Red => SeenColor::Red,
+            WireSeen::Green => SeenColor::Green,
+            WireSeen::Blue => SeenColor::Blue,
+            WireSeen::White => SeenColor::White,
+            WireSeen::Nothing => SeenColor::Nothing,
+        })
+        .collect();
+    let found = order_from_answers(&answers, &emitters)
+        .map_err(|e| LuxError::invalid_params(e.to_string()))?;
+    let pos = doc
+        .stage
+        .controllers
+        .get(&p.controller)
+        .and_then(|c| c.ports.iter().position(|q| q.index == p.port))
+        .ok_or_else(|| LuxError::NotFound {
+            what: "port".to_owned(),
+            id: format!("{}/{}", p.controller, p.port),
+        })?;
+    let path = format!(
+        "/stage/controllers/{}/ports/{pos}/color_order",
+        p.controller
+    );
+    let value = serde_json::to_value(&found).map_err(LuxError::internal)?;
+    let label = format!(
+        "Colour order {}",
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned)
+    );
+    Ok((
+        label,
+        vec![Command::Set(SetProperty {
+            path: DocPath::parse(&path).map_err(|e| LuxError::InvalidParams {
+                message: e.to_string(),
+                path: Some(path.clone()),
+            })?,
+            value,
+            expect: None,
+        })],
+    ))
+}
+
+/// `patch.summary {detail}` rows of one controller's ports: every document run of the port with
+/// its resolved addresses and status.
+fn port_runs(
+    doc: &Document,
+    dev: Option<&DevicePlan>,
+    controller: ControllerId,
+    port: u16,
+) -> Vec<RunSummaryInfo> {
+    let Some(c) = doc.stage.controllers.get(&controller) else {
+        return Vec::new();
+    };
+    let Some(dport) = c.ports.iter().find(|p| p.index == port) else {
+        return Vec::new();
+    };
+    let pplan = dev.and_then(|d| d.ports.iter().find(|p| p.index == port));
+    let first_part = |n: u32| -> (Option<AddrPartInfo>, Option<u32>) {
+        match pplan.and_then(|pp| pp.node_address(n)) {
+            Some(NodeAddress::Universe { universe, ch }) => (
+                u16::try_from(universe)
+                    .ok()
+                    .zip(u16::try_from(ch + 1).ok())
+                    .map(|(universe, channel)| AddrPartInfo {
+                        universe,
+                        channel,
+                        len: pplan.map_or(3, |pp| pp.bytes_per_px),
+                        component0: 0,
+                    }),
+                None,
+            ),
+            Some(NodeAddress::Bytes(b)) => (None, Some(b)),
+            None => (None, None),
+        }
+    };
+    dport
+        .runs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let index = u32::try_from(i).unwrap_or(u32::MAX);
+            let plan = dev.and_then(|d| d.runs.iter().find(|x| x.port == port && x.run == index));
+            match r {
+                PortRun::Gap { nodes } => RunSummaryInfo {
+                    index,
+                    kind: RunKind::Gap,
+                    prop: None,
+                    prop_name: None,
+                    string: None,
+                    nodes: *nodes,
+                    first: None,
+                    last: None,
+                    byte_first: None,
+                    byte_last: None,
+                    start: RunStartInfo::Auto,
+                    status: RunStatusInfo::Ok,
+                },
+                PortRun::String {
+                    emitter,
+                    string,
+                    nodes,
+                    mirror,
+                    start,
+                } => {
+                    let prop = match emitter {
+                        EmitterId::Prop(p) => Some(*p),
+                        EmitterId::Fixture(_) => None,
+                    };
+                    let (first, byte_first, last, byte_last) =
+                        plan.map_or((None, None, None, None), |pl| {
+                            let (f, bf) = first_part(pl.node);
+                            let (l, bl) = first_part(pl.node + pl.nodes.saturating_sub(1));
+                            (f, bf, l, bl)
+                        });
+                    let wanted = nodes.as_ref().map(|r| r.end.saturating_sub(r.start));
+                    let status = match plan {
+                        None => RunStatusInfo::Disabled,
+                        Some(pl) if matches!(pl.status, RunStatus::Overlaps { .. }) => {
+                            RunStatusInfo::Overlaps
+                        }
+                        Some(pl) if wanted.is_some_and(|w| pl.nodes < w) => {
+                            RunStatusInfo::Truncated
+                        }
+                        Some(_) if *mirror => RunStatusInfo::Duplicate,
+                        Some(_) if !c.enabled => RunStatusInfo::Disabled,
+                        Some(_) => RunStatusInfo::Ok,
+                    };
+                    RunSummaryInfo {
+                        index,
+                        kind: RunKind::String,
+                        prop,
+                        prop_name: prop
+                            .and_then(|p| doc.stage.props.get(&p))
+                            .map(|p| p.name.to_string()),
+                        string: Some(*string),
+                        nodes: plan.map_or(0, |pl| pl.nodes),
+                        first,
+                        last,
+                        byte_first,
+                        byte_last,
+                        start: match start {
+                            StartAddress::Pin { universe, channel } => RunStartInfo::Pin {
+                                universe: *universe,
+                                channel: *channel,
+                            },
+                            _ => RunStartInfo::Auto,
+                        },
+                        status,
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// `patch.summary {detail}` channel spans of one universe of `controller`, with overlaps
+/// flagged.
+fn universe_spans(
+    map: &AddressMap,
+    table: &PixelTable,
+    controller: ControllerId,
+    universe: u16,
+) -> Vec<UniverseSpanInfo> {
+    let mut spans: Vec<UniverseSpanInfo> = map
+        .by_universe
+        .iter()
+        .filter(|u| u.controller == controller && u.universe == universe)
+        .flat_map(|u| u.spans.iter())
+        .map(|s| UniverseSpanInfo {
+            first_channel: s.channel,
+            len: s.len,
+            prop: pixel_owner(table, s.first_pixel).map(|o| o.0),
+            first_pixel: s.first_pixel,
+            conflict: false,
+        })
+        .collect();
+    spans.sort_by_key(|s| (s.first_channel, s.first_pixel));
+    let ends: Vec<u32> = spans
+        .iter()
+        .map(|s| u32::from(s.first_channel) + u32::from(s.len))
+        .collect();
+    let mut max_end = 0u32;
+    let mut overlapping = vec![false; spans.len()];
+    for (i, s) in spans.iter().enumerate() {
+        if u32::from(s.first_channel) < max_end {
+            overlapping[i] = true;
+            // Mark every earlier span this one overlaps.
+            for (j, e) in ends.iter().enumerate().take(i) {
+                if *e > u32::from(s.first_channel) {
+                    overlapping[j] = true;
+                }
+            }
+        }
+        max_end = max_end.max(ends.get(i).copied().unwrap_or(0));
+    }
+    for (s, o) in spans.iter_mut().zip(overlapping) {
+        s.conflict = o;
+    }
+    spans
 }
 
 /// The controller must be in the output plan (and have the port, if given).
@@ -712,6 +1118,7 @@ fn find(
 
 fn summary(
     map: &AddressMap,
+    show: &CompiledShow,
     doc: &Document,
     epoch: u64,
     p: &PatchSummaryParams,
@@ -731,30 +1138,46 @@ fn summary(
         epoch,
         controllers: rows
             .into_iter()
-            .map(|s| ControllerSummaryInfo {
-                controller: s.controller,
-                name: controller_name(doc, s.controller),
-                universes: s.universes.map(|(a, b)| [a, b]),
-                pixels: s.pixels,
-                channels: s.channels,
-                ports: s
-                    .ports
-                    .iter()
-                    .map(|p| PortSummaryInfo {
-                        port: p.port,
-                        pixels: p.pixels,
-                        first: p.first.as_ref().map(part_info),
-                        last: p.last.as_ref().map(part_info),
-                    })
-                    .collect(),
-                universe_use: s
-                    .universe_use
-                    .iter()
-                    .map(|u| UniverseUseInfo {
-                        universe: u.universe,
-                        channels: u.channels,
-                    })
-                    .collect(),
+            .map(|s| {
+                let dev = show
+                    .output_plan
+                    .device_index(s.controller)
+                    .and_then(|d| show.output_plan.devices.get(d));
+                ControllerSummaryInfo {
+                    controller: s.controller,
+                    name: controller_name(doc, s.controller),
+                    universes: s.universes.map(|(a, b)| [a, b]),
+                    pixels: s.pixels,
+                    channels: s.channels,
+                    ports: s
+                        .ports
+                        .iter()
+                        .map(|q| PortSummaryInfo {
+                            port: q.port,
+                            pixels: q.pixels,
+                            first: q.first.as_ref().map(part_info),
+                            last: q.last.as_ref().map(part_info),
+                            runs: if p.detail {
+                                port_runs(doc, dev.map(Arc::as_ref), s.controller, q.port)
+                            } else {
+                                Vec::new()
+                            },
+                        })
+                        .collect(),
+                    universe_use: s
+                        .universe_use
+                        .iter()
+                        .map(|u| UniverseUseInfo {
+                            universe: u.universe,
+                            channels: u.channels,
+                            spans: if p.detail {
+                                universe_spans(map, show.stage.table(), s.controller, u.universe)
+                            } else {
+                                Vec::new()
+                            },
+                        })
+                        .collect(),
+                }
             })
             .collect(),
     })
@@ -826,7 +1249,7 @@ mod tests {
         };
         let cmd = edit_command(&FixEdit::SetStart {
             run: at,
-            start: lux_model::doc::patch::StartAddress::Auto,
+            start: StartAddress::Auto,
         })
         .unwrap_or_else(|e| panic!("{e}"));
         assert!(matches!(

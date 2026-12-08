@@ -264,6 +264,15 @@ pub struct CommandEnvelope {
     /// Validate only.
     #[serde(default)]
     pub dry_run: bool,
+    /// Apply geometry commands to locked props anyway (03 §16.4). Without it, a transform,
+    /// model or parent edit of a locked prop fails with the validation reason `locked`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde `skip_serializing_if` signature
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Mirror of `lux_commands::ApplyResult`.
@@ -541,6 +550,8 @@ mod conformance {
         env.base_rev = Some(DocRev(11));
         same_env(&env);
         env.group = Some(RealGroup::Txn(lux_commands::TxnId(2)));
+        same_env(&env);
+        env.force = true;
         same_env(&env);
         let r = RealApply {
             rev: DocRev(5),

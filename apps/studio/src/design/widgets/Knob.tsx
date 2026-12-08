@@ -5,7 +5,7 @@ import { glowInlineStyle } from '../glow/useGlow';
 import { tokens } from '../tokens';
 import { arcPath, KNOB_START_DEG, KNOB_SWEEP_DEG, knobAngle } from './geometry';
 import * as css from './knob.css';
-import { toNorm, type ValueRange } from './slider';
+import { toNorm, type ValueRange } from './valueRange';
 import { cx, type DemoState, flag } from './types';
 import { useSliderInput } from './useSliderInput';
 

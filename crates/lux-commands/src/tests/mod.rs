@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod golden;
+mod locks;
 mod props;
 mod scenarios;
 mod stage_m1e;
@@ -66,6 +67,7 @@ pub(crate) fn envelope(client: u32, seq: u64, commands: Vec<Command>) -> Command
         group: None,
         base_rev: None,
         dry_run: false,
+        force: false,
     }
 }
 

@@ -771,6 +771,42 @@ fn mesh_golden() {
 }
 
 #[test]
+fn mesh_vertices_carry_uv_in_node_order() {
+    use crate::mesh::MeshVertex;
+    let v = |x: f32, uv: Option<[f32; 2]>| MeshVertex {
+        pos: [x, 0.0, 0.0],
+        uv,
+    };
+    let verts = [
+        v(0.0, Some([0.0, 0.5])),
+        v(3.0, None),
+        v(1.0, Some([1.0, 0.5])),
+    ];
+    let mut p = MeshPropParams {
+        asset: AssetId::from_u128(9),
+        mesh_index: 0,
+        mode: MeshPixelMode::Vertices {
+            order: VertexOrder::Path(vec![2, 1, 0]),
+        },
+        unit_scale: 1.0,
+    };
+    let g = mesh_vertices(&p, &verts).unwrap();
+    let uv = g.uv.as_deref().unwrap();
+    assert_eq!(uv[0], [1.0, 0.5]);
+    assert!(uv[1][0].is_nan());
+    assert_eq!(uv[2], [0.0, 0.5]);
+    // No coordinates at all: no uv column.
+    p.mode = MeshPixelMode::Vertices {
+        order: VertexOrder::FileOrder,
+    };
+    let plain: Vec<MeshVertex> = verts
+        .iter()
+        .map(|x| MeshVertex { uv: None, ..*x })
+        .collect();
+    assert!(mesh_vertices(&p, &plain).unwrap().uv.is_none());
+}
+
+#[test]
 fn raster_unique_resolves_collisions() {
     let pos = [
         [0.0, 0.0, 0.0],

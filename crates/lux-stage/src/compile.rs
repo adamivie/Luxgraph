@@ -7,7 +7,7 @@ use lux_core::{Diagnostic, Severity};
 use lux_model::doc::stage::{EmitterId, NodeRangeSet, Prop, PropModel, Stage};
 
 use crate::buffer::{BufferTables, build_buffers};
-use crate::canvas::{CanvasTables, compile_canvases};
+use crate::canvas::{CanvasHistory, CanvasTables, GeometryMap, compile_canvases};
 use crate::geometry::{
     ASSET_UNAVAILABLE, AssetSource, ModelError, NoAssets, PropGeometry, prop_geometry_with,
 };
@@ -16,6 +16,9 @@ use crate::knn::{GridMaps, KnnTable, build_grid, build_knn};
 use crate::patch::{PatchTable, compile_patch};
 use crate::pixel_table::{PixelTable, compile_pixel_table, effective_emitter_order};
 use crate::remap::{PixelRemap, build_remap};
+use crate::requests::{
+    BufferRequest, RequestedBuffers, StageRequests, build_request, build_requests,
+};
 
 /// RT-visible stage data (03 §17.1 `StageRt`; M0: CPU PixelTable only).
 #[derive(Clone, Debug)]
@@ -47,6 +50,10 @@ pub struct CompiledStage {
     pub buffers: Arc<BufferTables>,
     /// Compiled canvases in slot order (03 §10).
     pub canvases: Arc<CanvasTables>,
+    /// Generated geometry of every emitter of the table (wire order, prop-local positions
+    /// before the prop's transform; 03 §5.1): the source of the preview's `pos_local`,
+    /// wire-node and bulb-size data.
+    pub geometry: Arc<GeometryMap>,
 }
 
 impl CompiledStage {
@@ -68,9 +75,16 @@ struct CachedGeometry {
 
 /// Stage compiler (03 SC-03-1). Holds caches across compiles: per-prop geometry keyed by
 /// `(model, hidden_nodes, reverse)` (03 §5.1) and the previous result (patch `Arc` reuse,
-/// fallback when the stage exceeds the hard pixel limit).
+/// fallback when the stage exceeds the hard pixel limit, and the canvas Auto resolution
+/// history of 03 L10).
+///
+/// Only the canvas history changes *results*: every other cache returns exactly what a fresh
+/// compiler would. [`StageCompiler::with_canvas_history`] seeds a fresh compiler with a given
+/// history so a full compile can be compared with an incremental one.
 pub struct StageCompiler {
     prev: Option<Arc<CompiledStage>>,
+    seed: CanvasHistory,
+    requests: StageRequests,
     geometry: HashMap<u64, Vec<CachedGeometry>>,
     assets: Arc<dyn AssetSource>,
 }
@@ -79,6 +93,8 @@ impl Default for StageCompiler {
     fn default() -> Self {
         Self {
             prev: None,
+            seed: CanvasHistory::new(),
+            requests: StageRequests::new(),
             geometry: HashMap::new(),
             assets: Arc::new(NoAssets),
         }
@@ -108,6 +124,51 @@ impl StageCompiler {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A compiler whose first compile uses `history` as the canvas Auto resolution history
+    /// (03 L10) instead of none. Later compiles use their predecessor's, as usual.
+    #[must_use]
+    pub fn with_canvas_history(mut self, history: CanvasHistory) -> Self {
+        self.seed = history;
+        self
+    }
+
+    /// The canvas history the next compile reads: the previous result's, else the seed.
+    #[must_use]
+    pub fn canvas_history(&self) -> CanvasHistory {
+        self.prev
+            .as_ref()
+            .map_or_else(|| self.seed.clone(), |p| p.canvases.history())
+    }
+
+    /// Replaces the graph programs' requests (03 §17.2 step 5) used by every later compile.
+    pub fn set_requests(&mut self, requests: StageRequests) {
+        self.requests = requests;
+    }
+
+    /// The requests later compiles answer.
+    #[must_use]
+    pub fn requests(&self) -> &StageRequests {
+        &self.requests
+    }
+
+    /// Answers a buffer request discovered while graph programs compile (03 §17.2): built at
+    /// once over the last compiled table, and remembered so every later compile carries it in
+    /// [`BufferTables::requested`](crate::buffer::BufferTables::requested). `None` before the
+    /// first compile or for an unknown target (`S0141` in `diags`).
+    pub fn ensure(
+        &mut self,
+        stage: &Stage,
+        request: BufferRequest,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<RequestedBuffers> {
+        self.requests.request_buffer(request);
+        let prev = self.prev.as_ref()?;
+        if let Some(done) = prev.buffers.requested(&request) {
+            return Some(done.clone());
+        }
+        build_request(stage, prev.table(), &request, diags)
     }
 
     /// Sets the asset store used by asset-backed models (meshes, `.lxpts` point clouds).
@@ -194,6 +255,10 @@ impl StageCompiler {
             .any(|d| d.code == "S0001" && d.is_error());
         diags.extend(table_diags);
 
+        let geometry_published = match (&self.prev, over_limit) {
+            (Some(prev), true) => prev.geometry.clone(),
+            _ => Arc::new(geometry.clone()),
+        };
         let (rt, patch) = match (&self.prev, over_limit) {
             (Some(prev), true) => (prev.rt.clone(), prev.patch.clone()),
             _ => {
@@ -239,10 +304,13 @@ impl StageCompiler {
             ),
             None => {
                 let table = &rt.table;
-                let knn = build_knn(table, stage.settings.knn_k);
+                let k = crate::requests::knn_k(stage, &self.requests, &mut diags);
+                let knn = build_knn(table, k);
                 let grid = build_grid(table, &knn);
-                let buffers = build_buffers(stage, table);
-                let canvases = compile_canvases(stage, table, &mut diags);
+                let mut buffers = build_buffers(stage, table);
+                buffers.requested = build_requests(stage, table, &self.requests, &mut diags);
+                let canvases =
+                    compile_canvases(stage, table, &self.canvas_history(), &geometry, &mut diags);
                 (
                     Arc::new(knn),
                     Arc::new(grid),
@@ -260,6 +328,7 @@ impl StageCompiler {
             grid,
             buffers,
             canvases,
+            geometry: geometry_published,
         });
         self.prev = Some(compiled.clone());
         compiled

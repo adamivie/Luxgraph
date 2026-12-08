@@ -10,10 +10,16 @@
 //! | 32 | `f32[len×3]` positions (metres, world) if `POS` |
 //! | … | `f32[len×3]` prop-local positions if `POS_LOCAL` |
 //! | … | `u32[len]` emitter index if `EMITTER` |
-//! | … | `u8[len]` pixel flags if `FLAGS` |
+//! | … | `u8[len]` pixel flags if `FLAGS` (zero-padded to 4 bytes when a later per-pixel section follows) |
+//! | … | `u32[len]` prop-local wire node if `NODE` |
+//! | … | `u32[len×2]` native buffer cell if `NATIVE_XY` |
+//! | … | `f32[len×2]` uv of one canvas if `UV` (NaN = not a member, or an invalid projection) |
 //! | … | emitter table, always: `emitter_count × {u32 first, u32 len, f32 bulb_m, u32 color_rgb, u32 kind}` |
 //!
-//! The section order for `POS_LOCAL` (not fixed by 07) is: after world positions.
+//! The section order for `POS_LOCAL` (not fixed by 07) is: after world positions. `NODE`,
+//! `NATIVE_XY` and `UV` are the M1c additions (`docs/dev/M1c-frontend.md` §5 B2); `UV` needs
+//! the `canvas` request parameter. In the emitter table `bulb_m` is the emitter's bulb size
+//! and `color_rgb` its design colour (`0xRRGGBB`).
 
 use crate::stream::Lxb1Error;
 
@@ -39,8 +45,17 @@ impl LxpgFields {
     pub const FLAGS: u16 = 1 << 2;
     /// Prop-local positions.
     pub const POS_LOCAL: u16 = 1 << 3;
+    /// Prop-local wire node index per pixel.
+    pub const NODE: u16 = 1 << 4;
+    /// Native buffer cell per pixel.
+    pub const NATIVE_XY: u16 = 1 << 5;
+    /// Canvas uv per pixel (needs the `canvas` parameter).
+    pub const UV: u16 = 1 << 6;
+    /// Sections after the flags (which are padded to 4 bytes when one follows).
+    const LATER: u16 = Self::NODE | Self::NATIVE_XY | Self::UV;
 
-    /// Parse the `fields` query (`pos,emitter,flags,pos_local`); `None` or empty means
+    /// Parse the `fields` query (`pos,emitter,flags,pos_local,node,native_xy,uv`); `None` or
+    /// empty means
     /// `pos,emitter,flags`.
     ///
     /// # Errors
@@ -56,6 +71,9 @@ impl LxpgFields {
                 "emitter" => Self::EMITTER,
                 "flags" => Self::FLAGS,
                 "pos_local" => Self::POS_LOCAL,
+                "node" => Self::NODE,
+                "native_xy" => Self::NATIVE_XY,
+                "uv" => Self::UV,
                 other => return Err(other.to_owned()),
             };
         }
@@ -99,6 +117,12 @@ pub struct PixelGeometry {
     pub emitter: Vec<u32>,
     /// Pixel flags (`len` entries, or empty).
     pub flags: Vec<u8>,
+    /// Prop-local wire node per pixel (`len` entries, or empty).
+    pub node: Vec<u32>,
+    /// Native buffer cell per pixel (`len` entries, or empty).
+    pub native_xy: Vec<[u32; 2]>,
+    /// Canvas uv per pixel (`len` entries, or empty; NaN = not a member).
+    pub uv: Vec<[f32; 2]>,
     /// Emitter table.
     pub emitters: Vec<EmitterEntry>,
 }
@@ -155,6 +179,28 @@ impl PixelGeometry {
         }
         if fields.has(LxpgFields::FLAGS) {
             out.extend((0..n).map(|i| self.flags.get(i).copied().unwrap_or(0)));
+            if fields.0 & LxpgFields::LATER != 0 {
+                out.resize(out.len().next_multiple_of(4), 0);
+            }
+        }
+        if fields.has(LxpgFields::NODE) {
+            for i in 0..n {
+                out.extend_from_slice(&self.node.get(i).copied().unwrap_or(0).to_le_bytes());
+            }
+        }
+        if fields.has(LxpgFields::NATIVE_XY) {
+            for i in 0..n {
+                for c in self.native_xy.get(i).copied().unwrap_or_default() {
+                    out.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
+        if fields.has(LxpgFields::UV) {
+            for i in 0..n {
+                for c in self.uv.get(i).copied().unwrap_or([f32::NAN; 2]) {
+                    out.extend_from_slice(&c.to_le_bytes());
+                }
+            }
         }
         for e in &self.emitters {
             out.extend_from_slice(&e.first.to_le_bytes());
@@ -184,13 +230,26 @@ impl PixelGeometry {
         let geom_version = r.u64()?;
         let n = r.u32()? as usize;
         let ne = r.u32()? as usize;
-        let need = n
+        let flags_end = n
             .checked_mul(
                 12 * usize::from(fields.has(LxpgFields::POS))
                     + 12 * usize::from(fields.has(LxpgFields::POS_LOCAL))
                     + 4 * usize::from(fields.has(LxpgFields::EMITTER))
                     + usize::from(fields.has(LxpgFields::FLAGS)),
             )
+            .ok_or(Lxb1Error::Payload("LXPG size overflow"))?;
+        let pad = if fields.has(LxpgFields::FLAGS) && fields.0 & LxpgFields::LATER != 0 {
+            flags_end.next_multiple_of(4) - flags_end
+        } else {
+            0
+        };
+        let need = n
+            .checked_mul(
+                4 * usize::from(fields.has(LxpgFields::NODE))
+                    + 8 * usize::from(fields.has(LxpgFields::NATIVE_XY))
+                    + 8 * usize::from(fields.has(LxpgFields::UV)),
+            )
+            .and_then(|x| x.checked_add(flags_end + pad))
             .and_then(|x| x.checked_add(ne.checked_mul(EMITTER_ENTRY_LEN)?))
             .ok_or(Lxb1Error::Payload("LXPG size overflow"))?;
         if b.len() - HEADER_LEN != need {
@@ -217,6 +276,20 @@ impl PixelGeometry {
         }
         if fields.has(LxpgFields::FLAGS) {
             g.flags = r.take(n)?.to_vec();
+            r.take(pad)?;
+        }
+        if fields.has(LxpgFields::NODE) {
+            g.node = (0..n).map(|_| r.u32()).collect::<Result<_, _>>()?;
+        }
+        if fields.has(LxpgFields::NATIVE_XY) {
+            g.native_xy = (0..n)
+                .map(|_| Ok([r.u32()?, r.u32()?]))
+                .collect::<Result<_, Lxb1Error>>()?;
+        }
+        if fields.has(LxpgFields::UV) {
+            g.uv = (0..n)
+                .map(|_| Ok([r.f32()?, r.f32()?]))
+                .collect::<Result<_, Lxb1Error>>()?;
         }
         g.emitters = (0..ne)
             .map(|_| {
@@ -280,6 +353,9 @@ mod tests {
             pos_local: vec![[0.5; 3], [0.25; 3]],
             emitter: vec![0, 0],
             flags: vec![1, 0],
+            node: vec![1, 0],
+            native_xy: vec![[1, 0], [0, 0]],
+            uv: vec![[0.25, 0.75], [f32::NAN, f32::NAN]],
             emitters: vec![EmitterEntry {
                 first: 0,
                 len: 2,
@@ -305,7 +381,7 @@ mod tests {
     #[test]
     fn round_trip_all_field_sets() {
         let g = sample();
-        for bits in 0..16 {
+        for bits in 0..128 {
             let f = LxpgFields(bits);
             let (d, df) = PixelGeometry::decode(&g.encode(f)).unwrap();
             assert_eq!(df, f);
@@ -322,7 +398,36 @@ mod tests {
             if f.has(LxpgFields::POS_LOCAL) {
                 assert_eq!(d.pos_local, g.pos_local);
             }
+            if f.has(LxpgFields::NODE) {
+                assert_eq!(d.node, g.node);
+            }
+            if f.has(LxpgFields::NATIVE_XY) {
+                assert_eq!(d.native_xy, g.native_xy);
+            }
+            if f.has(LxpgFields::UV) {
+                assert_eq!(d.uv[0], g.uv[0]);
+                assert!(d.uv[1].iter().all(|c| c.is_nan()));
+            }
         }
+    }
+
+    /// The M1c sections: flags padded to 4 bytes before them, then node, native cell, uv
+    /// (the layout `apps/studio/src/viewport/lxpg.ts` parses).
+    #[test]
+    fn golden_m1c_sections() {
+        let f = LxpgFields::parse(Some("flags,node,native_xy,uv")).unwrap();
+        assert_eq!(f.0, 4 | 16 | 32 | 64);
+        let b = sample().encode(f);
+        // flags (2) + pad (2) + node (8) + native (16) + uv (16) + one emitter.
+        assert_eq!(b.len(), 32 + 4 + 8 + 16 + 16 + 20);
+        assert_eq!(&b[32..36], &[1, 0, 0, 0]);
+        assert_eq!(&b[36..40], &1u32.to_le_bytes());
+        assert_eq!(&b[44..48], &1u32.to_le_bytes());
+        assert_eq!(&b[60..64], &0.25f32.to_le_bytes());
+        assert_eq!(&b[64..68], &0.75f32.to_le_bytes());
+        // Without a later section the flags are not padded.
+        let b = sample().encode(LxpgFields(LxpgFields::FLAGS));
+        assert_eq!(b.len(), 32 + 2 + 20);
     }
 
     #[test]

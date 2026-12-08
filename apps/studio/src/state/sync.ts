@@ -21,6 +21,7 @@ import {
   type ApplyResult,
   type Command,
   type EngineClient,
+  type GroupRef,
   isCtlSlotsMsg,
   isDiagMsg,
   isDocPatch,
@@ -66,6 +67,8 @@ export interface EditRequest {
   /** Structural ops: what to draw until confirmed. */
   readonly ghost?: GhostSpec;
   readonly undo?: 'record' | 'skip';
+  /** Open gesture/transaction the commands join (one undo entry per gesture; 01 §6.5). */
+  readonly group?: GroupRef;
 }
 
 export interface EngineSync {
@@ -258,6 +261,7 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
       commands: [...edit.commands],
       label: edit.label,
       ...(edit.undo === undefined ? {} : { undo: edit.undo }),
+      ...(edit.group === undefined ? {} : { group: edit.group }),
     });
     const st = store.getState();
     st.addPending({

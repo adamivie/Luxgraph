@@ -284,16 +284,14 @@ pub struct Prop {
     /// Notes.
     #[serde(default)]
     pub notes: String,
-    /// Locked against canvas edits (M1e; commands still apply).
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// Editor lock (03 §4.1, §16.4): transform, model and parent commands are refused unless
+    /// the envelope carries `force: true`. Always serialized, so `Set …/locked` addresses an
+    /// existing member whatever its value.
+    #[serde(default)]
     pub locked: bool,
     /// Buffer style override (03 §8, M1e; `None` = model default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buffer_style: Option<BufferStyle>,
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 fn one_u16() -> u16 {

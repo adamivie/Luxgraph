@@ -113,10 +113,21 @@ pub struct CommandEnvelope {
     /// Validate and report only; never mutates.
     #[serde(default)]
     pub dry_run: bool,
+    /// Command option (03 §16.4): apply geometry commands to locked props anyway. Without it a
+    /// transform/model/parent edit of a prop whose `locked` is set fails with
+    /// [`ValidationReason::Locked`](crate::ValidationReason::Locked). Recorded history (undo,
+    /// redo, txn abort) is never refused by a lock, so an inverse always applies.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force: bool,
 }
 
 fn system_client() -> ClientId {
     ClientId::SYSTEM
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde `skip_serializing_if` signature
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Result of a successfully applied envelope (01 §6.3).

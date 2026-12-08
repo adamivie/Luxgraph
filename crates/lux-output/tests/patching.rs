@@ -905,3 +905,48 @@ fn guardrail_diagnostics_are_in_the_plan() {
     assert!(codes(&b.plan).contains(&"S0807"));
     assert_eq!(guardrails::check(&s, &b.plan), b.plan.guardrails.to_vec());
 }
+
+/// 03 §20 `csv_points` from a real address map: universe controllers give universe and
+/// channel, DDP gives the 1-based stream byte with no universe, unpatched pixels are empty.
+#[test]
+fn csv_points_from_the_address_map() {
+    use lux_output::address::CsvAddresses;
+    let s = stage(
+        vec![line(1, 2), line(2, 2), line(3, 1)],
+        vec![
+            controller(
+                1,
+                sacn(false),
+                vec![port(0, "ws2811", vec![run(1, pin(3, 10))])],
+            ),
+            controller(
+                2,
+                serde_json::json!({ "type": "Ddp" }),
+                vec![port(0, "ws2811", vec![run(2, StartAddress::Auto)])],
+            ),
+        ],
+    );
+    let b = build(&s);
+    let m = map_of(&b);
+    let geometry: HashMap<_, _> = s
+        .props
+        .values()
+        .map(|p| {
+            (
+                EmitterId::Prop(p.id),
+                Arc::new(prop_geometry(p).expect("geometry")),
+            )
+        })
+        .collect();
+    let (pixels, _) = compile_pixel_table(&s, &geometry);
+    let csv = lux_stage::points::csv_points(&s, &pixels, &CsvAddresses::new(&m, &s));
+    assert_eq!(
+        csv,
+        "name,node,x,y,z,strand,controller,port,universe,channel\n\
+         p1,0,-0.25,1,0,0,c1,0,3,10\n\
+         p1,1,0.25,1,0,0,c1,0,3,13\n\
+         p2,0,-0.25,2,0,0,c2,0,,1\n\
+         p2,1,0.25,2,0,0,c2,0,,4\n\
+         p3,0,0,3,0,0,,,,\n"
+    );
+}

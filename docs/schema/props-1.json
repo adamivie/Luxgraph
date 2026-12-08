@@ -1490,8 +1490,9 @@
           "minimum": 0
         },
         "locked": {
-          "description": "Locked against canvas edits (M1e; commands still apply).",
-          "type": "boolean"
+          "description": "Editor lock (03 §4.1, §16.4): transform, model and parent commands are refused unless\nthe envelope carries `force: true`. Always serialized, so `Set …/locked` addresses an\nexisting member whatever its value.",
+          "type": "boolean",
+          "default": false
         },
         "model": {
           "description": "Geometry model.",

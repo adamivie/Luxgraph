@@ -50,7 +50,7 @@ test('arming from the Studio sends the show over sACN, Art-Net and DDP; the fade
     await expect.poll(() => recv.latest()?.sum ?? 0).toBeGreaterThan(0);
 
     // Blackout from the safety cluster: black on the wire, then the show again.
-    const blackout = page.getByRole('button', { name: 'BLACKOUT' });
+    const blackout = page.getByRole('button', { name: 'BLACKOUT', exact: true });
     await blackout.click();
     await expect(blackout).toHaveAttribute('aria-pressed', 'true');
     await expect.poll(() => recv.latest()?.sum, { message: 'blackout sends black' }).toBe(0);

@@ -18,6 +18,7 @@ import { TopBar } from './chrome/TopBar';
 import { createBuiltinActions } from './commands/builtins';
 import { useGlobalShortcuts } from './commands/useActions';
 import { ConnectionPanel, ConnectionScreen } from './connection/ConnectionPanel';
+import { useShellContributions } from './contributions';
 import { Dialog } from './dialogs/Dialog';
 import { ShellDialogs } from './dialogs/ProjectDialogs';
 import { errorMessage } from './engine/requests';
@@ -35,6 +36,8 @@ import { type ShellServices, useEngine, useServices, useShellUi } from './servic
 import * as css from './shell.css';
 
 function ModeView({ mode }: { mode: WorkspaceMode }) {
+  const Contributed = useShellContributions().modes[mode];
+  if (Contributed !== undefined) return <Contributed />;
   switch (mode) {
     case 'stage':
       return <StageMode />;
@@ -165,14 +168,17 @@ export function StudioShell() {
         <BannerStack />
         <div className={css.workspace}>
           <DockLayout mode={shown}>
-            <main
-              id="workspace-main"
-              role="tabpanel"
-              aria-labelledby={`mode-tab-${shown}`}
-              className={css.modeView}
-              tabIndex={-1}
-            >
-              {everLive ? <ModeView mode={shown} /> : <ConnectionScreen />}
+            {/* The main landmark holds the mode tabpanel (a landmark may not take role=tabpanel). */}
+            <main className={css.modeView}>
+              <div
+                id="workspace-main"
+                role="tabpanel"
+                aria-labelledby={`mode-tab-${shown}`}
+                className={css.modeView}
+                tabIndex={-1}
+              >
+                {everLive ? <ModeView mode={shown} /> : <ConnectionScreen />}
+              </div>
             </main>
           </DockLayout>
         </div>

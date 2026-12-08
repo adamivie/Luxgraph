@@ -119,6 +119,41 @@ pub struct ShowCompiler {
     scopes: Arc<dyn StageScopesProvider>,
 }
 
+/// Name of the structural node param that asks the stage for extra buffer coordinates (02
+/// §15.3): a `BufferStyle` presenting every emitter of the node's domain in that style.
+pub const BUFFER_STYLE_OVERRIDE: &str = "buffer_style_override";
+
+/// The stage requests of `doc`'s graph programs (03 §9.1, §17.2 step 5): one per-emitter
+/// buffer set for every distinct `buffer_style_override` value. A `null` (or absent) value
+/// asks for nothing; a value that is not a `BufferStyle` is left to the graph compiler's
+/// param validation and asks for nothing here.
+#[must_use]
+pub fn stage_requests(doc: &Document) -> lux_stage::StageRequests {
+    let mut requests = lux_stage::StageRequests::new();
+    for graph in doc.graphs.values() {
+        for node in graph.nodes.values() {
+            let Some(v) = node
+                .params
+                .iter()
+                .find(|(k, _)| k.0.as_str() == BUFFER_STYLE_OVERRIDE)
+                .map(|(_, v)| &v.0)
+            else {
+                continue;
+            };
+            if v.is_null() {
+                continue;
+            }
+            if let Ok(style) = serde_json::from_value::<lux_stage::doc::BufferStyle>(v.clone()) {
+                requests.request_buffer(lux_stage::BufferRequest {
+                    target: lux_stage::RequestTarget::EachEmitter,
+                    style,
+                });
+            }
+        }
+    }
+    requests
+}
+
 /// True if `dirty` allows the geometry fast path (03 K6, §8.3; 01 §7 STAGE row): only
 /// positions changed (`StageDirtyDetail::is_geometry_only`), nothing outside the stage is
 /// structurally dirty, and no controller's plan must be rebuilt. Value-only updates may ride
@@ -467,7 +502,8 @@ impl ShowCompiler {
         }
         let render_hz = sanitize_hz(render_hz, &mut diagnostics);
 
-        // Stage (03).
+        // Stage (03), answering the graph programs' requests (03 §17.2 step 5).
+        self.stage.set_requests(stage_requests(doc));
         let stage = self.stage.compile(&doc.stage);
         if cancelled() {
             return None;

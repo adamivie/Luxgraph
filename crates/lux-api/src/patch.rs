@@ -8,9 +8,11 @@
 //! |---|---|---|---|
 //! | `output.test_pattern` | [`TestPatternParams`] | `{}` | `live.output` |
 //! | `output.identify` | [`IdentifyParams`] | `{}` | `live.output` |
+//! | `output.wire_byte` | [`WireByteParams`] | `{}` | `live.output` |
+//! | `output.color_order.apply` | [`ColorOrderApplyParams`] | `ApplyResult` | `doc.edit` |
 //! | `patch.lookup` | [`PatchLookupParams`] | [`PatchLookupResult`] | `read` |
 //! | `patch.find` | [`PatchFindParams`] | [`PatchFindResult`] | `read` |
-//! | `patch.summary` | [`PatchSummaryParams`] | [`PatchSummaryResult`] | `read` |
+//! | `patch.summary` | [`PatchSummaryParams`] (`detail` adds runs and universe spans) | [`PatchSummaryResult`] | `read` |
 //! | `patch.guardrails` | — | [`PatchGuardrailsResult`] | `read` |
 //! | `patch.fix` | [`PatchFixParams`] | `ApplyResult` | `doc.edit` |
 //!
@@ -73,6 +75,10 @@ pub struct TestPatternParams {
     /// Physical port number (absent = the whole controller).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Restrict the overlay to this prop's pixels (M1c B6); `single_node.k` then counts the
+    /// prop's wire nodes and the other patterns run along the prop's wire order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<IdentifyTarget>,
     /// Pattern (required when `on`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<TestPattern>,
@@ -100,6 +106,11 @@ impl TestPatternParams {
     pub fn validate(&self) -> Result<(), LuxError> {
         if self.port.is_some() && self.controller.is_none() {
             return Err(LuxError::invalid_params("`port` needs a `controller`"));
+        }
+        if self.target.is_some() && self.controller.is_some() {
+            return Err(LuxError::invalid_params(
+                "give a `controller` or a prop `target`, not both",
+            ));
         }
         if let Some(l) = self.level
             && !(l.is_finite() && (0.0..=1.0).contains(&l))
@@ -343,6 +354,162 @@ pub struct PatchSummaryParams {
     #[specta(type = Option<String>)]
     #[schemars(with = "Option<String>")]
     pub controller: Option<ControllerId>,
+    /// Add per-run rows to each port and channel spans to each universe (M1c B8).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detail: bool,
+}
+
+/// Status of one document run in [`RunSummaryInfo`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    /// Sent.
+    Ok,
+    /// Overlaps channels of an earlier run and is not sent (S0806).
+    Overlaps,
+    /// Fewer nodes are sent than the run asks for (the string or the port ends first).
+    Truncated,
+    /// A deliberate copy (`mirror`) of pixels sent by an earlier run.
+    Duplicate,
+    /// Not sent: the controller is disabled or the emitter has no pixels.
+    Disabled,
+}
+
+/// Kind of a document run.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunKind {
+    /// A string of an emitter.
+    String,
+    /// Dark nodes.
+    Gap,
+}
+
+/// Requested start address of a run (09 C.2).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunStartInfo {
+    /// After the previous run.
+    Auto,
+    /// Pinned.
+    Pin {
+        /// Universe.
+        universe: u16,
+        /// 1-based channel.
+        channel: u16,
+    },
+}
+
+/// One document run of a port (`patch.summary {detail}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct RunSummaryInfo {
+    /// Index in the document `Port.runs`.
+    pub index: u32,
+    /// Kind.
+    pub kind: RunKind,
+    /// Prop of a string run.
+    #[specta(type = Option<String>)]
+    #[schemars(with = "Option<String>")]
+    pub prop: Option<PropId>,
+    /// Prop name.
+    pub prop_name: Option<String>,
+    /// String index (wire order) of a string run.
+    pub string: Option<u16>,
+    /// Wire nodes.
+    pub nodes: u32,
+    /// Universe address of the first node.
+    pub first: Option<AddrPartInfo>,
+    /// Universe address of the last node.
+    pub last: Option<AddrPartInfo>,
+    /// Stream byte of the first node (byte-stream protocols).
+    pub byte_first: Option<u32>,
+    /// Stream byte of the last node.
+    pub byte_last: Option<u32>,
+    /// Requested start.
+    pub start: RunStartInfo,
+    /// Status.
+    pub status: RunStatus,
+}
+
+/// Channels of one universe carrying consecutive pixels (`patch.summary {detail}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct UniverseSpanInfo {
+    /// 1-based first channel.
+    pub first_channel: u16,
+    /// Channels.
+    pub len: u16,
+    /// Prop of the first pixel.
+    #[specta(type = Option<String>)]
+    #[schemars(with = "Option<String>")]
+    pub prop: Option<PropId>,
+    /// Table pixel of the first channel.
+    pub first_pixel: u32,
+    /// Overlaps another span of the same universe.
+    pub conflict: bool,
+}
+
+/// `output.wire_byte` params (M1c B7a, colour-order wizard): lights wire byte `byte` of the
+/// port's first pixel at full level, bypassing the colour order; cleared by `on: false`,
+/// blackout and panic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct WireByteParams {
+    /// Controller.
+    #[specta(type = String)]
+    #[schemars(with = "String")]
+    pub controller: ControllerId,
+    /// Physical port number.
+    pub port: u16,
+    /// Wire byte of pixel 1 (0-based, `0..=3`).
+    pub byte: u8,
+    /// Start or stop.
+    pub on: bool,
+}
+
+impl WireByteParams {
+    /// Checks `byte`.
+    ///
+    /// # Errors
+    /// [`LuxError::InvalidParams`].
+    pub fn validate(&self) -> Result<(), LuxError> {
+        if self.byte > 3 {
+            return Err(LuxError::invalid_params("`byte` must be within 0..=3"));
+        }
+        Ok(())
+    }
+}
+
+/// What the user saw for one wire byte (mirror of `lux_output::color_order::SeenColor`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SeenColor {
+    /// Red.
+    Red,
+    /// Green.
+    Green,
+    /// Blue.
+    Blue,
+    /// White.
+    White,
+    /// Nothing lit.
+    Nothing,
+}
+
+/// `output.color_order.apply` params (M1c B7b): the wizard answers, one per wire byte; the
+/// derived order is written to the port's `color_order` as one undo entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ColorOrderApplyParams {
+    /// Controller.
+    #[specta(type = String)]
+    #[schemars(with = "String")]
+    pub controller: ControllerId,
+    /// Physical port number.
+    pub port: u16,
+    /// One answer per wire byte, in wire order.
+    pub answers: Vec<SeenColor>,
+    /// Client sequence number for deduplication (01 §6.4).
+    #[serde(default)]
+    #[specta(type = Number)]
+    pub seq: u64,
 }
 
 /// Occupancy of one port.
@@ -358,15 +525,21 @@ pub struct PortSummaryInfo {
     /// Address of the last pixel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<AddrPartInfo>,
+    /// Document runs (with `detail`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<RunSummaryInfo>,
 }
 
 /// Channels used in one universe.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
 pub struct UniverseUseInfo {
     /// Universe.
     pub universe: u16,
     /// Channels used.
     pub channels: u16,
+    /// Channel spans in channel order (with `detail`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<UniverseSpanInfo>,
 }
 
 /// Per-controller occupancy (07 §11.4).

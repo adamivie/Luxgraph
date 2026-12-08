@@ -82,9 +82,11 @@ Chromium and check the engine side with a scripted client (`doc.get`, and the `p
 decoded with the Studio's LXB1 decoder): auto-connect, the project and its controllers, fader
 gestures (live pixels, one undo step), undo/redo from the palette and the keyboard, save and
 reopen, a second tab following live, engine crash and clean restart with reconnect, the Vite dev
-proxy, and the UDP output received by `lux-recv` after arming from the Studio. They run one at a
-time (fixed UDP ports). `LUX_ENGINE_BIN` / `LUX_RECV_BIN` select other binaries (default
-`target/debug/`). CI runs it in the `studio-real` job.
+proxy, and the UDP output received by `lux-recv` after arming from the Studio. The M1c editors are
+covered against the same engine (§11): the stage editor, the live 3D preview, the patching UI on
+the wire, and Perform/Show. They run one at a time (fixed UDP ports). `LUX_ENGINE_BIN` /
+`LUX_RECV_BIN` select other binaries (default `target/debug/`). CI runs it in the `studio-real`
+job.
 
 ## 1. Build
 
@@ -618,3 +620,65 @@ E2E coverage:
   with loopback sACN, Art-Net and DDP receivers.
 * `crates/lux-engine/tests/zero_alloc.rs::serving_engine_stage_edit_storm_is_allocation_free`
   checks that Render and Output stay allocation-free under a stage edit storm.
+
+## 11. The editors in the Studio (M1c part A)
+
+`pnpm app` (or `lux-engine studio`) serves the Studio with the M1c editors. The mode tabs are
+Stage (Ctrl+1), Content, Perform (Ctrl+3), Arrange, Output (Ctrl+5) and Show (Ctrl+6); the Graph
+editor arrives with M1c part B. Everything below runs against the real engine and its project:
+the edits are ordinary undoable commands, Ctrl+S saves them to the project files.
+
+**Stage** (07 §10, 03): the props tree, the 3D viewport and the inspectors.
+
+* The viewport draws the engine's pixel geometry (`stage.pixel_geometry`, LXPG) with the live,
+  decimated `pixels` stream (WebGL2 in a worker; WebGPU where available). The chips show the
+  backend, the stream rate and decimation, `Live`, the pixel count and the frame rate.
+* Transform edits (gizmo, inspector fields, nudges) take the engine's geometry fast path: the
+  geometry version moves, the topology version and pixel count do not, the stream keeps going.
+  Node-count, model, add and delete edits change the topology: the engine recompiles and the
+  preview remaps to the new pixel count. A gizmo drag is one undo entry.
+* Click a lit LED: its prop is selected and the bottom-left readout shows where that pixel goes
+  on the wire (`patch.lookup`: controller, port, universe and channels, wire order).
+* **Select by query…** checks the query on the engine (`stage.selection.resolve`), shows parse
+  errors with their column, and can save the result as a selection or a group.
+* **Canvases → Add** creates a canvas; the engine compiles it (`stage.canvases`), and a double
+  click opens its 2D view (`Back to 3D` returns).
+* Place (A), polyline (D) and matrix (M) tools add props; Delete removes the selection.
+* New entities get ULIDs from the Studio (the engine refuses any other id form).
+
+**Output** (09 patching UI): the controllers table, port strips (drag strings to patch, Alt+arrows
+to move runs), the universe map (click a span to read it), **Find address** (Ctrl+F,
+`patch.find`), walk pixels (`TestPattern::SingleNode`, one node at full level), the colour-order
+wizard (`output.wire_byte`, then `output.color_order.apply` as one undo entry), test patterns at
+100 % by default, the active-tests chip (Esc stops every test), the Output blackout with the
+engine's confirmation, guardrails S0806–S0809 with their one-click fixes (`patch.fix`), and the
+installer sheet (CSV and print).
+
+**Perform** (07 §11): one strip per track with intensity, opacity (0–100 %, no cap), mute, solo,
+blend mode, inserts and sends, the master strip and the clip grid. A fader drag sends `live.set`
+while it moves and commits one document edit on release. Meters and clip launch need the engine's
+`meters.v1` / `clips.v1` features (M1d); until the engine advertises them the header shows
+`Meters: not served` and `Clips: read-only`.
+
+**Show** (07 §14): big track cards, the master fader, Blackout and hold-for-Panic. Entering Show
+stops every test pattern (07 §19.6). An admin can lock the show (`sys.config.set
+{show_lock:true}`); while it is locked the engine refuses document edits from sessions without
+the `show_lock` permission (paired editors and operators), and every Show view shows who locked
+it. A paired device gets its role from the pairing code:
+
+```sh
+lux-engine ctl auth.pairing.start '{"role":"editor","name":"FOH laptop"}'   # then open http://<host>:7700/#pair=<code>
+```
+
+E2E coverage (real engine, `pnpm e2e:real`):
+
+| Spec | Flows |
+|---|---|
+| `tests/real/stage.spec.ts` | geometry fast path, topology remap, undo/redo, save and reopen; live preview pixels; click-to-address, engine-resolved selections and groups, canvases and the 2D view, place and delete |
+| `tests/real/patching.spec.ts` | test pattern, tests chip and Esc, Output blackout, find (with `lux-recv` on the wire); walk pixels; port settings, the colour-order wizard and the universe map; a guardrail raised and cleared |
+| `tests/real/perform.spec.ts` | opacity drag (live while moving, one undo entry), blend, mute on the wire, meters/clips feature states; Show stops tests, the show lock across an admin and a paired editor, Show blackout on the wire |
+| `tests/real/output.spec.ts` | arming, controller health, master fader and blackout on sACN, Art-Net and DDP |
+
+The mock-engine suites (`pnpm e2e`, `pnpm e2e:docker`) add the §23.2 Stage scenarios, the 1 M-pixel
+preview perf harness (`/__perf/stage`, `tests/e2e/perf.spec.ts`), the 07 §27.6 exit tests and the
+visual goldens.

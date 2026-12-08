@@ -131,6 +131,10 @@ pub struct PropGeometry {
     pub strands: Box<[StrandSpan]>,
     /// Native buffer.
     pub native: NativeBuffer,
+    /// Texture coordinates per node from the model's source (mesh UVs, 03 §5.17), in the
+    /// same order as `local_pos`; `NaN` for a node without any. `None` for models without
+    /// texture coordinates.
+    pub uv: Option<Box<[[f32; 2]]>>,
 }
 
 impl PropGeometry {
@@ -294,13 +298,12 @@ pub fn generate_with(
             let bytes = assets
                 .asset_bytes(p.asset)
                 .ok_or_else(|| asset_missing(p.asset))?;
-            let vertices = crate::mesh::load_vertices(&bytes, p.mesh_index).map_err(|e| {
-                ModelError::Invalid {
+            let vertices =
+                crate::mesh::load_mesh(&bytes, p.mesh_index).map_err(|e| ModelError::Invalid {
                     code: ASSET_UNAVAILABLE,
                     message: format!("mesh asset {}: {e}", p.asset),
-                }
-            })?;
-            models::mesh(p, &vertices)
+                })?;
+            models::mesh_vertices(p, &vertices)
         }
         _ => Err(ModelError::Unsupported),
     }
@@ -354,6 +357,10 @@ fn reversed(g: PropGeometry) -> PropGeometry {
     local_pos.reverse();
     let mut xy = g.native.xy;
     xy.reverse();
+    let uv = g.uv.map(|mut uv| {
+        uv.reverse();
+        uv
+    });
     let strings = g
         .strings
         .iter()
@@ -389,6 +396,7 @@ fn reversed(g: PropGeometry) -> PropGeometry {
             h: g.native.h,
             xy,
         },
+        uv,
     }
 }
 
@@ -444,6 +452,7 @@ fn line(p: &LineParams) -> Result<PropGeometry, ModelError> {
             h: 1,
             xy: (0..n).map(|i| [i, 0]).collect(),
         },
+        uv: None,
     })
 }
 
@@ -603,6 +612,7 @@ fn matrix(p: &MatrixParams) -> Result<PropGeometry, ModelError> {
             h: grid.h,
             xy: xy.into(),
         },
+        uv: None,
     })
 }
 

@@ -257,6 +257,7 @@ fn geometry(
             h: h.max(1),
             xy,
         },
+        uv: None,
     })
 }
 
@@ -1822,12 +1823,43 @@ fn nn_chain(v: &[[f64; 3]], start: usize) -> Vec<usize> {
     order
 }
 
+/// Mesh prop, `Vertices` mode, from vertices with texture coordinates
+/// ([`crate::mesh::load_mesh`]): the geometry of [`mesh`] plus per-node `uv` (`NaN` where a
+/// vertex has none) when any vertex has coordinates.
+///
+/// # Errors
+/// As [`mesh`].
+pub fn mesh_vertices(
+    p: &MeshPropParams,
+    vertices: &[crate::mesh::MeshVertex],
+) -> Result<PropGeometry, ModelError> {
+    let pos: Vec<[f32; 3]> = vertices.iter().map(|v| v.pos).collect();
+    let (mut g, order) = mesh_ordered(p, &pos)?;
+    if vertices.iter().any(|v| v.uv.is_some()) {
+        g.uv = Some(
+            order
+                .iter()
+                .map(|&i| vertices.get(i).and_then(|v| v.uv).unwrap_or([f32::NAN; 2]))
+                .collect(),
+        );
+    }
+    Ok(g)
+}
+
 /// Mesh prop, `Vertices` mode (03 §5.17); `vertices` come from `crate::mesh::load_vertices`
 /// (deduplicated, file units).
 ///
 /// # Errors
 /// [`ModelError::Invalid`] for out-of-range indices in a `Path` order or a bad `unit_scale`.
 pub fn mesh(p: &MeshPropParams, vertices: &[[f32; 3]]) -> Result<PropGeometry, ModelError> {
+    mesh_ordered(p, vertices).map(|(g, _)| g)
+}
+
+/// [`mesh`] and the vertex index of every node.
+fn mesh_ordered(
+    p: &MeshPropParams,
+    vertices: &[[f32; 3]],
+) -> Result<(PropGeometry, Vec<usize>), ModelError> {
     check_dim("unit_scale", p.unit_scale)?;
     let scale = f64::from(p.unit_scale);
     let v: Vec<[f64; 3]> = vertices
@@ -1861,7 +1893,7 @@ pub fn mesh(p: &MeshPropParams, vertices: &[[f32; 3]]) -> Result<PropGeometry, M
     let n = u32_len(&idx);
     check_count("mesh vertices", n, MAX_NODES_PER_PROP)?;
     let pos: Vec<[f64; 3]> = idx.iter().map(|&i| v[i]).collect();
-    geometry(
+    let g = geometry(
         &pos,
         false,
         equal_strings(n, 1),
@@ -1869,7 +1901,8 @@ pub fn mesh(p: &MeshPropParams, vertices: &[[f32; 3]]) -> Result<PropGeometry, M
         n,
         1,
         (0..n).map(|i| [i, 0]).collect(),
-    )
+    )?;
+    Ok((g, idx))
 }
 
 #[cfg(test)]

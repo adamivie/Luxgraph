@@ -35,7 +35,7 @@ use crate::auth::{Role, RoleGrant, authorize_commands};
 use crate::control::{ControlResponse, ProjectRequest, RequestBody, StreamFrame, StreamSpec};
 use crate::dispatch::{
     self, Bucket, Caller, live_item, live_items, method_permission, output_op, parse,
-    response_json, to_json, transport_op, via_json,
+    parse_or_default, response_json, to_json, transport_op, via_json,
 };
 use crate::error::LuxError;
 use crate::hub::{ClientEntry, OpenStream, show_text};
@@ -55,6 +55,7 @@ use crate::proto::{
 };
 use crate::rpc::{self, Call, Incoming};
 use crate::server::{AuthMode, Ctx};
+use crate::stage::StageRequest;
 use crate::stream::values::ValuesEncoder;
 use crate::stream::{HEADER_LEN, Lxb1Header, StreamKind};
 
@@ -655,10 +656,34 @@ impl Conn {
         }
     }
 
+    /// A status reply from Control with the hub's show lock (Control does not know it).
+    fn with_show_lock(&self, reply: Reply) -> Reply {
+        let Some(lock_info) = self.ctx.hub.show_lock() else {
+            return reply;
+        };
+        let lock_json = to_json(&lock_info);
+        let merge = move |mut v: Value| {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("show_lock".to_owned(), lock_json);
+            }
+            v
+        };
+        match reply {
+            Reply::Now(r) => Reply::Now(r.map(merge)),
+            Reply::Later(fut) => Reply::Later(Box::pin(async move { fut.await.map(merge) })),
+            Reply::Nothing => Reply::Nothing,
+        }
+    }
+
     fn dispatch(&mut self, call: Call) -> Reply {
         self.ctx.metrics.rpc_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(p) = method_permission(&call.method)
             && let Err(e) = self.client.grant.require(p)
+        {
+            return Reply::Now(Err(e));
+        }
+        if method_permission(&call.method) == Some(crate::auth::Permission::DOC_EDIT)
+            && let Err(e) = self.ctx.hub.check_show_lock(&self.client.grant)
         {
             return Reply::Now(Err(e));
         }
@@ -706,10 +731,16 @@ impl Conn {
                     u64::try_from(self.ctx.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 Reply::Now(Ok(to_json(&PingResult { t: p.t, server_ns })))
             }
-            "sys.status" => self.control_default(RequestBody::Status, want),
+            "sys.status" => {
+                let reply = self.control_default(RequestBody::Status, want);
+                self.with_show_lock(reply)
+            }
             "engine.status" => match self.ctx.hub.status() {
                 Some(s) => Reply::Now(Ok(to_json(s.as_ref()))),
-                None => self.control_default(RequestBody::Status, want),
+                None => {
+                    let reply = self.control_default(RequestBody::Status, want);
+                    self.with_show_lock(reply)
+                }
             },
             "diag" => Reply::Now(Ok(self
                 .ctx
@@ -969,6 +1000,76 @@ impl Conn {
                 p.validate()?;
                 self.control_default(RequestBody::Identify(p), want)
             }
+            "output.wire_byte" => {
+                let p: crate::patch::WireByteParams = parse(params)?;
+                p.validate()?;
+                self.control_default(RequestBody::WireByte(p), want)
+            }
+            "output.color_order.apply" => {
+                if !self.cmd_bucket.take(Instant::now()) {
+                    self.ctx.metrics.throttled.fetch_add(1, Ordering::Relaxed);
+                    return Err(LuxError::RateLimited {
+                        retry_after_ms: self.cmd_bucket.retry_after_ms(),
+                    });
+                }
+                let p: crate::patch::ColorOrderApplyParams = parse(params)?;
+                self.control_default(RequestBody::ColorOrderApply(p), want)
+            }
+            "stage.emitters" => {
+                let p: crate::stage::StageEmittersParams = parse_or_default(params)?;
+                self.control_default(RequestBody::Stage(StageRequest::Emitters(p)), want)
+            }
+            "stage.selection.resolve" => {
+                let p: crate::stage::SelectionResolveParams = parse(params)?;
+                p.validate()?;
+                self.control_default(RequestBody::Stage(StageRequest::SelectionResolve(p)), want)
+            }
+            "stage.canvases" => {
+                self.control_default(RequestBody::Stage(StageRequest::Canvases), want)
+            }
+            "stage.buffer_map" => {
+                let p: crate::stage::BufferMapParams = parse(params)?;
+                self.control_default(RequestBody::Stage(StageRequest::BufferMap(p)), want)
+            }
+            "stage.export_points" => {
+                self.control_default(RequestBody::Stage(StageRequest::ExportPoints), want)
+            }
+            "sys.config.set" => {
+                let p: crate::proto::SysConfigSetParams = parse(params)?;
+                if let Some(on) = p.show_lock {
+                    let name = self
+                        .caller
+                        .origin
+                        .user
+                        .as_deref()
+                        .map_or_else(|| format!("client {}", self.client.id.0), str::to_owned);
+                    self.ctx
+                        .hub
+                        .set_show_lock(on.then(|| crate::proto::ShowLockInfo {
+                            by: self.client.id.0,
+                            name,
+                            since_ms: crate::hub::unix_ms(),
+                        }));
+                }
+                now()
+            }
+            "presence.set" => {
+                let p: crate::proto::PresenceSetParams = parse(params)?;
+                let name = self
+                    .caller
+                    .origin
+                    .user
+                    .as_deref()
+                    .map_or_else(|| format!("client {}", self.client.id.0), str::to_owned);
+                self.ctx.hub.set_presence(crate::proto::PresenceEntry {
+                    client: self.client.id.0,
+                    name,
+                    mode: p.mode,
+                    selection: p.selection,
+                    camera: p.camera,
+                });
+                now()
+            }
             "patch.lookup" => {
                 let p: crate::patch::PatchLookupParams = parse(params)?;
                 self.control_default(RequestBody::Patch(PatchRequest::Lookup(p)), want)
@@ -1034,8 +1135,7 @@ impl Conn {
             }
             "stage.pixel_geometry" => {
                 let p: PixelGeometryParams = parse(params)?;
-                crate::lxpg::LxpgFields::parse(p.fields.as_deref())
-                    .map_err(|f| LuxError::invalid_params(format!("unknown field `{f}`")))?;
+                p.sections()?;
                 self.control_default(RequestBody::PixelGeometry(p), want)
             }
             "project.new" => {

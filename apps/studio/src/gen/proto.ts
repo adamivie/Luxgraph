@@ -40,6 +40,43 @@ export type ApplyResult = {
 	diagnostics?: Diagnostic[],
 };
 
+/**  `stage.buffer_map` params. */
+export type BufferMapParams = {
+	/**  Target. */
+	target: BufferMapTarget,
+	/**  `BufferStyle` to preview (absent = the target's effective style). */
+	style?: unknown | null,
+};
+
+/**  Target of a buffer-map preview. */
+export type BufferMapTarget = 
+/**  A prop. */
+({ prop: string }) & { group?: never; subprop?: never } | 
+/**  A group. */
+({ group: string }) & { prop?: never; subprop?: never } | 
+/**  A subprop (its prop is looked up). */
+({ subprop: string }) & { group?: never; prop?: never };
+
+/**  One compiled canvas (03 §10). */
+export type CanvasInfo = {
+	/**  Canvas. */
+	id: string,
+	/**  Texture-array slot. */
+	slot: number,
+	/**  `CanvasProjection.kind`. */
+	projection: string,
+	/**  Texture size `[w, h]`. */
+	resolution: [number, number],
+	/**  Resolved projection-space bounds `[min, max]` (finite). */
+	bounds: [([number, number]), ([number, number])],
+	/**  Fit bounds (what `FitCanvasToMembers` freezes; finite). */
+	fit_bounds: [([number, number]), ([number, number])],
+	/**  Member pixels. */
+	members: number,
+	/**  Members with an invalid projection (uv NaN). */
+	invalid: number,
+};
+
 /**  `client.error` notification (async errors of notification-style requests). */
 export type ClientErrorMsg = {
 	/**  Method. */
@@ -80,6 +117,21 @@ export type ClientKind =
 "osc" | 
 /**  Script / CLI. */
 "script";
+
+/**
+ *  `output.color_order.apply` params (M1c B7b): the wizard answers, one per wire byte; the
+ *  derived order is written to the port's `color_order` as one undo entry.
+ */
+export type ColorOrderApplyParams = {
+	/**  Controller. */
+	controller: string,
+	/**  Physical port number. */
+	port: number,
+	/**  One answer per wire byte, in wire order. */
+	answers: SeenColor[],
+	/**  Client sequence number for deduplication (01 §6.4). */
+	seq?: number,
+};
 
 /**
  *  Mirror of `lux_commands::Command` (01 §6.1). `set` is typed; the subsystem commands'
@@ -127,6 +179,11 @@ export type CommandEnvelope = {
 	base_rev?: number | null,
 	/**  Validate only. */
 	dry_run?: boolean,
+	/**
+	 *  Apply geometry commands to locked props anyway (03 §16.4). Without it, a transform,
+	 *  model or parent edit of a locked prop fails with the validation reason `locked`.
+	 */
+	force?: boolean,
 };
 
 /**  Conflict detail (01 §14.2). */
@@ -144,7 +201,16 @@ blocking: number[] } |
 /**  Gesture preempted / path owned by another client. */
 { kind: "gesture"; 
 /**  Path. */
-path: string };
+path: string } | 
+/**
+ *  The request names a topology (or geometry) version other than the installed table's
+ *  (`stage.emitters {topo}`, `stage.pixel_geometry {topo, geom}`).
+ */
+{ kind: "stage"; 
+/**  Version the client expected. */
+expected: number; 
+/**  Installed version. */
+current: number };
 
 /**  Per-controller occupancy (07 §11.4). */
 export type ControllerSummaryInfo = {
@@ -369,6 +435,8 @@ export type EngineStatus = {
 	backend?: RenderBackendInfo | null,
 	/**  Active test-pattern / identify overlays (04 §10.8.1; absent when none). */
 	overlays?: ActiveOverlay[],
+	/**  Show lock (01 §14.4, 07 §14), set by the API from `sys.config.set`; absent when off. */
+	show_lock?: ShowLockInfo | null,
 };
 
 /**  Mirror of `lux_commands::GestureBegin` (`gesture.begin` params). */
@@ -1039,6 +1107,8 @@ export type PatchOrigin = {
 export type PatchSummaryParams = {
 	/**  One controller (absent = all). */
 	controller?: string | null,
+	/**  Add per-run rows to each port and channel spans to each universe (M1c B8). */
+	detail?: boolean,
 };
 
 /**  `patch.summary` result. */
@@ -1120,8 +1190,13 @@ export type PixelGeometryParams = {
 	topo?: number | null,
 	/**  Expected geometry version. */
 	geom?: number | null,
-	/**  Comma-separated optional fields (`pos` is always present): `emitter`, `flags`. */
+	/**
+	 *  Comma-separated sections: `pos`, `emitter`, `flags`, `pos_local`, `node`,
+	 *  `native_xy`, `uv` (default `pos,emitter,flags`).
+	 */
 	fields?: string | null,
+	/**  Canvas whose uv the `uv` section carries (required with `uv`). */
+	canvas?: string | null,
 };
 
 /**  Tap byte (which picture of the frame the stream carries). */
@@ -1163,6 +1238,8 @@ export type PortSummaryInfo = {
 	first?: AddrPartInfo | null,
 	/**  Address of the last pixel. */
 	last?: AddrPartInfo | null,
+	/**  Document runs (with `detail`). */
+	runs?: RunSummaryInfo[],
 };
 
 /**  One resolved port (07 R8). */
@@ -1207,6 +1284,39 @@ export type PredicateOp =
 "has_tag" | 
 /**  Glob (`*`, `?`) on strings. */
 "matches";
+
+/**  One client's presence. */
+export type PresenceEntry = {
+	/**  Client. */
+	client: number,
+	/**  Display name. */
+	name: string,
+	/**  Workspace / mode. */
+	mode: string,
+	/**  Selected objects. */
+	selection: unknown[],
+	/**  Camera. */
+	camera?: unknown | null,
+};
+
+/**
+ *  `presence` topic: every connected client's latest presence (a full snapshot, so
+ *  latest-wins delivery never loses a client).
+ */
+export type PresenceMsg = {
+	/**  Clients in id order. */
+	clients: PresenceEntry[],
+};
+
+/**  `presence.set` params: what this client is looking at, fanned out on `presence`. */
+export type PresenceSetParams = {
+	/**  Workspace / mode (`"stage"`, `"patch"`, …). */
+	mode: string,
+	/**  Selected objects (`SelRef` JSON, opaque to the engine). */
+	selection?: unknown[],
+	/**  Camera (opaque to the engine). */
+	camera?: unknown | null,
+};
 
 /**  `project.list_recent` result, newest first. */
 export type ProjectListRecentResult = {
@@ -1379,6 +1489,65 @@ export type RpcErrorObject = {
 	data?: LuxErrorData | null,
 };
 
+/**  Kind of a document run. */
+export type RunKind = 
+/**  A string of an emitter. */
+"string" | 
+/**  Dark nodes. */
+"gap";
+
+/**  Requested start address of a run (09 C.2). */
+export type RunStartInfo = 
+/**  After the previous run. */
+{ kind: "auto" } | 
+/**  Pinned. */
+{ kind: "pin"; 
+/**  Universe. */
+universe: number; 
+/**  1-based channel. */
+channel: number };
+
+/**  Status of one document run in [`RunSummaryInfo`]. */
+export type RunStatus = 
+/**  Sent. */
+"ok" | 
+/**  Overlaps channels of an earlier run and is not sent (S0806). */
+"overlaps" | 
+/**  Fewer nodes are sent than the run asks for (the string or the port ends first). */
+"truncated" | 
+/**  A deliberate copy (`mirror`) of pixels sent by an earlier run. */
+"duplicate" | 
+/**  Not sent: the controller is disabled or the emitter has no pixels. */
+"disabled";
+
+/**  One document run of a port (`patch.summary {detail}`). */
+export type RunSummaryInfo = {
+	/**  Index in the document `Port.runs`. */
+	index: number,
+	/**  Kind. */
+	kind: RunKind,
+	/**  Prop of a string run. */
+	prop: string | null,
+	/**  Prop name. */
+	prop_name: string | null,
+	/**  String index (wire order) of a string run. */
+	string: number | null,
+	/**  Wire nodes. */
+	nodes: number,
+	/**  Universe address of the first node. */
+	first: AddrPartInfo | null,
+	/**  Universe address of the last node. */
+	last: AddrPartInfo | null,
+	/**  Stream byte of the first node (byte-stream protocols). */
+	byte_first: number | null,
+	/**  Stream byte of the last node. */
+	byte_last: number | null,
+	/**  Requested start. */
+	start: RunStartInfo,
+	/**  Status. */
+	status: RunStatus,
+};
+
 /**  Why the engine is in safe mode (01 §16.5). */
 export type SafeModeReason = 
 /**  ≥ 3 unclean boots within 120 s. */
@@ -1440,6 +1609,82 @@ export type SchemaPart =
 /**  Project file kinds. */
 "document";
 
+/**  What the user saw for one wire byte (mirror of `lux_output::color_order::SeenColor`). */
+export type SeenColor = 
+/**  Red. */
+"red" | 
+/**  Green. */
+"green" | 
+/**  Blue. */
+"blue" | 
+/**  White. */
+"white" | 
+/**  Nothing lit. */
+"nothing";
+
+/**  Where a selection query fails to parse. */
+export type SelectionErrorInfo = {
+	/**  Byte offset into the query text (the 03 parser's offset). */
+	offset: number,
+	/**  Bytes to underline (0 at the end of the text). */
+	len: number,
+	/**  Message. */
+	message: string,
+};
+
+/**  A selection query that does not parse. */
+export type SelectionRejected = {
+	/**  Always `false`. */
+	ok: boolean,
+	/**  The error. */
+	error: SelectionErrorInfo,
+};
+
+/**
+ *  `stage.selection.resolve` params: exactly one of `text` (03 §7.4 query syntax) and `expr`
+ *  (a `SelectionExpr` as stored in the document).
+ */
+export type SelectionResolveParams = {
+	/**  Query text. */
+	text?: string | null,
+	/**  Parsed expression (`SelectionExpr` JSON). */
+	expr?: unknown | null,
+	/**  Cap of the returned ranges (default [`DEFAULT_RANGES_LIMIT`]). */
+	ranges_limit?: number | null,
+};
+
+/**  `stage.selection.resolve` result (`ok` tells the two apart). */
+export type SelectionResolveResult = 
+/**  Resolved. */
+SelectionResolved | 
+/**  Syntax error, unknown or ambiguous name. */
+SelectionRejected;
+
+/**  A resolved selection. */
+export type SelectionResolved = {
+	/**  Always `true`. */
+	ok: boolean,
+	/**  Canonical text (03 `render_selection`). */
+	canonical: string,
+	/**  The parsed expression, ready to be written into the document. */
+	expr: unknown,
+	/**  Matching pixels. */
+	count: number,
+	/**  Emitters with at least one matching pixel. */
+	emitters: number,
+	/**  Matching pixels as half-open `[first, end)` table ranges, ascending. */
+	ranges: ([number, number])[],
+	/**  `ranges` was cut at `ranges_limit`. */
+	truncated: boolean,
+	/**
+	 *  The expression has dynamic atoms (globs, tags, model types, regions, saved and canvas
+	 *  references; 03 Q12): its pixels change when the stage does.
+	 */
+	dynamic: boolean,
+	/**  Show epoch. */
+	epoch: number,
+};
+
 /**  Server identification in the hello result. */
 export type ServerInfo = {
 	/**  `"lux-engine"`. */
@@ -1488,6 +1733,19 @@ export type Severity =
 /**  Error. */
 "Error";
 
+/**
+ *  An engaged show lock: document edits are refused (`ShowLocked`) for clients without the
+ *  `show_lock` permission until an admin releases it.
+ */
+export type ShowLockInfo = {
+	/**  Client that engaged the lock. */
+	by: number,
+	/**  Its display name. */
+	name: string,
+	/**  When, in milliseconds since the Unix epoch. */
+	since_ms: number,
+};
+
 /**  One `ctl.slots` entry. */
 export type SlotInfo = {
 	/**  Slot index (the `values` stream key). */
@@ -1496,6 +1754,73 @@ export type SlotInfo = {
 	path: string,
 	/**  Components (1 scalar, 2..4 vectors / colours). */
 	len: number,
+};
+
+/**  `stage.canvases` result. */
+export type StageCanvasesResult = {
+	/**  Show epoch. */
+	epoch: number,
+	/**  Canvases in slot order. */
+	canvases: CanvasInfo[],
+};
+
+/**  One row of the compiled emitter table (index = LXPG emitter index). */
+export type StageEmitterInfo = {
+	/**  Dense emitter index. */
+	index: number,
+	/**  Kind. */
+	kind: StageEmitterKind,
+	/**  The prop for `kind = "prop"`. */
+	prop: string | null,
+	/**  First pixel. */
+	first: number,
+	/**  Pixels. */
+	len: number,
+	/**  Wire nodes including hidden ones. */
+	node_count: number,
+	/**  First global strand. */
+	strand_first: number,
+	/**  Strands. */
+	strand_count: number,
+	/**  Native buffer `[w, h]`. */
+	native: [number, number],
+	/**  World bounds, minimum corner (finite; an emitter without pixels reports zeros). */
+	bounds_min: [number, number, number],
+	/**  World bounds, maximum corner (finite). */
+	bounds_max: [number, number, number],
+};
+
+/**  Kind of a compiled emitter. */
+export type StageEmitterKind = 
+/**  A prop. */
+"prop" | 
+/**  A fixture. */
+"fixture";
+
+/**  `stage.emitters` params. */
+export type StageEmittersParams = {
+	/**  Expected topology version (`Conflict` if different). */
+	topo?: number | null,
+};
+
+/**  `stage.emitters` result. */
+export type StageEmittersResult = {
+	/**  Show epoch. */
+	epoch: number,
+	/**  Topology version of the table. */
+	topo_version: number,
+	/**  Geometry version of the table. */
+	geom_version: number,
+	/**  Emitters in table order. */
+	emitters: StageEmitterInfo[],
+};
+
+/**  `stage.export_points` result: 03 §20 `csv_points`. */
+export type StageExportPointsResult = {
+	/**  Show epoch. */
+	epoch: number,
+	/**  `name,node,x,y,z,strand,controller,port,universe,channel` rows (RFC 4180). */
+	csv: string,
 };
 
 /**  `stage.layout` notification (07 R2). */
@@ -1598,6 +1923,12 @@ export type SubRef = {
 	sub: number,
 };
 
+/**  `sys.config.set` params (admin). */
+export type SysConfigSetParams = {
+	/**  Engage (`true`) or release (`false`) the show lock. */
+	show_lock?: boolean | null,
+};
+
 /**  `telemetry.layout` instance (07 R9). */
 export type TelemetryInstance = {
 	/**  Instance index (`NodeTiming.instance`). */
@@ -1660,6 +1991,11 @@ export type TestPatternParams = {
 	controller?: string | null,
 	/**  Physical port number (absent = the whole controller). */
 	port?: number | null,
+	/**
+	 *  Restrict the overlay to this prop's pixels (M1c B6); `single_node.k` then counts the
+	 *  prop's wire nodes and the other patterns run along the prop's wire order.
+	 */
+	target?: IdentifyTarget | null,
 	/**  Pattern (required when `on`). */
 	pattern?: TestPattern | null,
 	/**  Start (default) or stop. */
@@ -1771,12 +2107,28 @@ export type UndoScope =
 /**  Caller's newest entry (selective, not redoable). */
 "mine";
 
+/**  Channels of one universe carrying consecutive pixels (`patch.summary {detail}`). */
+export type UniverseSpanInfo = {
+	/**  1-based first channel. */
+	first_channel: number,
+	/**  Channels. */
+	len: number,
+	/**  Prop of the first pixel. */
+	prop: string | null,
+	/**  Table pixel of the first channel. */
+	first_pixel: number,
+	/**  Overlaps another span of the same universe. */
+	conflict: boolean,
+};
+
 /**  Channels used in one universe. */
 export type UniverseUseInfo = {
 	/**  Universe. */
 	universe: number,
 	/**  Channels used. */
 	channels: number,
+	/**  Channel spans in channel order (with `detail`). */
+	spans?: UniverseSpanInfo[],
 };
 
 /**  `asset.upload.begin` params (01 §10.10). */
@@ -1842,4 +2194,20 @@ export type ValidateResult = {
 export type ValuesStreamParams = {
 	/**  Only these slots (all if absent). */
 	slots?: number[] | null,
+};
+
+/**
+ *  `output.wire_byte` params (M1c B7a, colour-order wizard): lights wire byte `byte` of the
+ *  port's first pixel at full level, bypassing the colour order; cleared by `on: false`,
+ *  blackout and panic.
+ */
+export type WireByteParams = {
+	/**  Controller. */
+	controller: string,
+	/**  Physical port number. */
+	port: number,
+	/**  Wire byte of pixel 1 (0-based, `0..=3`). */
+	byte: number,
+	/**  Start or stop. */
+	on: boolean,
 };
