@@ -27,6 +27,7 @@ import * as css from './output.css';
 import { type OutputUiState } from './outputStore';
 import { PortStrips } from './PortStrips';
 import { TestPatternMenu } from './TestPatternMenu';
+import { FloatingPreview } from '../stage/PreviewPip';
 import { UniverseMap } from './UniverseMap';
 import { usePatchData } from './usePatchData';
 
@@ -217,6 +218,7 @@ export function OutputMode(): ReactNode {
   const shown = tabs.some((t) => t.id === panel) ? panel : 'strips';
   return (
     <div className={css.root}>
+      <FloatingPreview mode="output" />
       <div className={css.header} role="group" aria-label="Output toolbar">
         <h2 className={css.title}>Output</h2>
         <span className={css.subtitle}>

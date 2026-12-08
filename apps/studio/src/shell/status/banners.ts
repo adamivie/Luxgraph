@@ -135,6 +135,8 @@ export function describeReconnect(r: ReconnectReport, timeOf: (ms: number) => st
   }
   const why = r.reason === 'session_expired' ? 'the engine no longer kept the session' : 'offline too long to resume';
   const lost =
-    r.rejected === 0 ? 'no edits were lost' : `${plural(r.rejected, 'unsent edit was', 'unsent edits were')} not applied`;
+    r.rejected === 0
+      ? 'no edits were lost'
+      : `${plural(r.rejected, 'unsent edit was', 'unsent edits were')} not applied`;
   return `Document reloaded at ${at} (${why}); ${lost}.`;
 }

@@ -19,6 +19,7 @@ use lux_commands::{
 use lux_model::Document;
 
 use crate::node_tap::{NodeTapRegistry, NodeTapRequest, ParsedTap};
+use crate::track_tap::{TrackTapRegistry, is_track_tap, resolve_track};
 use crate::preview_bus::PreviewCmd;
 use serde_json::Value;
 
@@ -327,6 +328,8 @@ pub struct ControlService {
     shaders_rev: Option<lux_core::DocRev>,
     /// Open `node_tap` streams and their preview slots (01-10).
     node_taps: NodeTapRegistry,
+    /// Track preview taps of `pixels` streams (E7, 07 §12.3).
+    track_taps: TrackTapRegistry,
 }
 
 impl std::fmt::Debug for ControlService {
@@ -373,6 +376,7 @@ impl ControlService {
                 .ok(),
             shaders_rev: None,
             node_taps: NodeTapRegistry::default(),
+            track_taps: TrackTapRegistry::default(),
         };
         // The hub replays the latest history state to every new subscriber; publish the boot
         // state (empty, or the recovered journal's) so a client never keeps a stale one from
@@ -583,6 +587,7 @@ impl ControlService {
                 if let Some(p) = &self.preview {
                     let _ = p.try_send(PreviewCmd::CloseClient { client });
                 }
+                self.track_taps.close_client(client);
                 if self.node_taps.close_client(client) > 0
                     && let Err(e) = self.host.set_node_taps(self.node_taps.requests())
                 {
@@ -866,6 +871,10 @@ impl ControlService {
                         .map(serde_json::from_value::<PixelsStreamParams>)
                         .transpose()
                         .map_err(LuxError::invalid_params)
+                        .and_then(|p| {
+                            p.map(|p| self.track_tap_params(client, *stream_id, p))
+                                .transpose()
+                        })
                 };
                 retarget.and(params).and_then(|params| {
                     self.preview_cmd(PreviewCmd::Update {
@@ -878,6 +887,7 @@ impl ControlService {
                 })
             }
             RequestBody::StreamClose { stream_id } => {
+                self.track_taps.close(client, *stream_id);
                 if self.node_taps.close(client, *stream_id).is_some()
                     && let Err(e) = self.host.set_node_taps(self.node_taps.requests())
                 {
@@ -1233,13 +1243,18 @@ impl ControlService {
                 } else {
                     serde_json::from_value(spec.params.clone()).map_err(LuxError::invalid_params)?
                 };
-                self.preview_cmd(PreviewCmd::Open {
+                let params = self.track_tap_params(client, stream_id, params)?;
+                let opened = self.preview_cmd(PreviewCmd::Open {
                     client,
                     stream_id,
                     params,
                     rate_hz: spec.rate_hz,
                     sink,
-                })
+                });
+                if opened.is_err() {
+                    self.track_taps.close(client, stream_id);
+                }
+                opened
             }
             StreamKind::NodeTap => {
                 let tap = ParsedTap::parse(&spec.params)?;
@@ -1263,6 +1278,35 @@ impl ControlService {
             }
             _ => Err(unavailable(&format!("{:?} streams", spec.kind))),
         }
+    }
+
+    /// Binds a `tap: "track"` stream to a track preview slot (E7) and returns its params with
+    /// `track` naming that slot; other taps release any slot the stream held. The binding
+    /// reaches the Preview thread before the stream's open/update.
+    fn track_tap_params(
+        &mut self,
+        client: ClientId,
+        stream_id: u16,
+        mut params: PixelsStreamParams,
+    ) -> Result<PixelsStreamParams, LuxError> {
+        if !is_track_tap(&params) {
+            self.track_taps.close(client, stream_id);
+            return Ok(params);
+        }
+        if self.preview.is_none() {
+            return Err(unavailable("pixel preview"));
+        }
+        let track = resolve_track(self.processor.doc(), &params)?;
+        let grant = self.track_taps.open(client, stream_id, track)?;
+        if let Err(e) = self.preview_cmd(PreviewCmd::BindTrack {
+            slot: grant.slot,
+            binding: grant.binding,
+        }) {
+            self.track_taps.close(client, stream_id);
+            return Err(e);
+        }
+        params.track = Some(grant.slot);
+        Ok(params)
     }
 
     /// Validates `tap`, binds it to a preview slot for `(client, stream_id)` and hands the

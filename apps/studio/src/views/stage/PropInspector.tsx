@@ -48,6 +48,7 @@ import {
   TextRow,
   Vec3Row,
 } from './controls';
+import { BufferMapView } from './BufferMapView';
 import * as css from './stage.css';
 import { useStageDoc, useStageUi } from './stageContext';
 import { applyStage, esc, setStage, setTransforms, type StageGesture, writeStage } from './stageEdits';
@@ -321,6 +322,7 @@ function SinglePropInspector({ prop, doc }: { readonly prop: Prop; readonly doc:
       </Section>
 
       <BufferStyleSection
+        preview={<BufferMapView target={{ prop: prop.id }} version={{ model: prop.model, style: prop.buffer_style }} />}
         style={prop.buffer_style}
         disabled={locked}
         onChange={(s) => {
@@ -368,10 +370,13 @@ function SinglePropInspector({ prop, doc }: { readonly prop: Prop; readonly doc:
 }
 
 function BufferStyleSection({
+  preview,
   style,
   disabled,
   onChange,
 }: {
+  /** The B5 buffer preview, above the style controls. */
+  readonly preview: ReactNode;
   readonly style: BufferStyle | null;
   readonly disabled: boolean;
   readonly onChange: (s: BufferStyle | null) => void;
@@ -379,6 +384,7 @@ function BufferStyleSection({
   const s: BufferStyle = style ?? { base: 'native', transform: 'none', cell: { kind: 'auto' } };
   return (
     <Section title="Buffer style">
+      {preview}
       <CheckRow
         label="Custom style"
         checked={style !== null}

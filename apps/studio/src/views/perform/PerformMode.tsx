@@ -12,6 +12,7 @@ import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { SegmentedControl, StatusChip } from '@/design';
 import { EmptyState, useHasDocument, useServices } from '@/shell';
 
+import { FloatingPreview } from '../stage/PreviewPip';
 import { BusStrip } from './BusStrip';
 import { ChannelStrip } from './ChannelStrip';
 import { ClipGrid } from './ClipGrid';
@@ -92,6 +93,7 @@ export function PerformMode(): ReactNode {
   const count = mixer.rows.length;
   return (
     <div className={css.root} data-testid="perform-mode">
+      <FloatingPreview mode="perform" />
       <div className={css.header}>
         <h2 className={css.title}>Perform</h2>
         <SegmentedControl<PerformView> label="Perform view" options={VIEW_OPTIONS} value={view} onChange={setView} />

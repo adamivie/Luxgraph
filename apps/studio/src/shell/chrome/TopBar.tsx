@@ -8,6 +8,7 @@ import { useCallback, useState } from 'react';
 import { useStore } from 'zustand';
 
 import {
+  Avatar,
   Button,
   type GlowSource,
   HoldButton,
@@ -28,6 +29,7 @@ import { type WorkspaceMode } from '@/state';
 
 import { useActionCtx, useRunAction } from '../commands/useActions';
 import { hostRequest, reported } from '../engine/calls';
+import { useOwnClientId, usePresence } from '../engine/presence';
 import { engine } from '../engine/requests';
 import { useDocSummary } from '../engine/useDoc';
 import { useShowLockState } from '../engine/useShowLockState';
@@ -288,6 +290,27 @@ function SafetyCluster() {
   );
 }
 
+/** Other connected clients (07 §6.3 presence): initials in the client's colour, name and mode in the tooltip. */
+function PresenceStack() {
+  const clients = usePresence();
+  const own = useOwnClientId();
+  const others = clients.filter((c) => c.client !== own);
+  if (others.length === 0) return null;
+  const shown = others.slice(0, 5);
+  return (
+    <div className={css.presence} role="group" aria-label={`Also connected: ${String(others.length)}`}>
+      {shown.map((c) => (
+        <span key={c.client} title={`${c.name} · ${c.mode}`} data-testid="presence-avatar">
+          <Avatar name={c.name} clientId={c.client} label={`${c.name}, in ${c.mode}`} />
+        </span>
+      ))}
+      {others.length > shown.length && (
+        <span className={css.presenceMore}>+{String(others.length - shown.length)}</span>
+      )}
+    </div>
+  );
+}
+
 export function TopBar({ mode }: { mode: WorkspaceMode }) {
   const run = useRunAction();
   const lock = useShowLockState();
@@ -314,6 +337,7 @@ export function TopBar({ mode }: { mode: WorkspaceMode }) {
       </nav>
       <Transport />
       <span className={css.spacer} />
+      <PresenceStack />
       <StatusChips />
       <SafetyCluster />
     </header>

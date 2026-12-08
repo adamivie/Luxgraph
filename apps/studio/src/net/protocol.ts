@@ -37,6 +37,8 @@ import {
   type PatchOp,
   type PatchOrigin,
   type PingResult,
+  type PresenceEntry,
+  type PresenceMsg,
   type ProtocolVersion,
   type SafeModeReason,
   type SaveReport,
@@ -102,6 +104,9 @@ export type {
   PixelFormat,
   PixelsStreamParams,
   PixelTap,
+  PresenceEntry,
+  PresenceMsg,
+  PresenceSetParams,
   ProjectNewParams,
   ProjectOpenParams,
   ProjectRecoverParams,
@@ -573,4 +578,22 @@ export interface ProjectRecovered {
 
 export function isProjectRecovered(v: unknown): v is ProjectRecovered {
   return isRecord(v) && isUint(v['applied']) && Array.isArray(v['diagnostics']) && v['diagnostics'].every(isDiagnostic);
+}
+
+function isPresenceEntry(v: unknown): v is PresenceEntry {
+  if (typeof v !== 'object' || v === null) return false;
+  const e = v as Record<string, unknown>;
+  return (
+    typeof e['client'] === 'number' &&
+    typeof e['name'] === 'string' &&
+    typeof e['mode'] === 'string' &&
+    Array.isArray(e['selection'])
+  );
+}
+
+/** `presence` topic payload (07 §6.3): every connected client's latest presence. */
+export function isPresenceMsg(v: unknown): v is PresenceMsg {
+  if (typeof v !== 'object' || v === null) return false;
+  const clients = (v as Record<string, unknown>)['clients'];
+  return Array.isArray(clients) && clients.every(isPresenceEntry);
 }

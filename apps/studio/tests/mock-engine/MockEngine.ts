@@ -63,7 +63,7 @@ import { convertLive, type DocBinding, docBindingOf, demoDocument, emptyDocument
 import { encodeMessage, encodeValuesPayload, KIND, type ValuesEntry } from './lxb1Encoder';
 import { expandPatchCommand, MockPatchService, PatchError } from './mockPatch';
 import { expandMixerCommand, metersOf } from './mockMixer';
-import { expandStageCommand, stageGeometry, touchesLayout } from './mockStage';
+import { expandStageCommand, stageBufferMap, stageGeometry, stagePointsCsv, touchesLayout } from './mockStage';
 
 type Json = unknown;
 
@@ -328,6 +328,8 @@ export class MockEngine {
   permissionsFor: ((clientId: number) => readonly string[] | undefined) | null = null;
   /** Clip transport (B10 emulation): playing slot per track. */
   readonly clipsPlaying = new Map<string, number>();
+  /** Latest `presence.set` per client id (07 §6.3). */
+  private readonly presence = new Map<number, { readonly mode: string; readonly selection: Json[] }>();
   status: EngineStatus;
   transport: TransportSnap = { playing: false, bpm: 120, beat: 0, at_ns: 0 };
   /** The last `devices` payload (published by the engine's device monitor; tests set it). */
@@ -554,6 +556,7 @@ export class MockEngine {
       c.session.conn = null;
       c.session.disconnectedAt = this.now();
       const session = c.session;
+      this.publish('presence', this.presenceMsg());
       const finish = (): void => {
         if (session.conn !== null) return; // resumed within the grace: the gestures carry on
         let changed = false;
@@ -650,6 +653,7 @@ export class MockEngine {
         const s = this.sessionOf(c);
         if (p['mode'] === 'edit' || p['mode'] === 'show') s.mode = p['mode'];
         if (typeof p['name'] === 'string') s.user = p['name'];
+        this.publish('presence', this.presenceMsg());
         return {};
       }
       case 'sys.ping': {
@@ -700,6 +704,23 @@ export class MockEngine {
         if (p['force_keyframe'] === true) st.forceKeyframes++;
         return {};
       }
+      case 'presence.set': {
+        const s = this.sessionOf(c);
+        this.presence.set(s.clientId, {
+          mode: typeof p['mode'] === 'string' ? p['mode'] : 'edit',
+          selection: Array.isArray(p['selection']) ? p['selection'] : [],
+        });
+        this.publish('presence', this.presenceMsg());
+        return {};
+      }
+      case 'stage.buffer_map':
+        try {
+          return stageBufferMap(this.doc, p['target']);
+        } catch (err) {
+          throw RpcFailure.notFound('buffer target', err instanceof Error ? err.message : '');
+        }
+      case 'stage.export_points':
+        return { epoch: this.epoch, csv: stagePointsCsv(this.doc) };
       case 'stage.pixel_geometry':
         return this.pixelGeometry();
       case 'gesture.begin':
@@ -1009,6 +1030,8 @@ export class MockEngine {
 
   private currentOf(topic: Topic): Json {
     switch (topic) {
+      case 'presence':
+        return this.presenceMsg();
       case 'engine.status':
         return this.status;
       case 'health':
@@ -1032,7 +1055,6 @@ export class MockEngine {
       case 'doc.reset':
       case 'log':
       case 'meters':
-      case 'presence':
       case 'project.saved':
       case 'stage.layout':
       case 'telemetry.layout':
@@ -1050,6 +1072,23 @@ export class MockEngine {
           ? 'degraded'
           : 'ok';
     return { status, uptime_s: Math.floor(this.now() / 1000) };
+  }
+
+  /** `presence` snapshot: every connected session, in client-id order. */
+  private presenceMsg(): Json {
+    const clients = [...this.sessions.values()]
+      .filter((s) => s.conn !== null)
+      .sort((a, b) => a.clientId - b.clientId)
+      .map((s) => {
+        const p = this.presence.get(s.clientId);
+        return {
+          client: s.clientId,
+          name: s.user ?? `client ${String(s.clientId)}`,
+          mode: p?.mode ?? s.mode,
+          selection: p?.selection ?? [],
+        };
+      });
+    return { clients };
   }
 
   private liveState(): LiveStateMsg {
@@ -1391,10 +1430,12 @@ export class MockEngine {
 
   /** The value a live slot shows: its override, else the document value (01 §10.6). */
   liveValueOf(path: string): number | null {
-    const v = this.live.has(path) ? this.live.get(path) : (() => {
-      const b = docBindingOf(this.doc, path);
-      return b === null ? undefined : this.getAt(b.doc);
-    })();
+    const v = this.live.has(path)
+      ? this.live.get(path)
+      : (() => {
+          const b = docBindingOf(this.doc, path);
+          return b === null ? undefined : this.getAt(b.doc);
+        })();
     if (typeof v === 'number') return v;
     if (typeof v === 'boolean') return v ? 1 : 0;
     return null;

@@ -42,6 +42,7 @@ use lux_show::TransportState;
 
 use crate::gpu_show::{GpuShow, GpuTick};
 use crate::node_tap::{NodeTapBinding, TapTick, binding_bit, fill_node_taps, primary_marks};
+use crate::track_tap::TrackTapWriter;
 use crate::preview_bus::{PreviewInput, PreviewTap};
 use crate::readback::ReadbackInput;
 use crate::show::{CompiledShow, ShowSwap};
@@ -438,7 +439,19 @@ impl Renderer {
                     taps: &show.node_taps,
                     tap_marks: 0,
                 };
-                let master = mixer.run_with(&mix, slots.as_slice(), &mut tracks);
+                // Track preview taps (E7): wanted, bound slots resolved to strips this tick.
+                let pixels = mixer.pixels();
+                let writer = self.io.preview.as_mut().and_then(|p| {
+                    TrackTapWriter::new(p, mixer.program(), (show.epoch, frame, frame_time))
+                });
+                let master = match writer {
+                    Some(mut w) => {
+                        let m = mixer.run_tapped(&mix, slots.as_slice(), &mut tracks, &mut w);
+                        w.finish(pixels);
+                        m
+                    }
+                    None => mixer.run_with(&mix, slots.as_slice(), &mut tracks),
+                };
                 tap_marks = tracks.tap_marks;
                 master
             }

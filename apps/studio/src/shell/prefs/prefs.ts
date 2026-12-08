@@ -214,6 +214,8 @@ export const PREF_KEYS = {
   displayName: 'user.displayName',
   /** Random per-browser id; its first 4 characters make the default display name. */
   instanceId: 'user.instanceId',
+  /** The floating stage preview is collapsed in this mode (07 §6.1). */
+  pipCollapsed: (mode: string) => `preview.pipCollapsed:${mode}`,
   layout: (projectKey: string) => `layout:${projectKey}`,
   /** Recently used project paths on one engine (paths are engine-side). */
   recentProjects: (engineKey: string) => `projects.recent:${engineKey}`,
@@ -250,6 +252,10 @@ export function displayNameOf(prefs: Prefs): string {
   const saved = prefs.get(PREF_KEYS.displayName, parseString, '');
   const v = validateDisplayName(saved);
   return 'name' in v ? v.name : defaultDisplayName(instanceIdOf(prefs));
+}
+
+export function parseBool(raw: unknown): boolean | undefined {
+  return typeof raw === 'boolean' ? raw : undefined;
 }
 
 export function parseString(raw: unknown): string | undefined {

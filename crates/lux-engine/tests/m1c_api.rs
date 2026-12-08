@@ -162,6 +162,19 @@ async fn stage_queries() {
         .await;
     assert_eq!(bad["ok"], false, "{bad}");
     assert!(bad["error"]["offset"].as_u64().unwrap() <= 7, "{bad}");
+    // Columns count characters, not bytes (M1c A2 E9): `é` is two bytes, one character.
+    let wide = c
+        .ok("stage.selection.resolve", json!({"text": "prop:\"é*\" & )"}))
+        .await;
+    assert_eq!(wide["ok"], false, "{wide}");
+    let e = &wide["error"];
+    assert_eq!(e["offset"], 13, "byte offset of ')': {wide}");
+    assert_eq!(e["char_offset"], 12, "character offset of ')': {wide}");
+    assert_eq!((e["len"].as_u64(), e["char_len"].as_u64()), (Some(1), Some(1)));
+    assert!(
+        !e["message"].as_str().unwrap().contains("13"),
+        "the message embeds no byte position: {wide}"
+    );
 
     // B4: a canvas added by command shows up compiled.
     let canvas = lux_model::doc::canvas::Canvas {

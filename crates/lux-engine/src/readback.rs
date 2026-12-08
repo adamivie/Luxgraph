@@ -287,7 +287,7 @@ pub fn readback_buffer_for(slots: usize, layout: &StripLayout) -> (ReadbackInput
     triple_buffer::triple_buffer(&Readback::for_show(slots, layout))
 }
 
-/// The content strips that launch clips (have a play program), in strip order.
+/// The content strips that launch clips (a play program with a launch slot), in strip order.
 #[must_use]
 pub fn session_strips(program: &MixerProgram) -> Arc<[SessionStrip]> {
     program
@@ -296,7 +296,8 @@ pub fn session_strips(program: &MixerProgram) -> Arc<[SessionStrip]> {
         .enumerate()
         .filter_map(|(i, s)| {
             let track = s.track?;
-            s.play.as_ref()?;
+            // Only tracks with real clip slots launch (an M0 fixed clip always plays).
+            s.play.as_ref()?.slot_launch?;
             Some(SessionStrip {
                 strip: u16::try_from(i).ok()?,
                 track: track.to_string(),

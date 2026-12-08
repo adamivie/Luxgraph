@@ -9,7 +9,7 @@
 
 import { globalStyle, style, styleVariants } from '@vanilla-extract/css';
 
-import { focusRing, glassPanel, raisedCard, vars, visuallyHidden, well } from '@/design';
+import { focusRing, glassPanel, raisedCard, selectChevron, vars, visuallyHidden, well } from '@/design';
 
 /** Content swatch `i` (0…23) as a CSS variable (local: `.css.ts` files export styles only). */
 function swatchColor(i: number): string {
@@ -103,6 +103,9 @@ export const hint = style({ color: vars.color.text.secondary, fontSize: vars.typ
 export const monoText = style(mono);
 
 export const srOnly = visuallyHidden;
+
+/** Visible label of a pinned start field ("Universe", "Channel"; W12). */
+export const pinLabel = style({ fontSize: vars.type.ui.size.xs, color: vars.color.text.muted, whiteSpace: 'nowrap' });
 
 // ------------------------------------------------------------------ devices table
 
@@ -472,7 +475,13 @@ export const findInput = style([input, { width: '150px' }]);
 
 export const select = style([
   input,
-  { fontFamily: vars.type.ui.family, fontSize: vars.type.ui.size.sm, flex: '1 1 96px', maxWidth: '100%' },
+  {
+    fontFamily: vars.type.ui.family,
+    fontSize: vars.type.ui.size.sm,
+    flex: '1 1 96px',
+    maxWidth: '100%',
+    ...selectChevron,
+  },
 ]);
 
 export const error = style({ color: vars.color.state.error, fontSize: vars.type.ui.size.sm });

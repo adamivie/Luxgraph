@@ -950,3 +950,90 @@ fn csv_points_from_the_address_map() {
          p3,0,0,3,0,0,,,,\n"
     );
 }
+
+/// Messages number ports and runs from 1 like the UI ("Port 1", "run 2"); the diagnostic
+/// targets keep the 0-based document indices (M1c A2 E8).
+#[test]
+fn guardrail_messages_number_ports_and_runs_from_one() {
+    let msg = |b: &Built, code: &str| guards(&b.plan, code)[0].diagnostic.message.clone();
+    let target = |b: &Built, code: &str| {
+        guards(&b.plan, code)[0]
+            .diagnostic
+            .target
+            .clone()
+            .unwrap_or_default()
+    };
+    // S0806: run index 1 of port index 0 overlaps run index 0.
+    let s = stage(
+        vec![line(1, 10), line(2, 10)],
+        vec![controller(
+            1,
+            artnet(),
+            vec![port(
+                0,
+                "ws2811",
+                vec![run(1, StartAddress::Auto), run(2, pin(0, 10))],
+            )],
+        )],
+    );
+    let b = build(&s);
+    let m = msg(&b, "S0806");
+    assert!(m.contains("port 1 run 2 overlaps"), "{m}");
+    assert!(m.contains("port 1 run 1 in universe"), "{m}");
+    assert!(target(&b, "S0806").ends_with("/ports/0/runs/1"));
+    // S0807: the far pin is run index 1.
+    let s = stage(
+        vec![line(1, 10), line(2, 10)],
+        vec![controller(
+            1,
+            artnet(),
+            vec![port(
+                0,
+                "ws2811",
+                vec![run(1, StartAddress::Auto), run(2, pin(20, 1))],
+            )],
+        )],
+    );
+    let b = build(&s);
+    let m = msg(&b, "S0807");
+    assert!(m.contains("port 1 run 2 is pinned"), "{m}");
+    assert!(target(&b, "S0807").ends_with("/ports/0/runs/1"));
+    // S0809: the run reaching the limit is run index 1.
+    let mut p0 = port(
+        0,
+        "ws2811",
+        vec![run(1, StartAddress::Auto), run(2, StartAddress::Auto)],
+    );
+    p0.max_pixels = Some(100);
+    let s = stage(
+        vec![line(1, 50), line(2, 45)],
+        vec![controller(1, artnet(), vec![p0])],
+    );
+    let b = build(&s);
+    let m = msg(&b, "S0809");
+    assert!(m.contains("port 1 run 2 reaches node 95"), "{m}");
+    // Plan diagnostics (no IC on port index 1) say "port 2".
+    let s = stage(
+        vec![line(1, 10)],
+        vec![controller(
+            1,
+            artnet(),
+            vec![
+                port(0, "ws2811", vec![run(1, StartAddress::Auto)]),
+                port(1, "", vec![]),
+            ],
+        )],
+    );
+    let b = build(&s);
+    let texts: Vec<&str> = b
+        .plan
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("port 2:")),
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|t| t.contains("port 0")), "{texts:?}");
+}

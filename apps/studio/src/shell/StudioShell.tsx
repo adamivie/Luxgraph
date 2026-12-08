@@ -24,6 +24,7 @@ import { Dialog } from './dialogs/Dialog';
 import { ShellDialogs } from './dialogs/ProjectDialogs';
 import { errorMessage } from './engine/requests';
 import { useDocSummary } from './engine/useDoc';
+import { usePresencePublisher } from './engine/presence';
 import { showLockNotices } from './engine/showLockNotices';
 import { showLockOf } from './engine/useShowLockState';
 import { DockLayout } from './layout/DockLayout';
@@ -113,10 +114,13 @@ function useModeSync(services: ShellServices, mode: WorkspaceMode | null): void 
  * with the reason inline. On unlock nothing jumps; Show offers the way back.
  */
 function useShowLockGuard(services: ShellServices, mode: WorkspaceMode | null, navigate: Navigate): void {
-  const { lockedOut, by } = useStore(services.store, useShallow((s) => {
-    const l = showLockOf(s);
-    return { lockedOut: l.lockedOut, by: l.by };
-  }));
+  const { lockedOut, by } = useStore(
+    services.store,
+    useShallow((s) => {
+      const l = showLockOf(s);
+      return { lockedOut: l.lockedOut, by: l.by };
+    }),
+  );
   const wasLocked = useRef(false);
   const lastBy = useRef<string | null>(null);
   useEffect(() => {
@@ -190,6 +194,7 @@ export function StudioShell() {
   useGlobalShortcuts(services);
   useModeSync(services, mode);
   useShowLockGuard(services, mode, navigate);
+  usePresencePublisher(services, mode);
   useLayoutPersistence(services);
   useEditErrorToasts(services);
   const announcement = useAnnouncement(mode);

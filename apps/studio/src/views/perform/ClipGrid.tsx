@@ -112,12 +112,7 @@ function Poster({ bitmap, width, height }: { bitmap: ImageBitmap; width: number;
   return <canvas ref={ref} className={css.clipThumb} width={width} height={height} />;
 }
 
-function thumbFor(
-  thumbs: ClipThumbnails,
-  track: string,
-  slot: number,
-  state: ClipSlotState,
-): ReactNode | undefined {
+function thumbFor(thumbs: ClipThumbnails, track: string, slot: number, state: ClipSlotState): ReactNode | undefined {
   if (state === 'playing' || state === 'stopping') {
     return (
       <canvas
@@ -278,7 +273,9 @@ export function ClipGrid({ clips }: ClipGridProps): ReactNode {
                   <Button
                     size="compact"
                     aria-label={`Stop ${t.name}`}
-                    disabled={reason !== null || ((session?.playing ?? null) === null && (session?.queued ?? null) === null)}
+                    disabled={
+                      reason !== null || ((session?.playing ?? null) === null && (session?.queued ?? null) === null)
+                    }
                     title={reason ?? `Stop ${t.name}`}
                     onClick={() => {
                       clips.stop(t.id);

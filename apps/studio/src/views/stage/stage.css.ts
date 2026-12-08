@@ -7,7 +7,7 @@
 
 import { globalStyle, style } from '@vanilla-extract/css';
 
-import { focusRing, raisedCard, vars, visuallyHidden, well } from '@/design';
+import { focusRing, raisedCard, selectChevron, vars, visuallyHidden, well } from '@/design';
 
 export const root = style({
   display: 'grid',
@@ -360,7 +360,7 @@ export const input = style([
 
 export const textarea = style([input, { height: 'auto', minHeight: '56px', padding: '6px 8px', resize: 'vertical' }]);
 
-export const select = style([input, { appearance: 'none', cursor: 'pointer' }]);
+export const select = style([input, selectChevron]);
 
 /** The place tool's model picker in the Stage toolbar: never squeezed below its longest label. */
 export const placeSelect = style([select, { flex: '0 0 auto', width: 'auto', minWidth: '12ch' }]);
@@ -471,3 +471,33 @@ export const vec3 = style({
 });
 
 export const axisField = style({ selectors: { '&&': { minWidth: 0 } } });
+
+/** "Auto" on the wiring toggle when the overlay is up because of the selection (W10). */
+export const autoTag = style({
+  marginLeft: '4px',
+  padding: '0 4px',
+  borderRadius: vars.radius.xs,
+  fontSize: vars.type.ui.size.xs,
+  lineHeight: '14px',
+  color: vars.color.accent.ui,
+  border: `1px solid ${vars.color.accent.ui}`,
+});
+
+/** Fixed layer for the floating preview: bottom right of the window, above panels, below the safety layer. */
+export const pipLayer = style({
+  position: 'fixed',
+  right: 0,
+  bottom: 0,
+  width: 0,
+  height: 0,
+  zIndex: vars.z.floating,
+  pointerEvents: 'none',
+});
+
+/** A plain field label inside an inspector section (the canvas "Query", W12). */
+export const fieldLabel = style({ fontSize: vars.type.ui.size.sm, color: vars.color.text.secondary });
+
+/** Buffer preview (B5, W10): dot grid on a well, size readout below. */
+export const bufferMap = style({ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' });
+
+export const bufferCanvas = style([well, { width: '240px', height: '120px', display: 'block' }]);

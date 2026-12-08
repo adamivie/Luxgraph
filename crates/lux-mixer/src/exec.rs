@@ -48,6 +48,29 @@ pub trait TrackSource {
     }
 }
 
+/// Observer of strip outputs (track preview taps, 07 §12.3): called with a strip's frame
+/// after its inserts and scope, right before it is blended into its destination, with the
+/// gain the blend applies (opacity × intensity). RT: implementations must not allocate.
+pub trait StripTap {
+    /// `true` if `strip`'s frame is wanted this frame (skips the call otherwise).
+    fn wants(&self, strip: u16) -> bool;
+
+    /// The output of `strip` (premultiplied, stage pixel count) and its blend gain.
+    fn strip(&mut self, strip: u16, frame: FrameRef<'_>, gain: f32);
+}
+
+/// A [`StripTap`] that wants nothing.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NoTap;
+
+impl StripTap for NoTap {
+    fn wants(&self, _strip: u16) -> bool {
+        false
+    }
+
+    fn strip(&mut self, _strip: u16, _frame: FrameRef<'_>, _gain: f32) {}
+}
+
 /// Pre-rendered frames indexed by instance (tests, offline tools).
 impl TrackSource for &[Frame] {
     fn eval(&mut self, instance: u32) -> Option<FrameRef<'_>> {
@@ -205,6 +228,18 @@ impl MixerRt {
         slots: &[SlotState],
         tracks: &mut dyn TrackSource,
     ) -> FrameRef<'_> {
+        self.run_tapped(cx, slots, tracks, &mut NoTap)
+    }
+
+    /// [`run_with`](Self::run_with) that also hands every wanted strip's output to `taps`
+    /// (track preview taps). RT-safe: no allocation, no locks.
+    pub fn run_tapped(
+        &mut self,
+        cx: &MixCx,
+        slots: &[SlotState],
+        tracks: &mut dyn TrackSource,
+        taps: &mut dyn StripTap,
+    ) -> FrameRef<'_> {
         self.update(cx, slots);
         let program = Arc::clone(&self.program);
         let program = &*program;
@@ -232,7 +267,7 @@ impl MixerRt {
                             end += 1;
                         }
                     }
-                    self.eval_track(program, slots, tracks, strip, out, &ops[pc..end]);
+                    self.eval_track(program, slots, tracks, taps, strip, out, &ops[pc..end]);
                     pc = end;
                 }
                 MixOp::Scope { strip, io, scope } => self.scope(program, strip, io, scope),
@@ -248,7 +283,7 @@ impl MixerRt {
                     src: Src::Frame(f),
                     dst,
                 } => self.with_frame_src(f, |rt, src| {
-                    rt.composite(program, slots, strip, src, dst);
+                    rt.composite(program, slots, taps, strip, src, dst);
                 }),
                 // A live read without its EvalTrack (not emitted by the compiler): no source.
                 MixOp::SendsPre { .. } | MixOp::Composite { .. } => {}
@@ -437,6 +472,7 @@ impl MixerRt {
         program: &MixerProgram,
         slots: &[SlotState],
         tracks: &mut dyn TrackSource,
+        taps: &mut dyn StripTap,
         strip: u16,
         out: Src,
         block: &[MixOp],
@@ -492,7 +528,7 @@ impl MixerRt {
                     match *op {
                         MixOp::SendsPre { .. } => self.sends_pre(program, slots, strip, src),
                         MixOp::Composite { dst, .. } => {
-                            self.composite(program, slots, strip, src, dst);
+                            self.composite(program, slots, taps, strip, src, dst);
                         }
                         _ => {}
                     }
@@ -601,6 +637,7 @@ impl MixerRt {
         &mut self,
         program: &MixerProgram,
         slots: &[SlotState],
+        taps: &mut dyn StripTap,
         strip: u16,
         src: FrameRef<'_>,
         dst: FrameSlot,
@@ -611,6 +648,9 @@ impl MixerRt {
         let (o, i) = self.gains(strip);
         if src.len() != self.pixels() {
             return;
+        }
+        if taps.wants(strip) {
+            taps.strip(strip, src, o * i);
         }
         if self.masks.active.get(strip)
             && o > 0.0

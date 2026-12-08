@@ -1,4 +1,11 @@
-import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, useId, useMemo, useRef } from 'react';
+import {
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+  useId,
+  useMemo,
+  useRef,
+} from 'react';
 
 import { glowFromCss } from '../glow/glow';
 import { type GlowSource } from '../glow/GlowDriver';

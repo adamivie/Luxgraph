@@ -32,6 +32,7 @@ import { stopAllTests } from '../output/tests';
 import { useLive } from '../perform/engineFeatures';
 import { percent, useStripGlow } from '../perform/stripParts';
 import { useMixer } from '../perform/useMixer';
+import { FloatingPreview } from '../stage/PreviewPip';
 import * as css from './show.css';
 import { type ShowLockApi, useShowLock } from './useShowLock';
 
@@ -208,6 +209,8 @@ export function ShowMode(): ReactNode {
 
   return (
     <div className={css.root} data-testid="show-mode">
+      {/* Above the safety row: the preview never covers BLACKOUT / PANIC (07 §6.1, §14). */}
+      <FloatingPreview mode="show" bottom={150} />
       <div className={css.header}>
         <h2 className={css.title}>Show</h2>
         <span className={css.headerEnd}>

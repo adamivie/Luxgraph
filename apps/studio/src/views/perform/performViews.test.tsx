@@ -226,6 +226,20 @@ describe('Perform mode', () => {
     });
   });
 
+  it('floats the stage preview, collapsible with Alt+P and remembered per mode (W10)', async () => {
+    const h = await openPerform();
+    const pip = screen.getByRole('region', { name: 'Stage preview' });
+    expect(within(pip).getByRole('button', { name: 'Hide preview' })).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.keyDown(window, { key: 'p', altKey: true });
+    await waitFor(() => {
+      expect(within(pip).getByRole('button', { name: 'Show preview' })).toHaveAttribute('aria-expanded', 'false');
+    });
+    expect(
+      h.services.prefs.get('preview.pipCollapsed:perform', (v) => (typeof v === 'boolean' ? v : undefined), false),
+    ).toBe(true);
+    expect(h.services.prefs.has('preview.pipCollapsed:show')).toBe(false);
+  });
+
   it('refuses blackout while disconnected (nothing sent)', async () => {
     const h = await openPerform();
     const blackout = screen.getByRole('button', { name: 'Blackout' });

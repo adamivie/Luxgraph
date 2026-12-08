@@ -12,6 +12,7 @@ export {
   displayNameOf,
   indexedDbPrefsBackend,
   memoryPrefsBackend,
+  parseBool,
   parseString,
   PREF_KEYS,
   Prefs,
@@ -52,3 +53,4 @@ export { showLockOf, type ShowLockState, useShowLockState } from './engine/useSh
 export { useHasDocument } from './engine/useDoc';
 export { getActionCtx, runAction, useActionCtx } from './commands/useActions';
 export { type ShowLockNotices, showLockNotices, useShowLockNotices } from './engine/showLockNotices';
+export { useOwnClientId, usePresence } from './engine/presence';

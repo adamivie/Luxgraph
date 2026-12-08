@@ -270,3 +270,76 @@ export function explicitProps(expr: SelectionExpr): readonly EntityId[] {
   walk(expr);
   return [...out];
 }
+
+// ------------------------------------------------------------------ error spans (W11)
+
+/** UTF-16 index of the `cp`-th code point of `text` (clamped to the end). */
+export function codePointsToUtf16(text: string, cp: number): number {
+  let i = 0;
+  for (let n = 0; n < cp && i < text.length; n += 1) {
+    const c = text.codePointAt(i) ?? 0;
+    i += c > 0xffff ? 2 : 1;
+  }
+  return Math.min(i, text.length);
+}
+
+/** UTF-16 index of UTF-8 byte offset `bytes` of `text` (clamped; a byte inside a character rounds down). */
+export function utf8BytesToUtf16(text: string, bytes: number): number {
+  let i = 0;
+  let b = 0;
+  while (i < text.length) {
+    const c = text.codePointAt(i) ?? 0;
+    const w = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+    if (b + w > bytes) break;
+    b += w;
+    i += c > 0xffff ? 2 : 1;
+  }
+  return i;
+}
+
+/** Number of code points in `text[0, utf16)`. */
+export function utf16ToCodePoints(text: string, utf16: number): number {
+  let n = 0;
+  for (let i = 0; i < utf16 && i < text.length; n += 1) {
+    const c = text.codePointAt(i) ?? 0;
+    i += c > 0xffff ? 2 : 1;
+  }
+  return n;
+}
+
+/** Where to underline a query error, in UTF-16 indices, and its 1-based character column. */
+export interface ErrorSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly column: number;
+}
+
+/**
+ * An engine `SelectionErrorInfo` (B3) as a span of `text`: `char_offset` /
+ * `char_len` count code points (what a user counts); engines without them
+ * give UTF-8 byte offsets only.
+ */
+export function engineErrorSpan(
+  text: string,
+  e: { readonly offset: number; readonly len: number; readonly char_offset?: number; readonly char_len?: number },
+): ErrorSpan {
+  if (e.char_offset !== undefined) {
+    const start = codePointsToUtf16(text, e.char_offset);
+    const end = codePointsToUtf16(text, e.char_offset + Math.max(1, e.char_len ?? e.len));
+    return { start, end, column: e.char_offset + 1 };
+  }
+  const start = utf8BytesToUtf16(text, e.offset);
+  const end = Math.max(start, utf8BytesToUtf16(text, e.offset + Math.max(1, e.len)));
+  return {
+    start,
+    end: end === start ? Math.min(text.length, start + 1) : end,
+    column: utf16ToCodePoints(text, start) + 1,
+  };
+}
+
+/** A local parse error (UTF-16 offsets) as a span with its character column. */
+export function localErrorSpan(text: string, e: { readonly offset: number; readonly len: number }): ErrorSpan {
+  const start = Math.min(e.offset, text.length);
+  const end = Math.min(text.length, start + Math.max(1, e.len));
+  return { start, end, column: utf16ToCodePoints(text, start) + 1 };
+}

@@ -54,15 +54,21 @@ export {
   modelStrings,
 } from './stage/models';
 export {
+  codePointsToUtf16,
+  engineErrorSpan,
+  type ErrorSpan,
   explicitProps,
   formatF32,
   isDynamicSelection,
+  localErrorSpan,
   parseSelectionExpr,
   propsExpr,
   renderSelection,
   type SelectionExpr,
   selectionJson,
+  utf8BytesToUtf16,
 } from './stage/selection';
+export { type BufferMap, decodeLxbm, encodeLxbm, isLxbmError, type LxbmError } from './stage/lxbm';
 export {
   evaluateSelection,
   globMatch,

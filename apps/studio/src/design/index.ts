@@ -33,6 +33,7 @@ export {
   reducedMotionSetting,
   vignette,
   visuallyHidden,
+  selectChevron,
   well,
 } from './recipes.css';
 export { GLYPHS, STATE_GLYPHS, stateColor } from './glyphs';

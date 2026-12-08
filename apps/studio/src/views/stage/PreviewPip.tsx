@@ -6,10 +6,12 @@
  * Owner: stage agent.
  */
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { Button, StatusChip } from '@/design';
 import { useNavigate } from '@/router';
+import { parseBool, PREF_KEYS, useServices } from '@/shell';
+import { type WorkspaceMode } from '@/state';
 
 import * as css from './stage.css';
 import { usePixelPreview } from './usePixelPreview';
@@ -17,12 +19,22 @@ import { useViewportHost } from './useViewportHost';
 
 export interface PreviewPipProps {
   readonly placement: 'dock' | 'floating';
+  /** Controlled collapse (the floating PiP keeps it per mode in prefs). */
+  readonly collapsed?: boolean;
+  readonly onCollapsedChange?: (collapsed: boolean) => void;
+  /** Distance from the bottom edge (floating), so the PiP never covers a safety row. */
+  readonly bottom?: number;
 }
 
-export function PreviewPip({ placement }: PreviewPipProps) {
+export function PreviewPip({ placement, collapsed: controlled, onCollapsedChange, bottom }: PreviewPipProps) {
   const navigate = useNavigate();
   const container = useRef<HTMLDivElement | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  const [own, setOwn] = useState(false);
+  const collapsed = controlled ?? own;
+  const setCollapsed = (next: boolean): void => {
+    if (controlled === undefined) setOwn(next);
+    onCollapsedChange?.(next);
+  };
   const { host, error } = useViewportHost(container, {
     canvasClass: css.pipCanvas,
     label: 'Preview',
@@ -35,7 +47,15 @@ export function PreviewPip({ placement }: PreviewPipProps) {
     <section
       className={placement === 'floating' ? css.pip : css.canvas2d}
       aria-label="Stage preview"
-      style={placement === 'dock' ? { height: '100%' } : collapsed ? { height: 'auto' } : undefined}
+      data-collapsed={collapsed || undefined}
+      style={
+        placement === 'dock'
+          ? { height: '100%' }
+          : {
+              ...(collapsed ? { height: 'auto' } : {}),
+              ...(bottom === undefined ? {} : { bottom: `${String(bottom)}px` }),
+            }
+      }
     >
       <div
         ref={container}
@@ -59,8 +79,9 @@ export function PreviewPip({ placement }: PreviewPipProps) {
           size="compact"
           aria-label={collapsed ? 'Show preview' : 'Hide preview'}
           aria-expanded={!collapsed}
+          aria-keyshortcuts="Alt+P"
           onClick={() => {
-            setCollapsed((c) => !c);
+            setCollapsed(!collapsed);
           }}
         >
           {collapsed ? '▴' : '▾'}
@@ -75,5 +96,50 @@ export function PreviewPip({ placement }: PreviewPipProps) {
         </Button>
       </div>
     </section>
+  );
+}
+
+/** Modes that show the floating preview (07 §6.1: every mode except Stage). */
+export type PipMode = Exclude<WorkspaceMode, 'stage'>;
+
+/**
+ * The floating preview of a mode (M1c-A2 W10): bottom right, below the safety
+ * layer, its collapsed state remembered per mode, `Alt+P` toggles it.
+ */
+export function FloatingPreview({ mode, bottom }: { readonly mode: PipMode; readonly bottom?: number }) {
+  const services = useServices();
+  const key = PREF_KEYS.pipCollapsed(mode);
+  const [collapsed, setCollapsed] = useState(() => services.prefs.get(key, parseBool, false));
+  useEffect(
+    () =>
+      services.registry.register({
+        id: 'view.togglePreview',
+        label: 'Show or hide the stage preview',
+        group: 'view',
+        keywords: ['preview', 'pip', 'stage', 'picture in picture'],
+        defaultKeys: ['Alt+P'],
+        scope: mode,
+        run: () => {
+          // The updater only reads the previous value; writing the pref twice (strict mode) is harmless.
+          setCollapsed((c) => {
+            services.prefs.set(key, !c);
+            return !c;
+          });
+        },
+      }),
+    [services, mode, key],
+  );
+  return (
+    <div className={css.pipLayer}>
+      <PreviewPip
+        placement="floating"
+        collapsed={collapsed}
+        {...(bottom === undefined ? {} : { bottom })}
+        onCollapsedChange={(next) => {
+          setCollapsed(next);
+          services.prefs.set(key, next);
+        }}
+      />
+    </div>
   );
 }
