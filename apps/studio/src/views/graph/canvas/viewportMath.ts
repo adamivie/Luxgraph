@@ -15,6 +15,12 @@ export interface Rect {
   readonly h: number;
 }
 
+/** The live viewport, read and followed without re-rendering (pan/zoom consumers that draw imperatively). */
+export interface ViewportSource {
+  readonly get: () => Viewport;
+  readonly subscribe: (fn: (v: Viewport) => void) => () => void;
+}
+
 export function screenToWorld(v: Viewport, sx: number, sy: number): readonly [number, number] {
   return [v.x + sx / v.zoom, v.y + sy / v.zoom];
 }
@@ -92,4 +98,12 @@ export function revealRect(v: Viewport, rect: Rect, w: number, h: number): Viewp
   const x = axis(v.x, viewW, rect.x, rect.w);
   const y = axis(v.y, viewH, rect.y, rect.h);
   return x === v.x && y === v.y ? v : { x, y, zoom: v.zoom };
+}
+
+/** World size of a dot-grid cell (px at zoom 1). */
+export const GRID_WORLD_PX = 24;
+
+/** CSS transform of the node layer (world → screen). */
+export function nodeLayerTransform(v: Viewport): string {
+  return `scale(${String(v.zoom)}) translate(${String(-v.x)}px, ${String(-v.y)}px)`;
 }

@@ -28,9 +28,6 @@ export const accentVar = createVar('node-accent');
 /** Port colour of a handle / glyph (set inline from `tokens.color.port`). */
 export const portVar = createVar('port-color');
 /** Dot-grid spacing and offset (screen px), written imperatively on pan/zoom. */
-export const gridSizeVar = createVar('grid-size');
-export const gridXVar = createVar('grid-x');
-export const gridYVar = createVar('grid-y');
 
 const plainButton = {
   appearance: 'none',
@@ -49,6 +46,9 @@ const noMotion = {
 
 // ------------------------------------------------------------------ canvas
 
+/** The dot grid (canvas background at rest, `gridMotion` layer while the viewport moves: gridMotion.ts). */
+const gridImage = `radial-gradient(circle at 1px 1px, ${vars.color.border.hi} 1px, transparent 1.5px)`;
+
 export const canvas = style({
   position: 'relative',
   overflow: 'hidden',
@@ -58,10 +58,11 @@ export const canvas = style({
   borderRadius: vars.radius.lg,
   border: `1px solid ${vars.color.border.faint}`,
   backgroundColor: vars.color.base[1],
-  vars: { [gridSizeVar]: '24px', [gridXVar]: '0px', [gridYVar]: '0px' },
-  backgroundImage: `radial-gradient(circle at 1px 1px, ${vars.color.border.hi} 1px, transparent 1.5px)`,
-  backgroundSize: `${gridSizeVar} ${gridSizeVar}`,
-  backgroundPosition: `${gridXVar} ${gridYVar}`,
+  backgroundImage: gridImage,
+  // Size and position follow the viewport; set inline by gridMotion.ts (plain properties, not
+  // inherited custom properties, so a pan never restyles the cards below).
+  backgroundSize: '24px 24px',
+  backgroundPosition: '0px 0px',
   touchAction: 'none',
   userSelect: 'none',
   outline: 'none',
@@ -83,6 +84,25 @@ export const wires = style({
   pointerEvents: 'none',
 });
 
+/** The grid while the viewport moves: its own compositor layer, moved by a transform (gridMotion.ts). */
+export const gridMotion = style({
+  position: 'absolute',
+  display: 'none',
+  pointerEvents: 'none',
+  backgroundImage: gridImage,
+  backgroundRepeat: 'repeat',
+  willChange: 'transform',
+});
+
+/** The wire `<canvas>` inside `wires` (created by `wireHost.ts`). */
+export const wireCanvas = style({
+  position: 'absolute',
+  inset: 0,
+  width: '100%',
+  height: '100%',
+  display: 'block',
+});
+
 export const nodeLayer = style({
   position: 'absolute',
   left: 0,
@@ -92,6 +112,9 @@ export const nodeLayer = style({
   transformOrigin: '0 0',
   willChange: 'transform',
 });
+
+/** Inert box spanning the graph bounds inside the node layer (NodeLayer: keeps the cards one compositor layer). */
+export const layerExtent = style({ position: 'absolute', pointerEvents: 'none' });
 
 export const overlay = style({ position: 'absolute', inset: 0, pointerEvents: 'none' });
 

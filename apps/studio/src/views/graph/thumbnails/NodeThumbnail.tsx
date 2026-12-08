@@ -13,7 +13,7 @@
  * Owner: panels agent.
  */
 
-import { type ReactElement, useEffect, useRef, useSyncExternalStore } from 'react';
+import { type ReactElement, useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 
 import { STATE_GLYPHS, tokens } from '@/design';
 import { type EntityId, linearToSrgb } from '@/model';
@@ -107,11 +107,25 @@ function draw(
   }
 }
 
+const noSubscription = (): (() => void) => () => undefined;
+
 export function NodeThumbnail({ node, label, w, h, kind }: NodeThumbnailProps): ReactElement {
   const hub = tapHubFor(useServices());
   const state = useSyncExternalStore(hub.subscribe, hub.getSnapshot, hub.getSnapshot);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const key = hub.nodeKey(node);
+  // Whether the cache holds anything for this node: the `<canvas>` is only mounted then. An empty
+  // canvas still is a composited layer that the compositor re-uploads on every pan/zoom frame, and
+  // a big graph has dozens of thumbnail slots on screen (B2 doc §6).
+  const subscribeKey = useCallback(
+    (fn: () => void) => (key === null ? noSubscription() : state.cache.subscribe(key, fn)),
+    [state.cache, key],
+  );
+  const hasEntry = useSyncExternalStore(
+    subscribeKey,
+    () => key !== null && state.cache.get(key) !== undefined,
+    () => key !== null && state.cache.get(key) !== undefined,
+  );
   const live = state.open.has(node);
   const busy = state.busy.has(node);
   const entry = key === null ? undefined : state.cache.get(key);
@@ -120,14 +134,14 @@ export function NodeThumbnail({ node, label, w, h, kind }: NodeThumbnailProps): 
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (canvas === null || key === null) return;
+    if (canvas === null || key === null || !hasEntry) return;
     const redraw = (): void => {
       const e = state.cache.get(key);
       draw(canvas, e, kind === 'scalar' ? state.cache.history(key) : [], e !== undefined && (!live || !e.live));
     };
     redraw();
     return state.cache.subscribe(key, redraw);
-  }, [state.cache, key, kind, live]);
+  }, [state.cache, key, kind, live, hasEntry]);
 
   const name = `${label} preview${paused ? ', paused' : ''}${busy ? ', engine busy' : ''}`;
   return (
@@ -138,14 +152,17 @@ export function NodeThumbnail({ node, label, w, h, kind }: NodeThumbnailProps): 
       aria-label={name}
       data-thumb-state={live ? 'live' : paused ? 'paused' : 'empty'}
     >
-      {entry === undefined && <span className={css.thumbEmpty} aria-hidden="true" />}
-      <canvas
-        ref={canvasRef}
-        className={css.thumbCanvas}
-        width={Math.round(w * dpr)}
-        height={Math.round(h * dpr)}
-        aria-hidden="true"
-      />
+      {hasEntry ? (
+        <canvas
+          ref={canvasRef}
+          className={css.thumbCanvas}
+          width={Math.round(w * dpr)}
+          height={Math.round(h * dpr)}
+          aria-hidden="true"
+        />
+      ) : (
+        <span className={css.thumbEmpty} aria-hidden="true" />
+      )}
       {paused && (
         <span className={css.thumbPaused} aria-hidden="true">
           {PAUSED_GLYPH}

@@ -19,9 +19,11 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import { useStore } from 'zustand';
 
@@ -58,34 +60,40 @@ import { ghostsOf } from '@/state';
 import { emitGraphEvent, enterHost, duplicateEdits, onGraphEvent } from '../commands/graphActions';
 import { applyGraphEdits, type GraphGhostValue, parseGraphGhost } from '../commands/graphEdits';
 import { graphStoreFor, type NodeDiagnostics } from '../graphContext';
-import { type Interaction, type Lod, type PortEnd } from '../graphEditorStore';
+import { type Interaction, type PortEnd, type Viewport } from '../graphEditorStore';
 import { EdgeInspector } from '../inspector/EdgeInspector';
 import { GhostNode } from '../panels/GhostNode';
 import { NODE_TYPE_MIME, usePaletteGhost } from '../panels/NodePalette';
 import { useNodeTaps } from '../thumbnails/useNodeTaps';
 import * as css from './canvas.css';
-import { type ConverterGlyph, ConverterGlyphs } from './ConverterGlyphs';
-import { inlineVars } from './inlineVars';
+import { ConverterGlyphOverlay, type WorldGlyph } from './ConverterGlyphs';
 import { type CanvasEvent, type Effect, type HitTarget, step, type StepContext } from './interaction';
 import { Minimap } from './Minimap';
 import { anchorWorld, findAnchor, type NodeGeometry } from './nodeGeometry';
 import { NodeLayer } from './NodeLayer';
 import { portId, shownType } from './NodeCard';
+import { globalFrameSource } from './frameCoalescer';
+import { GridMotion } from './gridMotion';
+import { MountedSet, type MountInputs } from './mountedSet';
 import { buildScene, type Scene } from './scene';
 import { freeSpot, NEW_NODE_SIZE } from './placement';
 import { SpatialIndex } from './spatialIndex';
 import {
   fitBounds,
   intersects,
+  nodeLayerTransform,
   type Rect,
   revealRect,
   screenToWorld,
+  type ViewportSource,
   visibleWorld,
   wheelZoomFactor,
   worldToScreen,
   zoomAt,
 } from './viewportMath';
-import { type BlockDraw, type WireDraw, WireLayer, type WireScene } from './WireLayer';
+import { createWireHost, type WireHost } from './wireHost';
+import { type BlockDraw, type WireDraw, type WireScene } from './WireLayer';
+import { type WireContent } from './wireRenderer';
 import { curveBounds, curvePoint, distanceToCurve, polylineCrosses, wireCurve } from './wireGeometry';
 
 /** Frames a reveal request waits for a just-created node to enter the scene. */
@@ -101,31 +109,8 @@ export interface GraphCanvasProps {
   readonly readOnlyReason: string | null;
 }
 
-/** At `full` LOD cards mount this fraction of a screen beyond the viewport (pans reveal no gaps); compact cards mount on screen only. */
-const VISIBLE_MARGIN = 0.25;
-
-/** Mounted cards stay mounted until they are this many screens away (no churn on back-and-forth pans). */
-const KEEP_MARGIN = 1;
-
-/** The mounted-card set with hysteresis: mount inside the near rect, unmount outside the far one. */
-class MountHysteresis {
-  #ids = new Set<EntityId>();
-  #lod: Lod | null = null;
-
-  /** A LOD change re-renders every mounted card: retained ones are dropped then, not carried over. */
-  retain(lod: Lod, near: Iterable<EntityId>, far: Iterable<EntityId>): ReadonlySet<EntityId> {
-    if (lod !== this.#lod) {
-      this.#lod = lod;
-      this.#ids = new Set(near);
-      return this.#ids;
-    }
-    const keep = new Set(far);
-    const next = new Set(near);
-    for (const id of this.#ids) if (keep.has(id)) next.add(id);
-    this.#ids = next;
-    return next;
-  }
-}
+/** World margin of the node layer's extent box around the graph bounds (NodeLayer). */
+const LAYER_EXTENT_MARGIN = 2048;
 
 /** Screen radius of a port hit (px). */
 const PORT_HIT_PX = 9;
@@ -225,7 +210,11 @@ export function GraphCanvas({
 }: GraphCanvasProps): ReactElement {
   const services = useServices();
   const store = graphStoreFor(services);
-  const viewport = useStore(store, (s) => s.viewport);
+  // The viewport is not read by rendering: pan/zoom frames are applied imperatively (node layer
+  // transform, grid, wire canvas, minimap) from a store subscription, and the canvas re-renders
+  // only when what it shows changes (mounted cards, LOD, overlays). Overlays drawn in screen space
+  // during an interaction (marquee, cut line, dragged wire's glyph) follow it while they are shown.
+  const overlayViewport = useStore(store, (s) => (followsViewport(s.interaction) ? s.viewport : null));
   const lod = useStore(store, (s) => s.lod);
   const size = useStore(store, (s) => s.viewportSize);
   const selection = useStore(store, (s) => s.selection);
@@ -240,8 +229,10 @@ export function GraphCanvas({
   const reducedMotion = useReducedMotion();
   const helpId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const layerRef = useRef<WireLayer | null>(null);
+  const wiresRef = useRef<HTMLDivElement>(null);
+  const wireHostRef = useRef<WireHost | null>(null);
+  const nodeLayerRef = useRef<HTMLDivElement>(null);
+  const gridMotionRef = useRef<HTMLDivElement>(null);
   const [tabStop, setTabStop] = useState<EntityId | null>(null);
   const [offer, setOffer] = useState<Offer | null>(null);
   const [inspecting, setInspecting] = useState<EntityId | null>(null);
@@ -287,29 +278,66 @@ export function GraphCanvas({
   // eslint-disable-next-line react-hooks/exhaustive-deps -- `dragKey` captures the drag by value.
   const dragMemo = useMemo(() => drag, [dragKey]);
 
+  const viewportSource = useMemo(
+    (): ViewportSource => ({
+      get: () => store.getState().viewport,
+      subscribe: (fn) =>
+        store.subscribe((next, prev) => {
+          if (next.viewport !== prev.viewport) fn(next.viewport);
+        }),
+    }),
+    [store],
+  );
+
+  // Mounted cards: recomputed on viewport changes, re-rendering only when the set changes.
   // eslint-disable-next-line react-hooks/exhaustive-deps -- a fresh mounted set per graph level.
-  const mounted = useMemo(() => new MountHysteresis(), [key]);
+  const mountedSet = useMemo(() => new MountedSet(globalFrameSource()), [key]);
+  // (A frame still pending for an old level's set only notifies its no-longer-subscribed listeners.)
   const hasSize = size.w > 0 && size.h > 0;
-  const visible = useMemo(() => {
-    if (lod === 'blocks') return [];
-    // Until the canvas is measured nothing is mounted (a 2 000-node first render would mount every
-    // card); only without layout (no ResizeObserver, e.g. jsdom) is every node "visible".
-    if (!hasSize && typeof ResizeObserver !== 'undefined') return [];
-    const span = Math.max(size.w, size.h);
-    const ids = new Set<EntityId>(
-      hasSize
-        ? mounted.retain(
-            lod,
-            indexed.index.query(visibleWorld(viewport, size.w, size.h, (lod === 'full' ? VISIBLE_MARGIN : 0) * span)),
-            indexed.index.query(visibleWorld(viewport, size.w, size.h, KEEP_MARGIN * span)),
-          )
-        : indexed.scene.nodes.keys(),
-    );
-    for (const id of selection.nodes) if (indexed.scene.nodes.has(id)) ids.add(id);
-    if (dragMemo !== null) for (const id of dragMemo.ids) ids.add(id);
-    // Document order keeps DOM order (and focus order) stable while panning.
-    return [...indexed.scene.nodes.keys()].filter((id) => ids.has(id));
-  }, [indexed, mounted, lod, viewport, size, hasSize, selection.nodes, dragMemo]);
+  const order = useMemo(() => [...indexed.scene.nodes.keys()], [indexed]);
+  const mountInput = useMemo(
+    (): MountInputs => ({
+      order,
+      query: (r) => indexed.index.query(r),
+      rectOf: (id) => indexed.index.rectOf(id),
+      lod,
+      size,
+      layout: typeof ResizeObserver !== 'undefined',
+      selected: selection.nodes,
+      dragged: dragMemo?.ids ?? [],
+    }),
+    [order, indexed, lod, size, selection.nodes, dragMemo],
+  );
+  const mountedNow = useCallback(
+    () => mountedSet.get(store.getState().viewport, mountInput),
+    [mountedSet, store, mountInput],
+  );
+  const subscribeMounted = useCallback(
+    (fn: () => void) => {
+      const offStore = store.subscribe(fn);
+      const offAdmit = mountedSet.subscribe(fn);
+      return () => {
+        offStore();
+        offAdmit();
+      };
+    },
+    [store, mountedSet],
+  );
+  const visible = useSyncExternalStore(subscribeMounted, mountedNow, mountedNow);
+
+  // The node layer's extent box (NodeLayer): the graph bounds with a margin, so cards dragged a
+  // little past the edge stay in the one layer. Changes only when the graph's bounds do.
+  const extent = useMemo((): Rect | null => {
+    const b = indexed.index.bounds();
+    return b === null
+      ? null
+      : {
+          x: b.x - LAYER_EXTENT_MARGIN,
+          y: b.y - LAYER_EXTENT_MARGIN,
+          w: b.w + 2 * LAYER_EXTENT_MARGIN,
+          h: b.h + 2 * LAYER_EXTENT_MARGIN,
+        };
+  }, [indexed]);
 
   const libraries = useMemo(
     () =>
@@ -397,16 +425,15 @@ export function GraphCanvas({
     return { curve, look: t === null ? null : portLook(t), drop: interaction.over?.drop ?? null };
   }, [interaction, anchor, scene, types]);
 
-  const wireScene = useMemo(
-    (): WireScene => ({
-      viewport,
+  const wireContent = useMemo(
+    (): WireContent => ({
       wires: wires.map((w) => w.draw),
       dragging: draggingWire,
       blocks: lod === 'blocks' ? blocks : [],
       lowFx: fx === 'low',
       reducedMotion,
     }),
-    [viewport, wires, draggingWire, lod, blocks, fx, reducedMotion],
+    [wires, draggingWire, lod, blocks, fx, reducedMotion],
   );
 
   // Drop classes of every visible port while a wire is dragged.
@@ -434,14 +461,12 @@ export function GraphCanvas({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [interaction.kind === 'drag-wire' ? interaction.from : null, visible, scene, types]);
 
-  const glyphs = useMemo((): readonly ConverterGlyph[] => {
-    if (lod === 'blocks' || !hasSize) return [];
-    const view = visibleWorld(viewport, size.w, size.h, 0);
-    const out: ConverterGlyph[] = [];
+  const glyphs = useMemo((): readonly WorldGlyph[] => {
+    if (lod === 'blocks') return [];
+    const out: WorldGlyph[] = [];
     for (const w of wires) {
-      if (w.drop?.kind !== 'auto' || !intersects(curveBounds(w.draw.curve), view)) continue;
-      const [mx, my] = curvePoint(w.draw.curve, 0.5);
-      const [sx, sy] = worldToScreen(viewport, mx, my);
+      if (w.drop?.kind !== 'auto') continue;
+      const [wx, wy] = curvePoint(w.draw.curve, 0.5);
       const from = scene.nodes.get(w.edge.from.node);
       const to = scene.nodes.get(w.edge.to.node);
       const names = w.drop.chain.map((c) => AUTO_CONVERTERS[c].label).join(' then ');
@@ -450,53 +475,99 @@ export function GraphCanvas({
       out.push({
         edge: w.edge.id,
         chain: w.drop.chain,
-        x: sx,
-        y: sy,
+        wx,
+        wy,
+        bounds: curveBounds(w.draw.curve),
         lossy: isLossyChain(w.drop.chain),
         description: `${names} on wire ${fromName} ${w.edge.from.port.key} → ${toName} ${w.edge.to.port.key}`,
       });
     }
     return out;
-  }, [lod, hasSize, viewport, size, wires, scene, catalogue]);
+  }, [lod, wires, scene, catalogue]);
 
   const previewGlyph = useMemo(() => {
-    if (interaction.kind !== 'drag-wire' || interaction.over?.drop.kind !== 'auto' || draggingWire === null)
+    if (
+      interaction.kind !== 'drag-wire' ||
+      interaction.over?.drop.kind !== 'auto' ||
+      draggingWire === null ||
+      overlayViewport === null
+    )
       return null;
     const [mx, my] = curvePoint(draggingWire.curve, 0.5);
-    const [x, y] = worldToScreen(viewport, mx, my);
+    const [x, y] = worldToScreen(overlayViewport, mx, my);
     return { x, y, chain: interaction.over.drop.chain };
-  }, [interaction, draggingWire, viewport]);
+  }, [interaction, draggingWire, overlayViewport]);
 
-  // Wire canvas: created once, redrawn when the scene changes (and while pulses animate).
-  useEffect(() => {
-    const c = canvasRef.current;
-    if (c === null) return;
-    const layer = new WireLayer(c, {
-      portColors: tokens.color.port,
-      unresolved: tokens.color.port.Geometry,
-      error: tokens.color.state.error,
-      ghost: tokens.color.state.ghost,
-      selection: tokens.color.accent.ui,
-    });
-    layerRef.current = layer;
+  // Wire canvas (wireHost.ts): created once, drawn off the main thread where supported. Content
+  // goes over when it changes, the viewport on every pan/zoom frame (below).
+  useLayoutEffect(() => {
+    const el = wiresRef.current;
+    if (el === null) return;
+    const host = createWireHost(
+      el,
+      {
+        portColors: tokens.color.port,
+        unresolved: tokens.color.port.Geometry,
+        error: tokens.color.state.error,
+        ghost: tokens.color.state.ghost,
+        selection: tokens.color.accent.ui,
+      },
+      { className: css.wireCanvas },
+    );
+    wireHostRef.current = host;
     return () => {
-      layer.dispose();
-      layerRef.current = null;
+      host.dispose();
+      wireHostRef.current = null;
     };
   }, []);
-  useEffect(() => {
-    let raf = 0;
-    const frame = (): void => {
-      const layer = layerRef.current;
-      if (layer === null) return;
-      layer.resize(size.w, size.h, window.devicePixelRatio || 1);
-      if (layer.draw(wireScene)) raf = requestAnimationFrame(frame);
+  useLayoutEffect(() => {
+    wireHostRef.current?.setContent(wireContent);
+  }, [wireContent]);
+  useLayoutEffect(() => {
+    const host = wireHostRef.current;
+    if (host === null) return;
+    const apply = (): void => {
+      host.setSize(size.w, size.h, window.devicePixelRatio || 1);
     };
-    raf = requestAnimationFrame(frame);
+    apply();
+    // A DPR change (window moved to another screen, browser zoom) re-sizes the backing store.
+    const mq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia(`(resolution: ${String(window.devicePixelRatio || 1)}dppx)`)
+        : null;
+    mq?.addEventListener('change', apply);
     return () => {
-      cancelAnimationFrame(raf);
+      mq?.removeEventListener('change', apply);
     };
-  }, [wireScene, size]);
+  }, [size]);
+
+  // Pan/zoom: every viewport change is applied here without rendering (node layer transform, grid,
+  // wire canvas); the minimap and converter glyphs follow it themselves.
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const gridLayer = gridMotionRef.current;
+    // The grid (gridMotion.ts): exact background at rest, a moved compositor layer during pan/zoom.
+    // Plain properties, not custom properties: a custom property on the canvas would be inherited
+    // by every mounted card, so each frame would restyle the whole subtree.
+    const grid = root === null || gridLayer === null ? null : new GridMotion(root, gridLayer);
+    const apply = (v: Viewport): void => {
+      const layer = nodeLayerRef.current;
+      if (layer !== null) layer.style.transform = nodeLayerTransform(v);
+      const { w, h } = store.getState().viewportSize;
+      grid?.move(v, w, h);
+      wireHostRef.current?.setViewport(v);
+    };
+    const v0 = viewportSource.get();
+    const layer = nodeLayerRef.current;
+    if (layer !== null) layer.style.transform = nodeLayerTransform(v0);
+    grid?.rest(v0);
+    wireHostRef.current?.setViewport(v0);
+    const off = viewportSource.subscribe(apply);
+    return () => {
+      off();
+      grid?.dispose();
+    };
+  }, [viewportSource, store]);
 
   // Size.
   useEffect(() => {
@@ -520,7 +591,6 @@ export function GraphCanvas({
     scene,
     indexed,
     wires,
-    viewport,
     selection,
     snap,
     readOnlyReason,
@@ -535,7 +605,6 @@ export function GraphCanvas({
       scene,
       indexed,
       wires,
-      viewport,
       selection,
       snap,
       readOnlyReason,
@@ -572,7 +641,8 @@ export function GraphCanvas({
   const revealNode = useCallback(
     (node: string): void => {
       const attempt = (tries: number): void => {
-        const { scene: sc, viewport: v, size: sz } = latest.current;
+        const { scene: sc, size: sz } = latest.current;
+        const v = store.getState().viewport;
         const rect = nodeRect(sc, node);
         if (rect === null) {
           if (tries > 0)
@@ -594,7 +664,8 @@ export function GraphCanvas({
   // or the nearest free spot, never on top of an existing card (placement.ts).
   const openPaletteFree = useCallback(
     (at: readonly [number, number] | null, fromPort: PortEnd | null) => {
-      const { indexed: ix, viewport: v, size: sz } = latest.current;
+      const { indexed: ix, size: sz } = latest.current;
+      const v = store.getState().viewport;
       const occupied = (area: Rect): boolean => ix.index.query(area).length > 0;
       const want = (card: { readonly w: number; readonly h: number }): readonly [number, number] =>
         at ?? [v.x + sz.w / 2 / v.zoom - card.w / 2, v.y + sz.h / 2 / v.zoom - card.h / 2];
@@ -631,46 +702,51 @@ export function GraphCanvas({
 
   // ------------------------------------------------------------------ hit testing
 
-  const hitTest = useCallback((sx: number, sy: number): HitTarget => {
-    const { scene: sc, indexed: ix, viewport: v, wires: ws, lod: l } = latest.current;
-    const [wx, wy] = screenToWorld(v, sx, sy);
-    const r = PORT_HIT_PX / v.zoom;
-    const near = ix.index.query({ x: wx - r, y: wy - r, w: 2 * r, h: 2 * r });
-    if (l !== 'blocks') {
-      let best: { end: PortEnd; d: number } | null = null;
-      for (const id of near) {
-        const n = sc.nodes.get(id);
-        const g = sc.geometry.get(id);
-        if (n === undefined || g === undefined) continue;
-        for (const a of [...g.inputs, ...g.outputs, ...g.params]) {
-          const d = Math.hypot(n.pos[0] + a.dx - wx, n.pos[1] + a.dy - wy);
-          if (d <= r && (best === null || d < best.d)) best = { end: { node: id, port: a.port }, d };
+  const hitTest = useCallback(
+    (sx: number, sy: number): HitTarget => {
+      const { scene: sc, indexed: ix, wires: ws, lod: l } = latest.current;
+      const v = store.getState().viewport;
+      const [wx, wy] = screenToWorld(v, sx, sy);
+      const r = PORT_HIT_PX / v.zoom;
+      const near = ix.index.query({ x: wx - r, y: wy - r, w: 2 * r, h: 2 * r });
+      if (l !== 'blocks') {
+        let best: { end: PortEnd; d: number } | null = null;
+        for (const id of near) {
+          const n = sc.nodes.get(id);
+          const g = sc.geometry.get(id);
+          if (n === undefined || g === undefined) continue;
+          for (const a of [...g.inputs, ...g.outputs, ...g.params]) {
+            const d = Math.hypot(n.pos[0] + a.dx - wx, n.pos[1] + a.dy - wy);
+            if (d <= r && (best === null || d < best.d)) best = { end: { node: id, port: a.port }, d };
+          }
         }
+        if (best !== null)
+          return { kind: 'port', end: best.end, direction: best.end.port.dir === 'out' ? 'out' : 'in' };
       }
-      if (best !== null) return { kind: 'port', end: best.end, direction: best.end.port.dir === 'out' ? 'out' : 'in' };
-    }
-    const inside = near.filter((id) => {
-      const rect = nodeRect(sc, id);
-      return rect !== null && wx >= rect.x && wx <= rect.x + rect.w && wy >= rect.y && wy <= rect.y + rect.h;
-    });
-    if (inside.length > 0) {
-      // Topmost = last in document order (later cards paint over earlier ones).
-      const order = [...sc.nodes.keys()];
-      inside.sort((a, b) => order.indexOf(a) - order.indexOf(b));
-      const top = inside[inside.length - 1];
-      if (top !== undefined) return { kind: 'node', node: top };
-    }
-    const tol = WIRE_HIT_PX / v.zoom;
-    let bestEdge: { id: EntityId; d: number } | null = null;
-    for (const w of ws) {
-      const b = curveBounds(w.draw.curve);
-      if (wx < b.x - tol || wx > b.x + b.w + tol || wy < b.y - tol || wy > b.y + b.h + tol) continue;
-      const d = distanceToCurve(w.draw.curve, wx, wy);
-      if (d <= tol && (bestEdge === null || d < bestEdge.d)) bestEdge = { id: w.edge.id, d };
-    }
-    if (bestEdge !== null) return { kind: 'edge', edge: bestEdge.id };
-    return { kind: 'empty' };
-  }, []);
+      const inside = near.filter((id) => {
+        const rect = nodeRect(sc, id);
+        return rect !== null && wx >= rect.x && wx <= rect.x + rect.w && wy >= rect.y && wy <= rect.y + rect.h;
+      });
+      if (inside.length > 0) {
+        // Topmost = last in document order (later cards paint over earlier ones).
+        const order = [...sc.nodes.keys()];
+        inside.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+        const top = inside[inside.length - 1];
+        if (top !== undefined) return { kind: 'node', node: top };
+      }
+      const tol = WIRE_HIT_PX / v.zoom;
+      let bestEdge: { id: EntityId; d: number } | null = null;
+      for (const w of ws) {
+        const b = curveBounds(w.draw.curve);
+        if (wx < b.x - tol || wx > b.x + b.w + tol || wy < b.y - tol || wy > b.y + b.h + tol) continue;
+        const d = distanceToCurve(w.draw.curve, wx, wy);
+        if (d <= tol && (bestEdge === null || d < bestEdge.d)) bestEdge = { id: w.edge.id, d };
+      }
+      if (bestEdge !== null) return { kind: 'edge', edge: bestEdge.id };
+      return { kind: 'empty' };
+    },
+    [store],
+  );
 
   // ------------------------------------------------------------------ effects
 
@@ -746,12 +822,12 @@ export function GraphCanvas({
       scene: sc,
       indexed: ix,
       wires: ws,
-      viewport: v,
       selection: sel,
       snap: sn,
       readOnlyReason: ro,
       types: ty,
     } = latest.current;
+    const v = store.getState().viewport;
     const edgeById = (id: EntityId): EdgeDoc | undefined => ws.find((w) => w.edge.id === id)?.edge;
     return {
       viewport: v,
@@ -829,7 +905,7 @@ export function GraphCanvas({
         services.toasts.push({ severity: 'info', message: latest.current.readOnlyReason, key: 'graph:refused' });
         return;
       }
-      const [wx, wy] = screenToWorld(latest.current.viewport, sx, sy);
+      const [wx, wy] = screenToWorld(store.getState().viewport, sx, sy);
       insertReroute(target.edge, wx, wy);
       return;
     }
@@ -937,7 +1013,8 @@ export function GraphCanvas({
     setTabStop(id);
     const el = rootRef.current?.querySelector<HTMLElement>(`[data-node="${CSS.escape(id)}"]`);
     el?.focus({ preventScroll: true });
-    const { scene: sc, viewport: v, size: sz } = latest.current;
+    const { scene: sc, size: sz } = latest.current;
+    const v = store.getState().viewport;
     const rect = nodeRect(sc, id);
     if (rect === null || sz.w === 0) return;
     const view = visibleWorld(v, sz.w, sz.h, -40);
@@ -1113,11 +1190,12 @@ export function GraphCanvas({
 
   const graphName = read.graph.name;
   const tabStopId = tabStop !== null && scene.nodes.has(tabStop) ? tabStop : (visible[0] ?? null);
-  const gridBase = 24 * viewport.zoom;
-  const gridPx = gridBase < 10 ? gridBase * 4 : gridBase;
-  const marquee = interaction.kind === 'marquee' ? marqueeRect(interaction, viewport) : null;
+  const marquee =
+    interaction.kind === 'marquee' && overlayViewport !== null ? marqueeRect(interaction, overlayViewport) : null;
   const cut =
-    interaction.kind === 'cut-wires' ? interaction.points.map((p) => worldToScreen(viewport, p[0], p[1])) : null;
+    interaction.kind === 'cut-wires' && overlayViewport !== null
+      ? interaction.points.map((p) => worldToScreen(overlayViewport, p[0], p[1]))
+      : null;
   const inspected = inspecting === null ? undefined : read.graph.edges.get(inspecting);
   const dropKind = interaction.kind === 'drag-wire' ? interaction.over?.drop.kind : undefined;
 
@@ -1134,11 +1212,6 @@ export function GraphCanvas({
       data-lod={lod}
       data-drop={dropKind}
       data-testid="graph-canvas"
-      style={inlineVars([
-        [css.gridSizeVar, `${String(gridPx)}px`],
-        [css.gridXVar, `${String(-((viewport.x * viewport.zoom) % gridPx))}px`],
-        [css.gridYVar, `${String(-((viewport.y * viewport.zoom) % gridPx))}px`],
-      ])}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
@@ -1161,7 +1234,7 @@ export function GraphCanvas({
         if (ty === '' || readOnlyReason !== null) return;
         e.preventDefault();
         const [sx, sy] = local(e);
-        const [wx, wy] = screenToWorld(latest.current.viewport, sx, sy);
+        const [wx, wy] = screenToWorld(store.getState().viewport, sx, sy);
         const id = newUlid();
         const label = catalogue.get(ty)?.label ?? ty;
         void send(
@@ -1178,7 +1251,8 @@ export function GraphCanvas({
         connected node, Enter on a node opens it, Tab adds a node, Delete removes the selection, F frames it.
         {readOnlyReason === null ? '' : ` Read-only: ${readOnlyReason}`}
       </p>
-      <canvas ref={canvasRef} className={css.wires} aria-hidden="true" />
+      <div ref={gridMotionRef} className={css.gridMotion} aria-hidden="true" />
+      <div ref={wiresRef} className={css.wires} aria-hidden="true" />
       <NodeLayer
         graphId={target.root}
         scene={scene}
@@ -1186,9 +1260,10 @@ export function GraphCanvas({
         types={types}
         diagnostics={diagnostics}
         visible={visible}
+        extent={extent}
         lod={lod}
         readOnly={readOnly}
-        viewport={viewport}
+        ref={nodeLayerRef}
         selected={selection.nodes}
         primary={selection.primary}
         drag={dragMemo}
@@ -1200,7 +1275,13 @@ export function GraphCanvas({
       >
         {paletteGhost !== null && <GhostNode {...paletteGhost} />}
       </NodeLayer>
-      <ConverterGlyphs glyphs={glyphs} preview={previewGlyph} onOpen={setInspecting} />
+      <ConverterGlyphOverlay
+        glyphs={glyphs}
+        viewport={viewportSource}
+        size={size}
+        preview={previewGlyph}
+        onOpen={setInspecting}
+      />
       <div className={css.overlay} aria-hidden="true">
         {marquee !== null && (
           <div
@@ -1277,24 +1358,20 @@ export function GraphCanvas({
           className={css.toolButton}
           aria-label="Zoom out"
           onClick={() => {
-            store.getState().setViewport(zoomAt(viewport, 1 / 1.25, size.w / 2, size.h / 2), performance.now());
+            const st = store.getState();
+            st.setViewport(zoomAt(st.viewport, 1 / 1.25, size.w / 2, size.h / 2), performance.now());
           }}
         >
           −
         </button>
-        <span
-          className={css.zoomReadout}
-          aria-live="polite"
-          aria-label={`Zoom ${String(Math.round(viewport.zoom * 100))} percent`}
-        >
-          {Math.round(viewport.zoom * 100)}%
-        </span>
+        <ZoomReadout store={store} />
         <button
           type="button"
           className={css.toolButton}
           aria-label="Zoom in"
           onClick={() => {
-            store.getState().setViewport(zoomAt(viewport, 1.25, size.w / 2, size.h / 2), performance.now());
+            const st = store.getState();
+            st.setViewport(zoomAt(st.viewport, 1.25, size.w / 2, size.h / 2), performance.now());
           }}
         >
           +
@@ -1349,7 +1426,7 @@ export function GraphCanvas({
           <Minimap
             blocks={blocks}
             bounds={index.bounds()}
-            viewport={viewport}
+            viewport={viewportSource}
             viewportSize={size}
             onNavigate={(x, y) => {
               const v = store.getState().viewport;
@@ -1374,6 +1451,21 @@ export function GraphCanvas({
         />
       )}
     </div>
+  );
+}
+
+/** Interactions that draw screen-space overlays from the viewport (marquee, cut line, dragged wire's glyph). */
+function followsViewport(it: Interaction): boolean {
+  return it.kind === 'marquee' || it.kind === 'cut-wires' || it.kind === 'drag-wire';
+}
+
+/** The zoom percentage: re-renders only itself, and only when the rounded percentage changes. */
+function ZoomReadout({ store }: { readonly store: ReturnType<typeof graphStoreFor> }): ReactElement {
+  const percent = useStore(store, (s) => Math.round(s.viewport.zoom * 100));
+  return (
+    <span className={css.zoomReadout} aria-live="polite" aria-label={`Zoom ${String(percent)} percent`}>
+      {percent}%
+    </span>
   );
 }
 

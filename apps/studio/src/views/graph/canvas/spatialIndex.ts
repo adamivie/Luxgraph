@@ -11,10 +11,19 @@ import { type EntityId } from '@/model';
 
 import { intersects, type Rect } from './viewportMath';
 
+/** Cell coordinates are offset into [0, 2^24) per axis and packed into one safe integer. */
+const CELL_OFFSET = 2 ** 23;
+const CELL_SPAN = 2 ** 24;
+
+function cellKey(x: number, y: number): number {
+  return (x + CELL_OFFSET) * CELL_SPAN + (y + CELL_OFFSET);
+}
+
 export class SpatialIndex {
   readonly #cell: number;
   readonly #rects = new Map<EntityId, Rect>();
-  readonly #buckets = new Map<string, Set<EntityId>>();
+  /** Buckets by packed cell key (numbers: no string building per cell on the per-frame query path). */
+  readonly #buckets = new Map<number, Set<EntityId>>();
   #bounds: Rect | null = null;
   #boundsDirty = false;
 
@@ -27,13 +36,13 @@ export class SpatialIndex {
     return this.#rects.size;
   }
 
-  #cells(r: Rect, fn: (key: string) => void): void {
+  #cells(r: Rect, fn: (key: number) => void): void {
     const c = this.#cell;
     const x0 = Math.floor(r.x / c);
     const y0 = Math.floor(r.y / c);
     const x1 = Math.floor((r.x + r.w) / c);
     const y1 = Math.floor((r.y + r.h) / c);
-    for (let x = x0; x <= x1; x += 1) for (let y = y0; y <= y1; y += 1) fn(`${String(x)},${String(y)}`);
+    for (let x = x0; x <= x1; x += 1) for (let y = y0; y <= y1; y += 1) fn(cellKey(x, y));
   }
 
   /** Inserts or moves a node's rectangle. */

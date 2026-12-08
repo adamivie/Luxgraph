@@ -507,6 +507,11 @@ at `GraphMode`, which mounts the panels.
 | Technique | Detail |
 |---|---|
 | One transform for pan/zoom | the node layer and the dot grid move by CSS transform. Cards are not re-rendered; only the wire canvas redraws (dirty flag, frame scheduler). |
+| Pan/zoom off the React path | the viewport is applied imperatively (node layer transform, wire worker message, grid, minimap, glyph overlay subscribe to it); the canvas re-renders only when the mounted set changes. One inert extent box keeps all cards in one compositor layer (Chromium splits sparse chunks above the composited wire canvas: 92 → 13 layers). |
+| Wires off the main thread | the wire `<canvas>` is transferred to a module worker (`wires.worker.ts`, `OffscreenCanvas`); content and viewport are separate messages, drawn once per frame. Main-thread fallback where `OffscreenCanvas` is missing. |
+| Grid in motion | while the viewport moves the dot grid is a separate layer moved (and scaled within ±20 %) by the compositor; 160 ms after the last change the exact background returns, so resting frames and goldens are unchanged. The grid's size/phase are never inherited custom properties (those restyled every card per frame). |
+| Progressive overscan | on-screen cards mount at once; the overscan ring (¼ screen, `full` LOD) is admitted 8 cards per frame and only while the zoom holds still, so a LOD crossing is no longer one long task. Mounted cards stay until a screen away. |
+| Empty thumbnails | a thumbnail slot mounts its `<canvas>` only once the cache holds a frame (an empty canvas is still a layer re-uploaded every frame). |
 | Virtualisation | `SpatialIndex` (256-unit buckets) answers the visible set for viewport + 1 screen of margin. Only those cards, plus selected and dragged ones, are mounted. A 2 000-node graph at fit-all mounts 0 cards at `blocks` LOD. |
 | LOD with hysteresis | `full` ≥ 0.55 zoom (ports, wired params, thumbnail); `compact` 0.3–0.55 (header + ports); `blocks` < 0.3 (no DOM cards: the wire canvas draws coloured blocks). ±5 % hysteresis. |
 | Deterministic geometry | `nodeGeometry` from descriptor + LOD, cached per node object. No `getBoundingClientRect` on hot paths. |

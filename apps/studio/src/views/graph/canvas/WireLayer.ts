@@ -1,7 +1,9 @@
 /**
  * Imperative wire renderer: one `<canvas>` (2D context, DPR-aware) under the
  * node layer draws every visible wire per animation frame when something
- * changed (viewport, drag, hover, data). Wire colour is the **resolved** type
+ * changed (viewport, drag, hover, data). It runs in the wire worker on the
+ * canvas' transferred `OffscreenCanvas` (`wireHost.ts`), or on the main
+ * thread where that is unavailable. Wire colour is the **resolved** type
  * (07 §8.3, grey "?" when unresolved), width/dash from `PortLook.wire`; the
  * glow is a second, wider low-alpha stroke from the port token (no
  * `shadowBlur`, which is slow); low-FX draws a single stroke. Selected and
@@ -85,9 +87,21 @@ const DASH: Readonly<Record<WireStyle, readonly number[]>> = {
 /** How long an activity pulse brightens a wire (ms; `glow.pulse.activity`). */
 const PULSE_MS = 460;
 
+/** Where wires are drawn: the DOM canvas (main-thread fallback) or its transferred `OffscreenCanvas` (wire worker). */
+export type WireSurface = HTMLCanvasElement | OffscreenCanvas;
+
+type Context2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+function context2d(surface: WireSurface): Context2D | null {
+  // No `HTMLCanvasElement` global in a worker.
+  return typeof HTMLCanvasElement !== 'undefined' && surface instanceof HTMLCanvasElement
+    ? surface.getContext('2d')
+    : (surface as OffscreenCanvas).getContext('2d');
+}
+
 export class WireLayer {
-  readonly #canvas: HTMLCanvasElement;
-  readonly #ctx: CanvasRenderingContext2D | null;
+  readonly #canvas: WireSurface;
+  readonly #ctx: Context2D | null;
   readonly #theme: WireTheme;
   #w = 0;
   #h = 0;
@@ -97,9 +111,9 @@ export class WireLayer {
   readonly #pulses = new Map<EntityId, number>();
   #disposed = false;
 
-  constructor(canvas: HTMLCanvasElement, theme: WireTheme) {
+  constructor(canvas: WireSurface, theme: WireTheme) {
     this.#canvas = canvas;
-    this.#ctx = canvas.getContext('2d');
+    this.#ctx = context2d(canvas);
     this.#theme = theme;
   }
 
@@ -205,14 +219,7 @@ export class WireLayer {
     return t >= 1 ? 0 : 1 - t;
   }
 
-  #stroke(
-    ctx: CanvasRenderingContext2D,
-    c: WireCurve,
-    color: string,
-    width: number,
-    alpha: number,
-    dash: readonly number[],
-  ): void {
+  #stroke(ctx: Context2D, c: WireCurve, color: string, width: number, alpha: number, dash: readonly number[]): void {
     ctx.globalAlpha = alpha;
     ctx.strokeStyle = color;
     ctx.lineWidth = width;

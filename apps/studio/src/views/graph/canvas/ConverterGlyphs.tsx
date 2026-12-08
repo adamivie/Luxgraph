@@ -9,11 +9,13 @@
  * Owner: canvas agent.
  */
 
-import { memo, type ReactElement } from 'react';
+import { memo, type ReactElement, useCallback, useSyncExternalStore } from 'react';
 
 import { type AutoConverterName, chainGlyph, type EntityId } from '@/model';
 
+import { type Viewport } from '../graphEditorStore';
 import * as css from './canvas.css';
+import { intersects, type Rect, type ViewportSource, visibleWorld, worldToScreen } from './viewportMath';
 
 export interface ConverterGlyph {
   readonly edge: EntityId;
@@ -71,3 +73,61 @@ function ConverterGlyphsImpl({ glyphs, onOpen, preview = null }: ConverterGlyphs
 }
 
 export const ConverterGlyphs = memo(ConverterGlyphsImpl);
+
+/** A converter glyph in world space: the curve midpoint and the curve's bounds (for culling). */
+export interface WorldGlyph extends Omit<ConverterGlyph, 'x' | 'y'> {
+  readonly wx: number;
+  readonly wy: number;
+  readonly bounds: Rect;
+}
+
+/** The glyphs of wires on screen, at their screen positions. */
+export function placeGlyphs(
+  glyphs: readonly WorldGlyph[],
+  v: Viewport,
+  size: { readonly w: number; readonly h: number },
+): readonly ConverterGlyph[] {
+  const view = visibleWorld(v, size.w, size.h, 0);
+  const out: ConverterGlyph[] = [];
+  for (const g of glyphs) {
+    if (!intersects(g.bounds, view)) continue;
+    const [x, y] = worldToScreen(v, g.wx, g.wy);
+    out.push({ edge: g.edge, chain: g.chain, lossy: g.lossy, description: g.description, x, y });
+  }
+  return out;
+}
+
+export interface ConverterGlyphOverlayProps {
+  readonly glyphs: readonly WorldGlyph[];
+  readonly viewport: ViewportSource;
+  readonly size: { readonly w: number; readonly h: number };
+  readonly onOpen: (edge: EntityId) => void;
+  readonly preview?: ConverterGlyphsProps['preview'];
+}
+
+/**
+ * The converter glyphs following the viewport: only this overlay re-renders on pan/zoom (and not
+ * at all while no wire needs a glyph), not the canvas.
+ */
+export function ConverterGlyphOverlay({
+  glyphs,
+  viewport,
+  size,
+  onOpen,
+  preview = null,
+}: ConverterGlyphOverlayProps): ReactElement {
+  const subscribe = useCallback(
+    (fn: () => void) =>
+      viewport.subscribe(() => {
+        fn();
+      }),
+    [viewport],
+  );
+  const empty = glyphs.length === 0;
+  const snapshot = useCallback(() => (empty ? null : viewport.get()), [empty, viewport]);
+  const v = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const placed = v === null || size.w === 0 ? NO_GLYPHS : placeGlyphs(glyphs, v, size);
+  return <ConverterGlyphs glyphs={placed} preview={preview} onOpen={onOpen} />;
+}
+
+const NO_GLYPHS: readonly ConverterGlyph[] = [];
