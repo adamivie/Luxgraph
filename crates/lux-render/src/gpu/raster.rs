@@ -251,6 +251,10 @@ pub struct ImagePass {
 impl ImagePass {
     /// A builder for `desc` (resolved when the instance's GPU runtime is built).
     #[must_use]
+    #[allow(
+        clippy::new_ret_no_self,
+        reason = "seam API (M1c-B1 §11.4): the pass is built later against the executor"
+    )]
     pub fn new(desc: ImagePassDesc) -> Box<dyn GpuPassBuilder> {
         Box::new(ImagePassBuilder { desc })
     }

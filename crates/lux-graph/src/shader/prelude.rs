@@ -120,7 +120,9 @@ fn member_value(m: &ParamMember) -> String {
         MemberType::U32 => format!("u32(max(floor(p[{o}u] + 0.5), 0.0))"),
         MemberType::Bool => format!("p[{o}u] > 0.5"),
         MemberType::VecF(n) => {
-            let c: Vec<String> = (0..u32::from(n)).map(|k| format!("p[{}u]", o + k)).collect();
+            let c: Vec<String> = (0..u32::from(n))
+                .map(|k| format!("p[{}u]", o + k))
+                .collect();
             format!("vec{n}<f32>({})", c.join(", "))
         }
     }

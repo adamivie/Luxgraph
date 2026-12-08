@@ -311,7 +311,9 @@ fn texture_kernels_emit_in_their_domain_and_validate() {
         for (ki, k) in ci.program.kernels.iter().enumerate() {
             let io = &ci.program.plan.kernel_io[ki];
             let targets: &[Option<TexelTarget>] = match io.domain {
-                Domain::Texels { .. } => &[Some(TexelTarget::Storage), Some(TexelTarget::Attachment)],
+                Domain::Texels { .. } => {
+                    &[Some(TexelTarget::Storage), Some(TexelTarget::Attachment)]
+                }
                 _ => &[None],
             };
             for target in targets {
@@ -344,7 +346,11 @@ fn texture_kernels_emit_in_their_domain_and_validate() {
                     }
                     None if w.io.contains(&IoBinding::TextureIn) => {
                         // One shared sample per (texture, UV, level); alpha from `.w`.
-                        assert!(w.source.contains("lx_tex_sample_level(tex0"), "{}", w.source);
+                        assert!(
+                            w.source.contains("lx_tex_sample_level(tex0"),
+                            "{}",
+                            w.source
+                        );
                         assert!(w.source.contains("= ts0.w;"), "{}", w.source);
                         assert_eq!(w.source.matches("lx_tex_sample_level(tex0").count(), 1);
                         sampling_kernels += 1;

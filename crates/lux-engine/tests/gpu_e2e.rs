@@ -168,7 +168,8 @@ fn kernel_project_renders_identically_on_cpu_and_gpu() {
 }
 
 /// The shipped demo (rainbow/chase blend, sparkle with a selection mask): kernels on the GPU,
-/// the built-in blend graph through CPU evaluation + upload, mixed on the GPU.
+/// the built-in blend as a GPU `BlendPass` (M1c-B1 §4.6), mixed on the GPU: no graph falls
+/// back to the CPU.
 #[test]
 fn demo_project_renders_identically_on_cpu_and_gpu() {
     let Some(ctx) = gpu_or_skip("demo_project_renders_identically_on_cpu_and_gpu") else {
@@ -199,6 +200,7 @@ fn demo_project_renders_identically_on_cpu_and_gpu() {
         .filter(|i| matches!(i, GpuInstance::Upload))
         .count();
     assert_eq!(fallbacks, uploads);
+    assert_eq!(uploads, 0, "{:?}", gpu.show().diagnostics);
     let cpu = render(prepared(&project, None), FRAMES, |_, _| {});
     let gpu = render(gpu, FRAMES, |_, _| {});
     drop(cap);

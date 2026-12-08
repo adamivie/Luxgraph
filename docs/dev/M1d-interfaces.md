@@ -532,7 +532,7 @@ These connect to the M1a compiler thread and `lux-api`.
 | V1 | 01 §25 lists `EngineCaps` in lux-engine/lux-render | Defined in `lux_graph::caps`, re-exported by the engine | Compiler needs it without wgpu (D2) |
 | V2 | 02 §2 puts naga glue in `lux-render` | `lux_graph::shader_node` | Reflection is compile-side and GPU-free (D6) |
 | V3 | M1d plan implied a GPU crate | `lux_render::gpu` module | Root manifest members are Foundation-owned; extraction path documented (D1) |
-| V4 | 02 §10 shader nodes on every backend | No CPU interpreter for user WGSL in M1: CPU backend outputs transparent black + `W0702` | A WGSL interpreter is out of scope; engine stays functional without GPU |
+| V4 | 02 §10 shader nodes on every backend | No CPU interpreter for user WGSL in M1. **Since M1c-B1:** shader node types declare `backends() = GPU`; on the CPU backend the build gate reports `E0501` at the node (black), the show adds `W0503` per instance (spec F25), and `graph.diagnostics` reports `E0501` for graphs nothing plays. `W0702` is no longer emitted | A WGSL interpreter is out of scope; engine stays functional without GPU |
 | V5 | 05 §6.4 `MeterBlock.limiter` | Removed | 09 D7 removes the strobe limiter |
 | V6 | 05 §4.3 `MasterOut` "strobe limiter" | Epilogue is grand master → fade-to-black → flash → sanitize | 09 D7 |
 | V7 | 05 §6.4 `color_avg: [f16; 3]` | `[f32; 3]` in Rust; f16 only on the wire | No `f16` type on stable MSRV 1.88 |
@@ -845,6 +845,8 @@ whole show on the CPU" clause of V20.
   the source first, so an invalid edit is rejected and the last good source keeps rendering.
 * CPU behaviour (V4): build reports `W0702` and the node is disabled (transparent black). GPU
   execution of user WGSL is not lowered yet, so this holds on both backends (see gaps).
+  **Superseded by "Completion (shader: M1c-B1)" below** (GPU execution; `E0501` + `W0503` on the
+  CPU backend).
 * Hot reload: `lux_engine::shader_watch::ShaderWatch`, a `lux-shader-watch` thread (no RT
   thread) that polls the files named by shader nodes (mtime + length, 250 ms, blocking waits on
   a channel, no sleep) and reports changed text. The Control service syncs the watch set when the
@@ -1043,3 +1045,195 @@ engine, and the seams fixed on the way.
   its shader node off the tracks. It exercises hot reload and validation only.
 * `examples/neon-garden/shaders/` is not a project directory the loader owns, so `validate`
   prints the informational `I0802` for it.
+
+## Completion (texture: M1c-B1 §4, GPU texture path and per-step mixing)
+
+Appended by the M1c-B1 texture agent. Texture graphs, graphs with a CPU node and graphs with
+`comp.blend` now run on the GPU backend instead of the per-graph `I01-GPU-FALLBACK`. The
+integration section's "Texture and fire graphs fall back to the CPU" no longer holds:
+`showcase.rs` now requires every played graph on the GPU.
+
+### What runs where
+
+* **Texel kernels** (`Step::TexelKernel`: `field_to_tex` with its fused upstream field) are
+  emitted in the plan's `Domain::Texels { w, h }` (`EmitDomain::Texels`): one invocation per
+  texel, 16×16 workgroups, positions from the texture's texel table (`gpu::texture::TexelSet`,
+  bound as group 1 through `KernelBinding.columns`).
+  * Adapters with `rgba16float` storage: `textureStore` into the texture
+    (`IoBinding::TextureOut`).
+  * Without (`GpuCaps.storage_rgba16f = false`): packed f16 texels into a row-padded buffer
+    (`IoBinding::TexelBuf`, rows of `abi::texel_row_texels(w)`), then `copy_buffer_to_texture`.
+    **Deviation:** §4.1 named a fragment-pass fallback; the buffer + copy keeps one emitter and
+    one arithmetic path for both targets. Forced in tests by `GpuOptions::no_storage_textures`
+    (env `LUX_GPU_NO_STORAGE_TEXTURES=1`).
+  * A disabled texel kernel (fault) clears every level of its texture (`TextureClear`, load-clear
+    render passes: `CLEAR_TEXTURE` is not a required feature).
+* **Mips:** `RenderPlan::build` adds `PlanStep::GenerateMips` after a GPU texel kernel into a
+  mipped texture; `gpu::texture::MipChain` renders each level from the previous one with a 2×2
+  box (`SystemKernels.mip`), matching `CpuImage::downsample_into` (edge clamp, odd sizes).
+* **Sampling:** `SampleTex` lowers to the prelude's `lx_tex_sample_level` (manual bilinear /
+  trilinear with `textureLoad`, clamp-to-edge, non-finite UV → 0, non-finite LOD → level 0;
+  identical arithmetic to `CpuImage::sample_level`). One sample is shared by the channels of the
+  same (texture, UV, LOD); W reads 0 and alpha is `.w` (`wgsl::tex_channel`).
+* **`comp.blend`** (`Step::Builtin`) is a `gpu::blend_pass::BlendPass`: copy `a`, composite `b`
+  with the node's `mode` / `opacity` read from the composed param block every frame, with the
+  CPU arm's edge rules (NaN/negative mode → `Normal`, ≥ `BlendMode::ALL.len()` →
+  `BlendMode::default()`, opacity NaN → 0, clamped).
+* **Per-step CPU/GPU mixing (§4.6):** `RenderPlan.cpu_steps` marks program steps that run on
+  the CPU (the GPU backend: `Step::Cpu`, e.g. `gen.fire`). `gpu_show::partition_instance` runs
+  `GraphRuntime::eval_partition` (control parts + those steps) and stages each `Upload` source;
+  the upload lands in the same tick (no latency). Upload destinations are pinned (queue writes
+  land before the tick's commands, so they must not alias). Each CPU node is reported with a
+  node-targeted `I01-GPU-FALLBACK`.
+  * GPU → CPU edges get `ReadbackIssue` at the end of the plan and `ReadbackFrameConsume` at the
+    start (consumed by `GpuGraphRuntime::consume_frame_readbacks` into the CPU frame register),
+    the source pinned, the node listed in `RenderPlan.latent` and reported with `W0502`
+    (`gpu_show::codes::GPU_CPU_LATENCY`). No built-in node creates such an edge today (the only
+    CPU node has no inputs); the plan side is unit-tested.
+* **Node passes** are built against the runtime through `executor::GpuPassBuilder` /
+  `PassBuildCx` (params, frame and derived buffers, sampler, dummy texture, resource
+  resolution); `GpuGraphDesc.pass_builders`. `raster::ImagePass::new(ImagePassDesc)` is the
+  Image-shader seam (render pass into level 0, `GenerateMips` follows); its ABI is documented in
+  `gpu/raster.rs`. `gpu_show` calls `gpu_shader::build_shader_passes` at `// SEAM: shader
+  passes`; a `ShaderImage` node without a builder sends its graph to the CPU fallback.
+
+### Tests
+
+* `lux-graph`: `plan::tests::{cpu_to_gpu_edge_uploads_same_tick,
+  gpu_to_cpu_edge_reads_back_with_latency, gpu_texel_kernel_regenerates_mips}`;
+  `tests/wgsl.rs::texture_kernels_emit_in_their_domain_and_validate` (both texel targets,
+  channel mapping, one shared sample).
+* `lux-render/tests/gpu_texture.rs` (lavapipe, `tex_tol`):
+  `mip_chain_matches_cpu_downsample_per_level` (8², 7×5, 13×1, 1×9, 64×33, 3², 1²),
+  `sampling_helpers_match_cpu_bilinear_and_trilinear` (in / out of range, non-finite UV and LOD,
+  LOD past the last level), `blend_pass_matches_cpu_blend_for_every_mode` (17 modes, edge
+  modes and opacities), `tex_tol_stages_follow_the_contract`.
+* `lux-engine/tests/gpu_texture_e2e.rs`: `project` bilinear and mip at LOD 0 / 1.5 / 3 / 12,
+  unfused and fused, on both texel targets; `tex_as_field` fused == unfused == CPU;
+  `gen.fire` → kernel without latency (node-level I01, no W0502).
+* `gpu_e2e.rs`: the catalogue sweep runs its texture nodes on the GPU; the demo's blend graph
+  is required on the GPU. `zero_alloc.rs::gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free`.
+
+### Known gaps (texture)
+
+* `node_tap` previews still send the tapped graph to the CPU fallback (GPU taps through
+  readback are not implemented).
+* A faulted `comp.blend` node (CPU: output cleared) is not mirrored on the GPU blend pass,
+  which keeps blending; built-in blend has no fault source today.
+* Hardware `textureSample` filtering (user Image shaders) has no table bound; see M1c-B1 §4.4.
+
+## Completion (shader: M1c-B1, row 02-21)
+
+Plan: `docs/dev/M1c-B1-shaders.md` (§1–§3, §5–§9; the texture half is "Completion (texture)").
+Row 02-21 is PASS in M1d-VERIFICATION.
+
+### Grammar, reflection, rewrite (`lux-graph/src/shader/`)
+
+* `directives.rs`: the 02 §10.3 `//! lux.*` grammar (`lux.node name=… loop_limit=… loop_budget=…`,
+  `lux.param NAME : TYPE = DEFAULT range(a,b) curve(…) label(…) unit(…) doc(…)`, `lux.input`,
+  `lux.output … size(w,h)`). Other `//!` lines are documentation. Legacy `//! @param` / `@kind`
+  is **E0701** "legacy directive '@param' — use '//! lux.param NAME : TYPE = DEFAULT range(a,b)'
+  (see docs/spec/02-node-graph.md §10.3)" at the line; unknown kinds / attributes are **W0703**.
+  `loop_limit` default 4096 (1..=65536), `loop_budget` default 2^20 (1..=2^24); no other caps.
+  `semantic_hash` = sha256 of the source with every `//!` line blanked.
+* `source_map.rs`: naga spans → user line and UTF-16 column (`SourceSpan` on `Diagnostic`, also
+  `wire::Diagnostic.span`). Errors inside the prelude are reported at line 1 "(inside prelude
+  helper `fn`)", errors in the generated wrapper "(in the generated call wrapper)".
+* `prelude.wgsl` / `prelude.rs`: `LuxCtx` (02 §10.2), `LuxFrame`, helpers (`lux_hash11/21/31/33`,
+  `lux_hashf11/31`, `lux_noise3` = `Op::Noise3`, `lux_fbm3`, `lux_worley3`, `lux_hsv2rgb`,
+  `lux_rgb2hsv`, `lux_rotate2`, `lux_palette`), with Rust twins in `prelude_ref.rs` (hashes bit
+  exact). The generated header declares `lux_load(frame, index)` and the frame-input constants;
+  the wrapper `lux_call(ctx, i, n, params, own, mode)` (Field / Pixel) or
+  `lux_image_call(uv, px, params, frame)` (Image) fills the params, the loop budget and the
+  own-pixel values and calls `field` / `pixel` / `image`.
+* `reflect.rs`: flavour detection (`field` / `pixel` / `image`; `@compute` is **E0706**),
+  signatures, the param type table (f32, i32, u32, bool, enum, color, vec2..4; reserved member
+  names `source`, `file`, `width`, `height`), resources (one uniform params struct,
+  `texture_2d<f32>`, sampler; anything else E0701), the `LuxCtx` field mask (fields read decide
+  the IR attrs computed; `normal` reads zero with **I0705**), frame inputs (Pixel only; unused
+  inputs W0703) and the own-pixel / neighbour classification of every `lux_load`.
+* `loop_guard.rs`: per `Statement::Loop` a counter reset before the loop and checked at the head
+  of each pass (`> loop_limit` breaks), plus the shared per-invocation `lux_budget` (checked
+  before the decrement, never wraps). A `for` loop's condition test is part of its body, so a
+  loop of `n` iterations makes `n + 1` passes (documented values in `gpu_shaders.rs`).
+* `rewrite.rs`: builds the `ShaderTemplate` (module = prelude + header + user + wrapper,
+  compacted; probe-emitted once so emission cannot fail later). The template cache is keyed by
+  the semantic hash, so a directive-only edit reuses the module and emits identical WGSL.
+* `emit.rs`: per-instance emission with the prefix `u<h8>_n<slot>_` on every module-scope name
+  and the resources rebound in group 2 (textures + sampler slots; for opaque Pixel shaders each
+  frame input's `rgbw` + `a` buffers). Declarations the compacted module dropped (an unsampled
+  texture, a sampler slot without a user sampler, a frame's α buffer) are re-added so the
+  kernel's binding layout matches its io list exactly.
+* `lower.rs`: `ShaderKernelNode` (Field / Pixel → `ShaderCall` / `CallArg` / `ShaderOut` IR ops
+  fused into kernels; `grid`, `grid_size`, `prop_rand` from compile-time per-pixel masks; `time`,
+  `beat`, `dt` from three derived slots computed in f64), `ShaderClock` and `image_module` for the
+  Image flavour's `ImagePass` (texture agent ABI).
+
+### Deviations (recorded here)
+
+* **Per-instance prefix** instead of 02 §10.3's `user_<hash>_field`: two instances of one shader
+  can share a kernel with different param offsets and bindings.
+* **Params store** instead of threading a params pointer through user functions: every
+  `params.member` access is redirected to a module-private `lux_pstore` filled by the wrapper
+  per invocation (equivalent per invocation; no signature rewriting of user helpers).
+* **Pixel α = 1**: a Pixel shader returns RGBW; the node's α is 1 (Field `vec4` likewise; Field
+  `f32` is `[v, 0, 0, 0]` with α 1). Image shaders write premultiplied RGBA into a texture.
+* `lux.input NAME : texture canvas(id)` is parsed and reported **W0703** "not supported in M1".
+
+### Engine, commands, API
+
+* `CompileCx.backend`; the build gate reports `E0501` for GPU-only types on the CPU;
+  `lux_engine::compile` adds `W0503` per instance (code `codes::GPU_ONLY_IN_CPU_SHOW`). The
+  per-graph cache key folds in `lux_graph::shader::suspect_generation()`.
+* `lux_graph::compile::check_on(graph, registry, backend)` and
+  `lux_graph::quickfix::diagnose_on(…, backend)`: `graph.diagnostics` now passes the installed
+  epoch's backend (`graph_fixes::graph_diagnostics(doc, p, backend)`), reporting `E0501` and every
+  `NodeType::check` output for graphs that are not playing.
+* `lux_engine::shader_guard` (new): armed → trusted (after 2 s on a live GPU epoch) → suspect
+  (device lost while armed, or armed at startup), persisted with fsync in
+  `state_dir()/shader_guard.json` before an epoch with new shaders is installed (served engine;
+  `BackendOptions.shader_guard`, `None` = in memory). Suspects build black with **W0704**.
+* `GraphCommand::SetShaderSource` gains `params: Option<Map>` (`None` reconciles: same name with
+  a value valid for the new declaration is kept, everything else reads its default; `Some` sets
+  the params exactly). The inverse records the full previous `(source, params)`.
+* `GraphCommand::AddShaderNode { graph, id?, source?, file?, pos, params?, label?, index? }`:
+  the engine computes the type ref; the Control service reads a project-relative `file` into
+  `source` before applying (`shader_watch::resolve_shader_files`; `..` / absolute paths refused).
+* API (`lux-api` proto + `apps/studio/src/gen/proto.ts`): `graph.node_types { graph? }` →
+  `{ types }` (descriptor JSON, now with `backends` and `ui.curve`), `shader.reflect { source }`
+  → `{ ty?, descriptor?, diagnostics }` (spans), `shader.enable { ty }` → `{ was_suspect }`
+  (permission `doc.edit`; `ControlHost::shader_enable`).
+* `gpu_show` maps user shader io (`TextureIn` / `FrameIn`) like the kernel's own; Image shaders
+  are `ImagePass` steps built by `lux_engine::gpu_shader::build_shader_passes` (E0707 for an
+  output above `max_texture_dimension_2d`).
+
+### Example
+
+* `examples/neon-garden/shaders/pulse.wgsl` migrated to the new grammar (Pixel flavour, same
+  visual); GR0008 embeds it with the sha256 type ref (`lux-graph/tests/neon_garden_shader.rs`,
+  regenerated with `LUX_UPDATE_GEN=1`) and plays on the new track "Pulse shader" (TR0004, Add).
+  `showcase.rs` checks CPU/GPU parity without that track and the track separately.
+
+### Tests
+
+* `lux-graph`: shader unit tests (`shader/tests.rs`, `directives`, `source_map`, `loop_guard`,
+  `prelude`, `prelude_ref`), the corpus round trip (`tests/shader_corpus/*.wgsl`),
+  `tests/completion.rs` (E0501 / E0706 / legacy E0701), `tests/neon_garden_shader.rs`.
+* `lux-engine`: `tests/gpu_shaders.rs` (lavapipe), `tests/shader_commands.rs`,
+  `tests/shader_api.rs`, `showcase.rs::pulse_shader_track`, `shader_guard` unit test.
+
+### Known gaps (shader)
+
+* A shader that passes naga validation but is rejected by the wgpu pipeline build makes the
+  whole epoch fall back to the CPU (`W01-GPU-BUILD`) instead of keeping the previous program
+  with an `E0701` "GPU pipeline rejected shader" (M1c-B1 §6 step 4).
+* The automatic GPU re-init worker after a device loss (M1c-B1 §7.2, 1 s / 5 s / 30 s backoff)
+  is not implemented: the backend stays on the CPU until restart or an explicit retry, as
+  before. Suspects are recorded and honoured on the next GPU process.
+* Disarming is time based (2 s on a live GPU epoch without a loss), not counted from
+  downloaded frames.
+* The device-loss → suspect → `shader.enable` path is tested at the compiler / guard level
+  (`gpu_shaders.rs`), not through a served engine.
+* The Naga "original vs emitted produce identical outputs on hardware" corpus check is covered
+  by the CPU-side round trip plus the per-flavour GPU twins, not by a separate GPU corpus run.
+

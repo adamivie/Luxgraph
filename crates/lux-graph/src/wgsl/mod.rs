@@ -667,7 +667,11 @@ pub fn emit_program(
     let body_end = w.lines().count() as u32;
     let mut io_ports: Vec<u16> = Vec::with_capacity(io.len());
     io_ports.extend(frames.iter().map(|p| u16::try_from(*p).unwrap_or(u16::MAX)));
-    io_ports.extend(textures.iter().map(|p| u16::try_from(*p).unwrap_or(u16::MAX)));
+    io_ports.extend(
+        textures
+            .iter()
+            .map(|p| u16::try_from(*p).unwrap_or(u16::MAX)),
+    );
     io_ports.extend(user_io.iter().map(|u| u.port));
     io_ports.resize(io.len(), u16::MAX);
     Ok(WgslKernel {

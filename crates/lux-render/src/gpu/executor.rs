@@ -312,7 +312,6 @@ pub trait GpuPassBuilder: Send + std::fmt::Debug {
     fn build(self: Box<Self>, cx: &PassBuildCx<'_>) -> Result<Box<dyn GpuPass>, GpuBuildError>;
 }
 
-
 /// What one group-2 I/O binding of a kernel is bound to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -1560,7 +1559,7 @@ impl GpuGraphRuntime {
     /// destinations were refreshed. RT-safe: no allocation.
     pub fn consume_frame_readbacks(&mut self, mut f: impl FnMut(ResSlot, &[u8])) -> usize {
         let mut n = 0usize;
-        for step in self.plan.steps.iter() {
+        for step in &self.plan.steps {
             if let PlanStep::ReadbackFrameConsume { ring, dst } = *step
                 && let Some(Some(r)) = self.rings.get_mut(usize::from(ring))
             {

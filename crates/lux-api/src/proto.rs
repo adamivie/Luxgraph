@@ -1148,6 +1148,60 @@ pub struct GraphDiagnosticsResult {
     pub diagnostics: Vec<GraphDiagnosticInfo>,
 }
 
+/// `graph.node_types` params (M1c-B1 §8): node type descriptors for the editor.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct GraphNodeTypesParams {
+    /// Graph whose shader node types are included (built-in types only if absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<String>,
+}
+
+/// `graph.node_types` result: descriptor JSON (the shape of the 02-20 descriptor export,
+/// `apps/studio/src/gen/nodes.ts` `NodeDescriptor`), sorted by type ref.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GraphNodeTypesResult {
+    /// Built-in descriptors plus the shader node types the graph uses.
+    #[specta(type = Vec<Unknown>)]
+    pub types: Vec<Value>,
+}
+
+/// `shader.reflect` params (M1c-B1 §8): reflect a WGSL source without changing anything.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShaderReflectParams {
+    /// WGSL source with `//! lux.*` directives.
+    pub source: String,
+}
+
+/// `shader.reflect` result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShaderReflectResult {
+    /// Node type ref (`user.shader:<sha256>`), absent when the source does not reflect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ty: Option<String>,
+    /// Descriptor JSON of the node type (as in `graph.node_types`), when it reflects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Unknown>)]
+    pub descriptor: Option<Value>,
+    /// Every diagnostic, with source spans.
+    pub diagnostics: Vec<wire::Diagnostic>,
+}
+
+/// `shader.enable` params (M1c-B1 §7.2): re-enable a shader suspected of losing the GPU.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShaderEnableParams {
+    /// Node type ref (`user.shader:<sha256>`).
+    pub ty: String,
+}
+
+/// `shader.enable` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShaderEnableResult {
+    /// `true` if the shader was suspect (it is armed again and rebuilds on the GPU).
+    pub was_suspect: bool,
+}
+
 /// `stage.pixel_geometry` params / REST query (07 R2).
 #[derive(
     Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,

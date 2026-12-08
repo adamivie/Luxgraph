@@ -165,6 +165,16 @@ pub trait ControlHost: Send {
         None
     }
 
+    /// `shader.enable` (M1c-B1 §7.2): clears the device-loss suspicion of shader type `ty` and
+    /// recompiles; `Ok(true)` if it was suspect.
+    ///
+    /// # Errors
+    /// `invalid_params` for an unknown type; "not available" without a shader guard.
+    fn shader_enable(&mut self, ty: &str) -> Result<bool, LuxError> {
+        let _ = ty;
+        Err(unavailable("shader.enable"))
+    }
+
     /// `output.test_pattern` (07 R10): start or stop a Render overlay.
     ///
     /// # Errors
@@ -427,6 +437,8 @@ impl ControlService {
                         graph: r.graph,
                         node: r.node,
                         source: r.source,
+                        // Reconcile the params with the new declarations (M1c-B1 §6).
+                        params: None,
                     },
                 )],
                 label: Some("Reload shader".into()),
@@ -561,6 +573,15 @@ impl ControlService {
                 }
                 let mut env = env.clone();
                 env.client = client;
+                // `AddShaderNode { file }`: read the file into `source` before the command is
+                // applied, so the journal records a self-contained command (M1c-B1 §8).
+                let root = self.host.project_root();
+                if let Err(e) =
+                    crate::shader_watch::resolve_shader_files(&mut env.commands, root.as_deref())
+                {
+                    req.respond(Err(e));
+                    return;
+                }
                 let r =
                     self.processor
                         .apply(env, &req.origin, catalog.as_ref(), session.strict, now);
@@ -729,9 +750,27 @@ impl ControlService {
                 .graph_types(self.processor.doc(), p)
                 .map(ControlResponse::Json),
             RequestBody::GraphDiagnostics(p) => {
-                crate::graph_fixes::graph_diagnostics(self.processor.doc(), p)
+                // The backend of the installed epoch (CPU until a GPU epoch is installed).
+                let backend = match self.status().backend.map(|b| b.kind) {
+                    Some(lux_api::proto::RenderBackendKind::Gpu) => {
+                        lux_graph::caps::BackendKind::Gpu
+                    }
+                    _ => lux_graph::caps::BackendKind::Cpu,
+                };
+                crate::graph_fixes::graph_diagnostics(self.processor.doc(), p, backend)
                     .map(ControlResponse::Json)
             }
+            RequestBody::GraphNodeTypes(p) => {
+                crate::graph_fixes::node_types(self.processor.doc(), p).map(ControlResponse::Json)
+            }
+            RequestBody::ShaderReflect(p) => {
+                crate::graph_fixes::shader_reflect(p).map(ControlResponse::Json)
+            }
+            RequestBody::ShaderEnable(p) => self.host.shader_enable(&p.ty).and_then(|was| {
+                serde_json::to_value(lux_api::proto::ShaderEnableResult { was_suspect: was })
+                    .map(ControlResponse::Json)
+                    .map_err(LuxError::internal)
+            }),
             RequestBody::PixelGeometry(p) => {
                 self.host.pixel_geometry(p).map(ControlResponse::Bytes)
             }

@@ -6,8 +6,10 @@
 //! Semantics are the CPU runtime's (`crate::runtime`, `Step::Builtin`):
 //! `out = a` (transparent black when `a` is unconnected), then, when `b` is connected,
 //! `out = blend(mode, out, b, opacity, gain = 1)` with `opacity` NaN → 0 and clamped to
-//! `[0, 1]`, and `mode` the param read like `BlendMode::from_index(m as u16)` (truncation,
-//! negative or out of range → `Normal`). `mode` and `opacity` are read every frame from the
+//! `[0, 1]`, and `mode` the param read like `BlendMode::from_index(m as u16)
+//! .unwrap_or_default()`: truncation, negative and NaN saturate to index 0 (`Normal`), indices
+//! past the last mode (`BlendMode::ALL.len()` and up, `+∞` included) fall back to
+//! `BlendMode::default()`. `mode` and `opacity` are read every frame from the
 //! instance's composed param block (modulation and wiring apply), at offsets fixed at build.
 //!
 //! **Owner:** texture agent.
@@ -15,6 +17,8 @@
 use std::sync::OnceLock;
 
 use lux_graph::plan::ResSlot;
+
+use crate::blend::BlendMode;
 
 use super::encoder::{FrameEncoder, workgroups};
 use super::executor::{GpuBuildError, GpuPass, GpuPassBuilder, PassBuildCx};
@@ -39,8 +43,8 @@ struct BlendCfg {
     has_a: u32,
     has_b: u32,
     n: u32,
-    pad0: u32,
-    pad1: u32,
+    modes: u32,
+    fallback: u32,
     pad2: u32,
 }
 @group(0) @binding(0) var<storage, read> params: array<f32>;
@@ -68,7 +72,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var mode = 0u;
         if (cfg.mode_off != 0xffffffffu) {
             let m = params[cfg.mode_off];
-            if (m >= 0.0 && m < 17.0) { mode = u32(m); }
+            if (m >= f32(cfg.modes)) {
+                mode = cfg.fallback;
+            } else if (m >= 0.0) {
+                mode = u32(m);
+            }
         }
         var o = 1.0;
         if (cfg.opacity_off != 0xffffffffu) {
@@ -115,6 +123,10 @@ pub struct BlendPass {
 impl BlendPass {
     /// A builder for `desc` (resolved against the instance's executor at build).
     #[must_use]
+    #[allow(
+        clippy::new_ret_no_self,
+        reason = "seam API: a pass is built later against the executor (`GpuPassBuilder`)"
+    )]
     pub fn new(desc: BlendPassDesc) -> Box<dyn GpuPassBuilder> {
         Box::new(desc)
     }
@@ -144,8 +156,11 @@ impl GpuPassBuilder for BlendPassDesc {
                 u32::from(d.a.is_some()),
                 u32::from(d.b.is_some()),
                 n,
-                0,
-                0,
+                BlendMode::ALL.len() as u32,
+                BlendMode::ALL
+                    .iter()
+                    .position(|m| *m == BlendMode::default())
+                    .unwrap_or(0) as u32,
                 0,
             ];
             let cfg = device.create_buffer(&wgpu::BufferDescriptor {

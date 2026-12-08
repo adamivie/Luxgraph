@@ -30,7 +30,7 @@ pub fn method_permission(method: &str) -> Option<&'static str> {
         "sys.shutdown" | "sys.config.set" | "auth.pairing.start" => P::SYS_ADMIN,
         "cmd.apply" | "txn.begin" | "txn.commit" | "txn.abort" | "undo" | "redo"
         | "history.jump" | "live.capture" | "asset.upload.begin" | "asset.upload.end"
-        | "patch.fix" => P::DOC_EDIT,
+        | "patch.fix" | "shader.enable" => P::DOC_EDIT,
         "gesture.begin" | "gesture.update" | "gesture.end" | "live.set" | "live.release"
         | "live.trigger" => P::LIVE_SET,
         m if m.starts_with("transport.") => P::LIVE_TRANSPORT,

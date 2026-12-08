@@ -73,9 +73,52 @@ pub(crate) fn render(
     out
 }
 
+/// Parity bound of a chain whose value passes through a texture (M1c-B1 §4.4): [`tolerance`]
+/// for the frame path, plus the texture path's [`tex_tol::tex_tol`] stages for texels of
+/// magnitude ≤ `tex_max` in a texture at most `size` texels wide or high, sampled at mip level
+/// ≤ `lod`: the level-0 f16 store, `ceil(lod)` box levels, the bilinear sample and the
+/// trilinear mix. Like [`tolerance`] the texture term is relative above 1 (downstream gains
+/// scale a value and its error alike).
+pub(crate) fn tex_tolerance(cpu: f32, tex_max: f32, size: u32, lod: f32) -> f32 {
+    use tex_tol::{TexStage, tex_tol};
+    let m = tex_max;
+    let mut t = tex_tol(TexStage::Store { e_field: 0.0, v: m });
+    let levels = lod.max(0.0).ceil() as u32;
+    for _ in 0..levels {
+        t = tex_tol(TexStage::Mip {
+            taps: [m; 4],
+            tols: [t; 4],
+        });
+    }
+    let x = size as f32;
+    let s = tex_tol(TexStage::Sample {
+        taps: [m, 0.0, 0.0, m],
+        tols: [t; 4],
+        x,
+        y: x,
+    });
+    let s = tex_tol(TexStage::Trilinear {
+        a: m,
+        ta: s,
+        b: m,
+        tb: s,
+    });
+    tolerance(cpu) + s * cpu.abs().max(1.0)
+}
+
 /// Asserts GPU == CPU within [`tolerance`] on every pixel and plane of every frame; returns
 /// the largest difference seen.
 pub(crate) fn assert_parity(name: &str, cpu: &[Vec<[f32; 5]>], gpu: &[Vec<[f32; 5]>]) -> f32 {
+    assert_parity_with(name, cpu, gpu, &tolerance)
+}
+
+/// [`assert_parity`] with the per-element bound `tol(cpu)`.
+pub(crate) fn assert_parity_with(
+    name: &str,
+    cpu: &[Vec<[f32; 5]>],
+    gpu: &[Vec<[f32; 5]>],
+    tol: &dyn Fn(f32) -> f32,
+) -> f32 {
     assert_eq!(cpu.len(), gpu.len());
     let mut worst = 0.0f32;
     let mut lit = 0usize;
@@ -86,7 +129,7 @@ pub(crate) fn assert_parity(name: &str, cpu: &[Vec<[f32; 5]>], gpu: &[Vec<[f32; 
                 let d = (a[k] - b[k]).abs();
                 worst = worst.max(d);
                 assert!(
-                    d <= tolerance(a[k]),
+                    d <= tol(a[k]),
                     "{name}: frame {f} pixel {p} plane {k}: cpu {} gpu {} (|Δ| = {d})",
                     a[k],
                     b[k]
@@ -456,15 +499,31 @@ pub(crate) fn parity_case(
     fusion: FusionMode,
     frames: usize,
 ) -> bool {
+    parity_case_with(ctx, name, project, fusion, frames, &tolerance)
+}
+
+/// [`parity_case`] with the per-element bound `tol(cpu)` (texture chains: [`tex_tolerance`]).
+pub(crate) fn parity_case_with(
+    ctx: &Arc<GpuContext>,
+    name: &str,
+    project: &Path,
+    fusion: FusionMode,
+    frames: usize,
+    tol: &dyn Fn(f32) -> f32,
+) -> bool {
     let mk = |gpu: Option<&Arc<GpuContext>>| case_prepared(name, project, fusion, gpu);
     let gpu = mk(Some(ctx));
     assert_eq!(gpu.show().backend, BackendKind::Gpu, "{name}");
     let g = gpu.swap.gpu.as_ref().expect("GPU half");
+    // Graph-level fallbacks (node-level ones name a CPU node of a GPU instance, §4.6).
     let fallbacks = gpu
         .show()
         .diagnostics
         .iter()
-        .filter(|d| d.code == lux_engine::gpu_show::codes::GPU_FALLBACK)
+        .filter(|d| {
+            d.code == lux_engine::gpu_show::codes::GPU_FALLBACK
+                && !d.target.as_deref().is_some_and(|t| t.contains("/nodes/"))
+        })
         .count();
     let uploads = g
         .instances()
@@ -476,6 +535,6 @@ pub(crate) fn parity_case(
     let on_gpu = matches!(g.instances().first(), Some(GpuInstance::Kernels(_)));
     let cpu = render(mk(None), frames, |_, _| {});
     let gpu = render(gpu, frames, |_, _| {});
-    assert_parity(name, &cpu, &gpu);
+    assert_parity_with(name, &cpu, &gpu, tol);
     on_gpu
 }

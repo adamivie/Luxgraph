@@ -51,6 +51,9 @@ pub mod codes {
     pub const PARAM_PREFIX: &str = "E01-PARAM-PREFIX";
     /// The render rate is not usable; the default rate is used instead.
     pub const RENDER_RATE: &str = "W01-RENDER-RATE";
+    /// A GPU-only node (a WGSL shader node) is in a CPU show: it renders black (spec F25;
+    /// one per instance, targeted at the node).
+    pub const GPU_ONLY_IN_CPU_SHOW: &str = "W0503";
 }
 
 /// Lowest and highest render rates accepted by the engine (Hz).
@@ -577,7 +580,11 @@ impl ShowCompiler {
                 instance: owner.instance_id(),
                 structure: GraphCache::structure_hash(&graph, &self.registry),
                 registry: registry_gen,
-                caps: u64::from(render_hz.to_bits()) | (u64::from(compile_backend as u8) << 32),
+                // Render rate, backend and the shader suspect set (M1c-B1 §7.2: a shader marked
+                // suspect or re-enabled builds differently, W0704 / black).
+                caps: u64::from(render_hz.to_bits())
+                    | (u64::from(compile_backend as u8) << 32)
+                    | (lux_graph::shader::suspect_generation() << 40),
                 taps: taps_hash(&taps),
                 topology,
             };
@@ -692,6 +699,39 @@ impl ShowCompiler {
                         d
                     }),
             );
+            // Spec F25 / M1c-B1 §5: every instance of a GPU-only node in a CPU show (its build
+            // reported E0501 and renders black) adds W0503 at show level.
+            if compile_backend == BackendKind::Cpu {
+                diagnostics.extend(
+                    program
+                        .diagnostics
+                        .iter()
+                        // The backend gate's E0501 targets the node (the graph-kind E0501
+                        // targets the graph).
+                        .filter(|d| {
+                            d.code == "E0501"
+                                && d.target.as_deref().is_some_and(|t| t.contains("/nodes/"))
+                        })
+                        .map(|d| {
+                            Diagnostic::warning(
+                                codes::GPU_ONLY_IN_CPU_SHOW,
+                                format!(
+                                    "GPU-only node in a CPU show: {} (graph {}, instance {:?}) \
+                                     renders black",
+                                    d.target.as_deref().unwrap_or("a node"),
+                                    job.graph_id,
+                                    job.owner.instance_id()
+                                ),
+                            )
+                            .with_target(
+                                d.target
+                                    .clone()
+                                    .unwrap_or_else(|| format!("/graphs/{}", job.graph_id)),
+                            )
+                            .with_epoch(epoch)
+                        }),
+                );
+            }
             let index = u32::try_from(instances.len()).unwrap_or(u32::MAX);
             let state_base = u32::try_from(state_entries.len()).unwrap_or(u32::MAX);
             state_entries.extend(program.state_entries());

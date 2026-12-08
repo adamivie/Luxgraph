@@ -52,11 +52,11 @@ pub use template::{
 };
 
 use crate::registry::{
-    BackendSet, BuildRequest, BuiltNode, Category, CheckCx, NodeDescriptor, NodeType,
-    ParamCurve, ParamDescriptor, ParamKind, ParamUi, PortDescriptor, Unit,
+    BackendSet, BuildRequest, BuiltNode, Category, CheckCx, NodeDescriptor, NodeType, ParamCurve,
+    ParamDescriptor, ParamKind, ParamUi, PortDescriptor, Unit,
 };
 use directives::{DefaultVal, PType, ParamDirective};
-use reflect::{Reflection, ReflectedMember};
+use reflect::{ReflectedMember, Reflection};
 
 /// Interns an identifier as `&'static str` (bounded by the distinct identifiers seen).
 fn intern(s: &str) -> &'static str {
@@ -260,7 +260,10 @@ impl ShaderNodeType {
             if RESERVED.contains(&m.name.as_str()) {
                 errors.push(Diagnostic::error(
                     "E0701",
-                    format!("params member name '{}' is reserved by shader nodes", m.name),
+                    format!(
+                        "params member name '{}' is reserved by shader nodes",
+                        m.name
+                    ),
                 ));
             }
         }
@@ -279,7 +282,10 @@ impl ShaderNodeType {
             .outputs
             .first()
             .and_then(|o| o.size)
-            .unwrap_or((directives::DEFAULT_IMAGE_SIZE, directives::DEFAULT_IMAGE_SIZE));
+            .unwrap_or((
+                directives::DEFAULT_IMAGE_SIZE,
+                directives::DEFAULT_IMAGE_SIZE,
+            ));
         let descriptor = descriptor(src, &r, image_size);
         Ok(Self {
             hash,
@@ -309,7 +315,11 @@ fn descriptor(src: &str, r: &Reflection, image_size: (u32, u32)) -> NodeDescript
         doc,
     };
     let mut params = vec![
-        text(SHADER_SOURCE_PARAM, "Source", "WGSL source of the shader (02 §10)."),
+        text(
+            SHADER_SOURCE_PARAM,
+            "Source",
+            "WGSL source of the shader (02 §10).",
+        ),
         text(
             SHADER_FILE_PARAM,
             "File",
@@ -331,7 +341,10 @@ fn descriptor(src: &str, r: &Reflection, image_size: (u32, u32)) -> NodeDescript
         });
     }
     if r.flavour == Flavour::Image {
-        for (key, label, v) in [("width", "Width", image_size.0), ("height", "Height", image_size.1)] {
+        for (key, label, v) in [
+            ("width", "Width", image_size.0),
+            ("height", "Height", image_size.1),
+        ] {
             params.push(ParamDescriptor {
                 ui: ParamUi::DEFAULT,
                 key,
@@ -425,15 +438,15 @@ impl NodeType for ShaderNodeType {
             0
         };
         match t.flavour {
-            Flavour::Field | Flavour::Pixel => Ok(BuiltNode::Kernel(Box::new(
-                lower::ShaderKernelNode {
+            Flavour::Field | Flavour::Pixel => {
+                Ok(BuiltNode::Kernel(Box::new(lower::ShaderKernelNode {
                     template: Arc::clone(t),
                     frame_ports: (0..n_frames).collect(),
                     texture_ports: (n_frames..n_frames + t.textures.len()).collect(),
                     first_param: self.first_param.clone(),
                     tables: lower::CtxTables::build(t, req.stage.table()),
-                },
-            ))),
+                })))
+            }
             Flavour::Image => {
                 let dim = |k: &str| req.params.index(k).max(1);
                 Ok(BuiltNode::Shader(ShaderBuilt::Image(ImageShaderNode {
@@ -616,7 +629,11 @@ static SUSPECT_GEN: AtomicU64 = AtomicU64::new(0);
 pub fn set_suspect(hash: [u8; 32], suspect: bool) {
     let changed = {
         let mut s = lock(suspects());
-        if suspect { s.insert(hash) } else { s.remove(&hash) }
+        if suspect {
+            s.insert(hash)
+        } else {
+            s.remove(&hash)
+        }
     };
     if changed {
         SUSPECT_GEN.fetch_add(1, Ordering::AcqRel);

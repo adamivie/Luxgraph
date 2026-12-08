@@ -50,6 +50,8 @@ mod ids {
     pub(crate) const T_PLASMA: &str = "01JNG000000000000000TR0001";
     pub(crate) const T_PROJECTOR: &str = "01JNG000000000000000TR0002";
     pub(crate) const T_FIRE: &str = "01JNG000000000000000TR0003";
+    /// The track playing the WGSL "Pulse" shader graph (GR0008).
+    pub(crate) const T_PULSE: &str = "01JNG000000000000000TR0004";
     pub(crate) const BUS: &str = "01JNG000000000000000BS0001";
     pub(crate) const G_PLASMA: &str = "01JNG000000000000000GR0001";
     pub(crate) const G_PROJECTOR: &str = "01JNG000000000000000GR0002";
@@ -114,6 +116,7 @@ fn graph_of(owner: &GraphOwner) -> &'static str {
         "CP0002" => G_PROJECTOR,
         "CP0003" => G_STROBE,
         "CP0004" => G_FIRE,
+        "CP0005" => G_SHADER,
         "FX0001" => G_TRAILS,
         "FX0002" => G_GLOW,
         other => panic!("unknown owner {other}"),
@@ -136,14 +139,38 @@ fn launch_strobe(off: &mut Offline, i: usize) {
     .unwrap();
 }
 
-/// The showcase compiles without errors, has one instance per played graph (two fixed clips,
+/// A copy of the showcase without the pulse shader track (`T_PULSE`): the shader is GPU-only
+/// (E0501 on the CPU backend), so CPU/GPU show parity is checked without it and the shader
+/// track separately ([`pulse_shader_track`]).
+fn without_pulse(project: &Path) -> PathBuf {
+    edit_mixer(project, |m| {
+        m["tracks"].as_object_mut().unwrap().remove(T_PULSE);
+        m["track_order"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|t| t != T_PULSE);
+    });
+    project.to_path_buf()
+}
+
+/// Rewrites `performance/mixer.json` of `project` through `f`.
+fn edit_mixer(project: &Path, f: impl FnOnce(&mut Value)) {
+    let path = project.join("performance/mixer.json");
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    f(&mut m);
+    std::fs::write(&path, serde_json::to_string_pretty(&m).unwrap()).unwrap();
+}
+
+/// The showcase (pulse track removed, see [`without_pulse`]) compiles without errors, has one
+/// instance per played graph (two fixed clips,
 /// two clip slots, two inserts), and renders identically on both backends: the plasma clip,
-/// the strobe clip and both insert effects run as GPU kernels; the texture and fire graphs
-/// use the reported CPU fallback.
+/// the strobe clip and both insert effects run as GPU kernels, and so do the texture graph
+/// (texel kernel, mip chain, sampling, blend pass) and the fire graph (its CPU node in the CPU
+/// partition, uploaded in the same tick and reported per node; M1c-B1 §4).
 #[test]
 fn showcase_renders_identically_on_cpu_and_gpu() {
     let dir = TempDir::new("showcase-offline");
-    let project = showcase(dir.path(), None);
+    let project = without_pulse(&showcase(dir.path(), None));
     let cpu = prepared(&project, None);
     let owners: Vec<(GraphOwner, &str)> = cpu
         .show()
@@ -155,7 +182,11 @@ fn showcase_renders_identically_on_cpu_and_gpu() {
     for g in [G_PLASMA, G_PROJECTOR, G_STROBE, G_FIRE, G_TRAILS, G_GLOW] {
         assert_eq!(count(g), 1, "{g}: {owners:?}");
     }
-    assert_eq!(count(G_SHADER), 0, "the shader sketch is not on a track");
+    assert_eq!(
+        count(G_SHADER),
+        0,
+        "the pulse track is removed from this copy"
+    );
     assert_eq!(
         count(G_RINGS),
         0,
@@ -178,25 +209,161 @@ fn showcase_renders_identically_on_cpu_and_gpu() {
     for (inst, run) in show.instances.iter().zip(half.instances()) {
         let graph = graph_of(&inst.owner);
         let on_gpu = matches!(run, GpuInstance::Kernels(_));
-        let want = !matches!(graph, G_PROJECTOR | G_FIRE);
-        assert_eq!(
-            on_gpu,
-            want,
-            "graph {graph} ({:?}) should run on the {}",
-            inst.owner,
-            if want { "GPU" } else { "CPU" }
-        );
-    }
-    for g in [G_PROJECTOR, G_FIRE] {
         assert!(
-            show.diagnostics.iter().any(|d| d.code == "I01-GPU-FALLBACK"
-                && d.target.as_deref() == Some(&*format!("/graphs/{g}"))),
-            "the CPU fallback of {g} is reported: {:?}",
-            show.diagnostics
+            on_gpu,
+            "graph {graph} ({:?}) should run on the GPU: {:?}",
+            inst.owner, show.diagnostics
         );
     }
+    assert!(
+        !show.diagnostics.iter().any(|d| d.code == "I01-GPU-FALLBACK"
+            && d.target.as_deref().is_some_and(|t| !t.contains("/nodes/"))),
+        "no graph falls back to the CPU: {:?}",
+        show.diagnostics
+    );
+    assert!(
+        show.diagnostics.iter().any(|d| d.code == "I01-GPU-FALLBACK"
+            && d.target
+                .as_deref()
+                .is_some_and(|t| t.starts_with(&*format!("/graphs/{G_FIRE}/nodes/")))),
+        "the CPU node of {G_FIRE} is reported: {:?}",
+        show.diagnostics
+    );
     let gpu_frames = render(gpu, FRAMES, launch_strobe);
     assert_parity("neon-garden", &cpu_frames, &gpu_frames);
+}
+
+/// The pulse shader track (M1c-B1 §10.3). On the CPU backend the shader node is black with
+/// E0501 and the show adds W0503 for the instance; with an Add blend the track then adds
+/// nothing, so the master equals the show without it bit for bit. On the GPU the track runs as
+/// a kernel and, alone in the mixer, matches the Rust twin of `pulse.wgsl`.
+#[test]
+fn pulse_shader_track() {
+    use gpu_parity::tex_tol::{ulp16, ulp32};
+    let dir = TempDir::new("showcase-pulse");
+    let full = showcase(&dir.path().join("full"), None);
+    let mut opts = lux_engine::EngineOptions::new(&full);
+    opts.play = true;
+    let cpu = lux_engine::prepare(&opts).unwrap();
+    let pulse = cpu
+        .show()
+        .instances
+        .iter()
+        .filter(|i| graph_of(&i.owner) == G_SHADER)
+        .count();
+    assert_eq!(pulse, 1, "the pulse graph is on a track");
+    let node = format!("/graphs/{G_SHADER}/nodes/{SHADER}");
+    let at_node = |code: &str| {
+        cpu.show()
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == code && d.target.as_deref() == Some(&*node))
+            .count()
+    };
+    assert_eq!(at_node("E0501"), 1, "{:?}", cpu.show().diagnostics);
+    assert_eq!(at_node("W0503"), 1, "{:?}", cpu.show().diagnostics);
+    let errors: Vec<_> = cpu
+        .show()
+        .diagnostics
+        .iter()
+        .filter(|d| d.is_error() && d.code != "E0501")
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let with = render(cpu, FRAMES, launch_strobe);
+    let without = render(
+        prepared(
+            &without_pulse(&showcase(&dir.path().join("muted"), None)),
+            None,
+        ),
+        FRAMES,
+        launch_strobe,
+    );
+    assert_eq!(with, without, "the CPU shader track is black");
+
+    let Some(ctx) = gpu_or_skip("pulse_shader_track") else {
+        return;
+    };
+    // The pulse alone (every other track and the bus removed), at speed 0 (a still image whose
+    // twin needs no clock) and at its document speed (it moves).
+    let alone = |tag: &str, speed: Option<f64>| {
+        let p = showcase(&dir.path().join(tag), None);
+        edit_mixer(&p, |m| {
+            m["tracks"]
+                .as_object_mut()
+                .unwrap()
+                .retain(|k, _| k == T_PULSE);
+            m["track_order"] = json!([T_PULSE]);
+            m["buses"] = json!({});
+            m["master"]["bus_order"] = json!([]);
+        });
+        if let Some(speed) = speed {
+            let path = p.join(format!("content/graphs/{G_SHADER}.json"));
+            let mut g: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            g["nodes"][SHADER]["params"]["speed"] = json!(speed);
+            std::fs::write(&path, serde_json::to_string_pretty(&g).unwrap()).unwrap();
+        }
+        let mut opts = lux_engine::EngineOptions::new(&p);
+        opts.play = true;
+        let mut pr = lux_engine::prepare(&opts).unwrap();
+        pr.compiler.reset();
+        pr.compiler.set_gpu(
+            Some(Arc::clone(&ctx)),
+            lux_engine::gpu_show::Latency::Synchronous,
+        );
+        pr.swap = pr.compiler.compile(&pr.document, pr.render_hz).unwrap();
+        assert_eq!(pr.show().backend, BackendKind::Gpu);
+        let errors: Vec<_> = pr
+            .show()
+            .diagnostics
+            .iter()
+            .filter(|d| d.is_error() || d.code == "I01-GPU-FALLBACK")
+            .collect();
+        assert!(errors.is_empty(), "{tag}: {errors:?}");
+        let half = pr.swap.gpu.as_ref().unwrap();
+        assert!(matches!(
+            half.instances().first(),
+            Some(GpuInstance::Kernels(_))
+        ));
+        pr
+    };
+    let still = alone("still", Some(0.0));
+    let table = still.show().stage.table().clone();
+    let frames = render(still, 2, |_, _| {});
+    // Twin: w = 0.5 − 0.5·sin(2π·fract(u) − π); the track adds 0.6·w·(1, 0.3, 0.1).
+    // Bound: `sin` is within 2⁻¹¹ absolute on [−π, π] (WGSL accuracy table); its argument's
+    // two roundings (the product and the difference, each ≤ ulp32(2π) of a value below 2π)
+    // move it by at most 2·ulp32(2π) (|sin'| ≤ 1); `0.5·s` is exact, `0.5 − ·` one rounding;
+    // the channel products, the opacity product and the f16 materializations (3·ulp16).
+    let e_w = 0.5 * (2f32.powi(-11) + 2.0 * ulp32(std::f32::consts::TAU)) + ulp32(1.0);
+    let mut lit = 0;
+    for f in &frames {
+        for (i, px) in f.iter().enumerate() {
+            let u = table.lens(i)[3];
+            let ph = u - u.floor();
+            let w = 0.5 - 0.5 * (6.283_185_5 * ph - std::f32::consts::PI).sin();
+            for (c, k) in [1.0f32, 0.3, 0.1].into_iter().enumerate() {
+                let want = 0.6 * (w * k);
+                let tol = 0.6 * k * e_w + 2.0 * ulp32(want) + 3.0 * ulp16(want);
+                assert!(
+                    (px[c] - want).abs() <= tol,
+                    "pixel {i} channel {c}: want {want} got {} (tol {tol})",
+                    px[c]
+                );
+            }
+            assert_eq!(px[3], 0.0, "pixel {i}: white channel");
+            if px[0] > 0.05 {
+                lit += 1;
+            }
+        }
+    }
+    assert!(
+        lit > frames[0].len() / 4,
+        "the pulse is visible ({lit} lit)"
+    );
+    // At the document speed the image changes from frame to frame.
+    let moving = render(alone("moving", None), 8, |_, _| {});
+    assert_ne!(moving[0], moving[7], "the pulse moves");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -348,10 +515,17 @@ async fn showcase_session(gpu: GpuMode, name: &str) {
         G_SHADER,
     ] {
         let d = graph_diagnostics(&mut c, g).await;
+        // The WGSL shader node is GPU-only: E0501 (black) on the CPU backend, and nothing
+        // else; every other graph is error-free on both backends.
+        let cpu_shader = g == G_SHADER && gpu == GpuMode::Off;
         assert!(
-            d.iter().all(|(s, _)| s != "Error"),
+            d.iter()
+                .all(|(s, code)| s != "Error" || (cpu_shader && code == "E0501")),
             "graph {g} has errors: {d:?}"
         );
+        if cpu_shader {
+            assert!(d.iter().any(|(_, code)| code == "E0501"), "{d:?}");
+        }
     }
 
     // The texture path is typed end to end (`graph.types` of the played instance).
@@ -534,7 +708,11 @@ async fn showcase_session(gpu: GpuMode, name: &str) {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(doc_value(&mut c, &source_path).await, json!(edited));
     let d = graph_diagnostics(&mut c, G_SHADER).await;
-    assert!(d.iter().all(|(s, _)| s != "Error"), "{d:?}");
+    assert!(
+        d.iter()
+            .all(|(s, code)| s != "Error" || (gpu == GpuMode::Off && code == "E0501")),
+        "the rejected edit left errors: {d:?}"
+    );
 
     drop(c);
     let report = served.stop();

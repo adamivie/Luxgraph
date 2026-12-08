@@ -325,7 +325,10 @@ fn tokenize(line: &str, from: usize) -> Result<Vec<Token>, (usize, String)> {
             }
             let hex = &line[start + 1..i];
             if hex.len() != 6 && hex.len() != 8 {
-                return Err((start, format!("bad hex colour #{hex} (use #rrggbb or #rrggbbaa)")));
+                return Err((
+                    start,
+                    format!("bad hex colour #{hex} (use #rrggbb or #rrggbbaa)"),
+                ));
             }
             let byte = |k: usize| u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).unwrap_or(0);
             let ch = |k: usize| srgb_to_lin(f32::from(byte(k)) / 255.0);
@@ -375,7 +378,8 @@ impl<'t> Cur<'t> {
     }
 
     fn here(&self) -> (usize, usize) {
-        self.peek().map_or((self.eol, self.eol), |t| (t.start, t.end))
+        self.peek()
+            .map_or((self.eol, self.eol), |t| (t.start, t.end))
     }
 
     fn err<T>(&self, msg: impl Into<String>) -> Result<T, PErr> {
@@ -413,7 +417,9 @@ impl<'t> Cur<'t> {
 
     fn num(&mut self) -> Result<f64, PErr> {
         match self.peek() {
-            Some(Token { tok: Tok::Num(v), .. }) => {
+            Some(Token {
+                tok: Tok::Num(v), ..
+            }) => {
                 self.at += 1;
                 Ok(*v)
             }
@@ -423,7 +429,9 @@ impl<'t> Cur<'t> {
 
     fn string(&mut self) -> Result<String, PErr> {
         match self.peek() {
-            Some(Token { tok: Tok::Str(s), .. }) => {
+            Some(Token {
+                tok: Tok::Str(s), ..
+            }) => {
                 self.at += 1;
                 Ok(s.clone())
             }
@@ -717,9 +725,11 @@ fn parse_param(cur: &mut Cur<'_>, cx: &LineCx<'_>, d: &mut Directives) -> Result
                     "beats" => Unit::Beats,
                     "%" => Unit::Percent,
                     other => {
-                        return Err((us, ue, format!(
-                            "unknown unit '{other}' (m, s, deg, hz, beats, \"%\")"
-                        )));
+                        return Err((
+                            us,
+                            ue,
+                            format!("unknown unit '{other}' (m, s, deg, hz, beats, \"%\")"),
+                        ));
                     }
                 };
             }
@@ -777,7 +787,13 @@ fn parse_input(cur: &mut Cur<'_>, cx: &LineCx<'_>, d: &mut Directives) -> Result
             InputKind::Texture(canvas)
         }
         "frame" => InputKind::Frame,
-        other => return Err((ks, ke, format!("unknown input kind '{other}' (texture, frame)"))),
+        other => {
+            return Err((
+                ks,
+                ke,
+                format!("unknown input kind '{other}' (texture, frame)"),
+            ));
+        }
     };
     if !cur.done() {
         return cur.err("unexpected trailing tokens");
@@ -938,7 +954,13 @@ mod tests {
 
     #[test]
     fn loop_limit_bounds() {
-        for (v, ok) in [("0", false), ("65537", false), ("65536", true), ("1", true), ("2.5", false)] {
+        for (v, ok) in [
+            ("0", false),
+            ("65537", false),
+            ("65536", true),
+            ("1", true),
+            ("2.5", false),
+        ] {
             let d = parse(&format!("//! lux.node loop_limit={v}\n"));
             assert_eq!(d.diags.is_empty(), ok, "{v}: {:?}", d.diags);
             if !ok {
@@ -971,9 +993,11 @@ mod tests {
 
     #[test]
     fn semantic_hash_ignores_directives() {
-        let a = "//! lux.param g: f32 = 1 range(0, 2)\nfn field(c: LuxCtx) -> f32 { return 1.0; }\n";
+        let a =
+            "//! lux.param g: f32 = 1 range(0, 2)\nfn field(c: LuxCtx) -> f32 { return 1.0; }\n";
         let b = "//! lux.param g: f32 = 1 range(0, 9) label(\"G\")\nfn field(c: LuxCtx) -> f32 { return 1.0; }\n";
-        let c = "//! lux.param g: f32 = 1 range(0, 2)\nfn field(c: LuxCtx) -> f32 { return 2.0; }\n";
+        let c =
+            "//! lux.param g: f32 = 1 range(0, 2)\nfn field(c: LuxCtx) -> f32 { return 2.0; }\n";
         assert_eq!(semantic_hash(a), semantic_hash(b));
         assert_ne!(semantic_hash(a), semantic_hash(c));
         assert_eq!(blank_directives(a).lines().count(), a.lines().count());

@@ -128,7 +128,11 @@ impl SourceMap {
                     None => " (inside the prelude)".to_owned(),
                 };
                 let msg = format!("{}{note}", diag.message);
-                lux_core::Diagnostic { message: msg, ..diag }.with_span(SourceSpan {
+                lux_core::Diagnostic {
+                    message: msg,
+                    ..diag
+                }
+                .with_span(SourceSpan {
                     line: 1,
                     col: 1,
                     len: 0,
@@ -136,7 +140,11 @@ impl SourceMap {
             }
             Some(Located::Generated) => {
                 let msg = format!("{} (in the generated call wrapper)", diag.message);
-                lux_core::Diagnostic { message: msg, ..diag }.with_span(SourceSpan {
+                lux_core::Diagnostic {
+                    message: msg,
+                    ..diag
+                }
+                .with_span(SourceSpan {
                     line: 1,
                     col: 1,
                     len: 0,
@@ -211,6 +219,9 @@ mod tests {
             m.locate(at, at + 6),
             Located::Prelude(Some("lux_helper".to_owned()))
         );
-        assert_eq!(m.locate(prefix.len() + 100, prefix.len() + 101), Located::Generated);
+        assert_eq!(
+            m.locate(prefix.len() + 100, prefix.len() + 101),
+            Located::Generated
+        );
     }
 }

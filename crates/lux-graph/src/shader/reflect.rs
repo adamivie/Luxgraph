@@ -167,7 +167,9 @@ fn member_type(inner: &TypeInner) -> Option<MemberType> {
             ScalarKind::Bool => Some(MemberType::Bool),
             _ => None,
         },
-        TypeInner::Vector { size, scalar } if scalar.kind == ScalarKind::Float && scalar.width == 4 => {
+        TypeInner::Vector { size, scalar }
+            if scalar.kind == ScalarKind::Float && scalar.width == 4 =>
+        {
             Some(MemberType::VecF(*size as u8))
         }
         _ => None,
@@ -270,8 +272,18 @@ fn frame_index(m: &Module, f: &naga::Function, e: Handle<Expression>) -> Option<
 /// Every `E0701` found (with spans), plus the warnings seen so far.
 pub fn reflect(src: &str) -> Result<Reflection, Vec<Diagnostic>> {
     let dirs = directives::parse(src);
-    let mut errors: Vec<Diagnostic> = dirs.diags.iter().filter(|d| d.is_error()).cloned().collect();
-    let mut notes: Vec<Diagnostic> = dirs.diags.iter().filter(|d| !d.is_error()).cloned().collect();
+    let mut errors: Vec<Diagnostic> = dirs
+        .diags
+        .iter()
+        .filter(|d| d.is_error())
+        .cloned()
+        .collect();
+    let mut notes: Vec<Diagnostic> = dirs
+        .diags
+        .iter()
+        .filter(|d| !d.is_error())
+        .cloned()
+        .collect();
     let frames: Vec<SmolStr> = dirs.frames().map(|i| i.name.clone()).collect();
     let pre = prelude::prefix(&frames, false);
     let text = format!("{pre}{src}\n");
@@ -380,7 +392,10 @@ pub fn reflect(src: &str) -> Result<Reflection, Vec<Diagnostic>> {
         };
         if !ok {
             errors.push(err(
-                format!("{} has the wrong signature: expected {expected}", flavour.entry_name()),
+                format!(
+                    "{} has the wrong signature: expected {expected}",
+                    flavour.entry_name()
+                ),
                 fspan(h),
             ));
         }
@@ -531,7 +546,10 @@ pub fn reflect(src: &str) -> Result<Reflection, Vec<Diagnostic>> {
                 }
             }
             InputKind::Frame if flavour != Flavour::Pixel => errors.push(err(
-                format!("frame input '{}' is valid in the Pixel flavour only", i.name),
+                format!(
+                    "frame input '{}' is valid in the Pixel flavour only",
+                    i.name
+                ),
                 Some(i.span),
             )),
             InputKind::Frame => {}
@@ -608,7 +626,9 @@ pub fn reflect(src: &str) -> Result<Reflection, Vec<Diagnostic>> {
                 } = s
                     && *function == load
                 {
-                    let own = fh.is_some() && fh == entry && arguments.get(1).is_some_and(|j| i_args.contains(j));
+                    let own = fh.is_some()
+                        && fh == entry
+                        && arguments.get(1).is_some_and(|j| i_args.contains(j));
                     if !own {
                         opaque = true;
                     }

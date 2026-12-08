@@ -63,8 +63,8 @@ use lux_graph::caps::{EngineCaps, GpuCaps};
 use lux_graph::fusion::{Domain, FusionPlan};
 use lux_graph::plan::{KernelArg, KernelOut, PlanInput, RenderPlan};
 use lux_graph::program::{Step, ValueRef};
-use lux_graph::state::StateKey;
 use lux_graph::registry::BuiltinOp;
+use lux_graph::state::StateKey;
 use lux_graph::wgsl::{
     CanvasEmitter, EmitCx, EmitDomain, TexelTarget, abi::IoBinding, emit_program,
 };
@@ -73,16 +73,17 @@ use lux_mixer::gpu::{InsertRecorder, MixerFrames, MixerGpu, SourcePlanes};
 use lux_mixer::{MeterBlock, MixCx, MixerRt};
 use lux_render::blend::Frame;
 use lux_render::gpu::arena::merge_requirements;
+use lux_render::gpu::blend_pass::{self, BlendPass, BlendPassDesc};
 use lux_render::gpu::executor::{
     FrameUniform, GpuGraphDesc, GpuGraphRuntime, IoRef, KernelBinding, PixelColumns,
 };
 use lux_render::gpu::frame::unpack_frame;
 use lux_render::gpu::remap::{StateGather, upload_remap_table};
 use lux_render::gpu::rt::driver;
-use lux_render::gpu::blend_pass::{self, BlendPass, BlendPassDesc};
 use lux_render::gpu::texture::TexelSet;
 use lux_render::gpu::{
-    FrameEncoder, GpuPassBuilder, GpuContext, GpuRecorder, GpuResource, PipelineCache, ReadbackRing, TransientArena,
+    FrameEncoder, GpuContext, GpuPassBuilder, GpuRecorder, GpuResource, PipelineCache,
+    ReadbackRing, TransientArena,
 };
 use lux_render::{GraphRuntime, StateStore};
 use lux_stage::PixelRemap;
@@ -717,7 +718,7 @@ fn partition_instance(
         }
     });
     rt.eval_partition(fx, store, pool, &plan.cpu_steps);
-    for step in plan.steps.iter() {
+    for step in &plan.steps {
         if let lux_graph::plan::PlanStep::Upload { src, .. } = *step
             && let Some(cpu) = reg_of(src).and_then(|reg| rt.frame(reg))
             && let Some(dst) = g.staged_frame_mut(src)
@@ -1045,9 +1046,10 @@ fn instance_kernels(
             _ => {}
         }
     }
-    // SEAM: shader passes — the shader agent's `gpu_shader::build_shader_passes(program, ..)`
-    // extends `pass_builders` with one `raster::ImagePass` per `Step::ShaderImage` node here.
-    // Until a node has a builder, its graph falls back to the CPU (checked below).
+    // SEAM: shader passes — `gpu_shader::build_shader_passes` (shader agent) extends
+    // `pass_builders` with one `raster::ImagePass` per `Step::ShaderImage` node. A node left
+    // without a builder sends its graph to the CPU fallback (checked below), never black.
+    crate::gpu_shader::build_shader_passes(program, &plan, &device.limits(), &mut pass_builders)?;
     for st in &program.steps {
         if let Step::ShaderImage { node, .. } = st
             && !pass_builders.iter().any(|(n, _)| *n == u32::from(*node))

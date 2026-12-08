@@ -100,6 +100,9 @@ pub struct BackendOptions {
     /// Recent-projects file updated on open / new / save-as (`project.list_recent`); `None`
     /// keeps the list in memory only (tests).
     pub recent: Option<PathBuf>,
+    /// Shader guard file (M1c-B1 §7.2, `shader_guard.json` in the watchdog state dir); `None`
+    /// keeps the guard in memory only (tests).
+    pub shader_guard: Option<PathBuf>,
 }
 
 impl BackendOptions {
@@ -114,6 +117,7 @@ impl BackendOptions {
             autosave_interval: AUTOSAVE_INTERVAL,
             compile: CompileConfig::default(),
             recent: None,
+            shader_guard: None,
         }
     }
 }
@@ -168,6 +172,8 @@ struct Core {
     devices: DeviceMonitor,
     /// Recent projects (`project.list_recent`).
     recent: Recent,
+    /// Device-loss suspects of shader nodes (M1c-B1 §7.2).
+    shader_guard: crate::shader_guard::ShaderGuard,
     /// Open `node_tap` previews, attached to every compile job (01-10).
     node_taps: Arc<[NodeTapRequest]>,
     /// Last tap change not compiled yet (debounced by [`TAP_DEBOUNCE`]).
@@ -283,9 +289,17 @@ impl Core {
             self.scheduler.request(CompileReason::Reset, now);
         }
         if self.engine.take_device_lost() {
+            // Shaders armed on the lost device become suspect (M1c-B1 §7.2) before the CPU
+            // recompile; a later GPU build leaves them out (W0704).
+            self.shader_guard.on_device_lost();
             // The compiler sees the lost device and targets the CPU (01 §8.4).
             self.scheduler.request(CompileReason::Full, now);
         }
+        let gpu_live = self
+            .engine
+            .show()
+            .is_some_and(|s| s.backend == lux_graph::caps::BackendKind::Gpu);
+        self.shader_guard.tick(gpu_live, now);
         // Fresh-state panic recovery (02 §8.6): recompile with the panicked nodes' state
         // rebuilt.
         let fresh = self.engine.take_fresh_requests();
@@ -373,6 +387,11 @@ impl Core {
         let Some((swap, rev, reason)) = self.pending_install.take() else {
             return;
         };
+        // Arm the epoch's GPU shaders (persisted) before it can run (M1c-B1 §7.2).
+        self.shader_guard.arm(
+            crate::shader_guard::gpu_shader_hashes(&swap.show),
+            Instant::now(),
+        );
         match self.engine.try_install(swap) {
             Ok(show) => {
                 self.installed_rev = rev;
@@ -1255,6 +1274,19 @@ impl ControlHost for EngineHost {
         serde_json::to_value(asset).map_err(LuxError::internal)
     }
 
+    fn shader_enable(&mut self, ty: &str) -> Result<bool, LuxError> {
+        let t = lux_graph::shader_node::cached(ty).ok_or_else(|| {
+            LuxError::invalid_params(format!("unknown shader type {ty} (not used by any graph)"))
+        })?;
+        let mut core = self.core();
+        let was = core.shader_guard.enable(&t.semantic_hash);
+        if was {
+            // The suspect generation changed: the shader's graphs recompile with it enabled.
+            core.scheduler.request(CompileReason::Full, Instant::now());
+        }
+        Ok(was)
+    }
+
     fn project_root(&self) -> Option<PathBuf> {
         self.core()
             .location
@@ -1570,6 +1602,7 @@ impl Backend {
                 Some(p) => Recent::File(RecentProjects::new(p.clone())),
                 None => Recent::Memory(Vec::new()),
             },
+            shader_guard: crate::shader_guard::ShaderGuard::open(opts.shader_guard.as_deref()),
             node_taps: Arc::from([]),
             taps_changed_at: None,
             registry: Arc::clone(&catalog.0),

@@ -14,6 +14,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+mod gpu_parity;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -47,12 +48,39 @@ fn slot(show: &lux_engine::CompiledShow, path: &str) -> SlotId {
 /// Runs the Render tick and the Output scheduler on this thread and returns the allocation
 /// count of the measured frames.
 fn steady_state(project: &Path) -> u64 {
+    steady_state_on(project, None)
+}
+
+/// [`steady_state`] with the show compiled for `gpu` (pipelined downloads, like the live
+/// engine) when given; graph instance 0 must then run on the GPU (kernels, texture passes,
+/// blend passes, CPU partition), never through the CPU fallback.
+fn steady_state_on(project: &Path, gpu: Option<&Arc<lux_render::gpu::GpuContext>>) -> u64 {
     assert!(lux_core::rt::alloc::guard_is_installed());
     let mut opts = EngineOptions::new(project);
     opts.play = true;
     opts.arm = true;
-    let prepared = prepare(&opts).unwrap();
+    let mut prepared = prepare(&opts).unwrap();
     assert_eq!(prepared.counts().0, 0, "project has errors");
+    if let Some(ctx) = gpu {
+        prepared.compiler.reset();
+        prepared.compiler.set_gpu(
+            Some(Arc::clone(ctx)),
+            lux_engine::gpu_show::Latency::Pipelined,
+        );
+        prepared.swap = prepared
+            .compiler
+            .compile(&prepared.document, prepared.render_hz)
+            .unwrap();
+        let half = prepared.swap.gpu.as_ref().expect("GPU half");
+        assert!(
+            matches!(
+                half.instances().first(),
+                Some(lux_engine::gpu_show::GpuInstance::Kernels(_))
+            ),
+            "graph 1 must run on the GPU: {:?}",
+            prepared.show().diagnostics
+        );
+    }
     let show = Arc::clone(prepared.show());
     let devices = show.output_plan.devices.len() as u64;
     assert!(devices > 0);
@@ -125,6 +153,42 @@ fn steady_state(project: &Path) -> u64 {
     assert_eq!(off.counters().events_discarded, 0);
     sched.shutdown(&*clock);
     violations
+}
+
+/// M1c-B1: steady state with GPU texture steps installed — a texel kernel, its GPU mip chain,
+/// trilinear sampling and a `comp.blend` `BlendPass` (`gradient → field_to_tex → project(mip)
+/// → blend`) — and with a CPU node in a GPU instance (`gen.fire → brightness`: CPU partition,
+/// same-tick upload) is allocation free on Render and Output.
+#[test]
+fn gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free() {
+    let Some(ctx) = lux_render::gpu::testenv::gpu_or_skip(
+        "gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free",
+    ) else {
+        return;
+    };
+    let dir = TempDir::new("za-gpu-tex");
+    let params = |ty: &str| {
+        if ty == "lux.conv.project@1" {
+            serde_json::json!({"filter": "mip", "lod": 1.5})
+        } else {
+            serde_json::json!({})
+        }
+    };
+    for (tag, chain) in [
+        (
+            "tex",
+            vec![
+                "lux.gen.gradient@1",
+                "lux.conv.field_to_tex@1",
+                "lux.conv.project@1",
+                "lux.comp.blend@1",
+            ],
+        ),
+        ("fire", vec!["lux.gen.fire@1", "lux.fx.brightness@1"]),
+    ] {
+        let project = gpu_parity::chain_project(dir.path(), tag, &chain, &params);
+        assert_eq!(steady_state_on(&project, Some(&ctx)), 0, "{chain:?}");
+    }
 }
 
 #[test]

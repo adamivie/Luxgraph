@@ -75,6 +75,47 @@ pub fn watched_of(doc: &Document, base: Option<&Path>) -> Vec<Watched> {
     out
 }
 
+/// Reads the `file` of every `AddShaderNode` without a `source` into its `source` (M1c-B1 §8).
+/// The path must be relative to the project root and stay inside it (no `..`, no absolute
+/// path); the node keeps `file` as its hot-reload path.
+///
+/// # Errors
+/// `invalid_params` for a path outside the project, a project without a root, or an
+/// unreadable file.
+pub fn resolve_shader_files(
+    commands: &mut [lux_commands::Command],
+    root: Option<&Path>,
+) -> Result<(), lux_api::LuxError> {
+    use lux_api::LuxError;
+    use std::path::Component;
+    for c in commands {
+        let lux_commands::Command::Graph(lux_commands::GraphCommand::AddShaderNode {
+            source: source @ None,
+            file: Some(file),
+            ..
+        }) = c
+        else {
+            continue;
+        };
+        let rel = Path::new(file.as_str());
+        if !rel
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(LuxError::invalid_params(format!(
+                "shader file {file:?} must be a path inside the project (no `..`, not absolute)"
+            )));
+        }
+        let root = root.ok_or_else(|| {
+            LuxError::invalid_params("a shader `file` needs a saved project (no project root)")
+        })?;
+        let text = std::fs::read_to_string(root.join(rel))
+            .map_err(|e| LuxError::invalid_params(format!("shader file {file:?}: {e}")))?;
+        *source = Some(text);
+    }
+    Ok(())
+}
+
 /// `path` resolved against `base` when it is relative.
 fn resolve_path(path: &Path, base: Option<&Path>) -> PathBuf {
     match base {

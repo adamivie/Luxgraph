@@ -953,7 +953,11 @@ mod tests {
         let steps = [cpu_step(0, None, 0), cpu_step(1, Some(0), 1)];
         let p = build(&steps, 2, &[], true);
         assert!(p.latent.is_empty());
-        assert!(!p.steps.iter().any(|s| matches!(s, PlanStep::ReadbackIssue { .. })));
+        assert!(
+            !p.steps
+                .iter()
+                .any(|s| matches!(s, PlanStep::ReadbackIssue { .. }))
+        );
     }
 
     /// M1c-B1 §4.2: GPU texel kernels into a mipped texture regenerate the chain; the CPU
@@ -988,9 +992,17 @@ mod tests {
         assert!(matches!(p.steps[gm - 1], PlanStep::GpuKernel { kernel: 0 }));
         assert_eq!(p.kernel_io[0].domain, Domain::Texels { w: 5, h: 3 });
         let p = build(&[texel(1)], 1, &tex, true);
-        assert!(!p.steps.iter().any(|s| matches!(s, PlanStep::GenerateMips { .. })));
+        assert!(
+            !p.steps
+                .iter()
+                .any(|s| matches!(s, PlanStep::GenerateMips { .. }))
+        );
         let p = build(&[texel(0)], 1, &tex, false);
-        assert!(!p.steps.iter().any(|s| matches!(s, PlanStep::GenerateMips { .. })));
+        assert!(
+            !p.steps
+                .iter()
+                .any(|s| matches!(s, PlanStep::GenerateMips { .. }))
+        );
     }
 
     proptest! {

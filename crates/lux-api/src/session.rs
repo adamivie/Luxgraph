@@ -1032,6 +1032,18 @@ impl Conn {
                 let p: crate::proto::GraphDiagnosticsParams = parse(params)?;
                 self.control_default(RequestBody::GraphDiagnostics(p), want)
             }
+            "graph.node_types" => {
+                let p: crate::proto::GraphNodeTypesParams = parse(params)?;
+                self.control_default(RequestBody::GraphNodeTypes(p), want)
+            }
+            "shader.reflect" => {
+                let p: crate::proto::ShaderReflectParams = parse(params)?;
+                self.control_default(RequestBody::ShaderReflect(p), want)
+            }
+            "shader.enable" => {
+                let p: crate::proto::ShaderEnableParams = parse(params)?;
+                self.control_default(RequestBody::ShaderEnable(p), want)
+            }
             "stage.pixel_geometry" => {
                 let p: PixelGeometryParams = parse(params)?;
                 crate::lxpg::LxpgFields::parse(p.fields.as_deref())

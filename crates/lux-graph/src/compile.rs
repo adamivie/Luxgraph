@@ -325,6 +325,56 @@ pub fn check(graph: &Graph, registry: &NodeRegistry) -> Vec<Diagnostic> {
     diags
 }
 
+/// [`check`] plus the diagnostics that depend on the engine's backend (M1c-B1 §8): `E0501` at
+/// every node whose type has no implementation on `backend` (the build gate of
+/// [`GraphCompiler::compile`], reported here for graphs that are not playing) and every node
+/// type's static [`NodeType::check`](crate::registry::NodeType::check) output (a shader's
+/// `I0705` / `W0703` notes, `E0706`, `W0704`), targeted at the node.
+#[must_use]
+pub fn check_on(
+    graph: &Graph,
+    registry: &NodeRegistry,
+    backend: crate::caps::BackendKind,
+) -> Vec<Diagnostic> {
+    let mut diags = check(graph, registry);
+    let (registry, _) = registry.with_shader_nodes(graph);
+    for (id, inst) in &graph.nodes {
+        let Some(ty) = registry.get(&inst.ty) else {
+            continue;
+        };
+        let target = format!("/graphs/{}/nodes/{id}", graph.id);
+        if !ty.backends().contains(backend) {
+            diags.push(backend_gate(&inst.ty.0, backend).with_target(target.clone()));
+        }
+        let cx = crate::registry::CheckCx {
+            instance: inst,
+            backend,
+        };
+        diags.extend(ty.check(&cx).into_iter().map(|d| {
+            if d.target.is_some() {
+                d
+            } else {
+                d.with_target(target.clone())
+            }
+        }));
+    }
+    diags
+}
+
+/// The `E0501` of a node whose type has no implementation on `backend` (it renders black).
+fn backend_gate(ty: &str, backend: crate::caps::BackendKind) -> Diagnostic {
+    Diagnostic::error(
+        "E0501",
+        format!(
+            "node type {ty} has no implementation on the {} backend; it renders black",
+            match backend {
+                crate::caps::BackendKind::Cpu => "CPU",
+                crate::caps::BackendKind::Gpu => "GPU",
+            }
+        ),
+    )
+}
+
 /// Graph kinds an analysis accepts.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Playable {
@@ -1759,17 +1809,7 @@ impl<'a> Builder<'a> {
             let built = if ty.backends().contains(self.cx.backend) {
                 ty.build(&req)
             } else {
-                Err(Diagnostic::error(
-                    "E0501",
-                    format!(
-                        "node type {} has no implementation on the {} backend; it renders black",
-                        desc.ty,
-                        match self.cx.backend {
-                            crate::caps::BackendKind::Cpu => "CPU",
-                            crate::caps::BackendKind::Gpu => "GPU",
-                        }
-                    ),
-                ))
+                Err(backend_gate(desc.ty, self.cx.backend))
             };
             match built {
                 Ok(b) => Some(b),

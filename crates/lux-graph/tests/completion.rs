@@ -9,7 +9,7 @@ use std::sync::Arc;
 use lux_core::id::{ClipId, EdgeId, GraphId, NodeId, TrackId};
 use lux_graph::compile::{CompileCx, CompiledInstance, GraphCompiler};
 use lux_graph::infer::infer_types;
-use lux_graph::model::{Elem, Graph, PortKey, PortType};
+use lux_graph::model::{Graph, PortKey, PortType};
 use lux_graph::shader_node::shader_type_ref;
 use lux_graph::{GraphOwner, NodeRegistry};
 use lux_model::load::load_project;
@@ -185,11 +185,22 @@ fn shader_nodes_are_graph_node_types() {
 fn compute_shaders_are_e0706_and_legacy_is_e0701() {
     let reg = NodeRegistry::builtin();
     let compute = "@compute @workgroup_size(8) fn main() {}\n";
-    let legacy = "//! @kind pixel\nfn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> { return vec4<f32>(); }\n";
+    let legacy =
+        "//! @kind pixel\nfn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> { return vec4<f32>(); }\n";
     let g = graph(
         &[
-            (1, &shader_type_ref(compute), json!({"source": compute}), false),
-            (2, &shader_type_ref(legacy), json!({"source": legacy}), false),
+            (
+                1,
+                &shader_type_ref(compute),
+                json!({"source": compute}),
+                false,
+            ),
+            (
+                2,
+                &shader_type_ref(legacy),
+                json!({"source": legacy}),
+                false,
+            ),
             (3, "lux.struct.graph_output@1", json!({}), false),
         ],
         &[(1, "out", 3, "in")],

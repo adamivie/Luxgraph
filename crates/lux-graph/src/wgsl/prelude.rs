@@ -240,9 +240,12 @@ fn lx_sanitize(x: f32, hi: f32) -> f32 {
 // `textureLoad` (no hardware filtering, whose precision WGSL leaves implementation-defined),
 // clamp-to-edge, the CPU's association order. A non-finite UV component reads as 0.
 fn lx_tex_level(t: texture_2d<f32>, uv: vec2<f32>, k: i32) -> vec4<f32> {
-    let d = textureDimensions(t, k);
-    let w = f32(d.x);
-    let h = f32(d.y);
+    // Level size from level 0 (`max(1, size >> k)`, the mip chain definition): some drivers
+    // (lavapipe) mis-evaluate a size query at a lane-varying level.
+    let d0 = textureDimensions(t);
+    let ku = u32(k);
+    let w = f32(max(d0.x >> ku, 1u));
+    let h = f32(max(d0.y >> ku, 1u));
     let u = select(0.0, uv.x, lx_finite(uv.x));
     let v = select(0.0, uv.y, lx_finite(uv.y));
     let x = u * w - 0.5;

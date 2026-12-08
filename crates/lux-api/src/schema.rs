@@ -127,6 +127,12 @@ macro_rules! for_each_type {
         $m!(crate::proto::GraphQuickFix);
         $m!(crate::proto::GraphDiagnosticInfo);
         $m!(crate::proto::GraphDiagnosticsResult);
+        $m!(crate::proto::GraphNodeTypesParams);
+        $m!(crate::proto::GraphNodeTypesResult);
+        $m!(crate::proto::ShaderReflectParams);
+        $m!(crate::proto::ShaderReflectResult);
+        $m!(crate::proto::ShaderEnableParams);
+        $m!(crate::proto::ShaderEnableResult);
         $m!(crate::proto::PixelGeometryParams);
         $m!(crate::proto::ParamsListParams);
         $m!(crate::proto::StreamOpenParams);
@@ -329,6 +335,21 @@ const METHODS: &[(&str, Option<&str>, Option<&str>)] = &[
         "graph.diagnostics",
         Some("GraphDiagnosticsParams"),
         Some("GraphDiagnosticsResult"),
+    ),
+    (
+        "graph.node_types",
+        Some("GraphNodeTypesParams"),
+        Some("GraphNodeTypesResult"),
+    ),
+    (
+        "shader.reflect",
+        Some("ShaderReflectParams"),
+        Some("ShaderReflectResult"),
+    ),
+    (
+        "shader.enable",
+        Some("ShaderEnableParams"),
+        Some("ShaderEnableResult"),
     ),
     ("stage.pixel_geometry", Some("PixelGeometryParams"), None),
     ("stage.layout", None, Some("StageLayout")),

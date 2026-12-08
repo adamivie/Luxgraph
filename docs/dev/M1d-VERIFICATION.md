@@ -88,7 +88,7 @@ One 84 ms `render stalled` at the first GPU frames (lavapipe JIT on first dispat
 | 02-18 | `migrate_into`, fresh-state panic recovery | **PASS** | `StatePlan.migrate` applied by `StateStore::install` (lux-render migrate tests); NodeFault → forced-fresh recompile (`compile_swap`). Gap: pixel state uses an identity remap |
 | 02-19 | Diagnostics with quick-fixes | **PASS** | `graph.diagnostics` live on all 8 graphs (A.2); quick-fixes as `cmd.apply` batches (`graph_fixes` tests). Gap: no quick-fixes inside subgraphs; build-time warnings such as `W0702` are not reported for graphs nothing plays (the check does not build nodes) |
 | 02-20 | Node descriptors exported to TS | **PASS** | `apps/studio/src/gen/nodes.ts`, staleness test in `lux-api/tests/generated.rs` |
-| 02-21 | WGSL shader nodes, directive reflection, hot reload | **PARTIAL** | Done and verified live: registered types `user.shader:<sha256>`, naga reflection, `E0701` with line/column, loop guard, `set_shader_source`, file hot reload with last-good fallback (A.2). **Missing:** user WGSL is never executed. Field/Pixel shaders are not lowered into GPU kernels, so a played shader node is transparent black with `W0702` on **both** backends; 02 §10.1 requires GPU execution (black-on-CPU is only allowed for CPU engines, 02 §24 Q4). The directive grammar (`//! @param`) and the `pixel(px: PixelCtx, ctx: Ctx)` signature also deviate from 02 §10.2–§10.3 (`//! lux.param`, `LuxCtx`) without an entry in M1d-interfaces. Not fixable inside this audit: it needs a GPU-only node kind in `BuiltNode`, emission of the renamed user function into fused kernels (`wgsl` emitter), a `Params`→slot rewrite through naga, a CPU-VM black fallback, a backend rule that keeps such instances on the GPU, and a parity exemption. |
+| 02-21 | WGSL shader nodes, directive reflection, hot reload | **PASS** | Done in M1c-B1 (`docs/dev/M1c-B1-shaders.md`): the 02 §10.3 `//! lux.*` grammar (legacy `@param`/`@kind` is `E0701` with a migration hint), the `LuxCtx` prelude and helpers, reflection with UTF-16 source spans, Field (fused and unfused), Pixel (own-pixel loads fuse; neighbour loads make the shader opaque) and Image (texture pass) flavours executed on the GPU, IR loop guards (`loop_limit` / `loop_budget`), hot reload that keeps the last good source (directive-only edits hit the pipeline cache), device-loss suspects (`W0704`, `shader.enable`), `E0501` at the node plus `W0503` per instance on the CPU backend (also from `graph.diagnostics` for graphs nothing plays), `add_shader_node` / `set_shader_source.params`, `graph.node_types`, `shader.reflect`. Criteria, green on lavapipe with `LUX_REQUIRE_GPU=1`: `lux-engine/tests/gpu_shaders.rs` (Rust twins under derived bounds, fused == unfused bit for bit, two instances in one kernel, loop guards, pipeline cache hit/miss, suspects), `showcase.rs::pulse_shader_track` (neon-garden pulse visible on the GPU and matching its twin; black with `E0501` + `W0503` on the CPU), `shader_api.rs`, `shader_commands.rs`, the `lux-graph` shader unit tests and corpus round trip. |
 | 02-22 | NodePresets and graph Presets | **PASS** | commands with inverses; live recall + undo restore exact values (A.2) |
 | 02-23 | M1 catalogue (§15) | **PASS** (one documented gap) | 115 node types in `nodes.ts`, incl. every named addition; catalogue parity + division conformance over all pixel nodes. Gap: `gen.image` needs the M2 asset pipeline. **Found and fixed:** `ctl.quantize` broke the precision contract (A.5 item 1) |
 | 02-24 | Exit tests | **PASS** | E1–E5 |
@@ -108,7 +108,7 @@ One 84 ms `render stalled` at the first GPU frames (lavapipe JIT on first dispat
 | 05-15 | Exit tests | **PASS** | E6–E8 |
 | 09-1 | No limiter, 20 Hz strobe test | **PASS** | E10 |
 
-**Tally: 34 PASS, 1 PARTIAL (02-21), 0 FAIL** over the 35 rows of this table; E1–E10 all PASS.
+**Tally: 35 PASS, 0 PARTIAL, 0 FAIL** (02-21 moved to PASS by M1c-B1) over the 35 rows of this table; E1–E10 all PASS.
 
 ### A.5 Fixes made by this audit
 
@@ -156,10 +156,8 @@ One 84 ms `render stalled` at the first GPU frames (lavapipe JIT on first dispat
 
 ### A.7 Open items
 
-1. **02-21: execute user WGSL on the GPU** (the one PARTIAL row; plan in A.4). Until then a
-   played shader node is black on both backends with `W0702`. Also report `W0702` from
-   `graph.diagnostics` for graphs nothing plays, and either adopt 02 §10's directive grammar and
-   `LuxCtx` or record the deviation in M1d-interfaces.
+1. ~~**02-21: execute user WGSL on the GPU**~~ Done (M1c-B1, row 02-21 PASS). Remaining shader
+   items are listed under "Known gaps (shader)" in M1d-interfaces (Completion: shader).
 2. Texture graphs and CPU nodes (`gen.fire`) run through the per-instance CPU fallback when the
    GPU backend is active (reported); a GPU texel path is not part of M1d.
 3. Hardware validation (Metal, WARP, discrete GPUs) is still not done here; confidence for those
@@ -418,6 +416,30 @@ The tests encode it as follows:
 
 The rule was found by a WARP CI run on PR #9. There, a gradient → `quantize ceil 0.125` preset
 gave CPU 0.75 and GPU 0.625 at a pixel whose input sits on the boundary 0.625.
+
+**Textures (`tex_tol`, M1c-B1 §4.4).** The GPU texture path is bounded per element by
+`tex_tol` (`crates/lux-engine/tests/gpu_parity/tex_tol.rs`, shared with the lux-render device
+tests through `#[path]`). Every stage's bound is derived from the same table:
+
+| stage | bound | why |
+|---|---|---|
+| level-0 texel store | `tol0 = e_field + ulp16(v)` | f32 → f16 may round to either neighbour |
+| mip level k (2×2 box) | `tol_k = max tap tol_{k−1} + ulp16(M) + 3·ulp32(4M)`, M = max \|tap\| | three f32 adds, exact `× 0.25`, one f16 store |
+| bilinear sample | `max tap tol + Δx·ulp32(x) + Δy·ulp32(y) + 3·ulp32(2M)` | `fx = x − floor(x)` with `x = u·w − 0.5` may be FMA-contracted on one side (one ulp32 of x); each of the three lerps may contract (one ulp32 of the max tap); a lerp is convex, so tap errors pass through |
+| trilinear | `max(tol_a, tol_b) + ulp32(2M)` | `t = l − floor(l)` is exact; one lerp |
+| f16 output store | `+ ulp16(out)` | |
+
+Non-finite UV components read as 0 and non-finite LODs as level 0 on both backends, exactly.
+Engine-level texture chains use `gpu_parity::tex_tolerance`, the frame budget plus the
+texture stages for the chain's texel magnitude, texture size and LOD. Tests:
+`lux-render/tests/gpu_texture.rs` (mips per level incl. odd sizes, sampling helpers, blend
+pass), `lux-engine/tests/gpu_texture_e2e.rs` (project bilinear / mip, `tex_as_field` fused and
+unfused, both texel targets).
+
+The level size inside the WGSL sampler is computed from level 0 (`max(1, size >> k)`, the mip
+chain's definition) rather than queried with `textureDimensions(t, k)`: lavapipe returned wrong
+sizes for a size query at a lane-varying level, which `sampling_helpers_match_cpu_bilinear_and_trilinear`
+caught (zeros and other lanes' texels at `lod = 1`).
 
 ## 6. RT-safety and GPU resource lifetime review
 

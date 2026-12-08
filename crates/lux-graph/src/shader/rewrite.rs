@@ -39,7 +39,11 @@ fn internal(msg: impl std::fmt::Display) -> Vec<Diagnostic> {
 /// # Errors
 /// `E0701` diagnostics (a user error that only shows in the executable form, e.g.
 /// `textureSample` outside the Image flavour, or an internal error).
-pub fn build(src: &str, r: &Reflection, hash: [u8; 32]) -> Result<Arc<ShaderTemplate>, Vec<Diagnostic>> {
+pub fn build(
+    src: &str,
+    r: &Reflection,
+    hash: [u8; 32],
+) -> Result<Arc<ShaderTemplate>, Vec<Diagnostic>> {
     debug_assert!(r.flavour != Flavour::Compute);
     let params: Vec<ParamMember> = r
         .members

@@ -45,6 +45,7 @@ pub fn instance_module(
 ) -> Result<(naga::Module, naga::valid::ModuleInfo), String> {
     let mut m = template.module.clone();
     let p = prefix(template, slot);
+    complete_resources(&mut m, template);
     // Resource bindings (by original names, before renaming).
     let tex_binding = |name: &str| {
         template
@@ -70,8 +71,16 @@ pub fn instance_module(
         let name = g.name.clone().unwrap_or_default();
         let binding = match m.types[g.ty].inner {
             TypeInner::Image { .. } => tex_binding(&name),
-            // The user's (at most one) sampler takes the first texture's sampler slot.
-            TypeInner::Sampler { .. } => Some(bindings.first + 1),
+            // A synthesized sampler `lux_smp{k}` takes texture `k`'s sampler slot; the user's
+            // (at most one) sampler takes the first texture's.
+            TypeInner::Sampler { .. } => Some(
+                bindings.first
+                    + 1
+                    + 2 * name
+                        .strip_prefix(SYNTH_SAMPLER)
+                        .and_then(|k| k.parse::<u32>().ok())
+                        .unwrap_or(0),
+            ),
             _ if matches!(g.space, AddressSpace::Storage { .. }) => frame_binding(&name),
             _ => None,
         };
@@ -121,6 +130,114 @@ pub fn instance_module(
     .validate(&m)
     .map_err(|e| format!("{:?}", e.into_inner()))?;
     Ok((m, info))
+}
+
+/// Name prefix of a synthesized sampler global (`lux_smp{k}` for texture `k`).
+const SYNTH_SAMPLER: &str = "lux_smp";
+
+/// Declares every group-2 resource the kernel's binding layout expects of this template
+/// (`IoBinding::TextureIn` = texture + sampler per texture input, `IoBinding::FrameIn` =
+/// `rgbw` + `a` per frame input of an opaque Pixel shader) that the compacted module does not
+/// declare: a texture the code never samples, a sampler slot no user sampler fills (a module
+/// declares at most one sampler; it takes texture 0's slot), and the α buffer of a frame input
+/// (`lux_load` returns RGBW only). The executor binds every slot, and the pipeline layout must
+/// match the io list exactly; unused declarations cost nothing at run time.
+fn complete_resources(m: &mut naga::Module, template: &ShaderTemplate) {
+    use naga::{
+        ArraySize, GlobalVariable, ImageClass, ImageDimension, Scalar, StorageAccess, Type,
+    };
+    let has = |m: &naga::Module, name: &str| {
+        m.global_variables
+            .iter()
+            .any(|(_, g)| g.name.as_deref() == Some(name))
+    };
+    let has_sampler = |m: &naga::Module| {
+        m.global_variables
+            .iter()
+            .any(|(_, g)| matches!(m.types[g.ty].inner, TypeInner::Sampler { .. }))
+    };
+    let add = |m: &mut naga::Module, name: String, inner: TypeInner, space: AddressSpace| {
+        let ty = m
+            .types
+            .insert(Type { name: None, inner }, naga::Span::UNDEFINED);
+        m.global_variables.append(
+            GlobalVariable {
+                name: Some(name),
+                space,
+                // Placeholder: rebound by name in `instance_module`.
+                binding: Some(ResourceBinding {
+                    group: 0,
+                    binding: 0,
+                }),
+                ty,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            naga::Span::UNDEFINED,
+        );
+    };
+    for (k, t) in template.textures.iter().enumerate() {
+        if !has(m, t) {
+            add(
+                m,
+                t.to_string(),
+                TypeInner::Image {
+                    dim: ImageDimension::D2,
+                    arrayed: false,
+                    class: ImageClass::Sampled {
+                        kind: naga::ScalarKind::Float,
+                        multi: false,
+                    },
+                },
+                AddressSpace::Handle,
+            );
+        }
+        if k > 0 || !has_sampler(m) {
+            add(
+                m,
+                format!("{SYNTH_SAMPLER}{k}"),
+                TypeInner::Sampler { comparison: false },
+                AddressSpace::Handle,
+            );
+        }
+    }
+    if template.opaque {
+        let ty = |m: &mut naga::Module, inner: TypeInner| {
+            m.types
+                .insert(Type { name: None, inner }, naga::Span::UNDEFINED)
+        };
+        let read = AddressSpace::Storage {
+            access: StorageAccess::LOAD,
+        };
+        for k in 0..template.frames.len() {
+            let rgbw = format!("lux_fin{k}_rgbw");
+            if !has(m, &rgbw) {
+                let v2 = ty(
+                    m,
+                    TypeInner::Vector {
+                        size: naga::VectorSize::Bi,
+                        scalar: Scalar::U32,
+                    },
+                );
+                let inner = TypeInner::Array {
+                    base: v2,
+                    size: ArraySize::Dynamic,
+                    stride: 8,
+                };
+                add(m, rgbw, inner, read);
+            }
+            let a = format!("lux_fin{k}_a");
+            if !has(m, &a) {
+                let f = ty(m, TypeInner::Scalar(Scalar::F32));
+                let inner = TypeInner::Array {
+                    base: f,
+                    size: ArraySize::Dynamic,
+                    stride: 4,
+                };
+                add(m, a, inner, read);
+            }
+        }
+    }
 }
 
 /// WGSL text of `template` at `slot` with the given bindings.

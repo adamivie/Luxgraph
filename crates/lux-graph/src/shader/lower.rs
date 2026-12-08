@@ -157,7 +157,11 @@ impl KernelNode for ShaderKernelNode {
                     }
                 }
                 CtxField::PosNorm => {
-                    for a in [PixelAttr::PosNormX, PixelAttr::PosNormY, PixelAttr::PosNormZ] {
+                    for a in [
+                        PixelAttr::PosNormX,
+                        PixelAttr::PosNormY,
+                        PixelAttr::PosNormZ,
+                    ] {
                         args.push(b.attr(a));
                     }
                 }

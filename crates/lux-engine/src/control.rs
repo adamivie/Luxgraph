@@ -373,6 +373,7 @@ fn run_served(
     let mut bopts = BackendOptions::new(opts, serve);
     bopts.force_unlock = args.force_unlock;
     bopts.recent = Some(crate::recent::default_recent_path());
+    bopts.shader_guard = Some(state_dir().join(crate::shader_guard::FILE_NAME));
     let drainer = lux_core::rt::log::spawn_drainer(Duration::from_millis(20))
         .map_err(|e| EngineError::io("spawning the rt-log drainer", e))?;
     let mut backend = match Backend::start(&bopts) {

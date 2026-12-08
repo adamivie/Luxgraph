@@ -91,7 +91,8 @@ fn guard_function(
 }
 
 fn lit(cx: &mut Cx<'_>, v: u32, span: Span) -> Handle<Expression> {
-    cx.f_exprs.append(Expression::Literal(Literal::U32(v)), span)
+    cx.f_exprs
+        .append(Expression::Literal(Literal::U32(v)), span)
 }
 
 /// Appends `exprs` (which must not need pre-emission) and an `Emit` covering them.
@@ -107,10 +108,7 @@ fn emit_range(
         .map(|e| cx.f_exprs.append(e, span))
         .collect();
     if let (Some(&first), Some(&last)) = (handles.first(), handles.last()) {
-        block.push(
-            Statement::Emit(Range::new_from_bounds(first, last)),
-            span,
-        );
+        block.push(Statement::Emit(Range::new_from_bounds(first, last)), span);
     }
     handles
 }

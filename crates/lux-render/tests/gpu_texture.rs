@@ -65,8 +65,7 @@ fn f16_to_f32(h: u16) -> f32 {
 
 /// Deterministic f16-exact texel values in `[0, 2)` with a few large neighbour steps.
 fn texel(x: u32, y: u32, c: u32, salt: u32) -> f32 {
-    let mut h = x
-        .wrapping_mul(73_856_093)
+    let mut h = x.wrapping_mul(73_856_093)
         ^ y.wrapping_mul(19_349_663)
         ^ c.wrapping_mul(83_492_791)
         ^ salt.wrapping_mul(2_654_435_761);
@@ -253,16 +252,21 @@ fn mip_chain_matches_cpu_downsample_per_level() {
     {
         let (tex, img) = upload(&ctx, w, h, i as u32);
         generate_mips(&ctx, &tex);
-        assert_eq!(tex.mip_level_count() as usize, img.levels(), "{w}×{h} levels");
+        assert_eq!(
+            tex.mip_level_count() as usize,
+            img.levels(),
+            "{w}×{h} levels"
+        );
         let tols = mip_tols(&img);
         let mut worst = 0.0f32;
-        for k in 0..img.levels() {
+        assert_eq!(tols.len(), img.levels());
+        for (k, tol_k) in tols.iter().enumerate() {
             let (cw, ch, cpu) = img.level(k).unwrap();
             let (gw, gh, gpu) = download_level(&ctx, &tex, k as u32);
             assert_eq!((cw, ch), (gw, gh), "{w}×{h} level {k} size");
             for c in 0..4 {
                 for (j, (a, b)) in cpu[c].iter().zip(&gpu[c]).enumerate() {
-                    let tol = tols[k][c][j];
+                    let tol = tol_k[c][j];
                     let d = (a - b).abs();
                     worst = worst.max(d / tol.max(f32::MIN_POSITIVE));
                     assert!(
@@ -374,9 +378,7 @@ fn run_probe(ctx: &GpuContext, tex: &wgpu::Texture, rows: &[[f32; 4]]) -> Vec<[f
     ctx.queue.submit([enc.finish()]);
     let bytes = map_blocking(ctx, &read);
     let f: &[f32] = bytemuck::cast_slice(&bytes);
-    f.chunks_exact(4)
-        .map(|c| [c[0], c[1], c[2], c[3]])
-        .collect()
+    f.as_chunks::<4>().0.to_vec()
 }
 
 /// Bilinear bound of one sample of level `k` at `(u, v)` (taps and their `tol_k`).
@@ -454,11 +456,6 @@ fn sampling_helpers_match_cpu_bilinear_and_trilinear() {
             rows.push([0.7, bad, 1.0, 1.0]);
         }
         let gpu = run_probe(&ctx, &tex, &rows);
-        if std::env::var_os("DBG_PROBE").is_some() {
-            for (q, g) in rows.iter().zip(&gpu).take(24) {
-                eprintln!("{q:?} -> {g:?} cpu {:?}", if q[3] > 0.5 { img.sample_level(q[0], q[1], q[2]) } else { img.sample(q[0], q[1]) });
-            }
-        }
         let mut worst = 0.0f32;
         for (i, (q, g)) in rows.iter().zip(&gpu).enumerate() {
             let [u, v, lod, mode] = *q;
@@ -560,6 +557,7 @@ fn blend_pass_matches_cpu_blend_for_every_mode() {
         let transient = lux_graph::plan::allocate(&mut resources);
         RenderPlan {
             steps: vec![
+                PlanStep::ComposeParams,
                 PlanStep::InputFrame { index: 0, dst: 0 },
                 PlanStep::InputFrame { index: 1, dst: 1 },
                 PlanStep::GpuPass { node: 0 },
@@ -610,7 +608,17 @@ fn blend_pass_matches_cpu_blend_for_every_mode() {
     .unwrap();
     let modes: Vec<f32> = (0..17)
         .map(|m| m as f32)
-        .chain([-1.0, 2.6, 16.9, 17.0, 99.0, f32::NAN])
+        .chain([
+            -1.0,
+            2.6,
+            16.9,
+            17.0,
+            99.0,
+            1.0e6,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ])
         .collect();
     let opacities = [1.0, 0.37, 0.0, -0.5, 1.7, f32::NAN];
     let mut cases = 0;
@@ -628,15 +636,9 @@ fn blend_pass_matches_cpu_blend_for_every_mode() {
             blend::copy(&mut want.view_mut(), a16.view());
             blend::blend(mode, &mut want.view_mut(), b16.view(), o, 1.0);
             let (w, g) = (want.view(), got.view());
-            for (k, (x, y)) in [
-                (w.r, g.r),
-                (w.g, g.g),
-                (w.b, g.b),
-                (w.w, g.w),
-                (w.a, g.a),
-            ]
-            .into_iter()
-            .enumerate()
+            for (k, (x, y)) in [(w.r, g.r), (w.g, g.g), (w.b, g.b), (w.w, g.w), (w.a, g.a)]
+                .into_iter()
+                .enumerate()
             {
                 for (i, (p, q)) in x.iter().zip(y).enumerate() {
                     // f32 blend arithmetic (a few correctly rounded ops on values ≤ 4, FMA
@@ -664,7 +666,13 @@ fn blend_pass_matches_cpu_blend_for_every_mode() {
 /// the magnitude, and a convex sample of exact taps at exact weights adds only rounding.
 #[test]
 fn tex_tol_stages_follow_the_contract() {
-    assert_eq!(tex_tol(TexStage::Store { e_field: 0.0, v: 0.75 }), ulp16(0.75));
+    assert_eq!(
+        tex_tol(TexStage::Store {
+            e_field: 0.0,
+            v: 0.75
+        }),
+        ulp16(0.75)
+    );
     assert_eq!(ulp16(0.75), 1.0 / 2048.0);
     let t = tex_tol(TexStage::Output { v: 3.0, tol: 0.0 });
     assert_eq!(t, 1.0 / 512.0);
@@ -679,5 +687,8 @@ fn tex_tol_stages_follow_the_contract() {
         taps: [0.5, 0.5, 0.5, 0.5],
         tols: [1.0e-3, 0.0, 0.0, 0.0],
     });
-    assert!(m > 1.0e-3 + ulp16(0.5) && m < 1.0e-3 + 2.0 * ulp16(0.5), "{m}");
+    assert!(
+        m > 1.0e-3 + ulp16(0.5) && m < 1.0e-3 + 2.0 * ulp16(0.5),
+        "{m}"
+    );
 }

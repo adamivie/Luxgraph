@@ -33,7 +33,10 @@ fn reflects_field_params_and_mask() {
     assert_eq!(r.members[1].offset, 1);
     assert_eq!(r.members[2].offset, 5);
     assert_eq!(r.param_len, 7);
-    assert_eq!(r.members[2].ptype, PType::Enum(vec!["add".into(), "mul".into()]));
+    assert_eq!(
+        r.members[2].ptype,
+        PType::Enum(vec!["add".into(), "mul".into()])
+    );
     let mut want = CtxMask::default();
     want.insert(CtxField::Pos);
     want.insert(CtxField::Time);
@@ -47,7 +50,10 @@ fn descriptor_from_reflection() {
     let d = t.descriptor();
     assert_eq!(d.label, "Glow");
     assert_eq!(d.doc, "A glow.");
-    assert_eq!(d.outputs[0].ty, PortTypeSpec::Exact(PortType::Field(Elem::Color)));
+    assert_eq!(
+        d.outputs[0].ty,
+        PortTypeSpec::Exact(PortType::Field(Elem::Color))
+    );
     let keys: Vec<_> = d.params.iter().map(|p| p.key).collect();
     assert_eq!(keys, ["source", "file", "gain", "tint", "mode", "steps"]);
     let gain = &d.params[2];
@@ -55,7 +61,10 @@ fn descriptor_from_reflection() {
     assert!(
         matches!(gain.kind, ParamKind::Float { min, max, default, .. } if min == 0.0 && max == 2.0 && default == 0.5)
     );
-    assert!(matches!(d.params[4].kind, ParamKind::Enum { default: 1, .. }));
+    assert!(matches!(
+        d.params[4].kind,
+        ParamKind::Enum { default: 1, .. }
+    ));
     assert_eq!(t.backends(), BackendSet::GPU);
     assert_eq!(d.ty, shader_type_ref(FIELD));
 }
@@ -85,7 +94,10 @@ fn flavour_detection_and_signatures() {
     assert!(e[0].message.contains("wrong signature"), "{e:?}");
     assert_eq!(e[0].span.unwrap().line, 2);
     let e = reflect("fn image(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(); }\n").unwrap_err();
-    assert!(e[0].message.contains("fn image(uv: vec2<f32>, px: vec2<f32>)"));
+    assert!(
+        e[0].message
+            .contains("fn image(uv: vec2<f32>, px: vec2<f32>)")
+    );
     let r = reflect("@compute @workgroup_size(1) fn main() {}\n").unwrap();
     assert_eq!(r.flavour, Flavour::Compute);
     let t = prepare("@compute @workgroup_size(2) fn main() {}\n").unwrap();
@@ -118,7 +130,11 @@ fn type_matching_table() {
             "//! lux.param x : {decl}\nstruct P {{ x: {wgsl} }}\n@group(0) @binding(0) var<uniform> p: P;\n\
              fn field(c: LuxCtx) -> f32 {{ _ = p.x; return 0.0; }}\n"
         );
-        assert!(reflect(&src).is_ok(), "{wgsl} {decl}: {:?}", reflect(&src).err());
+        assert!(
+            reflect(&src).is_ok(),
+            "{wgsl} {decl}: {:?}",
+            reflect(&src).err()
+        );
     }
     for (wgsl, decl) in bad {
         let src = format!(
@@ -130,7 +146,8 @@ fn type_matching_table() {
         assert_eq!(e[0].span.unwrap().line, 1, "{wgsl} {decl}");
     }
     // A directive naming no member.
-    let e = reflect("//! lux.param y : f32\nfn field(c: LuxCtx) -> f32 { return 0.0; }\n").unwrap_err();
+    let e =
+        reflect("//! lux.param y : f32\nfn field(c: LuxCtx) -> f32 { return 0.0; }\n").unwrap_err();
     assert!(e[0].message.contains("names no member"));
     // A bad default.
     let e = reflect(
@@ -184,7 +201,8 @@ fn frames_own_and_neighbour_loads() {
     let r = reflect(unused).unwrap();
     assert_eq!(codes(&r.notes), ["W0703"]);
     assert_eq!(r.notes[0].span.unwrap().line, 2);
-    let e = reflect("//! lux.input a : frame\nfn field(c: LuxCtx) -> f32 { return 0.0; }\n").unwrap_err();
+    let e = reflect("//! lux.input a : frame\nfn field(c: LuxCtx) -> f32 { return 0.0; }\n")
+        .unwrap_err();
     assert!(e[0].message.contains("Pixel flavour only"));
 }
 
@@ -214,7 +232,11 @@ fn template_rewrite_structure() {
     let tpl = t.template.as_ref().unwrap();
     let m = &tpl.module;
     // No uniform remains; the params store is private; the probe is gone.
-    assert!(m.global_variables.iter().all(|(_, g)| g.space != naga::AddressSpace::Uniform));
+    assert!(
+        m.global_variables
+            .iter()
+            .all(|(_, g)| g.space != naga::AddressSpace::Uniform)
+    );
     assert!(
         m.global_variables
             .iter()
@@ -222,7 +244,11 @@ fn template_rewrite_structure() {
     );
     assert!(m.entry_points.is_empty());
     // Compaction dropped unused prelude helpers.
-    let fns: Vec<_> = m.functions.iter().filter_map(|(_, f)| f.name.clone()).collect();
+    let fns: Vec<_> = m
+        .functions
+        .iter()
+        .filter_map(|(_, f)| f.name.clone())
+        .collect();
     assert!(fns.contains(&"lux_call".to_owned()));
     assert!(fns.contains(&"helper".to_owned()));
     assert!(!fns.contains(&"lux_worley3".to_owned()), "{fns:?}");

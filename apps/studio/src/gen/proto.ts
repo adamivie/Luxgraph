@@ -267,6 +267,8 @@ export type Diagnostic = {
 	related?: string[],
 	/**  Epoch of the compile that produced it. */
 	epoch?: number,
+	/**  Source span inside the target's text (shader nodes, 02 §10.3). */
+	span?: SourceSpan | null,
 };
 
 /**  `output.dim` params. */
@@ -431,6 +433,21 @@ export type GraphDiagnosticsParams = {
 export type GraphDiagnosticsResult = {
 	/**  Diagnostics in compiler order. */
 	diagnostics: GraphDiagnosticInfo[],
+};
+
+/**  `graph.node_types` params (M1c-B1 §8): node type descriptors for the editor. */
+export type GraphNodeTypesParams = {
+	/**  Graph whose shader node types are included (built-in types only if absent). */
+	graph?: string | null,
+};
+
+/**
+ *  `graph.node_types` result: descriptor JSON (the shape of the 02-20 descriptor export,
+ *  `apps/studio/src/gen/nodes.ts` `NodeDescriptor`), sorted by type ref.
+ */
+export type GraphNodeTypesResult = {
+	/**  Built-in descriptors plus the shader node types the graph uses. */
+	types: unknown[],
 };
 
 /**  One machine-applicable quick-fix (02 §19): apply `commands` as one `doc.apply` batch. */
@@ -1488,6 +1505,34 @@ export type Severity =
 /**  Error. */
 "Error";
 
+/**  `shader.enable` params (M1c-B1 §7.2): re-enable a shader suspected of losing the GPU. */
+export type ShaderEnableParams = {
+	/**  Node type ref (`user.shader:<sha256>`). */
+	ty: string,
+};
+
+/**  `shader.enable` result. */
+export type ShaderEnableResult = {
+	/**  `true` if the shader was suspect (it is armed again and rebuilds on the GPU). */
+	was_suspect: boolean,
+};
+
+/**  `shader.reflect` params (M1c-B1 §8): reflect a WGSL source without changing anything. */
+export type ShaderReflectParams = {
+	/**  WGSL source with `//! lux.*` directives. */
+	source: string,
+};
+
+/**  `shader.reflect` result. */
+export type ShaderReflectResult = {
+	/**  Node type ref (`user.shader:<sha256>`), absent when the source does not reflect. */
+	ty?: string | null,
+	/**  Descriptor JSON of the node type (as in `graph.node_types`), when it reflects. */
+	descriptor?: unknown | null,
+	/**  Every diagnostic, with source spans. */
+	diagnostics: Diagnostic[],
+};
+
 /**  One `ctl.slots` entry. */
 export type SlotInfo = {
 	/**  Slot index (the `values` stream key). */
@@ -1495,6 +1540,16 @@ export type SlotInfo = {
 	/**  Live parameter path. */
 	path: string,
 	/**  Components (1 scalar, 2..4 vectors / colours). */
+	len: number,
+};
+
+/**  Mirror of `lux_core::SourceSpan`: 1-based line, 1-based UTF-16 column, UTF-16 length. */
+export type SourceSpan = {
+	/**  1-based line. */
+	line: number,
+	/**  1-based UTF-16 column. */
+	col: number,
+	/**  Length in UTF-16 code units (0 = point). */
 	len: number,
 };
 
