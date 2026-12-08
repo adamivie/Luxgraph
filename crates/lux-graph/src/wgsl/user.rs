@@ -97,20 +97,29 @@ fn operand(s: Src) -> String {
     }
 }
 
-/// The instruction that last wrote `src` before position `pos` of the varying section
-/// (`pos = usize::MAX`: anywhere in the uniform section). Returns `(varying, position)`.
-fn writer(prog: &VmProgram, src: Src, varying_pos: usize) -> Option<(bool, usize)> {
+/// The instruction that last wrote `src` before the reader at position `pos` of the varying
+/// (`reader_varying`) or uniform section. A uniform register read from the varying section
+/// may have been written anywhere in the uniform section (it runs first). Returns
+/// `(varying, position)` of the writer.
+fn writer(prog: &VmProgram, src: Src, reader_varying: bool, pos: usize) -> Option<(bool, usize)> {
+    let last = |insns: &[Insn], r: u16| {
+        insns
+            .iter()
+            .rposition(|i| i.dst == r && !matches!(i.op, Op::StStore))
+    };
     match src {
-        Src::U(r) => prog
-            .uniform
-            .iter()
-            .rposition(|i| i.dst == r && i.op != Op::StStore)
-            .map(|p| (false, p)),
-        Src::V(r) => prog.varying[..varying_pos.min(prog.varying.len())]
-            .iter()
-            .rposition(|i| i.dst == r && i.op != Op::StStore)
-            .map(|p| (true, p)),
-        Src::None => None,
+        Src::U(r) => {
+            let end = if reader_varying {
+                prog.uniform.len()
+            } else {
+                pos.min(prog.uniform.len())
+            };
+            last(&prog.uniform[..end], r).map(|p| (false, p))
+        }
+        Src::V(r) if reader_varying => {
+            last(&prog.varying[..pos.min(prog.varying.len())], r).map(|p| (true, p))
+        }
+        _ => None,
     }
 }
 
@@ -154,8 +163,8 @@ pub fn emit_insn(
             // Walk the chain back: newest link first.
             let mut links: Vec<String> = Vec::new();
             let mut src = insn.a;
-            let mut at = pos;
-            while let Some((v, p)) = writer(prog, src, at) {
+            let (mut rv, mut at) = (true, pos);
+            while let Some((v, p)) = writer(prog, src, rv, at) {
                 let Some(w) = insn_at(prog, v, p) else { break };
                 if w.op != Op::CallArg {
                     break;
@@ -164,18 +173,14 @@ pub fn emit_insn(
                 links.push(format!("ca{s}{p}_1"));
                 links.push(format!("ca{s}{p}_0"));
                 src = w.a;
-                at = if v { p } else { usize::MAX };
-                if !v {
-                    // Uniform links precede every varying instruction; keep walking there.
-                    at = 0;
-                }
+                (rv, at) = (v, p);
             }
             links.reverse();
             let call = call_expr(site, &links)?;
             let _ = writeln!(out, "    let sc{pos} = {call};");
         }
         Op::ShaderOut => {
-            let (v, p) = writer(prog, insn.a, pos)
+            let (v, p) = writer(prog, insn.a, true, pos)
                 .filter(|(v, _)| *v)
                 .ok_or(CodegenError::UnsupportedOp("shader output without call"))?;
             if insn_at(prog, v, p).map(|i| i.op) != Some(Op::ShaderCall) {

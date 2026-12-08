@@ -454,6 +454,11 @@ fn sampling_helpers_match_cpu_bilinear_and_trilinear() {
             rows.push([0.7, bad, 1.0, 1.0]);
         }
         let gpu = run_probe(&ctx, &tex, &rows);
+        if std::env::var_os("DBG_PROBE").is_some() {
+            for (q, g) in rows.iter().zip(&gpu).take(24) {
+                eprintln!("{q:?} -> {g:?} cpu {:?}", if q[3] > 0.5 { img.sample_level(q[0], q[1], q[2]) } else { img.sample(q[0], q[1]) });
+            }
+        }
         let mut worst = 0.0f32;
         for (i, (q, g)) in rows.iter().zip(&gpu).enumerate() {
             let [u, v, lod, mode] = *q;

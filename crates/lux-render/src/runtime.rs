@@ -709,6 +709,7 @@ impl GraphRuntime {
                         | Step::Kernel { .. }
                         | Step::FusedKernel { .. }
                         | Step::TexelKernel { .. }
+                        | Step::ShaderImage { .. }
                 )
             {
                 // Node-encoded GPU passes still need their composed params (the executor
@@ -1195,7 +1196,28 @@ impl GraphRuntime {
                 }
                 // Image-flavour shaders are GPU passes (02 §10.1); the CPU backend never
                 // compiles them (E0501), so a program carrying one renders it transparent.
-                Step::ShaderImage { texture, .. } => {
+                // Its clock (`time`, `beat`, `dt`) is a kernel-node `prepare` into the derived
+                // values the GPU pass reads; the node's params are composed with it.
+                Step::ShaderImage { node, texture, .. } => {
+                    let mut run = KernelRun {
+                        program,
+                        param_block,
+                        derived,
+                        uregs,
+                        frames,
+                        controls,
+                        impls,
+                        faulted,
+                        fault_pending,
+                        store,
+                        base,
+                        pixels: *pixels,
+                        domain,
+                        fx,
+                        par,
+                        textures,
+                    };
+                    let _ = prepare_kernel(&mut run, std::slice::from_ref(node));
                     if !control_only && let Some(img) = textures.get_mut(usize::from(*texture)) {
                         img.clear();
                     }

@@ -282,6 +282,9 @@ pub struct ImageShaderNode {
     pub height: u32,
     /// Node-local offset of the first user param in the node's param block.
     pub param_local: u32,
+    /// Absolute offset of the node's clock (`time`, `beat`, `dt`) in the instance's derived
+    /// values (set by the compiler).
+    pub derived: u32,
 }
 
 /// A built shader node that is not a pixel kernel.

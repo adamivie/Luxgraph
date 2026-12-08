@@ -2059,8 +2059,16 @@ impl<'a> Builder<'a> {
                     controls_out,
                 });
             }
-            Some(BuiltNode::Shader(crate::shader::ShaderBuilt::Image(img))) => {
-                // Image-flavour shader (02 §10.1): a render pass into a texture register.
+            Some(BuiltNode::Shader(crate::shader::ShaderBuilt::Image(mut img))) => {
+                // Image-flavour shader (02 §10.1): a render pass into a texture register. Its
+                // clock (`time`, `beat`, `dt`) is a kernel-node `prepare` into derived values.
+                let derived = crate::shader::lower::CLOCK_SLOTS;
+                let d_start = self.derived_len;
+                self.derived_len += derived;
+                spec.derived = (d_start, d_start + derived);
+                spec.kind = NodeKind::Kernel;
+                imp = NodeImpl::Kernel(Box::new(crate::shader::lower::ShaderClock));
+                img.derived = d_start;
                 let inputs: SmallVec<[Option<u16>; 2]> = (0..desc.inputs.len())
                     .map(|i| match input_vref(self, i, false) {
                         Some(VRef::Ctl(ValueRef::Texture(t))) => Some(t),
