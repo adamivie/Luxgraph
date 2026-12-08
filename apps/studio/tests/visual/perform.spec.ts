@@ -20,10 +20,42 @@ const test = base.extend<{ engine: MockEngineServer }>({
   },
 });
 
+/**
+ * Pins full effects (pref `view.fx`): the automatic low-FX switch (07 §7.5) can fire under a
+ * loaded software rasteriser and its toast would land in the shot.
+ */
+async function pinFullEffects(page: Page): Promise<void> {
+  await page.goto('/');
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open('luxgraph-prefs', 1);
+        open.onupgradeneeded = () => {
+          if (!open.result.objectStoreNames.contains('prefs')) open.result.createObjectStore('prefs');
+        };
+        open.onerror = () => {
+          reject(open.error ?? new Error('prefs database'));
+        };
+        open.onsuccess = () => {
+          const tx = open.result.transaction('prefs', 'readwrite');
+          tx.objectStore('prefs').put('normal', 'view.fx');
+          tx.oncomplete = () => {
+            open.result.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            reject(tx.error ?? new Error('prefs write'));
+          };
+        };
+      }),
+  );
+  await page.reload();
+}
+
 async function open(page: Page, engine: MockEngineServer, path: string): Promise<void> {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  await page.goto('/');
+  await pinFullEffects(page);
   await page.getByRole('textbox', { name: 'Engine address' }).fill(engine.url);
   await page.getByRole('button', { name: 'Connect' }).click();
   await page.getByLabel('Or an access token').fill('test-token');
