@@ -100,6 +100,9 @@ pub struct BackendOptions {
     /// Recent-projects file updated on open / new / save-as (`project.list_recent`); `None`
     /// keeps the list in memory only (tests).
     pub recent: Option<PathBuf>,
+    /// Shader guard file (M1c-B1 §7.2, `shader_guard.json` in the watchdog state dir); `None`
+    /// keeps the guard in memory only (tests).
+    pub shader_guard: Option<PathBuf>,
 }
 
 impl BackendOptions {
@@ -114,6 +117,7 @@ impl BackendOptions {
             autosave_interval: AUTOSAVE_INTERVAL,
             compile: CompileConfig::default(),
             recent: None,
+            shader_guard: None,
         }
     }
 }
@@ -137,6 +141,8 @@ struct Core {
     in_flight: Option<CompileReason>,
     /// Node states the next compile job rebuilds fresh (02 §8.6).
     pending_fresh: Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>,
+    /// A GPU device re-created after a loss, for the compiler's next job (01 §8.4).
+    pending_gpu: Option<Arc<lux_render::gpu::GpuContext>>,
     /// A compiled epoch waiting for ring room: `(swap, compiled rev, reason)`.
     pending_install: Option<(Box<ShowSwap>, DocRev, CompileReason)>,
     /// Rev the installed show was compiled from.
@@ -168,6 +174,8 @@ struct Core {
     devices: DeviceMonitor,
     /// Recent projects (`project.list_recent`).
     recent: Recent,
+    /// Device-loss suspects of shader nodes (M1c-B1 §7.2).
+    shader_guard: crate::shader_guard::ShaderGuard,
     /// Open `node_tap` previews, attached to every compile job (01-10).
     node_taps: Arc<[NodeTapRequest]>,
     /// Last tap change not compiled yet (debounced by [`TAP_DEBOUNCE`]).
@@ -283,9 +291,23 @@ impl Core {
             self.scheduler.request(CompileReason::Reset, now);
         }
         if self.engine.take_device_lost() {
+            // Shaders armed on the lost device become suspect (M1c-B1 §7.2) before the CPU
+            // recompile; a later GPU build leaves them out (W0704).
+            self.shader_guard.on_device_lost();
             // The compiler sees the lost device and targets the CPU (01 §8.4).
             self.scheduler.request(CompileReason::Full, now);
         }
+        if let Some(ctx) = self.engine.take_gpu_recovered() {
+            // A device re-created after the loss (01 §8.4, E9): the next job switches the
+            // compiler to it and rebuilds the show for the GPU (suspect shaders stay out).
+            self.pending_gpu = Some(ctx);
+            self.scheduler.request(CompileReason::Full, now);
+        }
+        let gpu_live = self
+            .engine
+            .show()
+            .is_some_and(|s| s.backend == lux_graph::caps::BackendKind::Gpu);
+        self.shader_guard.tick(gpu_live, now);
         // Fresh-state panic recovery (02 §8.6): recompile with the panicked nodes' state
         // rebuilt.
         let fresh = self.engine.take_fresh_requests();
@@ -308,6 +330,7 @@ impl Core {
         if let Some(mut job) = self.scheduler.poll(&self.doc, self.engine.render_hz(), now) {
             job.fresh = std::mem::take(&mut self.pending_fresh);
             job.taps = Some(Arc::clone(&self.node_taps));
+            job.gpu = self.pending_gpu.take();
             let reason = job.reason;
             let id = job.id;
             let rev = job.rev;
@@ -315,6 +338,11 @@ impl Core {
                 Ok(()) => self.in_flight = Some(reason),
                 Err(e) => {
                     tracing::error!(error = %e, "compiler thread unavailable");
+                    // Keep the re-created device for the next job.
+                    let job = e.into_inner();
+                    if job.gpu.is_some() {
+                        self.pending_gpu = job.gpu;
+                    }
                     let failed = CompileOutcome {
                         id,
                         rev,
@@ -373,6 +401,11 @@ impl Core {
         let Some((swap, rev, reason)) = self.pending_install.take() else {
             return;
         };
+        // Arm the epoch's GPU shaders (persisted) before it can run (M1c-B1 §7.2).
+        self.shader_guard.arm(
+            crate::shader_guard::gpu_shader_hashes(&swap.show),
+            Instant::now(),
+        );
         match self.engine.try_install(swap) {
             Ok(show) => {
                 self.installed_rev = rev;
@@ -1021,6 +1054,31 @@ pub fn show_info(show: &CompiledShow, rev: DocRev) -> ShowInfo {
     }
 }
 
+/// The GPU rejections of shader versions (02 §10.4) in `show`'s diagnostics at nodes of
+/// `graph`, once per `(code, node, message)` (several instances of a graph report the same).
+#[must_use]
+pub fn gpu_rejections_at(show: &CompiledShow, graph: lux_core::id::GraphId) -> Vec<Diagnostic> {
+    let prefix = format!("/graphs/{graph}/nodes/");
+    let mut out: Vec<Diagnostic> = Vec::new();
+    for d in show.diagnostics.iter() {
+        let at_node = d.target.as_deref().is_some_and(|t| t.starts_with(&prefix));
+        if !at_node
+            || !d
+                .message
+                .starts_with(crate::gpu_show::codes::SHADER_GPU_REJECTED_MSG)
+        {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|o| o.code == d.code && o.target == d.target && o.message == d.message)
+        {
+            out.push(d.clone());
+        }
+    }
+    out
+}
+
 /// `graph.types` (07 R8, 01-16) from a compiled show: the resolved port types of the first
 /// instance of `p.graph` (or of the instance whose owner equals `p.instance`).
 ///
@@ -1235,6 +1293,14 @@ impl ControlHost for EngineHost {
         graph_types(&show, p)
     }
 
+    fn show_node_diagnostics(&self, graph: lux_core::id::GraphId) -> Vec<Diagnostic> {
+        self.core()
+            .engine
+            .show()
+            .map(|show| gpu_rejections_at(&show, graph))
+            .unwrap_or_default()
+    }
+
     fn params_list(
         &self,
         _doc: &Document,
@@ -1267,6 +1333,23 @@ impl ControlHost for EngineHost {
             .import(&mut file, name, asset_kind(name, mime))
             .map_err(LuxError::internal)?;
         serde_json::to_value(asset).map_err(LuxError::internal)
+    }
+
+    fn shader_enable(&mut self, ty: &str) -> Result<bool, LuxError> {
+        let t = lux_graph::shader_node::cached(ty).ok_or_else(|| {
+            LuxError::invalid_params(format!("unknown shader type {ty} (not used by any graph)"))
+        })?;
+        let mut core = self.core();
+        let was = core.shader_guard.enable(&t.semantic_hash);
+        if was {
+            // The suspect generation changed: the shader's graphs recompile with it enabled.
+            core.scheduler.request(CompileReason::Full, Instant::now());
+        }
+        Ok(was)
+    }
+
+    fn gpu_retry(&mut self) -> Result<Result<(), String>, LuxError> {
+        Ok(self.core().engine.retry_gpu())
     }
 
     fn project_root(&self) -> Option<PathBuf> {
@@ -1557,6 +1640,7 @@ impl Backend {
             scheduler,
             in_flight: None,
             pending_fresh: Vec::new(),
+            pending_gpu: None,
             pending_install: None,
             installed_rev: rev,
             values_since_compile: Vec::new(),
@@ -1584,6 +1668,7 @@ impl Backend {
                 Some(p) => Recent::File(RecentProjects::new(p.clone())),
                 None => Recent::Memory(Vec::new()),
             },
+            shader_guard: crate::shader_guard::ShaderGuard::open(opts.shader_guard.as_deref()),
             node_taps: Arc::from([]),
             taps_changed_at: None,
             registry: Arc::clone(&catalog.0),
@@ -1659,6 +1744,20 @@ impl Backend {
     #[must_use]
     pub fn stop_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.core().engine.stop_flag()
+    }
+
+    /// The active GPU device (`None` on the CPU backend). Tests simulate a device loss with
+    /// it ([`lux_render::gpu::GpuContext::simulate_loss`]).
+    #[must_use]
+    pub fn gpu_context(&self) -> Option<Arc<lux_render::gpu::GpuContext>> {
+        self.core().engine.backend().gpu().cloned()
+    }
+
+    /// Replaces the device factory of GPU re-creation after a loss
+    /// ([`crate::engine::Engine::set_gpu_factory`];
+    /// tests inject failures or gate the attempts).
+    pub fn set_gpu_factory(&self, factory: crate::gpu_recovery::DeviceFactory) {
+        self.core().engine.set_gpu_factory(factory);
     }
 
     /// The engine's output overrides (SIGUSR1 blackout).

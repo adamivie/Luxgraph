@@ -14,8 +14,9 @@
 //! Everything here is blocking and runs on Control or Worker threads; Render only reads the
 //! atomics.
 
-// The two `Mutex`es below are written by wgpu's device-lost / uncaptured-error callbacks
-// (with `try_lock`, never blocking there) and read by Control. Render only reads the
+// The two `Mutex`es in `Shared` are written by wgpu's device-lost / uncaptured-error callbacks
+// (with `try_lock`, never blocking there) and read by Control; `INSTANCES` is only locked by
+// `GpuContext::new` (Control / startup). Render only reads the
 // `lost` atomic (M1d-interfaces D10), so no lock is ever taken on an RT thread.
 #![allow(
     clippy::disallowed_types,
@@ -40,6 +41,8 @@ pub const RETIRE_WAIT: Duration = Duration::from_secs(2);
 pub const GPU_ENV: &str = "LUX_GPU";
 /// Environment variable selecting the backends to try (`vulkan,gl,metal,dx12`).
 pub const GPU_BACKENDS_ENV: &str = "LUX_GPU_BACKENDS";
+/// Environment variable forcing the texel-buffer fallback ([`GpuOptions::no_storage_textures`]).
+pub const NO_STORAGE_TEXTURES_ENV: &str = "LUX_GPU_NO_STORAGE_TEXTURES";
 
 /// How to pick an adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +53,9 @@ pub struct GpuOptions {
     pub allow_software: bool,
     /// Disable the GPU entirely (`--cpu` / `LUX_GPU=0`).
     pub disabled: bool,
+    /// Treat the adapter as lacking `rgba16float` storage textures, so texel kernels use the
+    /// packed-buffer + copy fallback (M1c-B1 §4.1; tests, `LUX_GPU_NO_STORAGE_TEXTURES=1`).
+    pub no_storage_textures: bool,
 }
 
 impl Default for GpuOptions {
@@ -58,6 +64,7 @@ impl Default for GpuOptions {
             backends: wgpu::Backends::all(),
             allow_software: true,
             disabled: false,
+            no_storage_textures: false,
         }
     }
 }
@@ -70,6 +77,12 @@ impl GpuOptions {
             let v = v.to_string_lossy().trim().to_ascii_lowercase();
             if matches!(v.as_str(), "0" | "off" | "false" | "cpu" | "no") {
                 self.disabled = true;
+            }
+        }
+        if let Some(v) = std::env::var_os(NO_STORAGE_TEXTURES_ENV) {
+            let v = v.to_string_lossy().trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "1" | "on" | "true" | "yes") {
+                self.no_storage_textures = true;
             }
         }
         if let Some(v) = std::env::var_os(GPU_BACKENDS_ENV) {
@@ -133,6 +146,53 @@ pub struct GpuContext {
     pub caps: GpuCaps,
     shared: Arc<Shared>,
     system: OnceLock<Result<Arc<SystemKernels>, GpuValidationError>>,
+}
+
+/// The process's wgpu instances, one per backend set (in practice one: every
+/// [`GpuOptions`] comes from the defaults plus the environment). Never dropped.
+static INSTANCES: Mutex<Vec<(wgpu::Backends, wgpu::Instance)>> = Mutex::new(Vec::new());
+
+/// Enumerates the adapters of the process-wide [`wgpu::Instance`] for `backends`, creating
+/// that instance on first use.
+///
+/// **Why one instance per process, not one per [`GpuContext`].** The Vulkan loader keeps every
+/// `VkInstance` of the process in one global list and walks *all* of them — every driver of
+/// every instance, every device of every driver — to map a `VkDevice` back to its driver
+/// (`loader_get_icd_and_device`). That walk runs on each `vkGetDeviceProcAddr` (hundreds per
+/// `vkCreateDevice`) and each device-level terminator such as `vkSetDebugUtilsObjectNameEXT`
+/// (wgpu labels every object in debug builds). In recent Vulkan loaders, the first
+/// `vkEnumeratePhysicalDevices` of a new instance unloads every driver that reports no physical
+/// device (`unload_drivers_without_physical_devices`; absent from 1.3.275, present in
+/// 1.4.341): it frees those drivers' list entries and `dlclose`s their libraries while the entries are still linked into the global list,
+/// holding `loader_lock` but not the `loader_global_instance_list_lock` the walk takes. A
+/// thread that creates a fresh instance while another thread creates a device or names an
+/// object therefore makes the walker read freed memory: SIGSEGV in
+/// `loader_get_dispatch` ← `loader_get_icd_and_device`. Mesa packages install one manifest per
+/// driver (lavapipe, radeon, intel, nouveau, virtio, …), so on a machine with one GPU all but
+/// one driver are unloaded on each new instance (seen with Vulkan-Loader 1.4.341 + Mesa 26.2,
+/// Ubuntu 26.04: parallel GPU tests crashed in 1 run in 5).
+///
+/// Creating the instance once and doing its first enumeration here, under [`INSTANCES`]'s
+/// lock and before any device can exist on it, makes that unload happen exactly once per
+/// process; later enumerations only see drivers that have devices, so they unload nothing.
+/// (A second backend set would create a second `VkInstance`; nothing in the engine asks for
+/// one, and it would still be created under this lock.) It also spares a device-loss
+/// recovery reloading every driver.
+fn shared_instance_adapters(backends: wgpu::Backends) -> Vec<wgpu::Adapter> {
+    let mut instances = INSTANCES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, instance)) = instances.iter().find(|(b, _)| *b == backends) {
+        // Enumerate under the lock too: the loader's enumeration state of an instance is
+        // never touched by two of our threads at once.
+        return pollster::block_on(instance.enumerate_adapters(backends));
+    }
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends;
+    let instance = wgpu::Instance::new(desc);
+    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    instances.push((backends, instance));
+    adapters
 }
 
 /// Rank of an adapter: lower is better. `None` = unusable.
@@ -214,10 +274,7 @@ impl GpuContext {
         if opts.disabled {
             return Err(GpuInitError::Disabled);
         }
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = opts.backends;
-        let instance = wgpu::Instance::new(desc);
-        let adapters = pollster::block_on(instance.enumerate_adapters(opts.backends));
+        let adapters = shared_instance_adapters(opts.backends);
 
         let mut rejected = Vec::new();
         let mut best: Option<((u8, u8), wgpu::Adapter)> = None;
@@ -270,7 +327,8 @@ impl GpuContext {
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&device_desc))
             .map_err(|e| GpuInitError::Device(e.to_string()))?;
-        let caps = caps_of(&adapter, &device.limits(), device.features());
+        let mut caps = caps_of(&adapter, &device.limits(), device.features());
+        caps.storage_rgba16f &= !opts.no_storage_textures;
 
         let shared = Arc::new(Shared::default());
         {

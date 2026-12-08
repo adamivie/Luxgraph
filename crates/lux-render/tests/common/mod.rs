@@ -141,6 +141,7 @@ pub(crate) fn compile_with(
     reg: &NodeRegistry,
 ) -> (CompiledInstance, ParamTable) {
     let cx = CompileCx {
+        backend: lux_graph::BackendKind::Cpu,
         registry: reg,
         stage: &fx.stage,
         doc_stage: &fx.doc,

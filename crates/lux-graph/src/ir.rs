@@ -203,6 +203,17 @@ pub enum Op {
     /// Channel `imm & 0xff` of frame input `imm >> 8` at pixel index `a` (neighbour access,
     /// 02 §7.3; the input is always materialized, fusion rule M5). Out-of-range → 0.
     FrameLoadAt,
+    /// Argument chain link of a user shader call (02 §10): carries up to two scalar argument
+    /// values `b`, `c`; `a` is the previous link (or any non-`CallArg` value at the chain head).
+    /// Evaluates to 0 on the CPU VM; the WGSL emitter binds the values to locals.
+    CallArg,
+    /// Call of user shader site `imm` of [`VmProgram::shader_calls`] with the argument chain
+    /// ending at `a` (forced varying, GPU only: 0 on the CPU VM). Its value is a handle read
+    /// by [`Op::ShaderOut`].
+    ShaderCall,
+    /// Component `imm` (0..4) of the `vec4` result of the [`Op::ShaderCall`] `a` (0 on the CPU
+    /// VM).
+    ShaderOut,
 }
 
 impl Op {
@@ -218,7 +229,14 @@ impl Op {
             | Self::FrameIn
             | Self::Mask
             | Self::StLoad => 0,
-            Self::Ceil | Self::Round | Self::Sign | Self::Tan | Self::Log | Self::FrameLoadAt => 1,
+            Self::Ceil
+            | Self::Round
+            | Self::Sign
+            | Self::Tan
+            | Self::Log
+            | Self::FrameLoadAt
+            | Self::ShaderCall
+            | Self::ShaderOut => 1,
             Self::StStore
             | Self::Neg
             | Self::Abs
@@ -249,7 +267,8 @@ impl Op {
             | Self::Smoothstep
             | Self::Noise3
             | Self::Hsv2Rgb
-            | Self::SampleTex => 3,
+            | Self::SampleTex
+            | Self::CallArg => 3,
         }
     }
 
@@ -265,6 +284,7 @@ impl Op {
                 | Self::StStore
                 | Self::SampleTex
                 | Self::FrameLoadAt
+                | Self::ShaderCall
         )
     }
 
@@ -284,7 +304,17 @@ impl Op {
                 | Self::StStore
                 | Self::SampleTex
                 | Self::FrameLoadAt
+                | Self::CallArg
+                | Self::ShaderCall
+                | Self::ShaderOut
         )
+    }
+
+    /// True for the user-shader call ops ([`Op::CallArg`], [`Op::ShaderCall`],
+    /// [`Op::ShaderOut`]): GPU only, 0 on the CPU VM.
+    #[must_use]
+    pub const fn is_shader(self) -> bool {
+        matches!(self, Self::CallArg | Self::ShaderCall | Self::ShaderOut)
     }
 
     /// Stable mnemonic (WGSL source maps, diagnostics).
@@ -336,6 +366,9 @@ impl Op {
             Self::Atan2 => "atan2",
             Self::SampleTex => "sample_tex",
             Self::FrameLoadAt => "frame_load_at",
+            Self::CallArg => "call_arg",
+            Self::ShaderCall => "shader_call",
+            Self::ShaderOut => "shader_out",
         }
     }
 
@@ -624,7 +657,10 @@ pub mod math {
             | Op::StLoad
             | Op::StStore
             | Op::SampleTex
-            | Op::FrameLoadAt => 0.0,
+            | Op::FrameLoadAt
+            | Op::CallArg
+            | Op::ShaderCall
+            | Op::ShaderOut => 0.0,
         }
     }
 }
@@ -686,6 +722,42 @@ pub struct IrUsage {
     pub state_elems: u8,
     /// Samples a texture.
     pub samples_textures: bool,
+    /// Calls a user WGSL shader ([`Op::ShaderCall`]): the program only executes on the GPU
+    /// (the CPU runtime writes black, 02 §10, M1c-B1 §3.2).
+    pub gpu_only: bool,
+}
+
+/// One user-shader call site of a kernel (02 §10, M1c-B1 §3.1): which rewritten shader
+/// template is called, where its params live and which kernel texture ports its texture
+/// globals bind to. Sites are numbered by their index in [`VmProgram::shader_calls`]; that
+/// index is the emission slot (`u<h8>_n<slot>_` prefix), unique per kernel.
+#[derive(Clone, Debug)]
+pub struct ShaderCallSite {
+    /// The rewritten module, flavour and reflection (shared per semantic hash).
+    pub template: std::sync::Arc<crate::shader::ShaderTemplate>,
+    /// Emission slot (index in [`VmProgram::shader_calls`]; set by codegen).
+    pub slot: u16,
+    /// LuxCtx fields the shader reads (the call's argument layout).
+    pub ctx_mask: crate::shader::CtxMask,
+    /// Absolute offset of the shader's first user param in the instance param block.
+    pub param_base: u32,
+    /// Kernel texture input port per texture global of the template (`u16::MAX` =
+    /// unconnected: a 1×1 transparent dummy is bound).
+    pub textures: SmallVec<[u16; 2]>,
+    /// Kernel frame input port per frame input of the template (opaque Pixel shaders read
+    /// them through storage bindings; `u16::MAX` = unconnected, reads 0).
+    pub frames: SmallVec<[u16; 2]>,
+}
+
+impl PartialEq for ShaderCallSite {
+    fn eq(&self, other: &Self) -> bool {
+        self.template.semantic_hash == other.template.semantic_hash
+            && self.slot == other.slot
+            && self.ctx_mask == other.ctx_mask
+            && self.param_base == other.param_base
+            && self.textures == other.textures
+            && self.frames == other.frames
+    }
 }
 
 /// Node context inside a (possibly fused) builder.
@@ -719,6 +791,7 @@ pub struct IrBuilder {
     output: Option<[Val; 5]>,
     usage: IrUsage,
     error: Option<&'static str>,
+    calls: Vec<ShaderCallSite>,
 }
 
 impl IrBuilder {
@@ -745,6 +818,7 @@ impl IrBuilder {
             output: None,
             usage: IrUsage::default(),
             error: None,
+            calls: Vec::new(),
         }
     }
 
@@ -924,6 +998,81 @@ impl IrBuilder {
         }
     }
 
+    /// Calls a user WGSL shader (02 §10, M1c-B1 §3.1): `args` are the call's scalar
+    /// arguments in the template's argument order (masked LuxCtx fields, then the own-pixel
+    /// frame values); `param_local` is the node-local offset of the shader's first user param;
+    /// `texture_ports` / `frame_ports` are the node input ports of the template's texture and
+    /// frame inputs. Returns the call handle for [`IrBuilder::shader_out`]. Frame inputs of an
+    /// opaque (neighbour-reading) shader bound to frames are read through storage bindings
+    /// and flagged as neighbour reads (fusion rule M5).
+    pub fn shader_call(
+        &mut self,
+        template: std::sync::Arc<crate::shader::ShaderTemplate>,
+        param_local: u32,
+        texture_ports: &[usize],
+        frame_ports: &[usize],
+        args: &[Val],
+    ) -> Val {
+        if param_local > self.cx.param_len {
+            self.error = Some("shader param offset out of range");
+            return self.konst(0.0);
+        }
+        let textures = texture_ports
+            .iter()
+            .map(|&p| match self.binding(p) {
+                InputBinding::Texture(k) => {
+                    self.usage.samples_textures = true;
+                    k
+                }
+                _ => u16::MAX,
+            })
+            .collect();
+        let mut frames: SmallVec<[u16; 2]> = SmallVec::new();
+        for &p in frame_ports {
+            frames.push(match self.binding(p) {
+                InputBinding::Frame(k) if template.opaque => {
+                    self.usage.neighbour_ports |= 1u32 << (u32::from(k) & 31);
+                    k
+                }
+                InputBinding::Inline(_) if template.opaque => {
+                    // Neighbour reads need a materialized input (rule M5); reaching this is a
+                    // planner bug, reported as a lowering error (the kernel renders black).
+                    self.error = Some("neighbour read of an inlined value");
+                    u16::MAX
+                }
+                _ => u16::MAX,
+            });
+        }
+        let mut prev = self.konst(0.0);
+        for pair in args.chunks(2) {
+            let a = pair[0];
+            let b = pair.get(1).copied().unwrap_or(prev);
+            prev = self.push(Op::CallArg, [prev, a, b], 0);
+        }
+        let Ok(idx) = u32::try_from(self.calls.len()) else {
+            self.error = Some("too many shader calls");
+            return self.konst(0.0);
+        };
+        if template.pixel_bound {
+            self.usage.pixel_bound = true;
+        }
+        self.calls.push(ShaderCallSite {
+            ctx_mask: template.ctx_mask,
+            template,
+            slot: 0,
+            param_base: self.cx.param_base + param_local,
+            textures,
+            frames,
+        });
+        self.usage.gpu_only = true;
+        self.push(Op::ShaderCall, [prev, Val(0), Val(0)], idx)
+    }
+
+    /// Component `k` (0..4) of the `vec4` result of shader call `call`.
+    pub fn shader_out(&mut self, call: Val, k: u32) -> Val {
+        self.push(Op::ShaderOut, [call, Val(0), Val(0)], k.min(3))
+    }
+
     /// Registers a per-pixel selection mask (1 inside, 0 outside) and returns its value.
     pub fn mask(&mut self, mask: Box<[f32]>) -> Val {
         let idx = self.masks.len() as u32;
@@ -1087,6 +1236,8 @@ pub struct VmProgram {
     pub state_elems: u8,
     /// What the kernel touches (neighbour ports, pixel-bound reads, textures).
     pub usage: IrUsage,
+    /// User shader call sites ([`Op::ShaderCall`] `imm` indexes this; index = emission slot).
+    pub shader_calls: Box<[std::sync::Arc<ShaderCallSite>]>,
 }
 
 fn codegen(b: IrBuilder) -> Result<VmProgram, Diagnostic> {
@@ -1211,6 +1362,27 @@ fn codegen(b: IrBuilder) -> Result<VmProgram, Diagnostic> {
         }
     }
     let outputs = out.map(|v| src[usize::from(v.0)]);
+    // Live shader calls, renumbered densely in emission order (index = slot).
+    let mut shader_calls: Vec<std::sync::Arc<ShaderCallSite>> = Vec::new();
+    let mut usage = b.usage;
+    for insn in uniform.iter_mut().chain(varying.iter_mut()) {
+        if insn.op == Op::ShaderCall {
+            let Some(site) = b.calls.get(insn.imm as usize) else {
+                return Err(Diagnostic::error(
+                    "E0701",
+                    "kernel lowering failed: unknown shader call site",
+                ));
+            };
+            let slot = u16::try_from(shader_calls.len()).map_err(|_| {
+                Diagnostic::error("E0601", "kernel has more than 65535 shader calls")
+            })?;
+            let mut site = site.clone();
+            site.slot = slot;
+            insn.imm = u32::from(slot);
+            shader_calls.push(std::sync::Arc::new(site));
+        }
+    }
+    usage.gpu_only = !shader_calls.is_empty();
     Ok(VmProgram {
         uniform: uniform.into_boxed_slice(),
         n_uregs: n_uregs as u16,
@@ -1219,7 +1391,8 @@ fn codegen(b: IrBuilder) -> Result<VmProgram, Diagnostic> {
         outputs,
         masks: b.masks.into_boxed_slice(),
         state_elems: b.usage.state_elems,
-        usage: b.usage,
+        usage,
+        shader_calls: shader_calls.into_boxed_slice(),
     })
 }
 

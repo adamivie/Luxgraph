@@ -125,6 +125,16 @@ impl CpuImage {
         1 + self.mips.len()
     }
 
+    /// Level `k` (0 = full resolution) as `(w, h, planes)`; `None` past the last level.
+    #[must_use]
+    pub fn level(&self, k: usize) -> Option<(u32, u32, &[Box<[f32]>; 4])> {
+        if k == 0 {
+            Some((self.w, self.h, &self.planes))
+        } else {
+            self.mips.get(k - 1).map(|l| (l.w, l.h, &l.planes))
+        }
+    }
+
     #[inline]
     fn level_sample(&self, k: usize, u: f32, v: f32) -> [f32; 4] {
         if k == 0 {

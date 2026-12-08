@@ -121,6 +121,8 @@ pub struct SystemKernels {
     pub gather: wgpu::ComputePipeline,
     /// Its bind group layout (uniform, new_to_old, src, dst).
     pub gather_layout: wgpu::BindGroupLayout,
+    /// Mip-level box downsample (`PlanStep::GenerateMips`, [`super::texture::MipChain`]).
+    pub mip: super::raster::FullscreenPipeline,
 }
 
 impl SystemKernels {
@@ -165,12 +167,16 @@ impl SystemKernels {
                 cache: None,
             });
             let (gather, gather_layout) = super::remap::create_pipeline(device);
-            Self {
+            (sanitize, sanitize_layout, gather, gather_layout)
+        })
+        .and_then(|(sanitize, sanitize_layout, gather, gather_layout)| {
+            Ok(Self {
                 sanitize,
                 sanitize_layout,
                 gather,
                 gather_layout,
-            }
+                mip: super::texture::mip_pipeline(device)?,
+            })
         })
     }
 }
@@ -209,11 +215,101 @@ impl PixelColumns {
     }
 }
 
-/// A node-encoded GPU pass (`PlanStep::GpuPass`: texture nodes, WGSL `Image`/`Compute` shader
+/// A node-encoded GPU pass (`PlanStep::GpuPass`: `comp.blend`, WGSL `Image`/`Compute` shader
 /// nodes). Built with its own bind groups at compile time; records allocation-free.
 pub trait GpuPass: Send + std::fmt::Debug {
     /// Record this frame's work.
     fn record(&mut self, enc: &mut FrameEncoder<'_>);
+
+    /// Record this frame's work for feedback parity `parity` (0 or 1; passes whose resources
+    /// take part in ping-pong pairs bind the matching set). Defaults to [`GpuPass::record`].
+    fn record_with(&mut self, enc: &mut FrameEncoder<'_>, parity: usize) {
+        let _ = parity;
+        self.record(enc);
+    }
+}
+
+/// What a [`GpuPassBuilder`] may bind: the instance's uniform buffers and its resolved plan
+/// resources (M1c-B1 §11.4 seam; passes are built inside [`GpuGraphRuntime::build`] because
+/// they bind buffers the runtime owns).
+pub struct PassBuildCx<'a> {
+    /// Device.
+    pub ctx: &'a GpuContext,
+    /// Params buffer (`STORAGE | UNIFORM`, the composed param block as `f32`s).
+    pub params: &'a wgpu::Buffer,
+    /// Frame uniform buffer ([`FrameUniform`]).
+    pub frame: &'a wgpu::Buffer,
+    /// Derived-uniform buffer (`STORAGE | UNIFORM`, written by `prepare`; at least 16 bytes).
+    pub derived: &'a wgpu::Buffer,
+    /// Linear, clamp-to-edge sampler.
+    pub sampler: &'a wgpu::Sampler,
+    /// Stage pixel count.
+    pub pixels: u32,
+    resolver: &'a Resolver<'a>,
+    swap_pairs: &'a [(ResSlot, ResSlot)],
+    dummy: &'a wgpu::TextureView,
+}
+
+impl std::fmt::Debug for PassBuildCx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PassBuildCx")
+            .field("pixels", &self.pixels)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PassBuildCx<'_> {
+    /// The texture of plan resource `slot`.
+    ///
+    /// # Errors
+    /// [`GpuBuildError::Resource`] if the slot is not a texture.
+    pub fn texture(&self, slot: ResSlot) -> Result<&wgpu::Texture, GpuBuildError> {
+        match self.resolver.resolve(slot)? {
+            Resolved::Res(GpuResource::Texture(t, _)) => Ok(t),
+            _ => Err(GpuBuildError::Resource {
+                slot,
+                reason: "a pass binds it as a texture, but it is not one".to_owned(),
+            }),
+        }
+    }
+
+    /// The planes `(rgbw, alpha)` of frame resource `slot` under feedback parity `parity`.
+    ///
+    /// # Errors
+    /// [`GpuBuildError::Resource`] if the slot is not a frame.
+    pub fn frame(
+        &self,
+        slot: ResSlot,
+        parity: usize,
+    ) -> Result<(wgpu::Buffer, wgpu::Buffer), GpuBuildError> {
+        let slot = swap_slot(slot, self.swap_pairs, parity);
+        match self.resolver.resolve(slot)? {
+            Resolved::Frame(f) | Resolved::Res(GpuResource::Frame(f)) => {
+                Ok((f.rgbw.clone(), f.alpha.clone()))
+            }
+            _ => Err(GpuBuildError::Resource {
+                slot,
+                reason: "a pass binds it as a frame, but it is not one".to_owned(),
+            }),
+        }
+    }
+
+    /// A 1×1 transparent-black texture view (unconnected texture inputs).
+    #[must_use]
+    pub fn dummy_texture_view(&self) -> &wgpu::TextureView {
+        self.dummy
+    }
+}
+
+/// A [`GpuPass`] whose bind groups need the instance's buffers and resources: built once by
+/// [`GpuGraphRuntime::build`] (build side). Implemented by `super::blend_pass::BlendPass`
+/// and `super::raster::ImagePass` builders.
+pub trait GpuPassBuilder: Send + std::fmt::Debug {
+    /// Creates the pass.
+    ///
+    /// # Errors
+    /// [`GpuBuildError`] (wgpu rejected the module or a binding, or a resource is missing).
+    fn build(self: Box<Self>, cx: &PassBuildCx<'_>) -> Result<Box<dyn GpuPass>, GpuBuildError>;
 }
 
 /// What one group-2 I/O binding of a kernel is bound to.
@@ -233,6 +329,9 @@ pub enum IoRef {
     /// Read-only buffer `i` of [`GpuGraphDesc::buffers`] (compile-time data such as the
     /// selection masks of a kernel, `IoBinding::Mask`).
     Buffer(u16),
+    /// Nothing connected (an unconnected user-shader input): a `TextureIn` binds a 1×1
+    /// transparent-black texture, a `FrameIn` a zero frame.
+    Unbound,
 }
 
 /// One fused kernel and what each entry of its `WgslKernel::io` list is bound to (in order).
@@ -244,6 +343,9 @@ pub struct KernelBinding {
     pub io: Box<[IoBinding]>,
     /// One reference per I/O entry.
     pub refs: Box<[IoRef]>,
+    /// Bind group 1 override (Texels-domain kernels bind their texel table's
+    /// [`super::texture::TexelSet`] instead of the stage columns).
+    pub columns: Option<PixelColumns>,
 }
 
 /// CPU-side data staged for a `PlanStep::Upload`.
@@ -284,6 +386,9 @@ pub struct GpuGraphDesc<'a> {
     pub buffers: Vec<wgpu::Buffer>,
     /// Node passes by node slot.
     pub passes: Vec<(u32, Box<dyn GpuPass>)>,
+    /// Node passes built against this runtime's buffers and resources, by node slot
+    /// (`comp.blend`, `Image` shaders; see [`GpuPassBuilder`]).
+    pub pass_builders: Vec<(u32, Box<dyn GpuPassBuilder>)>,
     /// Persistent resources carried from the previous epoch, by state key.
     pub carried: Vec<(StateKey, GpuResource)>,
     /// `f32` count of the uniform block (ParamBlock, derived values, controls as codegen lays
@@ -356,7 +461,8 @@ enum Target {
         len: u32,
     },
     Buffer(wgpu::Buffer),
-    Texture(wgpu::Texture),
+    /// A texture (cleared through its `TextureClear`; kernels bind it by view).
+    Texture,
 }
 
 impl Target {
@@ -372,7 +478,7 @@ impl Target {
         match r {
             GpuResource::Frame(f) => Self::of_frame(f),
             GpuResource::Buffer(b) => Self::Buffer(b.clone()),
-            GpuResource::Texture(t, _) => Self::Texture(t.clone()),
+            GpuResource::Texture(..) => Self::Texture,
         }
     }
 }
@@ -404,6 +510,53 @@ fn copy_frame(enc: &mut FrameEncoder<'_>, src: &Target, dst: &Target) {
         (_, Target::Buffer(b)) => enc.clear_buffer(b),
         _ => {}
     }
+}
+
+/// The packed-texel output of a Texels-domain kernel on an adapter without `rgba16float`
+/// storage textures, copied into level 0 after the dispatch.
+#[derive(Debug)]
+struct TexelCopy {
+    buffer: wgpu::Buffer,
+    texture: wgpu::Texture,
+    w: u32,
+    h: u32,
+}
+
+impl TexelCopy {
+    fn record(&self, enc: &mut FrameEncoder<'_>) {
+        if self.w == 0 || self.h == 0 {
+            return;
+        }
+        driver(|| {
+            enc.encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(abi::texel_row_texels(self.w) * 8),
+                        rows_per_image: Some(self.h),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: self.w,
+                    height: self.h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        });
+    }
+}
+
+/// Stand-ins bound for [`IoRef::Unbound`] inputs.
+struct Unbound<'a> {
+    texture: &'a wgpu::TextureView,
+    frame: Option<&'a GpuFrame>,
 }
 
 /// Resolves plan resources to GPU objects during the build.
@@ -567,6 +720,12 @@ pub struct GpuGraphRuntime {
     rings: Box<[Option<ReadbackRing>]>,
     readback_scratch: Box<[u8]>,
     passes: Box<[(u32, Box<dyn GpuPass>)]>,
+    /// Mip chains by texture resource (`GenerateMips`).
+    mips: Box<[(ResSlot, super::texture::MipChain)]>,
+    /// Level clears by texture resource.
+    tex_clears: Box<[(ResSlot, super::texture::TextureClear)]>,
+    /// Per kernel: the texel buffer → texture copy of the storage-texture fallback.
+    texel_copies: Box<[Option<TexelCopy>]>,
     parity: usize,
     pixels: u32,
 }
@@ -597,6 +756,7 @@ impl GpuGraphRuntime {
             inputs,
             buffers,
             passes,
+            pass_builders,
             carried,
             uniform_floats,
             control_regs,
@@ -611,7 +771,10 @@ impl GpuGraphRuntime {
                 PlanStep::GpuKernel { kernel } if kernel as usize >= kernels.len() => {
                     return Err(GpuBuildError::MissingKernel(kernel));
                 }
-                PlanStep::GpuPass { node } if !passes.iter().any(|(n, _)| *n == node) => {
+                PlanStep::GpuPass { node }
+                    if !passes.iter().any(|(n, _)| *n == node)
+                        && !pass_builders.iter().any(|(n, _)| *n == node) =>
+                {
                     return Err(GpuBuildError::MissingPass(node));
                 }
                 PlanStep::FeedbackSwap { fb } if usize::from(fb) >= swap_pairs.len() => {
@@ -724,7 +887,15 @@ impl GpuGraphRuntime {
             })
         };
         let derived_floats = program.as_ref().map_or(0, |p| p.derived_len as usize);
-        let derived_buf = storage_buf("lux.uniform.derived", derived_floats as u64 * 4);
+        // Storage for kernels, uniform for raster passes (fragment stages, `ImagePass`).
+        let derived_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lux.uniform.derived"),
+            size: (derived_floats as u64 * 4).max(16).next_multiple_of(16),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         // One control block per kernel: a `vec4` per kernel input port (at least one).
         let ctl_ports = |ki: usize| plan.kernel_io.get(ki).map_or(0, |io| io.args.len()).max(1);
         let mut ctl_bufs = Vec::with_capacity(kernels.len());
@@ -767,6 +938,51 @@ impl GpuGraphRuntime {
             ..Default::default()
         });
 
+        // Texel buffers of Texels-domain kernels without storage textures (one per kernel).
+        let mut texel_copies: Vec<Option<TexelCopy>> = Vec::with_capacity(kernels.len());
+        for k in &kernels {
+            let mut copy = None;
+            for (io, r) in k.io.iter().zip(k.refs.iter()) {
+                if let (IoBinding::TexelBuf, IoRef::Res(slot)) = (io, *r) {
+                    let Resolved::Res(GpuResource::Texture(t, _)) = resolver.resolve(slot)? else {
+                        return Err(GpuBuildError::Resource {
+                            slot,
+                            reason: "TexelBuf: output is not a texture".to_owned(),
+                        });
+                    };
+                    let (w, h) = (t.width(), t.height());
+                    let bytes = u64::from(abi::texel_row_texels(w)) * u64::from(h) * 8;
+                    copy = Some(TexelCopy {
+                        buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("lux.texels.out"),
+                            size: bytes.max(16),
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                            mapped_at_creation: false,
+                        }),
+                        texture: t.clone(),
+                        w,
+                        h,
+                    });
+                }
+            }
+            texel_copies.push(copy);
+        }
+
+        // Stand-ins of unconnected inputs.
+        let (_dummy_tex, dummy_view) = super::raster::dummy_texture(ctx);
+        let zero_frame = kernels
+            .iter()
+            .any(|k| {
+                k.io.iter()
+                    .zip(k.refs.iter())
+                    .any(|(io, r)| *io == IoBinding::FrameIn && *r == IoRef::Unbound)
+            })
+            .then(|| GpuFrame::new(device, pixels));
+        let unbound = Unbound {
+            texture: &dummy_view,
+            frame: zero_frame.as_ref(),
+        };
+
         // Bind groups for both parities.
         let mut bind_groups = Vec::with_capacity(kernels.len());
         let mut invocations = Vec::with_capacity(kernels.len());
@@ -779,7 +995,14 @@ impl GpuGraphRuntime {
                     want: k.io.len(),
                 });
             }
-            invocations.push(match plan.fusion.groups.get(ki).map(|g| g.domain) {
+            // The kernel's own domain (`RenderPlan::kernel_io`), else its fusion group's.
+            let domain = plan
+                .kernel_io
+                .get(ki)
+                .map(|io| io.domain)
+                .filter(|d| matches!(d, lux_graph::fusion::Domain::Texels { .. }))
+                .or_else(|| plan.fusion.groups.get(ki).map(|g| g.domain));
+            invocations.push(match domain {
                 Some(lux_graph::fusion::Domain::Texels { w, h }) => [w, h],
                 _ => [n_domain, 1],
             });
@@ -810,8 +1033,9 @@ impl GpuGraphRuntime {
                 });
             }
             let mut g1_entries = Vec::new();
+            let kernel_columns = k.columns.as_ref().unwrap_or(columns);
             for b in &k.kernel.reflection.groups[abi::GROUP_PIXELS as usize] {
-                let col = columns
+                let col = kernel_columns
                     .columns
                     .get(b.binding as usize)
                     .ok_or(GpuBuildError::MissingColumn(b.binding))?;
@@ -830,9 +1054,14 @@ impl GpuGraphRuntime {
                 layout: &k.kernel.pixel_layout,
                 entries: &g1_entries,
             });
+            let texel_buf = texel_copies
+                .get(ki)
+                .and_then(Option::as_ref)
+                .map(|c| &c.buffer);
             let g2 = |parity: usize| -> Result<wgpu::BindGroup, GpuBuildError> {
                 Self::io_bind_group(
                     device, k, &resolver, &states, &buffers, swap_pairs, parity, &sampler,
+                    texel_buf, &unbound,
                 )
             };
             let even = g2(0)?;
@@ -965,6 +1194,64 @@ impl GpuGraphRuntime {
             .collect();
         let scratch = ring_bytes.iter().copied().max().unwrap_or(0);
 
+        // Mip chains of the textures the plan regenerates.
+        let mut mips: Vec<(ResSlot, super::texture::MipChain)> = Vec::new();
+        for step in &plan.steps {
+            if let PlanStep::GenerateMips { tex } = *step
+                && !mips.iter().any(|(s, _)| *s == tex)
+            {
+                let Resolved::Res(GpuResource::Texture(t, _)) = resolver.resolve(tex)? else {
+                    return Err(GpuBuildError::Resource {
+                        slot: tex,
+                        reason: "GenerateMips: not a texture".to_owned(),
+                    });
+                };
+                mips.push((tex, super::texture::MipChain::new(device, &system.mip, t)?));
+            }
+        }
+
+        // Level clears of texture resources a step may clear (texel kernel outputs, Clear).
+        let mut tex_clears: Vec<(ResSlot, super::texture::TextureClear)> = Vec::new();
+        for step in &plan.steps {
+            let slot = match *step {
+                PlanStep::GpuKernel { kernel } => match plan.kernel_io.get(kernel as usize) {
+                    Some(io) => match io.out {
+                        KernelOut::Texture(s) => s,
+                        _ => continue,
+                    },
+                    None => continue,
+                },
+                PlanStep::Clear { res, .. } => res,
+                _ => continue,
+            };
+            if tex_clears.iter().any(|(s, _)| *s == slot) {
+                continue;
+            }
+            if let Ok(Resolved::Res(GpuResource::Texture(t, _))) = resolver.resolve(slot) {
+                tex_clears.push((slot, super::texture::TextureClear::new(t)));
+            }
+        }
+
+        // Node passes that bind this runtime's buffers.
+        let mut passes = passes;
+        if !pass_builders.is_empty() {
+            let (_dummy_tex, dummy_view) = super::raster::dummy_texture(ctx);
+            let cx = PassBuildCx {
+                ctx,
+                params: &params_buf,
+                frame: &frame_buf,
+                derived: &derived_buf,
+                sampler: &sampler,
+                pixels,
+                resolver: &resolver,
+                swap_pairs,
+                dummy: &dummy_view,
+            };
+            for (node, b) in pass_builders {
+                passes.push((node, b.build(&cx)?));
+            }
+        }
+
         let mut uniforms = vec![0.0f32; (params_bytes / 4) as usize].into_boxed_slice();
         let mut n_controls = control_regs;
         if let Some(p) = &program {
@@ -1018,6 +1305,9 @@ impl GpuGraphRuntime {
             rings,
             readback_scratch: vec![0u8; scratch as usize].into_boxed_slice(),
             passes: passes.into_boxed_slice(),
+            mips: mips.into_boxed_slice(),
+            tex_clears: tex_clears.into_boxed_slice(),
+            texel_copies: texel_copies.into_boxed_slice(),
             parity: 0,
             pixels,
         })
@@ -1034,6 +1324,8 @@ impl GpuGraphRuntime {
         swap_pairs: &[(ResSlot, ResSlot)],
         parity: usize,
         sampler: &wgpu::Sampler,
+        texel_buf: Option<&wgpu::Buffer>,
+        unbound: &Unbound<'_>,
     ) -> Result<wgpu::BindGroup, GpuBuildError> {
         // Resolve first (views must outlive the entries).
         enum Bound<'a> {
@@ -1044,6 +1336,27 @@ impl GpuGraphRuntime {
         }
         let mut bound: Vec<Bound<'_>> = Vec::with_capacity(k.io.len());
         for (io, r) in k.io.iter().zip(k.refs.iter()) {
+            if *io == IoBinding::TexelBuf {
+                let buf = texel_buf.ok_or_else(|| GpuBuildError::Resource {
+                    slot: ResSlot::MAX,
+                    reason: "TexelBuf without a texel buffer".to_owned(),
+                })?;
+                bound.push(Bound::Buffer(buf));
+                continue;
+            }
+            if *r == IoRef::Unbound {
+                bound.push(match (io, unbound.frame) {
+                    (IoBinding::TextureIn, _) => Bound::Sampled(unbound.texture),
+                    (IoBinding::FrameIn, Some(f)) => Bound::Frame(f),
+                    _ => {
+                        return Err(GpuBuildError::Resource {
+                            slot: ResSlot::MAX,
+                            reason: format!("{io:?} cannot be unbound"),
+                        });
+                    }
+                });
+                continue;
+            }
             let (slot, res) = match *r {
                 IoRef::Res(slot) => {
                     let slot = swap_slot(slot, swap_pairs, parity);
@@ -1058,6 +1371,7 @@ impl GpuGraphRuntime {
                     };
                     (ResSlot::MAX, Resolved::Res(res))
                 }
+                IoRef::Unbound => continue,
                 IoRef::Buffer(i) => {
                     let buf = buffers
                         .get(usize::from(i))
@@ -1238,6 +1552,27 @@ impl GpuGraphRuntime {
         self.belt.stats()
     }
 
+    /// Start of tick (before the CPU partition runs): for every `ReadbackFrameConsume` step,
+    /// takes the newest completed download of its ring and hands `(dst, bytes)` to `f` (packed
+    /// frame bytes, `super::frame::unpack_frame` layout). A ring with nothing new keeps the
+    /// destination's previous contents (one frame of latency, `W0502`). Returns how many
+    /// destinations were refreshed. RT-safe: no allocation.
+    pub fn consume_frame_readbacks(&mut self, mut f: impl FnMut(ResSlot, &[u8])) -> usize {
+        let mut n = 0usize;
+        for step in &self.plan.steps {
+            if let PlanStep::ReadbackFrameConsume { ring, dst } = *step
+                && let Some(Some(r)) = self.rings.get_mut(usize::from(ring))
+            {
+                let bytes = (r.bytes() as usize).min(self.readback_scratch.len());
+                if r.try_consume(self.epoch, &mut self.readback_scratch[..bytes]) {
+                    f(dst, &self.readback_scratch[..bytes]);
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// Readback rings (stats).
     pub fn rings(&self) -> impl Iterator<Item = &ReadbackRing> {
         self.rings.iter().flatten()
@@ -1388,8 +1723,14 @@ impl GpuRecorder for GpuGraphRuntime {
                 PlanStep::Upload { src, dst } => self.upload(src, dst),
                 PlanStep::Fill { src, dst } => self.fill(src, dst),
                 PlanStep::GpuPass { node } => {
+                    let parity = self.parity;
                     if let Some((_, pass)) = self.passes.iter_mut().find(|(n, _)| *n == node) {
-                        pass.record(enc);
+                        pass.record_with(enc, parity);
+                    }
+                }
+                PlanStep::GenerateMips { tex } => {
+                    if let Some((_, chain)) = self.mips.iter().find(|(s, _)| *s == tex) {
+                        chain.record(enc);
                     }
                 }
                 PlanStep::GpuKernel { kernel } => {
@@ -1404,7 +1745,16 @@ impl GpuRecorder for GpuGraphRuntime {
                                     enc.clear_buffer(alpha);
                                 }
                                 Target::Buffer(b) => enc.clear_buffer(b),
-                                _ => {}
+                                // A failed texel kernel leaves a transparent texture (every
+                                // level), like the CPU's `CpuImage::clear`.
+                                Target::Texture => {
+                                    if let Some((_, c)) =
+                                        self.tex_clears.iter().find(|(s, _)| *s == out)
+                                    {
+                                        c.record(enc);
+                                    }
+                                }
+                                Target::None => {}
                             }
                         }
                         continue;
@@ -1417,6 +1767,9 @@ impl GpuRecorder for GpuGraphRuntime {
                         let [g0, g1, g2] = &bg[self.parity];
                         enc.dispatch(kern, [g0, g1, g2], *inv);
                     }
+                    if let Some(Some(copy)) = self.texel_copies.get(k) {
+                        copy.record(enc);
+                    }
                 }
                 PlanStep::Clear { res, .. } => match self.target(res) {
                     Target::Frame { rgbw, alpha, .. } => {
@@ -1424,10 +1777,11 @@ impl GpuRecorder for GpuGraphRuntime {
                         enc.clear_buffer(alpha);
                     }
                     Target::Buffer(b) => enc.clear_buffer(b),
-                    Target::Texture(t) => driver(|| {
-                        enc.encoder
-                            .clear_texture(t, &wgpu::ImageSubresourceRange::default());
-                    }),
+                    Target::Texture => {
+                        if let Some((_, c)) = self.tex_clears.iter().find(|(s, _)| *s == res) {
+                            c.record(enc);
+                        }
+                    }
                     Target::None => {}
                 },
                 PlanStep::Copy { src, dst } => {

@@ -197,6 +197,7 @@ pub fn emit_projection_kernel(
         io: vec![abi::IoBinding::FieldIn, abi::IoBinding::FieldOut].into_boxed_slice(),
         workgroup: [wg, 1, 1],
         source_map: Box::default(),
+        io_ports: vec![u16::MAX; 2].into_boxed_slice(),
     })
 }
 
@@ -283,6 +284,7 @@ mod tests {
             software: true,
         };
         let cx = EmitCx {
+            domain: crate::wgsl::EmitDomain::Pixels,
             caps: &caps,
             canvas: Some(&s),
         };
@@ -298,6 +300,7 @@ mod tests {
         }
         assert!(emit_projection_kernel(&cx, 9, ProjectionDir::Project).is_err());
         let none = EmitCx {
+            domain: crate::wgsl::EmitDomain::Pixels,
             caps: &caps,
             canvas: None,
         };

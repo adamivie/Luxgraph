@@ -92,12 +92,56 @@
           "tap": "Post"
         }
       }
+    },
+    "01JNG000000000000000TR0004": {
+      "id": "01JNG000000000000000TR0004",
+      "name": "Pulse shader",
+      "color": [
+        255,
+        90,
+        30
+      ],
+      "mixer": {
+        "opacity": 0.6,
+        "intensity": 1.0,
+        "blend": "Add"
+      },
+      "fixed_clip": {
+        "clip": "01JNG000000000000000CP0005",
+        "graph": "01JNG000000000000000GR0008"
+      }
+    },
+    "01JNG000000000000000TR0005": {
+      "id": "01JNG000000000000000TR0005",
+      "name": "Kaleido shader",
+      "color": [
+        0,
+        200,
+        160
+      ],
+      "mixer": {
+        "opacity": 0.7,
+        "intensity": 1.0,
+        "blend": "Add"
+      },
+      "scope": {
+        "selection": {
+          "Tag": "matrix"
+        },
+        "feather_m": 0.25
+      },
+      "fixed_clip": {
+        "clip": "01JNG000000000000000CP0006",
+        "graph": "01JNG000000000000000GR0009"
+      }
     }
   },
   "track_order": [
     "01JNG000000000000000TR0001",
     "01JNG000000000000000TR0002",
-    "01JNG000000000000000TR0003"
+    "01JNG000000000000000TR0003",
+    "01JNG000000000000000TR0004",
+    "01JNG000000000000000TR0005"
   ],
   "buses": {
     "01JNG000000000000000BS0001": {

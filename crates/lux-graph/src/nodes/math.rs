@@ -1466,6 +1466,7 @@ const NOISE_PARAMS: &[ParamDescriptor] = &[
         "Noise features per second.",
     ),
     ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key: "octaves",
         label: "Octaves",
         kind: ParamKind::Int {

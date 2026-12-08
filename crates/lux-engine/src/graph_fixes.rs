@@ -1,8 +1,8 @@
 //! `graph.diagnostics` (02 §19): the compiler's diagnostics of a document graph with each
 //! quick-fix turned into ready-to-apply graph commands.
 //!
-//! The diagnostics come from [`lux_graph::quickfix::diagnose`] (subgraph expansion plus the
-//! stage-free analysis), so they are available whether or not the graph is playing. Each
+//! The diagnostics come from [`lux_graph::quickfix::diagnose_on`] (subgraph expansion plus the
+//! stage-free analysis and the backend-dependent checks), so they are available whether or not the graph is playing. Each
 //! [`QuickFix`] becomes one command batch:
 //!
 //! * `InsertNode` — `add_node` with an id derived from the edge and the type (the same fix
@@ -17,12 +17,14 @@ use std::sync::OnceLock;
 
 use lux_api::LuxError;
 use lux_api::proto::{
-    GraphDiagnosticInfo, GraphDiagnosticsParams, GraphDiagnosticsResult, GraphQuickFix,
+    GraphDiagnosticInfo, GraphDiagnosticsParams, GraphDiagnosticsResult, GraphNodeTypesParams,
+    GraphNodeTypesResult, GraphQuickFix, ShaderReflectParams, ShaderReflectResult,
 };
 use lux_core::id::{GraphId, NodeId};
 use lux_graph::NodeRegistry;
+use lux_graph::caps::BackendKind;
 use lux_graph::model::{Graph, NodeTypeRef, PortKey, derive_u128};
-use lux_graph::quickfix::{QuickFix, diagnose};
+use lux_graph::quickfix::{QuickFix, diagnose_on};
 use lux_model::Document;
 use serde_json::{Value, json};
 
@@ -120,11 +122,20 @@ pub fn fix_commands(graph: &Graph, fix: &QuickFix, registry: &NodeRegistry) -> O
     }
 }
 
-/// `graph.diagnostics` of `doc` (02 §19).
+/// `graph.diagnostics` of `doc` (02 §19) for an engine compiling on `backend`: the analysis
+/// diagnostics plus the backend-dependent ones (M1c-B1 §8: `E0501` at GPU-only nodes on the
+/// CPU backend, node types' static checks such as a shader's notes and `W0704`).
+/// `extra`: diagnostics the caller adds after the analysis ones (rejected shader file edits,
+/// 02 §18 F3).
 ///
 /// # Errors
 /// `invalid_params` for an unknown graph id.
-pub fn graph_diagnostics(doc: &Document, p: &GraphDiagnosticsParams) -> Result<Value, LuxError> {
+pub fn graph_diagnostics(
+    doc: &Document,
+    p: &GraphDiagnosticsParams,
+    backend: BackendKind,
+    extra: &[lux_core::Diagnostic],
+) -> Result<Value, LuxError> {
     let gid: GraphId = p.graph.parse().map_err(LuxError::invalid_params)?;
     let graph = doc
         .graphs
@@ -137,7 +148,7 @@ pub fn graph_diagnostics(doc: &Document, p: &GraphDiagnosticsParams) -> Result<V
             .map(|g| g.as_ref().clone())
     };
     let registry = builtin();
-    let diagnostics = diagnose(graph, registry, &resolve)
+    let diagnostics = diagnose_on(graph, registry, &resolve, backend)
         .into_iter()
         .map(|fd| {
             let diagnostic = serde_json::to_value(&fd.diagnostic)
@@ -155,8 +166,73 @@ pub fn graph_diagnostics(doc: &Document, p: &GraphDiagnosticsParams) -> Result<V
                 .collect();
             Ok(GraphDiagnosticInfo { diagnostic, fixes })
         })
+        .chain(extra.iter().map(|d| {
+            let diagnostic = serde_json::to_value(d)
+                .and_then(serde_json::from_value)
+                .map_err(LuxError::internal)?;
+            Ok(GraphDiagnosticInfo {
+                diagnostic,
+                fixes: Vec::new(),
+            })
+        }))
         .collect::<Result<Vec<_>, LuxError>>()?;
     serde_json::to_value(GraphDiagnosticsResult { diagnostics }).map_err(LuxError::internal)
+}
+
+/// `graph.node_types` (M1c-B1 §8): the built-in descriptors plus those of the shader node
+/// types `p.graph` uses (sources that reflect), in the shape of the descriptor export
+/// ([`lux_graph::registry::descriptor_json`]), sorted by type ref.
+///
+/// # Errors
+/// `invalid_params` for an unknown graph id.
+pub fn node_types(doc: &Document, p: &GraphNodeTypesParams) -> Result<Value, LuxError> {
+    let registry = builtin();
+    let types = match &p.graph {
+        Some(g) => {
+            let gid: GraphId = g.parse().map_err(LuxError::invalid_params)?;
+            let graph = doc
+                .graphs
+                .get(&gid)
+                .ok_or_else(|| LuxError::invalid_params(format!("unknown graph {gid}")))?;
+            let (with_shaders, _) = registry.with_shader_nodes(graph);
+            lux_graph::registry::export_descriptors(&with_shaders)
+        }
+        None => lux_graph::registry::export_descriptors(registry),
+    };
+    let types = match types {
+        Value::Array(v) => v,
+        other => vec![other],
+    };
+    serde_json::to_value(GraphNodeTypesResult { types }).map_err(LuxError::internal)
+}
+
+/// `shader.reflect` (M1c-B1 §8): the type ref, descriptor and diagnostics (with spans) of a
+/// WGSL source, without changing the document.
+///
+/// # Errors
+/// Internal serialization errors only (a source that does not reflect is a result with error
+/// diagnostics).
+pub fn shader_reflect(p: &ShaderReflectParams) -> Result<Value, LuxError> {
+    let report = lux_graph::shader_node::reflect_source(&p.source);
+    let descriptor = report
+        .node_type
+        .as_ref()
+        .map(|t| lux_graph::registry::descriptor_json(t.as_ref()));
+    let diagnostics = report
+        .diagnostics
+        .iter()
+        .map(|d| {
+            serde_json::to_value(d)
+                .and_then(serde_json::from_value)
+                .map_err(LuxError::internal)
+        })
+        .collect::<Result<Vec<_>, LuxError>>()?;
+    serde_json::to_value(ShaderReflectResult {
+        ty: report.ty,
+        descriptor,
+        diagnostics,
+    })
+    .map_err(LuxError::internal)
 }
 
 #[cfg(test)]
@@ -192,7 +268,8 @@ mod tests {
         g.nodes.get_mut(&nid).unwrap().ty = NodeTypeRef("lux.gen.rainbo@1".into());
         let p = GraphDiagnosticsParams { graph: G1.into() };
         let r: GraphDiagnosticsResult =
-            serde_json::from_value(graph_diagnostics(&d, &p).unwrap()).unwrap();
+            serde_json::from_value(graph_diagnostics(&d, &p, BackendKind::Cpu, &[]).unwrap())
+                .unwrap();
         let e = r
             .diagnostics
             .iter()
@@ -231,7 +308,8 @@ mod tests {
         )
         .unwrap();
         let after: GraphDiagnosticsResult =
-            serde_json::from_value(graph_diagnostics(p2.doc(), &p).unwrap()).unwrap();
+            serde_json::from_value(graph_diagnostics(p2.doc(), &p, BackendKind::Cpu, &[]).unwrap())
+                .unwrap();
         assert!(
             after
                 .diagnostics
@@ -252,6 +330,6 @@ mod tests {
         let p = GraphDiagnosticsParams {
             graph: GraphId::from_u128(77).to_string(),
         };
-        assert!(graph_diagnostics(&doc(), &p).is_err());
+        assert!(graph_diagnostics(&doc(), &p, BackendKind::Cpu, &[]).is_err());
     }
 }

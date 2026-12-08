@@ -1,0 +1,205 @@
+{
+  "schema": "luxgraph/graph@1.0.0",
+  "id": "01JNG000000000000000GR0009",
+  "name": "Shader projector",
+  "nodes": {
+    "01JNG000000000000000ND0901": {
+      "id": "01JNG000000000000000ND0901",
+      "ty": "lux.field.radial@1",
+      "label": "Radial",
+      "params": {
+        "center_y": 1.2,
+        "axis": "z",
+        "rings": 3.0,
+        "speed": 0.2
+      },
+      "pos": [
+        0,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0902": {
+      "id": "01JNG000000000000000ND0902",
+      "ty": "lux.conv.gray@1",
+      "label": "Gray",
+      "params": {},
+      "pos": [
+        200,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0903": {
+      "id": "01JNG000000000000000ND0903",
+      "ty": "lux.fx.gradient_map@1",
+      "label": "Palette",
+      "params": {
+        "stops": 3,
+        "color_1": [
+          0.0,
+          0.05,
+          0.25,
+          0.0
+        ],
+        "color_2": [
+          0.0,
+          0.8,
+          0.6,
+          0.0
+        ],
+        "color_3": [
+          1.0,
+          0.4,
+          0.9,
+          0.0
+        ]
+      },
+      "pos": [
+        400,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0904": {
+      "id": "01JNG000000000000000ND0904",
+      "ty": "lux.conv.field_to_tex@1",
+      "label": "To texture",
+      "params": {
+        "width": 64,
+        "height": 32
+      },
+      "pos": [
+        600,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0905": {
+      "id": "01JNG000000000000000ND0905",
+      "ty": "user.shader:32232e11158d7ee1d6dce8d21da87126b18e3b9a544bcfbf8000258dbfefeada",
+      "label": "Kaleido",
+      "params": {
+        "source": "//! lux.node name=\"Kaleido\" doc=\"Folds the projector texture into a turning kaleidoscope.\"\n//! lux.output out : texture size(64, 32)\n//! lux.input src : texture\n//! lux.param segments : f32 = 6.0 range(1, 24) label(\"Segments\")\n//! lux.param twist : f32 = 1.0 range(0, 1) label(\"Twist\") doc(\"0 passes the source through\")\n//! lux.param speed : f32 = 0.1 range(0, 2) label(\"Speed\") unit(hz)\n//! An Image shader (02 §10.1): it runs once per texel of its 64×32 output texture, reading\n//! the projector texture through `lux_sample`. Edit this file while the engine runs.\nstruct Params { segments: f32, twist: f32, speed: f32 }\n@group(0) @binding(0) var<uniform> params: Params;\n@group(1) @binding(0) var src: texture_2d<f32>;\nfn image(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {\n    let p = uv - vec2<f32>(0.5);\n    let r = length(p);\n    // Angle of the texel, turning at `speed` revolutions per second.\n    let a = atan2(p.y, p.x) + 6.2831855 * fract(lux_frame.time * params.speed);\n    // Fold into one mirrored segment (a triangle wave: continuous, no hard edge).\n    let seg = 6.2831855 / max(params.segments, 1.0);\n    let f = abs(a - seg * floor(a / seg) - 0.5 * seg);\n    let k = vec2<f32>(cos(f), sin(f)) * r + vec2<f32>(0.5);\n    return lux_sample(src, mix(uv, k, params.twist));\n}\n",
+        "file": "shaders/kaleido.wgsl"
+      },
+      "pos": [
+        800,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0906": {
+      "id": "01JNG000000000000000ND0906",
+      "ty": "lux.conv.project@1",
+      "label": "Project",
+      "params": {
+        "filter": "mip",
+        "lod": 0.5
+      },
+      "pos": [
+        1000,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0907": {
+      "id": "01JNG000000000000000ND0907",
+      "ty": "lux.struct.graph_output@1",
+      "label": "Out",
+      "pos": [
+        1200,
+        0
+      ]
+    }
+  },
+  "edges": {
+    "01JNG000000000000000ED0901": {
+      "id": "01JNG000000000000000ED0901",
+      "from": {
+        "node": "01JNG000000000000000ND0901",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0902",
+        "port": {
+          "In": "in"
+        }
+      }
+    },
+    "01JNG000000000000000ED0902": {
+      "id": "01JNG000000000000000ED0902",
+      "from": {
+        "node": "01JNG000000000000000ND0902",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0903",
+        "port": {
+          "In": "in"
+        }
+      }
+    },
+    "01JNG000000000000000ED0903": {
+      "id": "01JNG000000000000000ED0903",
+      "from": {
+        "node": "01JNG000000000000000ND0903",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0904",
+        "port": {
+          "In": "in"
+        }
+      }
+    },
+    "01JNG000000000000000ED0904": {
+      "id": "01JNG000000000000000ED0904",
+      "from": {
+        "node": "01JNG000000000000000ND0904",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0905",
+        "port": {
+          "In": "src"
+        }
+      }
+    },
+    "01JNG000000000000000ED0905": {
+      "id": "01JNG000000000000000ED0905",
+      "from": {
+        "node": "01JNG000000000000000ND0905",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0906",
+        "port": {
+          "In": "in"
+        }
+      }
+    },
+    "01JNG000000000000000ED0906": {
+      "id": "01JNG000000000000000ED0906",
+      "from": {
+        "node": "01JNG000000000000000ND0906",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0907",
+        "port": {
+          "In": "in"
+        }
+      }
+    }
+  },
+  "settings": {
+    "seed": 8
+  }
+}

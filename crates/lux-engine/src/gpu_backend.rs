@@ -4,9 +4,11 @@
 //! `backend = Cpu`); Render keeps presenting the last good frame (hold) until that swap lands,
 //! never blocking. `lux-engine doctor` reports the adapter and the reason for any fallback.
 //!
-//! The state machine is deliberately one-way within a process: once the device is lost the
-//! engine stays on the CPU (a flapping driver must not make the show flap between backends).
-//! A restart, or an explicit [`BackendState::retry`] from Control, tries the GPU again.
+//! A lost device is re-created in the background (`crate::gpu_recovery`, 01 §8.4, E9): bounded
+//! attempts with backoff, stopped by a flap guard (a flapping driver must not make the show flap
+//! between backends); the engine then installs the new device as [`BackendState::Gpu`]. The
+//! operator retry (`engine.gpu_retry`) goes through the same worker, never blocking Control;
+//! [`BackendState::retry`] is the blocking equivalent for callers without a worker.
 //!
 //! **Owner:** gpu agent.
 

@@ -5,10 +5,10 @@
   "nodes": {
     "01JNG000000000000000ND0801": {
       "id": "01JNG000000000000000ND0801",
-      "ty": "user.shader:bd419bcbf51015068874652309079765a249eb23492709890e144ca38a9886c7",
+      "ty": "user.shader:eff63018f2f8ca26ed762d42bb747559a05566fa9669b08fdeb7425099480c4d",
       "label": "Pulse",
       "params": {
-        "source": "//! @kind pixel\n//! @param speed: f32 = 1.0 [0, 8]\n//! @param tint: color = (1, 0.3, 0.1, 1)\n//! A pulse that travels along each strand. Edit this file while the engine runs: the node\n//! reloads (02 §10.4).\nstruct PixelCtx { index: u32, strand_u: f32 }\nstruct Ctx { t: f32 }\nfn pixel(px: PixelCtx, ctx: Ctx) -> vec4<f32> {\n    let w = 0.5 + 0.5 * sin(6.2831855 * (px.strand_u - ctx.t));\n    return vec4<f32>(w, w * 0.3, w * 0.1, 1.0);\n}\n",
+        "source": "//! lux.node name=\"Pulse\"\n//! lux.param speed : f32 = 1.0 range(0, 8) label(\"Speed\") unit(hz)\n//! A pulse that travels along each strand. Edit this file while the engine runs: the node\n//! reloads (02 §10.4).\nstruct Params { speed: f32 }\n@group(0) @binding(0) var<uniform> params: Params;\nfn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {\n    // 0.5 + 0.5·sin(2π(u − t·speed)), with the sine's argument kept in [−π, π].\n    let ph = fract(ctx.strand_u - ctx.time * params.speed);\n    let w = 0.5 - 0.5 * sin(6.2831855 * ph - 3.1415927);\n    return vec4<f32>(w, w * 0.3, w * 0.1, 0.0);\n}\n",
         "file": "shaders/pulse.wgsl"
       },
       "pos": [

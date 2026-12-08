@@ -54,6 +54,8 @@ fn io_tag(io: &IoBinding) -> u8 {
         IoBinding::State => 5,
         IoBinding::TextureIn => 6,
         IoBinding::TextureOut => 7,
+        IoBinding::Mask => 8,
+        IoBinding::TexelBuf => 9,
         _ => 0xFF,
     }
 }
@@ -183,7 +185,9 @@ pub fn io_expansion(io: &[IoBinding]) -> Vec<BindingKind> {
                 out.push(BindingKind::StorageReadWrite);
             }
             IoBinding::FieldIn | IoBinding::Mask => out.push(BindingKind::StorageRead),
-            IoBinding::FieldOut | IoBinding::State => out.push(BindingKind::StorageReadWrite),
+            IoBinding::FieldOut | IoBinding::State | IoBinding::TexelBuf => {
+                out.push(BindingKind::StorageReadWrite);
+            }
             IoBinding::TextureIn => {
                 out.push(BindingKind::Texture);
                 out.push(BindingKind::Sampler);

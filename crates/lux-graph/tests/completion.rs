@@ -9,7 +9,7 @@ use std::sync::Arc;
 use lux_core::id::{ClipId, EdgeId, GraphId, NodeId, TrackId};
 use lux_graph::compile::{CompileCx, CompiledInstance, GraphCompiler};
 use lux_graph::infer::infer_types;
-use lux_graph::model::{Elem, Graph, PortKey, PortType};
+use lux_graph::model::{Graph, PortKey, PortType};
 use lux_graph::shader_node::shader_type_ref;
 use lux_graph::{GraphOwner, NodeRegistry};
 use lux_model::load::load_project;
@@ -26,8 +26,13 @@ fn stage() -> (Stage, Arc<CompiledStage>) {
 }
 
 fn compile(g: &Graph, reg: &NodeRegistry) -> CompiledInstance {
+    compile_on(g, reg, lux_graph::BackendKind::Cpu)
+}
+
+fn compile_on(g: &Graph, reg: &NodeRegistry, backend: lux_graph::BackendKind) -> CompiledInstance {
     let (doc, st) = stage();
     let cx = CompileCx {
+        backend,
         registry: reg,
         stage: &st,
         doc_stage: &doc,
@@ -121,12 +126,12 @@ fn fold_runs_in_the_compile_and_is_reported() {
     assert_eq!(plain.program.fold.bypassed, 0);
 }
 
-const PIXEL: &str = "//! @kind pixel
-//! @param gain: f32 = 0.5 [0, 2]
-struct PixelCtx { index: u32 }
-struct Ctx { t: f32 }
-fn pixel(px: PixelCtx, ctx: Ctx) -> vec4<f32> {
-    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+const PIXEL: &str = "//! lux.node name=\"Red\"
+//! lux.param gain : f32 = 0.5 range(0, 2)
+struct Params { gain: f32 }
+@group(0) @binding(0) var<uniform> params: Params;
+fn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {
+    return vec4<f32>(params.gain, 0.0, 0.0, 0.0);
 }
 ";
 
@@ -146,13 +151,28 @@ fn shader_nodes_are_graph_node_types() {
     let types = infer_types(&g, &reg);
     assert_eq!(
         types.get(nid(1), &PortKey::Out("out".into())),
-        Some(PortType::PixelSignal(Elem::Color))
+        Some(PortType::Frame)
     );
+    // CPU backend (M1c-B1 §5): no implementation, E0501, the node renders black; W0702 is
+    // retired; no unknown-type error.
     let ci = compile(&g, &reg);
     let codes: Vec<&str> = ci.program.diagnostics.iter().map(|d| &*d.code).collect();
-    // CPU behaviour (M1d-interfaces V4): disabled with W0702, no unknown-type error.
-    assert!(codes.contains(&"W0702"), "{codes:?}");
+    assert!(codes.contains(&"E0501"), "{codes:?}");
+    assert!(!codes.contains(&"W0702"), "{codes:?}");
     assert!(!codes.contains(&"E0101"), "{codes:?}");
+    assert!(ci.program.gpu_only.is_empty());
+    // GPU backend: a kernel calling the shader, flagged GPU-only.
+    let ci = compile_on(&g, &reg, lux_graph::BackendKind::Gpu);
+    assert!(!ci.program.has_errors(), "{:?}", ci.program.diagnostics);
+    assert!(
+        !ci.program.diagnostics.iter().any(|d| d.code == "W0702"),
+        "{:?}",
+        ci.program.diagnostics
+    );
+    assert_eq!(ci.program.gpu_only.len(), 1);
+    let k = &ci.program.kernels[usize::from(ci.program.gpu_only[0])];
+    assert_eq!(k.shader_calls.len(), 1);
+    assert!(k.usage.gpu_only);
     // The registry of the caller is untouched; the type is known to the shader cache.
     assert!(
         reg.get(&lux_graph::model::NodeTypeRef(ty.as_str().into()))
@@ -162,9 +182,46 @@ fn shader_nodes_are_graph_node_types() {
 }
 
 #[test]
+fn compute_shaders_are_e0706_and_legacy_is_e0701() {
+    let reg = NodeRegistry::builtin();
+    let compute = "@compute @workgroup_size(8) fn main() {}\n";
+    let legacy =
+        "//! @kind pixel\nfn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> { return vec4<f32>(); }\n";
+    let g = graph(
+        &[
+            (
+                1,
+                &shader_type_ref(compute),
+                json!({"source": compute}),
+                false,
+            ),
+            (
+                2,
+                &shader_type_ref(legacy),
+                json!({"source": legacy}),
+                false,
+            ),
+            (3, "lux.struct.graph_output@1", json!({}), false),
+        ],
+        &[(1, "out", 3, "in")],
+    );
+    let ci = compile_on(&g, &reg, lux_graph::BackendKind::Gpu);
+    let codes: Vec<&str> = ci.program.diagnostics.iter().map(|d| &*d.code).collect();
+    assert!(codes.contains(&"E0706"), "{codes:?}");
+    let legacy_diag = ci
+        .program
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "E0701")
+        .unwrap();
+    assert!(legacy_diag.message.starts_with("legacy directive '@kind'"));
+    assert_eq!(legacy_diag.span.as_deref().unwrap().line, 1);
+}
+
+#[test]
 fn bad_shaders_are_e0701() {
     let reg = NodeRegistry::builtin();
-    let bad = "//! @kind pixel\nfn pixel(a: f32) -> vec4<f32> { return vec4<f32>(a); }";
+    let bad = "fn pixel(a: f32) -> vec4<f32> { return vec4<f32>(a); }";
     let wrong_ty = shader_type_ref("something else");
     let g = graph(
         &[

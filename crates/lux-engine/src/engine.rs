@@ -64,6 +64,7 @@ use crate::cli::SetArg;
 use crate::compile::{CompileError, ShowCompiler};
 use crate::compiler::{Graveyard, Tomb};
 use crate::gpu_backend::BackendState;
+use crate::gpu_recovery::{DeviceFactory, GpuRecovery, RecoveryPolicy};
 use crate::gpu_show::Latency;
 use crate::node_tap::ThumbGeometry;
 use crate::output_thread::{OutputIo, output_main};
@@ -289,6 +290,9 @@ pub struct EngineOptions {
     pub preview: bool,
     /// Render backend selection (01 §8.4; `--gpu`, `LUX_GPU`, `LUX_GPU_BACKENDS`).
     pub gpu: GpuMode,
+    /// GPU device re-creation after a loss (01 §8.4, E9): delays of the automatic attempts
+    /// and the flap guard ([`crate::gpu_recovery`]).
+    pub gpu_recovery: RecoveryPolicy,
 }
 
 /// How the engine picks its render backend (01 §8.4).
@@ -323,6 +327,7 @@ impl EngineOptions {
             safe_mode_arm_outputs: false,
             preview: false,
             gpu: GpuMode::Off,
+            gpu_recovery: RecoveryPolicy::default(),
         }
     }
 
@@ -434,6 +439,25 @@ pub fn prepare_document(
     })
 }
 
+/// The CPU reason without the recovery suffixes this module appends.
+fn base_reason(reason: &str) -> &str {
+    reason
+        .split_once("; re-creating the GPU device")
+        .or_else(|| reason.split_once("; GPU re-creation failed"))
+        .or_else(|| reason.split_once("; GPU retry in progress"))
+        .map_or(reason, |(base, _)| base)
+}
+
+/// Device options of `mode` (`None` for [`GpuMode::Off`]: the GPU is never used, at startup or
+/// after a loss).
+#[must_use]
+pub fn gpu_options(mode: GpuMode) -> Option<GpuOptions> {
+    match mode {
+        GpuMode::Off => None,
+        GpuMode::Auto | GpuMode::Require => Some(GpuOptions::default().with_env()),
+    }
+}
+
 /// Initialises the backend for `mode` (blocking; Control at startup).
 ///
 /// # Errors
@@ -441,13 +465,10 @@ pub fn prepare_document(
 /// initialises.
 pub fn select_backend(mode: GpuMode, threads: usize) -> Result<BackendState, EngineError> {
     let threads = u16::try_from(threads).unwrap_or(u16::MAX);
-    let opts = match mode {
-        GpuMode::Off => GpuOptions {
-            disabled: true,
-            ..GpuOptions::default()
-        },
-        GpuMode::Auto | GpuMode::Require => GpuOptions::default().with_env(),
-    };
+    let opts = gpu_options(mode).unwrap_or(GpuOptions {
+        disabled: true,
+        ..GpuOptions::default()
+    });
     let (state, _) = BackendState::init(&opts, threads);
     match (&state, mode) {
         (BackendState::Cpu { reason }, GpuMode::Require) => Err(EngineError::GpuRequired {
@@ -725,11 +746,18 @@ pub struct Engine {
     adaptive_offset: Arc<AdaptiveOffset>,
     telemetry: Telemetry,
     describe: Arc<CompiledShow>,
-    /// Render backend (Control-owned, 01 §8.4); a loss switches it to the CPU for good.
+    /// Render backend (Control-owned, 01 §8.4); a loss switches it to the CPU until
+    /// [`Engine::recovery`] re-creates the device.
     backend: BackendState,
     /// A device loss was observed: the owner of the compiler must recompile for the CPU
     /// ([`Engine::take_device_lost`]).
     device_lost: bool,
+    /// GPU device re-creation after a loss (01 §8.4, E9; automatic with backoff, or an
+    /// operator retry).
+    recovery: GpuRecovery,
+    /// A re-created device the owner of the compiler must switch to
+    /// ([`Engine::take_gpu_recovered`]).
+    gpu_recovered: Option<Arc<lux_render::gpu::GpuContext>>,
     /// Node states to rebuild fresh after a panic (02 §8.6), for the owner of the compiler
     /// ([`Engine::take_fresh_requests`]).
     fresh_requests: Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>,
@@ -984,6 +1012,8 @@ impl Engine {
             describe: show,
             backend,
             device_lost: false,
+            recovery: GpuRecovery::new(opts.gpu_recovery.clone(), gpu_options(opts.gpu)),
+            gpu_recovered: None,
             fresh_requests: Vec::new(),
         })
     }
@@ -1390,6 +1420,7 @@ impl Engine {
         self.control_hb.beat(self.control_loops, self.clock.now());
         self.supervise();
         self.poll_device_lost();
+        self.poll_gpu_recovery();
         while let Ok(ret) = self.out_returns.pop() {
             // Replaced frame-bus readers are dropped here, off the Output thread.
             drop(ret);
@@ -1472,6 +1503,45 @@ impl Engine {
         std::mem::take(&mut self.device_lost)
     }
 
+    /// Takes a GPU device re-created after a loss (external-compiler mode): the owner of the
+    /// Compiler thread hands it to the compiler with the next job ([`CompileJob::gpu`]) and
+    /// schedules a full compile; the backend already reports the GPU.
+    ///
+    /// [`CompileJob::gpu`]: crate::compiler::CompileJob::gpu
+    pub fn take_gpu_recovered(&mut self) -> Option<Arc<lux_render::gpu::GpuContext>> {
+        self.gpu_recovered.take()
+    }
+
+    /// GPU device re-creation state (automatic attempts, exhausted, flapping).
+    #[must_use]
+    pub fn recovery(&self) -> &GpuRecovery {
+        &self.recovery
+    }
+
+    /// Replaces the device factory of GPU re-creation (tests inject failures).
+    pub fn set_gpu_factory(&mut self, factory: DeviceFactory) {
+        self.recovery.set_factory(factory);
+    }
+
+    /// Operator retry of the GPU (01 §8.4): one immediate device creation in the background
+    /// (also after the automatic attempts are exhausted or stopped by flapping); the show
+    /// returns to the GPU when it succeeds. Non-blocking.
+    ///
+    /// # Errors
+    /// A message when the GPU backend is already active or the GPU is disabled (`--gpu off`).
+    pub fn retry_gpu(&mut self) -> Result<(), String> {
+        if self.backend.gpu().is_some() {
+            return Err("the GPU backend is already active".to_owned());
+        }
+        if !self.recovery.retry_now() {
+            return Err("the GPU is disabled for this engine (--gpu off)".to_owned());
+        }
+        if let BackendState::Cpu { reason } = &mut self.backend {
+            *reason = format!("{}; GPU retry in progress", base_reason(reason));
+        }
+        Ok(())
+    }
+
     /// Takes the node states to rebuild fresh (external-compiler mode, 02 §8.6): the owner of
     /// the Compiler thread schedules a compile with them in [`CompileJob::fresh`]
     /// (`crate::compiler::CompileJob`).
@@ -1515,6 +1585,12 @@ impl Engine {
             reason = %ev.reason,
             "GPU device lost: holding the last frame and recompiling for the CPU"
         );
+        self.recovery.on_lost(std::time::Instant::now());
+        if self.recovery.is_retrying()
+            && let BackendState::Cpu { reason } = &mut self.backend
+        {
+            reason.push_str("; re-creating the GPU device");
+        }
         let Some(compiler) = self.compiler.as_mut() else {
             self.device_lost = true;
             return;
@@ -1527,6 +1603,46 @@ impl Engine {
                 }
             }
             Err(e) => tracing::error!(error = %e, "CPU recompile after device loss failed"),
+        }
+    }
+
+    /// Takes the result of GPU re-creation (01 §8.4, E9): a new device becomes the backend and
+    /// the show is rebuilt for it (directly when this engine owns the compiler, else through
+    /// [`Engine::take_gpu_recovered`]); Render keeps playing the CPU epoch until the GPU epoch
+    /// swaps in. Shaders marked suspect on the lost device stay left out of that build.
+    fn poll_gpu_recovery(&mut self) {
+        let Some(result) = self.recovery.poll(std::time::Instant::now()) else {
+            return;
+        };
+        let ctx = match result {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                if let BackendState::Cpu { reason } = &mut self.backend {
+                    *reason = format!(
+                        "{}; GPU re-creation failed ({e}); retry with engine.gpu_retry",
+                        base_reason(reason)
+                    );
+                }
+                return;
+            }
+        };
+        if self.backend.gpu().is_some() {
+            // Another device became active meanwhile; the new one is dropped here.
+            return;
+        }
+        self.backend = BackendState::Gpu(Arc::clone(&ctx));
+        let Some(compiler) = self.compiler.as_mut() else {
+            self.gpu_recovered = Some(ctx);
+            return;
+        };
+        compiler.set_gpu_device(ctx);
+        match compiler.compile(&self.document, self.render_hz) {
+            Ok(swap) => {
+                if let Err(e) = self.install(Box::new(swap)) {
+                    tracing::error!(error = %e, "GPU recompile after re-creation not installed");
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "GPU recompile after re-creation failed"),
         }
     }
 

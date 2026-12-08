@@ -175,6 +175,7 @@ impl Command {
                 GraphCommand::RecallPreset { .. } => ("Recall", "preset"),
                 GraphCommand::ApplyNodePreset { .. } => ("Apply", "node preset"),
                 GraphCommand::SetShaderSource { .. } => ("Edit", "shader"),
+                GraphCommand::AddShaderNode { .. } => ("Add", "shader node"),
             },
             Self::Mixer(c) => match c {
                 MixerCommand::AddTrack { .. } => ("Add", "track"),
@@ -800,6 +801,13 @@ pub enum GraphCommand {
     /// Replace the WGSL source of a shader node (02 §10): the source is stored in the node's
     /// `source` param and the node type follows the source's content hash
     /// (`user.shader:<hash>`), so an edit recompiles exactly that node (hot reload).
+    ///
+    /// `params: None` reconciles the node's params with the new source (M1c-B1 §6): a param
+    /// the new source still declares keeps its value when the value is valid for the new
+    /// declaration (same name, compatible kind), any other param is dropped (it reads its
+    /// default; new params read theirs). `params: Some(map)` sets the node's params other than
+    /// `source` to exactly `map` (each value validated against the new type); the inverse
+    /// records the full previous `(source, params)`, so undo is exact.
     SetShaderSource {
         /// Graph.
         graph: GraphId,
@@ -807,6 +815,39 @@ pub enum GraphCommand {
         node: NodeId,
         /// WGSL source with `//!` directives.
         source: String,
+        /// Exact params (other than `source`), or `None` to reconcile.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<serde_json::Map<String, Value>>,
+    },
+    /// Add a WGSL shader node (02 §10, M1c-B1 §8). The engine computes the node type
+    /// (`user.shader:<sha256>`) from `source`; clients never send it. A client may send a
+    /// project-relative `file` instead of `source`: the Control service reads it into `source`
+    /// before the command is applied (and keeps `file` as the node's hot-reload path), so the
+    /// journal records a self-contained command. The inverse is `RemoveNode`.
+    AddShaderNode {
+        /// Graph.
+        graph: GraphId,
+        /// Node id (generated if `None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<NodeId>,
+        /// WGSL source with `//!` directives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        /// Project-relative `.wgsl` path (hot reload; resolved into `source` by the service).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+        /// Editor position.
+        #[serde(default)]
+        pos: [f32; 2],
+        /// Initial param values by key (validated against the shader's declarations).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<serde_json::Map<String, Value>>,
+        /// Display label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// Position in the graph's node order (append if `None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
     },
 }
 
