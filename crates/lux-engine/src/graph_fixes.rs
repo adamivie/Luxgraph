@@ -792,8 +792,10 @@ fn field(ctx: LuxCtx) -> vec4<f32> {
 
     #[test]
     fn shader_status_on_cpu_and_for_suspects() {
-        // A source no other test uses: the suspect set is process-global.
-        let src = PIXEL.replace("0.5 range", "0.3125 range");
+        // The suspect set is process-global and keyed by the semantic hash, which ignores
+        // `//!` directive lines: the WGSL body must differ from every other test's source,
+        // or a test running in parallel sees its own shader as suspect.
+        let src = PIXEL.replace("params.gain, 0.0, 0.0", "params.gain, 0.3125, 0.0");
         let node = shader_node(920, &src);
         let cpu = status_of(vec![node.clone()], BackendKind::Cpu, &[]);
         assert_eq!(cpu.backend, lux_api::proto::RenderBackendKind::Cpu);
