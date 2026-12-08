@@ -54,7 +54,12 @@ Install once at the repo root: `pnpm install` (one lockfile, `pnpm-lock.yaml`).
   reflected params in the inspector, pixels on the stream, the Stage viewport and the wire via
   `lux-recv`, a GPU-rejected version keeping the last good program under its banner, undo/redo,
   save/reopen). GPU specs need an adapter (`LUX_REQUIRE_GPU=1` with lavapipe, as in CI);
-  `shader-live` is skipped on a CPU-only engine.
+  `shader-live` is skipped on a CPU-only engine. The M1c-C1 flows: `c1-graph.spec.ts` (edits
+  and thumbnails inside an inline subgraph, Materialize keeping the hidden converter's id, node
+  presets in the project across a second Studio and a reopen, the perf overlay on the CPU and
+  GPU backends, two Studios' thumbnails under the per-session tap budget, a removed track's tap
+  ending with `stream.closed`, equal fader heights) and `patching.spec.ts` (controller add and
+  adopt).
 - Real fixtures (`tests/real/fixtures/`): `engine.ts` starts the engine on a temporary copy of an
   example (`EngineOptions.example`: `first-light` or `neon-garden`; `gpu`: `off`, `auto` or
   `require`; `GPU_WANTED` is `require` when `LUX_REQUIRE_GPU=1`). `probe.ts` is a scripted client

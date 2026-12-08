@@ -688,3 +688,66 @@ Each regenerated screen gets a §7.9 check in the verification report.
 - Not run here: visual goldens (no screens changed in this step), e2e and real e2e (no
   behaviour changed: every addition is feature-gated or a skeleton), and the `src-tauri`
   workspace (untouched).
+
+## 10. Integration (C1 closed against the real engine)
+
+Every C1 flow runs against the real engine in `apps/studio/tests/real` (CI job `studio-real`,
+`pnpm -C apps/studio e2e:real`, GPU via lavapipe with `LUX_REQUIRE_GPU=1`):
+
+| Flow | Spec |
+|---|---|
+| X1: add a node inside an inline subgraph (one `add_node` at `at`), wire it by pointer, its thumbnail goes live (`node_tap` with `at`), undo/redo walk wire then node | `c1-graph.spec.ts` "X1" |
+| X2: Materialize on a glyph gives the hidden Field-to-texture node's derived id; the roofline never drops a frame while it recompiles; one undo entry | `c1-graph.spec.ts` "X2" |
+| X4: a node preset saved from the inspector lands in `/project/node_presets` and `project.json`, a second Studio sees it live, it survives a reopen and recalls its values | `c1-graph.spec.ts` "X4" |
+| X5: `P` shows per-node cost badges from `telemetry_frames`, on the CPU backend (no GPU part) and the GPU backend (measured GPU time, or `GPU —` with the reason) | `c1-graph.spec.ts` "X5 perf overlay" (both backends) |
+| X7: two Studios on one graph instance both get live thumbnails; the probe still gets its own 8 taps next to a Studio's | `c1-graph.spec.ts` "X7", `graph.spec.ts` test 8 |
+| Dev 12: removing a track with an open clip thumbnail ends its tap with `stream.closed` (`target_removed`, naming the track); the tile goes and is not reopened | `c1-graph.spec.ts` "dev 12" |
+| §3.10: controller add by address and adopt | `patching.spec.ts` |
+| Polish: every Perform fader has the same height (track, bus and master) | `c1-graph.spec.ts` "polish" |
+
+Engine tests added here: `lux-engine/tests/telemetry_frames.rs` (CPU and GPU sessions over WS:
+contiguous frames, node indices in `telemetry.layout`, the node CPU sum within the graphs
+phase, honest `gpu_timing`, `stream.close` stops), `zero_alloc.rs` (node timing on, and a
+serving engine with a `telemetry_frames` subscriber, both allocation-free),
+`lux-render` `gpu::timer::timed_passes_come_back`, `lux-core` `FrameStats` merge/rank tests and
+`materialize.rs::a_node_less_rasterize_is_not_materialized`.
+
+### 10.1 X5 as built (deviations from §3.5)
+
+| §3.5 says | As built | Why |
+|---|---|---|
+| `MonoNs::now()` at node boundaries, gated by a flag in `RtState` | `GraphRuntime` reads `Instant` at step boundaries (one read per step), gated by `RenderIo.node_timing` (an `AtomicBool` Control sets while a `telemetry_frames` stream exists) | the runtime already owns the step loop; one shared flag for every runtime and the offline renderer |
+| a ring of 3 query sets, per-dispatch timestamps (`TIMESTAMP_QUERY_INSIDE_PASSES`) | one query set of 256 pass pairs per `GpuShow` with timestamp writes on each compute pass, resolved into a `ReadbackRing` that never waits (`gpu::timer`) | every dispatch has its own pass, so pass timestamps are per dispatch; only `TIMESTAMP_QUERY` is needed |
+| CI's lavapipe lacks timestamp queries, so it covers "unsupported" | lavapipe exposes `TIMESTAMP_QUERY`: CI covers the measured path; "unsupported" follows the adapter's features and "disabled" `LUX_GPU_TIMESTAMPS` | observed on the pinned image |
+| config switch `telemetry.gpu_timestamps = false` | environment `LUX_GPU_TIMESTAMPS=0` (also `off`, `false`, `no`) | M1 has no engine telemetry config section; the variable is read once at device creation |
+| a per-stream ring of 256 frames, API side; encoded on the Preview/API task | one bounded engine-side log (`Engine::FRAME_LOG` = 256) drained by Control's poll, encoded there and sent with `try_send` (a full outbox keeps the backlog for the next tick) | Control already owns the stats ring; no second copy per stream |
+| header `frame_time_ns` of the last record | `0`; each record carries its own frame index | a batch has no single frame time |
+| `gpu_lag = 2` | `2` when measured (the ring's nominal latency), `0` otherwise | readback latency varies by a frame or two |
+| permission `telemetry.read` | the existing `read` permission | viewer and up already hold `read`; no new permission for a read-only stream |
+
+### 10.2 Fixes made during integration
+
+- Perf overlay: the layout's instance owner was compared as JSON text, and the engine writes
+  `{"Clip": {"clip", "track", "voice"}}` in another key order than the Studio, so the
+  stream never opened against the real engine. Owners now compare by content
+  (`perfModel.ts`, unit test).
+- Materialize: a Rasterize alone has no node in the compiled graph (the frame input
+  rasterizes in place), so the engine refuses it. The Studio now disables "Materialize
+  converter" for such wires and says why in the wire inspector; the mock engine follows the
+  engine's rule.
+- `graph.spec.ts` test 8 asserted the old engine-wide 8 slots; it now checks the per-session
+  budget (another session still gets its own 8).
+- Perform: the master strip was 10 px taller than the scrolling strips (the scroller's bottom
+  padding). The master now sits in a dock with the same padding and the same thin, invisible
+  scrollbar, and the strip scroller always shows its thumb, so every fader lines up.
+
+### 10.3 Known gaps
+
+- §3.8 GPU feedback history across recompiles is not done: a GPU feedback loop restarts black
+  after a structural recompile (`gpu_e2e::feedback_history_survives_a_param_recompile` is not
+  written). CPU feedback state carries over.
+- A node tap on a specific clip instance whose track is removed is not closed: it falls back
+  to the session's preview instance (by design, `TapInstance::Owner`); only removing the node
+  or graph ends it.
+- After a project reopen the graph canvas keeps its previous node selection while the
+  inspector shows the selected track; clicking elsewhere (or Esc) resyncs it.

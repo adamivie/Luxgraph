@@ -946,12 +946,30 @@ E2E coverage (real engine, `pnpm e2e:real`):
 | Spec                          | Flows                                                                                                                                                                                                                                              |
 | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `tests/real/stage.spec.ts`    | geometry fast path, topology remap, undo/redo, save and reopen; live preview pixels; click-to-address, engine-resolved selections and groups, canvases and the 2D view, place and delete                                                           |
-| `tests/real/patching.spec.ts` | test pattern, tests chip and Esc, Output blackout, find (with `lux-recv` on the wire); walk pixels; port settings, the colour-order wizard and the universe map; guardrails S0807 and S0806 raised and cleared, with the engine's 1-based messages |
+| `tests/real/patching.spec.ts` | test pattern, tests chip and Esc, Output blackout, find (with `lux-recv` on the wire); walk pixels; port settings, the colour-order wizard and the universe map; guardrails S0807 and S0806 raised and cleared, with the engine's 1-based messages; controller add by address and adopt ("Add like this…") |
 | `tests/real/perform.spec.ts`  | opacity drag (live while moving, one undo entry), blend, mute on the wire, meters and clips served; Show stops tests, the show lock across an admin and a paired editor, Show blackout on the wire                                                 |
 | `tests/real/a2.spec.ts`       | 07 §27.6 exit 1 (mirror deep-equals `doc.snapshot`), 3 (Show overrides make no undo entry), 4 (socket drop mid-gesture), 5 (resume, resync after the keep window, idempotent `seq`), 6 (preemption names the holder), W7 real meters               |
 | `tests/real/clips.spec.ts`    | on `neon-garden`, CPU and GPU backends: clip launch from a press and the keyboard, the playing tile draws the track's pixels, meters move, Stop stops                                                                                              |
 | `tests/real/output.spec.ts`   | arming, controller health, master fader and blackout on sACN, Art-Net and DDP                                                                                                                                                                      |
+| `tests/real/c1-graph.spec.ts` | M1c-C1: add and wire a node inside an inline subgraph (live thumbnail, undo/redo); Materialize keeps the hidden converter's id (no dropped frame, one undo entry); a node preset saved to the project, seen by a second Studio, reopened and recalled; the perf overlay (`P`) on the CPU and GPU backends; two Studios' thumbnails; a removed track's tap ends with `stream.closed`; equal fader heights |
 
 The mock-engine suites (`pnpm e2e`, `pnpm e2e:docker`) add the §23.2 Stage scenarios, the 1 M-pixel
 preview perf harness (`/__perf/stage`, `tests/e2e/perf.spec.ts`), the 07 §27.6 exit tests and the
 visual goldens.
+
+## Per-node timing (`telemetry_frames`, M1c-C1 X5)
+
+The graph editor's perf overlay (`P`, or the "Perf" chip) opens a `telemetry_frames` stream
+(LXB1 kind 7) while it is visible. Without a subscriber Render times only its phases.
+
+- **CPU:** the graph runtime times each step (node or fused kernel) with `Instant` at step
+  boundaries, allocation-free; fused kernels report `KERNEL_BIT | kernel` entries that
+  `telemetry.layout` maps to their nodes (`kernels[].nodes`).
+- **GPU:** when the adapter has `TIMESTAMP_QUERY`, every compute pass of the show is bracketed by
+  timestamp writes, resolved and read back through a non-blocking ring (a few frames late).
+  `gpu_timing` in each message says how to read GPU values: `0` CPU backend, `1` measured,
+  `2` unsupported by the adapter (the overlay shows `GPU —` with the reason), `3` disabled.
+- **Disable GPU timestamps:** `LUX_GPU_TIMESTAMPS=0` (also `off`, `false`, `no`) in the engine's
+  environment; the stream then reports `3` (disabled).
+- Check it from a script: `lux-engine ctl telemetry.layout` lists the instances, their node ids
+  and the fused kernels' members.
