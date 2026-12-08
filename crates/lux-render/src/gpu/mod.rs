@@ -11,6 +11,9 @@
 //! | [`arena`] | [`TransientArena`] (show-level pooled resources from `RenderPlan::transient`) |
 //! | [`encoder`] | [`FrameEncoder`]: the one `CommandEncoder` per tick shared by graphs and mixer |
 //! | [`executor`] | [`GpuGraphRuntime`]: runs a `lux_graph::RenderPlan` on the GPU |
+//! | [`texture`] | GPU texture path: [`texture::TexelSet`] (bind group 1 of Texels-domain kernels), [`texture::MipChain`] (`GenerateMips`), level clears |
+//! | [`raster`] | fullscreen render passes: shared pipeline helper, [`raster::ImagePass`] (the `Image` shader seam) |
+//! | [`blend_pass`] | `comp.blend` as a GPU pass ([`blend_pass::BlendPass`]) |
 //! | [`stage`] | [`StageGpu`]: M1e stage buffers (bind group 1) resident on the device, full / geometry-only uploads through the belt |
 //! | [`remap`] | [`StateGather`]: swap-time gather of GPU per-pixel state through the M1e `PixelRemap` |
 //! | [`rt`] | [`rt::DriverScope`]: RT accounting of calls into wgpu (allocation measurement) |
@@ -20,25 +23,28 @@
 //! nothing in this module is required for the engine to run.
 
 pub mod arena;
+pub mod blend_pass;
 pub mod device;
 pub mod encoder;
 pub mod executor;
 pub mod frame;
 pub mod pipeline;
+pub mod raster;
 pub mod readback;
 pub mod remap;
 pub mod rt;
 pub mod scope;
 pub mod stage;
 pub mod testenv;
+pub mod texture;
 pub mod upload;
 
 pub use arena::{GpuResource, TransientArena};
 pub use device::{DeviceLostEvent, GpuContext, GpuInitError, GpuOptions, RETIRE_WAIT};
 pub use encoder::{FrameEncoder, GpuRecorder};
 pub use executor::{
-    CpuStaging, FrameUniform, GpuBuildError, GpuGraphDesc, GpuGraphRuntime, GpuPass, IoRef,
-    KernelBinding, PixelColumns, SystemKernels,
+    CpuStaging, FrameUniform, GpuBuildError, GpuGraphDesc, GpuGraphRuntime, GpuPass,
+    GpuPassBuilder, IoRef, KernelBinding, PassBuildCx, PixelColumns, SystemKernels,
 };
 pub use frame::GpuFrame;
 pub use pipeline::{CompiledKernel, PipelineCache, PipelineKey};

@@ -9,18 +9,23 @@
 //! | Control nodes, param composition, kernel `prepare` | CPU ([`GraphRuntime::eval_controls`]) |
 //! | Kernel bodies (single and fused) | GPU: WGSL emitted from the very `VmProgram` the VM runs ([`lux_graph::wgsl::emit_program`]) |
 //! | Feedback pairs (02 §6.7) | GPU: copies into / out of the executor's persistent feedback stores |
-//! | Programs with CPU nodes, built-in blends or textures | CPU ([`GraphRuntime::eval`]), output uploaded into the instance's exported frame |
+//! | Texel kernels, mip chains, texture sampling (M1c-B1 §4) | GPU: kernels in the plan's Texels domain into `rgba16float` textures (or packed texels + copy), `GenerateMips` passes |
+//! | `comp.blend` | GPU `BlendPass` |
+//! | WGSL shader nodes (02 §10) | GPU: Field / Pixel shaders inside the fused kernels, Image shaders as `ImagePass`es ([`crate::gpu_shader`]) |
+//! | CPU-only nodes (`gen.fire`) | CPU partition of the instance ([`GraphRuntime::eval_partition`]), uploaded in the same tick (no latency); a GPU frame such a node reads is read back with one frame of latency (`W0502`) |
+//! | `node_tap` values (01-10) | read back from the device (pinned registers; one frame of latency), so a tap never moves an instance off the GPU; a tap whose primary instance does not play runs its preview instance in the same encoder |
+//! | Programs with no GPU lowering (no output, an effect input outside an insert chain, a failed build) | CPU ([`GraphRuntime::eval`]), output uploaded into the instance's exported frame |
 //! | Mixer control (solo, launches, fade) | CPU ([`MixerRt::update`]) |
 //! | Mixer pixels and the master epilogue (no limiter, 09 D7) | GPU ([`MixerGpu`]) |
 //! | Insert effects (05-6) | GPU: the effect instance's kernels, recorded by the mixer at its chain position, reading the strip frame through `InputFrame` |
 //! | Strip and master meters (05-11) | GPU reduction, downloaded through a second [`ReadbackRing`] |
 //! | Colour pass and output encode | CPU, from the downloaded master frame |
 //!
-//! An insert effect whose graph needs the CPU (CPU nodes, textures) cannot read the
-//! GPU strip frame, so such a show compiles for the CPU as a whole (a [`codes::GPU_BUILD`]
-//! warning names the insert). Every other fallback is per instance and reported as a
-//! [`codes::GPU_FALLBACK`] info diagnostic, never silently — except the editor preview
-//! instances of `node_tap` ([`GraphOwner::Preview`]), which are CPU by design and never mixed.
+//! An insert effect whose graph cannot run on the GPU cannot read the GPU strip frame, so such
+//! a show compiles for the CPU as a whole (a [`codes::GPU_BUILD`] warning names the insert).
+//! Every other fallback is per instance and reported as a [`codes::GPU_FALLBACK`] info
+//! diagnostic, never silently — except the editor preview instances of `node_tap`
+//! ([`GraphOwner::Preview`]), which are CPU by design and never mixed.
 //!
 //! The controls of a running insert instance are evaluated even when its strip frame turns
 //! out empty on the GPU (the CPU mixer skips the chain then); this affects only stateful
@@ -61,28 +66,36 @@ use lux_core::Diagnostic;
 use lux_core::rt::SlotState;
 use lux_core::time::Epoch;
 use lux_graph::caps::{EngineCaps, GpuCaps};
-use lux_graph::fusion::FusionPlan;
+use lux_graph::fusion::{Domain, FusionPlan};
 use lux_graph::plan::{KernelArg, KernelOut, PlanInput, RenderPlan};
 use lux_graph::program::{Step, ValueRef};
+use lux_graph::registry::BuiltinOp;
 use lux_graph::state::StateKey;
-use lux_graph::wgsl::{CanvasEmitter, EmitCx, abi::IoBinding, emit_program};
+use lux_graph::wgsl::{
+    CanvasEmitter, EmitCx, EmitDomain, TexelTarget, abi::IoBinding, emit_program,
+};
 use lux_graph::{FrameCtx, FrameRef, GraphOwner, GraphProgram};
 use lux_mixer::gpu::{InsertRecorder, MixerFrames, MixerGpu, SourcePlanes};
 use lux_mixer::{MeterBlock, MixCx, MixerRt};
+use lux_model::doc::graph::SHADER_TYPE_PREFIX;
 use lux_render::blend::Frame;
 use lux_render::gpu::arena::merge_requirements;
+use lux_render::gpu::blend_pass::{self, BlendPass, BlendPassDesc};
 use lux_render::gpu::executor::{
     FrameUniform, GpuGraphDesc, GpuGraphRuntime, IoRef, KernelBinding, PixelColumns,
 };
 use lux_render::gpu::frame::unpack_frame;
 use lux_render::gpu::remap::{StateGather, upload_remap_table};
 use lux_render::gpu::rt::driver;
+use lux_render::gpu::texture::TexelSet;
 use lux_render::gpu::{
-    FrameEncoder, GpuContext, GpuRecorder, GpuResource, PipelineCache, ReadbackRing, TransientArena,
+    FrameEncoder, GpuContext, GpuPassBuilder, GpuRecorder, GpuResource, PipelineCache,
+    ReadbackRing, TransientArena,
 };
 use lux_render::{GraphRuntime, StateStore};
 use lux_stage::PixelRemap;
 
+use crate::node_tap::NodeTapBinding;
 use crate::show::CompiledShow;
 
 /// Diagnostic codes of the GPU backend.
@@ -93,6 +106,16 @@ pub mod codes {
     /// The GPU half of the show could not be built; the whole show runs on the CPU this
     /// epoch (warning; the message carries the wgpu / codegen error).
     pub const GPU_BUILD: &str = "W01-GPU-BUILD";
+    /// A shader node's instance could not be built for the GPU (pipeline or pass rejected):
+    /// error at the node, whose last good version keeps running (02 §10.4) or, without one,
+    /// which renders black on the CPU fallback. Messages start with [`SHADER_GPU_REJECTED_MSG`].
+    pub const SHADER_GPU_REJECTED: &str = "E0701";
+    /// Start of the message of every GPU-build rejection reported at a shader node (with
+    /// [`SHADER_GPU_REJECTED`] or the code the build error names, e.g. `E0707`).
+    pub const SHADER_GPU_REJECTED_MSG: &str = "GPU pipeline rejected shader";
+    /// A CPU node reads a frame produced on the GPU: it sees the previous tick's value (one
+    /// frame of latency, 02 §6.9; warning, once per build, targeted at the consuming node).
+    pub const GPU_CPU_LATENCY: &str = "W0502";
 }
 
 /// Bound on the extra polls of a [`Latency::Synchronous`] tick waiting for its own download.
@@ -154,6 +177,78 @@ pub struct GpuBuildCx<'a> {
     pub columns: PixelColumns,
     /// Per-pixel state remap of a topology change (`None` otherwise).
     pub remap: Option<&'a GpuRemap>,
+}
+
+/// What [`instance_kernels`] needs of [`GpuBuildCx`] (also used by [`probe`] with a scratch
+/// state pool).
+struct KernelCx<'a> {
+    ctx: &'a Arc<GpuContext>,
+    pipelines: &'a PipelineCache,
+    caps: &'a EngineCaps,
+    states: &'a mut GpuStatePool,
+    remap: Option<&'a GpuRemap>,
+}
+
+/// The diagnostic code of a GPU build rejection `reason`: the code it names itself
+/// (`"E0707: …"`), else [`codes::SHADER_GPU_REJECTED`].
+#[must_use]
+pub fn rejection_code(reason: &str) -> &str {
+    reason
+        .split_once(':')
+        .map(|(c, _)| c)
+        .filter(|c| {
+            c.len() == 5 && c.starts_with('E') && c[1..].bytes().all(|b| b.is_ascii_digit())
+        })
+        .unwrap_or(codes::SHADER_GPU_REJECTED)
+}
+
+/// Result of [`probe`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// The instance builds its kernels and passes on the GPU.
+    Accepted,
+    /// The instance cannot run on the GPU for a reason no node version changes (no output,
+    /// an effect input outside an insert chain, …); it falls back to the CPU as a whole.
+    Ineligible(String),
+    /// The device rejected the instance's kernels or passes (the reason, possibly starting
+    /// with its own code, see [`rejection_code`]).
+    Rejected(String),
+}
+
+/// Checks whether one instance's `program` builds on the GPU (02 §10.4: a new shader version
+/// must validate before it replaces the running one). Compiler thread; blocking. Exactly the
+/// per-instance part of [`build`]: kernels are emitted and their pipelines created through
+/// `pipelines` (the real build then hits the cache), Image passes are prepared, texel tables and
+/// masks are uploaded; carried per-pixel state is never touched (state buffers come from a
+/// scratch pool and are dropped). `effect_inputs`: the instance is an insert effect.
+#[must_use]
+pub fn probe(
+    ctx: &Arc<GpuContext>,
+    pipelines: &PipelineCache,
+    caps: &EngineCaps,
+    stage: &lux_stage::CompiledStage,
+    program: &GraphProgram,
+    effect_inputs: bool,
+) -> Probe {
+    if let Some(why) = gpu_ineligible(program, effect_inputs) {
+        return Probe::Ineligible(why);
+    }
+    let gpu_caps = ctx.caps;
+    let pixels = stage.table().len;
+    let canvases = &*stage.canvases;
+    let canvas: Option<&dyn CanvasEmitter> = (!canvases.slots.is_empty()).then_some(canvases);
+    let mut scratch = GpuStatePool::default();
+    let mut cx = KernelCx {
+        ctx,
+        pipelines,
+        caps,
+        states: &mut scratch,
+        remap: None,
+    };
+    match instance_kernels(&mut cx, &gpu_caps, canvas, program, pixels) {
+        Ok(_) => Probe::Accepted,
+        Err(reason) => Probe::Rejected(reason),
+    }
 }
 
 /// One remapped per-pixel state (from a `crate::remap::PixelRemapJob`), by its new key.
@@ -347,6 +442,11 @@ pub struct GpuShow {
     have_master: bool,
     latency: Latency,
     needed: Box<[bool]>,
+    /// `node_tap` bindings (bits, [`crate::node_tap::binding_bit`]) whose primary instance ran
+    /// this tick, and those whose preview instance ran in its place (01-10; see
+    /// [`GpuShow::tap_marks`]).
+    tap_primary: u32,
+    tap_preview: u32,
     /// Instance `i` is an insert effect (recorded by the mixer, never on its own).
     is_insert: Box<[bool]>,
     /// Meter downloads (`None` when the program has no meters).
@@ -380,6 +480,11 @@ pub struct GpuTick<'a, 'f> {
     pub mix: &'a MixCx,
     /// Render pool (CPU-evaluated instances).
     pub pool: &'a rayon::ThreadPool,
+    /// The show's `node_tap` bindings (01-10).
+    pub taps: &'a [NodeTapBinding],
+    /// Bits ([`crate::node_tap::binding_bit`]) of the bindings with subscribers: a binding
+    /// whose primary instance does not play this tick runs its preview instance instead.
+    pub taps_wanted: u32,
 }
 
 impl std::fmt::Debug for GpuTick<'_, '_> {
@@ -412,12 +517,23 @@ impl GpuShow {
     }
 
     /// `true` if instance `i` was evaluated by its CPU runtime in the last
-    /// [`GpuShow::render`] (an [`GpuInstance::Upload`] instance the mixer needed), so values
-    /// tapped from it are current (`node_tap`, 01-10).
+    /// [`GpuShow::render`] (an [`GpuInstance::Upload`] instance that ran), so values tapped
+    /// from it are current (`node_tap`, 01-10).
     #[must_use]
     pub fn cpu_evaluated(&self, i: usize) -> bool {
         self.needed.get(i).copied().unwrap_or(false)
             && matches!(self.instances.get(i), Some(GpuInstance::Upload))
+    }
+
+    /// `node_tap` marks of the last [`GpuShow::render`] (01-10): `(primary, preview)` bits
+    /// ([`crate::node_tap::binding_bit`]) of the subscribed bindings whose primary instance,
+    /// respectively preview instance, ran. The tapped values of a ran instance are readable
+    /// from its CPU runtime: CPU-produced values from this tick, device-produced ones read
+    /// back from the previous tick (one frame of latency; the plan's `ReadbackIssue` →
+    /// `ReadbackFrameConsume` of each pinned register).
+    #[must_use]
+    pub fn tap_marks(&self) -> (u32, u32) {
+        (self.tap_primary, self.tap_preview)
     }
 
     /// Number of instances whose kernels run on the GPU.
@@ -504,6 +620,8 @@ impl GpuShow {
             fx,
             mix,
             pool,
+            taps,
+            taps_wanted,
         } = t;
 
         // Mixer control step: which instances play this tick, and the mixer uniforms.
@@ -529,6 +647,30 @@ impl GpuShow {
             }
         }
 
+        // `node_tap` (01-10): a subscribed tap reads its primary instance when that plays,
+        // else its never-mixed preview instance, which then runs here like any other instance
+        // (on the GPU when it has kernels: a shader graph previews lit, never black).
+        self.tap_primary = 0;
+        self.tap_preview = 0;
+        for (b, tap) in taps.iter().enumerate().take(32) {
+            let bit = crate::node_tap::binding_bit(b);
+            if taps_wanted & bit == 0 {
+                continue;
+            }
+            if tap
+                .primary
+                .is_some_and(|p| self.needed.get(p as usize).copied().unwrap_or(false))
+            {
+                self.tap_primary |= bit;
+            } else if let Some(p) = tap.preview
+                && let Some(n) = self.needed.get_mut(p as usize)
+                && !self.is_insert.get(p as usize).copied().unwrap_or(true)
+            {
+                *n = true;
+                self.tap_preview |= bit;
+            }
+        }
+
         // Graph instances: control parts (and CPU instances) on the CPU.
         let frame = FrameUniform {
             t: fx.time.show_t as f32,
@@ -546,7 +688,7 @@ impl GpuShow {
             };
             match inst {
                 GpuInstance::Kernels(g) => {
-                    rt.eval_controls(fx, store);
+                    partition_instance(g, rt, fx, store, pool, self.pixels as usize);
                     stage_instance(g, rt);
                     g.set_frame(frame);
                 }
@@ -687,6 +829,47 @@ fn owner_label(owner: &GraphOwner) -> String {
     }
 }
 
+/// The CPU half of a GPU instance (M1c-B1 §4.6): last tick's GPU → CPU downloads land in
+/// their CPU frame registers, the control parts and the CPU partition (`plan.cpu_steps`) run,
+/// and every `Upload` source is staged for this tick's queue write (no latency). RT-safe:
+/// no allocation (the plan `Arc` is cloned, not its contents).
+fn partition_instance(
+    g: &mut GpuGraphRuntime,
+    rt: &mut GraphRuntime,
+    fx: &FrameCtx<'_>,
+    store: &mut StateStore,
+    pool: &rayon::ThreadPool,
+    pixels: usize,
+) {
+    let plan = Arc::clone(&g.plan);
+    // Resource → frame register (frame registers are the plan's first resources).
+    let reg_of = |res: u32| {
+        plan.frame_res
+            .iter()
+            .position(|&r| r == res)
+            .and_then(|i| u16::try_from(i).ok())
+    };
+    g.consume_frame_readbacks(|dst, bytes| {
+        if let Some(mut f) = reg_of(dst).and_then(|reg| rt.frame_mut(reg)) {
+            unpack_frame(bytes, pixels, &mut f);
+        }
+    });
+    rt.eval_partition(fx, store, pool, &plan.cpu_steps);
+    for step in &plan.steps {
+        if let lux_graph::plan::PlanStep::Upload { src, .. } = *step
+            && let Some(cpu) = reg_of(src).and_then(|reg| rt.frame(reg))
+            && let Some(dst) = g.staged_frame_mut(src)
+        {
+            let n = cpu.len().min(dst.len());
+            dst.r[..n].copy_from_slice(&cpu.r[..n]);
+            dst.g[..n].copy_from_slice(&cpu.g[..n]);
+            dst.b[..n].copy_from_slice(&cpu.b[..n]);
+            dst.w[..n].copy_from_slice(&cpu.w[..n]);
+            dst.a[..n].copy_from_slice(&cpu.a[..n]);
+        }
+    }
+}
+
 /// Copies the control results of the CPU runtime into the GPU runtime's staging (param block,
 /// derived values, control registers, per-kernel enable flags). Allocation-free.
 fn stage_instance(g: &mut GpuGraphRuntime, rt: &GraphRuntime) {
@@ -715,14 +898,8 @@ fn gpu_ineligible(program: &GraphProgram, effect_inputs: bool) -> Option<String>
     if program.output.is_none() {
         return Some("the graph has no output".to_owned());
     }
-    // A `node_tap` reads the tapped value on the CPU (01-10). Insert effects keep their
-    // kernels (their strip frame lives on the GPU); their taps use the preview instance.
-    if !program.taps.is_empty() && !effect_inputs {
-        return Some("a node_tap preview of it is open".to_owned());
-    }
-    if !program.textures.is_empty() {
-        return Some("texture resources run on the CPU in M1d".to_owned());
-    }
+    // A `node_tap` value produced on the device is read back (pinned registers, see
+    // `RenderPlan::build`): taps never move an instance off the GPU (01-10).
     for step in &program.steps {
         let why = match step {
             Step::Control { .. }
@@ -735,11 +912,18 @@ fn gpu_ineligible(program: &GraphProgram, effect_inputs: bool) -> Option<String>
             // Feedback pairs are frame copies into / out of the executor's persistent stores
             // (02 §6.7, 02-16).
             | Step::FeedbackRead { .. }
-            | Step::FeedbackWrite { .. } => continue,
+            | Step::FeedbackWrite { .. }
+            // Textures (M1c-B1 §4): texel kernels into rgba16float textures + mip chains.
+            | Step::TexelKernel { .. }
+            // CPU nodes run in the CPU partition, uploaded in the same tick (§4.6).
+            | Step::Cpu { .. }
+            // `comp.blend` is a GPU `BlendPass`.
+            | Step::Builtin { .. }
+            // Image shaders are node-encoded passes; one without a pass builder falls back
+            // in `instance_kernels`.
+            | Step::ShaderImage { .. } => continue,
             Step::InputFrame { .. } if effect_inputs => continue,
             Step::InputFrame { .. } => "an effect input outside an insert chain".to_owned(),
-            Step::Cpu { node, .. } => format!("CPU node #{node}"),
-            Step::Builtin { node, .. } => format!("built-in node #{node} (blend)"),
             _ => "a step kind without a GPU lowering".to_owned(),
         };
         return Some(format!("{why} runs on the CPU"));
@@ -747,19 +931,42 @@ fn gpu_ineligible(program: &GraphProgram, effect_inputs: bool) -> Option<String>
     None
 }
 
-/// The GPU plan, kernels and extra buffers of one eligible program.
+/// The GPU plan, kernels, node passes and extra buffers of one eligible program.
 struct InstanceKernels {
     plan: Arc<RenderPlan>,
     kernels: Vec<KernelBinding>,
     buffers: Vec<wgpu::Buffer>,
     carried: Vec<(StateKey, GpuResource)>,
     gathers: Vec<GatherSpec>,
+    /// Node passes built against the runtime (`comp.blend`, Image shaders).
+    pass_builders: Vec<(u32, Box<dyn GpuPassBuilder>)>,
+    /// Node slots running in the CPU partition (I01-GPU-FALLBACK per node).
+    cpu_nodes: Vec<u16>,
+}
+
+/// The emission domain of a plan kernel (texels: storage texture when the adapter supports
+/// `rgba16float` storage, else the packed-buffer + copy fallback).
+fn emit_domain(domain: Domain, caps: &GpuCaps) -> Result<EmitDomain, String> {
+    Ok(match domain {
+        Domain::Pixels => EmitDomain::Pixels,
+        Domain::Texels { w, h } => EmitDomain::Texels {
+            w,
+            h,
+            target: if caps.storage_rgba16f {
+                TexelTarget::Storage
+            } else {
+                TexelTarget::Attachment
+            },
+        },
+        other => return Err(format!("kernel domain {other:?} has no GPU emission")),
+    })
 }
 
 /// Emits, compiles and binds every kernel of `program` (Compiler thread; blocking). `Err`
 /// carries a human-readable reason (the instance then runs on the CPU).
+#[allow(clippy::too_many_lines)]
 fn instance_kernels(
-    cx: &mut GpuBuildCx<'_>,
+    cx: &mut KernelCx<'_>,
     gpu_caps: &GpuCaps,
     canvas: Option<&dyn CanvasEmitter>,
     program: &GraphProgram,
@@ -779,7 +986,7 @@ fn instance_kernels(
         &PlanInput {
             steps: &program.steps,
             frame_regs: program.frame_regs,
-            textures: &[],
+            textures: &program.textures,
             output: program.output,
             pinned: &pinned,
             state_keys: &state_keys,
@@ -787,57 +994,54 @@ fn instance_kernels(
         FusionPlan::default(),
         lux_graph::caps::BackendKind::Gpu,
     );
-    let emit = EmitCx {
-        caps: gpu_caps,
-        canvas,
-    };
     let mut kernels = Vec::with_capacity(program.kernels.len());
     let mut buffers: Vec<wgpu::Buffer> = Vec::new();
     let mut carried: Vec<(StateKey, GpuResource)> = Vec::new();
     let mut gathers: Vec<GatherSpec> = Vec::new();
+    // Texel tables uploaded once per texture register.
+    let mut texel_sets: Vec<Option<PixelColumns>> = vec![None; program.textures.len()];
     for (ki, vm) in program.kernels.iter().enumerate() {
         let io = plan
             .kernel_io
             .get(ki)
             .ok_or_else(|| format!("kernel {ki} has no bindings in the plan"))?;
+        let emit = EmitCx {
+            domain: emit_domain(io.domain, gpu_caps).map_err(|e| format!("kernel {ki}: {e}"))?,
+            caps: gpu_caps,
+            canvas,
+        };
         let wk = emit_program(vm, &[], &emit).map_err(|e| format!("kernel {ki}: {e}"))?;
         let compiled = cx
             .pipelines
             .get_or_create(device, &wk, cx.caps)
             .map_err(|e| format!("kernel {ki}: {e}"))?;
-        // References in `wk.io` order: frame inputs by ascending port, masks, state, output.
+        // References in `wk.io` order; inputs resolve through their kernel port.
         let mut refs: Vec<IoRef> = Vec::with_capacity(wk.io.len());
-        let mut frame_ports = vm
-            .varying
-            .iter()
-            .chain(vm.uniform.iter())
-            .filter(|i| {
-                matches!(
-                    i.op,
-                    lux_graph::ir::Op::FrameIn | lux_graph::ir::Op::FrameLoadAt
-                )
-            })
-            .map(|i| i.imm >> 8)
-            .collect::<Vec<u32>>();
-        frame_ports.sort_unstable();
-        frame_ports.dedup();
-        let mut ports = frame_ports.into_iter();
         let mut masks = 0usize;
-        for b in &*wk.io {
+        let mut columns: Option<PixelColumns> = None;
+        for (bi, b) in wk.io.iter().enumerate() {
+            let port = wk.io_ports.get(bi).copied().unwrap_or(u16::MAX);
+            let arg = io.args.get(usize::from(port)).copied();
             refs.push(match b {
-                IoBinding::FrameIn => {
-                    let port = ports
-                        .next()
-                        .ok_or_else(|| format!("kernel {ki}: frame input list mismatch"))?;
-                    match io.args.get(port as usize) {
-                        Some(KernelArg::Frame(r)) => IoRef::Res(*r),
-                        _ => {
-                            return Err(format!(
-                                "kernel {ki}: frame input port {port} is not bound to a frame"
-                            ));
-                        }
+                IoBinding::FrameIn => match arg {
+                    Some(KernelArg::Frame(r)) => IoRef::Res(r),
+                    // Unconnected port (reads 0).
+                    None | Some(KernelArg::None) => IoRef::Unbound,
+                    Some(other) => {
+                        return Err(format!(
+                            "kernel {ki}: frame input port {port} is bound to {other:?}"
+                        ));
                     }
-                }
+                },
+                IoBinding::TextureIn => match arg {
+                    Some(KernelArg::Texture(r)) => IoRef::Res(r),
+                    None | Some(KernelArg::None) => IoRef::Unbound,
+                    Some(other) => {
+                        return Err(format!(
+                            "kernel {ki}: texture input port {port} is bound to {other:?}"
+                        ));
+                    }
+                },
                 IoBinding::Mask => {
                     let m = vm
                         .masks
@@ -887,10 +1091,38 @@ fn instance_kernels(
                 }
                 IoBinding::FrameOut => match io.out {
                     KernelOut::Frame(r) => IoRef::Res(r),
-                    _ => {
-                        return Err(format!(
-                            "kernel {ki}: texture output runs on the CPU in M1d"
-                        ));
+                    other => {
+                        return Err(format!("kernel {ki}: frame output bound to {other:?}"));
+                    }
+                },
+                IoBinding::TextureOut | IoBinding::TexelBuf => match io.out {
+                    KernelOut::Texture(r) => {
+                        // Group 1 is the texture's texel table (positions at texel centres).
+                        let t = plan
+                            .texture_res
+                            .iter()
+                            .position(|&x| x == r)
+                            .ok_or_else(|| format!("kernel {ki}: output {r} is not a texture"))?;
+                        let set = match texel_sets.get(t).cloned().flatten() {
+                            Some(c) => c,
+                            None => {
+                                let table = program.texel_tables.get(t).ok_or_else(|| {
+                                    format!("kernel {ki}: texture {t} has no texel table")
+                                })?;
+                                let c = TexelSet::new(device, &cx.ctx.queue, table)
+                                    .map_err(|e| format!("kernel {ki}: texel table: {e}"))?
+                                    .columns;
+                                if let Some(slot) = texel_sets.get_mut(t) {
+                                    *slot = Some(c.clone());
+                                }
+                                c
+                            }
+                        };
+                        columns = Some(set);
+                        IoRef::Res(r)
+                    }
+                    other => {
+                        return Err(format!("kernel {ki}: texture output bound to {other:?}"));
                     }
                 },
                 other => return Err(format!("kernel {ki}: binding {other:?} not supported")),
@@ -900,7 +1132,64 @@ fn instance_kernels(
             kernel: compiled,
             io: wk.io.clone(),
             refs: refs.into_boxed_slice(),
+            columns,
         });
+    }
+
+    // Node passes: `comp.blend` as a `BlendPass` (mode / opacity read from the param block
+    // every frame, like the CPU arm).
+    let mut pass_builders: Vec<(u32, Box<dyn GpuPassBuilder>)> = Vec::new();
+    let mut cpu_nodes: Vec<u16> = Vec::new();
+    let fres = |f: u16| plan.frame_res.get(usize::from(f)).copied();
+    for st in &program.steps {
+        match st {
+            Step::Builtin {
+                node,
+                op,
+                inputs,
+                output,
+            } => {
+                if !matches!(op, BuiltinOp::Blend) {
+                    return Err(format!("built-in node #{node} has no GPU pass"));
+                }
+                let spec = program
+                    .nodes
+                    .get(usize::from(*node))
+                    .ok_or_else(|| format!("built-in node #{node} out of range"))?;
+                let offset = |key: &str| {
+                    program
+                        .params
+                        .slots
+                        .get(spec.params.0 as usize..spec.params.1 as usize)
+                        .and_then(|s| s.iter().find(|s| s.key == key))
+                        .map_or(blend_pass::NO_PARAM, |s| s.offset)
+                };
+                let out = fres(*output).ok_or_else(|| format!("node #{node}: bad output"))?;
+                pass_builders.push((
+                    u32::from(*node),
+                    BlendPass::new(BlendPassDesc {
+                        a: inputs.first().copied().flatten().and_then(fres),
+                        b: inputs.get(1).copied().flatten().and_then(fres),
+                        out,
+                        mode_offset: offset("mode"),
+                        opacity_offset: offset("opacity"),
+                    }),
+                ));
+            }
+            Step::Cpu { node, .. } => cpu_nodes.push(*node),
+            _ => {}
+        }
+    }
+    // SEAM: shader passes — `gpu_shader::build_shader_passes` (shader agent) extends
+    // `pass_builders` with one `raster::ImagePass` per `Step::ShaderImage` node. A node left
+    // without a builder sends its graph to the CPU fallback (checked below), never black.
+    crate::gpu_shader::build_shader_passes(program, &plan, device, &mut pass_builders)?;
+    for st in &program.steps {
+        if let Step::ShaderImage { node, .. } = st
+            && !pass_builders.iter().any(|(n, _)| *n == u32::from(*node))
+        {
+            return Err(format!("Image shader node #{node} has no GPU pass"));
+        }
     }
     Ok(InstanceKernels {
         plan: Arc::new(plan),
@@ -908,6 +1197,8 @@ fn instance_kernels(
         buffers,
         carried,
         gathers,
+        pass_builders,
+        cpu_nodes,
     })
 }
 
@@ -969,8 +1260,58 @@ pub fn build(
         let is_insert = insert_io.get(i).is_some_and(Option::is_some);
         let reason = match gpu_ineligible(program, is_insert) {
             Some(r) => Some(r),
-            None => match instance_kernels(cx, &gpu_caps, canvas, program, pixels) {
+            None => match instance_kernels(
+                &mut KernelCx {
+                    ctx: cx.ctx,
+                    pipelines: cx.pipelines,
+                    caps: cx.caps,
+                    states: &mut *cx.states,
+                    remap: cx.remap,
+                },
+                &gpu_caps,
+                canvas,
+                program,
+                pixels,
+            ) {
                 Ok(k) => {
+                    // Per-step mixing (M1c-B1 §4.6): each CPU node is reported, and CPU nodes
+                    // reading a GPU-produced frame see it one tick late.
+                    let node_target = |n: u16| {
+                        program.nodes.get(usize::from(n)).map_or_else(
+                            || format!("/graphs/{}", program.graph),
+                            |spec| format!("/graphs/{}/nodes/{}", program.graph, spec.id),
+                        )
+                    };
+                    for &n in &k.cpu_nodes {
+                        diags.push(
+                            Diagnostic::info(
+                                codes::GPU_FALLBACK,
+                                format!(
+                                    "node #{n} of graph {} ({}) runs on the CPU; its output is \
+                                     uploaded in the same tick",
+                                    program.graph,
+                                    owner_label(&inst.owner)
+                                ),
+                            )
+                            .with_target(node_target(n))
+                            .with_epoch(show.epoch),
+                        );
+                    }
+                    for &n in &*k.plan.latent {
+                        let n = u16::try_from(n).unwrap_or(u16::MAX);
+                        diags.push(
+                            Diagnostic::warning(
+                                codes::GPU_CPU_LATENCY,
+                                format!(
+                                    "CPU node #{n} of graph {} reads a frame produced on the \
+                                     GPU: it sees the previous frame's value",
+                                    program.graph
+                                ),
+                            )
+                            .with_target(node_target(n))
+                            .with_epoch(show.epoch),
+                        );
+                    }
                     per.push(Some(k));
                     None
                 }
@@ -1005,6 +1346,28 @@ pub fn build(
                 .with_target(format!("/graphs/{}", program.graph))
                 .with_epoch(show.epoch),
             );
+            // WGSL shader nodes are GPU-only: on the CPU they are black, so a rejected GPU
+            // build is an error at each of them (02 §10.4, M1c-B1 §6 step 4), never a silent
+            // black node. A build error naming its own code (`E0707: …`) keeps it. (When the
+            // node has a last good version, the compiler already substituted it after a
+            // failed `probe`; reaching this point means none exists or it fails too.)
+            for spec in program
+                .nodes
+                .iter()
+                .filter(|n| n.ty.0.starts_with(SHADER_TYPE_PREFIX))
+            {
+                diags.push(
+                    Diagnostic::error(
+                        rejection_code(&reason).to_owned(),
+                        format!(
+                            "{}: {reason}; the node renders black until the source is fixed",
+                            codes::SHADER_GPU_REJECTED_MSG
+                        ),
+                    )
+                    .with_target(format!("/graphs/{}/nodes/{}", program.graph, spec.id))
+                    .with_epoch(show.epoch),
+                );
+            }
         }
     }
     cx.states.retain_used();
@@ -1059,6 +1422,7 @@ pub fn build(
                 inputs: &input,
                 buffers: k.buffers,
                 passes: Vec::new(),
+                pass_builders: k.pass_builders,
                 carried: k.carried,
                 uniform_floats,
                 control_regs,
@@ -1107,6 +1471,8 @@ pub fn build(
             have_master: false,
             latency: cx.latency,
             needed: vec![false; n].into_boxed_slice(),
+            tap_primary: 0,
+            tap_preview: 0,
             is_insert,
             meter_ring,
             meter_scratch: vec![0u8; usize::try_from(meter_bytes).unwrap_or(0)].into_boxed_slice(),

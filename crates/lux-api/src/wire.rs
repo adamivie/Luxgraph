@@ -73,6 +73,20 @@ pub struct Diagnostic {
     #[serde(default)]
     #[specta(type = Number)]
     pub epoch: u64,
+    /// Source span inside the target's text (shader nodes, 02 §10.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SourceSpan>,
+}
+
+/// Mirror of `lux_core::SourceSpan`: 1-based line, 1-based UTF-16 column, UTF-16 length.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct SourceSpan {
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based UTF-16 column.
+    pub col: u32,
+    /// Length in UTF-16 code units (0 = point).
+    pub len: u32,
 }
 
 /// Mirror of `lux_commands::Origin` (01 §6.5).
@@ -519,6 +533,12 @@ mod conformance {
         d.target = Some("/stage".into());
         d.related = vec!["/a".into()];
         d.epoch = Epoch(9);
+        same::<Diagnostic>(&d);
+        d.span = Some(Box::new(lux_core::SourceSpan {
+            line: 3,
+            col: 7,
+            len: 2,
+        }));
         same::<Diagnostic>(&d);
         same::<Origin>(&origin());
         same::<Origin>(&RealOrigin::system());

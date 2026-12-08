@@ -8,7 +8,7 @@
  *   unbound variables resolve to `Frame` (lifted ones to `Scalar`).
  * - `graph.diagnostics`: `E0103` (required input not connected) per node,
  *   as `lux-graph` `compile.rs` reports it; bypassed nodes are skipped.
- * - `graph.node_types`: no user types (`{descriptors: [], unknown: [...]}`).
+ * - `graph.node_types`: the built-in descriptors, no user types (`{types, diagnostics: []}`).
  * - `node_tap` streams: at most {@link NODE_TAP_SLOTS} across every session
  *   (`lux-engine` `NodeTapRegistry`, `NODE_SLOTS`), else `Busy` (-32011,
  *   retry after 1 s); every frame is a deterministic RGBA8 image (codec 1)
@@ -172,18 +172,14 @@ export function graphDiagnostics(doc: Readonly<Record<string, unknown>>, params:
   return { diagnostics };
 }
 
-/** `graph.node_types`: the mock registers no user types; unknown refs are listed. */
+/**
+ * `graph.node_types` (the engine's shape): the built-in descriptors; the mock
+ * reflects no WGSL, so it registers no user types and reports no `E0701`.
+ */
 export function graphNodeTypes(doc: Readonly<Record<string, unknown>>, params: Rec): Json {
-  const graph = graphOf(doc, params['graph']);
-  if (graph === null) throw new Error(`unknown graph ${String(params['graph'])}`);
-  const unknown = [
-    ...new Set(
-      nodesOf(graph)
-        .map(([, n]) => n['ty'])
-        .filter((t): t is string => typeof t === 'string' && !DESCRIPTORS.has(t)),
-    ),
-  ].sort();
-  return { descriptors: [], unknown };
+  const g = params['graph'];
+  if (g !== undefined && g !== null && graphOf(doc, g) === null) throw new Error(`unknown graph ${JSON.stringify(g)}`);
+  return { types: NODE_DESCRIPTORS as unknown as Json, diagnostics: [] };
 }
 
 /** Answers one of the graph query methods, or null when `method` is not one. */

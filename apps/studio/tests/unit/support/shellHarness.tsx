@@ -4,6 +4,7 @@
  */
 
 import { act, render, type RenderResult, waitFor } from '@testing-library/react';
+import { onTestFinished } from 'vitest';
 
 import { createInProcessPort, memoryTokenStore } from '@/net';
 import { createMemoryHistory, RouterProvider, type RouterHistory } from '@/router';
@@ -43,6 +44,15 @@ export function renderShell(
         spawnNet: () => createInProcessPort(m1a.engine.socketFactory),
         spawnDecoder: null,
       }),
+  });
+  // Tear the connection down inside the test's own environment. Otherwise its reconnect
+  // loop outlives the test, and a queued socket callback (e.g. `new CloseEvent`) can run
+  // after jsdom is gone and fail the whole run with an unhandled error.
+  onTestFinished(async () => {
+    services.host.dispose();
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
   });
   const history = createMemoryHistory(opts.path ?? '/perform');
   const view = render(

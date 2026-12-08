@@ -144,9 +144,12 @@ pub fn create_resource(
             let allowed = format
                 .guaranteed_format_features(device.features())
                 .allowed_usages;
+            // Render attachment: mip generation, `Image` shader passes and level clears are
+            // fullscreen render passes (`super::raster`).
             let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST;
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT;
             if allowed.contains(wgpu::TextureUsages::STORAGE_BINDING) {
                 usage |= wgpu::TextureUsages::STORAGE_BINDING;
             }

@@ -1217,23 +1217,76 @@ pub struct GraphDiagnosticsResult {
     pub diagnostics: Vec<GraphDiagnosticInfo>,
 }
 
-/// `graph.node_types` params (07 §8.2 catalogue): the node types of a graph that are not
-/// built in (`user.shader:<sha256>` nodes, 02 §10), including those inside inline subgraphs.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+/// `graph.node_types` params (M1c-B1 §8, 07 §8.2 catalogue): node type descriptors for the
+/// editor.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
 pub struct GraphNodeTypesParams {
-    /// Graph id.
-    pub graph: String,
+    /// Graph whose shader node types (`user.shader:<sha256>`, 02 §10) are included, also those
+    /// inside its inline subgraphs (built-in types only if absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<String>,
 }
 
-/// `graph.node_types` result. Built-in descriptors are generated into the Studio
-/// (`apps/studio/src/gen/nodes.ts`); this carries only the graph's registered user types.
+/// `graph.node_types` result: descriptor JSON (the shape of the 02-20 descriptor export,
+/// `apps/studio/src/gen/nodes.ts` `NodeDescriptor`), sorted by type ref.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
 pub struct GraphNodeTypesResult {
-    /// Descriptors (the `NodeDescriptor` JSON of `nodes.ts`), sorted by type ref.
+    /// Built-in descriptors plus the shader node types the graph uses.
     #[specta(type = Vec<Unknown>)]
-    pub descriptors: Vec<Value>,
-    /// Shader nodes whose source does not reflect (`E0701`); their type stays unknown.
+    pub types: Vec<Value>,
+    /// Shader nodes of the graph whose source does not reflect (`E0701`); their type stays
+    /// unknown. Empty without a graph.
+    #[serde(default)]
     pub diagnostics: Vec<wire::Diagnostic>,
+}
+
+/// `shader.reflect` params (M1c-B1 §8): reflect a WGSL source without changing anything.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShaderReflectParams {
+    /// WGSL source with `//! lux.*` directives.
+    pub source: String,
+}
+
+/// `shader.reflect` result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShaderReflectResult {
+    /// Node type ref (`user.shader:<sha256>`), absent when the source does not reflect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ty: Option<String>,
+    /// Descriptor JSON of the node type (as in `graph.node_types`), when it reflects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<Unknown>)]
+    pub descriptor: Option<Value>,
+    /// Every diagnostic, with source spans.
+    pub diagnostics: Vec<wire::Diagnostic>,
+}
+
+/// `shader.enable` params (M1c-B1 §7.2): re-enable a shader suspected of losing the GPU.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShaderEnableParams {
+    /// Node type ref (`user.shader:<sha256>`).
+    pub ty: String,
+}
+
+/// `shader.enable` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShaderEnableResult {
+    /// `true` if the shader was suspect (it is armed again and rebuilds on the GPU).
+    pub was_suspect: bool,
+}
+
+/// `engine.gpu_retry` result (01 §8.4, E9): the operator retry of the GPU backend after a
+/// device loss (also after the automatic re-creation attempts are exhausted).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GpuRetryResult {
+    /// `true` if a device creation was started in the background; the show returns to the
+    /// GPU when it succeeds (`engine.status.backend`).
+    pub started: bool,
+    /// Why nothing was started (the GPU backend is active, or the GPU is disabled), or what
+    /// was started.
+    pub detail: String,
 }
 
 /// `stage.pixel_geometry` params / REST query (07 R2).

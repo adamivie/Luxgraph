@@ -28,6 +28,7 @@ fn stage() -> (Stage, Arc<CompiledStage>) {
 
 fn compile(g: &Graph, reg: &NodeRegistry, doc: &Stage, st: &CompiledStage) -> CompiledInstance {
     let cx = CompileCx {
+        backend: lux_graph::BackendKind::Cpu,
         registry: reg,
         stage: st,
         doc_stage: doc,
@@ -391,6 +392,7 @@ fn tapped_dead_nodes_are_compiled_for_preview() {
         doc_stage: &doc,
         render_hz: 60.0,
         fusion: lux_graph::fusion::FusionMode::On,
+        backend: lux_graph::BackendKind::Cpu,
     };
     let owner = GraphOwner::Clip {
         track: TrackId::from_u128(1),
@@ -593,6 +595,7 @@ proptest! {
         let ci = compile(&g, &reg, &doc, &st);
         check_program(&ci);
         let _ = GraphCompiler.validate(&g, &CompileCx {
+            backend: lux_graph::BackendKind::Cpu,
             registry: &reg,
             stage: &st,
             doc_stage: &doc,

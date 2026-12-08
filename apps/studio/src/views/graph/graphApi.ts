@@ -326,7 +326,7 @@ const NODE_TYPES_QUERY: GraphQuery<NodeCatalogue> = {
   request: (graph, _instance, graphJson) =>
     usesUserTypes(graphJson) ? { method: 'graph.node_types', params: { graph } } : null,
   parse: (_graph, res) => {
-    const list = rec(res)?.['descriptors'];
+    const list = rec(res)?.['types'];
     return Array.isArray(list) ? withUserTypes(builtinCatalogue(), list as unknown[]).catalogue : builtinCatalogue();
   },
 };

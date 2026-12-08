@@ -38,6 +38,7 @@ pub mod preset;
 pub mod program;
 pub mod quickfix;
 pub mod registry;
+pub mod shader;
 pub mod shader_node;
 pub mod state;
 pub mod subgraph;

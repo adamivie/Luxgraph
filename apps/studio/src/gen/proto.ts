@@ -333,6 +333,8 @@ export type Diagnostic = {
 	related?: string[],
 	/**  Epoch of the compile that produced it. */
 	epoch?: number,
+	/**  Source span inside the target's text (shader nodes, 02 §10.3). */
+	span?: SourceSpan | null,
 };
 
 /**  `output.dim` params. */
@@ -481,6 +483,23 @@ export type GesturePreemptedMsg = {
 	by: number,
 };
 
+/**
+ *  `engine.gpu_retry` result (01 §8.4, E9): the operator retry of the GPU backend after a
+ *  device loss (also after the automatic re-creation attempts are exhausted).
+ */
+export type GpuRetryResult = {
+	/**
+	 *  `true` if a device creation was started in the background; the show returns to the
+	 *  GPU when it succeeds (`engine.status.backend`).
+	 */
+	started: boolean,
+	/**
+	 *  Why nothing was started (the GPU backend is active, or the GPU is disabled), or what
+	 *  was started.
+	 */
+	detail: string,
+};
+
 /**  A diagnostic with its quick-fixes. */
 export type GraphDiagnosticInfo = {
 	/**  The diagnostic. */
@@ -502,23 +521,29 @@ export type GraphDiagnosticsResult = {
 };
 
 /**
- *  `graph.node_types` params (07 §8.2 catalogue): the node types of a graph that are not
- *  built in (`user.shader:<sha256>` nodes, 02 §10), including those inside inline subgraphs.
+ *  `graph.node_types` params (M1c-B1 §8, 07 §8.2 catalogue): node type descriptors for the
+ *  editor.
  */
 export type GraphNodeTypesParams = {
-	/**  Graph id. */
-	graph: string,
+	/**
+	 *  Graph whose shader node types (`user.shader:<sha256>`, 02 §10) are included, also those
+	 *  inside its inline subgraphs (built-in types only if absent).
+	 */
+	graph?: string | null,
 };
 
 /**
- *  `graph.node_types` result. Built-in descriptors are generated into the Studio
- *  (`apps/studio/src/gen/nodes.ts`); this carries only the graph's registered user types.
+ *  `graph.node_types` result: descriptor JSON (the shape of the 02-20 descriptor export,
+ *  `apps/studio/src/gen/nodes.ts` `NodeDescriptor`), sorted by type ref.
  */
 export type GraphNodeTypesResult = {
-	/**  Descriptors (the `NodeDescriptor` JSON of `nodes.ts`), sorted by type ref. */
-	descriptors: unknown[],
-	/**  Shader nodes whose source does not reflect (`E0701`); their type stays unknown. */
-	diagnostics: Diagnostic[],
+	/**  Built-in descriptors plus the shader node types the graph uses. */
+	types: unknown[],
+	/**
+	 *  Shader nodes of the graph whose source does not reflect (`E0701`); their type stays
+	 *  unknown. Empty without a graph.
+	 */
+	diagnostics?: Diagnostic[],
 };
 
 /**  One machine-applicable quick-fix (02 §19): apply `commands` as one `doc.apply` batch. */
@@ -1753,6 +1778,34 @@ export type Severity =
 /**  Error. */
 "Error";
 
+/**  `shader.enable` params (M1c-B1 §7.2): re-enable a shader suspected of losing the GPU. */
+export type ShaderEnableParams = {
+	/**  Node type ref (`user.shader:<sha256>`). */
+	ty: string,
+};
+
+/**  `shader.enable` result. */
+export type ShaderEnableResult = {
+	/**  `true` if the shader was suspect (it is armed again and rebuilds on the GPU). */
+	was_suspect: boolean,
+};
+
+/**  `shader.reflect` params (M1c-B1 §8): reflect a WGSL source without changing anything. */
+export type ShaderReflectParams = {
+	/**  WGSL source with `//! lux.*` directives. */
+	source: string,
+};
+
+/**  `shader.reflect` result. */
+export type ShaderReflectResult = {
+	/**  Node type ref (`user.shader:<sha256>`), absent when the source does not reflect. */
+	ty?: string | null,
+	/**  Descriptor JSON of the node type (as in `graph.node_types`), when it reflects. */
+	descriptor?: unknown | null,
+	/**  Every diagnostic, with source spans. */
+	diagnostics: Diagnostic[],
+};
+
 /**
  *  An engaged show lock: document edits are refused (`ShowLocked`) for clients without the
  *  `show_lock` permission until an admin releases it.
@@ -1773,6 +1826,16 @@ export type SlotInfo = {
 	/**  Live parameter path. */
 	path: string,
 	/**  Components (1 scalar, 2..4 vectors / colours). */
+	len: number,
+};
+
+/**  Mirror of `lux_core::SourceSpan`: 1-based line, 1-based UTF-16 column, UTF-16 length. */
+export type SourceSpan = {
+	/**  1-based line. */
+	line: number,
+	/**  1-based UTF-16 column. */
+	col: number,
+	/**  Length in UTF-16 code units (0 = point). */
 	len: number,
 };
 

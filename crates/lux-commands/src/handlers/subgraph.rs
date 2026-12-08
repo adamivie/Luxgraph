@@ -49,7 +49,7 @@ use crate::view;
 /// Maximum subgraph nesting the commands accept (the compiler's `MAX_DEPTH`).
 const MAX_NESTING: usize = lux_model::doc::subgraph::MAX_DEPTH;
 
-fn type_mismatch(path: DocPath, message: impl Into<String>) -> ValidationReason {
+pub(super) fn type_mismatch(path: DocPath, message: impl Into<String>) -> ValidationReason {
     ValidationReason::TypeMismatch {
         path,
         message: message.into(),
@@ -1055,6 +1055,7 @@ pub(super) fn apply(
             graph: g,
             node: n,
             source,
+            params,
         } => {
             let path = node_path(*g, *n);
             let node = graph_ref(doc, *g)?
@@ -1067,12 +1068,20 @@ pub(super) fn apply(
                     format!("{} is not a shader node", node.ty.0),
                 ));
             }
+            let source_key = ParamKey(SHADER_SOURCE_PARAM.into());
             let old = node
                 .params
-                .get(&ParamKey(SHADER_SOURCE_PARAM.into()))
+                .get(&source_key)
                 .and_then(|v| v.0.as_str())
                 .map(str::to_owned)
                 .ok_or_else(|| type_mismatch(path.clone(), "the shader node has no source"))?;
+            // The full previous params (other than the source): the exact inverse.
+            let old_params: serde_json::Map<String, Value> = node
+                .params
+                .iter()
+                .filter(|(k, _)| **k != source_key)
+                .map(|(k, v)| (k.0.to_string(), v.0.clone()))
+                .collect();
             let src_value = Value::from(source.as_str());
             check_strings(&src_value, cx)?;
             // The last good source stays in the document when the new one does not validate
@@ -1080,15 +1089,49 @@ pub(super) fn apply(
             let ty = cx.catalog.prepare_shader(source).map_err(|m| {
                 type_mismatch(path.clone().key("params").key(SHADER_SOURCE_PARAM), m)
             })?;
+            let params_path = path.clone().key("params");
+            let new_params: Vec<(String, Value)> = match params {
+                // Exact: every value must be valid for the new declarations.
+                Some(map) => {
+                    let mut out = Vec::with_capacity(map.len());
+                    for (k, v) in map {
+                        check_strings(v, cx)?;
+                        let stored = cx
+                            .catalog
+                            .check_param(&ty, k, v)
+                            .map_err(|e| {
+                                type_mismatch(params_path.clone().key(k), format!("{e:?}"))
+                            })?
+                            .stored;
+                        out.push((k.clone(), stored));
+                    }
+                    out
+                }
+                // Reconcile (M1c-B1 §6): keep what the new source still declares with a valid
+                // value; everything else reads its default.
+                None => old_params
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        cx.catalog
+                            .check_param(&ty, k, v)
+                            .ok()
+                            .map(|c| (k.clone(), c.stored))
+                    })
+                    .collect(),
+            };
             if let Some(node) = graph_mut(doc, *g)?.nodes.get_mut(n) {
                 node.ty = NodeTypeRef(ty.into());
-                node.params
-                    .insert(ParamKey(SHADER_SOURCE_PARAM.into()), ParamValue(src_value));
+                node.params.clear();
+                node.params.insert(source_key, ParamValue(src_value));
+                for (k, v) in new_params {
+                    node.params.insert(ParamKey(k.into()), ParamValue(v));
+                }
             }
             a.inverse = smallvec![Command::Graph(GraphCommand::SetShaderSource {
                 graph: *g,
                 node: *n,
                 source: old,
+                params: Some(old_params),
             })];
             a.changes = smallvec![Change::Upsert { path }];
             a.dirty = structural(*g);

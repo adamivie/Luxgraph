@@ -30,7 +30,7 @@ pub mod time;
 
 pub use clock::{Clock, FrameGrid, GridPacer, SystemClock, VirtualClock, sleep_until};
 pub use color::LinColor;
-pub use diag::{Diagnostic, Severity};
+pub use diag::{Diagnostic, Severity, SourceSpan};
 pub use id::{Id, IdGen, IdMap, IdParseError};
 pub use mem::AlignedBuf;
 pub use time::{Beats, DeltaNs, DocRev, Epoch, FrameIndex, MonoNs, SongTime};

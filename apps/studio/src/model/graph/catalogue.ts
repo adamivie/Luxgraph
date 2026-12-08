@@ -8,7 +8,13 @@
  * Owner: panels agent (docs/dev/M1c-B2-node-editor.md §5).
  */
 
-import { NODE_DESCRIPTORS, type NodeCategory, type NodeDescriptor, type ParamSpec } from '@/gen/nodes';
+import {
+  NODE_DESCRIPTORS,
+  type NodeCategory,
+  type NodeDescriptor,
+  type ParamDescriptor,
+  type ParamSpec,
+} from '@/gen/nodes';
 
 import { type DropClass, type PortTypeSpec, classifyDrop, parsePortTypeSpec } from './types';
 import { type GraphKind } from './doc';
@@ -92,10 +98,11 @@ export function builtinCatalogue(): NodeCatalogue {
 }
 
 /**
- * The catalogue plus user descriptors (`GraphNodeTypesResult.descriptors`,
- * untrusted JSON narrowed to `NodeDescriptor`; invalid entries are skipped and
- * reported by type ref, or by index when they have none). A user type never
- * replaces a built-in one.
+ * The catalogue plus the user descriptors of `GraphNodeTypesResult.types`
+ * (untrusted JSON narrowed to `NodeDescriptor`). The engine lists the built-in
+ * descriptors too: an entry whose type ref the base catalogue already has is
+ * skipped (a user type never replaces a built-in one). Invalid entries are
+ * skipped and reported by type ref, or by index when they have none.
  */
 export function withUserTypes(
   base: NodeCatalogue,
@@ -105,8 +112,10 @@ export function withUserTypes(
   const rejected: string[] = [];
   const extra: NodeDescriptor[] = [];
   descriptors.forEach((json, i) => {
+    const known = rec(json)?.['ty'];
+    if (typeof known === 'string' && base.get(known) !== undefined) return;
     const d = parseDescriptor(json);
-    if (d === null || base.get(d.ty) !== undefined) {
+    if (d === null) {
       const ty = rec(json)?.['ty'];
       rejected.push(typeof ty === 'string' ? ty : `#${String(i)}`);
       return;
@@ -210,6 +219,18 @@ function parsePorts(v: unknown): NodeDescriptor['inputs'] | null {
   return out;
 }
 
+/** A param's slider curve (`ui.curve`); linear when absent or unknown. */
+function parseCurve(v: unknown): ParamDescriptor['ui']['curve'] {
+  return v === 'log' || v === 'exp' ? v : 'linear';
+}
+
+/** The backends a node type runs on; CPU only when absent (every node type has a CPU path). */
+function parseBackends(v: unknown): NodeDescriptor['backends'] {
+  if (!Array.isArray(v)) return ['cpu'];
+  const out = (v as unknown[]).filter((b): b is 'cpu' | 'gpu' => b === 'cpu' || b === 'gpu');
+  return out.length === 0 ? ['cpu'] : [...new Set(out)];
+}
+
 /** Narrows one descriptor JSON value (shape of `nodes.ts` `NodeDescriptor`). */
 export function parseDescriptor(json: unknown): NodeDescriptor | null {
   const r = rec(json);
@@ -234,6 +255,7 @@ export function parseDescriptor(json: unknown): NodeDescriptor | null {
       modulatable: pr['modulatable'] === true,
       doc: typeof pr['doc'] === 'string' ? pr['doc'] : '',
       spec,
+      ui: { curve: parseCurve(rec(pr['ui'])?.['curve']) },
     });
   }
   return {
@@ -242,6 +264,7 @@ export function parseDescriptor(json: unknown): NodeDescriptor | null {
     label,
     doc: typeof doc === 'string' ? doc : '',
     deterministic: r['deterministic'] !== false,
+    backends: parseBackends(r['backends']),
     inputs,
     outputs,
     params,

@@ -19,6 +19,7 @@ macro_rules! for_each_type {
         $m!(crate::wire::ClientKind);
         $m!(crate::wire::Severity);
         $m!(crate::wire::Diagnostic);
+        $m!(crate::wire::SourceSpan);
         $m!(crate::wire::Origin);
         $m!(crate::wire::PatchOrigin);
         $m!(crate::wire::PatchOp);
@@ -128,6 +129,11 @@ macro_rules! for_each_type {
         $m!(crate::proto::GraphDiagnosticsResult);
         $m!(crate::proto::GraphNodeTypesParams);
         $m!(crate::proto::GraphNodeTypesResult);
+        $m!(crate::proto::ShaderReflectParams);
+        $m!(crate::proto::ShaderReflectResult);
+        $m!(crate::proto::ShaderEnableParams);
+        $m!(crate::proto::ShaderEnableResult);
+        $m!(crate::proto::GpuRetryResult);
         $m!(crate::proto::PixelGeometryParams);
         $m!(crate::proto::ParamsListParams);
         $m!(crate::proto::StreamOpenParams);
@@ -385,6 +391,17 @@ const METHODS: &[(&str, Option<&str>, Option<&str>)] = &[
         Some("GraphNodeTypesParams"),
         Some("GraphNodeTypesResult"),
     ),
+    (
+        "shader.reflect",
+        Some("ShaderReflectParams"),
+        Some("ShaderReflectResult"),
+    ),
+    (
+        "shader.enable",
+        Some("ShaderEnableParams"),
+        Some("ShaderEnableResult"),
+    ),
+    ("engine.gpu_retry", None, Some("GpuRetryResult")),
     ("stage.pixel_geometry", Some("PixelGeometryParams"), None),
     ("stage.layout", None, Some("StageLayout")),
     ("telemetry.layout", None, Some("TelemetryLayout")),

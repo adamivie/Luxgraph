@@ -445,25 +445,51 @@ the M0 goldens) never touches the GPU.
 On the GPU backend each clip and insert instance is compiled to WGSL kernels; the control part
 of a graph (LFOs, envelopes, parameter math) still runs on the CPU every tick and is uploaded
 with the frame. Feedback pairs run on the GPU too (their history restarts black after a
-recompile; the CPU carries it). Instances the GPU path cannot run fall back to the CPU per
-instance and are uploaded as frames, reported as `I01-GPU-FALLBACK`:
+recompile; the CPU carries it). Also on the GPU (M1c-B1):
 
-* graphs with Texture steps (`conv.field_to_tex`, `conv.project`, `field.tex_as_field`);
-* graphs with CPU nodes (`gen.fire`);
-* a graph with a `node_tap` preview open (§10).
+* Texture steps: `conv.field_to_tex` texel kernels write `rgba16float` storage textures (or,
+  on adapters without them or with `LUX_GPU_NO_STORAGE_TEXTURES=1`, packed texels plus a
+  copy), the mip chain is regenerated on the device, and `conv.project` /
+  `field.tex_as_field` / texture effects sample it like the CPU does;
+* `comp.blend` (a blend pass);
+* WGSL shader nodes (§13): Field and Pixel shaders inside the fused kernels (also per texel,
+  feeding a texture), Image shaders as render passes into their texture;
+* CPU-only nodes (`gen.fire`) run in a CPU partition of the otherwise GPU instance; their
+  output is uploaded in the same tick (no latency) and each such node is reported with a
+  node-level `I01-GPU-FALLBACK` (info). A GPU-produced frame read by a CPU node arrives one
+  frame late (`W0502`);
+* `node_tap` previews (§10) read the tapped value back from the device (one frame of latency);
+  opening a preview never moves an instance off the GPU, and the preview of a graph that no
+  track plays runs on the GPU too.
+
+What still falls back to the CPU per instance (uploaded as a frame, reported as a graph-level
+`I01-GPU-FALLBACK`): a graph without an output node, an effect-input step outside an insert
+chain, and an instance whose GPU build fails (the message carries the reason). A shader node
+in such an instance is black and gets an error at the node (`E0707` for an Image output larger
+than the adapter's `max_texture_dimension_2d`, else `E0701` "GPU pipeline rejected shader").
 
 Insert effects are recorded by the GPU mixer at their position in the chain, followed by the
-dry/wet blend. An insert whose graph needs the CPU makes the whole show build for the CPU
-(`W01-GPU-BUILD` names it). Meters are reduced on the GPU and downloaded with the frame.
+dry/wet blend. An insert whose graph cannot run on the GPU makes the whole show build for the
+CPU (`W01-GPU-BUILD` names it). Meters are reduced on the GPU and downloaded with the frame.
 `engine.status.backend` reports `cpu` or `gpu`, the adapter, and why the CPU is used. Live
 output uses pipelined readback: the LED frame is one render tick behind the GPU submit, and
 Render never waits on the GPU. Offline rendering uses a synchronous readback.
 
-User WGSL shader nodes have no GPU lowering yet: on both backends they output transparent black
-and report `W0702` (M1d-interfaces V4).
+WGSL shader nodes are GPU-only: on the CPU backend (`--gpu off`, no adapter, or after a device
+loss) they render black with `E0501` at the node, and the show adds `W0503` per instance (§13).
 
-Device loss is one-way: Render holds the last good frame, Control recompiles the show for the
-CPU and the engine stays on the CPU until restart.
+Device loss (01 §8.4, E9): Render holds the last good frame and Control recompiles the show for
+the CPU (`engine.status.backend` says `cpu`, reason "… ; re-creating the GPU device"). A
+background thread (`lux-gpu-recover`, never a real-time thread) then creates a new device after
+1 s, 5 s and 30 s; the first one that initialises becomes the backend and the show is rebuilt
+for it, so the engine returns to the GPU without a restart. Shaders running when the device was
+lost stay out of that build (suspects, §13). If all three attempts fail, the engine stays on
+the CPU and the reason says "GPU re-creation failed (…); retry with engine.gpu_retry". A device
+lost again within 60 s of its re-creation counts as a flap; after two flaps in a row automatic
+re-creation stops, so a bad driver cannot make the show flip between backends. In both cases
+the operator retries with `lux-engine ctl engine.gpu_retry` (one immediate attempt in the
+background; the result says whether it started). `lux-engine run` without `serve` behaves the
+same way.
 
 Software Vulkan for development and CI on Linux:
 
@@ -488,6 +514,21 @@ split into encoder/record/submit. `LUX_EDIT_STORM_SECS` shortens it. On lavapipe
 are expected and only reported, because lavapipe runs the GPU work inside the submit.
 `MESA_VK_ENABLE_SUBMIT_THREAD=1` gives it a hardware-like asynchronous queue.
 
+**CI-only lavapipe crashes.** CI's Ubuntu runner can have a newer Vulkan loader and Mesa than
+your machine. To reproduce a crash that only happens there:
+
+```sh
+CARGO_TARGET_DIR=… tools/gpu-repro-lavapipe.sh [-n RUNS] [-g] [-v] [-p PKG] TEST... [-- test args]
+```
+
+It builds the tests, then runs them in a loop in an `ubuntu:26.04` container with the same packages
+as CI and `LUX_REQUIRE_GPU=1`. `-g` runs them under gdb with loader debug symbols and prints every
+thread's backtrace at the first crash; `-v` adds the Vulkan validation layer.
+
+The engine creates one `wgpu::Instance` per process (`GpuContext::new`). Recent Vulkan loaders unload
+drivers with no device on a new instance's first enumeration, and that races with other threads
+(see `device.rs`).
+
 ## 10. M1d over the API
 
 Everything below goes through the same WebSocket session as §7 (and through `lux-engine ctl`).
@@ -498,20 +539,25 @@ Everything below goes through the same WebSocket session as §7 (and through `lu
 | Clip slots | `live.set {"path": "/tracks/{t}/session/slot", "value": n}` launches slot `n − 1` (`0` stops); every playable clip of every slot is its own graph instance. Slot grid edits: `cmd.apply` with the mixer commands `add_clip_slot`, `remove_clip_slot`, `set_slot_clip` |
 | Inserts, scope | `live.set` on `…/inserts/{i}/bypass` and `…/mix`; `set_scope` (selection, feather) is a mixer command |
 | Tempo | `transport.set_bpm {"bpm": 128}` and `transport.tap_tempo {}` write `/project/settings/bpm` (undoable) and drive the transport |
-| Backend | `sys.status` → `backend: { kind, adapter, reason }` |
-| Node previews | `stream.open {"kind": "node_tap", "rate_hz": 30, "params": {"graph", "node", "port", "preview": {"thumb": [w, h]}}}` (or `"preview": "scalar"`). The reply comes after Control has validated the target (`NotFound` for an unknown graph, node or port; `Busy` past 8 taps). Frames are LXB1 kind 3: a 6-byte image header (`lux_api::stream::image`) and an RGBA8 front-view thumbnail of that node's output (a scalar tap sends one `RgbaF32` texel). `stream.close` frees the slot |
+| Backend | `sys.status` → `backend: { kind, adapter, reason }`; after a device loss the engine re-creates the device on its own (§9); `engine.gpu_retry` → `{ started, detail }` starts one immediate attempt (operator retry) |
+| Node previews | `stream.open {"kind": "node_tap", "rate_hz": 30, "params": {"graph", "node", "port", "preview": {"thumb": [w, h]}}}` (or `"preview": "scalar"`). The reply comes after Control has validated the target (`NotFound` for an unknown graph, node or port; `Busy` past 8 taps). Frames are LXB1 kind 3: a 6-byte image header (`lux_api::stream::image`) and an RGBA8 front-view thumbnail of that node's output (a scalar tap sends one `RgbaF32` texel). `stream.close` frees the slot. On the GPU backend the tapped value is read back from the device (one frame behind) and the instance stays on the GPU; a graph nothing plays previews through its own preview instance, on the GPU as well, so shader nodes preview lit |
 | Live values | `stream.open {"kind": "values", "params": {"slots": [s]}}` streams the current slot values (LXB1 kind 4; slots from `params.list`) |
 | Diagnostics | `graph.diagnostics {"graph": id}` checks a graph from the document (also graphs nothing plays, Library graphs included) and returns each diagnostic with quick-fixes as ready `cmd.apply` batches |
 | Types | `graph.types {"graph": id}` resolved port types of the played instance (Texture, Field, PixelSignal, …) |
 | Subgraphs | `cmd.apply` graph ops `set_subgraph` (`{"Linked": {"library": id}}` or `{"Inline": graph}`), `expose_param`, `unexpose_param`, `group_into_subgraph`, `explode_subgraph`; `set_param` on a subgraph node sets an exposed param (structural: recompiles) |
 | Presets | `save_preset`, `delete_preset`, `recall_preset` (one undoable edit; live params take the value-only path), `apply_node_preset` |
-| Shader nodes | A node of type `user.shader:<sha256 hex of its source>` with params `source` (WGSL with `//! @kind`, `//! @param` directives) and optionally `file`. `set_shader_source` replaces the source (and type); an invalid source is rejected (`E0701`) and the last good one keeps running |
+| Shader nodes | A node of type `user.shader:<sha256 hex of its source>` with params `source` (WGSL with `//! lux.*` directives, §13) and optionally `file`. `add_shader_node` (`source` or project-relative `file`) inserts one and the engine computes the type; `set_shader_source` replaces the source (and type, params reconciled); an invalid source is rejected (`E0701`, with line/column) and the last good one keeps running. `shader.reflect {"source"}` checks a source without changing anything, `graph.node_types {"graph"}` returns the built-in descriptors plus the graph's shader descriptors (params from the directives), `shader.enable {"ty"}` re-enables a suspect shader |
 
 **Shader hot reload.** When a shader node names a `file` (relative paths resolve against the
 project directory), the `lux-shader-watch` thread polls it every 250 ms. Each change becomes a
 `set_shader_source` command from the system client: it is recorded in undo history and
-recompiles only that node. A file that does not validate is rejected and the node keeps its
-last good source.
+recompiles only that node. A file is reported when its content changes (not on timestamp
+alone, so a same-size save within one second is still seen). A file that does not validate is
+rejected and the node keeps its last good source; `graph.diagnostics` then reports the
+rejected edit's errors at the node (`E0701` with line/column, message prefixed "shader file
+edit rejected, last good version running") until the file compiles again or is reverted.
+Prepared shader types are cached; the engine keeps at most 64 beyond those the document uses
+(an editor calling `shader.reflect` per keystroke does not grow memory without bound).
 
 Node descriptors for the Studio are generated into `apps/studio/src/gen/nodes.ts` (see §1).
 
@@ -527,18 +573,21 @@ loopback controllers, so §2's notes on `127.0.0.2` and `lux-recv` apply unchang
 | Track 2 `Projector` | **Clip slots**: slot 1 `Projector` (`field.radial` → `fx.gradient_map` → `conv.field_to_tex` 64×32 → `conv.project` with mip filtering → `fx.posterize`, screened with a hue-shifted copy of the texture wired straight into a pixel input, which inserts `field.tex_as_field`); slot 2 `Strobe bars` (`gen.bars` → `fx.strobe` at exactly 4 Hz, no limiter). Screen at 85 %, **scoped** to the `matrix` tag with a 0.25 m feather |
 | Track 3 `Fire` | `gen.fire` (Fire2012 per strand, a CPU node), scoped to the roofline, Add; **post-fader send** (60 %) to the bus |
 | Bus `Glow` | **Insert** `Soft glow` (`fx.blur` → `fx.brightness`), Screen at 50 % into the master |
-| Graph `Shader sketch` | A WGSL pixel shader node hot-reloaded from `shaders/pulse.wgsl`. It is on no track (user WGSL renders black, `W0702`) |
+| Track 4 `Pulse shader` | Graph `Shader sketch`: a WGSL Pixel shader node (`shaders/pulse.wgsl`, a pulse travelling along each strand) hot-reloaded from the file, Add at 60 %. It runs on the GPU; on the CPU backend it is black with `E0501` (and `W0503` for the show), see §13 |
+| Track 5 `Kaleido shader` | Graph `Shader projector`: `field.radial` → `conv.gray` → `fx.gradient_map` → `conv.field_to_tex` 64×32 → a WGSL **Image** shader node (`shaders/kaleido.wgsl`: folds the texture into a turning kaleidoscope with `lux_sample`; `twist = 0` passes it through) → `conv.project` (mip, LOD 0.5). Add at 70 %, scoped to the `matrix` tag. GPU only, like track 4 |
 
 ```sh
-target/release/lux-engine validate --project examples/neon-garden   # 0 errors, 0 warnings
+target/release/lux-engine validate --project examples/neon-garden   # on the CPU: 2 × (E0501 + W0503), the two shader nodes
 target/release/lux-engine render-frames --project examples/neon-garden --frames 80 --play \
     --out /tmp/neon-garden            # add --gpu require for the GPU backend
 target/release/lux-engine run --project examples/neon-garden --port 7700 --arm --play
 ```
 
 `validate` prints `I0802` for `shaders/`: the loader leaves files it does not own untouched.
-On the GPU backend, the plasma and strobe clips and both inserts run as GPU kernels, and the
-projector (Texture) and fire (CPU node) graphs use the reported CPU fallback.
+On the GPU backend every instance runs on the GPU: the plasma and strobe clips, both inserts,
+the projector (texel kernel, mip chain, sampling, blend pass), the fire graph (its `gen.fire`
+node in the CPU partition, reported per node) and both shader tracks. On the CPU backend the
+two shader tracks are black (Add blends: they add nothing).
 
 Things to try against the running engine (ids are `01JNG000000000000000…`; `TR0002` is the
 projector track, `GR0001` the plasma graph):
@@ -549,15 +598,20 @@ lux-engine ctl live.set "{\"path\":\"/tracks/${ID}TR0002/session/slot\",\"value\
 lux-engine ctl cmd.apply "{\"seq\":1,\"commands\":[{\"kind\":\"graph\",\"args\":{\"op\":\"recall_preset\",\"graph\":\"${ID}GR0001\",\"preset\":\"${ID}PS0002\"}}]}"
 lux-engine ctl cmd.apply "{\"seq\":2,\"commands\":[{\"kind\":\"graph\",\"args\":{\"op\":\"set_param\",\"graph\":\"${ID}GR0001\",\"node\":\"${ID}ND0104\",\"param\":\"size\",\"value\":1.0}}]}"
 lux-engine ctl undo
-# edit examples/neon-garden/shaders/pulse.wgsl: the shader node's source follows (doc.get)
+# edit examples/neon-garden/shaders/pulse.wgsl or kaleido.wgsl: the node's source follows (doc.get)
+lux-engine ctl cmd.apply "{\"seq\":3,\"commands\":[{\"kind\":\"graph\",\"args\":{\"op\":\"set_param\",\"graph\":\"${ID}GR0009\",\"node\":\"${ID}ND0905\",\"param\":\"segments\",\"value\":12}}]}"
 ```
 
 `crates/lux-engine/tests/showcase.rs` drives this project over the WebSocket API on the CPU
-and on the GPU backend: backend status, diagnostics of every graph, Texture types, meters of
-every strip and the bus, the pixels stream, `node_tap` thumbnails, a clip-slot launch seen in
-the meters, insert bypass, the exposed param in the compiled show, preset recall and undo in
-the live slot (`values` stream), and shader hot reload. It also checks offline that both
-backends render the project identically, with each instance on the expected backend.
+and on the GPU backend: backend status, diagnostics of every graph (`E0501` for the shader
+graphs on the CPU only), Texture types, meters of every strip and the bus (the shader strips
+lit on the GPU, dark on the CPU), the pixels stream, `node_tap` thumbnails (of both shader
+graphs too on the GPU), a clip-slot launch seen in the meters, insert bypass, the exposed param
+in the compiled show, preset recall and undo in the live slot (`values` stream), and shader hot
+reload. Offline it checks that both backends render the project without the shader tracks
+identically with every instance on the GPU, that the shader tracks are black on the CPU, that
+the pulse matches its Rust twin on the GPU, and that the kaleidoscope with `twist = 0` matches
+the same texture chain without the Image node rendered on the CPU.
 
 ## 12. Stage edits, patching, identify and test patterns (M1e)
 
@@ -625,7 +679,101 @@ E2E coverage:
 * `crates/lux-engine/tests/zero_alloc.rs::serving_engine_stage_edit_storm_is_allocation_free`
   checks that Render and Output stay allocation-free under a stage edit storm.
 
-## 11. The editors in the Studio (M1c part A)
+## 13. Writing a WGSL shader node (M1c-B1)
+
+A shader node is a WGSL file whose `//! lux.*` directives declare its params and inputs (02
+§10.3). Shader nodes run **on the GPU only**: on the CPU backend the node is black with `E0501`
+and the show reports `W0503` per instance.
+
+```wgsl
+//! lux.node name="Chase" loop_limit=4096 loop_budget=1048576
+//! lux.param span : f32 = 0.1 range(0, 1) label("Width")
+//! lux.param mode : enum(forward, backward) = forward
+//! lux.param tint : color = #ff8000
+//! Free text after `//!` is documentation.
+struct Params { span: f32, mode: u32, tint: vec4<f32> }
+@group(0) @binding(0) var<uniform> params: Params;
+fn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {
+    let head = fract(ctx.time * 0.25);
+    let d = abs(ctx.strand_u - head);
+    return params.tint * select(0.0, 1.0 - d / params.span, d < params.span);
+}
+```
+
+* **Flavours** (by entry point): `fn field(ctx: LuxCtx) -> vec4<f32>` (or `-> f32`) — a field
+  evaluated per pixel, fused into the surrounding kernels; `fn pixel(ctx: LuxCtx, i: u32) ->
+  vec4<f32>` — like a field plus `lux_load(INPUT, j)` reads of `//! lux.input NAME : frame`
+  inputs (reading only `lux_load(INPUT, i)` keeps the node fusible; any other index makes it
+  opaque: the input is materialized and out-of-range reads return 0); `fn image(uv: vec2<f32>,
+  px: vec2<f32>) -> vec4<f32>` with `//! lux.output out : texture size(w, h)` — a texture pass
+  (premultiplied RGBA; `width` / `height` params). `@compute` entry points are `E0706`.
+* **Outputs** are RGBW (`vec4`: r, g, b, w; α is 1); a `f32` field is `[v, 0, 0, 0]`.
+* **`LuxCtx`**: `pos`, `pos_norm`, `normal` (zero in M1, `I0705`), `uv`, `strand_u`,
+  `strand_index`, `strand_len`, `grid`, `grid_size`, `prop_index`, `prop_rand`, `pixel_rand`,
+  `time` (s, wraps at 3600), `beat` (wraps at 1024), `dt`. Only the fields a shader reads are
+  computed.
+* **Texture inputs**: `//! lux.input NAME : texture` with a matching
+  `var NAME: texture_2d<f32>;` global (any `@group`/`@binding`: the engine rebinds) takes a texture edge
+  (`conv.field_to_tex`, another Image shader). Field, Pixel and Image shaders can all read
+  texture inputs; mip levels are regenerated on the GPU after every write.
+* **Prelude helpers**: hashing `lux_hash_u32`, `lux_hash11/21/31/33` (integer in),
+  `lux_hashf11/21/31/33` (float in); `lux_noise3`, `lux_fbm3(p, octaves, lacunarity, gain)`,
+  `lux_worley3`; colour `lux_hsv2rgb`, `lux_rgb2hsv`, `lux_lin_to_oklab`, `lux_oklab_to_lin`,
+  `lux_palette`, `lux_palette_cos(t, a, b, c, d)`; `lux_rotate2`; textures `lux_sample(t, uv)`
+  and `lux_sample_level(t, uv, lod)` — bilinear, UV (0, 0) top-left, clamp to edge, the same
+  arithmetic as the CPU texture sampler (`textureSampleLevel` with your own sampler also works,
+  but follows the hardware's filtering precision); `lux_audio_band(i)` (0 in M1). Frame values
+  for helpers and Image shaders: `lux_frame.time`, `.beat`, `.dt`, `.size` (Image output
+  size in texels).
+* **Param types**: `f32` (unbounded unless `range`), `i32`, `u32`, `bool`, `enum(a, b, …)`,
+  `color` (`#rrggbb` sRGB or a linear tuple), `vec2`..`vec4`; attributes `range(a, b)`,
+  `curve(linear|log|exp)`, `label("…")`, `unit(m|s|deg|hz|beats|"%")`, `doc("…")`. Every
+  directive needs a matching member of the params struct and vice versa.
+* **Errors** carry a line and UTF-16 column (`shader.reflect`, `graph.diagnostics`). The old
+  `//! @param` / `@kind` grammar is rejected with `E0701` and a migration hint.
+* **Loops** are guarded in the compiled IR (hang protection, not a content limit): each loop
+  breaks after `loop_limit` passes (default 4096, up to 65536) and all loops of one invocation
+  share `loop_budget` passes (default 2^20, up to 2^24). The shader continues with what it
+  computed.
+
+Adding one: `cmd.apply` with `{"kind":"graph","args":{"op":"add_shader_node","graph":G,
+"file":"shaders/chase.wgsl","pos":[0,0]}}` (or `"source": "…"`); the engine reads the file
+(project-relative only) and computes the type `user.shader:<sha256>`. `shader.reflect
+{"source": …}` checks a source without changing anything; `graph.node_types {"graph": G}`
+returns the descriptors including the graph's shaders.
+
+**Hot reload**: edit the file while the engine runs; the node's source follows within ~250 ms
+(an undoable `set_shader_source`). Params are reconciled: same-named params keep valid values,
+removed ones are pruned, new ones read their defaults. An edit that does not compile is
+rejected with its diagnostics (also listed by `graph.diagnostics` for that graph while the
+bad file stays on disk) and the last good source keeps rendering. Changing only `//!`
+lines (labels, ranges, defaults) reuses the compiled GPU pipeline.
+
+**On the GPU** (02 §10.4, "the previous pipeline stays live until the new one validates"): a
+source can pass naga and still be rejected when the GPU pipeline is built, for example an Image
+output larger than the adapter's `max_texture_dimension_2d` (`E0707`; other rejections are
+`E0701`). The engine then keeps running the node's last good version in that instance and
+reports the rejection at the node ("GPU pipeline rejected shader: …; the last good version
+keeps running until the new one builds", also in `graph.diagnostics`). The document holds the
+new source: undo returns to the running version (the error clears), redo rejects again, and
+the next edit that builds replaces the program. The same applies to a param edit that changes
+the build (an Image `width` / `height` too large). The last good version lives in memory per
+engine process and is recorded only for versions that built on the GPU. When a project is
+opened with a source the GPU rejects (or after a restart), there is no last good version: the
+node is black with the error at the node ("… the node renders black until the source is
+fixed") and the rest of its graph falls back to the CPU. `node_tap` previews of shader nodes
+work on the GPU (one frame behind), also in graphs no track plays.
+
+**Suspect shaders**: if the GPU device is lost while a newly introduced shader is running (or
+the engine dies with it), the shader is marked suspect in `<data_dir>/state/shader_guard.json`
+and later builds leave it out (black, `W0704`), including the build for the device re-created
+after the loss (§9). After fixing it, re-enable it with
+`lux-engine ctl shader.enable '{"ty":"user.shader:<sha256>"}'`. A shader is "newly introduced"
+until it has run 2 s on a live GPU epoch; the first epoch after a device re-creation arms the
+shaders that were not yet proven (the boot epoch itself is not armed), so a second loss within
+2 s of a re-creation makes them suspect.
+
+## 14. The editors in the Studio (M1c part A)
 
 `pnpm app` (or `lux-engine studio`) serves the Studio with the M1c editors. The mode tabs are
 Stage (Ctrl+1), Content, Perform (Ctrl+3), Arrange, Output (Ctrl+5) and Show (Ctrl+6); the Graph

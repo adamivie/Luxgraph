@@ -15,6 +15,7 @@ use smol_str::SmolStr;
 
 use super::fail;
 use super::set::same_value;
+use super::subgraph::type_mismatch;
 use super::util::{
     CLAMPED, check_strings, coalesce_key, ensure_new, id_occurrences, idx, object, out_of_range,
     take_id, uidx,
@@ -725,6 +726,58 @@ fn apply_graph(
         | GraphCommand::ApplyNodePreset { .. }
         | GraphCommand::SetShaderSource { .. } => {
             return super::subgraph::apply(doc, cmd, cx);
+        }
+        GraphCommand::AddShaderNode {
+            graph: g,
+            id,
+            source,
+            file,
+            pos,
+            params,
+            label,
+            index,
+        } => {
+            let base = graph_path(*g).key("nodes");
+            let source = source.as_deref().ok_or_else(|| {
+                type_mismatch(
+                    base.clone(),
+                    "add_shader_node needs `source` (a `file` is read into it by the engine)",
+                )
+            })?;
+            // The engine computes the type from the source (clients never send it).
+            let ty = cx
+                .catalog
+                .prepare_shader(source)
+                .map_err(|m| type_mismatch(base.clone(), m))?;
+            let mut p = params.clone().unwrap_or_default();
+            p.insert(
+                lux_model::doc::graph::SHADER_SOURCE_PARAM.to_owned(),
+                Value::from(source),
+            );
+            if let Some(f) = file {
+                p.insert("file".to_owned(), Value::from(f.as_str()));
+            }
+            let mut node = serde_json::json!({ "ty": ty, "pos": pos, "params": p });
+            if let Some(id) = id {
+                node["id"] = Value::from(id.to_string());
+            }
+            if let Some(l) = label {
+                node["label"] = Value::from(l.as_str());
+            }
+            // An ordinary AddNode from here on (validation of every param through the catalog,
+            // the shader source check, limits); its inverse is RemoveNode.
+            // With a generated id the journal records the resolved AddNode (explicit id and
+            // type); with a given id it records this command, whose replay recomputes the same
+            // type from the same source.
+            return apply_graph(
+                doc,
+                &GraphCommand::AddNode {
+                    graph: *g,
+                    node,
+                    index: *index,
+                },
+                cx,
+            );
         }
         GraphCommand::SetBypass {
             graph: g,
