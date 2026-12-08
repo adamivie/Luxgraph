@@ -127,6 +127,14 @@ fn steady_state_on(
     assert!(pkg.diagnostics().is_empty(), "{:?}", pkg.diagnostics());
     sched.install(Box::new(pkg));
 
+    // Per-node timing on (M1c-C1 X5: what a `telemetry_frames` subscriber turns on): graph
+    // steps are timed on the CPU and, with timestamp queries, kernels on the GPU.
+    off.set_node_timing(true);
+    let gpu_timed = gpu.is_some_and(|c| {
+        c.timestamps() == lux_render::gpu::GpuTimestamps::Measured
+    });
+    let mut node_frames = 0u32;
+    let mut gpu_frames = 0u32;
     let mut violations = 0u64;
     for i in 0..WARMUP + FRAMES {
         let measured = i >= WARMUP;
@@ -164,6 +172,18 @@ fn steady_state_on(
         }
         // Control-side housekeeping (drops retired parts) stays outside the RT section.
         off.housekeeping();
+        if let Some(st) = off.last_stats() {
+            node_frames += u32::from(st.node_count > 0);
+            gpu_frames += u32::from(
+                st.nodes()
+                    .iter()
+                    .any(|n| n.gpu_ns != lux_core::rt::GPU_NONE),
+            );
+        }
+    }
+    assert!(node_frames > 0, "per-node timings were recorded");
+    if gpu_timed {
+        assert!(gpu_frames > 0, "GPU kernel timings came back");
     }
     let snap = counters.snapshot_full();
     assert!(
@@ -429,6 +449,64 @@ fn serving_engine_with_api_client_and_pixels_stream_is_allocation_free() {
     drop(cap);
     assert!(report.totals.frames > 20, "{report:?}");
     assert!(report.output.packets > 0, "{report:?}");
+    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
+    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+}
+
+/// M1c-C1 X5: a `telemetry_frames` subscriber turns per-node timing on (graph steps on the
+/// CPU, kernels with timestamp queries on the GPU) and Control streams the frame stats; Render
+/// and Output still do not allocate, and the records carry node timings.
+#[test]
+fn serving_engine_with_telemetry_frames_is_allocation_free() {
+    use common::ws::{Client, Served, backend_options};
+    use lux_api::stream::telemetry::decode;
+    let cap = Capture::start();
+    let home = TempDir::new("za-tele");
+    let project = golden_project(home.path(), cap.ports, true);
+    let mut opts = backend_options(&project, home.path());
+    opts.engine.arm = true;
+    opts.engine.play = true;
+    opts.engine.threads = 2;
+    let served = Served::start(opts);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut c = Client::connect(served.addr, &served.token).await;
+        let r = c
+            .ok(
+                "stream.open",
+                serde_json::json!({"kind": "telemetry_frames", "rate_hz": 20, "params": {"max_nodes": 16}}),
+            )
+            .await;
+        let id = u16::try_from(r["stream_id"].as_u64().unwrap()).unwrap();
+        let mut records = 0usize;
+        let mut with_nodes = 0usize;
+        for i in 0..40 {
+            let v = f64::from(i % 10) / 10.0;
+            c.ok(
+                "live.set",
+                serde_json::json!({"path": "/master/intensity", "value": v}),
+            )
+            .await;
+            if let Some((sid, payload)) = c.telemetry_within(Duration::from_millis(200)).await {
+                assert_eq!(sid, id);
+                let (_, recs) = decode(&payload).unwrap();
+                records += recs.len();
+                with_nodes += recs.iter().filter(|r| !r.nodes.is_empty()).count();
+                assert!(recs.iter().all(|r| r.nodes.len() <= 16));
+            }
+        }
+        assert!(records > 20, "telemetry records keep flowing ({records})");
+        assert!(with_nodes > 10, "records carry node timings ({with_nodes})");
+        c.ok("stream.close", serde_json::json!({"stream_id": id}))
+            .await;
+    });
+    let report = served.stop();
+    drop(cap);
+    assert!(report.totals.frames > 20, "{report:?}");
     assert_eq!(report.render_rt_violations, 0, "render thread allocated");
     assert_eq!(report.output_rt_violations, 0, "output thread allocated");
 }

@@ -43,6 +43,19 @@ pub const GPU_ENV: &str = "LUX_GPU";
 pub const GPU_BACKENDS_ENV: &str = "LUX_GPU_BACKENDS";
 /// Environment variable forcing the texel-buffer fallback ([`GpuOptions::no_storage_textures`]).
 pub const NO_STORAGE_TEXTURES_ENV: &str = "LUX_GPU_NO_STORAGE_TEXTURES";
+/// Whether a device times GPU work with timestamp queries (M1c-C1 X5).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GpuTimestamps {
+    /// The device has `TIMESTAMP_QUERY`: kernel dispatches are timed.
+    Measured,
+    /// The adapter has no timestamp queries (some GL / WebGPU backends, old drivers).
+    Unsupported,
+    /// Supported but switched off ([`GpuOptions::no_timestamps`]).
+    Disabled,
+}
+
+/// Environment switch: `0` turns GPU timestamp queries off ([`GpuOptions::no_timestamps`]).
+pub const TIMESTAMPS_ENV: &str = "LUX_GPU_TIMESTAMPS";
 
 /// How to pick an adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +69,9 @@ pub struct GpuOptions {
     /// Treat the adapter as lacking `rgba16float` storage textures, so texel kernels use the
     /// packed-buffer + copy fallback (M1c-B1 §4.1; tests, `LUX_GPU_NO_STORAGE_TEXTURES=1`).
     pub no_storage_textures: bool,
+    /// Do not time GPU work with timestamp queries even where the adapter supports them
+    /// (`LUX_GPU_TIMESTAMPS=0`; `telemetry_frames` then reports GPU timing as disabled).
+    pub no_timestamps: bool,
 }
 
 impl Default for GpuOptions {
@@ -65,6 +81,7 @@ impl Default for GpuOptions {
             allow_software: true,
             disabled: false,
             no_storage_textures: false,
+            no_timestamps: false,
         }
     }
 }
@@ -83,6 +100,12 @@ impl GpuOptions {
             let v = v.to_string_lossy().trim().to_ascii_lowercase();
             if matches!(v.as_str(), "1" | "on" | "true" | "yes") {
                 self.no_storage_textures = true;
+            }
+        }
+        if let Some(v) = std::env::var_os(TIMESTAMPS_ENV) {
+            let v = v.to_string_lossy().trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "0" | "off" | "false" | "no") {
+                self.no_timestamps = true;
             }
         }
         if let Some(v) = std::env::var_os(GPU_BACKENDS_ENV) {
@@ -144,6 +167,7 @@ pub struct GpuContext {
     pub info: wgpu::AdapterInfo,
     /// Capabilities as the compiler sees them.
     pub caps: GpuCaps,
+    timestamps: GpuTimestamps,
     shared: Arc<Shared>,
     system: OnceLock<Result<Arc<SystemKernels>, GpuValidationError>>,
 }
@@ -317,7 +341,14 @@ impl GpuContext {
 
         let info = adapter.get_info();
         let limits = adapter.limits();
-        let features = adapter.features() & wgpu::Features::SHADER_F16;
+        // Timestamp queries time each kernel dispatch for `telemetry_frames` (01 §17.1,
+        // M1c-C1 X5) where the adapter has them, unless switched off.
+        let wanted = if opts.no_timestamps {
+            wgpu::Features::SHADER_F16
+        } else {
+            wgpu::Features::SHADER_F16 | wgpu::Features::TIMESTAMP_QUERY
+        };
+        let features = adapter.features() & wanted;
         let device_desc = wgpu::DeviceDescriptor {
             label: Some("lux"),
             required_features: features,
@@ -356,15 +387,30 @@ impl GpuContext {
             }));
         }
 
+        let timestamps = if device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            GpuTimestamps::Measured
+        } else if opts.no_timestamps && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            GpuTimestamps::Disabled
+        } else {
+            GpuTimestamps::Unsupported
+        };
         Ok(Arc::new(Self {
             adapter,
             device,
             queue,
             info,
             caps,
+            timestamps,
             shared,
             system: OnceLock::new(),
         }))
+    }
+
+    /// Whether GPU work is timed with timestamp queries (`telemetry_frames`, 01 §17.1).
+    #[must_use]
+    pub fn timestamps(&self) -> GpuTimestamps {
+        self.timestamps
     }
 
     /// Drops `value` — GPU resources the Render thread has retired (a replaced program, the

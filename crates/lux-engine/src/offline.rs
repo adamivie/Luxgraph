@@ -42,6 +42,10 @@ pub struct Offline {
     violations: Arc<AtomicU64>,
     epoch_ack: Arc<AtomicU64>,
     node_faults: u64,
+    /// Per-node timing on Render (`telemetry_frames`, M1c-C1 X5).
+    node_timing: Arc<std::sync::atomic::AtomicBool>,
+    /// The newest frame stats seen by [`Offline::housekeeping`].
+    last_stats: Option<FrameStats>,
 }
 
 impl Offline {
@@ -96,6 +100,7 @@ impl Offline {
                 .map_err(|_| EngineError::RingFull("control event"))?;
         }
         let violations = Arc::new(AtomicU64::new(0));
+        let node_timing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let epoch_ack = Arc::new(AtomicU64::new(Epoch::BOOT.0));
         let io = RenderIo {
             swaps: swap_rx,
@@ -111,6 +116,7 @@ impl Offline {
             readback: None,
             overlays: None,
             overrides: None,
+            node_timing: Arc::clone(&node_timing),
         };
         let dyn_clock: Arc<dyn Clock> = clock.clone();
         let renderer = Renderer::new(RtState::new(bpm), io, dyn_clock, render_hz);
@@ -131,9 +137,24 @@ impl Offline {
                 violations,
                 epoch_ack,
                 node_faults: 0,
+                node_timing,
+                last_stats: None,
             },
             bus_r,
         ))
+    }
+
+    /// Turns per-node timing on Render on or off (what a `telemetry_frames` subscriber does
+    /// on the serving engine; M1c-C1 X5).
+    pub fn set_node_timing(&self, on: bool) {
+        self.node_timing
+            .store(on, Ordering::Relaxed);
+    }
+
+    /// The newest frame stats [`Offline::housekeeping`] drained.
+    #[must_use]
+    pub fn last_stats(&self) -> Option<&FrameStats> {
+        self.last_stats.as_ref()
     }
 
     /// The show of the first epoch.
@@ -231,7 +252,9 @@ impl Offline {
         while let Ok(item) = self.retired.pop() {
             drop(item);
         }
-        while self.stats.pop().is_ok() {}
+        while let Ok(s) = self.stats.pop() {
+            self.last_stats = Some(s);
+        }
         while let Ok(ev) = self.rt_events.pop() {
             if let RtEvent::NodeFault { .. } = ev {
                 self.node_faults += 1;

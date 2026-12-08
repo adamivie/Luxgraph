@@ -89,9 +89,10 @@ use lux_render::gpu::readback::READBACK_DEPTH;
 use lux_render::gpu::remap::{StateGather, upload_remap_table};
 use lux_render::gpu::rt::driver;
 use lux_render::gpu::texture::TexelSet;
+use lux_render::gpu::timer::UNTRACKED;
 use lux_render::gpu::{
-    FrameEncoder, GpuContext, GpuPassBuilder, GpuRecorder, GpuResource, PipelineCache,
-    ReadbackRing, TransientArena,
+    FrameEncoder, GpuContext, GpuPassBuilder, GpuPassTime, GpuRecorder, GpuResource, GpuTimer,
+    GpuTimestamps, PipelineCache, ReadbackRing, TransientArena,
 };
 use lux_render::{GraphRuntime, StateStore};
 use lux_stage::PixelRemap;
@@ -479,6 +480,8 @@ pub struct GpuShow {
     /// first tick (see the module docs).
     gathers: Box<[StateGather]>,
     gathers_pending: bool,
+    /// Timestamp queries of this epoch (`None` without `TIMESTAMP_QUERY`; M1c-C1 X5).
+    timer: Option<GpuTimer>,
     /// Kept alive with the bind groups that reference them.
     _columns: PixelColumns,
     _masks: Box<[wgpu::Buffer]>,
@@ -507,6 +510,9 @@ pub struct GpuTick<'a, 'f> {
     /// Bits ([`crate::node_tap::binding_bit`]) of the bindings with subscribers: a binding
     /// whose primary instance does not play this tick runs its preview instance instead.
     pub taps_wanted: u32,
+    /// Time this tick's kernels with timestamp queries (a `telemetry_frames` subscriber wants
+    /// node timings; M1c-C1 X5): the frame index to tag the timing with.
+    pub timed: Option<u64>,
 }
 
 impl std::fmt::Debug for GpuTick<'_, '_> {
@@ -645,6 +651,7 @@ impl GpuShow {
             track_taps,
             taps,
             taps_wanted,
+            timed,
         } = t;
 
         // Mixer control step: which instances play this tick, and the mixer uniforms.
@@ -733,7 +740,15 @@ impl GpuShow {
 
         // One encoder: state gathers (first tick only), graphs, mixer (with its inserts) +
         // epilogue, downloads (D7).
-        let mut enc = FrameEncoder::new(&self.ctx.device);
+        let timer = match (timed, self.timer.as_mut()) {
+            (Some(frame), Some(t)) => {
+                t.poll();
+                t.begin(frame);
+                Some(t)
+            }
+            _ => None,
+        };
+        let mut enc = FrameEncoder::timed(&self.ctx.device, timer);
         if self.gathers_pending {
             for g in &self.gathers {
                 g.record(&mut enc);
@@ -745,6 +760,7 @@ impl GpuShow {
                 continue;
             }
             let needed = self.needed.get(i).copied().unwrap_or(false);
+            enc.instance = u32::try_from(i).unwrap_or(UNTRACKED);
             match inst {
                 GpuInstance::Kernels(g) if needed => g.record(&mut enc),
                 GpuInstance::Upload if needed => {}
@@ -756,6 +772,7 @@ impl GpuShow {
                 }
             }
         }
+        enc.instance = UNTRACKED;
         if let Some(w) = track_taps.as_deref() {
             self.taps.assign(w, fx.time.dt);
         }
@@ -821,6 +838,25 @@ impl GpuShow {
             self.taps.publish(w, mixer);
         }
         self.master.view()
+    }
+
+    /// The GPU times of the newest completed timed frame (once per completed frame): each
+    /// timed pass `(instance, owner, ns)` and the frame's span (M1c-C1 X5). RT-safe.
+    pub fn take_gpu_times(&mut self) -> Option<(&[GpuPassTime], u32)> {
+        self.timer.as_mut()?.take()
+    }
+
+    /// Whether this epoch's kernels can be timed (the device has timestamp queries).
+    #[must_use]
+    pub fn timestamps(&self) -> GpuTimestamps {
+        if self.timer.is_some() {
+            GpuTimestamps::Measured
+        } else {
+            match self.ctx.timestamps() {
+                GpuTimestamps::Measured => GpuTimestamps::Unsupported,
+                other => other,
+            }
+        }
     }
 
     /// Number of track tap readback lanes of this epoch (diagnostics and tests).
@@ -1172,7 +1208,10 @@ impl InsertRecorder for InsertKernels<'_> {
         }
         match self.instances.get_mut(i) {
             Some(GpuInstance::Kernels(g)) => {
+                let outer = enc.instance;
+                enc.instance = instance;
                 g.record(enc);
+                enc.instance = outer;
                 true
             }
             _ => false,
@@ -1853,6 +1892,7 @@ pub fn build(
             stats: GpuTickStats::default(),
             gathers_pending: !gathers.is_empty(),
             gathers: gathers.into_boxed_slice(),
+            timer: GpuTimer::new(&cx.ctx.device, &cx.ctx.queue, show.epoch),
             _columns: columns,
             _masks: masks.into_boxed_slice(),
         },

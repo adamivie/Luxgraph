@@ -22,6 +22,7 @@ use lux_model::doc::graph::NodeTypeRef;
 use serde_json::Value;
 
 mod control;
+pub mod telemetry_frames;
 
 pub use control::{ControlHost, ControlService, NullHost, ProjectDone, ProjectStart};
 

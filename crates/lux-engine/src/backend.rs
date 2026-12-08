@@ -1037,14 +1037,7 @@ pub fn show_info_for(show: &CompiledShow, rev: DocRev, doc: Option<&Document>) -
                     owner: serde_json::to_value(inst.owner).unwrap_or(Value::Null),
                     graph: program.graph.to_string(),
                     nodes: program.nodes.iter().map(|n| n.id.to_string()).collect(),
-                    kernels: (0..program.kernels.len())
-                        .filter_map(|k| {
-                            Some(KernelInfo {
-                                id: u32::try_from(k).ok()?,
-                                nodes: Vec::new(),
-                            })
-                        })
-                        .collect(),
+                    kernels: kernel_infos(program),
                     origins: doc
                         .and_then(|d| {
                             let graph = d.graphs.get(&program.graph)?;
@@ -1083,6 +1076,41 @@ pub fn show_info_for(show: &CompiledShow, rev: DocRev, doc: Option<&Document>) -
             instances,
         },
     }
+}
+
+/// The `telemetry.layout` kernels of `program` with the node indices each runs (M1c-C1 X5):
+/// the members of a fused or texel kernel, the node of a one-node kernel.
+fn kernel_infos(program: &lux_graph::GraphProgram) -> Vec<KernelInfo> {
+    use lux_graph::program::Step;
+    let mut out: Vec<KernelInfo> = (0..program.kernels.len())
+        .filter_map(|k| {
+            Some(KernelInfo {
+                id: u32::try_from(k).ok()?,
+                nodes: Vec::new(),
+            })
+        })
+        .collect();
+    for step in &program.steps {
+        let (kernel, nodes): (u16, &[u16]) = match step {
+            Step::Kernel { node, kernel, .. } => (*kernel, std::slice::from_ref(node)),
+            Step::FusedKernel {
+                kernel, members, ..
+            }
+            | Step::TexelKernel {
+                kernel, members, ..
+            } => (*kernel, members.as_slice()),
+            _ => continue,
+        };
+        if let Some(k) = out.get_mut(usize::from(kernel)) {
+            for n in nodes {
+                let n = u32::from(*n);
+                if !k.nodes.contains(&n) {
+                    k.nodes.push(n);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The `origins` of a program's nodes (`None` when every node is a node of `graph` itself).
@@ -1470,6 +1498,19 @@ impl ControlHost for EngineHost {
 
     fn tick(&mut self, now: Instant) {
         self.core().tick(now);
+    }
+
+    fn set_frame_telemetry(&mut self, on: bool) -> Result<(), LuxError> {
+        self.core().engine.set_frame_telemetry(on);
+        Ok(())
+    }
+
+    fn drain_frame_stats(&mut self, out: &mut Vec<lux_core::rt::FrameStats>) {
+        self.core().engine.drain_frame_stats(out);
+    }
+
+    fn frame_telemetry_info(&self) -> (lux_api::stream::telemetry::GpuTiming, u32) {
+        self.core().engine.frame_telemetry_info()
     }
 
     fn shutdown(&mut self) {

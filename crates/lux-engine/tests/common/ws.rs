@@ -111,6 +111,7 @@ pub(crate) struct Client {
     dec: PixelDecoder,
     node_re: Reassembler,
     values_re: Reassembler,
+    tele_re: Reassembler,
 }
 
 /// One decoded `node_tap` frame (LXB1 kind 3).
@@ -149,6 +150,7 @@ impl Client {
             dec: PixelDecoder::new(),
             node_re: Reassembler::new(),
             values_re: Reassembler::new(),
+            tele_re: Reassembler::new(),
         };
         let h = c.call("session.hello", params).await;
         (c, h)
@@ -305,6 +307,36 @@ impl Client {
             epoch: header.epoch_lo,
             rgb: d.data.as_chunks::<3>().0.to_vec(),
         })
+    }
+
+    /// Next complete `telemetry_frames` message (LXB1 kind 7) within `timeout`: its stream id
+    /// and payload (`None` if none arrives). Other binary kinds feed the pixels decoder.
+    pub(crate) async fn telemetry_within(&mut self, timeout: Duration) -> Option<(u16, Vec<u8>)> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match self.next(left).await {
+                Some(Message::Binary(b)) => {
+                    let h = Lxb1Header::decode(&b).unwrap();
+                    if h.kind != StreamKind::Telemetry {
+                        let _ = self.feed_pixels(&b);
+                        continue;
+                    }
+                    if let Some(f) = self.tele_re.push(&b).unwrap() {
+                        return Some((f.header.stream_id, f.payload.to_vec()));
+                    }
+                }
+                Some(Message::Text(t)) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    self.notes.push(v);
+                }
+                Some(_) => {}
+                None => return None,
+            }
+        }
     }
 
     /// Next complete `node_tap` frame within `timeout` (`None` if none arrives).

@@ -9,6 +9,7 @@
 
 use super::pipeline::CompiledKernel;
 use super::rt::driver;
+use super::timer::{GpuTimer, UNTRACKED};
 
 /// Something that records compute work for a tick (graph executor, mixer, master epilogue).
 pub trait GpuRecorder {
@@ -25,6 +26,22 @@ pub struct FrameEncoder<'a> {
     pub encoder: wgpu::CommandEncoder,
     /// Dispatches recorded so far this tick.
     pub dispatches: u32,
+    /// Timestamp queries of this tick, when armed (M1c-C1 X5): every compute pass gets a
+    /// timed pair tagged `(instance, owner)`.
+    pub timer: Option<&'a mut GpuTimer>,
+    /// Graph instance of the passes recorded next (`UNTRACKED` outside instances).
+    pub instance: u32,
+    /// Owner (node slot or `KERNEL_BIT | kernel`) of the next kernel dispatch.
+    pub owner: u32,
+}
+
+/// The timestamp writes of the next pass (none when the tick is not timed).
+fn timed<'t>(
+    timer: &'t mut Option<&mut GpuTimer>,
+    instance: u32,
+    owner: u32,
+) -> Option<wgpu::ComputePassTimestampWrites<'t>> {
+    timer.as_deref_mut()?.next_pass(instance, owner)
 }
 
 /// Workgroups needed for `invocations` threads with groups of `size`.
@@ -38,6 +55,13 @@ impl<'a> FrameEncoder<'a> {
     /// Starts the tick's encoder.
     #[must_use]
     pub fn new(device: &'a wgpu::Device) -> Self {
+        Self::timed(device, None)
+    }
+
+    /// Starts the tick's encoder with timestamp queries armed by `timer` (see
+    /// [`GpuTimer::begin`]); `None` records untimed passes like [`new`](Self::new).
+    #[must_use]
+    pub fn timed(device: &'a wgpu::Device, timer: Option<&'a mut GpuTimer>) -> Self {
         let encoder = driver(|| {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("lux.frame"),
@@ -47,7 +71,16 @@ impl<'a> FrameEncoder<'a> {
             device,
             encoder,
             dispatches: 0,
+            timer,
+            instance: UNTRACKED,
+            owner: UNTRACKED,
         }
+    }
+
+    /// The timestamp writes for a pass of `owner` in the current instance (`None` when the
+    /// tick is not timed). For passes recorded outside [`dispatch`](Self::dispatch).
+    pub fn timestamp_writes(&mut self, owner: u32) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        timed(&mut self.timer, self.instance, owner)
     }
 
     /// Dispatch `kernel` with groups `[uniforms, pixels, io]` over `invocations` (1-D) or
@@ -64,13 +97,13 @@ impl<'a> FrameEncoder<'a> {
         if x == 0 || y == 0 {
             return;
         }
+        let timestamp_writes = timed(&mut self.timer, self.instance, self.owner);
+        let encoder = &mut self.encoder;
         driver(|| {
-            let mut pass = self
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: None,
-                    timestamp_writes: None,
-                });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes,
+            });
             pass.set_pipeline(&kernel.pipeline);
             for (i, g) in groups.into_iter().enumerate() {
                 pass.set_bind_group(i as u32, g, &[]);
@@ -91,13 +124,13 @@ impl<'a> FrameEncoder<'a> {
         if groups[0] == 0 || groups[1] == 0 {
             return;
         }
+        let timestamp_writes = timed(&mut self.timer, self.instance, UNTRACKED);
+        let encoder = &mut self.encoder;
         driver(|| {
-            let mut pass = self
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: None,
-                    timestamp_writes: None,
-                });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes,
+            });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(groups[0], groups[1], 1);
@@ -123,7 +156,10 @@ impl<'a> FrameEncoder<'a> {
     /// `poll` drives callbacks of earlier ticks. Never waits.
     pub fn submit(self, queue: &wgpu::Queue) {
         let device = self.device;
-        let encoder = self.encoder;
+        let mut encoder = self.encoder;
+        if let Some(t) = self.timer {
+            t.finish(queue, &mut encoder);
+        }
         driver(|| {
             queue.submit(Some(encoder.finish()));
             // Errors here mean the device is lost; the lost callback reports that.

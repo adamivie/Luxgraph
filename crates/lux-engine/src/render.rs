@@ -28,7 +28,8 @@ use lux_core::clock::{FrameGrid, GridPacer};
 use lux_core::rt::OutputOverrides;
 use lux_core::rt::stats::Phase;
 use lux_core::rt::{
-    ControlEvent, FixedRing, FrameFlags, FrameStats, Heartbeat, RtEvent, RtSection, SlotState,
+    ControlEvent, FixedRing, FrameFlags, FrameStats, GPU_NONE, Heartbeat, RtEvent,
+    RtSection, SlotState,
     SlotTable, ThreadClass, promote_current_thread,
 };
 use lux_core::time::{DeltaNs, Epoch, FrameIndex, MonoNs};
@@ -37,6 +38,7 @@ use lux_graph::{FrameCtx, FrameMut, FrameRef};
 use lux_mixer::{MixCx, MixerRt, TrackSource, TransportCx};
 use lux_output::render_overlay::{OverlayInstall, RenderOverlayCmd, RenderOverlayState};
 use lux_output::{EncodedBuffers, FrameBusWriter, install_black, run_color_pass};
+use lux_render::gpu::timer::UNTRACKED;
 use lux_render::{GraphRuntime, StateStore};
 use lux_show::TransportState;
 
@@ -142,6 +144,10 @@ pub struct RenderIo {
     pub overlays: Option<rtrb::Consumer<RenderOverlayCmd>>,
     /// Output overrides, read for blackout: an active blackout clears the overlay.
     pub overrides: Option<Arc<OutputOverrides>>,
+    /// Per-node timing wanted (Control sets it while a `telemetry_frames` subscriber wants
+    /// node timings; M1c-C1 X5): graph steps are timed on the CPU, kernels with timestamp
+    /// queries on the GPU, and `FrameStats.nodes` is filled.
+    pub node_timing: Arc<AtomicBool>,
 }
 
 /// Counters a [`Renderer`] keeps across ticks (diagnostics; not shared).
@@ -159,6 +165,30 @@ pub struct RenderCounters {
     pub stats_dropped: u64,
     /// Retirements leaked because both the retired ring and the overflow were full.
     pub leaked_retirements: u64,
+}
+
+/// Fills `stats.nodes` from the instances' step timings of this tick (01 §17.1; M1c-C1 X5).
+/// RT-safe: O(steps × 64).
+fn record_node_timings(stats: &mut FrameStats, runtimes: &mut [GraphRuntime]) {
+    for (i, rt) in runtimes.iter_mut().enumerate() {
+        let instance = u32::try_from(i).unwrap_or(u32::MAX);
+        rt.drain_step_timings(|node, cpu_ns| stats.add_cpu(instance, node, cpu_ns));
+    }
+}
+
+/// Adds the GPU kernel times of the newest completed timestamp readback to `stats` (they
+/// belong to a frame a few ticks back: the stream's `gpu_lag`). RT-safe.
+fn record_gpu_timings(stats: &mut FrameStats, gpu: &mut GpuShow) {
+    // Not measured until a timed frame completes (or ever, without timestamp queries).
+    stats.gpu_frame_ns = GPU_NONE;
+    if let Some((passes, span)) = gpu.take_gpu_times() {
+        stats.gpu_frame_ns = span;
+        for p in passes {
+            if p.owner != UNTRACKED && p.instance != UNTRACKED {
+                stats.add_gpu(p.instance, p.owner, p.ns);
+            }
+        }
+    }
 }
 
 /// Graph instances seen by the mixer as track sources (05 §4.4: frames are borrowed, not
@@ -406,6 +436,11 @@ impl Renderer {
             stage: &show.stage.rt,
             slots: slots.as_slice(),
         };
+        // Per-node timing (M1c-C1 X5): a relaxed load and a flag per instance.
+        let timing = self.io.node_timing.load(Ordering::Relaxed);
+        for rt in runtimes.iter_mut() {
+            rt.set_step_timing(timing);
+        }
         // Mixer frame context: quantized launches follow the transport grid, ramps the frame
         // time (05 §11, §16.3).
         let mix = MixCx {
@@ -435,6 +470,9 @@ impl Renderer {
             // GPU backend (D7): one encoder, one submit; the master comes back through the
             // readback ring (held while none is ready or the device is lost).
             Some(g) => {
+                if timing {
+                    record_gpu_timings(&mut stats, g);
+                }
                 // Track preview taps (E7): the GPU half downloads the wanted strips.
                 let mut writer = self.io.preview.as_mut().and_then(|p| {
                     TrackTapWriter::new(p, mixer.program(), (show.epoch, frame, frame_time))
@@ -450,6 +488,7 @@ impl Renderer {
                     track_taps: writer.as_mut(),
                     taps: &show.node_taps,
                     taps_wanted,
+                    timed: timing.then_some(frame.0),
                 })
             }
             None => {
@@ -483,6 +522,9 @@ impl Renderer {
         }
         let t_mix = self.clock.now();
         stats.add_phase(Phase::Graphs, ns_between(t_mod, t_mix));
+        if timing {
+            record_node_timings(&mut stats, runtimes);
+        }
 
         // Faults → RtEvent::NodeFault (once each).
         let mut degraded = false;

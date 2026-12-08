@@ -178,6 +178,8 @@ export const CLIENT_FEATURES: readonly string[] = [
   'graph.materialize.v1',
   'node_presets.v1',
   'telemetry.frames.v1',
+  // M1c-C1 (A2 deviation 12): the engine ends a stream whose target went away with `stream.closed`.
+  'stream.closed.v1',
 ];
 
 /** Every `ClientKind` serde name (`lux-api::wire::ClientKind`). */

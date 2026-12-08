@@ -31,6 +31,7 @@
 //!     └──── epoch_ack, heartbeats, OutputCounters (atomics) ◀────────────┘
 //! ```
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -776,7 +777,15 @@ pub struct Engine {
     /// Node states to rebuild fresh after a panic (02 §8.6), for the owner of the compiler
     /// ([`Engine::take_fresh_requests`]).
     fresh_requests: Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>,
+    /// Per-node timing wanted on Render (shared with [`RenderIo::node_timing`]; M1c-C1 X5).
+    node_timing: Arc<AtomicBool>,
+    /// Frame stats kept for `telemetry_frames` streams while any is open (bounded to
+    /// [`FRAME_LOG`]; the oldest are dropped first).
+    frame_log: Option<VecDeque<FrameStats>>,
 }
+
+/// Frame stats [`Engine::drain_frame_stats`] keeps between drains (≈ 2 s at 120 Hz).
+pub const FRAME_LOG: usize = 256;
 
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -788,6 +797,52 @@ impl std::fmt::Debug for Engine {
 }
 
 impl Engine {
+    /// Turns per-frame telemetry for `telemetry_frames` streams on or off (01 §17.1; M1c-C1
+    /// X5): Render times every graph step (and GPU kernels with timestamp queries) and Control
+    /// keeps the frame stats until [`drain_frame_stats`](Self::drain_frame_stats).
+    pub fn set_frame_telemetry(&mut self, on: bool) {
+        self.node_timing.store(on, Ordering::Relaxed);
+        match (on, self.frame_log.is_some()) {
+            (true, false) => self.frame_log = Some(VecDeque::with_capacity(FRAME_LOG)),
+            (false, true) => self.frame_log = None,
+            _ => {}
+        }
+    }
+
+    /// Moves the frame stats kept since the last call into `out` (oldest first). Nothing
+    /// while frame telemetry is off.
+    pub fn drain_frame_stats(&mut self, out: &mut Vec<FrameStats>) {
+        if let Some(log) = self.frame_log.as_mut() {
+            out.extend(log.drain(..));
+        }
+    }
+
+    /// How GPU times of the running show are measured, and the frame budget (ns), for the
+    /// `telemetry_frames` header.
+    #[must_use]
+    pub fn frame_telemetry_info(&self) -> (lux_api::stream::telemetry::GpuTiming, u32) {
+        use lux_api::stream::telemetry::GpuTiming;
+        let gpu_show = self
+            .show()
+            .is_some_and(|s| s.backend == lux_graph::caps::BackendKind::Gpu);
+        let timing = match self.backend.gpu() {
+            Some(ctx) if gpu_show => match ctx.timestamps() {
+                lux_render::gpu::GpuTimestamps::Measured => GpuTiming::Measured,
+                lux_render::gpu::GpuTimestamps::Unsupported => GpuTiming::Unsupported,
+                lux_render::gpu::GpuTimestamps::Disabled => GpuTiming::Disabled,
+            },
+            _ => GpuTiming::CpuBackend,
+        };
+        let budget = if self.render_hz.is_finite() && self.render_hz > 0.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ns = (1.0e9 / f64::from(self.render_hz)).min(f64::from(u32::MAX)) as u32;
+            ns
+        } else {
+            0
+        };
+        (timing, budget)
+    }
+
     /// Starts every thread for `prepared` on `clock` and publishes the first epoch.
     ///
     /// # Errors
@@ -845,6 +900,7 @@ impl Engine {
         let output_hb = Arc::new(Heartbeat::new());
         let control_hb = Arc::new(Heartbeat::new());
         let render_violations = Arc::new(AtomicU64::new(0));
+        let node_timing = Arc::new(AtomicBool::new(false));
         let output_violations = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let output_stop = Arc::new(AtomicBool::new(false));
@@ -948,6 +1004,7 @@ impl Engine {
             readback: Some(rb_in),
             overlays: Some(overlay_rx),
             overrides: Some(Arc::clone(&overrides)),
+            node_timing: Arc::clone(&node_timing),
         };
         let renderer = Renderer::new(RtState::new(bpm), io, Arc::clone(&clock), render_hz);
         let render = RenderThread::spawn(renderer, pool, render_hz)?;
@@ -1026,6 +1083,8 @@ impl Engine {
             recovery: GpuRecovery::new(opts.gpu_recovery.clone(), gpu_options(opts.gpu)),
             gpu_recovered: None,
             fresh_requests: Vec::new(),
+            node_timing,
+            frame_log: None,
         })
     }
 
@@ -1498,6 +1557,12 @@ impl Engine {
         while let Ok(s) = self.stats.pop() {
             self.telemetry.on_stats(&s);
             self.offset_est.record(s.cpu_render_ns);
+            if let Some(log) = self.frame_log.as_mut() {
+                if log.len() >= FRAME_LOG {
+                    log.pop_front();
+                }
+                log.push_back(s);
+            }
         }
         let period_ns = if self.render_hz.is_finite() && self.render_hz > 0.0 {
             (1.0e9 / f64::from(self.render_hz)) as u64
@@ -1924,6 +1989,7 @@ impl Engine {
             readback: Some(rb_in),
             overlays: Some(overlay_rx),
             overrides: Some(Arc::clone(&self.overrides)),
+            node_timing: Arc::clone(&self.node_timing),
         };
         let renderer = Renderer::new(
             RtState::new(self.bpm),

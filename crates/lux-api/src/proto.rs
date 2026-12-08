@@ -49,6 +49,7 @@ pub const SERVER_FEATURES: &[&str] = &[
     features::GRAPH_AT,
     features::MATERIALIZE,
     features::NODE_PRESETS,
+    features::TELEMETRY_FRAMES,
 ];
 
 /// Feature names of the M1c-C1 additions (01 §10.2). The engine lists a feature in

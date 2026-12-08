@@ -14,6 +14,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::time::Instant;
 
 use lux_core::AlignedBuf;
 use lux_core::rt::SlotState;
@@ -59,7 +60,37 @@ pub struct GraphRuntime {
     textures: Box<[CpuImage]>,
     /// Per texture register: the texel-domain frame a `TexelKernel` evaluates into.
     texel_frames: Box<[Frame]>,
+    /// Per-step timing (M1c-C1 X5, 01 §17.1): on while a `telemetry_frames` subscriber wants
+    /// node timings ([`set_step_timing`](Self::set_step_timing)).
+    timing: bool,
+    /// The last evaluation was timed and [`drain_step_timings`](Self::drain_step_timings) has
+    /// not reported it yet.
+    timed: bool,
+    /// Wall time of each program step in the last timed evaluation (ns, saturating).
+    step_ns: Box<[u32]>,
 }
+
+/// Where the time of one program step goes in the per-node telemetry (01 §17.1 `NodeTiming`):
+/// a node slot, a fused kernel (`KERNEL_BIT | kernel`), or nothing (housekeeping steps such as
+/// clears, converter copies and feedback copies, which stay in the graphs phase).
+#[must_use]
+pub fn step_owner(step: &Step) -> Option<u32> {
+    match step {
+        Step::Control { node, .. }
+        | Step::Kernel { node, .. }
+        | Step::Cpu { node, .. }
+        | Step::Builtin { node, .. }
+        | Step::ShaderImage { node, .. } => Some(u32::from(*node)),
+        Step::FusedKernel { kernel, .. } | Step::TexelKernel { kernel, .. } => {
+            Some(KERNEL_BIT | u32::from(*kernel))
+        }
+        _ => None,
+    }
+}
+
+/// Bit of a node-timing `node` value naming a fused kernel (`telemetry.layout`
+/// `kernels[].id`) instead of a node slot (the `telemetry_frames` payload's `KERNEL_BIT`).
+pub const KERNEL_BIT: u32 = 0x8000_0000;
 
 impl std::fmt::Debug for GraphRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -484,7 +515,35 @@ impl GraphRuntime {
             },
             textures,
             texel_frames,
+            timing: false,
+            timed: false,
+            step_ns: vec![0; program.steps.len()].into_boxed_slice(),
             program,
+        }
+    }
+
+    /// Turns per-step timing on or off (M1c-C1 X5). Off by default: then an evaluation reads
+    /// no clock per step. RT-safe.
+    pub fn set_step_timing(&mut self, on: bool) {
+        self.timing = on;
+        if !on {
+            self.timed = false;
+        }
+    }
+
+    /// Reports the step times of the last timed evaluation once, as `f(owner, ns)` per step
+    /// with an owner ([`step_owner`]): a node slot, or `KERNEL_BIT | kernel` for a fused
+    /// kernel. Nothing when the instance was not evaluated (or not timed) since the last call.
+    /// RT-safe.
+    pub fn drain_step_timings(&mut self, mut f: impl FnMut(u32, u32)) {
+        if !std::mem::take(&mut self.timed) {
+            return;
+        }
+        for (step, ns) in self.program.steps.iter().zip(self.step_ns.iter_mut()) {
+            let t = std::mem::take(ns);
+            if let Some(owner) = step_owner(step) {
+                f(owner, t);
+            }
         }
     }
 
@@ -693,10 +752,34 @@ impl GraphRuntime {
             domain,
             textures,
             texel_frames,
+            timing,
+            timed,
+            step_ns,
         } = self;
         let program: &GraphProgram = program;
         let base = *state_base;
+        // Per-step timing: each step's time runs from its start to the next step's start (or
+        // the end of the loop), so steps that `continue` early are timed too.
+        let timing = *timing;
+        let mut open: Option<(usize, Instant)> = None;
+        let mut close = |open: Option<(usize, Instant)>, now: Instant| {
+            if let Some((i, t0)) = open
+                && let Some(ns) = step_ns.get_mut(i)
+            {
+                let d = u32::try_from(now.saturating_duration_since(t0).as_nanos())
+                    .unwrap_or(u32::MAX);
+                *ns = ns.saturating_add(d);
+            }
+        };
+        if timing {
+            *timed = true;
+        }
         for (si, step) in program.steps.iter().enumerate() {
+            if timing {
+                let now = Instant::now();
+                close(open, now);
+                open = Some((si, now));
+            }
             // GPU backend: only the CPU partition's steps run in full.
             let control_only = match mode {
                 RunMode::Full => false,
@@ -1224,6 +1307,9 @@ impl GraphRuntime {
                 }
                 _ => {}
             }
+        }
+        if timing {
+            close(open, Instant::now());
         }
     }
 }

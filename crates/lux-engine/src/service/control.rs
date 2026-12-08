@@ -279,6 +279,30 @@ pub trait ControlHost: Send {
         Err(unavailable("patch.fix"))
     }
 
+    /// Turns frame telemetry for `telemetry_frames` streams on or off (01 §17.1; M1c-C1 X5):
+    /// per-node timing on Render and frame stats kept for [`ControlHost::drain_frame_stats`].
+    ///
+    /// # Errors
+    /// Not available (the default): `telemetry_frames` streams are refused.
+    fn set_frame_telemetry(&mut self, on: bool) -> Result<(), LuxError> {
+        if on {
+            Err(unavailable("telemetry_frames streams"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Moves the frame stats kept since the last call into `out` (oldest first).
+    fn drain_frame_stats(&mut self, out: &mut Vec<lux_core::rt::FrameStats>) {
+        let _ = out;
+    }
+
+    /// The `telemetry_frames` header facts: how GPU times are measured and the frame budget
+    /// (ns).
+    fn frame_telemetry_info(&self) -> (lux_api::stream::telemetry::GpuTiming, u32) {
+        (lux_api::stream::telemetry::GpuTiming::CpuBackend, 0)
+    }
+
     /// Called once per service iteration (≈ every 10 ms when idle).
     fn tick(&mut self, now: Instant) {
         let _ = now;
@@ -372,6 +396,8 @@ pub struct ControlService {
     /// The document as of the last check of the open taps' targets: a removed target is named
     /// from it in `stream.closed` (A2 deviation 12).
     tap_doc: Document,
+    /// Open `telemetry_frames` streams (M1c-C1 X5).
+    telemetry: super::telemetry_frames::TelemetryStreams,
 }
 
 /// Prepared shader types kept beyond the document's own (recent edits stay warm for undo).
@@ -469,6 +495,7 @@ impl ControlService {
             node_taps: NodeTapRegistry::default(),
             track_taps: TrackTapRegistry::default(),
             client_names: HashMap::new(),
+            telemetry: super::telemetry_frames::TelemetryStreams::default(),
             tap_doc,
         };
         // The hub replays the latest history state to every new subscriber; publish the boot
@@ -512,6 +539,16 @@ impl ControlService {
             self.publish_outcome(&o);
         }
         self.host.tick(now);
+        if self.telemetry.active() {
+            let info = self.host.frame_telemetry_info();
+            let host = &mut self.host;
+            self.telemetry
+                .pump(now, |out| host.drain_frame_stats(out), info);
+            if !self.telemetry.active() {
+                // Every subscriber's connection went away.
+                let _ = self.host.set_frame_telemetry(false);
+            }
+        }
         self.reload_shaders(now);
         for (token, r) in self.host.project_poll(&mut self.processor) {
             let reply = self.pending_projects.remove(&token).flatten();
@@ -824,6 +861,12 @@ impl ControlService {
                     let _ = p.try_send(PreviewCmd::CloseClient { client });
                 }
                 self.track_taps.close_client(client);
+                if self.telemetry.active() {
+                    self.telemetry.close_client(client);
+                    if !self.telemetry.active() {
+                        let _ = self.host.set_frame_telemetry(false);
+                    }
+                }
                 if self.node_taps.close_client(client) > 0
                     && let Err(e) = self.host.set_node_taps(self.node_taps.requests())
                 {
@@ -1146,6 +1189,19 @@ impl ControlService {
             } => self.stream_open(client, *stream_id, spec, sink.clone()),
             RequestBody::StreamUpdate {
                 stream_id,
+                rate_hz,
+                params,
+                ..
+            } if self.telemetry.contains(client, *stream_id) => params
+                .as_ref()
+                .map(super::telemetry_frames::parse_params)
+                .transpose()
+                .map(|p| {
+                    self.telemetry.update(client, *stream_id, *rate_hz, p);
+                    ControlResponse::Empty
+                }),
+            RequestBody::StreamUpdate {
+                stream_id,
                 force_keyframe,
                 rate_hz,
                 params,
@@ -1177,6 +1233,13 @@ impl ControlService {
                         params,
                     })
                 })
+            }
+            RequestBody::StreamClose { stream_id } if self.telemetry.contains(client, *stream_id) => {
+                self.telemetry.close(client, *stream_id);
+                if !self.telemetry.active() {
+                    let _ = self.host.set_frame_telemetry(false);
+                }
+                Ok(ControlResponse::Empty)
             }
             RequestBody::StreamClose { stream_id } => {
                 self.track_taps.close(client, *stream_id);
@@ -1594,6 +1657,19 @@ impl ControlService {
                         Err(e)
                     }
                 }
+            }
+            StreamKind::Telemetry => {
+                let params = super::telemetry_frames::parse_params(&spec.params)?;
+                self.host.set_frame_telemetry(true)?;
+                self.telemetry.open(
+                    client,
+                    stream_id,
+                    params,
+                    spec.rate_hz,
+                    sink,
+                    Instant::now(),
+                );
+                Ok(ControlResponse::StreamOpened { stream_id })
             }
             _ => Err(unavailable(&format!("{:?} streams", spec.kind))),
         }

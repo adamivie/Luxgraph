@@ -16,6 +16,7 @@
 //! | [`blend_pass`] | `comp.blend` as a GPU pass ([`blend_pass::BlendPass`]) |
 //! | [`stage`] | [`StageGpu`]: M1e stage buffers (bind group 1) resident on the device, full / geometry-only uploads through the belt |
 //! | [`remap`] | [`StateGather`]: swap-time gather of GPU per-pixel state through the M1e `PixelRemap` |
+//! | [`timer`] | [`GpuTimer`]: timestamp queries per compute pass for the per-node perf telemetry (M1c-C1 X5) |
 //! | [`rt`] | [`rt::DriverScope`]: RT accounting of calls into wgpu (allocation measurement) |
 //! | [`testenv`] | [`testenv::gpu_or_skip`]: adapter for tests or a LOUD skip |
 //!
@@ -37,10 +38,13 @@ pub mod scope;
 pub mod stage;
 pub mod testenv;
 pub mod texture;
+pub mod timer;
 pub mod upload;
 
 pub use arena::{GpuResource, TransientArena};
-pub use device::{DeviceLostEvent, GpuContext, GpuInitError, GpuOptions, RETIRE_WAIT};
+pub use device::{
+    DeviceLostEvent, GpuContext, GpuInitError, GpuOptions, GpuTimestamps, RETIRE_WAIT,
+};
 pub use encoder::{FrameEncoder, GpuRecorder};
 pub use executor::{
     CpuStaging, FrameUniform, GpuBuildError, GpuGraphDesc, GpuGraphRuntime, GpuPass,
@@ -52,4 +56,5 @@ pub use readback::ReadbackRing;
 pub use remap::StateGather;
 pub use scope::GpuValidationError;
 pub use stage::{StageBuffers, StageGpu, StageGpuStats};
+pub use timer::{GpuPassTime, GpuTimer};
 pub use upload::{UploadBelt, UploadStats};
