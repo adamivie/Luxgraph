@@ -218,7 +218,8 @@ export function OutputMode(): ReactNode {
   const shown = tabs.some((t) => t.id === panel) ? panel : 'strips';
   return (
     <div className={css.root}>
-      <FloatingPreview mode="output" />
+      {/* Collapsed by default and low in the corner: expanded it would cover the port table. */}
+      <FloatingPreview mode="output" bottom={10} defaultCollapsed />
       <div className={css.header} role="group" aria-label="Output toolbar">
         <h2 className={css.title}>Output</h2>
         <span className={css.subtitle}>

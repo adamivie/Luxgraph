@@ -154,6 +154,19 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
       store.getState().setConnError(`session.set failed: ${err instanceof Error ? err.message : String(err)}`);
     });
   };
+  // The slot table (`ctl.slots`) is pushed per show epoch; an engine that does not replay it on
+  // subscribe leaves a fresh session without one, so ask for the current table on entry to live
+  // unless a push already delivered it. Without it, live overrides cannot be shown (`L` badge).
+  let slotsSeen = false;
+  const fetchSlots = (): void => {
+    slotsSeen = false;
+    client
+      .request('ctl.slots', {})
+      .then((r) => {
+        if (!slotsSeen && isCtlSlotsMsg(r)) bus.setSlots(r);
+      })
+      .catch(() => undefined);
+  };
   let wasLive = client.state.kind === 'live';
   disposers.push(
     client.onState((s) => {
@@ -162,7 +175,10 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
         gestures.onDisconnected();
       }
       const isLive = s.kind === 'live';
-      if (isLive && !wasLive) assertSession();
+      if (isLive && !wasLive) {
+        assertSession();
+        fetchSlots();
+      }
       wasLive = isLive;
     }),
     client.onError((m) => {
@@ -221,7 +237,10 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
           if (isEngineStatus(params)) st.setEngineStatus(params);
           return;
         case 'ctl.slots':
-          if (isCtlSlotsMsg(params)) bus.setSlots(params);
+          if (isCtlSlotsMsg(params)) {
+            slotsSeen = true;
+            bus.setSlots(params);
+          }
           return;
         case 'live.state':
           if (isLiveStateMsg(params)) {

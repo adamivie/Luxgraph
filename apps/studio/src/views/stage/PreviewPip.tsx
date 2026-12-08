@@ -67,33 +67,33 @@ export function PreviewPip({ placement, collapsed: controlled, onCollapsedChange
           navigate('/stage');
         }}
       />
-      <div className={css.overlayTopLeft}>
+      <div className={css.pipBar}>
         {status === 'live' ? (
           <StatusChip state="ok" label="Preview" lit />
         ) : (
           <StatusChip state={status === 'unavailable' ? 'warn' : 'info'} label="Preview" value={status} />
         )}
-      </div>
-      <div className={css.overlayTopRight}>
-        <Button
-          size="compact"
-          aria-label={collapsed ? 'Show preview' : 'Hide preview'}
-          aria-expanded={!collapsed}
-          aria-keyshortcuts="Alt+P"
-          onClick={() => {
-            setCollapsed(!collapsed);
-          }}
-        >
-          {collapsed ? '▴' : '▾'}
-        </Button>
-        <Button
-          size="compact"
-          onClick={() => {
-            navigate('/stage');
-          }}
-        >
-          Open stage
-        </Button>
+        <span className={css.pipActions}>
+          <Button
+            size="compact"
+            aria-label={collapsed ? 'Show preview' : 'Hide preview'}
+            aria-expanded={!collapsed}
+            aria-keyshortcuts="Alt+P"
+            onClick={() => {
+              setCollapsed(!collapsed);
+            }}
+          >
+            {collapsed ? '▴' : '▾'}
+          </Button>
+          <Button
+            size="compact"
+            onClick={() => {
+              navigate('/stage');
+            }}
+          >
+            Open stage
+          </Button>
+        </span>
       </div>
     </section>
   );
@@ -106,10 +106,19 @@ export type PipMode = Exclude<WorkspaceMode, 'stage'>;
  * The floating preview of a mode (M1c-A2 W10): bottom right, below the safety
  * layer, its collapsed state remembered per mode, `Alt+P` toggles it.
  */
-export function FloatingPreview({ mode, bottom }: { readonly mode: PipMode; readonly bottom?: number }) {
+export function FloatingPreview({
+  mode,
+  bottom,
+  defaultCollapsed = false,
+}: {
+  readonly mode: PipMode;
+  readonly bottom?: number;
+  /** Before the user chose: start collapsed (modes whose content fills the corner, e.g. Output's port table). */
+  readonly defaultCollapsed?: boolean;
+}) {
   const services = useServices();
   const key = PREF_KEYS.pipCollapsed(mode);
-  const [collapsed, setCollapsed] = useState(() => services.prefs.get(key, parseBool, false));
+  const [collapsed, setCollapsed] = useState(() => services.prefs.get(key, parseBool, defaultCollapsed));
   useEffect(
     () =>
       services.registry.register({

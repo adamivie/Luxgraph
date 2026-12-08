@@ -422,10 +422,29 @@ export const pip = style({
   position: 'absolute',
   right: '10px',
   bottom: '44px',
-  width: '240px',
+  width: '280px',
   height: '150px',
   pointerEvents: 'auto',
 });
+
+/** The preview's top bar: status on the left, actions on the right, never overlapping. */
+export const pipBar = style({
+  position: 'absolute',
+  top: '8px',
+  left: '8px',
+  right: '8px',
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: '6px',
+  minWidth: 0,
+  pointerEvents: 'auto',
+});
+
+// Collapsed, the bar is the whole preview: it lays out in flow so the section keeps its height.
+globalStyle(`${pip}[data-collapsed] > ${pipBar}`, { position: 'static', padding: '8px' });
+
+export const pipActions = style({ display: 'flex', gap: '6px', flexShrink: 0 });
 
 export const pipCanvas = style({ width: '100%', height: '100%', display: 'block', borderRadius: vars.radius.md });
 

@@ -49,6 +49,8 @@ export class EngineProbe {
   private decoded = 0;
   private decodeErrors: string[] = [];
   private closed = false;
+  /** Latest params per notification method (`live.state`, `ctl.slots`, …) once subscribed. */
+  private readonly notes = new Map<string, unknown>();
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
@@ -117,6 +119,57 @@ export class EngineProbe {
     return r['value'];
   }
 
+  /** Subscribes to `live.state` and `ctl.slots` (01 §10.6) so `isLive` / `session` can answer. */
+  async watchLive(): Promise<void> {
+    await this.call('sub.add', { topic: 'ctl.slots' });
+    await this.call('sub.add', { topic: 'live.state' });
+    // The slot table is pushed per epoch; ask for the current one too (`ctl.slots` request).
+    if (!this.notes.has('ctl.slots')) {
+      const slots = await this.call('ctl.slots', {});
+      if (isRecord(slots) && Array.isArray(slots['slots']) && !this.notes.has('ctl.slots'))
+        this.notes.set('ctl.slots', slots);
+    }
+  }
+
+  /** The slot index of a live parameter path (`/master/intensity`), or null. */
+  slotOf(path: string): number | null {
+    const msg = this.notes.get('ctl.slots');
+    if (!isRecord(msg) || !Array.isArray(msg['slots'])) return null;
+    for (const s of msg['slots'] as unknown[])
+      if (isRecord(s) && s['path'] === path && typeof s['slot'] === 'number') return s['slot'];
+    return null;
+  }
+
+  /** The parameter holds a live override (its `live_slots` mask bit), per the latest `live.state`. */
+  isLive(path: string): boolean {
+    const slot = this.slotOf(path);
+    const msg = this.notes.get('live.state');
+    if (slot === null || !isRecord(msg) || !Array.isArray(msg['live_slots'])) return false;
+    return (msg['live_slots'] as unknown[]).includes(slot);
+  }
+
+  /** The clip session grid of the latest `live.state` (01 §10.6, `TrackSessionMsg[]`). */
+  session(): readonly Record<string, unknown>[] {
+    const msg = this.notes.get('live.state');
+    if (!isRecord(msg) || !Array.isArray(msg['session'])) return [];
+    return (msg['session'] as unknown[]).filter(isRecord);
+  }
+
+  /** `history.list` entry count (01 §6.5). */
+  async historyLength(): Promise<number> {
+    const r = await this.call('history.list', {});
+    if (isRecord(r) && Array.isArray(r['entries'])) return r['entries'].length;
+    if (Array.isArray(r)) return r.length;
+    throw new Error(`history.list: unexpected reply ${JSON.stringify(r)}`);
+  }
+
+  /** `doc.snapshot` (`{rev, doc}`). */
+  async snapshot(): Promise<{ readonly rev: number; readonly doc: unknown }> {
+    const r = await this.call('doc.snapshot', {});
+    if (!isRecord(r) || typeof r['rev'] !== 'number') throw new Error(`doc.snapshot: unexpected reply`);
+    return { rev: r['rev'], doc: r['doc'] };
+  }
+
   /** `sys.status` (`EngineStatus`). */
   async status(): Promise<Record<string, unknown>> {
     const r = await this.call('sys.status', {});
@@ -157,7 +210,12 @@ export class EngineProbe {
       this.decodeErrors.push(`non-JSON text frame: ${text.slice(0, 80)}`);
       return;
     }
-    if (!isRecord(msg) || typeof msg['id'] !== 'number') return;
+    if (!isRecord(msg)) return;
+    if (typeof msg['method'] === 'string' && msg['id'] === undefined) {
+      this.notes.set(msg['method'], msg['params']);
+      return;
+    }
+    if (typeof msg['id'] !== 'number') return;
     this.pending.get(msg['id'])?.(msg);
   }
 

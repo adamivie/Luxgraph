@@ -87,6 +87,8 @@ export interface EngineOptions {
    * `default`: no `--project`; the engine seeds its default project from the bundled example.
    */
   readonly project?: 'copy' | 'default';
+  /** Resume window of dropped sessions (`--session-keep-s`, test flag; default 60 s). */
+  readonly sessionKeepS?: number;
 }
 
 /** How an engine process ended. */
@@ -101,7 +103,7 @@ export class EngineProcess {
   /** The project directory (`copy`), or null until the engine reports the seeded one. */
   readonly projectDir: string | null;
   private readonly env: Record<string, string>;
-  private readonly opts: Required<EngineOptions>;
+  private readonly opts: Required<Omit<EngineOptions, 'sessionKeepS'>> & Pick<EngineOptions, 'sessionKeepS'>;
   private proc: ChildProcess | null = null;
   private exited: Promise<EngineExit> | null = null;
   private runtime: RuntimeFile | null = null;
@@ -110,7 +112,11 @@ export class EngineProcess {
   private launches = 0;
 
   private constructor(opts: EngineOptions) {
-    this.opts = { arm: opts.arm ?? false, project: opts.project ?? 'copy' };
+    this.opts = {
+      arm: opts.arm ?? false,
+      project: opts.project ?? 'copy',
+      ...(opts.sessionKeepS === undefined ? {} : { sessionKeepS: opts.sessionKeepS }),
+    };
     this.root = mkdtempSync(join(tmpdir(), 'lux-real-'));
     for (const sub of ['run', 'data', 'config', 'state', 'cache', 'projects']) {
       mkdirSync(join(this.root, sub), { mode: 0o700 });
@@ -229,6 +235,7 @@ export class EngineProcess {
     const args = ['studio', '--port', String(this.fixedPort), '--studio-dir', STUDIO_DIST];
     if (this.projectDir !== null) args.push('--project', this.projectDir);
     if (this.opts.arm) args.push('--arm');
+    if (this.opts.sessionKeepS !== undefined) args.push('--session-keep-s', String(this.opts.sessionKeepS));
     this.appendLog(`\n[e2e] launch ${String(this.launches)}: ${ENGINE_BIN} ${args.join(' ')}\n`);
     const proc = spawn(ENGINE_BIN, args, { cwd: this.root, env: this.env, stdio: ['ignore', 'pipe', 'pipe'] });
     this.proc = proc;
