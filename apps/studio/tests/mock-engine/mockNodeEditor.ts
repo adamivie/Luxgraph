@@ -87,7 +87,12 @@ export function materializeConverter(g: Rec, base: string, edgeId: string): DocS
     const output = d?.outputs[0]?.key;
     if (input === undefined || output === undefined) throw new Error(`unknown converter type ${ty}`);
     const id = `${edgeId}.conv${String(i)}`;
-    const t = (i + 1) / (chain.length + 1);
+    const slots = chain.length + 1;
+    // The engine's layout: on the wire when there is room, else a row under it (240 / 320).
+    const room = Math.abs(b[0] - a[0]) >= 240 * slots;
+    const pos: [number, number] = room
+      ? [a[0] + ((b[0] - a[0]) * (i + 1)) / slots, a[1] + ((b[1] - a[1]) * (i + 1)) / slots]
+      : [(a[0] + b[0]) / 2 + 240 * (i + 1 - slots / 2), Math.max(a[1], b[1]) + 320];
     sets.push({
       path: `${base}/nodes/${esc(id)}`,
       value: {
@@ -97,7 +102,7 @@ export function materializeConverter(g: Rec, base: string, edgeId: string): DocS
         params: {},
         bypass: false,
         on_error: null,
-        pos: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
+        pos,
       },
     });
     const e = `${edgeId}.e${String(i)}`;

@@ -214,85 +214,91 @@ function NodeInspectorBody({ target, graph, node, descriptor, alsoNodes, blocked
           <NodePresetsMenu target={target} node={node} graphId={target.root} readOnly={readOnly} />
         </div>
       </header>
-      {blocked !== null && <p className={css.summary}>{blocked}</p>}
-      {alsoNodes.length > 0 && (
-        <p className={css.summary}>Editing {alsoNodes.length + 1} nodes of this type together.</p>
-      )}
-      {descriptor !== undefined && descriptor.doc !== '' && (
-        <>
-          <button
-            type="button"
-            className={css.docsToggle}
-            aria-expanded={docsOpen}
-            onClick={() => {
-              setDocsOpen(!docsOpen);
-            }}
-          >
-            {docsOpen ? 'Hide docs' : 'Docs'}
-          </button>
-          {docsOpen && (
-            <p className={css.docs}>
-              {descriptor.doc}
-              <br />
-              <span className={css.typeLine}>{portSignature(descriptor)}</span>
+      <div className={css.inspectorSplit}>
+        <div className={css.inspectorSide}>
+          {blocked !== null && <p className={css.summary}>{blocked}</p>}
+          {alsoNodes.length > 0 && (
+            <p className={css.summary}>Editing {alsoNodes.length + 1} nodes of this type together.</p>
+          )}
+          {descriptor !== undefined && descriptor.doc !== '' && (
+            <>
+              <button
+                type="button"
+                className={css.docsToggle}
+                aria-expanded={docsOpen}
+                onClick={() => {
+                  setDocsOpen(!docsOpen);
+                }}
+              >
+                {docsOpen ? 'Hide docs' : 'Docs'}
+              </button>
+              {docsOpen && (
+                <p className={css.docs}>
+                  {descriptor.doc}
+                  <br />
+                  <span className={css.typeLine}>{portSignature(descriptor)}</span>
+                </p>
+              )}
+            </>
+          )}
+          {preview !== null && (
+            <div className={css.thumbFrame}>
+              <NodeThumbnail
+                node={node.id}
+                label={title}
+                w={INSPECTOR_THUMB[0]}
+                h={INSPECTOR_THUMB[1]}
+                kind={preview.preview}
+              />
+            </div>
+          )}
+        </div>
+        <div className={css.inspectorMain}>
+          {panels.map((p) => (
+            <p.component
+              key={p.id}
+              target={target}
+              node={node.id}
+              readOnly={readOnly}
+              {...(p.ownsParams === true ? { params: paramSections } : {})}
+            />
+          ))}
+          {descriptor === undefined && (
+            <p className={css.summary}>
+              The engine does not know this node type, so its params cannot be shown. Stored values are kept.
             </p>
           )}
-        </>
-      )}
-      {preview !== null && (
-        <div className={css.thumbFrame}>
-          <NodeThumbnail
-            node={node.id}
-            label={title}
-            w={INSPECTOR_THUMB[0]}
-            h={INSPECTOR_THUMB[1]}
-            kind={preview.preview}
-          />
+          {!panelOwnsParams && paramSections}
+          {descriptor !== undefined && descriptor.inputs.length > 0 && (
+            <InspectorSection id="graph.node.inputs" title="Inputs" defaultOpen={false}>
+              <ul className={css.inputList}>
+                {descriptor.inputs.map((input) => {
+                  const edge = [...graph.edges.values()].find(
+                    (e) => e.to.node === node.id && e.to.port.dir === 'in' && e.to.port.key === input.key,
+                  );
+                  const src = edge === undefined ? undefined : graph.nodes.get(edge.from.node);
+                  const resolved = target.chain.length === 0 ? types?.get(node.id, 'in', input.key)?.type : undefined;
+                  return (
+                    <li key={input.key} className={css.inputItem}>
+                      <span>
+                        {input.label}
+                        {' ← '}
+                        {src === undefined
+                          ? input.required
+                            ? 'not connected (required)'
+                            : 'not connected'
+                          : `${src.label ?? src.ty}.${edge?.from.port.key ?? ''}`}
+                      </span>
+                      <span className={css.inputType}>{resolved ?? specShortName(input.type)}</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </InspectorSection>
+          )}
+          {node.subgraph !== null && <ExposedRows target={target} node={node} readOnly={readOnly} />}
         </div>
-      )}
-      {panels.map((p) => (
-        <p.component
-          key={p.id}
-          target={target}
-          node={node.id}
-          readOnly={readOnly}
-          {...(p.ownsParams === true ? { params: paramSections } : {})}
-        />
-      ))}
-      {descriptor === undefined && (
-        <p className={css.summary}>
-          The engine does not know this node type, so its params cannot be shown. Stored values are kept.
-        </p>
-      )}
-      {!panelOwnsParams && paramSections}
-      {descriptor !== undefined && descriptor.inputs.length > 0 && (
-        <InspectorSection id="graph.node.inputs" title="Inputs" defaultOpen={false}>
-          <ul className={css.inputList}>
-            {descriptor.inputs.map((input) => {
-              const edge = [...graph.edges.values()].find(
-                (e) => e.to.node === node.id && e.to.port.dir === 'in' && e.to.port.key === input.key,
-              );
-              const src = edge === undefined ? undefined : graph.nodes.get(edge.from.node);
-              const resolved = target.chain.length === 0 ? types?.get(node.id, 'in', input.key)?.type : undefined;
-              return (
-                <li key={input.key} className={css.inputItem}>
-                  <span>
-                    {input.label}
-                    {' ← '}
-                    {src === undefined
-                      ? input.required
-                        ? 'not connected (required)'
-                        : 'not connected'
-                      : `${src.label ?? src.ty}.${edge?.from.port.key ?? ''}`}
-                  </span>
-                  <span className={css.inputType}>{resolved ?? specShortName(input.type)}</span>
-                </li>
-              );
-            })}
-          </ul>
-        </InspectorSection>
-      )}
-      {node.subgraph !== null && <ExposedRows target={target} node={node} readOnly={readOnly} />}
+      </div>
     </div>
   );
 }

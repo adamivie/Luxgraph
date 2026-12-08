@@ -64,7 +64,8 @@ describe('mock node editor', () => {
       '/graphs/g3/edges/w.e1',
     ]);
     expect(sets?.[0]?.value).toBeUndefined();
-    expect(sets?.[1]?.value).toMatchObject({ ty: 'lux.conv.field_to_tex@1', pos: [200, 0] });
+    // 400 apart is too close for a card in between: a row under the wire, as the engine lays it out.
+    expect(sets?.[1]?.value).toMatchObject({ ty: 'lux.conv.field_to_tex@1', pos: [200, 320] });
     // A Rasterize alone gets no node (the frame input rasterizes itself), like the engine.
     const free = docWith({
       ...graphs,

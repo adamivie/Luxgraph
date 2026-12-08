@@ -269,6 +269,13 @@ test.describe('neon garden', () => {
     await grid.getByRole('button', { name: /Strobe bars/ }).click();
     await page.waitForTimeout(2500);
     await shot(page, 'ng-02-clips-scoped-thumbs');
+    for (let i = 0; i < 4; i += 1) {
+      await page.waitForTimeout(300);
+      await grid
+        .getByRole('button', { name: /Strobe bars/ })
+        .screenshot({ path: join(SHOTS, `ng-02-tile-${String(i)}.png`) });
+    }
+    note(`[ng] thumb nodes: ${JSON.stringify(await page.locator('[data-testid^="clip-thumb-"]').evaluateAll((els) => els.map((e) => `${e.tagName}:${e.getAttribute('data-thumb-status') ?? ''}:${String(e.getBoundingClientRect().width)}x${String(e.getBoundingClientRect().height)}`)))}`);
 
     // Engine chip popover + low-FX (best effort).
     await page.getByRole('status', { name: 'Engine status' }).click().catch(() => undefined);
@@ -284,6 +291,29 @@ test.describe('neon garden', () => {
 
     // Narrow window: mixer overflow affordance.
     await page.getByRole('radio', { name: 'Mixer' }).click().catch(() => undefined);
+    await shot(page, 'ng-05a-mixer-overflow-1440');
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.waitForTimeout(800);
+    await shot(page, 'ng-05b-mixer-1024');
+    note(
+      'narrow rects ' +
+      (await page.evaluate(() => {
+        const r = (sel: string): string => {
+          const el = document.querySelector(sel);
+          if (el === null) return `${sel}: none`;
+          const b = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          return `${sel}: y=${String(Math.round(b.top))} h=${String(Math.round(b.height))} rows=${cs.gridTemplateRows} sh=${String(el.scrollHeight)}`;
+        };
+        let dock: Element | null = Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Open stage') ?? null;
+        while (dock !== null && dock.parentElement !== null && getComputedStyle(dock.parentElement).display !== 'grid') dock = dock.parentElement;
+        const body = dock?.parentElement ?? null;
+        const parts: string[] = [];
+        const bodyInfo = body === null ? 'nobody' : `body y=${String(Math.round(body.getBoundingClientRect().top))} h=${String(Math.round(body.getBoundingClientRect().height))} rows=${getComputedStyle(body).gridTemplateRows} sh=${String(body.scrollHeight)} cls=${body.className}`;
+        const kids = body === null ? [] : Array.from(body.children).map((c) => `${c.className.slice(0, 40)} y=${String(Math.round(c.getBoundingClientRect().top))} h=${String(Math.round(c.getBoundingClientRect().height))}`);
+        return [bodyInfo, ...kids, ...parts.map(r)].join(' | ');
+      })),
+    );
     await page.setViewportSize({ width: 900, height: 800 });
     await page.waitForTimeout(800);
     await shot(page, 'ng-05-mixer-narrow-overflow');

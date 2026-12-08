@@ -45,6 +45,41 @@ export const inspector = style({
   containerType: 'inline-size',
 });
 
+/** Wide inspectors (the docked shader editor, M1c-C1) are wider than this: preview beside the editor. */
+const WIDE_INSPECTOR = '(min-width: 880px)';
+
+/**
+ * Below the header, the inspector's preview side and its main side (panels, params, inputs). In
+ * a narrow inspector both flow in the one column (`display: contents`); in a wide one (docked
+ * at the bottom) the preview sits in a column beside the editor and params, so the code keeps
+ * the dock's height instead of scrolling below the preview.
+ */
+export const inspectorSplit = style({
+  display: 'contents',
+  '@container': {
+    [WIDE_INSPECTOR]: {
+      display: 'grid',
+      gridTemplateColumns: 'minmax(260px, 340px) minmax(0, 1fr)',
+      alignItems: 'start',
+      gap: '12px',
+    },
+  },
+});
+
+export const inspectorSide = style({
+  display: 'contents',
+  '@container': {
+    [WIDE_INSPECTOR]: { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 },
+  },
+});
+
+export const inspectorMain = style({
+  display: 'contents',
+  '@container': {
+    [WIDE_INSPECTOR]: { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 },
+  },
+});
+
 export const inspectorHeader = style([
   raisedCard,
   {

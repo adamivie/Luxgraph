@@ -6,7 +6,7 @@
  * Owner: design agent.
  */
 
-import { style, styleVariants } from '@vanilla-extract/css';
+import { globalStyle, style, styleVariants } from '@vanilla-extract/css';
 
 import { glassPanel, raisedCard, vars, well } from '@/design';
 
@@ -18,7 +18,29 @@ export const root = style({
   height: '100%',
   padding: '12px 14px',
   boxSizing: 'border-box',
+  // The body stacks the preview under the mixer when the mode is narrow (a tablet, side panels open).
+  containerType: 'inline-size',
 });
+
+/**
+ * Shared strip rows (C1 polish: every fader the same height). Every strip — track, bus,
+ * master — lays its parts on the same rows; only the fader row stretches, and the rows
+ * whose content varies (inserts, sends) have a fixed height and scroll inside, so a strip
+ * with inserts keeps the same fader as its neighbours. Heights in px.
+ */
+export const STRIP_ROWS = { head: 22, top: 100, controls: 56, inserts: 124, sends: 78 } as const;
+
+const px = (n: number): string => `${String(n)}px`;
+
+/** Below this Perform width the docked preview moves under the mixer (strips + master + preview do not fit). */
+const NARROW_PERFORM = '(max-width: 720px)';
+
+/**
+ * A strip's shortest usable height: its fixed rows (sends included), a fader travel of 180 px,
+ * the five row gaps, its padding and the scroller's bottom gutter. Below this the rows would
+ * draw over each other.
+ */
+const STRIP_MIN_HEIGHT = Object.values(STRIP_ROWS).reduce((sum, row) => sum + row, 0) + 180 + 5 * 8 + 20 + 16;
 
 export const header = style({ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flexWrap: 'wrap' });
 
@@ -41,7 +63,20 @@ export const body = style({
   gridTemplateColumns: 'minmax(0, 1fr) auto',
   gap: '12px',
   minHeight: 0,
+  '@container': {
+    // Stacked, the strips keep a usable height (every row plus a fader travel) and the body
+    // scrolls to the preview, rather than squeezing the strip rows over each other.
+    [NARROW_PERFORM]: {
+      gridTemplateColumns: 'minmax(0, 1fr)',
+      gridTemplateRows: `minmax(${px(STRIP_MIN_HEIGHT)}, 1fr) auto`,
+      overflowY: 'auto',
+    },
+  },
 });
+
+// Stacked, the preview's row keeps the preview's own height (its column has no minimum height of
+// its own, so the strips' row would otherwise take every pixel and the preview would overlap them).
+globalStyle(`${body} > *`, { '@container': { [NARROW_PERFORM]: { minHeight: 'auto' } } });
 
 export const mixer = style({
   display: 'flex',
@@ -57,7 +92,8 @@ export const mixerViewport = style({
   position: 'relative',
   display: 'flex',
   flex: '0 1 auto',
-  minWidth: 0,
+  // Never narrower than one strip: in a tight mode the strips scroll, they do not vanish.
+  minWidth: 'min(150px, 100%)',
   minHeight: 0,
 });
 
@@ -103,12 +139,14 @@ export const masterDock = style({
   scrollbarColor: 'transparent transparent',
 });
 
-/** "N more →": floats over a faded edge, vertically centred on the strips. */
+/**
+ * "N more →": floats over a faded edge at the strips' name row, clear of the faders and meters
+ * (a chip over the fader travel would take the drag of the strip under it).
+ */
 export const moreChip = style({
   position: 'absolute',
   zIndex: 1,
-  top: '50%',
-  transform: 'translateY(-50%)',
+  top: '8px',
   whiteSpace: 'nowrap',
   fontFamily: vars.type.mono.family,
   fontSize: vars.type.mono.size.sm,
@@ -130,16 +168,6 @@ export const sectionLabel = style({
   textTransform: 'uppercase',
   color: vars.color.text.muted,
 });
-
-/**
- * Shared strip rows (C1 polish: every fader the same height). Every strip — track, bus,
- * master — lays its parts on the same rows; only the fader row stretches, and the rows
- * whose content varies (inserts, sends) have a fixed height and scroll inside, so a strip
- * with inserts keeps the same fader as its neighbours. Heights in px.
- */
-export const STRIP_ROWS = { head: 22, top: 100, controls: 56, inserts: 124, sends: 78 } as const;
-
-const px = (n: number): string => `${String(n)}px`;
 
 export const strip = style([
   raisedCard,
