@@ -119,6 +119,28 @@ export const tokens = {
       '#8C96B0',
     ],
     safety: { blackout: '#000000', blackoutRing: '#FF3B5C', panic: '#FF2E4D', engagedFill: '#3A0A12' },
+    syntax: {
+      // WGSL code editor (07 §8.11, M1c-B3): ≥ 4.5:1 on the editor well and nested glass (contrast.ts)
+      keyword: '#C99BFF',
+      type: '#62D2FF',
+      attribute: '#FFB86B',
+      function: '#8FE3B8',
+      builtin: '#7EDDD0',
+      prelude: '#FF8FDA',
+      number: '#FFD47A',
+      string: '#B8EE82',
+      comment: '#8A91A3',
+      directive: '#5CB8FF',
+      directiveMarker: '#9AA0B2',
+      definition: '#F2F4F8',
+      variable: '#E1E4EC',
+      punctuation: '#AAB0C0',
+      invalid: '#FF6B78',
+      activeLine: 'rgba(255,255,255,0.035)',
+      selection: 'rgba(92,184,255,0.28)',
+      matchingBracket: 'rgba(92,184,255,0.22)',
+      searchMatch: 'rgba(255,181,71,0.30)',
+    },
   },
   elevation: {
     // ≥ 3 visible levels required; we use 5 + safety

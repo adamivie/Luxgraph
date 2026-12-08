@@ -141,6 +141,7 @@ export { Knob, type KnobProps } from './widgets/Knob';
 export { Meter, type MeterProps, type MeterSource } from './widgets/Meter';
 export { type MeterReading, PeakHold } from './widgets/meterMath';
 export { StatusChip, type StatusChipProps } from './widgets/StatusChip';
+export { StatusBanner, type StatusBannerProps, type StatusBannerTone } from './widgets/StatusBanner';
 export { type TabItem, Tabs, type TabsProps } from './widgets/Tabs';
 export {
   Banner,

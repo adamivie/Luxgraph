@@ -13,26 +13,22 @@
 //! * [`health`]: the `/api/v1/health` probe.
 //! * [`logs`]: per-spawn engine log files and the tail shown on failure.
 //! * [`manager`]: [`SidecarManager`], the thread that drives the machine.
-//!
-//! Owner: desktop agent.
-
-#![expect(
-    clippy::unimplemented,
-    reason = "skeleton bodies; owner: desktop agent"
-)]
+//! * [`pair`]: remote-engine pairing over REST (the webview cannot, 07 §2.3).
 
 pub mod health;
 pub mod logs;
 pub mod machine;
 pub mod manager;
+pub mod pair;
 pub mod process;
 pub mod runtime_file;
 
-pub use machine::{Action, Input, Machine, MachineConfig};
-pub use manager::{SidecarConfig, SidecarManager};
+pub use machine::{Action, Input, Machine, MachineConfig, SidecarEvent, StatusView};
+pub use manager::{EventSink, SidecarConfig, SidecarManager, SidecarNotice};
 pub use runtime_file::{RUNTIME_SCHEMA, RuntimeFile};
 
 use serde::Serialize;
+use serde::ser::SerializeStruct as _;
 
 /// A credential that must never reach logs, `Debug` output or serialized state (01 §15.1).
 #[derive(Clone, PartialEq, Eq)]
@@ -73,9 +69,9 @@ pub struct Endpoint {
     pub project: Option<String>,
 }
 
-/// Why the manager cannot provide an engine. Serialized for the webview (`kind` + `message`).
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize)]
-#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+/// Why the manager cannot provide an engine. Serialized for the webview as
+/// `{kind, message}` (`kind` in snake case, `message` the display text).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SidecarError {
     /// The bundled engine binary is missing or not executable.
     #[error("the engine binary was not found at {0}")]
@@ -109,4 +105,59 @@ pub enum SidecarError {
     /// Filesystem error (runtime dir, log dir).
     #[error("I/O error: {0}")]
     Io(String),
+}
+
+impl SidecarError {
+    /// The snake-case kind sent to the webview (`SidecarErrorKind` in `desktopHost.ts`).
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::EngineMissing(_) => "engine_missing",
+            Self::SpawnFailed(_) => "spawn_failed",
+            Self::StartTimeout(_) => "start_timeout",
+            Self::BindFailed => "bind_failed",
+            Self::ProjectLocked => "project_locked",
+            Self::ProjectUnloadable => "project_unloadable",
+            Self::CrashLoop { .. } => "crash_loop",
+            Self::ExitedEarly(_) => "exited_early",
+            Self::Io(_) => "io",
+        }
+    }
+}
+
+impl Serialize for SidecarError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("SidecarError", 2)?;
+        s.serialize_field("kind", self.kind())?;
+        s.serialize_field("message", &self.to_string())?;
+        s.end()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_serialize_as_kind_and_message() {
+        let v = serde_json::to_value(SidecarError::CrashLoop {
+            restarts: 3,
+            window_s: 120,
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"kind": "crash_loop", "message": "the engine crashed 3 times in 120 s"})
+        );
+        let v = serde_json::to_value(SidecarError::StartTimeout(10)).unwrap();
+        assert_eq!(v["kind"], "start_timeout");
+    }
+
+    #[test]
+    fn secrets_are_redacted() {
+        let s = Secret::new("abc".to_owned());
+        assert_eq!(format!("{s:?}"), "Secret(<redacted>)");
+        assert_eq!(s.expose(), "abc");
+    }
 }

@@ -203,9 +203,13 @@ mod tests {
         assert_eq!(token, "dev-token");
         let req = rx.recv().unwrap();
         assert!(req.starts_with("POST /api/v1/pair HTTP/1.1"), "{req}");
-        assert!(req.contains(r#""code":"123456""#), "{req}");
-        assert!(req.contains(r#""device_name":"FOH Mac""#), "{req}");
         assert!(!req.to_ascii_lowercase().contains("\norigin:"), "{req}");
+        let (_, body) = req.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"code": "123456", "device_name": "FOH Mac"})
+        );
     }
 
     #[test]

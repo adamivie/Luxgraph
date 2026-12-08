@@ -67,6 +67,25 @@ export function bloomSurfaces(alpha: number): Surface[] {
 
 const TEXT = ['primary', 'secondary', 'muted'] as const;
 
+/** Syntax colours drawn as text (the rest are translucent backgrounds). */
+export const SYNTAX_TEXT = [
+  'keyword',
+  'type',
+  'attribute',
+  'function',
+  'builtin',
+  'prelude',
+  'number',
+  'string',
+  'comment',
+  'directive',
+  'directiveMarker',
+  'definition',
+  'variable',
+  'punctuation',
+  'invalid',
+] as const;
+
 export function contrastCases(): ContrastCase[] {
   const body = tokens.contrast.body;
   const cases: ContrastCase[] = [];
@@ -99,5 +118,15 @@ export function contrastCases(): ContrastCase[] {
     })),
   );
   check('text.primary', tokens.color.text.primary, padSurfaces);
+  // WGSL editor syntax colours (M1c-B3) on the editor well and on nested glass (the expanded editor).
+  const codeSurfaces: Surface[] = [
+    { name: 'well.fill', rgb: rgb(tokens.color.well.fill) },
+    ...BASES.map((b) => ({
+      name: `glass.fillStrong / base.${String(b)}`,
+      rgb: over(tokens.color.glass.fillStrong, rgb(tokens.color.base[b])),
+    })),
+    { name: 'glass.lowFx', rgb: rgb(tokens.color.glass.lowFx) },
+  ];
+  for (const k of SYNTAX_TEXT) check(`syntax.${k}`, tokens.color.syntax[k], codeSurfaces);
   return cases;
 }

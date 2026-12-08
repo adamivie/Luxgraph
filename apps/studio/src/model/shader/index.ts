@@ -11,6 +11,7 @@ export * from './reflect';
 export * from './status';
 export * from './persist';
 export * from './apply';
+export * from './prelude';
 export {
   type ShaderBuildState,
   type ShaderEnableParams,

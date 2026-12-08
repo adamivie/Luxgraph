@@ -12,6 +12,7 @@ import {
   parseMemo,
 } from './persist';
 import { bannerFor, parseShaderStatus, SHADER_BUILD_STATES } from './status';
+import { LUX_CTX_FIELDS, LUX_FRAME_FIELDS, PRELUDE_FUNCTIONS, PRELUDE_NAMES } from './prelude';
 import { flavourOf, shaderTemplate, shaderTemplates } from './templates';
 
 /** The engine's prelude (`lux-graph`), read from the repo. */
@@ -153,6 +154,28 @@ describe('persist', () => {
   });
 });
 
+describe('prelude', () => {
+  const prelude = PRELUDE ?? '';
+  it('reads the engine prelude', () => {
+    expect(prelude).toContain('struct LuxCtx');
+  });
+
+  it('lists every exported lux_ helper of the engine prelude', () => {
+    const helpers = [...prelude.matchAll(/\bfn\s+(lux_\w+)/g)].map((m) => m[1]);
+    expect(helpers.length).toBeGreaterThan(10);
+    expect(PRELUDE_FUNCTIONS.map((f) => f.name).sort()).toEqual([...helpers].sort());
+  });
+
+  it('lists the LuxCtx and LuxFrame fields in declaration order', () => {
+    const fields = (name: string): string[] => {
+      const body = new RegExp(`struct ${name} \\{([^}]*)\\}`).exec(prelude)?.[1] ?? '';
+      return [...body.matchAll(/(\w+)\s*:/g)].map((m) => m[1] ?? '');
+    };
+    expect(LUX_CTX_FIELDS.map((f) => f.name)).toEqual(fields('LuxCtx'));
+    expect(LUX_FRAME_FIELDS.map((f) => f.name)).toEqual(fields('LuxFrame'));
+  });
+});
+
 describe('templates', () => {
   it('has one template per executable flavour, in order', () => {
     expect(shaderTemplates().map((t) => t.flavour)).toEqual(['field', 'pixel', 'image']);
@@ -173,12 +196,9 @@ describe('templates', () => {
     }
   });
 
-  it('uses only prelude helpers that exist', () => {
-    expect(PRELUDE).toBeDefined();
-    const prelude = PRELUDE ?? '';
-    const helpers = new Set([...prelude.matchAll(/\bfn\s+(lux_\w+)/g)].map((m) => m[1]));
+  it('uses only prelude names that exist', () => {
     for (const t of shaderTemplates()) {
-      for (const m of t.source.matchAll(/\b(lux_\w+)\s*\(/g)) expect(helpers.has(m[1])).toBe(true);
+      for (const m of t.source.matchAll(/\b(lux_\w+)/g)) expect(PRELUDE_NAMES.has(m[1] ?? '')).toBe(true);
     }
   });
 
