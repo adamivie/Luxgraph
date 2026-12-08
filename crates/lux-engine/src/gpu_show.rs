@@ -683,6 +683,7 @@ fn owner_label(owner: &GraphOwner) -> String {
         GraphOwner::Transition { track } => format!("transition on track {track}"),
         GraphOwner::Modulator { id } => format!("modulator {id}"),
         GraphOwner::Preview { session, .. } => format!("editor preview of session {session}"),
+        _ => "another owner".to_owned(),
     }
 }
 
