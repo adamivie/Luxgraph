@@ -121,6 +121,7 @@ export async function startMockEngineServer(opts: MockEngineServerOptions = {}):
   if (opts.stage !== undefined) doc['stage'] = opts.stage;
   if (opts.clipSlots === true) withClipSlots(doc);
   const m1a = mod.createM1aEngine({
+    valuesOnOpen: true,
     ...(opts.stage === undefined && opts.clipSlots !== true ? {} : { doc }),
     ...(opts.gestureGraceMs === undefined ? {} : { gestureGraceMs: opts.gestureGraceMs }),
     ...(opts.sessionRetentionMs === undefined ? {} : { sessionRetentionMs: opts.sessionRetentionMs }),

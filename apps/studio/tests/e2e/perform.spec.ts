@@ -49,11 +49,10 @@ async function secondClient(browser: Browser, engine: { readonly url: string }, 
   return page;
 }
 
-/** Opens the engine connection dialog from the palette. */
+/** Opens the engine connection dialog from the project menu. */
 async function openConnection(page: Page): Promise<void> {
-  await page.keyboard.press('Control+k');
-  await page.getByRole('combobox').fill('Engine connection');
-  await page.keyboard.press('Enter');
+  await page.getByRole('button', { name: /^Project: / }).click();
+  await page.getByRole('menuitem', { name: 'Engine connection…' }).click();
   await expect(page.getByRole('dialog', { name: 'Engine connection' })).toBeVisible();
 }
 
@@ -90,20 +89,26 @@ async function drag(page: Page, name: string, dy: number, release = true): Promi
   if (release) await page.mouse.up();
 }
 
+async function downloadSnapshot(page: Page): Promise<{ readonly file: string; readonly rev: number; readonly doc: unknown }> {
+  await page.keyboard.press('Control+k');
+  await page.getByRole('combobox').fill('Download document snapshot');
+  await expect(page.getByRole('option').first()).toContainText('Download document snapshot');
+  const download = page.waitForEvent('download');
+  await page.keyboard.press('Enter');
+  const file = await download;
+  const { readFile } = await import('node:fs/promises');
+  const snap = JSON.parse(await readFile(await file.path(), 'utf8')) as { rev: number; doc: unknown };
+  return { file: file.suggestedFilename(), rev: snap.rev, doc: snap.doc };
+}
+
 test('exit 1: the downloaded snapshot equals the engine document', async ({ page, engine }) => {
   await connect(page, engine);
   await drag(page, 'Beams opacity', 40);
   await expect.poll(() => Number(engine.m1a.engine.getAt('/mixer/tracks/t2/mixer/opacity'))).toBeLessThan(1);
-  await page.keyboard.press('Control+k');
-  await page.getByRole('combobox').fill('Download document snapshot');
-  const download = page.waitForEvent('download');
-  await page.keyboard.press('Enter');
-  const file = await download;
-  expect(file.suggestedFilename()).toBe(`luxgraph-doc-rev${String(engine.m1a.engine.rev)}.json`);
-  const path = await file.path();
-  const { readFile } = await import('node:fs/promises');
-  const snap = JSON.parse(await readFile(path, 'utf8')) as { rev: number; doc: unknown };
-  expect(snap.rev).toBe(engine.m1a.engine.rev);
+  // The mirror catches up with the engine's rev (patches apply once per frame).
+  await expect.poll(async () => (await downloadSnapshot(page)).rev).toBe(engine.m1a.engine.rev);
+  const snap = await downloadSnapshot(page);
+  expect(snap.file).toBe(`luxgraph-doc-rev${String(engine.m1a.engine.rev)}.json`);
   expect(snap.doc).toEqual(engine.m1a.engine.getAt(''));
 });
 

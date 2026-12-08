@@ -189,6 +189,12 @@ export interface MockEngineOptions {
    * inside the grace keeps them. 0 finishes them at once.
    */
   readonly gestureGraceMs?: number;
+  /**
+   * A freshly opened `values` stream first reports every slot (the engine's
+   * Control tick does so within a frame). Off by default so unit tests count
+   * only the frames they emit.
+   */
+  readonly valuesOnOpen?: boolean;
   /** Patch history ring size in revs (01 §10.9: 2 000). */
   readonly ringSize?: number;
   readonly serverMinor?: number;
@@ -559,13 +565,14 @@ export class MockEngine {
       this.publish('presence', this.presenceMsg());
       const finish = (): void => {
         if (session.conn !== null) return; // resumed within the grace: the gestures carry on
-        let changed = false;
+        const touched: string[] = [];
         for (const [key, g] of [...this.gestures])
           if (g.client === session.clientId) {
             this.finishGesture(key, g);
-            changed = true;
+            touched.push(...g.paths.map((d) => d.live));
           }
-        if (changed) this.publishLive([]);
+        // The slots fall back to their document values (reported on the `values` stream).
+        if (touched.length > 0) this.publishLive(touched);
       };
       const grace = this.o.gestureGraceMs ?? 0;
       if (grace <= 0) finish();
@@ -691,7 +698,7 @@ export class MockEngine {
         const id = this.nextStream++;
         this.sessionOf(c).streams.set(id, { kind: String(p['kind']), params: p['params'], forceKeyframes: 0 });
         // After the reply: the client knows the stream id before the first frame.
-        if (p['kind'] === 'values')
+        if (p['kind'] === 'values' && this.o.valuesOnOpen === true)
           setTimeout(() => {
             this.emitAllValues();
           }, 0);
@@ -901,6 +908,11 @@ export class MockEngine {
         session = s;
         resume = 'ok';
         replay = this.ring.filter((x) => x.rev > docRev);
+        // The kept `values` stream reports the current slots on the next tick.
+        if (this.o.valuesOnOpen === true)
+          setTimeout(() => {
+            this.emitAllValues();
+          }, 0);
       } else {
         resume = 'resync_required';
       }
