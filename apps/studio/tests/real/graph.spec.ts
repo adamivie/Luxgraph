@@ -184,6 +184,8 @@ test('07 §27.6 test 8: 12 visible nodes → ≤ 8 node taps; none change during
   engine,
   probe,
 }) => {
+  // Twelve live thumbnails under software rendering on a shared runner: more than the default.
+  test.setTimeout(180_000);
   const errors = trackErrors(page);
   const graph = ulid('GR', 2);
   // Three rows of plasma → hue shift → brightness → hue shift (compact filter cards, so all
