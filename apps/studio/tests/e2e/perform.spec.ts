@@ -122,6 +122,11 @@ test('exit 3: a fader drag is one undo entry and undo restores the value', async
   await drag(page, 'Beams opacity', 60);
   await expect.poll(() => Number(engine.m1a.engine.getAt('/mixer/tracks/t2/mixer/opacity'))).toBeLessThan(1);
   expect(engine.m1a.undoLabels().length - before).toBe(1);
+  // The Studio has the commit (its fader shows the committed value) before undo is asked for.
+  const committed = Number(engine.m1a.engine.getAt('/mixer/tracks/t2/mixer/opacity'));
+  await expect
+    .poll(async () => Number(await page.getByRole('slider', { name: 'Beams opacity' }).getAttribute('aria-valuenow')))
+    .toBeCloseTo(committed, 5);
   await page.keyboard.press('Control+k');
   await page.getByRole('combobox').fill('undo');
   await expect(page.getByRole('option').first()).toContainText('Undo');

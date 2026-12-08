@@ -20,11 +20,15 @@ export class WsProxy {
   private readonly sockets = new Set<WebSocket>();
   private blocked = false;
 
-  private constructor(
-    private readonly server: Server,
-    private readonly wss: WebSocketServer,
-    readonly url: string,
-  ) {}
+  private readonly server: Server;
+  private readonly wss: WebSocketServer;
+  readonly url: string;
+
+  private constructor(server: Server, wss: WebSocketServer, url: string) {
+    this.server = server;
+    this.wss = wss;
+    this.url = url;
+  }
 
   static async start(target: { readonly port: number }): Promise<WsProxy> {
     const upstream = `127.0.0.1:${String(target.port)}`;
