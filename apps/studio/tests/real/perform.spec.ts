@@ -14,7 +14,7 @@ import { expect, expectLive, openStudio, palette, test, trackErrors, undoHistory
  * - the blend menu and mute are document edits the engine applies, and a
  *   muted show is black on the wire;
  * - meters and clips say they are not served / read-only while the engine
- *   does not advertise `meters.v1` / `clips.v1` (D1 / B10 land with M1d);
+ *   does not advertise `meters.v1` / `clips.v1`;
  * - the show lock (`sys.config.set`, B9) set from Show mode moves another
  *   client to Show (W6): editing views and undo are refused with the reason,
  *   Show's live overrides still work; unlocking offers the way back;
@@ -104,11 +104,12 @@ test('Perform: an opacity drag is live while it moves and one undo entry; blend 
     await page.getByRole('button', { name: 'Mute Rainbow chase', exact: true }).click();
     await expect.poll(() => recv.latest()?.sum ?? 0, { message: 'unmuting lights the wire again' }).toBeGreaterThan(0);
 
-    // This engine does not advertise meters.v1 / clips.v1 yet (D1 / B10 land with M1d):
-    // Perform says so instead of showing dead meters or launch buttons.
+    // Meters and clip launch follow what the engine advertises (meters.v1 / clips.v1): without
+    // them Perform says so instead of showing dead meters or launch buttons.
     const perform = page.getByTestId('perform-mode');
-    await expect(perform.getByText('not served')).toBeVisible();
-    await expect(perform.getByText('read-only')).toBeVisible();
+    if (probe.serverFeatures.includes('meters.v1')) await expect(perform.getByText('not served')).toHaveCount(0);
+    else await expect(perform.getByText('not served')).toBeVisible();
+    if (!probe.serverFeatures.includes('clips.v1')) await expect(perform.getByText('read-only')).toBeVisible();
     expect(errors).toEqual([]);
   } finally {
     await recv.stop();

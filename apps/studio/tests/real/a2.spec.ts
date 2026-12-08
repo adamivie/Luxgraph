@@ -247,9 +247,14 @@ test('exit 6: a preempted fader names the client that took it', async ({ page, e
   await editor.context().close();
 });
 
-test('W7: Perform strip meters report real levels from the engine', async ({ page, engine }) => {
+test('W7: Perform strip meters report real levels when the engine serves meters', async ({ page, engine, probe }) => {
   await openStudio(page, engine, 'perform');
   const perform = page.getByTestId('perform-mode');
+  if (!probe.serverFeatures.includes('meters.v1')) {
+    // An engine without D1 meters: Perform says so instead of drawing dead meters.
+    await expect(perform.getByText('not served')).toBeVisible();
+    return;
+  }
   await expect(perform.getByText('live', { exact: true })).toBeVisible();
   await expect
     .poll(async () => Number((await perform.locator('[data-level]').first().getAttribute('data-level')) ?? '0'), {

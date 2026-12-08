@@ -49,6 +49,8 @@ export class EngineProbe {
   private decoded = 0;
   private decodeErrors: string[] = [];
   private closed = false;
+  /** Features the engine advertised in its `session.hello` reply (`meters.v1`, `clips.v1`, …). */
+  serverFeatures: readonly string[] = [];
   /** Latest params per notification method (`live.state`, `ctl.slots`, …) once subscribed. */
   private readonly notes = new Map<string, unknown>();
 
@@ -83,12 +85,15 @@ export class EngineProbe {
       ws.once('error', reject);
     });
     const probe = new EngineProbe(ws);
-    await probe.call('session.hello', {
+    const hello = await probe.call('session.hello', {
       protocol: { major: 1, minor: 0 },
       client: { name: 'e2e-probe', version: '0', kind: 'script' },
       auth: { token: engine.ownerToken },
       features: ['binary.v1'],
     });
+    if (isRecord(hello) && Array.isArray(hello['features'])) {
+      probe.serverFeatures = hello['features'].filter((f): f is string => typeof f === 'string');
+    }
     await probe.call('stream.open', { kind: 'pixels', rate_hz: 20, params: { tap: 'master', format: 'rgb8' } });
     return probe;
   }
