@@ -5,3 +5,6 @@ test-results/
 src/gen/
 **/__screenshots__/
 pnpm-lock.yaml
+# Tauri shell (M1c-B3): generated capability schemas and staged sidecar binaries.
+src-tauri/gen/
+src-tauri/binaries/

@@ -1349,6 +1349,62 @@ pub struct ShaderEnableResult {
     pub was_suspect: bool,
 }
 
+/// `shader.status` params (M1c-B3): the build state of a graph's WGSL shader nodes, for the
+/// shader code editor (07 §8.11, 02 §10.4 F3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShaderStatusParams {
+    /// Graph id (its top-level shader nodes are reported).
+    pub graph: String,
+}
+
+/// How a shader node is running (M1c-B3; 02 §10.4, M1c-B1 §6 step 4 and §7.2).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShaderBuildState {
+    /// The current source reflects and nothing reports a problem with its build.
+    Ok,
+    /// The stored source does not reflect (e.g. a project saved with a broken source): the
+    /// node renders black; `diagnostics` holds the reflection errors with spans.
+    Invalid,
+    /// The engine runs on the CPU backend: shader nodes are GPU-only and render black
+    /// (`E0501`) until a GPU backend is active (`engine.gpu_retry`).
+    CpuBackend,
+    /// The shader was running when the GPU was lost (`W0704`): it builds black until
+    /// `shader.enable {ty}`.
+    Suspect,
+    /// The GPU rejected the current version; its last good version keeps running until the
+    /// new one builds (02 §10.4 F3, "last good version running").
+    RejectedLastGood,
+    /// The GPU rejected the current version and there is no last good version (this
+    /// process never built one): the node renders black until the source is fixed.
+    RejectedBlack,
+}
+
+/// One shader node's build state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShaderNodeStatus {
+    /// Node id.
+    pub node: String,
+    /// The node's type ref (`user.shader:<sha256>`), the `ty` of `shader.enable`.
+    pub ty: String,
+    /// How it runs. Precedence when several apply: `invalid`, `cpu_backend`, `suspect`,
+    /// `rejected_last_good` / `rejected_black`, `ok`.
+    pub state: ShaderBuildState,
+    /// The diagnostics behind `state`, plus a hot-reload file rejection (the `.wgsl` file
+    /// on disk does not reflect; the document keeps the last good source).
+    #[serde(default)]
+    pub diagnostics: Vec<wire::Diagnostic>,
+}
+
+/// `shader.status` result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ShaderStatusResult {
+    /// The installed epoch's backend.
+    pub backend: RenderBackendKind,
+    /// Every top-level shader node of the graph, in node order.
+    pub nodes: Vec<ShaderNodeStatus>,
+}
+
 /// `engine.gpu_retry` result (01 §8.4, E9): the operator retry of the GPU backend after a
 /// device loss (also after the automatic re-creation attempts are exhausted).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]

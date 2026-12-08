@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-engine-logs-tail"
+description = "Enables the engine_logs_tail command without any pre-configured scope."
+commands.allow = ["engine_logs_tail"]
+
+[[permission]]
+identifier = "deny-engine-logs-tail"
+description = "Denies the engine_logs_tail command without any pre-configured scope."
+commands.deny = ["engine_logs_tail"]

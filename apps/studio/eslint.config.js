@@ -32,7 +32,10 @@ const MODULE_DEPS = {
   viewport: ['preview'],
   views: ['design', 'net', 'preview', 'state', 'router', 'shell', 'model', 'viewport'],
   routes: ['shell', 'design', 'router', 'views'],
-  app: ['routes', 'router', 'design', 'state', 'shell', 'net', 'preview'],
+  // M1c-B3 (docs/dev/M1c-B3.md §4.7): the Tauri implementation of the shell's DesktopHost; only
+  // `app` (the composition root) wires it in, and `@tauri-apps/api` is imported nowhere else.
+  platform: ['shell', 'net'],
+  app: ['routes', 'router', 'design', 'state', 'shell', 'net', 'preview', 'platform'],
 };
 const MODULES = Object.keys(MODULE_DEPS);
 
@@ -43,6 +46,7 @@ const MODULE_BANNED_PACKAGES = {
   preview: ['react', 'react-dom', 'zustand'],
   model: ['react', 'react-dom', 'zustand', '@vanilla-extract/css'],
   viewport: ['react', 'react-dom', 'zustand', '@vanilla-extract/css'],
+  platform: ['react', 'react-dom', 'zustand', '@vanilla-extract/css'],
 };
 
 /**
@@ -92,7 +96,18 @@ function boundaryRule(mod) {
 
 export default defineConfig(
   {
-    ignores: ['dist/**', 'node_modules/**', 'playwright-report/**', 'test-results/**', 'src/gen/**', '**/*.d.ts'],
+    ignores: [
+      'dist/**',
+      'node_modules/**',
+      'playwright-report/**',
+      'test-results/**',
+      'src/gen/**',
+      '**/*.d.ts',
+      // The Tauri shell (Rust; M1c-B3): generated schemas, staged sidecar binaries, icons.
+      'src-tauri/gen/**',
+      'src-tauri/binaries/**',
+      'src-tauri/icons/**',
+    ],
   },
   {
     linterOptions: { reportUnusedDisableDirectives: 'error' },
@@ -138,6 +153,7 @@ export default defineConfig(
       'tests/e2e/**/*.ts',
       'tests/real/**/*.ts',
       'tests/visual/**/*.ts',
+      'src-tauri/scripts/**/*.mjs',
     ],
     languageOptions: { globals: { ...globals.node } },
   },

@@ -214,3 +214,6 @@ export * from './api';
 
 // Graph (02, node editor: M1c part B, docs/dev/M1c-B2-node-editor.md).
 export * from './graph';
+
+// WGSL shader code editor (M1c-B3, docs/dev/M1c-B3.md §3).
+export * from './shader';

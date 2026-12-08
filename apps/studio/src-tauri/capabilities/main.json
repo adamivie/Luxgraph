@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The Studio's main window (bundled assets only; no remote URL gets IPC). Only the app's own commands and event listening.",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-engine-endpoint",
+    "allow-engine-status",
+    "allow-engine-restart",
+    "allow-engine-stop",
+    "allow-engine-logs-tail",
+    "allow-engine-connect-remote",
+    "allow-engine-pair",
+    "allow-quit-decision",
+    "allow-menu-sync"
+  ]
+}
