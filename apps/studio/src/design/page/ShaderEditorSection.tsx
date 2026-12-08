@@ -141,7 +141,7 @@ interface BannerDemo {
   readonly actions: readonly string[];
 }
 
-/** One banner per build state (the copy of `model/shader/status.ts`). */
+/** One banner per build state (abridged copy of `model/shader/status.ts`). */
 const BANNERS: readonly BannerDemo[] = [
   {
     state: 'rejected_last_good',
