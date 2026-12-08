@@ -43,6 +43,7 @@ browser. The page connects by itself: no token to copy (see §8). Faders, undo/r
 | `--studio-dir DIR`                                                               | Serve this Studio build instead of the discovered one                                                    |
 | `--allow-host HOST`, `--allow-origin ORIGIN`, `--no-local-pairing`               | Network access, see §8                                                                                   |
 | `--arm`, `--play`, `--hz`, `--bpm`, `--safe-mode`, `--force-unlock`, `--threads` | As for `run`                                                                                             |
+| `--sidecar`                                                                      | Desktop shell mode: API only (no web UI, no browser, no launch link); the desktop app uses it            |
 
 **Which Studio build is served**, first match wins:
 
@@ -96,6 +97,42 @@ engine. They run one at a time (fixed UDP ports). `LUX_ENGINE_BIN` / `LUX_RECV_B
 binaries (default `target/debug/`). The GPU runs use `--gpu auto` and fall back to the CPU without
 an adapter; `LUX_REQUIRE_GPU=1` makes them use `--gpu require`, so they fail instead. CI runs the
 suite in the `studio-real` job, which installs lavapipe and sets `LUX_REQUIRE_GPU=1`.
+
+### The desktop app (Tauri, M1c-B3)
+
+The desktop app (`apps/studio/src-tauri`, its own Cargo workspace) wraps the same Studio build
+in a native window and runs the engine for you: it attaches to an engine already running for
+this user (found through the runtime file, §7), or starts `lux-engine studio --sidecar --port 0`
+next to itself, restarts it after a crash (1 s, 2 s, 4 s; more than 3 restarts in 120 s → it
+stops and says why), and connects with the engine's owner token (no pairing on this machine).
+
+```sh
+# Linux needs WebKitGTK: libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev
+pnpm -C apps/studio tauri:dev          # stage the engine sidecar, then `tauri dev` (Vite + hot reload)
+pnpm -C apps/studio tauri:build        # release engine + release app bundle (.deb/.AppImage, .app/.dmg, NSIS/MSI)
+pnpm -C apps/studio tauri:smoke        # headless launch check (xvfb-run on Linux without a display)
+```
+
+All cargo builds share the target dir: `CARGO_TARGET_DIR=<repo>/target`.
+`tauri:stage-engine` (`src-tauri/scripts/stage-engine.mjs [--release] [--target T]`) builds
+`lux-engine` and copies it to `src-tauri/binaries/lux-engine-<target-triple>`, which
+`tauri-build` requires even for `cargo build`/`clippy` of the desktop workspace.
+
+- **Project:** the first non-flag argument (`lux-studio ~/shows/tonight`) or
+  `LUX_STUDIO_PROJECT`; else the engine's default project.
+- **Engine chip** (status bar): running / starting / restarting n of 3 with a countdown /
+  stopped / failed / remote. Its popover shows the pid, project and address, **Restart**,
+  **Restart in safe mode** and the engine log (the last 200 lines; logs are kept in
+  `<app log dir>/engine/`, the newest 10).
+- **Quitting with the show running:** with outputs armed or the transport playing, the Studio
+  asks: **Quit Studio, keep show running** (default; the engine keeps running and the next
+  launch attaches to it), **Stop engine and quit**, or Cancel. With nothing live, the engine it
+  started is stopped. An engine it did not start is never stopped by quitting.
+- **Remote engines:** "Connect to another engine…" (or the connection dialog) pairs with a
+  code; the pairing request goes through the app.
+- **Native menus** run the same Studio commands as the palette and the shortcuts.
+- **Environment:** `LUX_ENGINE_BIN` (engine to start), `LUX_STUDIO_LOG` (log filter, e.g.
+  `debug`), `LUX_STUDIO_SMOKE=1` (smoke builds only).
 
 ## 1. Build
 

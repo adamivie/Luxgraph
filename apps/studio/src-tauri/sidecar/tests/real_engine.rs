@@ -89,9 +89,18 @@ impl Sandbox {
     fn env(&self) -> Vec<(OsString, OsString)> {
         let run = self.path("run").into_os_string();
         let mut env = vec![
-            ("LUXGRAPH_DATA_DIR".into(), self.path("data").into_os_string()),
-            ("LUXGRAPH_CONFIG_DIR".into(), self.path("config").into_os_string()),
-            ("LUXGRAPH_CACHE_DIR".into(), self.path("cache").into_os_string()),
+            (
+                "LUXGRAPH_DATA_DIR".into(),
+                self.path("data").into_os_string(),
+            ),
+            (
+                "LUXGRAPH_CONFIG_DIR".into(),
+                self.path("config").into_os_string(),
+            ),
+            (
+                "LUXGRAPH_CACHE_DIR".into(),
+                self.path("cache").into_os_string(),
+            ),
             ("LUX_GPU".into(), "0".into()),
         ];
         if cfg!(target_os = "macos") {
@@ -123,7 +132,16 @@ impl Sandbox {
     /// An engine started independently of the manager (as an install engine would be).
     fn independent_engine(&self, project: Option<&Path>) -> Child {
         let mut cmd = Command::new(engine_bin());
-        cmd.args(["studio", "--sidecar", "--port", "0", "--gpu", "off", "--threads", "1"]);
+        cmd.args([
+            "studio",
+            "--sidecar",
+            "--port",
+            "0",
+            "--gpu",
+            "off",
+            "--threads",
+            "1",
+        ]);
         if let Some(p) = project {
             cmd.arg("--project").arg(p);
         }
@@ -163,7 +181,12 @@ fn collect() -> (EventSink, Seen) {
 }
 
 /// Waits until a notice after index `from` matches; returns its index.
-fn wait_notice(seen: &Seen, from: usize, what: &str, pred: impl Fn(&SidecarNotice) -> bool) -> usize {
+fn wait_notice(
+    seen: &Seen,
+    from: usize,
+    what: &str,
+    pred: impl Fn(&SidecarNotice) -> bool,
+) -> usize {
     let deadline = Instant::now() + WAIT;
     loop {
         {
@@ -257,7 +280,9 @@ fn spawns_attaches_survives_a_kill_and_stops_cleanly() {
     assert!(spawned);
     assert_eq!(ep.pid, pid1);
     assert!(
-        ep.project.as_deref().is_some_and(|p| p.contains("first-light")),
+        ep.project
+            .as_deref()
+            .is_some_and(|p| p.contains("first-light")),
         "{:?}",
         ep.project
     );
@@ -276,7 +301,9 @@ fn spawns_attaches_survives_a_kill_and_stops_cleanly() {
     // A hard kill: Lost → Restarted(1) → Attached with a new pid and a new token.
     let mark = seen.lock().unwrap().len();
     kill_hard(pid1);
-    wait_notice(&seen, mark, "lost", |n| matches!(n.event, Some(SidecarEvent::Lost { .. })));
+    wait_notice(&seen, mark, "lost", |n| {
+        matches!(n.event, Some(SidecarEvent::Lost { .. }))
+    });
     wait_notice(&seen, mark, "restarted", |n| {
         matches!(n.event, Some(SidecarEvent::Restarted { attempt: 1 }))
     });
@@ -322,23 +349,40 @@ fn user_stop_terminates_and_restart_in_safe_mode() {
     let (pid1, _) = attached(&seen.lock().unwrap()[i]).unwrap();
     let (ep, _) = m.endpoint().unwrap();
     assert!(
-        ep.project.as_deref().is_some_and(|p| p.ends_with("project")),
+        ep.project
+            .as_deref()
+            .is_some_and(|p| p.ends_with("project")),
         "{:?}",
         ep.project
     );
 
     let mark = seen.lock().unwrap().len();
     m.restart(true);
-    wait_notice(&seen, mark, "safe mode", |n| matches!(n.event, Some(SidecarEvent::SafeMode)));
-    let i = wait_notice(&seen, mark, "attached in safe mode", |n| attached(n).is_some());
+    wait_notice(&seen, mark, "safe mode", |n| {
+        matches!(n.event, Some(SidecarEvent::SafeMode))
+    });
+    let i = wait_notice(&seen, mark, "attached in safe mode", |n| {
+        attached(n).is_some()
+    });
     let (pid2, _) = attached(&seen.lock().unwrap()[i]).unwrap();
     assert_ne!(pid1, pid2);
-    assert!(!lux_sidecar::process::pid_alive(pid1), "the old engine was terminated");
-    assert!(matches!(m.status(), StatusView::Attached { safe_mode: true, .. }));
+    assert!(
+        !lux_sidecar::process::pid_alive(pid1),
+        "the old engine was terminated"
+    );
+    assert!(matches!(
+        m.status(),
+        StatusView::Attached {
+            safe_mode: true,
+            ..
+        }
+    ));
 
     let mark = seen.lock().unwrap().len();
     m.stop();
-    wait_notice(&seen, mark, "stopped", |n| matches!(n.event, Some(SidecarEvent::Stopped { .. })));
+    wait_notice(&seen, mark, "stopped", |n| {
+        matches!(n.event, Some(SidecarEvent::Stopped { .. }))
+    });
     assert!(!lux_sidecar::process::pid_alive(pid2));
     m.shutdown();
 }
@@ -353,7 +397,10 @@ fn attaches_to_an_independent_engine_and_never_restarts_it() {
         if let Some((_, f)) = RuntimeFile::live_in(&sb.runtime_dir()).into_iter().next() {
             break f;
         }
-        assert!(Instant::now() < deadline, "the independent engine never wrote its runtime file");
+        assert!(
+            Instant::now() < deadline,
+            "the independent engine never wrote its runtime file"
+        );
         std::thread::sleep(Duration::from_millis(50));
     };
     assert_eq!(first.pid, engine.id());
@@ -361,25 +408,38 @@ fn attaches_to_an_independent_engine_and_never_restarts_it() {
     let (sink, seen) = collect();
     let m = SidecarManager::start(sb.config(), sink).unwrap();
     let i = wait_notice(&seen, 0, "attached", |n| attached(n).is_some());
-    assert_eq!(attached(&seen.lock().unwrap()[i]), Some((engine.id(), false)));
+    assert_eq!(
+        attached(&seen.lock().unwrap()[i]),
+        Some((engine.id(), false))
+    );
     // Stop and restart are refused for it: stop is a no-op, restart reconnects to it.
     m.stop();
     let mark = seen.lock().unwrap().len();
     m.restart(false);
     let i = wait_notice(&seen, mark, "re-attached", |n| attached(n).is_some());
-    assert_eq!(attached(&seen.lock().unwrap()[i]), Some((engine.id(), false)));
+    assert_eq!(
+        attached(&seen.lock().unwrap()[i]),
+        Some((engine.id(), false))
+    );
     assert!(lux_sidecar::process::pid_alive(engine.id()));
 
     // It dies: lost, then probing — no engine of our own within the re-attach window.
     let mark = seen.lock().unwrap().len();
     engine.kill().unwrap();
     engine.wait().unwrap();
-    wait_notice(&seen, mark, "lost", |n| matches!(n.event, Some(SidecarEvent::Lost { .. })));
+    wait_notice(&seen, mark, "lost", |n| {
+        matches!(n.event, Some(SidecarEvent::Lost { .. }))
+    });
     assert_eq!(m.status(), StatusView::Probing);
     // It comes back (a service manager restarting it): re-attached, still not ours.
     let mut again = sb.independent_engine(None);
-    let i = wait_notice(&seen, mark, "attached to the new engine", |n| attached(n).is_some());
-    assert_eq!(attached(&seen.lock().unwrap()[i]), Some((again.id(), false)));
+    let i = wait_notice(&seen, mark, "attached to the new engine", |n| {
+        attached(n).is_some()
+    });
+    assert_eq!(
+        attached(&seen.lock().unwrap()[i]),
+        Some((again.id(), false))
+    );
     assert!(
         !seen.lock().unwrap()[mark..]
             .iter()
@@ -452,8 +512,18 @@ fn a_locked_project_fails_without_retries() {
     let other = Sandbox::new();
     let mut holder = {
         let mut cmd = Command::new(engine_bin());
-        cmd.args(["studio", "--sidecar", "--port", "0", "--gpu", "off", "--threads", "1", "--project"])
-            .arg(&project);
+        cmd.args([
+            "studio",
+            "--sidecar",
+            "--port",
+            "0",
+            "--gpu",
+            "off",
+            "--threads",
+            "1",
+            "--project",
+        ])
+        .arg(&project);
         for (k, v) in other.env() {
             cmd.env(k, v);
         }

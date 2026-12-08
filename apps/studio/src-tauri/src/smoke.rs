@@ -53,7 +53,11 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         .name("lux-smoke-deadline".to_owned())
         .spawn(move || {
             std::thread::sleep(TIMEOUT);
-            finish(&app, false, &format!("no report within {} s", TIMEOUT.as_secs()));
+            finish(
+                &app,
+                false,
+                &format!("no report within {} s", TIMEOUT.as_secs()),
+            );
         })?;
     Ok(())
 }

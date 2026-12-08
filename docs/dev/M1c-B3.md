@@ -387,7 +387,7 @@ Spawning ──timeout / exit 3,4,5 / spawn error──► Failed(reason, log ta
 Attached ──exit≠0 or /health fails 3× (1 s apart), spawned_by_us──► Restarting{n} ──backoff 1 s, 2 s, 4 s──► Spawning
 Restarting ──more than 3 restarts within 120 s──► Failed(CrashLoop)
 Attached ──exit 0 (sys.shutdown)──► Stopped                                       "Start engine"
-Attached (not ours) ──/health fails 3×──► Probing (re-attach to whatever runs next; never respawn an install engine)
+Attached (not ours) ──/health fails 3×──► Probing (re-attach to whatever runs next, re-probing for 10 s; never respawn an install engine)
 any ──"Connect to remote engine…"──► External{url}
 ```
 
@@ -397,7 +397,8 @@ any ──"Connect to remote engine…"──► External{url}
 * **Supervisor thread** (`manager.rs`, `lux-sidecar`): performs actions, waits on a `Condvar`
   with the next deadline (no sleeps), polls `Child::try_wait` each tick for spawned engines,
   publishes events through the sink (`app.emit("sidecar://event", …)`).
-* **Spawn** (`process.rs`): `lux-engine run --sidecar --port 0 [--project P] [--safe-mode]`;
+* **Spawn** (`process.rs`): `lux-engine studio --sidecar --port 0 [--project P] [--safe-mode]`
+  (`--sidecar`: API only, no web UI, no browser, no launch link; §8);
   Unix `process_group(0)`, Windows `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS |
   CREATE_NO_WINDOW`; stdin null; stdout + stderr **appended to a log file**
   (`<app_log_dir>/engine/engine-<ts>-<pid>.log`, last 10 kept). Not a pipe: the engine must
@@ -411,11 +412,12 @@ any ──"Connect to remote engine…"──► External{url}
 * **Health** (`health.rs`): `GET http://127.0.0.1:<port>/api/v1/health`, 1 s timeout, ureq
   without TLS; `degraded` and `safe_mode` count as alive.
 * **Which engine to attach to:** the live runtime files (valid schema, pid alive, `/health`
-  ok); prefer the one whose `project` is the last project this Studio opened, else the lowest
-  port. Several engines → the engine chip's popover lists them (switching is a reconnect).
+  ok); prefer the one whose `project` is the project the Studio was started with, else the
+  lowest port.
 * **Commands** (each granted explicitly): `engine_endpoint`, `engine_status`,
   `engine_restart{safeMode}`, `engine_stop`, `engine_logs_tail{lines}`,
-  `engine_connect_remote{url}`, `engine_pair{url, code, deviceName}`, `quit_decision{choice}`,
+  `engine_connect_remote{url}` (empty `url`: back to the local engine), `engine_pair{url, code,
+  deviceName}`, `quit_decision{choice}` (`asking` / `cancel` / `keep_engine` / `stop_engine`),
   `menu_sync{state}`; `smoke_report{ok, detail}` only with the `smoke` feature.
 
 ### 4.5 Quit with the show running (07 §2.2)
@@ -426,15 +428,17 @@ any ──"Connect to remote engine…"──► External{url}
 2. The Studio's `QuitDialog` knows `engine.status` (armed, playing):
    * spawned engine, nothing armed or playing → send `sys.shutdown`, answer `stop_engine`
      (spec: "With nothing armed the engine is stopped");
-   * armed or playing → dialog: **"Quit Studio, keep show running"** (default, focused),
-     "Stop engine and quit" (sends `sys.shutdown`, answers `stop_engine`), Cancel;
+   * armed or playing, or the window is not in a session with the shell's engine (it cannot
+     tell) → it answers `asking` at once, then shows the dialog: **"Quit Studio, keep show
+     running"** (default, focused), "Stop engine and quit" (sends `sys.shutdown`, answers
+     `stop_engine`), Cancel (Escape);
    * engine not spawned by this shell (install engine, attached, remote) → the Studio quits;
      the engine is never stopped by quitting (07 §2.2 rule).
 3. `stop_engine`: the shell waits for the spawned child to exit (≤ 10 s), then terminates it
    (SIGTERM → clean shutdown with the clean marker; Windows `TerminateProcess` after the
    grace, autosave recovers), then exits. `keep_engine`: the shell exits; the detached engine
    keeps running and the next Studio attaches to it through the runtime file.
-4. No answer within 5 s (hung page): a native dialog (tauri-plugin-dialog) with the same
+4. No answer and no `asking` within 5 s (hung page): a native dialog (tauri-plugin-dialog) with the same
    choices; "Stop engine" then terminates the spawned engine, since the page cannot send
    `sys.shutdown`.
 
@@ -461,8 +465,21 @@ At runtime `process::bundled_engine` resolves the engine next to `current_exe()`
   `edit.undo`, `edit.redo`, `palette.open`, `output.blackout`, `output.panic`,
   `transport.toggle`, `help.shortcuts`, view mode switches, `engine.retry`, …); the Studio runs
   them through `CommandRegistry`, so menus and shortcuts share one implementation; `menu_sync`
-  keeps enabled/checked states in step. Accelerators are shown in the menu; where the webview
-  owns the shortcut the native accelerator is display-only (no double fire).
+  keeps enabled states in step (deduplicated). Studio items have no native accelerators (§8);
+  only Quit has Cmd/Ctrl+Q.
+* `desktopConnection`: the shell's engine is reached in `token` mode with a token store that
+  reads the owner token from `engine_endpoint` on every attempt (a restart, even on the same
+  port, is picked up by the ordinary reconnect; an attempt during a restart waits for it, up
+  to 30 s). Any other address is a remote engine: device pairing, with `POST /api/v1/pair`
+  sent by the shell (`engine_pair`) through a `fetch` adapter (`createEngineConnection`
+  gained an additive `fetch` option), and the shell told (`engine_connect_remote`) so the
+  chip shows "Remote".
+* `desktopSession`: whenever the shell reports `attached`, the window connects to that
+  endpoint; in smoke mode it reports to the shell once the session is live with a document,
+  or when the engine failed.
+* `DesktopEngineScreen` replaces the web connection screen until the first live session:
+  starting / restarting / failed in plain words, Start / Start in safe mode / engine log, and
+  "Connect to another engine…" (the ordinary connection panel).
 
 ### 4.8 Security configuration
 
@@ -489,21 +506,19 @@ At runtime `process::bundled_engine` resolves the engine next to `current_exe()`
 |---|---|---|---|
 | Unit | state machine (every transition, backoff, window), runtime file parse/validate (schema, stale pid, malformed, token redaction in `Debug`), args, log tail/prune, health parse | `sidecar/src/*` `#[cfg(test)]` | Linux, macOS, Windows |
 | Integration (real engine) | spawn on a temp copy of `examples/first-light` with runtime/data/config dirs redirected → Attached; owner token opens a WebSocket session; SIGKILL / `TerminateProcess` → Restarting → Attached with a new pid; `sys.shutdown` → Stopped; attach to an engine started independently (`spawned_by_us: false`) and never restart it; stale runtime file ignored; a binary that exits 1 at once → CrashLoop → Failed; exit 4 (project locked) → Failed without retries | `sidecar/tests/real_engine.rs` (engine from `LUX_ENGINE_BIN` or the target dir; fails with instructions, never skips) | Linux, macOS, Windows |
-| App unit | menu table ids exist in the Studio registry (reads `builtins.ts` ids from a JSON the Studio test emits), event names equal the TS mirror, quit phase transitions | `src-tauri/src/*` tests; `src/platform/events.test.ts` | all |
-| Headless launch | `lux-studio` built with `--features smoke`, `LUX_STUDIO_SMOKE=1`, `LUX_ENGINE_BIN` set: the app starts, spawns the engine, the Studio connects and reports `smoke_report{ok:true}` once `session.hello` succeeded and the doc snapshot arrived; exit 0 within 60 s | `src-tauri/scripts/smoke.mjs` | Linux (`xvfb-run`), macOS, Windows (runner desktops) |
-| WebDriver (Linux) | `tauri-driver` + `WebKitWebDriver` under xvfb: the shell shows the Studio, the engine chip reads "Engine running", a fader edit round-trips, the quit dialog appears with outputs armed | `src-tauri/tests-webdriver/*.mjs` (W3C WebDriver over `fetch`, no WebdriverIO dependency) | Linux |
-| Studio unit | `DesktopHost` adapter narrowing, `EngineSidecarChip`, `QuitDialog` (all branches), `menuBridge` with a fake host (vitest + Testing Library + axe) | `src/platform/*.test.ts`, `src/shell/desktop/*.test.tsx` | all |
+| App unit | quit flow (every phase, including the `asking` acknowledgment), menu table (unique ids, every id is a literal in `builtins.ts` / a mode in `modes.ts`, enablement rules), event names and commands equal the TS mirror, IPC payload serde, remote URL validation | `src-tauri/src/*` `#[cfg(test)]` | all |
+| Headless launch | `lux-studio` built with `--features smoke`, `LUX_STUDIO_SMOKE=1`, the staged engine, a throwaway home / data / config / runtime dir: the app starts, spawns the engine, the Studio connects with the owner token and reports `smoke_report{ok:true}` once the session is live and the document loaded; the app stops the engine and exits 0 (60 s deadline in the app, 90 s in the script) | `src-tauri/scripts/smoke.mjs` (`pnpm tauri:smoke`) | Linux (`xvfb-run`), macOS, Windows (runner desktops) |
+| Studio unit | IPC narrowing of every Rust status shape, command arguments, error mapping (status / `PairError` / string), early unsubscribe; owner-token store (per-attempt token, waits for a restart); pairing through the shell; menu bridge (every native menu id is a registered command in the real registry, unknown ids warn once, deduplicated `menu_sync`); the desktop shell against the mock engine (start screen, connect with the owner token as `studio`, chip states and popover, restart / safe mode / log, failure screen, native menu commands, quit: nothing live stops without asking, armed asks with keep focused, cancel, stop sends `sys.shutdown`, engines not ours never stopped, smoke reports) | `src/platform/*.test.ts`, `src/shell/desktop/*.test.ts(x)` | all |
+| Visual + axe | §4.10, with an in-page fake of the Tauri IPC (`__TAURI_INTERNALS__`) whose engine is the mock engine | `tests/visual/desktop.spec.ts` | Linux (pinned image) |
 
 CI (`.github/workflows/ci.yml`, desktop-owned additions):
 
-* `desktop (ubuntu-latest | macos-latest | windows-latest)`: install the webkit packages on
+* `desktop (ubuntu-latest | macos-latest | windows-latest)`: the webkit packages and Xvfb on
   Linux; Rust 1.97.0; `pnpm install`; `pnpm -C apps/studio build`; `node
   apps/studio/src-tauri/scripts/stage-engine.mjs`; `cargo fmt --check`, `cargo clippy
   --workspace --all-targets --locked -- -D warnings` (with and without `--features smoke`),
-  `cargo test --workspace --locked` in `apps/studio/src-tauri`; the headless launch check;
-  `pnpm tauri build --debug --bundles <one per OS>` to prove packaging with the sidecar.
-* `desktop-webdriver (ubuntu-latest)`: the WebDriver smoke under xvfb.
-* The non-blocking latest-stable clippy job gains the desktop workspace.
+  `cargo test --workspace --locked` in `apps/studio/src-tauri`; the headless launch check.
+* `desktop-latest-stable` (non-blocking): clippy of the desktop workspace on the newest stable.
 
 ### 4.10 Goldens
 
@@ -512,8 +527,11 @@ rendered in the web build for goldens (pinned container, `pnpm -C apps/studio e2
 
 | Golden | Content |
 |---|---|
-| Engine chip | attached / starting / restarting 2 of 3 / failed (with the log well) / remote, in the status bar (desktop host faked through a test hook) |
-| Quit dialog | armed + playing (keep running default), nothing armed (spawned), attached engine |
+| Starting | the desktop start screen while the shell spawns the engine (`desktop-starting.png`) |
+| Status bar | the engine chip attached ("Engine: running") in the status bar (`desktop-statusbar.png`) |
+| Chip popover | pid, project, address, Restart / Restart in safe mode / engine log well (`desktop-chip-popover.png`) |
+| Failed | crash loop: reason, advice, Start / safe mode, the log well (`desktop-failed.png`) |
+| Quit dialog | outputs armed, "Quit Studio, keep show running" focused (`desktop-quit-dialog.png`) |
 
 ---
 
@@ -605,4 +623,9 @@ states sink, engine-driven glows, AA contrast and glyphs, reduced motion, low-FX
 | 07 §2.2 | backoff unspecified | 1 s, 2 s, 4 s; > 3 restarts in 120 s → `Failed` | spec limits, explicit delays |
 | 07 §2.4 | `sharedArrayBuffer: desktop yes (Tauri headers)` | not on WebKitGTK (custom scheme is not cross-origin isolated, verified §4.2); the Studio does not need it | measured |
 | 07 §2.3 | remote auth via `POST /api/v1/pair` from the page | through the shell (`engine_pair`) in the desktop build | the page origin is `tauri://localhost`; the engine sends no CORS headers, and `connect-src` stays free of `http(s):` |
+| 07 §2.2 | the shell spawns `lux-engine` | spawns `lux-engine studio --sidecar --port 0 [--project P]` | `run` requires `--project`; `studio --sidecar` opens the default project like `studio`, serves the API without the web UI, never opens a browser and never prints the launch link (additive flag in `lux-engine`'s CLI) |
+| 07 §2.2 | — | an attached engine this shell did not spawn that stops is re-probed for 10 s before the shell spawns its own | an install engine restarting (or a user restarting it) must not race a second engine for the project lock |
+| 07 §2.2 | webview answers the quit request | the webview acknowledges with `asking` as soon as its dialog shows; only a page that neither answers nor acknowledges within 5 s gets the native dialog | the user may take longer than 5 s to read the dialog; a hung page still gets the native fallback |
+| 07 §2.1 | native menus with accelerators | Studio items carry no native accelerators (only Quit has Cmd/Ctrl+Q); the Studio's own shortcut resolver handles keys | a native accelerator would fire twice (menu event + webview keydown) and steal keys from text fields (`Cmd+Z` in the shader editor) |
+| M1c-B3 §4.9 | WebDriver smoke (`tauri-driver`) and `tauri build --debug --bundles` in CI | not added | WebDriver is optional in the task; the headless smoke covers launch → spawn → owner-token session → document → clean stop on all three OSes. Bundling was not run here (disk), so it is not claimed |
 | 07 §2.1 | `Updater`, `CrashReporter`, `DeepLinks`, multi-window | not in B3 | M1 exit criteria need spawn/attach/restart only; later milestones |

@@ -21,7 +21,12 @@
     "e2e:real": "playwright test --project=real",
     "e2e:update": "playwright test --update-snapshots",
     "e2e:docker": "scripts/playwright-docker.sh",
-    "e2e:docker:update": "scripts/playwright-docker.sh --project=visual --update-snapshots"
+    "e2e:docker:update": "scripts/playwright-docker.sh --project=visual --update-snapshots",
+    "tauri": "tauri",
+    "tauri:stage-engine": "node src-tauri/scripts/stage-engine.mjs",
+    "tauri:dev": "node src-tauri/scripts/stage-engine.mjs && tauri dev",
+    "tauri:build": "node src-tauri/scripts/stage-engine.mjs --release && tauri build",
+    "tauri:smoke": "pnpm build && node src-tauri/scripts/stage-engine.mjs && node src-tauri/scripts/smoke.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",

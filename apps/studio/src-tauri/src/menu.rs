@@ -112,12 +112,32 @@ const fn after_separator(spec: MenuItemSpec) -> MenuItemSpec {
 pub const MENU_ITEMS: &[MenuItemSpec] = &[
     item("file.new", "New Project…", Group::File, Enable::Connected),
     item("file.open", "Open Project…", Group::File, Enable::Connected),
-    after_separator(item("file.save", "Save Project", Group::File, Enable::Connected)),
-    item("file.saveAs", "Save Project As…", Group::File, Enable::Connected),
-    item("file.recover", "Recover from Autosave…", Group::File, Enable::Connected),
+    after_separator(item(
+        "file.save",
+        "Save Project",
+        Group::File,
+        Enable::Connected,
+    )),
+    item(
+        "file.saveAs",
+        "Save Project As…",
+        Group::File,
+        Enable::Connected,
+    ),
+    item(
+        "file.recover",
+        "Recover from Autosave…",
+        Group::File,
+        Enable::Connected,
+    ),
     item("edit.undo", "Undo", Group::Edit, Enable::Undo),
     item("edit.redo", "Redo", Group::Edit, Enable::Redo),
-    after_separator(item("palette.open", "Search Commands…", Group::Edit, Enable::Always)),
+    after_separator(item(
+        "palette.open",
+        "Search Commands…",
+        Group::Edit,
+        Enable::Always,
+    )),
     item("mode.stage", "Stage", Group::View, Enable::Always),
     item("mode.content", "Content", Group::View, Enable::Always),
     item("mode.perform", "Perform", Group::View, Enable::Always),
@@ -130,27 +150,72 @@ pub const MENU_ITEMS: &[MenuItemSpec] = &[
         Group::View,
         Enable::Always,
     )),
-    item("view.resetLayout", "Reset Panel Layout", Group::View, Enable::Always),
-    item("view.lowFx", "Low Effects Mode", Group::View, Enable::Always),
-    item("view.reducedMotion", "Reduced Motion", Group::View, Enable::Always),
-    item("transport.toggle", "Play / Stop", Group::Engine, Enable::Connected),
-    item("transport.tap", "Tap Tempo", Group::Engine, Enable::Connected),
+    item(
+        "view.resetLayout",
+        "Reset Panel Layout",
+        Group::View,
+        Enable::Always,
+    ),
+    item(
+        "view.lowFx",
+        "Low Effects Mode",
+        Group::View,
+        Enable::Always,
+    ),
+    item(
+        "view.reducedMotion",
+        "Reduced Motion",
+        Group::View,
+        Enable::Always,
+    ),
+    item(
+        "transport.toggle",
+        "Play / Stop",
+        Group::Engine,
+        Enable::Connected,
+    ),
+    item(
+        "transport.tap",
+        "Tap Tempo",
+        Group::Engine,
+        Enable::Connected,
+    ),
     after_separator(item(
         "output.arm",
         "Arm / Disarm Outputs",
         Group::Engine,
         Enable::Connected,
     )),
-    item("output.blackout", "Blackout", Group::Engine, Enable::Connected),
-    item("output.panic", "Panic: Stop All Output", Group::Engine, Enable::Connected),
+    item(
+        "output.blackout",
+        "Blackout",
+        Group::Engine,
+        Enable::Connected,
+    ),
+    item(
+        "output.panic",
+        "Panic: Stop All Output",
+        Group::Engine,
+        Enable::Connected,
+    ),
     after_separator(item(
         "engine.connection",
         "Engine Connection…",
         Group::Engine,
         Enable::Always,
     )),
-    item("engine.retry", "Reconnect Now", Group::Engine, Enable::Always),
-    item("help.shortcuts", "Keyboard Shortcuts", Group::Help, Enable::Always),
+    item(
+        "engine.retry",
+        "Reconnect Now",
+        Group::Engine,
+        Enable::Always,
+    ),
+    item(
+        "help.shortcuts",
+        "Keyboard Shortcuts",
+        Group::Help,
+        Enable::Always,
+    ),
     item(
         "help.downloadSnapshot",
         "Download Document Snapshot",
@@ -172,7 +237,10 @@ pub mod shell_ids {
 /// `(id, label)` of the shell items in the Engine menu.
 pub const SHELL_ITEMS: &[(&str, &str)] = &[
     (shell_ids::ENGINE_RESTART, "Restart Engine"),
-    (shell_ids::ENGINE_RESTART_SAFE, "Restart Engine in Safe Mode"),
+    (
+        shell_ids::ENGINE_RESTART_SAFE,
+        "Restart Engine in Safe Mode",
+    ),
 ];
 
 /// The built menu bar and the items whose enablement follows [`MenuState`].
@@ -187,7 +255,9 @@ impl std::fmt::Debug for MenuBar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut ids: Vec<&str> = self.items.keys().copied().collect();
         ids.sort_unstable();
-        f.debug_struct("MenuBar").field("items", &ids).finish_non_exhaustive()
+        f.debug_struct("MenuBar")
+            .field("items", &ids)
+            .finish_non_exhaustive()
     }
 }
 
@@ -240,13 +310,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<MenuBar> {
     } else {
         file.separator().item(&quit).build()?
     };
-    let edit = edit
-        .separator()
-        .cut()
-        .copy()
-        .paste()
-        .select_all()
-        .build()?;
+    let edit = edit.separator().cut().copy().paste().select_all().build()?;
     let view = view.separator().fullscreen().build()?;
     let mut engine = engine.separator();
     for (id, label) in SHELL_ITEMS {
@@ -275,7 +339,10 @@ pub fn build(app: &AppHandle) -> tauri::Result<MenuBar> {
             .separator()
             .item(&quit)
             .build()?;
-        Menu::with_items(app, &[&app_menu, &file, &edit, &view, &engine, &window, &help])?
+        Menu::with_items(
+            app,
+            &[&app_menu, &file, &edit, &view, &engine, &window, &help],
+        )?
     } else {
         Menu::with_items(app, &[&file, &edit, &view, &engine, &window, &help])?
     };

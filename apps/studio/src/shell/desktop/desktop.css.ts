@@ -9,11 +9,11 @@ import { style } from '@vanilla-extract/css';
 
 import { vars, well } from '@/design';
 
+/** Inside `GlassPopover` (which pads 12 px and caps the width at 420 px). */
 export const popover = style({
   display: 'grid',
   gap: '10px',
-  padding: '12px 14px',
-  width: 'min(440px, calc(100vw - 32px))',
+  width: 'min(394px, calc(100vw - 48px))',
   color: vars.color.text.primary,
 });
 
@@ -103,3 +103,6 @@ export const screen = style({
 });
 
 export const card = style({ display: 'grid', gap: '14px', width: 'min(560px, 100%)' });
+
+/** Keeps a chip at its own width inside a grid card. */
+export const chipRow = style({ display: 'flex', justifyContent: 'flex-start' });

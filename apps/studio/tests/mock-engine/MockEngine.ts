@@ -66,6 +66,7 @@ import { expandMixerCommand, metersOf } from './mockMixer';
 import { expandStageCommand, stageBufferMap, stageGeometry, stagePointsCsv, touchesLayout } from './mockStage';
 import { expandGraphCommand } from './mockGraph';
 import { BUSY_CODE, BUSY_DATA, graphQuery, tapFramePayload, tapSlotsFull } from './mockGraphApi';
+import { MockShaders, type MockShaderState, reflectShader } from './mockShader';
 
 type Json = unknown;
 
@@ -412,6 +413,23 @@ export class MockEngine {
   };
 
   // ------------------------------------------------------------ test controls
+
+  /** Shader build states (M1c B3 editor; `mock.setShaderState`). */
+  readonly shaders = new MockShaders();
+
+  /**
+   * Scripts the build state of a shader node (`ok` clears it) and publishes a
+   * `diag` epoch so the Studio refetches `shader.status` / `graph.diagnostics`.
+   */
+  setShaderState(node: string, state: MockShaderState, diagnostics?: readonly unknown[]): void {
+    this.shaders.setState(node, state, diagnostics);
+    this.bumpDiag();
+  }
+
+  private bumpDiag(): void {
+    this.epoch++;
+    this.publish('diag', { epoch: this.epoch, rev: this.rev, diagnostics: [] });
+  }
 
   /** Abruptly drops every connection (network loss). */
   dropAll(code = 1006): void {
@@ -852,10 +870,33 @@ export class MockEngine {
       case 'graph.diagnostics':
       case 'graph.node_types':
         try {
-          return graphQuery(method, this.doc, p, this.epoch);
+          const res = graphQuery(method, this.doc, p, this.epoch);
+          if (method !== 'graph.diagnostics' || typeof p['graph'] !== 'string') return res;
+          // M1c B3: shader nodes' build diagnostics (invalid source, GPU rejection, suspect, CPU backend).
+          const own = (res as { diagnostics?: Json[] } | null)?.diagnostics ?? [];
+          return { diagnostics: [...own, ...this.shaders.graphDiagnostics(this.doc, p['graph'], this.epoch)] };
         } catch (err) {
           throw RpcFailure.notFound('graph', err instanceof Error ? err.message : String(p['graph']));
         }
+      case 'shader.reflect':
+        if (typeof p['source'] !== 'string') throw RpcFailure.invalidParams('source must be a string');
+        return reflectShader(p['source']);
+      case 'shader.status':
+        try {
+          return this.shaders.status(this.doc, p);
+        } catch (err) {
+          throw RpcFailure.invalidParams(err instanceof Error ? err.message : 'unknown graph');
+        }
+      case 'shader.enable': {
+        if (typeof p['ty'] !== 'string') throw RpcFailure.invalidParams('ty must be a string');
+        const res = this.shaders.enable(this.doc, p['ty']);
+        this.bumpDiag();
+        return res;
+      }
+      case 'engine.gpu_retry':
+        this.shaders.gpuRetry();
+        this.bumpDiag();
+        return { started: true, detail: 'GPU device creation started' };
       default:
         throw new RpcFailure(-32601, `method not found: ${method}`, { code: 'MethodNotFound', method });
     }

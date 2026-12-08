@@ -61,9 +61,11 @@ pub fn http_origin(ws_url: &str) -> Result<String, PairError> {
         ));
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') || authority.contains(char::is_whitespace)
-    {
-        return Err(PairError::new("network", "That is not a valid engine address."));
+    if authority.is_empty() || authority.contains('@') || authority.contains(char::is_whitespace) {
+        return Err(PairError::new(
+            "network",
+            "That is not a valid engine address.",
+        ));
     }
     Ok(format!("http://{authority}"))
 }
@@ -75,7 +77,10 @@ pub fn http_origin(ws_url: &str) -> Result<String, PairError> {
 pub fn pair(ws_url: &str, code: &str, device_name: &str) -> Result<String, PairError> {
     let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
-        return Err(PairError::new("invalid_code", "The pairing code has 6 digits."));
+        return Err(PairError::new(
+            "invalid_code",
+            "The pairing code has 6 digits.",
+        ));
     }
     let origin = http_origin(ws_url)?;
     let mut resp = crate::health::agent(PAIR_TIMEOUT)
@@ -132,17 +137,25 @@ mod tests {
             http_origin("ws://[::1]:7700/ws?x").unwrap(),
             "http://[::1]:7700"
         );
-        assert_eq!(http_origin("wss://foh:443/ws").unwrap_err().reason, "unsupported");
+        assert_eq!(
+            http_origin("wss://foh:443/ws").unwrap_err().reason,
+            "unsupported"
+        );
         assert_eq!(http_origin("http://foh/ws").unwrap_err().reason, "network");
         assert_eq!(http_origin("ws:///ws").unwrap_err().reason, "network");
-        assert_eq!(http_origin("ws://me:pw@foh/ws").unwrap_err().reason, "network");
+        assert_eq!(
+            http_origin("ws://me:pw@foh/ws").unwrap_err().reason,
+            "network"
+        );
     }
 
     #[test]
     fn rejects_malformed_codes_without_a_request() {
         for code in ["12345", "1234567", "12a456", ""] {
             assert_eq!(
-                pair("ws://127.0.0.1:1/ws", code, "Studio").unwrap_err().reason,
+                pair("ws://127.0.0.1:1/ws", code, "Studio")
+                    .unwrap_err()
+                    .reason,
                 "invalid_code"
             );
         }

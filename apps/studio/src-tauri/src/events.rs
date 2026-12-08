@@ -60,11 +60,17 @@ mod tests {
     #[test]
     fn payloads_serialize_as_the_webview_expects() {
         assert_eq!(
-            serde_json::to_value(QuitRequested { spawned_by_us: true }).unwrap(),
+            serde_json::to_value(QuitRequested {
+                spawned_by_us: true
+            })
+            .unwrap(),
             serde_json::json!({"spawnedByUs": true})
         );
         assert_eq!(
-            serde_json::to_value(MenuCommand { id: "edit.undo".to_owned() }).unwrap(),
+            serde_json::to_value(MenuCommand {
+                id: "edit.undo".to_owned()
+            })
+            .unwrap(),
             serde_json::json!({"id": "edit.undo"})
         );
     }

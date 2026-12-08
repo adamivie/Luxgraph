@@ -82,7 +82,9 @@ fn sidecar_config(app: &AppHandle) -> tauri::Result<SidecarConfig> {
 fn on_menu(app: &AppHandle, id: &str) {
     match menu::action_for(id) {
         Some(MenuAction::Studio(id)) => {
-            if let Err(e) = app.emit_to(MAIN_WINDOW, MENU_COMMAND, MenuCommand { id: id.to_owned() }) {
+            if let Err(e) =
+                app.emit_to(MAIN_WINDOW, MENU_COMMAND, MenuCommand { id: id.to_owned() })
+            {
                 tracing::error!(error = %e, "cannot forward a menu command");
             }
         }
@@ -192,7 +194,9 @@ pub fn run() -> ExitCode {
     let code = app.run_return(|app, event| match event {
         // Cmd+Q / the OS asking to quit (no code): through the quit flow. `app.exit(code)`
         // from the flow carries a code and passes.
-        RunEvent::ExitRequested { code: None, api, .. } => {
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => {
             if let Some(shell) = app.try_state::<Shell>()
                 && !shell.quit.exiting()
             {

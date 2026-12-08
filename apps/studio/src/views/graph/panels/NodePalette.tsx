@@ -476,6 +476,8 @@ export function NodePalette({ catalogue: base, context, libraries }: NodePalette
       style={{ left, top }}
       role="dialog"
       aria-label={fromWire ? 'Add a node to the wire' : 'Add node'}
+      // A click on a row focuses the dialog, not the page: the blur below keeps it open.
+      tabIndex={-1}
       onPointerDown={(e) => {
         e.stopPropagation();
       }}

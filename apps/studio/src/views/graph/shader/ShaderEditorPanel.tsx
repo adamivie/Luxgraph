@@ -52,12 +52,12 @@ import {
 } from '@/model';
 import { reportFailure, type ShellServices, useServices } from '@/shell';
 
-import { useGraphEditor, useGraphRead } from '../graphContext';
+import { useCatalogue, useGraphEditor, useGraphRead } from '../graphContext';
 import { useEditBlock } from '../panels/editAccess';
 import { type ParamPanelProps } from '../inspector/paramPanels';
 import { onShaderFocusRequest, type ShaderFocusRequest, takeShaderFocus } from './focusRequest';
 import { ShaderBuildBanner } from './ShaderBuildBanner';
-import { type ShaderEditorHandle, type ShaderViewState } from './ShaderCodeEditor';
+import { type ShaderEditorHandle, type ShaderViewState } from './editorTypes';
 import * as css from './shaderEditor.css';
 import { ShaderProblems } from './ShaderProblems';
 import { useShaderReflect } from './useShaderReflect';
@@ -144,6 +144,7 @@ function errorText(err: unknown): string {
 
 export function ShaderEditorPanel({ target, node, readOnly }: ParamPanelProps): ReactElement | null {
   const read = useGraphRead(target);
+  const catalogue = useCatalogue(target.root);
   const doc = read?.graph.nodes.get(node);
   if (doc === undefined) return null;
   const source = doc.params['source'];
@@ -155,7 +156,7 @@ export function ShaderEditorPanel({ target, node, readOnly }: ParamPanelProps): 
       node={node}
       readOnly={readOnly}
       applied={typeof source === 'string' ? source : ''}
-      label={doc.label ?? null}
+      label={doc.label ?? catalogue.get(doc.ty)?.label ?? null}
     />
   );
 }

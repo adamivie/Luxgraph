@@ -47,17 +47,12 @@ import * as css from './shaderEditor.css';
 import { shaderCompletions } from './shaderCompletions';
 import { shaderLint, toCmDiagnostics } from './shaderLint';
 import { wgsl } from './wgslLanguage';
+import { type ShaderEditorHandle, type ShaderViewState } from './editorTypes';
+
+export { type ShaderEditorHandle, type ShaderViewState } from './editorTypes';
 
 /** Two Escapes within this window release focus from the editor. */
 export const ESCAPE_RELEASE_MS = 1200;
-
-/** Selection, scroll and folds of an editor (persisted per node). */
-export interface ShaderViewState {
-  readonly anchor: number;
-  readonly head: number;
-  readonly scrollTop: number;
-  readonly folds: readonly (readonly [number, number])[];
-}
 
 export interface ShaderCodeEditorProps {
   /** Initial text (later changes come from the editor itself or `replaceText`). */
@@ -93,13 +88,6 @@ export interface ShaderCodeEditorProps {
   readonly handleRef?: { current: ShaderEditorHandle | null };
   /** The view exists and `handleRef` is set. */
   readonly onReady?: () => void;
-}
-
-export interface ShaderEditorHandle {
-  readonly revealSpan: (line: number, col: number, len: number) => void;
-  readonly replaceText: (text: string) => void;
-  readonly focus: () => void;
-  readonly text: () => string;
 }
 
 /** The smallest single change turning `a` into `b` (common prefix / suffix kept, so selections map). */

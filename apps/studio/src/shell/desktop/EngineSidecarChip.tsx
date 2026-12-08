@@ -8,7 +8,7 @@
  * Owner: desktop agent.
  */
 
-import { type ReactElement, useCallback, useEffect, useRef, useState } from 'react';
+import { type ReactElement, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { Button, GlassPopover, type StateColor, StatusChip } from '@/design';
 
@@ -113,6 +113,12 @@ export function EngineSidecarChip({ host }: { readonly host: DesktopHost }): Rea
     }
   }, [open, failed, loadLog]);
 
+  // The popover is placed when it opens; when its content grows (the log well, a failure),
+  // the window `resize` it listens to places it again so it stays on screen.
+  useLayoutEffect(() => {
+    if (open) window.dispatchEvent(new Event('resize'));
+  }, [open, log, logError, status]);
+
   const run = (what: string, p: Promise<void>): void => {
     p.catch((err: unknown) => {
       services.toasts.push({
@@ -163,7 +169,9 @@ export function EngineSidecarChip({ host }: { readonly host: DesktopHost }): Rea
                 {status.project ?? 'none'}
               </dd>
               <dt className={css.factTerm}>Address</dt>
-              <dd className={css.factValue}>{status.url}</dd>
+              <dd className={css.factValue} data-testid="engine-address">
+                {status.url}
+              </dd>
               {status.safeMode && (
                 <>
                   <dt className={css.factTerm}>Mode</dt>

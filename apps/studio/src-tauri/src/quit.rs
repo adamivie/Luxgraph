@@ -15,7 +15,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter as _, Manager as _};
-use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
+use tauri_plugin_dialog::{
+    DialogExt as _, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+};
 
 use crate::commands::QuitChoice;
 use crate::events::{QUIT_REQUESTED, QuitRequested};
@@ -189,7 +191,12 @@ impl QuitState {
     /// `true` once the app decided to exit (the exit hooks then let it through).
     #[must_use]
     pub fn exiting(&self) -> bool {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).0.phase() == QuitPhase::Exiting
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .phase()
+            == QuitPhase::Exiting
     }
 
     fn apply(&self, event: QuitEvent) -> (Vec<QuitEffect>, u64) {
@@ -338,11 +345,20 @@ mod tests {
     #[test]
     fn our_attached_engine_asks_the_webview() {
         let mut f = QuitFlow::default();
-        assert_eq!(f.on(QuitEvent::Requested(EngineOwner::OursAttached)), [QuitEffect::AskWebview]);
+        assert_eq!(
+            f.on(QuitEvent::Requested(EngineOwner::OursAttached)),
+            [QuitEffect::AskWebview]
+        );
         assert_eq!(f.phase(), QuitPhase::AwaitingDecision);
         // A second request only focuses the window.
-        assert_eq!(f.on(QuitEvent::Requested(EngineOwner::OursAttached)), [QuitEffect::Focus]);
-        assert_eq!(f.on(QuitEvent::Decision(QuitChoice::KeepEngine)), [QuitEffect::Exit]);
+        assert_eq!(
+            f.on(QuitEvent::Requested(EngineOwner::OursAttached)),
+            [QuitEffect::Focus]
+        );
+        assert_eq!(
+            f.on(QuitEvent::Decision(QuitChoice::KeepEngine)),
+            [QuitEffect::Exit]
+        );
         assert_eq!(f.phase(), QuitPhase::Exiting);
         // Nothing moves once exiting.
         assert!(f.on(QuitEvent::Timeout).is_empty());
@@ -357,14 +373,20 @@ mod tests {
         assert_eq!(f.phase(), QuitPhase::Idle);
         // A stale timeout after cancel does nothing.
         assert!(f.on(QuitEvent::Timeout).is_empty());
-        assert_eq!(f.on(QuitEvent::Requested(EngineOwner::OursAttached)), [QuitEffect::AskWebview]);
+        assert_eq!(
+            f.on(QuitEvent::Requested(EngineOwner::OursAttached)),
+            [QuitEffect::AskWebview]
+        );
     }
 
     #[test]
     fn stop_engine_waits_for_the_shutdown_then_exits() {
         let mut f = QuitFlow::default();
         f.on(QuitEvent::Requested(EngineOwner::OursAttached));
-        assert_eq!(f.on(QuitEvent::Decision(QuitChoice::StopEngine)), [stop(10_000)]);
+        assert_eq!(
+            f.on(QuitEvent::Decision(QuitChoice::StopEngine)),
+            [stop(10_000)]
+        );
         assert_eq!(f.phase(), QuitPhase::StoppingEngine);
         assert!(f.on(QuitEvent::Decision(QuitChoice::KeepEngine)).is_empty());
         assert_eq!(f.on(QuitEvent::EngineStopped), [QuitEffect::Exit]);
@@ -377,10 +399,16 @@ mod tests {
         assert!(f.on(QuitEvent::Decision(QuitChoice::Asking)).is_empty());
         assert_eq!(f.phase(), QuitPhase::UserDeciding);
         assert!(f.on(QuitEvent::Timeout).is_empty());
-        assert_eq!(f.on(QuitEvent::Requested(EngineOwner::OursAttached)), [QuitEffect::Focus]);
+        assert_eq!(
+            f.on(QuitEvent::Requested(EngineOwner::OursAttached)),
+            [QuitEffect::Focus]
+        );
         assert!(f.on(QuitEvent::Decision(QuitChoice::Asking)).is_empty());
         assert_eq!(f.phase(), QuitPhase::UserDeciding);
-        assert_eq!(f.on(QuitEvent::Decision(QuitChoice::StopEngine)), [stop(10_000)]);
+        assert_eq!(
+            f.on(QuitEvent::Decision(QuitChoice::StopEngine)),
+            [stop(10_000)]
+        );
         // Asking after a timeout (native dialog open) does not close the native dialog.
         let mut f = QuitFlow::default();
         f.on(QuitEvent::Requested(EngineOwner::OursAttached));
@@ -395,31 +423,55 @@ mod tests {
         f.on(QuitEvent::Requested(EngineOwner::OursAttached));
         assert_eq!(f.on(QuitEvent::Timeout), [QuitEffect::AskNative]);
         assert_eq!(f.phase(), QuitPhase::NativeDialog);
-        assert_eq!(f.on(QuitEvent::Requested(EngineOwner::OursAttached)), [QuitEffect::Focus]);
+        assert_eq!(
+            f.on(QuitEvent::Requested(EngineOwner::OursAttached)),
+            [QuitEffect::Focus]
+        );
         // Native "Stop engine": terminate at once (the page sent no sys.shutdown).
-        assert_eq!(f.on(QuitEvent::NativeChoice(QuitChoice::StopEngine)), [stop(0)]);
+        assert_eq!(
+            f.on(QuitEvent::NativeChoice(QuitChoice::StopEngine)),
+            [stop(0)]
+        );
 
         let mut f = QuitFlow::default();
         f.on(QuitEvent::Requested(EngineOwner::OursAttached));
         f.on(QuitEvent::Timeout);
         // The page answered late: that answer wins, the dialog's is ignored.
-        assert_eq!(f.on(QuitEvent::Decision(QuitChoice::KeepEngine)), [QuitEffect::Exit]);
-        assert!(f.on(QuitEvent::NativeChoice(QuitChoice::StopEngine)).is_empty());
+        assert_eq!(
+            f.on(QuitEvent::Decision(QuitChoice::KeepEngine)),
+            [QuitEffect::Exit]
+        );
+        assert!(
+            f.on(QuitEvent::NativeChoice(QuitChoice::StopEngine))
+                .is_empty()
+        );
     }
 
     #[test]
     fn engines_that_are_not_ours_are_never_stopped() {
         let mut f = QuitFlow::default();
-        assert_eq!(f.on(QuitEvent::Requested(EngineOwner::NotOurs)), [QuitEffect::Exit]);
+        assert_eq!(
+            f.on(QuitEvent::Requested(EngineOwner::NotOurs)),
+            [QuitEffect::Exit]
+        );
         let mut f = QuitFlow::default();
-        assert_eq!(f.on(QuitEvent::Requested(EngineOwner::OursStarting)), [stop(0)]);
+        assert_eq!(
+            f.on(QuitEvent::Requested(EngineOwner::OursStarting)),
+            [stop(0)]
+        );
         assert_eq!(f.on(QuitEvent::EngineStopped), [QuitEffect::Exit]);
     }
 
     #[test]
     fn native_results_map_to_choices() {
-        assert_eq!(native_choice(&MessageDialogResult::Yes), QuitChoice::KeepEngine);
-        assert_eq!(native_choice(&MessageDialogResult::No), QuitChoice::StopEngine);
+        assert_eq!(
+            native_choice(&MessageDialogResult::Yes),
+            QuitChoice::KeepEngine
+        );
+        assert_eq!(
+            native_choice(&MessageDialogResult::No),
+            QuitChoice::StopEngine
+        );
         assert_eq!(
             native_choice(&MessageDialogResult::Custom(KEEP_LABEL.to_owned())),
             QuitChoice::KeepEngine
@@ -428,7 +480,10 @@ mod tests {
             native_choice(&MessageDialogResult::Custom(STOP_LABEL.to_owned())),
             QuitChoice::StopEngine
         );
-        assert_eq!(native_choice(&MessageDialogResult::Cancel), QuitChoice::Cancel);
+        assert_eq!(
+            native_choice(&MessageDialogResult::Cancel),
+            QuitChoice::Cancel
+        );
         assert_eq!(
             native_choice(&MessageDialogResult::Custom("Cancel".to_owned())),
             QuitChoice::Cancel

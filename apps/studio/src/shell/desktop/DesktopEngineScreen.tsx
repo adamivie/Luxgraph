@@ -41,7 +41,11 @@ export function DesktopEngineScreen({ host }: { readonly host: DesktopHost }): R
     <div className={css.screen} data-testid="desktop-engine-screen">
       <div className={`${ui.emptyCard} ${css.card}`}>
         <h2 className={ui.emptyTitle}>{stuck ? 'The engine is not running' : 'Starting LuxGraph'}</h2>
-        {status !== null && <StatusChip state={chipState(status)} label={statusLabel(status)} />}
+        {status !== null && (
+          <div className={css.chipRow}>
+            <StatusChip state={chipState(status)} label={statusLabel(status)} />
+          </div>
+        )}
         <p className={ui.emptyText} role="status">
           {status === null ? 'Asking the desktop shell about the engine.' : statusSentence(status)}
         </p>

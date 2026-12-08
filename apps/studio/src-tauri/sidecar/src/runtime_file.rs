@@ -100,10 +100,7 @@ impl RuntimeFile {
     pub fn read(path: &Path) -> std::io::Result<Self> {
         let meta = std::fs::metadata(path)?;
         if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-            return Err(invalid(format!(
-                "{} is not a runtime file",
-                path.display()
-            )));
+            return Err(invalid(format!("{} is not a runtime file", path.display())));
         }
         Self::parse(&std::fs::read(path)?)
     }
@@ -296,7 +293,10 @@ mod tests {
             &json("other/schema@1", me, 7704, "127.0.0.1", "d"),
         );
         write("engine-7705.json", "not json");
-        write("notes.json", &json(RUNTIME_SCHEMA, me, 7706, "127.0.0.1", "e"));
+        write(
+            "notes.json",
+            &json(RUNTIME_SCHEMA, me, 7706, "127.0.0.1", "e"),
+        );
         let live = RuntimeFile::live_in(dir.path());
         let ports: Vec<u16> = live.iter().map(|(_, f)| f.port).collect();
         assert_eq!(ports, [7701, 7702]);

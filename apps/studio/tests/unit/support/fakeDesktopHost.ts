@@ -20,11 +20,25 @@ export interface FakeDesktopHost extends DesktopHost {
   log: string;
 }
 
-export function attached(url: string, extra: Partial<Extract<SidecarStatus, { state: 'attached' }>> = {}): SidecarStatus {
-  return { state: 'attached', url, pid: 4242, spawnedByUs: true, project: '/shows/Demo Show', safeMode: false, ...extra };
+export function attached(
+  url: string,
+  extra: Partial<Extract<SidecarStatus, { state: 'attached' }>> = {},
+): SidecarStatus {
+  return {
+    state: 'attached',
+    url,
+    pid: 4242,
+    spawnedByUs: true,
+    project: '/shows/Demo Show',
+    safeMode: false,
+    ...extra,
+  };
 }
 
-export function createFakeDesktopHost(initial: SidecarStatus = { state: 'probing' }, smokeMode = false): FakeDesktopHost {
+export function createFakeDesktopHost(
+  initial: SidecarStatus = { state: 'probing' },
+  smokeMode = false,
+): FakeDesktopHost {
   let status = initial;
   const statusCbs = new Set<(s: SidecarStatus) => void>();
   const menuCbs = new Set<(id: string) => void>();

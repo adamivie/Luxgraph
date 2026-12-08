@@ -14,6 +14,7 @@
  */
 
 import { type Json } from '../../src/model/json';
+import { descriptorOf, reflectErrors, shaderType } from './mockShader';
 
 type Rec = Record<string, unknown>;
 interface GraphSet {
@@ -212,11 +213,56 @@ export function expandGraphCommand(doc: Readonly<Record<string, unknown>>, cmd: 
       return [{ path: `${nodePath(node)}/subgraph`, value: sub === null || sub === undefined ? null : json(sub) }];
     }
     case 'set_shader_source': {
+      // M1c B3 (editor): the engine prepares the source (rejects one that does not reflect), sets the
+      // type to `user.shader:<sha256>` and reconciles params: same-name values kept, removed ones
+      // pruned, new ones default (absent); explicit `params` are stored as given.
       const node = str(a['node'], 'node');
       const n = nodeOf(g, graph, node);
+      const source = typeof a['source'] === 'string' ? a['source'] : '';
+      const first = reflectErrors(source)[0];
+      if (first !== undefined)
+        throw new Error(
+          `set_shader_source: ${first.message}${first.span === undefined ? '' : ` (line ${String(first.span.line)}, column ${String(first.span.col)})`}`,
+        );
+      const desc = descriptorOf(source);
+      const keep = new Set(
+        isRec(desc) && Array.isArray(desc['params'])
+          ? (desc['params'] as unknown[]).flatMap((p) => (isRec(p) && typeof p['key'] === 'string' ? [p['key']] : []))
+          : [],
+      );
+      const old = isRec(n['params']) ? n['params'] : {};
       const sets: GraphSet[] = [];
       if (!isRec(n['params'])) sets.push({ path: `${nodePath(node)}/params`, value: {} });
-      sets.push({ path: `${nodePath(node)}/params/source`, value: typeof a['source'] === 'string' ? a['source'] : '' });
+      sets.push({ path: `${nodePath(node)}/ty`, value: shaderType(source) });
+      for (const k of Object.keys(old))
+        if (k !== 'source' && k !== 'file' && !keep.has(k)) sets.push({ path: `${nodePath(node)}/params/${esc(k)}`, value: undefined });
+      sets.push({ path: `${nodePath(node)}/params/source`, value: source });
+      if (isRec(a['params']))
+        for (const [k, v] of Object.entries(a['params']))
+          sets.push({ path: `${nodePath(node)}/params/${esc(k)}`, value: v === null ? undefined : json(v) });
+      return sets;
+    }
+    case 'add_shader_node': {
+      // M1c B3 (editor): a shader node from a source; the type is computed (`user.shader:<sha256>`).
+      const source = typeof a['source'] === 'string' ? a['source'] : '';
+      const first = reflectErrors(source)[0];
+      if (first !== undefined) throw new Error(`add_shader_node: ${first.message}`);
+      const id = typeof a['id'] === 'string' && a['id'] !== '' ? a['id'] : freshId('01SHADER');
+      if (isRec(nodesOf(g)[id])) throw new Error(`node ${id} already exists`);
+      const pos = Array.isArray(a['pos']) ? a['pos'] : [0, 0];
+      const extra = isRec(a['params']) ? a['params'] : {};
+      const node = {
+        id,
+        ty: shaderType(source),
+        label: typeof a['label'] === 'string' && a['label'] !== '' ? a['label'] : null,
+        params: { ...extra, source },
+        bypass: false,
+        on_error: null,
+        pos: [Number(pos[0] ?? 0), Number(pos[1] ?? 0)],
+      };
+      const sets: GraphSet[] = [];
+      ensureObject(sets, g, base, 'nodes');
+      sets.push({ path: nodePath(id), value: json(node) });
       return sets;
     }
     case 'expose_param': {

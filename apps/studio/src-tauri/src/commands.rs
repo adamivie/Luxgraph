@@ -154,15 +154,17 @@ pub fn engine_connect_remote(shell: State<'_, Shell>, url: String) -> Result<(),
 /// Pairing failures (`invalid_code`, `rejected`, `locked_out`, `network`, `bad_response`,
 /// `unsupported`).
 #[tauri::command]
-pub async fn engine_pair(url: String, code: String, device_name: String) -> Result<String, PairError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        lux_sidecar::pair::pair(&url, &code, &device_name)
-    })
-    .await
-    .map_err(|e| PairError {
-        reason: "network",
-        message: e.to_string(),
-    })?
+pub async fn engine_pair(
+    url: String,
+    code: String,
+    device_name: String,
+) -> Result<String, PairError> {
+    tauri::async_runtime::spawn_blocking(move || lux_sidecar::pair::pair(&url, &code, &device_name))
+        .await
+        .map_err(|e| PairError {
+            reason: "network",
+            message: e.to_string(),
+        })?
 }
 
 /// `quit_decision { choice }`: the webview's answer to `app://quit-requested`.

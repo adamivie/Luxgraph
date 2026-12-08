@@ -21,18 +21,37 @@ import { type DesktopHost, type SidecarStatus } from './desktopHost';
 /** How long a connection attempt waits for the engine to (re)start before giving up. */
 export const ATTACH_WAIT_MS = 30_000;
 
-function waitForAttach(host: DesktopHost, timeoutMs: number): Promise<SidecarStatus | null> {
+const settling = (s: SidecarStatus): boolean =>
+  s.state === 'spawning' || s.state === 'restarting' || s.state === 'probing';
+
+/**
+ * The shell's status once it is not starting (attached, stopped, failed, remote), or null
+ * after `timeoutMs`. Subscribes before asking, so a change in between is not missed.
+ */
+function settledStatus(host: DesktopHost, timeoutMs: number): Promise<SidecarStatus | null> {
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      off();
-      resolve(null);
-    }, timeoutMs);
-    const off = host.onStatus((s) => {
-      if (s.state === 'spawning' || s.state === 'restarting' || s.state === 'probing') return;
+    let done = false;
+    const finish = (s: SidecarStatus | null): void => {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
       off();
       resolve(s);
+    };
+    const timer = setTimeout(() => {
+      finish(null);
+    }, timeoutMs);
+    const off = host.onStatus((s) => {
+      if (!settling(s)) finish(s);
     });
+    host.status().then(
+      (s) => {
+        if (!settling(s)) finish(s);
+      },
+      () => {
+        finish(null);
+      },
+    );
   });
 }
 
@@ -43,11 +62,8 @@ function waitForAttach(host: DesktopHost, timeoutMs: number): Promise<SidecarSta
  */
 export function desktopTokenStore(host: DesktopHost, url: string, waitMs: number = ATTACH_WAIT_MS): TokenStore {
   const fromShell = async (): Promise<string | null> => {
-    let status = await host.status();
-    if (status.state === 'spawning' || status.state === 'restarting' || status.state === 'probing') {
-      status = (await waitForAttach(host, waitMs)) ?? (await host.status());
-    }
-    if (status.state !== 'attached' || status.url !== url) return null;
+    const status = await settledStatus(host, waitMs);
+    if (status?.state !== 'attached' || status.url !== url) return null;
     const ep = await host.endpoint();
     return ep.url === url ? ep.token : null;
   };

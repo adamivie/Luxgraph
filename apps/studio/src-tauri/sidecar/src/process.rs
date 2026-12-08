@@ -102,9 +102,9 @@ impl EngineChild {
                 child,
                 exited: None,
             }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(
-                SidecarError::EngineMissing(spec.engine_bin.display().to_string()),
-            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(SidecarError::EngineMissing(
+                spec.engine_bin.display().to_string(),
+            )),
             Err(e) => Err(SidecarError::SpawnFailed(e.to_string())),
         }
     }
@@ -237,13 +237,18 @@ mod imp {
         CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        WaitForSingleObject,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
 
     pub(super) fn pid_alive(pid: u32) -> bool {
         // SAFETY: OpenProcess takes plain values and returns null on failure.
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
         if h.is_null() {
             // Access denied means it exists (another user's or a protected process).
             // SAFETY: no preconditions.

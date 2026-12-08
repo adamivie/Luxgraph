@@ -151,7 +151,7 @@ export function shaderCompletionSource(context: CompletionContext): CompletionRe
   if (/^[ \t]*\/\/!/.test(before)) {
     const result = directiveOptions(before, context.pos);
     if (result === null) return null;
-    if (!context.explicit && result.from === context.pos && !explicitSpace(before)) return null;
+    if (!context.explicit && result.from === context.pos && !/[\s(:.]$/.test(before)) return null;
     return result;
   }
   // No completions inside ordinary comments.

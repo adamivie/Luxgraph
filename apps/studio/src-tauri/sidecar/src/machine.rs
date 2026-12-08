@@ -442,7 +442,10 @@ impl Machine {
             State::Spawning { .. } | State::Attached { .. } | State::Restarting { .. } => {
                 Vec::new()
             }
-            State::Probing | State::Stopped { .. } | State::Failed { .. } | State::External { .. } => {
+            State::Probing
+            | State::Stopped { .. }
+            | State::Failed { .. }
+            | State::External { .. } => {
                 self.restarts.clear();
                 self.next_wake = None;
                 self.reprobe_until = None;
@@ -550,7 +553,10 @@ impl Machine {
             self.next_wake = None;
             self.reprobe_until = Some(now + self.cfg.reattach_window);
             self.state = State::Probing;
-            vec![Action::Emit(SidecarEvent::Lost { code: None }), Action::Probe]
+            vec![
+                Action::Emit(SidecarEvent::Lost { code: None }),
+                Action::Probe,
+            ]
         }
     }
 
@@ -684,7 +690,12 @@ impl Machine {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests"
+)]
 mod tests {
     use super::*;
     use crate::Secret;
@@ -719,7 +730,13 @@ mod tests {
             },
             t0,
         );
-        assert!(matches!(m.state(), State::Attached { spawned_by_us: true, .. }));
+        assert!(matches!(
+            m.state(),
+            State::Attached {
+                spawned_by_us: true,
+                ..
+            }
+        ));
         m
     }
 
@@ -756,7 +773,10 @@ mod tests {
                 safe_mode: false
             }
         );
-        assert_eq!(m.endpoint().map(|(e, ours)| (e.pid, ours)), Some((9, false)));
+        assert_eq!(
+            m.endpoint().map(|(e, ours)| (e.pid, ours)),
+            Some((9, false))
+        );
     }
 
     #[test]
@@ -779,7 +799,10 @@ mod tests {
             }
         );
         // A spurious early tick only re-arms the timer.
-        assert_eq!(m.step(Input::Tick, t0 + s(50)), [Action::WakeAt(t0 + s(100))]);
+        assert_eq!(
+            m.step(Input::Tick, t0 + s(50)),
+            [Action::WakeAt(t0 + s(100))]
+        );
         assert_eq!(
             m.step(Input::Tick, t0 + s(100)),
             [Action::CheckReady, Action::WakeAt(t0 + s(200))]
@@ -817,7 +840,13 @@ mod tests {
             t0,
         );
         assert!(a.contains(&Action::Emit(SidecarEvent::SafeMode)));
-        assert!(matches!(m.view(t0), StatusView::Attached { safe_mode: true, .. }));
+        assert!(matches!(
+            m.view(t0),
+            StatusView::Attached {
+                safe_mode: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -852,7 +881,16 @@ mod tests {
             }
         );
         // Stale answers are ignored once failed.
-        assert!(m.step(Input::Ready { endpoint: ep(1), safe_mode: false }, t).is_empty());
+        assert!(
+            m.step(
+                Input::Ready {
+                    endpoint: ep(1),
+                    safe_mode: false
+                },
+                t
+            )
+            .is_empty()
+        );
         assert!(m.step(Input::Tick, t + s(5000)).is_empty());
     }
 
@@ -915,7 +953,10 @@ mod tests {
                 }
             );
             // Not yet.
-            assert_eq!(m.step(Input::Tick, t + s(delay - 1)), [Action::WakeAt(t + s(delay))]);
+            assert_eq!(
+                m.step(Input::Tick, t + s(delay - 1)),
+                [Action::WakeAt(t + s(delay))]
+            );
             t += s(delay);
             assert_eq!(
                 m.step(Input::Tick, t),
@@ -1089,7 +1130,10 @@ mod tests {
         m.step(Input::HealthFailed, t0);
         assert_eq!(
             m.step(Input::HealthFailed, t0),
-            [Action::Emit(SidecarEvent::Lost { code: None }), Action::Probe]
+            [
+                Action::Emit(SidecarEvent::Lost { code: None }),
+                Action::Probe
+            ]
         );
         assert_eq!(m.state(), &State::Probing);
         // Nothing found: keep probing (1 s apart) for the re-attach window, never spawning.
@@ -1107,7 +1151,13 @@ mod tests {
             },
             t,
         );
-        assert!(matches!(back[0], Action::Emit(SidecarEvent::Attached { spawned_by_us: false, .. })));
+        assert!(matches!(
+            back[0],
+            Action::Emit(SidecarEvent::Attached {
+                spawned_by_us: false,
+                ..
+            })
+        ));
         // Lost again and nothing comes back within 10 s: then this shell starts its own.
         m.step(Input::HealthFailed, t);
         m.step(Input::HealthFailed, t);
@@ -1116,7 +1166,10 @@ mod tests {
         let late = t + s(10_000);
         assert_eq!(
             m.step(Input::FoundNone, late),
-            [Action::Spawn { safe_mode: false }, Action::WakeAt(late + s(100))]
+            [
+                Action::Spawn { safe_mode: false },
+                Action::WakeAt(late + s(100))
+            ]
         );
         // Exits are only reported for our children; a stray one changes nothing.
         let mut m = Machine::new(cfg());
@@ -1131,14 +1184,22 @@ mod tests {
         assert!(m.step(Input::Exited { code: Some(1) }, t0).is_empty());
         // The user cannot restart or stop it from here: restart reconnects, stop is a no-op.
         assert!(m.step(Input::UserStop, t0).is_empty());
-        assert_eq!(m.step(Input::UserRestart { safe_mode: false }, t0), [Action::Probe]);
+        assert_eq!(
+            m.step(Input::UserRestart { safe_mode: false }, t0),
+            [Action::Probe]
+        );
     }
 
     #[test]
     fn a_previously_spawned_engine_found_by_probing_is_ours() {
         let t0 = Instant::now();
         let mut m = Machine::new(cfg());
-        m.step(Input::UserExternal { url: "ws://foh:7700/ws".to_owned() }, t0);
+        m.step(
+            Input::UserExternal {
+                url: "ws://foh:7700/ws".to_owned(),
+            },
+            t0,
+        );
         m.step(Input::Start, t0);
         m.step(
             Input::FoundLive {
@@ -1147,7 +1208,13 @@ mod tests {
             },
             t0,
         );
-        assert!(matches!(m.state(), State::Attached { spawned_by_us: true, .. }));
+        assert!(matches!(
+            m.state(),
+            State::Attached {
+                spawned_by_us: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1156,7 +1223,13 @@ mod tests {
         let mut m = attached_ours(t0);
         m.step(Input::Exited { code: Some(1) }, t0);
         m.step(Input::Tick, t0 + s(1000));
-        m.step(Input::Ready { endpoint: ep(2), safe_mode: false }, t0 + s(1000));
+        m.step(
+            Input::Ready {
+                endpoint: ep(2),
+                safe_mode: false,
+            },
+            t0 + s(1000),
+        );
         assert_eq!(
             m.step(Input::UserRestart { safe_mode: true }, t0 + s(2000)),
             [
@@ -1182,7 +1255,10 @@ mod tests {
             m.step(setup, t0);
             assert_eq!(
                 m.step(Input::UserRestart { safe_mode: false }, t0),
-                [Action::Spawn { safe_mode: false }, Action::WakeAt(t0 + s(100))]
+                [
+                    Action::Spawn { safe_mode: false },
+                    Action::WakeAt(t0 + s(100))
+                ]
             );
         }
     }
@@ -1238,7 +1314,10 @@ mod tests {
             )
             .is_empty()
         );
-        assert!(m.step(Input::SpawnFailed(SidecarError::BindFailed), t0).is_empty());
+        assert!(
+            m.step(Input::SpawnFailed(SidecarError::BindFailed), t0)
+                .is_empty()
+        );
         assert!(matches!(m.state(), State::Attached { .. }));
     }
 

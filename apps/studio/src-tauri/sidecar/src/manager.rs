@@ -89,7 +89,9 @@ pub type EventSink = Arc<dyn Fn(&SidecarNotice) + Send + Sync>;
 enum Cmd {
     Input(Input),
     /// Quit with "Stop engine": wait for the exit `sys.shutdown` started, then terminate.
-    StopEngine { wait_exit: Duration },
+    StopEngine {
+        wait_exit: Duration,
+    },
 }
 
 #[derive(Debug)]
@@ -242,8 +244,7 @@ impl SidecarManager {
 
     /// Switch to a remote engine (`External`).
     pub fn connect_remote(&self, url: String) {
-        self.shared
-            .push(Cmd::Input(Input::UserExternal { url }));
+        self.shared.push(Cmd::Input(Input::UserExternal { url }));
     }
 
     /// The tail of the current (or last) engine log.
@@ -306,10 +307,14 @@ fn same_status(a: &StatusView, b: &StatusView) -> bool {
     match (a, b) {
         (
             StatusView::Restarting {
-                attempt: x, max: mx, ..
+                attempt: x,
+                max: mx,
+                ..
             },
             StatusView::Restarting {
-                attempt: y, max: my, ..
+                attempt: y,
+                max: my,
+                ..
             },
         ) => x == y && mx == my,
         _ => a == b,
@@ -532,6 +537,9 @@ impl Supervisor {
                     tracing::info!(pid = child.pid(), ?code, "engine exited after sys.shutdown");
                     self.child = None;
                 }
+                Ok(None) if wait_exit.is_zero() => {
+                    tracing::info!(pid = child.pid(), "stopping the engine");
+                }
                 Ok(None) => tracing::warn!(
                     pid = child.pid(),
                     "engine still running after sys.shutdown; terminating it"
@@ -643,7 +651,12 @@ mod tests {
         assert!(matches!(m.status(), StatusView::Failed { .. }));
         assert!(m.endpoint().is_err());
         // The plain status changes were published too: probing → spawning.
-        let states: Vec<StatusView> = seen.lock().unwrap().iter().map(|n| n.status.clone()).collect();
+        let states: Vec<StatusView> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|n| n.status.clone())
+            .collect();
         assert!(states.contains(&StatusView::Spawning {
             attempt: 0,
             safe_mode: false
@@ -651,7 +664,9 @@ mod tests {
         // A log file was created for the attempt, so the tail works (empty).
         assert_eq!(m.logs_tail(10).unwrap(), "");
         m.connect_remote("ws://foh:7700/ws".to_owned());
-        wait_for(&seen, |n| matches!(n.event, Some(SidecarEvent::External { .. })));
+        wait_for(&seen, |n| {
+            matches!(n.event, Some(SidecarEvent::External { .. }))
+        });
         m.shutdown();
         m.shutdown();
     }
@@ -690,6 +705,9 @@ mod tests {
         assert_eq!(restarts, 3);
         assert_eq!(m.logs_tail(5).unwrap(), "boom\n");
         // Four spawns, four logs.
-        assert_eq!(std::fs::read_dir(dir.path().join("logs")).unwrap().count(), 4);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("logs")).unwrap().count(),
+            4
+        );
     }
 }

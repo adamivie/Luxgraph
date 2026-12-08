@@ -129,7 +129,7 @@ export const WGSL_BUILTINS: readonly string[] = [
 
 /** Highlight tags of the LuxGraph-specific token kinds. */
 export const wgslTags = {
-  prelude: Tag.define(tags.standard(tags.variableName)),
+  prelude: Tag.define(tags.variableName),
   directive: Tag.define(tags.meta),
   directiveMarker: Tag.define(tags.meta),
   builtin: tags.standard(tags.function(tags.variableName)),
