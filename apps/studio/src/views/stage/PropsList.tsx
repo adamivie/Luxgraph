@@ -188,7 +188,7 @@ export function PropsList() {
         disabled: none,
         separatorBefore: true,
         onSelect: () => {
-          const id = newEntityId('grp');
+          const id = newEntityId();
           void applyStage(
             services,
             [
@@ -424,7 +424,7 @@ export function PropsList() {
         <Button
           size="compact"
           onClick={() => {
-            const id = newEntityId('asm');
+            const id = newEntityId();
             void applyStage(
               services,
               [

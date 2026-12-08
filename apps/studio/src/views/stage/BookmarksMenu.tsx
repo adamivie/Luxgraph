@@ -165,7 +165,7 @@ export function BookmarksMenu({ onRecall, current }: BookmarksMenuProps) {
                   {
                     op: 'add_view',
                     view: {
-                      id: newEntityId('view'),
+                      id: newEntityId(),
                       name: `View ${String(views.length + 1)}`,
                       camera: specFromCamera(current()),
                     },

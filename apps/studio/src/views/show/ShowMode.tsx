@@ -9,13 +9,15 @@
  * Owner: design agent.
  */
 
-import { type ReactNode } from 'react';
+import { type ReactNode, useEffect, useRef } from 'react';
 import { useStore } from 'zustand';
 
 import { Banner, Button, Fader, GlowChip, HoldButton, StatusChip, Toggle } from '@/design';
 import { mixerColor, mixerPaths, type TrackDoc } from '@/model';
 import { EmptyState, runAction, submitSet, useHasDocument, useLiveParam, useServices } from '@/shell';
 
+import { useActiveOverlays } from '../output/ActiveTestsChip';
+import { stopAllTests } from '../output/tests';
 import { useLive } from '../perform/engineFeatures';
 import { percent, useStripGlow } from '../perform/stripParts';
 import { useMixer } from '../perform/useMixer';
@@ -93,10 +95,34 @@ function MasterCard() {
   );
 }
 
+/**
+ * 07 §12 / §19.6 item 7: a test pattern cannot remain active in Show mode.
+ * Entering Show (or a test started by another client while Show is open)
+ * stops every test pattern and identify, with a toast.
+ */
+function useNoTestsInShow(live: boolean): void {
+  const services = useServices();
+  const running = useActiveOverlays().length;
+  const stopping = useRef(false);
+  useEffect(() => {
+    if (!live || running === 0 || stopping.current) return;
+    stopping.current = true;
+    services.toasts.push({
+      severity: 'info',
+      message: `Show mode stopped ${String(running)} test pattern${running === 1 ? '' : 's'}.`,
+      key: 'show:tests-stopped',
+    });
+    void stopAllTests(services).finally(() => {
+      stopping.current = false;
+    });
+  }, [live, running, services]);
+}
+
 export function ShowMode(): ReactNode {
   const services = useServices();
   const hasDoc = useHasDocument();
   const live = useLive();
+  useNoTestsInShow(live);
   const mixer = useMixer();
   const showLock = useShowLock();
   const blackout = useStore(services.store, (s) => s.status.engine?.blackout ?? false);

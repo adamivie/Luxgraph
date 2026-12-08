@@ -36,8 +36,27 @@ Install once at the repo root: `pnpm install` (one lockfile, `pnpm-lock.yaml`).
   `/api` to the engine (`LUX_ENGINE_URL`, default `http://127.0.0.1:7700`), and the page connects by
   itself as if the engine served it.
 - End to end: `pnpm e2e:real` (or `pnpm e2e:real` at the repo root, which builds the binaries first).
+  `tests/real` drives the Stage editor (geometry and topology edits, undo/redo, save and reopen,
+  the live preview, click-to-address, selections, canvases), the patching UI with the real wire
+  output received by `tools/lux-recv`, and Perform/Show (fader gestures, mute, the show lock across
+  two clients, blackout).
 
-Details: [`docs/dev/RUNNING.md`](../../docs/dev/RUNNING.md) §0.
+Details: [`docs/dev/RUNNING.md`](../../docs/dev/RUNNING.md) §0 and §11 (what each editor does
+against the engine).
+
+## Editors (M1c part A)
+
+| Mode    | Route      | Views (`src/views/…`) | Engine API                                                                                                                                                                |
+| ------- | ---------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Stage   | `/stage`   | `stage/`              | `cmd.apply` stage commands, `stage.layout`, `stage.pixel_geometry` (LXPG), `stage.emitters`, `stage.selection.resolve`, `stage.canvases`, `patch.lookup`, `pixels` stream |
+| Output  | `/output`  | `output/`             | patch commands, `patch.summary/lookup/find/guardrails/fix`, `output.test_pattern/identify/wire_byte/color_order.apply/blackout`, `devices`                                |
+| Perform | `/perform` | `perform/`            | mixer commands, `live.set` gestures, `meters` and `clip.*` when the engine advertises `meters.v1` / `clips.v1`                                                            |
+| Show    | `/show`    | `show/`               | `sys.config.set {show_lock}`, `output.blackout`, `panic`                                                                                                                  |
+
+The views plug into the shell through `WORKBENCH` (`src/views/index.ts`, docs/dev/M1c-frontend.md
+§3.2); Content (the node editor, M1c part B) and Arrange keep the shell's built-in views. The
+3D/2D preview renderer lives in `src/viewport/` (WebGL2 reference backend, WebGPU when available,
+OffscreenCanvas worker); `/__perf/stage` is its 1 M-pixel perf harness (`tests/e2e/perf.spec.ts`).
 
 Playwright uses the Chromium build matching the pinned `@playwright/test`
 (`pnpm exec playwright install chromium`). To use a preinstalled browser instead, set
@@ -54,7 +73,10 @@ src/
   net/        net worker (owns the WebSocket), EngineClient, JSON-RPC, streams, clock
   preview/    LXB1 parse/reassembly, decode worker, pixel geometry, thumbnails, viewport worker
   state/      Zustand store + slices, doc mirror/pending overlay, LiveBus
-  shell/      workspace shell: top bar, modes, panels, status bar, command registry
+  shell/      workspace shell: top bar, modes, panels, status bar, command registry, contributions seam
+  model/      typed read models and command builders: stage doc, patch views, mixer doc, ULIDs
+  viewport/   3D/2D preview renderer (LXPG, camera, picking, WebGL2/WebGPU backends, worker runtime)
+  views/      M1c editors: stage/, output/ (patching), perform/, show/ — contributed via WORKBENCH
 eslint-rules/ local ESLint plugin `luxgraph` (no-raw-color, no-raw-shadow) + tests
 tests/
   setup/      vitest setup (jest-dom matchers, cleanup)

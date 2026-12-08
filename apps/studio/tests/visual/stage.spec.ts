@@ -141,11 +141,7 @@ test('stage workspace has no axe violations', async ({ page, engine }) => {
   await openStage(page, engine);
   await page.getByRole('tree', { name: 'Props by assembly' }).getByRole('treeitem', { name: /Truss/ }).click();
   const results = await new AxeBuilder({ page }).include('main').analyze();
-  // The shell's `<main role="tabpanel">` (the mode container, shell-owned) is reported
-  // separately; this test covers the stage editor inside it.
-  const found = results.violations.flatMap((v) =>
-    v.nodes.map((n) => `${v.id}: ${n.target.join(' ')}`).filter((s) => !s.endsWith(': #workspace-main')),
-  );
+  const found = results.violations.flatMap((v) => v.nodes.map((n) => `${v.id}: ${n.target.join(' ')}`));
   expect(found).toEqual([]);
 });
 

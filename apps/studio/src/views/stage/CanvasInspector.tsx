@@ -337,7 +337,7 @@ export function CanvasesPanel() {
         <Button
           size="compact"
           onClick={() => {
-            const id = newEntityId('cnv');
+            const id = newEntityId();
             void applyStage(
               services,
               [{ op: 'add_canvas', canvas: { id, name: `Canvas ${String(canvases.length + 1)}`, members: 'All' } }],

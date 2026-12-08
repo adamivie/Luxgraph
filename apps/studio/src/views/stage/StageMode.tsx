@@ -114,7 +114,7 @@ export function StageMode() {
             const commands: StageCommand[] = [];
             const created: string[] = [];
             for (let k = 1; k <= copies; k += 1) {
-              const ids = props.map(() => newEntityId('prop'));
+              const ids = props.map(() => newEntityId());
               created.push(...ids);
               commands.push({ op: 'duplicate_emitters', props, offset: [0.5 * k, 0, 0], ids });
             }

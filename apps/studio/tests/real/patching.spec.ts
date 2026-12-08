@@ -213,3 +213,35 @@ test('port settings, the colour-order wizard and the universe map round trip wit
     await recv.stop();
   }
 });
+
+test('a port edit raises a guardrail from the engine’s patch check; undo clears it', async ({
+  page,
+  engine,
+  probe,
+}) => {
+  const errors = trackErrors(page);
+  await openStudio(page, engine, 'output');
+  await page.getByRole('button', { name: /^Port 1 1 run/ }).click();
+  const inspector = page.getByRole('tabpanel', { name: 'Inspector' });
+  await expect(inspector.getByRole('heading', { name: 'Roofline sACN · Port 1' })).toBeVisible();
+  await page.getByRole('tab', { name: 'Guardrails' }).click();
+  const cards = page.getByRole('list', { name: 'Guardrails' });
+  await expect(cards).toHaveCount(0);
+
+  // 300 roofline pixels on a 310-pixel port: above the 90 % advance warning (09 C.5 S0809).
+  const capacity = inspector.getByRole('textbox', { name: 'Capacity' });
+  await capacity.fill('310');
+  await capacity.press('Enter');
+  await expect.poll(() => probe.docGet(`${ROOF_PORT}/max_pixels`)).toBe(310);
+  await expect(cards).toContainText('S0809');
+  await expect(cards).toContainText('reaches node 300 of the port limit 310');
+  // The inspector's capacity meter reads the new limit.
+  await expect(inspector.getByText('300 / 310 pixels')).toBeVisible();
+
+  // Undo: the engine drops the limit and the warning goes away.
+  await page.locator('body').click({ position: { x: 2, y: 2 } });
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => probe.docGet(`${ROOF_PORT}/max_pixels`)).toBeNull();
+  await expect(cards).toHaveCount(0);
+  expect(errors).toEqual([]);
+});

@@ -11,7 +11,7 @@
 
 import { type Draft } from 'immer';
 
-import { type Json, type StageCommand, stageCommand, stageSet, type Transform3 } from '@/model';
+import { type Json, newUlid, type StageCommand, stageCommand, stageSet, type Transform3 } from '@/model';
 import { type Command, type GroupRef } from '@/net';
 import { reportFailure, type ShellServices } from '@/shell';
 import { type CanonicalDoc, newGestureId } from '@/state';
@@ -148,8 +148,10 @@ export function beginGesture(services: ShellServices): StageGesture | null {
   };
 }
 
-/** A fresh entity id (the Studio supplies ids so it can predict, 01 §6.1 rule 3). */
-export function newEntityId(prefix: string): string {
-  const rnd = crypto.getRandomValues(new Uint32Array(2));
-  return `${prefix}_${(rnd[0] ?? 0).toString(36)}${(rnd[1] ?? 0).toString(36)}`;
+/**
+ * A fresh entity id (the Studio supplies ids so it can predict, 01 §6.1 rule 3): a ULID,
+ * the only id form the engine accepts for document entities.
+ */
+export function newEntityId(): string {
+  return newUlid();
 }

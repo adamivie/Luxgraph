@@ -24,6 +24,7 @@ import {
   type ModelField,
   modelNodeCount,
   type NodeRangeSet,
+  portLabel,
   type Prop,
   PROP_MODEL_TYPES,
   type PropModelType,
@@ -123,7 +124,7 @@ function patchLine(doc: StageDoc, prop: string): string {
             start === undefined || start.kind === 'auto'
               ? 'Auto'
               : `U${String(start.universe)}.${String(start.channel)}`;
-          hits.push(`${c.name} › Port ${String(port.index)} › ${addr}`);
+          hits.push(`${c.name} › ${portLabel(port.index)} › ${addr}`);
         }
   }
   return hits.length === 0 ? 'Not patched' : hits.join('; ');

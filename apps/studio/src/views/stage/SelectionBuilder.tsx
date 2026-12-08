@@ -131,7 +131,7 @@ export function SelectionBuilder({ initial = '', onApply, label = 'Selection que
     if (kind === 'selection') {
       await applyStage(
         services,
-        [{ op: 'save_selection', selection: { id: newEntityId('sel'), name, expr } }],
+        [{ op: 'save_selection', selection: { id: newEntityId(), name, expr } }],
         'Save selection',
       );
     } else {
@@ -141,7 +141,7 @@ export function SelectionBuilder({ initial = '', onApply, label = 'Selection que
           {
             op: 'add_group',
             group: {
-              id: newEntityId('grp'),
+              id: newEntityId(),
               name,
               members: props.map((p) => ({ kind: 'emitter' as const, id: { Prop: p } })),
             },

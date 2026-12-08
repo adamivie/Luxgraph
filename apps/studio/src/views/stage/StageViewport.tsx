@@ -26,6 +26,7 @@ import {
   type ViewportToMain,
 } from '@/viewport';
 
+import { AddressReadout } from '../output/AddressReadout';
 import { type GizmoAxis, GizmoDrag, type GizmoMode } from './gizmo';
 import { predictEmitters, worldMatrix } from './prediction';
 import * as css from './stage.css';
@@ -114,6 +115,8 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
   );
   const [size, setSize] = useState({ w: 1, h: 1 });
   const [hoverPixel, setHoverPixel] = useState<{ pixel: number; emitter: number } | null>(null);
+  // Click-to-address (09 C.4): the last clicked pixel, answered by the engine (`patch.lookup`).
+  const [addressed, setAddressed] = useState<{ pixel: number; emitter: number } | null>(null);
   const [marquee, setMarquee] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const [draw, setDraw] = useState<DrawState>({ t: 'idle' });
   const [gizmo, setGizmo] = useState<GizmoState | null>(null);
@@ -159,6 +162,7 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
         const mods = pending.current.get(msg.id);
         pending.current.delete(msg.id);
         if (mods === undefined) break;
+        setAddressed(msg.pixel === null || msg.emitter === null ? null : { pixel: msg.pixel, emitter: msg.emitter });
         selectFromEmitters(
           msg.emitter === null ? [] : [msg.emitter],
           mods.ctrl ? 'toggle' : mods.shift ? 'add' : 'replace',
@@ -285,7 +289,7 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
     const res = stepDraw(state, ev, { gridM, on: snap });
     setDraw(res.state);
     if (res.create !== null) {
-      const id = newEntityId('prop');
+      const id = newEntityId();
       const prop = { ...res.create, id };
       void applyStage(services, [{ op: 'add_prop', prop }], `Add ${res.create.name}`).then((ok) => {
         if (ok) store.getState().select([{ k: 'prop', id }], { k: 'prop', id }, 'replace');
@@ -644,6 +648,11 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
       </div>
       <div className={css.overlayBottomLeft}>
         {hoverText !== null && <span className={css.chip}>{hoverText}</span>}
+        {addressed !== null && (
+          <span className={css.chip} role="region" aria-label="Pixel address">
+            <AddressReadout emitter={addressed.emitter} pixel={addressed.pixel} />
+          </span>
+        )}
         {measure !== null && <span className={css.chip}>{`${measure.toFixed(3)} m`}</span>}
         {gizmo !== null && typed !== '' && <span className={css.chip}>{typed}</span>}
       </div>

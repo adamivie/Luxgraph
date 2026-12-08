@@ -8,6 +8,7 @@
  * (`mixer/`), backend agent (`api.ts`).
  */
 export { type EntityId, type Json, type Quat, type Vec2, type Vec3 } from './json';
+export { newUlid, type RandomBytes, ULID_RE } from './ulid';
 
 // Stage (03).
 export * from './stage/doc';

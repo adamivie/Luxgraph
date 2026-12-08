@@ -191,3 +191,105 @@ test('the 3D preview draws the engine’s live pixels', async ({ page, engine, p
   await expect.poll(() => viewportGlow(page), { message: 'dark LEDs darken the viewport' }).toBeLessThan(lit * 0.1);
   expect(errors).toEqual([]);
 });
+
+/**
+ * The page position (CSS px) of the viewport's brightest rendered pixel, away from the
+ * status chips along its top and bottom edges (the element screenshot includes them).
+ */
+async function brightestPoint(page: Page): Promise<{ x: number; y: number }> {
+  const canvas = page.locator('canvas[data-viewport]').first();
+  const box = await canvas.boundingBox();
+  if (box === null) throw new Error('the viewport canvas has no layout box');
+  const img = decodePng(new Uint8Array(await canvas.screenshot()));
+  let best = -1;
+  let at = 0;
+  const margin = Math.floor(img.height * 0.15);
+  for (let i = margin * img.width; i < (img.height - margin) * img.width; i++) {
+    const v = (img.rgb[i * 3] ?? 0) + (img.rgb[i * 3 + 1] ?? 0) + (img.rgb[i * 3 + 2] ?? 0);
+    if (v > best) {
+      best = v;
+      at = i;
+    }
+  }
+  return {
+    x: box.x + ((at % img.width) + 0.5) * (box.width / img.width),
+    y: box.y + (Math.floor(at / img.width) + 0.5) * (box.height / img.height),
+  };
+}
+
+const pixelCount = (page: Page, n: number): Locator =>
+  viewport(page).getByText(`${n.toLocaleString('en-US')} px`, { exact: true });
+
+test('click-to-address, engine-resolved selections, an engine-compiled canvas, place and delete a prop', async ({
+  page,
+  engine,
+  probe,
+}) => {
+  const errors = trackErrors(page);
+  await openStudio(page, engine, 'stage');
+  const vp = viewport(page);
+  await expect(vp.getByText('Live', { exact: true })).toBeVisible({ timeout: 20_000 });
+
+  // Click-to-address (09 C.4): clicking a lit LED selects its prop and the engine's patch
+  // service answers where that pixel goes on the wire (patch.lookup).
+  await expect.poll(() => viewportGlow(page)).toBeGreaterThan(0.002);
+  const lit = await brightestPoint(page);
+  await page.mouse.click(lit.x, lit.y);
+  const address = vp.getByRole('region', { name: 'Pixel address' });
+  await expect(address).toContainText(/(Roofline|Matrix) · pixel \d+/);
+  await expect(address).toContainText(/U\d+ ch \d+/);
+  await expect(tree(page).getByRole('treeitem', { selected: true })).toHaveCount(1);
+
+  // The selection builder: the engine resolves the query (stage.selection.resolve, B3) and
+  // reports parse errors with their column; saving it as a group is a document edit.
+  await page.getByRole('button', { name: 'Select by query…' }).click();
+  const query = page.getByRole('combobox', { name: 'Selection query' });
+  await query.fill('tag:matrix |');
+  await expect(page.getByRole('alert')).toContainText('Column');
+  await query.fill('tag:matrix | tag:roofline');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByText('2 props', { exact: true })).toBeVisible();
+  await query.press('Enter');
+  await expect(tree(page).getByRole('treeitem', { selected: true })).toHaveCount(2);
+  await query.fill('tag:matrix');
+  await expect(page.getByText('1 props', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Save as group' }).click();
+  await expect
+    .poll(async () => Object.keys((await probe.docGet('/stage/groups')) as Record<string, unknown>).length)
+    .toBe(1);
+  await page.keyboard.press('Escape');
+
+  // A canvas added from the Canvases panel is compiled by the engine (stage.canvases, B4)
+  // and opens in its 2D view.
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  const canvases = page.getByRole('list', { name: 'Canvases' });
+  await expect(canvases).toContainText('Canvas 1');
+  await expect
+    .poll(async () => ((await probe.call('stage.canvases', {})) as { canvases: unknown[] }).canvases.length, {
+      message: 'the engine compiles the new canvas',
+    })
+    .toBe(1);
+  await canvases.getByRole('button', { name: /Canvas 1/ }).dblclick();
+  await expect(page.getByRole('group', { name: 'Canvas Canvas 1' })).toBeVisible();
+  await page.getByRole('button', { name: 'Back to 3D' }).click();
+  await expect(vp.getByText('Live', { exact: true })).toBeVisible({ timeout: 20_000 });
+
+  // Place a prop with the place tool: a topology change the engine renders (more pixels),
+  // then Delete removes it again.
+  await page.getByRole('button', { name: 'Place prop' }).click();
+  const box = await vp.boundingBox();
+  if (box === null) throw new Error('the viewport has no layout box');
+  await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.8);
+  await expect(tree(page).getByRole('treeitem')).toHaveCount(3);
+  await expect
+    .poll(() => probe.frame?.count ?? 0, { message: 'the engine renders the placed prop' })
+    .toBeGreaterThan(FIRST_LIGHT_PIXELS);
+  const placed = probe.frame?.count ?? 0;
+  await expect(pixelCount(page, placed)).toBeVisible();
+  await vp.focus();
+  await page.keyboard.press('Delete');
+  await expect(tree(page).getByRole('treeitem')).toHaveCount(2);
+  await expect.poll(() => probe.frame?.count).toBe(FIRST_LIGHT_PIXELS);
+  await expect(pixelCount(page, FIRST_LIGHT_PIXELS)).toBeVisible();
+  expect(errors).toEqual([]);
+});

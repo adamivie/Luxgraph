@@ -1,7 +1,8 @@
 /**
- * Modes whose editors arrive in later milestones (07 §6.2, M1 table): each
- * explains what it is, what the open project already contains, and what
- * arrives next.
+ * The shell's built-in mode views (07 §6.2, M1 table), shown when no editor
+ * view is contributed for a mode (`@/routes` contributes Stage, Perform,
+ * Output and Show from `@/views`). Each explains what the mode is, what the
+ * open project already contains, and what arrives next.
  */
 
 import { Button } from '@/design';
@@ -26,7 +27,7 @@ export function StageMode() {
   return (
     <EmptyState
       title="Stage"
-      next="The 2D/3D stage editor with fixtures, props and patching arrives in M1e."
+      next="The 3D stage editor is not part of this build."
       actions={
         hasDoc ? (
           <div className={ui.factGrid}>
@@ -48,7 +49,7 @@ export function ContentMode() {
   return (
     <EmptyState
       title="Content"
-      next="The node graph editor and live previews arrive in M1c/M1d."
+      next="The node graph editor arrives in M1c part B; Perform already mixes these graphs live."
       actions={
         hasDoc ? (
           <div className={ui.factGrid}>
@@ -75,7 +76,7 @@ export function ShowMode() {
   return (
     <EmptyState
       title="Show"
-      next="The locked-down performance surface with big touch controls arrives after M1."
+      next="The big-target show surface is not part of this build."
       actions={
         <Button
           onClick={() => {

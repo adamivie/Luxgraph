@@ -10,6 +10,7 @@ import { type Json } from '../../src/model/json';
 import { type PropModel } from '../../src/model/stage/doc';
 import { defaultModel, modelExtent, modelNodeCount } from '../../src/model/stage/models';
 import { readStage } from '../../src/model/stage/read';
+import { newUlid, ULID_RE } from '../../src/model/ulid';
 import { encodeLxpg } from '../../src/viewport/lxpg';
 
 /** One document change: `value === undefined` removes the path. */
@@ -38,10 +39,16 @@ function table(doc: unknown, key: string): Rec {
   return isRec(t) ? t : {};
 }
 
-let counter = 0;
-function freshId(prefix: string): string {
-  counter += 1;
-  return `${prefix}_mock${String(counter)}`;
+/**
+ * A client-supplied entity id: like the engine (`lux_core::id::Id<T>`), only canonical
+ * ULIDs are accepted; anything else is refused with the engine's validation message.
+ */
+function clientId(v: unknown, at: string): string {
+  if (v === undefined || v === null) return newUlid();
+  if (typeof v !== 'string' || !ULID_RE.test(v)) {
+    throw new Error(`type mismatch at ${at}/id: invalid ULID ${JSON.stringify(v)}`);
+  }
+  return v;
 }
 
 const IDENTITY = { translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] };
@@ -66,9 +73,9 @@ export function fullProp(p: Rec, id: string): Json {
   };
 }
 
-function entity(key: string, prefix: string, v: unknown, defaults: Rec): StageSet[] {
+function entity(key: string, v: unknown, defaults: Rec): StageSet[] {
   const e = isRec(v) ? v : {};
-  const id = typeof e['id'] === 'string' ? e['id'] : freshId(prefix);
+  const id = clientId(e['id'], `/stage/${key}`);
   return [{ path: `/stage/${key}/${esc(id)}`, value: { ...defaults, ...e, id } }];
 }
 
@@ -85,7 +92,7 @@ export function expandStageCommand(doc: unknown, cmd: unknown): StageSet[] {
   switch (cmd['op']) {
     case 'add_prop': {
       const p = isRec(cmd['prop']) ? cmd['prop'] : {};
-      const id = typeof p['id'] === 'string' ? p['id'] : freshId('prop');
+      const id = clientId(p['id'], '/stage/props');
       return [
         { path: `/stage/props/${esc(id)}`, value: fullProp(p, id) },
         { path: '/stage/emitter_order', value: [...order(doc), { Prop: id }] },
@@ -128,7 +135,7 @@ export function expandStageCommand(doc: unknown, cmd: unknown): StageSet[] {
       ids.forEach((id, i) => {
         const p = props[id];
         if (!isRec(p)) return;
-        const nid = newIds[i] ?? freshId('prop');
+        const nid = clientId(newIds[i], '/stage/props');
         const t = isRec(p['transform']) ? p['transform'] : IDENTITY;
         const tr = Array.isArray(t.translation) ? (t.translation as number[]) : [0, 0, 0];
         const moved = { ...t, translation: tr.map((v, k) => v + (off[k] ?? 0)) };
@@ -142,7 +149,7 @@ export function expandStageCommand(doc: unknown, cmd: unknown): StageSet[] {
       return out;
     }
     case 'add_assembly':
-      return entity('assemblies', 'asm', cmd['assembly'], { parent: null, transform: IDENTITY, locked: false });
+      return entity('assemblies', cmd['assembly'], { parent: null, transform: IDENTITY, locked: false });
     case 'remove_assembly':
       return [{ path: `/stage/assemblies/${esc(String(cmd['assembly']))}`, value: undefined }];
     case 'set_parent': {
@@ -151,21 +158,21 @@ export function expandStageCommand(doc: unknown, cmd: unknown): StageSet[] {
       return [{ path: `/stage/${key}/${esc(String(t['id']))}/parent`, value: (cmd['parent'] ?? null) as Json }];
     }
     case 'add_group':
-      return entity('groups', 'grp', cmd['group'], { members: [], buffer: { kind: 'default' }, tags: [] });
+      return entity('groups', cmd['group'], { members: [], buffer: { kind: 'default' }, tags: [] });
     case 'remove_group':
       return [{ path: `/stage/groups/${esc(String(cmd['group']))}`, value: undefined }];
     case 'set_group_members':
       return [{ path: `/stage/groups/${esc(String(cmd['group']))}/members`, value: cmd['members'] as Json }];
     case 'add_sub_prop':
-      return entity('subprops', 'sub', cmd['subprop'], { buffer: { kind: 'parent_crop' } });
+      return entity('subprops', cmd['subprop'], { buffer: { kind: 'parent_crop' } });
     case 'remove_sub_prop':
       return [{ path: `/stage/subprops/${esc(String(cmd['subprop']))}`, value: undefined }];
     case 'save_selection':
-      return entity('selections', 'sel', cmd['selection'], {});
+      return entity('selections', cmd['selection'], {});
     case 'remove_selection':
       return [{ path: `/stage/selections/${esc(String(cmd['selection']))}`, value: undefined }];
     case 'add_canvas': {
-      const sets = entity('canvases', 'cnv', cmd['canvas'], {
+      const sets = entity('canvases', cmd['canvas'], {
         projection: { kind: 'planar', basis: { origin: [0, 0, 0], u: [1, 0, 0], v: [0, 1, 0] } },
         bounds: { kind: 'fit', margin: 0 },
         resolution: { kind: 'auto', max: 512 },
@@ -198,11 +205,11 @@ export function expandStageCommand(doc: unknown, cmd: unknown): StageSet[] {
       return [{ path: `/stage/canvases/${esc(id)}/bounds`, value: { kind: 'fixed', min, max } }];
     }
     case 'add_scenery':
-      return entity('scenery', 'scn', cmd['scenery'], { transform: IDENTITY, parent: null, opacity: 1, locked: false });
+      return entity('scenery', cmd['scenery'], { transform: IDENTITY, parent: null, opacity: 1, locked: false });
     case 'remove_scenery':
       return [{ path: `/stage/scenery/${esc(String(cmd['scenery']))}`, value: undefined }];
     case 'add_view':
-      return entity('views', 'view', cmd['view'], { hidden: [] });
+      return entity('views', cmd['view'], { hidden: [] });
     case 'remove_view':
       return [{ path: `/stage/views/${esc(String(cmd['view']))}`, value: undefined }];
     case 'import': {
@@ -215,7 +222,7 @@ export function expandStageCommand(doc: unknown, cmd: unknown): StageSet[] {
         .split(/\r?\n/)
         .slice(1)
         .map((l) => l.split(',').map(Number));
-      const id = freshId('prop');
+      const id = newUlid();
       const model = {
         type: 'PointCloud',
         points: { Inline: rows.map((r) => [r[0] ?? 0, r[1] ?? 0, r[2] ?? 0]) },

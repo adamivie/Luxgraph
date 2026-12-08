@@ -2,9 +2,8 @@
  * `@/views` — the M1c mode views and inspectors (docs/dev/M1c-frontend.md
  * §3): Stage (stage agent), Output (patch agent), Perform and Show (design
  * agent). Contributed to the shell through `WORKBENCH` by `@/routes`; the
- * shell never imports this module. Each owner adds its mode view and
- * inspector entries to `WORKBENCH` only once they render real content, so
- * the built-in placeholders stay until then.
+ * shell never imports this module. A mode without an entry here (Graph,
+ * until the M1c-B node editor) keeps the shell's built-in view.
  */
 import { type ComponentType } from 'react';
 

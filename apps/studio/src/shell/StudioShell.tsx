@@ -168,14 +168,17 @@ export function StudioShell() {
         <BannerStack />
         <div className={css.workspace}>
           <DockLayout mode={shown}>
-            <main
-              id="workspace-main"
-              role="tabpanel"
-              aria-labelledby={`mode-tab-${shown}`}
-              className={css.modeView}
-              tabIndex={-1}
-            >
-              {everLive ? <ModeView mode={shown} /> : <ConnectionScreen />}
+            {/* The main landmark holds the mode tabpanel (a landmark may not take role=tabpanel). */}
+            <main className={css.modeView}>
+              <div
+                id="workspace-main"
+                role="tabpanel"
+                aria-labelledby={`mode-tab-${shown}`}
+                className={css.modeView}
+                tabIndex={-1}
+              >
+                {everLive ? <ModeView mode={shown} /> : <ConnectionScreen />}
+              </div>
             </main>
           </DockLayout>
         </div>

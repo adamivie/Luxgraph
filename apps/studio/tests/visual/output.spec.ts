@@ -173,12 +173,8 @@ test('output screen has no axe violations', async ({ page, engine }) => {
   await openOutput(page, engine);
   await page.getByRole('button', { name: /^Port 1 / }).click();
   const results = await new AxeBuilder({ page }).include('main').analyze();
-  // The shell's `<main role="tabpanel">` (the mode container, shell-owned) is reported
-  // separately; this test covers Output inside it.
   const found = results.violations.flatMap((v) =>
-    v.nodes
-      .map((n) => `${v.id}: ${n.target.join(' ')} ${n.html.slice(0, 120)}`)
-      .filter((s) => !s.includes(': #workspace-main ')),
+    v.nodes.map((n) => `${v.id}: ${n.target.join(' ')} ${n.html.slice(0, 120)}`),
   );
   expect(found).toEqual([]);
 });

@@ -77,4 +77,18 @@ describe('Show mode', () => {
     fireEvent.click(blackout);
     expect(h.m1a.engine.allReceived('output.blackout')).toHaveLength(0);
   });
+
+  it('stops every test pattern on entry, with a toast (07 §19.6 item 7)', async () => {
+    const h = renderShell({ path: '/perform' });
+    await h.connect();
+    h.m1a.engine.setStatus({ overlays: [{ kind: 'test_pattern', pattern: { kind: 'solid_r' } }] });
+    expect(h.m1a.engine.allReceived('output.test_pattern')).toHaveLength(0);
+    fireEvent.keyDown(window, { key: '6', ctrlKey: true });
+    await screen.findByTestId('show-mode');
+    expect(await screen.findByText('Show mode stopped 1 test pattern.')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(h.m1a.engine.allReceived('output.test_pattern').map((m) => m.params)).toContainEqual({ on: false });
+    });
+    expect(h.m1a.engine.allReceived('output.identify').map((m) => m.params)).toContainEqual({ on: false });
+  });
 });

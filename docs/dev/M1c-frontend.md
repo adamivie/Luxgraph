@@ -369,13 +369,13 @@ The results are written as a JSON artifact and a `PerfHud` screenshot.
 |---|---|---|---|
 | 1 | connect, mirror equals snapshot | in scope | already covered for the shell; extend to the Stage view |
 | 2 | node palette, ghost, auto-converter glyph | **deferred to part B** (node editor) | |
-| 3 | fader in edit/show mode, undo entries | **done** (`tests/e2e/perform.spec.ts`, `shell.spec.ts`) | Perform strips; bus/send/insert drags commit one `Set` |
+| 3 | fader in edit/show mode, undo entries | **done** (`tests/e2e/perform.spec.ts`, `shell.spec.ts`, real engine: `tests/real/perform.spec.ts`) | Perform strips; bus/send/insert drags commit one `Set`; on the real engine the document is unchanged mid-drag while the render follows `live.set` |
 | 4 | kill WS mid-gesture | **done** (`tests/e2e/perform.spec.ts`) | Perform fader shows the engine value after resync |
 | 5 | resume within / after 60 s | in scope | |
 | 6 | two contexts, same fader, preemption | **done**, without the holder name (`tests/e2e/perform.spec.ts`) | last writer wins on both clients |
-| 7 | show lock from context A | **done** (`tests/e2e/perform.spec.ts`, `showViews.test.tsx`) | the mock refuses edits with `ShowLocked` for sessions without `show_lock` |
+| 7 | show lock from context A | **done** (`tests/e2e/perform.spec.ts`, `showViews.test.tsx`, real engine: `tests/real/perform.spec.ts`) | the mock and the real engine refuse edits with `ShowLocked` for sessions without `show_lock`; the real test pairs a second profile as `editor` |
 | 8 | thumbnails ≤ 8 tap streams | **deferred to part B** | |
-| 9 | pixel preview of a gradient vs expected colours | in scope | WebGL2 + SwiftShader, sampled at known pixel positions |
+| 9 | pixel preview of a gradient vs expected colours | **done** (`tests/visual/stage.spec.ts` static gradient golden; real engine: `tests/real/stage.spec.ts` live pixels, dark when muted) | WebGL2 + SwiftShader |
 | 12 | blackout NOT SENT while disconnected | **done** for Perform/Show (`tests/e2e/perform.spec.ts`) | buttons disabled with a reason; the shortcut is refused too |
 
 The §23.2 Stage scenario is covered by §8.
@@ -404,3 +404,50 @@ The §23.2 Stage scenario is covered by §8.
 | 07 §13.2/§13.3 | meters (D1) and clip launch (B10) | negotiated features `meters.v1` / `clips.v1` (hello `features`) | the engine on this branch serves neither; Perform hides meters and makes the clip grid read-only with a reason until it advertises them (the mock does) |
 | 07 §13.2 | insert reorder | `Set` of the whole reordered `inserts` array | `MixerCommand` has no `move_insert`; `Insert` has exactly the fields the reader keeps |
 | 04 §6 / 09 C.6 | identify/test caps | none; defaults 100 % | user decision (no brightness/strobe caps) |
+| — | entity ids `prefix_random` | ULIDs (`newUlid`, `@/model`) | the engine (`lux_core::id::Id<T>`) refuses any other id; found by the real-engine integration (§12) |
+
+## 12. Integration with the real engine (part A)
+
+`lux-engine studio` serves the built Studio; `pnpm e2e:real` (`tests/real`, CI job `studio-real`)
+runs every flow below against the debug engine on a copy of `examples/first-light`, checking the
+engine side with a scripted client (`doc.get`, `sys.status`, `stage.*`, the decoded `pixels`
+stream) and the wire with `tools/lux-recv`.
+
+| Area | Real-engine test | What is checked on the engine / wire |
+|---|---|---|
+| Stage geometry fast path | `stage.spec.ts` › stage edits | `geom_version` moves, `topo_version` and pixel count do not; the preview stays live |
+| Stage topology remap | same | node count 300 → 200: stream and preview remap; undo/redo remap back and forth |
+| Undo/redo, save, reopen | same | one history entry per edit; `stage/props.json` on disk; reopen restores the saved stage |
+| Live preview | `stage.spec.ts` › 3D preview | the viewport glows with the show; muting both tracks darkens it |
+| Click-to-address (09 C.4) | `stage.spec.ts` › click-to-address | a click on a lit LED selects its prop and shows `patch.lookup`'s address |
+| Selections, groups (B3) | same | `stage.selection.resolve` count and parse-error column; *Save as group* adds `/stage/groups/*` |
+| Canvases (B4) | same | *Add* compiles a canvas (`stage.canvases`); the 2D view opens and returns |
+| Place / delete | same | the engine renders the placed prop (pixel count up) and drops it on Delete |
+| Test pattern, Esc, Output blackout, find | `patching.spec.ts` | red at 100 % lights the wire with the master at 0; Esc blacks it; blackout `Confirmed`; `patch.find` |
+| Walk pixels (B6) | `patching.spec.ts` | one LED at a time on sACN, node 300 at the far end, wrap, Stop |
+| Port settings, wizard, universe map (B7) | `patching.spec.ts` | reverse round trip + undo; `output.wire_byte` lights the wire; `color_order.apply` one entry; `patch.lookup` from the map |
+| Guardrails | `patching.spec.ts` | a capacity edit raises S0809 from the engine's patch check; undo clears it |
+| Perform | `perform.spec.ts` | opacity drag: document unchanged mid-drag, render follows, one entry; blend; mute blacks the wire; meters/clips feature state |
+| Show | `perform.spec.ts` | entering Show stops a running test pattern; the show lock refuses a paired editor's edits, the admin keeps editing; Show blackout on the wire |
+| Output basics | `output.spec.ts` | arming, controller health, master fader and blackout on sACN, Art-Net and DDP |
+
+Fixes made during the integration:
+
+* **Entity ids.** New props, groups, assemblies, canvases, views and saved selections used
+  `prefix_random` ids, which the mock accepted and the engine refused (`invalid ULID length`), so
+  placing a prop or adding a canvas failed against a real project. The Studio now makes ULIDs
+  (`src/model/ulid.ts`, tested against the ULID spec), and the mock engine refuses non-ULID ids
+  the way the engine does, so the mock suites catch a regression.
+* **Click-to-address in the stage viewport** (09 C.4, requested by the patch owner): a pick shows
+  `AddressReadout` (`patch.lookup`) in the viewport.
+* **Show mode stops test patterns** on entry and whenever one starts while Show is open, with a
+  toast (07 §12, §19.6 item 7; requested by the patch owner).
+* **Prop inspector patch line** uses the patch model's 1-based `portLabel` ("Port 1").
+* **Shell landmark** (axe `aria-allowed-role`): `<main>` now wraps the mode `tabpanel` instead of
+  carrying the role; the axe filters in the Stage and Output visual specs are gone.
+* CI: the `studio` matrix job also runs `pnpm build`; `studio-real` runs the new specs.
+
+Known limits: the real engine does not serve `meters` (D1) or `clip.*` (B10) yet, so those are
+covered by the mock only; the 60 fps / 1 M-pixel target is measured only on hardware GPUs (§8);
+the S0806/S0807 one-click fixes are exercised against the mock and by the engine's own
+`patch.fix` tests, because First Light has one run per port (no overlap or pin gap to fix).
