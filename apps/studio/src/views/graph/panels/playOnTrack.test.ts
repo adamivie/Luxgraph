@@ -56,7 +56,9 @@ describe('playOnTrackPlan', () => {
     expect(plan?.commands).toHaveLength(1);
     const args = (plan?.commands[0] as { args: { op: string; track: Record<string, unknown> } }).args;
     expect(args.op).toBe('add_track');
-    expect(args.track['clip_slots']).toEqual([{ clip: { clip: 'c-new', graph: 'g1', name: 'Plasma' }, has_stop: true }]);
+    expect(args.track['clip_slots']).toEqual([
+      { clip: { clip: 'c-new', graph: 'g1', name: 'Plasma' }, has_stop: true },
+    ]);
     expect(args.track['autoplay']).toBeUndefined();
   });
 

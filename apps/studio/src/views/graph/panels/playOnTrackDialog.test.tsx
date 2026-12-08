@@ -27,7 +27,10 @@ describe('creating a graph and playing it on a track (M1c B2 verification)', () 
     const picker = await screen.findByRole('dialog', { name: 'Open graph' });
     fireEvent.click(within(picker).getByRole('button', { name: 'New graph' }));
     await screen.findByRole('application', { name: /Graph Graph 1/ });
-    const graphs = h.m1a.engine.getAt('/graphs') as Record<string, { name?: string; nodes?: Record<string, { ty?: string }> }>;
+    const graphs = h.m1a.engine.getAt('/graphs') as Record<
+      string,
+      { name?: string; nodes?: Record<string, { ty?: string }> }
+    >;
     const created = Object.values(graphs).find((g) => g.name === 'Graph 1');
     expect(created).toBeDefined();
     expect(Object.values(created?.nodes ?? {}).map((n) => n.ty)).toEqual([GRAPH_OUTPUT_NODE_TYPE]);
@@ -75,9 +78,11 @@ describe('palette search from a wire with no wireable match (M1c B2 verification
     const h = shell();
     await h.connect();
     await screen.findByRole('application', { name: /Graph Wired/ });
-    const edgesBefore = Object.keys((h.m1a.engine.getAt('/graphs/g2/edges') ?? {}) as object).length;
+    const edgesBefore = Object.keys(h.m1a.engine.getAt('/graphs/g2/edges') ?? {}).length;
     act(() => {
-      graphStoreFor(h.services).getState().openPalette([0, 600], { node: 'n3', port: { dir: 'out', key: 'out' } });
+      graphStoreFor(h.services)
+        .getState()
+        .openPalette([0, 600], { node: 'n3', port: { dir: 'out', key: 'out' } });
     });
     const dialog = await screen.findByRole('dialog', { name: 'Add a node to the wire' });
     const search = within(dialog).getByRole('combobox', { name: 'Search nodes' });
@@ -89,6 +94,6 @@ describe('palette search from a wire with no wireable match (M1c B2 verification
       const nodes = h.m1a.engine.getAt('/graphs/g2/nodes') as Record<string, { ty?: string }>;
       expect(Object.values(nodes).filter((n) => n.ty === 'lux.gen.plasma@1').length).toBe(2);
     });
-    expect(Object.keys((h.m1a.engine.getAt('/graphs/g2/edges') ?? {}) as object).length).toBe(edgesBefore);
+    expect(Object.keys(h.m1a.engine.getAt('/graphs/g2/edges') ?? {}).length).toBe(edgesBefore);
   });
 });
