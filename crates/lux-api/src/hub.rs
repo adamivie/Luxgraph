@@ -43,6 +43,10 @@ pub struct HubConfig {
     pub max_subs: u32,
     /// Minimum interval between patch fan-outs (coalescing, ≤ 60/s).
     pub patch_interval: Duration,
+    /// The engine booted in safe mode. Until its first `engine.status` is cached, health is
+    /// derived from this instead of defaulting to `ok`, so a probe that lands between the
+    /// runtime file appearing and the first status never misreports a safe-mode engine.
+    pub boot_safe_mode: bool,
 }
 
 impl Default for HubConfig {
@@ -53,6 +57,7 @@ impl Default for HubConfig {
             session_keep: Duration::from_secs(60),
             max_subs: 64,
             patch_interval: Duration::from_millis(16),
+            boot_safe_mode: false,
         }
     }
 }
@@ -703,9 +708,13 @@ impl Hub {
     #[must_use]
     pub fn current_health(&self) -> Health {
         let st = lock(&self.state);
-        st.cache.status.as_ref().map_or(
-            Health {
-                status: HealthStatus::Ok,
+        st.cache.status.as_ref().map_or_else(
+            || Health {
+                status: if self.config.boot_safe_mode {
+                    HealthStatus::SafeMode
+                } else {
+                    HealthStatus::Ok
+                },
                 uptime_s: self.started.elapsed().as_secs(),
             },
             |s| self.health(s),
@@ -1243,6 +1252,22 @@ mod tests {
         assert_eq!(t[0]["method"], "engine.status");
         assert!(hub.status().unwrap().armed);
         assert_eq!(hub.current_health().status, HealthStatus::Ok);
+    }
+
+    #[test]
+    fn health_before_the_first_status_follows_the_boot_mode() {
+        assert_eq!(hub().current_health().status, HealthStatus::Ok);
+        let safe = Hub::new(
+            HubConfig {
+                boot_safe_mode: true,
+                ..HubConfig::default()
+            },
+            Arc::new(Metrics::default()),
+        );
+        assert_eq!(safe.current_health().status, HealthStatus::SafeMode);
+        // Once the engine publishes, its own status wins.
+        safe.publish(Outbound::Status(Arc::new(EngineStatus::default())));
+        assert_eq!(safe.current_health().status, HealthStatus::Ok);
     }
 
     #[test]

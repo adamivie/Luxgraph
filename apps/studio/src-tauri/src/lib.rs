@@ -54,7 +54,28 @@ pub fn focus_main(app: &AppHandle) {
 }
 
 /// Exits now with `code` (bypasses the quit flow: the decision was already made).
+///
+/// On Linux the WebKitGTK web process of each window is terminated first. `AppHandle::exit`
+/// alone ends the event loop and leaves that process running, re-parented to init, with the
+/// whole Studio page still rendering (software GL) and reconnecting until WebKit's own
+/// watchdog aborts it seconds later; back-to-back launches then pile up busy orphans. The
+/// termination is queued on the main thread ahead of the exit, so it runs first.
 pub fn exit_now(app: &AppHandle, code: i32) {
+    // Closing the last window raises an exit request without a code; it must not re-enter
+    // the quit flow.
+    if let Some(shell) = app.try_state::<Shell>() {
+        shell.quit.begin_exit();
+    }
+    #[cfg(target_os = "linux")]
+    for (label, window) in app.webview_windows() {
+        let queued = window.with_webview(|view| {
+            use webkit2gtk::WebViewExt as _;
+            view.inner().terminate_web_process();
+        });
+        if let Err(e) = queued {
+            tracing::warn!(window = %label, error = %e, "cannot end the web process before exiting");
+        }
+    }
     app.exit(code);
 }
 
@@ -154,7 +175,6 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 /// Builds and runs the app: single-instance (focus the running window), window state,
 /// dialog, the sidecar manager in managed state, native menus, the IPC handler, and the
 /// close/exit hooks that route quitting through [`quit`].
-#[must_use]
 pub fn run() -> ExitCode {
     // Before anything else (it changes the environment; no thread exists yet).
     theme::prefer_dark_gtk();

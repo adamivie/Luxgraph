@@ -199,6 +199,16 @@ impl QuitState {
             == QuitPhase::Exiting
     }
 
+    /// Marks the app as exiting (a decision made outside the flow, e.g. a smoke verdict), so
+    /// the exit hooks let the exit through and late quit events change nothing.
+    pub fn begin_exit(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .phase = QuitPhase::Exiting;
+    }
+
     /// The current phase.
     #[must_use]
     pub fn phase(&self) -> QuitPhase {
@@ -319,10 +329,10 @@ fn perform(app: &AppHandle, effect: QuitEffect, generation: u64) {
                 });
             if let Err(e) = spawned {
                 tracing::error!(error = %e, "cannot stop the engine; quitting");
-                app.exit(0);
+                crate::exit_now(app, 0);
             }
         }
-        QuitEffect::Exit => app.exit(0),
+        QuitEffect::Exit => crate::exit_now(app, 0),
     }
 }
 
@@ -373,6 +383,21 @@ mod tests {
         // Nothing moves once exiting.
         assert!(f.on(QuitEvent::Timeout).is_empty());
         assert!(f.on(QuitEvent::Requested(EngineOwner::NotOurs)).is_empty());
+    }
+
+    #[test]
+    fn begin_exit_lets_the_exit_through_and_freezes_the_flow() {
+        let q = QuitState::default();
+        assert!(!q.exiting());
+        q.begin_exit();
+        assert!(q.exiting());
+        assert!(
+            q.apply(QuitEvent::Requested(EngineOwner::OursAttached))
+                .0
+                .is_empty()
+        );
+        assert!(q.apply(QuitEvent::Timeout).0.is_empty());
+        assert_eq!(q.phase(), QuitPhase::Exiting);
     }
 
     #[test]

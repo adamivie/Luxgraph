@@ -228,7 +228,9 @@ describe('grid motion', () => {
     fc.assert(
       fc.property(
         phase,
-        fc.double({ min: 1 / SCALE_BAND, max: SCALE_BAND, noNaN: true }),
+        // Strictly inside the band: at its exact edges `now.cell / base.cell` can round to just
+        // outside it, where null (rebase) is the correct answer.
+        fc.double({ min: (1 / SCALE_BAND) * (1 + 1e-9), max: SCALE_BAND * (1 - 1e-9), noNaN: true }),
         fc.integer({ min: -20, max: 20 }),
         (v, k, dot) => {
           const base = gridPhase(v);
@@ -248,6 +250,15 @@ describe('grid motion', () => {
     expect(
       motionTransform({ cell: 24, x: 0, y: 0 }, { cell: 24 * SCALE_BAND * 1.01, x: 0, y: 0 }, 800, 600),
     ).toBeNull();
+    expect(
+      motionTransform({ cell: 24, x: 0, y: 0 }, { cell: (24 / SCALE_BAND) * 0.99, x: 0, y: 0 }, 800, 600),
+    ).toBeNull();
+    expect(
+      motionTransform({ cell: 24, x: 0, y: 0 }, { cell: 24 * SCALE_BAND * 0.99, x: 0, y: 0 }, 800, 600),
+    ).not.toBeNull();
+    expect(
+      motionTransform({ cell: 24, x: 0, y: 0 }, { cell: (24 / SCALE_BAND) * 1.01, x: 0, y: 0 }, 800, 600),
+    ).not.toBeNull();
   });
 
   it('moves a composited copy while the viewport moves and restores the exact background once still', () => {

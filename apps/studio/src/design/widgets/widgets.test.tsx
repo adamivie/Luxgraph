@@ -99,6 +99,33 @@ describe('Fader', () => {
     rerender(<Fader label="Master" value={0.5} orientation="horizontal" onChange={onChange} />);
     expect(screen.getByRole('slider', { name: 'Master' })).toHaveAttribute('aria-orientation', 'horizontal');
   });
+
+  it('keeps the drag scale of its pointerdown when its length changes mid-drag', () => {
+    // A banner leaving or a panel resizing grows the fader while the pointer is down: the
+    // distance already dragged keeps its meaning, so a full-length drag still reaches the end.
+    function Resizable(props: { readonly length: number }) {
+      const [v, setV] = useState(1);
+      return <Fader label="Master" value={v} length={props.length} onChange={setV} />;
+    }
+    const { rerender } = render(<Resizable length={100} />);
+    const s = screen.getByRole('slider', { name: 'Master' });
+    const cap = s.querySelector('[data-part="cap"]') ?? s;
+    fireEvent.pointerDown(cap, { button: 0, pointerId: 1, clientY: 0 });
+    fireEvent.pointerMove(s, { pointerId: 1, clientY: 50 });
+    expect(Number(s.getAttribute('aria-valuenow'))).toBeCloseTo(0.5, 6);
+    rerender(<Resizable length={140} />);
+    fireEvent.pointerMove(s, { pointerId: 1, clientY: 60 });
+    expect(Number(s.getAttribute('aria-valuenow'))).toBeCloseTo(0.4, 6);
+    fireEvent.pointerMove(s, { pointerId: 1, clientY: 100 });
+    expect(s).toHaveAttribute('aria-valuenow', '0');
+    fireEvent.pointerUp(s, { pointerId: 1, clientY: 100 });
+    // The next drag uses the new length.
+    rerender(<Resizable length={140} />);
+    fireEvent.pointerDown(cap, { button: 0, pointerId: 2, clientY: 100 });
+    fireEvent.pointerMove(s, { pointerId: 2, clientY: 30 });
+    expect(Number(s.getAttribute('aria-valuenow'))).toBeCloseTo(0.5, 6);
+    fireEvent.pointerUp(s, { pointerId: 2, clientY: 30 });
+  });
 });
 
 describe('caption (short visible text, full accessible name)', () => {

@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type ReactNode, type RefObject, useEffect, useId, useRef } from 'react';
+import { type KeyboardEvent, type ReactNode, type RefObject, useEffect, useId, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 
 import * as css from './dialog.css';
@@ -46,7 +46,9 @@ export function Dialog({
     latestClose.current = onClose;
   });
 
-  useEffect(() => {
+  // A layout effect: focus moves in the same commit that inserts the dialog, so there is no
+  // frame (or async caller) that sees the modal open with focus still behind it.
+  useLayoutEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const el = ref.current;
     const target = initialFocus?.current ?? el?.querySelector<HTMLElement>(FOCUSABLE) ?? el;
