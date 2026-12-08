@@ -117,6 +117,25 @@ test.describe('design system goldens', () => {
     await expect(page.locator('#ds-feedback')).toHaveScreenshot('vd3-feedback.png');
   });
 
+  test('VD-3 editor widget matrices and geometry', async ({ page }) => {
+    // Geometry (07 §7.3, §22.1): build-mode targets ≥ 24 px, md segments ≥ 28 px, square tool buttons.
+    const box = async (sel: string) => {
+      const b = await page.locator(sel).first().boundingBox();
+      if (b === null) throw new Error(`${sel} has no box`);
+      return b;
+    };
+    expect((await box('[data-testid="segmented-matrix"] [role="radio"]')).height).toBeGreaterThanOrEqual(24);
+    expect((await box('#ds-segmented [aria-label="Gizmo"] [role="radio"]')).height).toBeGreaterThanOrEqual(28);
+    const tool = await box('[data-testid="tool-matrix"] button');
+    expect(tool.height).toBeGreaterThanOrEqual(24);
+    expect(tool.width).toBe(tool.height);
+    expect((await box('[data-testid="select-matrix"] [role="combobox"]')).height).toBeGreaterThanOrEqual(24);
+    await expect(page.locator('#ds-segmented')).toHaveScreenshot('vd3-segmented-sliders.png');
+    await expect(page.locator('#ds-tools')).toHaveScreenshot('vd3-tools.png');
+    await expect(page.locator('#ds-inspector')).toHaveScreenshot('vd3-inspector.png');
+    await expect(page.locator('#ds-tree')).toHaveScreenshot('vd3-tree-perf.png');
+  });
+
   test('VD-4 glow follows data and freezes with the engine', async ({ page }) => {
     const demo = page.getByTestId('glow-demo');
     const chip = demo.locator('[aria-label="Chip lit by meter"]');

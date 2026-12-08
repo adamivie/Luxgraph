@@ -318,7 +318,7 @@ export function TreeList({
       t.text = now - t.at > TYPEAHEAD_MS ? e.key : t.text + e.key;
       t.at = now;
       // Repeating one character cycles through the rows starting with it.
-      if ([...t.text].every((c) => c === e.key)) t.text = e.key;
+      if (t.text === e.key.repeat(t.text.length)) t.text = e.key;
       const q = t.text.toLowerCase();
       const start = t.text.length === 1 ? i + 1 : i;
       for (let k = 0; k < items.length; k++) {

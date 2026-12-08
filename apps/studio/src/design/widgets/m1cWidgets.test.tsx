@@ -301,7 +301,11 @@ describe('TagInput', () => {
     const input = screen.getByRole('combobox', { name: 'Tags' });
     fireEvent.change(input, { target: { value: 'r' } });
     const list = screen.getByRole('listbox', { name: 'Tags suggestions' });
-    expect(within(list).getAllByRole('option').map((o) => o.textContent)).toEqual(['roofline']);
+    expect(
+      within(list)
+        .getAllByRole('option')
+        .map((o) => o.textContent),
+    ).toEqual(['roofline']);
     fireEvent.keyDown(input, { key: 'ArrowDown' });
     expect(input.getAttribute('aria-activedescendant')).not.toBeNull();
     fireEvent.keyDown(input, { key: 'Enter' });
@@ -321,9 +325,7 @@ describe('TagInput', () => {
 describe('Vec3Field', () => {
   it('names each axis and converts imperial display units back to metres', () => {
     const onChange = vi.fn();
-    render(
-      <Vec3Field label="Position" value={[1, 2, 3]} unit="m" displayUnits="imperial" onChange={onChange} />,
-    );
+    render(<Vec3Field label="Position" value={[1, 2, 3]} unit="m" displayUnits="imperial" onChange={onChange} />);
     expect(screen.getByRole('group', { name: 'Position' })).toBeInTheDocument();
     const x = screen.getByRole('spinbutton', { name: 'Position X' });
     expect(x.getAttribute('aria-valuetext')).toBe(`${(1 / M_PER_FT).toFixed(2)} ft`);
@@ -336,9 +338,7 @@ describe('Vec3Field', () => {
   it('shows mixed axes as "—" and lets the operator type one value for all', () => {
     const onChange = vi.fn();
     const onCommit = vi.fn();
-    render(
-      <Vec3Field label="Rotation" value={[0, null, 90]} unit="deg" onChange={onChange} onCommit={onCommit} />,
-    );
+    render(<Vec3Field label="Rotation" value={[0, null, 90]} unit="deg" onChange={onChange} onCommit={onCommit} />);
     const y = screen.getByRole('spinbutton', { name: 'Rotation Y' });
     expect(y).toHaveTextContent('—');
     expect(y).toHaveAttribute('aria-valuetext', 'mixed');
@@ -589,7 +589,9 @@ describe('TreeList', () => {
       expanded: false,
       color: null,
     }));
-    render(<TreeList label="Many" items={many} selected={new Set()} onSelect={() => undefined} onToggle={() => undefined} />);
+    render(
+      <TreeList label="Many" items={many} selected={new Set()} onSelect={() => undefined} onToggle={() => undefined} />,
+    );
     const rendered = screen.getAllByRole('treeitem').length;
     expect(rendered).toBeGreaterThan(0);
     expect(rendered).toBeLessThan(100);

@@ -54,8 +54,8 @@ pub use export::{LayoutJson, export_layout};
 pub use geometry::{ModelError, PropGeometry, prop_geometry};
 pub use patch::{PatchController, PatchPort, PatchRun, PatchSegment, PatchTable, compile_patch};
 pub use pixel_table::{
-    EmitterRange, PixelTable, StrandRange, WireLayout, WireRun, compile_pixel_table,
-    effective_emitter_order, norm_coord, unit_coord,
+    EmitterRange, PixelTable, StrandRange, VERSION_BITS, WireLayout, WireRun, compile_pixel_table,
+    effective_emitter_order, norm_coord, unit_coord, version_of,
 };
 pub use remap::{NO_SOURCE, PixelRemap, build_remap, gather_rows};
 pub use requests::{BufferRequest, RequestTarget, RequestedBuffers, StageRequests};

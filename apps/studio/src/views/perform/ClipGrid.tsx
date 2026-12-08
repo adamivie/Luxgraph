@@ -81,9 +81,11 @@ export function ClipGrid({ clips }: ClipGridProps): ReactNode {
                       name={name}
                       color={mixerColor(t.color)}
                       hasStop={slot?.has_stop ?? true}
-                      disabled={reason !== null || state === 'empty'}
+                      disabled={reason !== null}
                       onLaunch={() => {
-                        clips.launch(t.id, s);
+                        // An empty slot with a stop button stops the track (07 §13.3).
+                        if (state === 'empty') clips.stop(t.id);
+                        else clips.launch(t.id, s);
                       }}
                     />
                   </td>

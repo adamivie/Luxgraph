@@ -92,7 +92,7 @@ export function PerformMode(): ReactNode {
   const count = mixer.rows.length;
   return (
     <div className={css.root} data-testid="perform-mode">
-      <header className={css.header}>
+      <div className={css.header}>
         <h2 className={css.title}>Perform</h2>
         <SegmentedControl<PerformView> label="Perform view" options={VIEW_OPTIONS} value={view} onChange={setView} />
         <span className={css.subtitle}>
@@ -113,7 +113,7 @@ export function PerformMode(): ReactNode {
             lit={clips.available}
           />
         </span>
-      </header>
+      </div>
       {view === 'mixer' ? <Mixer /> : <ClipGrid clips={clips} />}
     </div>
   );

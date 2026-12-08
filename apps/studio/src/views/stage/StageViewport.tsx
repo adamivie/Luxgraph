@@ -540,6 +540,8 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
       aria-describedby={`${label}-desc`}
       tabIndex={0}
       data-tool={tool}
+      data-topo={preview.topo ?? undefined}
+      data-geom={preview.geom ?? undefined}
       style={{ cursor: isDrawTool ? 'crosshair' : undefined }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}

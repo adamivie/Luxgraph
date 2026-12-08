@@ -71,7 +71,7 @@ export async function openStudio(page: Page, origin: { readonly url: string }, p
 /** Runs a command through the command palette (Ctrl+K). */
 export async function palette(page: Page, command: string): Promise<void> {
   await page.keyboard.press('Control+k');
-  const input = page.getByRole('combobox');
+  const input = page.getByRole('combobox', { name: 'Search commands, tracks and parameters' });
   await input.fill(command);
   await input.press('Enter');
   await expect(input).toHaveCount(0);

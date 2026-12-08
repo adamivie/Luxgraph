@@ -118,7 +118,7 @@ export function ShowMode(): ReactNode {
 
   return (
     <div className={css.root} data-testid="show-mode">
-      <header className={css.header}>
+      <div className={css.header}>
         <h2 className={css.title}>Show</h2>
         <span className={css.headerEnd}>
           <StatusChip state={armed ? 'armed' : 'ok'} label={armed ? '◉ Armed' : 'Outputs safe'} lit={armed} />
@@ -131,7 +131,7 @@ export function ShowMode(): ReactNode {
             lock === null && <span className={css.lockedNote}>Only an admin can lock the show.</span>
           )}
         </span>
-      </header>
+      </div>
       <div>{lock !== null && <Banner severity="warn" message={lockMessage(lock, exempt)} />}</div>
       <div className={css.body}>
         {tracks.length === 0 ? (
@@ -147,7 +147,7 @@ export function ShowMode(): ReactNode {
         )}
         <MasterCard />
       </div>
-      <div className={css.safety} role="group" aria-label="Safety">
+      <div className={css.safety} role="group" aria-label="Show safety">
         <Button
           size="show"
           variant="safety"

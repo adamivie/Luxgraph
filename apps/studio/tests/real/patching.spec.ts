@@ -1,5 +1,16 @@
-import { LuxRecv } from './fixtures/luxRecv';
-import { dragFaderToBottom, expect, masterFader, openStudio, test, trackErrors } from './fixtures/test';
+import { type Page } from '@playwright/test';
+
+import { LED_PNG_SIZE, LuxRecv } from './fixtures/luxRecv';
+import {
+  dragFaderToBottom,
+  expect,
+  masterFader,
+  openStudio,
+  palette,
+  test,
+  trackErrors,
+  undoHistory,
+} from './fixtures/test';
 
 /**
  * Output mode against the real engine and the real wire (09 patching UI):
@@ -77,6 +88,126 @@ test('test pattern, tests chip, Output blackout and find reach the real engine a
     );
     await find.blur();
     await page.keyboard.press('Escape');
+    expect(errors).toEqual([]);
+  } finally {
+    await recv.stop();
+  }
+});
+
+const ROOF_PORT = '/stage/controllers/01JFG000000000000000CT0001/ports/0';
+
+/** Arms the outputs from the safety cluster and drags the master to zero: the show is black on the wire. */
+async function armWithBlackShow(page: Page, recv: LuxRecv): Promise<void> {
+  await page.getByRole('button', { name: 'Arm outputs' }).click();
+  await expect
+    .poll(() => recv.latest()?.sum ?? 0, { message: `lux-recv receives lit frames\n${recv.log()}`, timeout: 15_000 })
+    .toBeGreaterThan(0);
+  await dragFaderToBottom(page, masterFader(page));
+  await expect.poll(() => recv.latest()?.sum, { message: 'black frames on the wire' }).toBe(0);
+}
+
+test('walk pixels lights one roofline node at a time on the wire (TestPattern::SingleNode)', async ({
+  page,
+  engine,
+}) => {
+  const errors = trackErrors(page);
+  const recv = await LuxRecv.start(engine, LED_PNG_SIZE);
+  try {
+    await openStudio(page, engine, 'perform');
+    await armWithBlackShow(page, recv);
+
+    await page.keyboard.press('Control+5');
+    await page.getByRole('button', { name: /^Port 1 1 run/ }).click();
+    const walk = page.getByRole('group', { name: 'Walk pixels of Roofline' });
+    await walk.getByRole('button', { name: 'Next pixel' }).click();
+    await expect(walk.getByRole('spinbutton', { name: 'Walk node' })).toHaveValue('1');
+    await expect(page.getByRole('button', { name: /Tests running/ })).toBeVisible();
+    // One LED at full level: a few PNG pixels at the roofline's start, nothing else.
+    await expect
+      .poll(() => recv.latest()?.lit ?? 0, { message: `node 1 lights on the wire\n${recv.log()}` })
+      .toBeGreaterThan(0);
+    const first = recv.latest();
+    expect(first?.lit ?? Infinity, 'a single node, not the show').toBeLessThan(LED_PNG_SIZE * LED_PNG_SIZE * 0.002);
+    const firstX = first?.litX ?? NaN;
+
+    // The last node lights at the other end of the roofline, alone.
+    const node = walk.getByRole('spinbutton', { name: 'Walk node' });
+    await node.fill('300');
+    await expect
+      .poll(() => Math.abs((recv.latest()?.litX ?? firstX) - firstX), { message: 'node 300 is at the other end' })
+      .toBeGreaterThan(0.5);
+    expect(recv.latest()?.lit ?? Infinity).toBeLessThan(LED_PNG_SIZE * LED_PNG_SIZE * 0.002);
+
+    // Next wraps to node 1 again; Stop returns the wire to the (black) show.
+    await walk.getByRole('button', { name: 'Next pixel' }).click();
+    await expect(node).toHaveValue('1');
+    await expect.poll(() => Math.abs((recv.latest()?.litX ?? NaN) - firstX)).toBeLessThan(0.05);
+    await walk.getByRole('button', { name: 'Stop' }).click();
+    await expect(page.getByRole('button', { name: /Tests running/ })).toHaveCount(0);
+    await expect.poll(() => recv.latest()?.sum, { message: 'stopping the walk blacks the wire' }).toBe(0);
+    expect(errors).toEqual([]);
+  } finally {
+    await recv.stop();
+  }
+});
+
+test('port settings, the colour-order wizard and the universe map round trip with the engine', async ({
+  page,
+  engine,
+  probe,
+}) => {
+  const errors = trackErrors(page);
+  const recv = await LuxRecv.start(engine, LED_PNG_SIZE);
+  try {
+    await openStudio(page, engine, 'perform');
+    await armWithBlackShow(page, recv);
+    await page.keyboard.press('Control+5');
+    await page.getByRole('button', { name: /^Port 1 1 run/ }).click();
+    const inspector = page.getByRole('tabpanel', { name: 'Inspector' });
+    await expect(inspector.getByRole('heading', { name: 'Roofline sACN · Port 1' })).toBeVisible();
+
+    // A port field is an undoable document edit the engine applies.
+    await inspector.getByRole('checkbox', { name: 'Reverse' }).check();
+    await expect.poll(() => probe.docGet(`${ROOF_PORT}/reverse`)).toBe(true);
+    // History: the master drag, then the port edit.
+    await palette(page, 'Show History panel');
+    await expect(undoHistory(page)).toHaveCount(2);
+    await expect(undoHistory(page).filter({ hasText: 'Set reverse of Roofline sACN port 1' })).toHaveCount(1);
+    await page.locator('body').click({ position: { x: 2, y: 2 } });
+    await page.keyboard.press('Control+z');
+    await expect.poll(() => probe.docGet(`${ROOF_PORT}/reverse`)).toBe(false);
+    await expect(inspector.getByRole('checkbox', { name: 'Reverse' })).not.toBeChecked();
+
+    // The wizard lights each wire byte on the real port (output.wire_byte) and applies the
+    // answer with output.color_order.apply: one undo entry.
+    await inspector.getByRole('button', { name: 'Wizard…' }).click();
+    const dialog = page.getByRole('dialog', { name: /^Colour order/ });
+    await dialog.getByRole('button', { name: 'Start' }).click();
+    await expect
+      .poll(() => recv.latest()?.sum ?? 0, { message: 'the first wire byte is lit at full level' })
+      .toBeGreaterThan(0);
+    for (const seen of ['Green', 'Red', 'Blue']) await dialog.getByRole('button', { name: seen }).click();
+    await expect(dialog.getByLabel('Wire order G R B')).toBeVisible();
+    await dialog.getByRole('button', { name: 'Apply GRB' }).click();
+    await expect(dialog.getByRole('status')).toContainText('now sends G R B');
+    await expect.poll(() => probe.docGet(`${ROOF_PORT}/color_order`)).toBe('Grb');
+    await dialog.getByRole('button', { name: 'Done' }).click();
+    await expect(page.getByRole('button', { name: /Tests running/ })).toHaveCount(0);
+    await expect.poll(() => recv.latest()?.sum, { message: 'closing the wizard stops the byte test' }).toBe(0);
+    await expect(inspector.getByRole('combobox', { name: 'Colour order' })).toHaveValue(/grb/i);
+    // The wizard's apply replaced the undone port edit: the master drag and the colour order.
+    await expect(undoHistory(page)).toHaveCount(2);
+    await expect(undoHistory(page).filter({ hasText: /colou?r order/i })).toHaveCount(1);
+
+    // Click-to-address on the universe map answers from the engine (patch.lookup).
+    await page.getByRole('tab', { name: 'Universes' }).click();
+    await page
+      .getByRole('button', { name: /^U2 ch 1–/ })
+      .first()
+      .click();
+    const readout = page.getByRole('region', { name: 'Address readout' });
+    await expect(readout).toContainText('Roofline · pixel 171');
+    await expect(readout).toContainText('wire order G R B');
     expect(errors).toEqual([]);
   } finally {
     await recv.stop();

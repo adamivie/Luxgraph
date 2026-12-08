@@ -44,10 +44,10 @@ export const segment = style({
   transitionDuration: vars.motion.duration.fast,
   transitionTimingFunction: vars.motion.easing.standard,
   selectors: {
-    [`${size.sm} &`]: { minHeight: '22px', padding: '0 8px', fontSize: vars.type.ui.size.xs },
+    [`${size.sm} &`]: { minHeight: vars.touch.buildTarget, padding: '0 8px', fontSize: vars.type.ui.size.xs },
     [`${size.md} &`]: { minHeight: '28px' },
     '&[data-icon-only]': { padding: 0, minWidth: '28px' },
-    [`${size.sm} &[data-icon-only]`]: { minWidth: '22px' },
+    [`${size.sm} &[data-icon-only]`]: { minWidth: vars.touch.buildTarget },
     '&:hover:not([aria-disabled="true"]), &[data-demo-state="hover"]': { color: vars.color.text.primary },
     '&[aria-checked="true"]': {
       color: vars.color.text.primary,

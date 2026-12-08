@@ -39,7 +39,7 @@ export const body = style({
 
 export const tracks = style({
   display: 'grid',
-  gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
+  gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
   gridAutoRows: 'min-content',
   gap: '12px',
   alignContent: 'start',
@@ -69,7 +69,7 @@ export const cardName = style({
   whiteSpace: 'nowrap',
 });
 
-export const cardButtons = style({ display: 'flex', gap: '8px' });
+export const cardButtons = style({ display: 'flex', flexWrap: 'wrap', gap: '8px' });
 
 export const master = style([raisedCard, { display: 'grid', justifyItems: 'center', gap: '10px', padding: '14px' }]);
 

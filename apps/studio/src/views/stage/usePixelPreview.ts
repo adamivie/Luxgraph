@@ -223,12 +223,15 @@ export function usePixelPreview(host: ViewportHost | null): PixelPreviewState {
     const quality = new PreviewQualityController(inputs());
     let lease: StreamLease | null = null;
     let leaseKey = '';
+    const drop = (): void => {
+      lease?.release();
+      lease = null;
+    };
     const open = (): void => {
       const c = quality.choice;
       const k = `${String(c.rateHz)}|${String(c.decimate)}|${c.format}|${c.encoding}`;
       if (k === leaseKey) return;
-      lease?.release();
-      lease = null;
+      drop();
       leaseKey = k;
       if (c.rateHz === 0) return;
       lease = client.openStream({
@@ -236,6 +239,11 @@ export function usePixelPreview(host: ViewportHost | null): PixelPreviewState {
         rate_hz: c.rateHz,
         params: { format: c.format, decimate: c.decimate, encoding: c.encoding, tap: 'master' },
       });
+      // A stream still open from an earlier lease (taken again within the close grace: a mode
+      // switch and back, quality flipping back) lost the buffers its last viewport held and
+      // the frames decoded while nobody listened: the pool forgets them and allocates afresh.
+      const id = lease.streamId();
+      if (id !== null) decoder.post({ t: 'reclaim', streamId: id });
     };
     open();
     let lastFrame = 0;
@@ -243,9 +251,9 @@ export function usePixelPreview(host: ViewportHost | null): PixelPreviewState {
     const unsubDecoder = decoder.subscribe((msg) => {
       if (msg.t !== 'pixels') return;
       const id = lease?.streamId() ?? null;
-      if (id === null || msg.streamId !== id) return;
       const format = FORMAT_NAMES[msg.format];
-      if (format === undefined) {
+      if (id === null || msg.streamId !== id || format === undefined) {
+        // Not ours to draw (a stream left behind, an unknown format): back to its pool.
         decoder.post({ t: 'release', streamId: msg.streamId, buffer: msg.buffer }, [msg.buffer]);
         return;
       }
@@ -288,7 +296,7 @@ export function usePixelPreview(host: ViewportHost | null): PixelPreviewState {
       clearInterval(tick);
       unsubDecoder();
       unsubHost();
-      lease?.release();
+      drop();
     };
   }, [connection, host, pixels, services]);
 

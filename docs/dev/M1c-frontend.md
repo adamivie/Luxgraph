@@ -369,14 +369,14 @@ The results are written as a JSON artifact and a `PerfHud` screenshot.
 |---|---|---|---|
 | 1 | connect, mirror equals snapshot | in scope | already covered for the shell; extend to the Stage view |
 | 2 | node palette, ghost, auto-converter glyph | **deferred to part B** (node editor) | |
-| 3 | fader in edit/show mode, undo entries | in scope | Perform strips |
-| 4 | kill WS mid-gesture | in scope | Perform fader |
+| 3 | fader in edit/show mode, undo entries | **done** (`tests/e2e/perform.spec.ts`, `shell.spec.ts`) | Perform strips; bus/send/insert drags commit one `Set` |
+| 4 | kill WS mid-gesture | **done** (`tests/e2e/perform.spec.ts`) | Perform fader shows the engine value after resync |
 | 5 | resume within / after 60 s | in scope | |
-| 6 | two contexts, same fader, preemption | in scope | holder name on the strip |
-| 7 | show lock from context A | in scope, **needs B9** plus basic Show mode | context B is paired as an operator (admins are exempt, 01 §14.4) |
+| 6 | two contexts, same fader, preemption | **done**, without the holder name (`tests/e2e/perform.spec.ts`) | last writer wins on both clients |
+| 7 | show lock from context A | **done** (`tests/e2e/perform.spec.ts`, `showViews.test.tsx`) | the mock refuses edits with `ShowLocked` for sessions without `show_lock` |
 | 8 | thumbnails ≤ 8 tap streams | **deferred to part B** | |
 | 9 | pixel preview of a gradient vs expected colours | in scope | WebGL2 + SwiftShader, sampled at known pixel positions |
-| 12 | blackout NOT SENT while disconnected | in scope | Output toolbar |
+| 12 | blackout NOT SENT while disconnected | **done** for Perform/Show (`tests/e2e/perform.spec.ts`) | buttons disabled with a reason; the shortcut is refused too |
 
 The §23.2 Stage scenario is covered by §8.
 
@@ -401,4 +401,6 @@ The §23.2 Stage scenario is covered by §8.
 | 07 §6.2 | mode-specific dock panels | deferred to a design-owner change | `layoutModel` / `PANEL_IDS` changes affect persisted prefs and need a migration |
 | — | generated API types | provisional `src/model/api.ts` until B1–B10 land | lets the editors be built in parallel; `tsc` flags drift on regeneration |
 | 07 §27.6 | tests 2 and 8 | deferred to part B | they need the node editor |
+| 07 §13.2/§13.3 | meters (D1) and clip launch (B10) | negotiated features `meters.v1` / `clips.v1` (hello `features`) | the engine on this branch serves neither; Perform hides meters and makes the clip grid read-only with a reason until it advertises them (the mock does) |
+| 07 §13.2 | insert reorder | `Set` of the whole reordered `inserts` array | `MixerCommand` has no `move_insert`; `Insert` has exactly the fields the reader keeps |
 | 04 §6 / 09 C.6 | identify/test caps | none; defaults 100 % | user decision (no brightness/strobe caps) |

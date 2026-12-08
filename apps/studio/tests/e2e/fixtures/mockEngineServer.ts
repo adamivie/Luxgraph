@@ -31,6 +31,8 @@ export interface EngineControls {
   getAt(pointer: string): unknown;
   /** Publishes device health (the M1 engine publishes none; the Output table shows it when present). */
   setDevices(payload: unknown): void;
+  /** Patches `engine.status` (Perform/Show goldens: show lock, armed, blackout). */
+  setStatus(patch: Record<string, unknown>): void;
 }
 
 export interface M1aControls {

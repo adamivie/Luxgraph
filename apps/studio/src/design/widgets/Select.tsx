@@ -147,7 +147,7 @@ export function Select<T extends string>({
     t.text = now - t.at > TYPEAHEAD_MS ? ch : t.text + ch;
     t.at = now;
     // Repeating one character cycles through the options starting with it (WAI-ARIA listbox).
-    if ([...t.text].every((c) => c === ch)) t.text = ch;
+    if (t.text === ch.repeat(t.text.length)) t.text = ch;
     const q = t.text.toLowerCase();
     const from = active < 0 ? 0 : active;
     const order = [...visible.keys()].map((k) => (from + (t.text.length === 1 ? 1 : 0) + k) % visible.length);

@@ -79,6 +79,7 @@ export function ChannelStrip({ track: id, depth = 0 }: ChannelStripProps): React
         set('intensity', 1, `Reset ${name} intensity`);
       },
     },
+    { label: 'Show in inspector', separatorBefore: true, onSelect: select },
   ]);
   if (track === undefined || strip === undefined) return null;
   const group = groupOf(track.kind);

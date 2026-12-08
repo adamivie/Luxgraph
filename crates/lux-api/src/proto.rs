@@ -6,7 +6,9 @@
 //! `schema.get`). Document payloads stay canonical JSON (`unknown` in TS).
 //!
 //! `u64` fields (revs, epochs, nanoseconds) are emitted as TS `number`: they stay below 2^53
-//! in practice (M1a-interfaces §7).
+//! in practice (M1a-interfaces §7). Stage topology / geometry versions are content hashes cut
+//! to 53 bits by construction (`lux_stage::VERSION_BITS`), so a client can send one back for a
+//! stale check and it compares exactly.
 
 use std::collections::BTreeSet;
 
