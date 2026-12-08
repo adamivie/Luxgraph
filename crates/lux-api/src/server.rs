@@ -29,6 +29,9 @@ use crate::proto::{RateLimits, SUBPROTOCOL};
 /// Default port (01 §10.1).
 pub const DEFAULT_PORT: u16 = 7700;
 
+/// Default resume window of a dropped session, seconds (01 §10.9).
+pub const DEFAULT_SESSION_KEEP_S: u32 = 60;
+
 /// `auth.mode`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,7 +120,7 @@ impl Default for ServerConfig {
             },
             ping_interval_ms: 5000,
             missed_pongs: 3,
-            session_keep_s: 60,
+            session_keep_s: DEFAULT_SESSION_KEEP_S,
             request_timeout_ms: 30_000,
             metrics_public: false,
             schema_public: true,
@@ -550,6 +553,40 @@ async fn ws_upgrade(
         .on_upgrade(move |socket| crate::session::run(ctx, socket, peer))
 }
 
+/// Tells Control about every session the hub dropped for good, so it forgets their session
+/// settings and `seq` dedupe windows (01 §6.1 rule 4 holds across a resume, not beyond it).
+/// Ids that do not fit on C5 right now are retried on the next tick.
+fn forget_expired_sessions(ctx: &Ctx) {
+    let expired = ctx.hub.expire_sessions();
+    if expired.is_empty() {
+        return;
+    }
+    let grant = Arc::new(crate::auth::RoleGrant::builtin(
+        crate::auth::Role::Admin,
+        lux_core::rt::event::ClientKind::Script,
+    ));
+    let mut rest = expired.into_iter();
+    while let Some(client) = rest.next() {
+        let caller = crate::dispatch::Caller {
+            origin: lux_commands::Origin {
+                client,
+                ..lux_commands::Origin::system()
+            },
+            grant: Arc::clone(&grant),
+        };
+        let sent = crate::dispatch::send(
+            ctx.engine.as_ref(),
+            &caller,
+            crate::control::RequestBody::SessionExpired,
+            false,
+        );
+        if sent.is_err() {
+            ctx.hub.requeue_expired(std::iter::once(client).chain(rest));
+            return;
+        }
+    }
+}
+
 /// Fan-out loop: Control → hub, with patch coalescing (≤ 60/s) and the 30 Hz `live.state`
 /// publisher.
 async fn hub_task(ctx: Arc<Ctx>, mut rx: tokio::sync::mpsc::Receiver<Outbound>) {
@@ -601,7 +638,7 @@ async fn hub_task(ctx: Arc<Ctx>, mut rx: tokio::sync::mpsc::Receiver<Outbound>) 
                 if let Some(rb) = ctx.engine.readback() {
                     hub.publish_live_state(&rb);
                 }
-                hub.expire_sessions();
+                forget_expired_sessions(&ctx);
             }
             () = stopped(&mut stop) => break,
         }

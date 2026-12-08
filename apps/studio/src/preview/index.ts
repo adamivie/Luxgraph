@@ -69,5 +69,14 @@ export {
   type DecodeHostOptions,
   type DecodeHostStreamStats,
   type EncodedFrameMsg,
+  type ThumbFrameMsg,
 } from './decodeHost';
+export {
+  createThumbScratch,
+  rasterThumb,
+  THUMB_HEIGHT,
+  THUMB_WIDTH,
+  thumbBins,
+  type ThumbScratch,
+} from './thumbRaster';
 export { type DecodeWorkerHandle, spawnDecodeWorker } from './decodeWorkerPort';

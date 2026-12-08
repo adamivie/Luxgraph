@@ -15,7 +15,8 @@ use smallvec::SmallVec;
 
 use crate::command::Command;
 use crate::envelope::{
-    AnyId, ApplyResult, ClientId, CommandEnvelope, GroupRef, Origin, TxnId, UndoEntryId, UndoPolicy,
+    AnyId, ApplyResult, ClientId, CommandEnvelope, GestureId, GroupRef, Origin, TxnId, UndoEntryId,
+    UndoPolicy,
 };
 use crate::gesture::{GestureBegin, GestureBeginResult, GestureEnd, GestureTable};
 use crate::handler::{ApplyCx, CmdError, DocLimits, NodeCatalog, ValidationReason};
@@ -761,7 +762,36 @@ impl CommandProcessor {
         out
     }
 
-    /// A client disconnected: auto-commit its txns, start gesture grace, drop its dedupe cache.
+    /// `gesture.end {commit: true}` refused by the show lock: the gesture ends without a
+    /// document change and its live values stay (see [`GestureTable::abandon`]). An undo
+    /// group the gesture may have opened is sealed.
+    ///
+    /// # Errors
+    /// [`CmdError::UnknownGroup`].
+    pub fn gesture_abandon(
+        &mut self,
+        client: ClientId,
+        gesture: GestureId,
+    ) -> Result<BatchOutcome, CmdError> {
+        self.gestures.abandon(client, gesture)?;
+        let sealed = self
+            .undo
+            .seal_group(GroupRef::Gesture(gesture), client)
+            .is_some();
+        Ok(BatchOutcome {
+            result: ApplyResult {
+                rev: self.doc.rev,
+                ..ApplyResult::default()
+            },
+            history_changed: sealed,
+            ..BatchOutcome::default()
+        })
+    }
+
+    /// A client disconnected: auto-commit its txns and start the gesture grace. The `seq`
+    /// dedupe window is **kept**: a resumed session keeps its client id and may retransmit
+    /// commands whose replies it lost (01 §6.1 rule 4); [`Self::forget_client`] drops it
+    /// once the session expires.
     pub fn on_disconnect(&mut self, client: ClientId, now: Instant) -> Vec<BatchOutcome> {
         let ids: Vec<TxnId> = self
             .txns
@@ -771,8 +801,19 @@ impl CommandProcessor {
             .collect();
         let out = self.commit_txn_outcomes(ids);
         self.gestures.on_disconnect(client, now);
-        self.dedupe.remove(&client);
         out
+    }
+
+    /// The client's session is gone for good (expired or replaced): drop its `seq` dedupe
+    /// window.
+    pub fn forget_client(&mut self, client: ClientId) {
+        self.dedupe.remove(&client);
+    }
+
+    /// Number of envelopes remembered in `client`'s dedupe window (diagnostics, tests).
+    #[must_use]
+    pub fn dedupe_len(&self, client: ClientId) -> usize {
+        self.dedupe.get(&client).map_or(0, VecDeque::len)
     }
 }
 

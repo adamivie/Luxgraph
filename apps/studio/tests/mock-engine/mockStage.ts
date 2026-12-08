@@ -8,6 +8,7 @@
 
 import { type Json } from '../../src/model/json';
 import { type PropModel } from '../../src/model/stage/doc';
+import { encodeLxbm } from '../../src/model/stage/lxbm';
 import { defaultModel, modelExtent, modelNodeCount } from '../../src/model/stage/models';
 import { readStage } from '../../src/model/stage/read';
 import { newUlid, ULID_RE } from '../../src/model/ulid';
@@ -323,4 +324,91 @@ export function modelPoints(m: PropModel): [number, number, number][] {
     out.push([(t - 0.5) * Math.max(w, 0.01), h > 0 && w === 0 ? (t - 0.5) * h : 0, 0]);
   }
   return out;
+}
+
+const csvField = (s: string): string => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
+
+/**
+ * `stage.export_points` CSV (03 §20 `csv_points`): one row per pixel of the
+ * enabled props in emitter order. The mock has no patch addresses here, so
+ * strand / controller / port / universe / channel are empty.
+ */
+export function stagePointsCsv(doc: unknown): string {
+  const { doc: stage } = readStage(stageOf(doc));
+  const ids = (
+    stage.emitter_order.length > 0 ? stage.emitter_order : Object.keys(stage.props).map((id) => ({ Prop: id }))
+  )
+    .flatMap((e) => ('Prop' in e ? [e.Prop] : []))
+    .filter((id) => stage.props[id]?.enabled === true);
+  const rows = ['name,node,x,y,z,strand,controller,port,universe,channel'];
+  for (const id of ids) {
+    const p = stage.props[id];
+    if (p === undefined) continue;
+    const [tx, ty, tz] = p.transform.translation;
+    const [sx, sy, sz] = p.transform.scale;
+    modelPoints(p.model).forEach((q, i) => {
+      const xyz = [tx + q[0] * sx, ty + q[1] * sy, tz + q[2] * sz].map((v) => v.toFixed(4));
+      rows.push([csvField(p.name), String(i + 1), ...xyz, '', '', '', '', ''].join(','));
+    });
+  }
+  return `${rows.join('\n')}\n`;
+}
+
+/**
+ * `stage.buffer_map` (B5) emulation: a prop's native buffer (a matrix is
+ * strings × nodes per string in wire order, everything else one row), a
+ * subprop as its prop's, a group as its member props side by side. Pixel
+ * indices follow the emitter order like the geometry.
+ */
+export function stageBufferMap(doc: unknown, target: unknown): Json {
+  const { doc: stage } = readStage(stageOf(doc));
+  const ids = (
+    stage.emitter_order.length > 0 ? stage.emitter_order : Object.keys(stage.props).map((id) => ({ Prop: id }))
+  )
+    .flatMap((e) => ('Prop' in e ? [e.Prop] : []))
+    .filter((id) => stage.props[id]?.enabled === true);
+  const firstOf = new Map<string, number>();
+  let at = 0;
+  for (const id of ids) {
+    const p = stage.props[id];
+    if (p === undefined) continue;
+    firstOf.set(id, at);
+    at += modelPoints(p.model).length;
+  }
+  const t = typeof target === 'object' && target !== null ? (target as Record<string, unknown>) : {};
+  const propIds: string[] = [];
+  if (typeof t['prop'] === 'string') propIds.push(t['prop']);
+  else if (typeof t['subprop'] === 'string') {
+    const s = stage.subprops[t['subprop']];
+    if (s !== undefined) propIds.push(s.prop);
+  } else if (typeof t['group'] === 'string') {
+    for (const m of stage.groups[t['group']]?.members ?? []) {
+      if (m.kind === 'emitter' && 'Prop' in m.id) propIds.push(m.id.Prop);
+      else if (m.kind === 'sub_prop') propIds.push(m.prop);
+    }
+  }
+  const cells: [number, number, number][] = [];
+  let w = 0;
+  let h = 0;
+  for (const id of propIds) {
+    const p = stage.props[id];
+    const first = firstOf.get(id);
+    if (p === undefined || first === undefined) throw new Error(`unknown buffer target ${id}`);
+    const n = modelPoints(p.model).length;
+    const cols = p.model.type === 'Matrix' ? Math.max(1, p.model.layout.strings) : n;
+    const rows = Math.max(1, Math.ceil(n / cols));
+    for (let i = 0; i < n; i += 1)
+      cells.push([
+        first + i,
+        w + (p.model.type === 'Matrix' ? Math.floor(i / rows) : i),
+        p.model.type === 'Matrix' ? i % rows : 0,
+      ]);
+    w += cols;
+    h = Math.max(h, rows);
+  }
+  if (propIds.length === 0) throw new Error('no buffer target');
+  const bytes = new Uint8Array(encodeLxbm(w, h, cells));
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return { encoding: 'base64', data: btoa(bin) };
 }

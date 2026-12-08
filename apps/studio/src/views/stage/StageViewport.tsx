@@ -11,7 +11,7 @@
 
 import { type KeyboardEvent, type PointerEvent, useEffect, useMemo, useRef, useState, type WheelEvent } from 'react';
 
-import { StatusChip, tokens } from '@/design';
+import { clientColor, nameInitial, StatusChip, tokens } from '@/design';
 import {
   defaultModel,
   MODEL_LABELS,
@@ -21,7 +21,7 @@ import {
   uniqueName,
   type Vec3,
 } from '@/model';
-import { useServices } from '@/shell';
+import { useOwnClientId, usePresence, useServices } from '@/shell';
 import {
   type CameraState,
   cameraMatrices,
@@ -45,7 +45,7 @@ import { selectedProps, type StageSelItem } from './stageStore';
 import { type DrawState, initialDraw, stepDraw } from './tools';
 import { usePixelPreview } from './usePixelPreview';
 import { useViewportHost } from './useViewportHost';
-import { arrowheads, rangeCentroid, wirePath } from './stageOverlays';
+import { arrowheads, autoWiring, placeLabels, rangeCentroid, wirePath } from './stageOverlays';
 import { centroid } from './xform';
 
 export interface StageViewportProps {
@@ -119,6 +119,8 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
   const bookmarks = useStageUi((s) => s.bookmarks);
   const showWiring = useStageUi((s) => s.showWiring);
   const showLabels = useStageUi((s) => s.showLabels);
+  const presence = usePresence();
+  const ownClient = useOwnClientId();
 
   const container = useRef<HTMLDivElement | null>(null);
   const [camera, setCamera] = useState<CameraState>(() =>
@@ -537,7 +539,7 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
   // Wiring visualizer (07 §9.5, Shift+W): the wire path of each selected prop, IN and END markers.
   const geom = busState.geometry;
   const wires =
-    showWiring && geom !== null
+    (showWiring || autoWiring(selProps, doc.props)) && geom !== null
       ? selProps.flatMap((p) => {
           const e = busState.emitterOfProp.get(p);
           const r = e === undefined ? undefined : busState.ranges[e];
@@ -558,9 +560,39 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
           const r = e === undefined ? undefined : busState.ranges[e];
           const c = r === undefined ? null : rangeCentroid(geom, r);
           const q = c === null ? null : toScreen(c);
-          return q === null ? [] : [{ id: prop.id, name: prop.name, q }];
+          return q === null ? [] : [{ id: prop.id, name: prop.name, q, size: r?.len ?? 0 }];
         })
       : [];
+  // Other clients' selections (07 §6.3 presence): a ring in the client's colour with its initial.
+  const others =
+    geom === null
+      ? []
+      : presence
+          .filter((c) => c.client !== ownClient)
+          .flatMap((c) =>
+            c.selection.flatMap((sel) => {
+              if (typeof sel !== 'object' || sel === null) return [];
+              const r0 = sel as { k?: unknown; id?: unknown };
+              if (r0.k !== 'prop' || typeof r0.id !== 'string') return [];
+              const e = busState.emitterOfProp.get(r0.id);
+              const r = e === undefined ? undefined : busState.ranges[e];
+              const ctr = r === undefined ? null : rangeCentroid(geom, r);
+              const q = ctr === null ? null : toScreen(ctr);
+              return q === null ? [] : [{ key: `${String(c.client)}:${r0.id}`, q, client: c.client, name: c.name }];
+            }),
+          );
+  // Greedy collision avoidance (W12): overlapped labels hide; hovering a prop brings its label back.
+  const shownLabels = placeLabels(
+    labels.map((l) => ({
+      id: l.id,
+      x: l.q[0],
+      y: l.q[1] - 10,
+      text: l.name,
+      selected: selProps.includes(l.id),
+      hovered: hoverProp === l.id,
+      size: l.size,
+    })),
+  );
   const measure =
     draw.t === 'measure' && draw.a !== null && draw.b !== null
       ? Math.hypot(draw.b[0] - draw.a[0], draw.b[1] - draw.a[1], draw.b[2] - draw.a[2])
@@ -644,11 +676,27 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
               </g>
             );
           })}
-          {labels.map((l) => (
-            <text key={l.id} className={css.propLabel} x={l.q[0]} y={l.q[1] - 10} textAnchor="middle" aria-hidden>
-              {l.name}
-            </text>
+          {others.map((o) => (
+            <g key={o.key} data-testid="presence-outline" aria-hidden>
+              <circle cx={o.q[0]} cy={o.q[1]} r={14} fill="none" stroke={clientColor(o.client)} strokeWidth={2} />
+              <text
+                className={css.presenceInitial}
+                x={o.q[0]}
+                y={o.q[1] - 18}
+                textAnchor="middle"
+                fill={clientColor(o.client)}
+              >
+                {nameInitial(o.name)}
+              </text>
+            </g>
           ))}
+          {labels
+            .filter((l) => shownLabels.has(l.id))
+            .map((l) => (
+              <text key={l.id} className={css.propLabel} x={l.q[0]} y={l.q[1] - 10} textAnchor="middle" aria-hidden>
+                {l.name}
+              </text>
+            ))}
           {draftPx.length > 1 && (
             <polyline
               points={draftPx.map((q) => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(' ')}

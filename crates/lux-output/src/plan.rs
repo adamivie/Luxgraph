@@ -521,6 +521,14 @@ fn controller_target(c: ControllerId) -> String {
     format!("/stage/controllers/{c}")
 }
 
+/// The 1-based number of a 0-based port or run index, as the UI shows it ("port 1",
+/// "run 2"). Messages number ports and runs from 1; diagnostic targets keep the 0-based
+/// document indices.
+#[must_use]
+pub fn one_based(index: impl Into<u64>) -> u64 {
+    index.into().saturating_add(1)
+}
+
 fn port_target(c: ControllerId, port: u16) -> String {
     format!("/stage/controllers/{c}/ports/{port}")
 }
@@ -1189,7 +1197,8 @@ impl UnitBuilder<'_, '_> {
                 "E0410",
                 format!(
                     "controller {:?} port {}: no IC set; the port is not output",
-                    c.name, pp.index
+                    c.name,
+                    one_based(pp.index)
                 ),
                 target,
             );
@@ -1200,7 +1209,8 @@ impl UnitBuilder<'_, '_> {
                 "E0410",
                 format!(
                     "controller {:?} port {}: unknown IC {ic_name:?}; the port is not output",
-                    c.name, pp.index
+                    c.name,
+                    one_based(pp.index)
                 ),
                 target,
             );
@@ -1220,7 +1230,8 @@ impl UnitBuilder<'_, '_> {
                 "E0410",
                 format!(
                     "controller {:?} port {}: invalid IC override: {e}; the port is not output",
-                    c.name, pp.index
+                    c.name,
+                    one_based(pp.index)
                 ),
                 target,
             );
@@ -1233,7 +1244,8 @@ impl UnitBuilder<'_, '_> {
                 "W0425",
                 format!(
                     "controller {:?} port {}: 16-bit output is not supported yet; 8-bit is sent",
-                    c.name, pp.index
+                    c.name,
+                    one_based(pp.index)
                 ),
                 target.clone(),
             );
@@ -1246,7 +1258,7 @@ impl UnitBuilder<'_, '_> {
                     "E0410",
                     format!(
                         "controller {:?} port {}: colour order does not fit IC {:?}: {e}; the port is not output",
-                        c.name, pp.index, ic.id.as_str()
+                        c.name, one_based(pp.index), ic.id.as_str()
                     ),
                     target,
                 );
@@ -1258,7 +1270,7 @@ impl UnitBuilder<'_, '_> {
                 "W0425",
                 format!(
                     "controller {:?} port {}: grouping is not supported yet; pixels are sent ungrouped",
-                    c.name, pp.index
+                    c.name, one_based(pp.index)
                 ),
                 target.clone(),
             );
@@ -1287,7 +1299,8 @@ impl UnitBuilder<'_, '_> {
                             "W0425",
                             format!(
                                 "controller {:?} port {}: {e}; the default colour profile is used",
-                                c.name, pp.index
+                                c.name,
+                                one_based(pp.index)
                             ),
                             target.clone(),
                         );
@@ -1299,7 +1312,7 @@ impl UnitBuilder<'_, '_> {
                                     "E0410",
                                     format!(
                                         "controller {:?} port {}: IC layout cannot be encoded: {e}; the port is not output",
-                                        c.name, pp.index
+                                        c.name, one_based(pp.index)
                                     ),
                                     target,
                                 );
@@ -1834,7 +1847,8 @@ impl UnitBuilder<'_, '_> {
                                 "E0400",
                                 format!(
                                     "controller {:?} port {}: {why}; the port is not output",
-                                    c.name, pp.index
+                                    c.name,
+                                    one_based(pp.index)
                                 ),
                                 ptarget,
                             );
@@ -1867,7 +1881,7 @@ impl UnitBuilder<'_, '_> {
                                     "E0400",
                                     format!(
                                         "controller {:?} port {}: start channel {start_channel} is outside 1..={cpu}; the port is not output",
-                                        c.name, pp.index
+                                        c.name, one_based(pp.index)
                                     ),
                                     ptarget,
                                 );
@@ -1911,7 +1925,7 @@ impl UnitBuilder<'_, '_> {
                                     "E0400",
                                     format!(
                                         "controller {:?} port {} run {}: pinned start U{universe}.{channel} is outside universes {first}..={last}, channels 1..={cpu}; the run is placed automatically",
-                                        c.name, pp.index, m.run
+                                        c.name, one_based(pp.index), one_based(m.run)
                                     ),
                                     format!("{ptarget}/runs/{}", m.run),
                                 );
@@ -1947,7 +1961,7 @@ impl UnitBuilder<'_, '_> {
                                             code,
                                             format!(
                                                 "controller {:?} port {}: universe {u} is outside {what}; the port is not output",
-                                                c.name, pp.index
+                                                c.name, one_based(pp.index)
                                             ),
                                             ptarget.clone(),
                                         );
@@ -2044,7 +2058,7 @@ impl UnitBuilder<'_, '_> {
                             "W0425",
                             format!(
                                 "controller {:?} port {}: absolute universe addressing has no meaning for DDP; the port continues the byte stream",
-                                c.name, pp.index
+                                c.name, one_based(pp.index)
                             ),
                             ptarget.clone(),
                         );
@@ -2069,7 +2083,7 @@ impl UnitBuilder<'_, '_> {
                             "E0400",
                             format!(
                                 "controller {:?} port {}: the DDP byte stream exceeds 4 GiB; the port is not output",
-                                c.name, pp.index
+                                c.name, one_based(pp.index)
                             ),
                             ptarget,
                         );
@@ -2086,7 +2100,7 @@ impl UnitBuilder<'_, '_> {
                                 "W0425",
                                 format!(
                                     "controller {:?} port {} run {}: pinned universe/channel has no meaning for DDP; the run continues the byte stream",
-                                    c.name, pp.index, m.run
+                                    c.name, one_based(pp.index), one_based(m.run)
                                 ),
                                 format!("{ptarget}/runs/{}", m.run),
                             );
@@ -2135,7 +2149,7 @@ impl UnitBuilder<'_, '_> {
                     "E0405",
                     format!(
                         "controller {:?} port {}: patch refers to pixel {first} outside the PixelTable ({n_px}); the port is not output",
-                        c.name, pp.index
+                        c.name, one_based(pp.index)
                     ),
                     ptarget,
                 );
@@ -2150,7 +2164,7 @@ impl UnitBuilder<'_, '_> {
                     format!(
                         "controller {:?} port {}: {} {} pixels refresh at most {port_hz:.1} Hz, below the send rate {rate_hz:.1} Hz",
                         c.name,
-                        pp.index,
+                        one_based(pp.index),
                         pp.wire_nodes,
                         cfg.ic.name
                     ),

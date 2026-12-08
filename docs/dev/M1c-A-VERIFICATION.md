@@ -136,12 +136,12 @@ Visual nits left as they are (not defects against §7.9):
 
 | Test | Status | Evidence |
 |---|---|---|
-| 1 mirror equals `doc.snapshot` | PARTIAL | `sync.test.ts` deep-compares the mirror with the snapshot against the mock. The real engine is covered behaviourally (`real/app.spec` "connects by itself and shows the seeded First Light project"; stage edits round trip and reopen). No deep compare against the real engine's snapshot. |
-| 3 one undo entry in edit mode; zero entries and a live badge in show mode | PARTIAL | Edit mode: e2e `perform.spec` exit 3, real "master fader drag … as one undo step", real Perform "one undo entry". The show-mode half (zero entries plus the live badge) has no test. |
-| 4 WS drop mid-gesture: revert in edit mode, stays in show mode | PARTIAL | e2e exit 4 covers the reconnect and resync after a drop. Neither the 2 s engine revert in edit mode nor the show-mode hold is asserted. |
-| 5 resume within 60 s; full resync after 61 s; idempotent seq | PARTIAL | Unit tests: resume replay and duplicate-seq suppression (`sync`/`connection` tests). The real crash/restart tests recover with a full resync. A timed > 60 s resync is not tested. |
-| 6 second client preempts the first; the first shows the holder name | PARTIAL | e2e exit 6: two clients mix and see each other immediately (last writer wins). No preemption-with-holder-name UI exists. |
-| 7 show lock: B switches to Show and loses editing affordances; ShowLocked inline errors | PARTIAL | e2e exit 7 and real Perform "the show lock refuses another client's edits until it is released". Edits are refused with `ShowLocked` toasts, but client B does not switch to Show and its editing affordances stay. |
+| 1 mirror equals `doc.snapshot` | PASS (A2) | `sync.test.ts` against the mock; real `a2.spec` exit 1 downloads the mirror after a session of edits and deep-compares it with the real engine's `doc.snapshot`. |
+| 3 one undo entry in edit mode; zero entries and a live badge in show mode | PASS (A2) | Edit mode: e2e `perform.spec` exit 3, real "master fader drag … as one undo step". Show mode: real `a2.spec` exit 3 (no undo entry, no document edit, the L badge releases the override) and the mock e2e twin. |
+| 4 WS drop mid-gesture: revert in edit mode, stays in show mode | PASS (A2) | Real `a2.spec` exit 4 drops the socket through the `wsProxy` fixture mid-drag: the edit reverts after the engine's grace, a Show override holds. Mock e2e exit 4. |
+| 5 resume within 60 s; full resync after 61 s; idempotent seq | PASS (A2) | Real `a2.spec` exit 5 with a 4 s keep window (`--session-keep-s`, deviation 1): a short drop resumes and replays, a longer one re-synchronizes, and a retransmitted `seq` returns the same result without a second history entry. Engine `session_a2.rs`. |
+| 6 second client preempts the first; the first shows the holder name | PASS (A2) | Real `a2.spec` exit 6: a second client grabs the fader and the first shows "Held by FOH editor" (07 §4.7). Engine `session_a2.rs::preemption_names_the_holder_and_ignores_the_loser`; mock e2e exit 6. |
+| 7 show lock: B switches to Show and loses editing affordances; ShowLocked inline errors | PASS (A2) | Real `perform.spec` "Show: the show lock refuses another client's edits until it is released …" (B is moved to Show, Stage and Undo report "show locked by …"); mock e2e exit 7. |
 | 9 decode the master stream and compare a known gradient | PASS | Visual `renderer: static gradient frame` (WebGL2 under SwiftShader, 0.5 % tolerance) and real "the 3D preview draws the engine's live pixels" (decodes the engine's stream and samples pixel colours). |
 | 12 blackout while disconnected shows NOT SENT; connected sets `engine.status.blackout` within one RTT | PASS | e2e exit 12. The Output blackout disables with a reason and shows "NOT SENT" while disconnected. Real `output.spec` and `patching.spec`: blackout reaches the wire (`lux-recv` goes dark). |
 | 2, 8 | n/a | Node editor (part B). |
@@ -150,10 +150,10 @@ Visual nits left as they are (not defects against §7.9):
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| §27.6 tests 1, 3–7, 9, 12 | PARTIAL | §5.1: 2 PASS, 6 PARTIAL. |
+| §27.6 tests 1, 3–7, 9, 12 | PASS (A2) | §5.1: all 8 PASS against the real engine and the mock. |
 | §23.2 Stage scenario: 1 M px, UI 60 fps, viewport ≥ 50 fps, main-thread p95 ≤ 12 ms | PARTIAL | The main thread is measured and now asserted: timer-lag p95 ≤ 12 ms on hardware, ≤ 50 ms under SwiftShader (the container measured up to 22 ms under parallel load; the host was well under 12 ms). Host rAF p50/p95 16.67 ms, one long task in 10 s. Viewport fps cannot be verified here: no GPU, SwiftShader draws 1 M bulbs at about 0.3 fps. `perf.spec` feeds frames to the worker directly, not through the LXB1/WebSocket decode path. |
 | §23.2 Content scenario | n/a | Node editor (part B). |
-| §7.9 checklist and VD-1 … VD-10 green on Chromium | PASS (with VD-5 PARTIAL) | §5.3. |
+| §7.9 checklist and VD-1 … VD-10 green on Chromium | PASS | §5.3 (VD-5 node thumbnails are part B). |
 | 3D preview holds 60 fps with a 1 M-pixel decimated stream on the reference laptop | NOT VERIFIABLE HERE | No reference laptop or GPU in this environment. The harness is ready (`LUX_PERF_MIN_FPS=60` on hardware). |
 | Patch round trips: click-to-address ↔ `patch.lookup` | PASS | Real `stage.spec` "click-to-address …". Walkthrough step 10. |
 | Patch round trips: find address ↔ `patch.find` | PASS | Real `patching.spec` "… Output blackout and find reach the real engine". |
@@ -170,7 +170,7 @@ All in `tests/visual/*.spec.ts`, green in the pinned container.
 | VD-2 elevation ladder | PASS | `design.spec` "elevation ladder: well, panel, raised, floating". |
 | VD-3 widget state matrices | PASS | `design.spec` "widget state matrices" and "editor widget matrices and geometry". |
 | VD-4 glow follows data and freezes | PASS | `design.spec` "glow follows data and freezes with the engine". |
-| VD-5 light as content | PARTIAL | The stage preview has bloom (`stage-renderer-gradient` golden, walkthrough screenshots). Node and clip thumbnails are not covered: node thumbnails are part B, and the real engine does not serve clip thumbnails (B10). |
+| VD-5 light as content | PASS (part A) | The stage preview has bloom (`stage-renderer-gradient` golden, walkthrough screenshots). Clip thumbnails are live since A2: real `clips.spec` checks that the launched clip's tile draws the track's pixels on the CPU and GPU backends. Node thumbnails are part B. |
 | VD-6 low-FX | PASS | `design.spec` low-FX; `perform.spec` "low-FX perform keeps the layout". |
 | VD-7 glass over the viewport | PASS | `design.spec` "pre-blurred copy matches CSS backdrop". |
 | VD-8 motion | PASS | `design.spec` easing and reduced motion. |
@@ -191,26 +191,26 @@ All in `tests/visual/*.spec.ts`, green in the pinned container.
 
 ## 6. Remaining issues (not fixed, honest)
 
-1. **Diagnostics number ports and runs from 0, the UI from 1.** Engine messages say "port 0
-   run 1" for what the UI calls port 1 run 2 (see `13-output-guardrail.png`). This affects 23
-   messages in `lux-output` `guardrails.rs` and `plan.rs`. It was not changed here because it
-   is a cross-cutting backend change with merge risk; it should be done by the output owner.
-2. **Exit gaps (§5.1):**
-   - show-mode zero-undo plus live badge;
-   - edit-mode revert after a mid-gesture drop;
-   - timed > 60 s resync;
-   - preemption with the holder name;
-   - show lock that switches other clients to Show and hides editing.
-3. **The wiring overlay is a toggle only.** It does not appear automatically when a matrix is
-   selected (§9.5 allows either).
-4. **No 60 fps evidence on a GPU.** The perf harness also bypasses the WebSocket/LXB1 decode
-   path. The WebGPU backend is untested here.
-5. **Not served by the real engine:** meters (D1) and clip thumbnails (B10).
-6. **Missing UI:** no controller add/adopt (discovery is not in M1), and `PreviewPip` is not
-   mounted.
-7. **Backend APIs not wired into the UI:** B5 `buffer_map`, presence, and the points-CSV export.
-8. **B3 query errors** count columns in bytes, so the column is wrong after non-ASCII text.
-9. **Visual nits** from §4.
+Items 1, 2, 3, 5, 7, 8 and 9 of the original list, and the `PreviewPip` half of item 6, were
+closed by M1c A2 (`M1c-A2.md` W1–W13, §7):
+- diagnostics number ports and runs from 1, checked with the exact engine strings in real
+  `patching.spec`;
+- all §5.1 exit gaps pass against the real engine;
+- the wiring overlay appears when a matrix, tree or custom grid is selected;
+- the real engine serves meters (`meters.v1`) and clip thumbnails (track taps, CPU and GPU);
+- `buffer_map`, presence and the points-CSV export are wired; `PreviewPip` is mounted;
+- B3 columns count characters;
+- the §4 nits are fixed;
+- `perf.spec` streams LXB1 frames over a WebSocket.
+
+Still open:
+1. **No 60 fps evidence on a GPU.** There is no reference laptop here. The WebGPU viewport
+   backend is untested; the engine's GPU backend runs on lavapipe in CI.
+2. **No controller add/adopt UI** (discovery is not in M1).
+3. **Engine known gaps** (`M1c-A2.md` §6 deviations 11, 12, 14):
+   - a track tap `Busy` carries no message;
+   - a removed track's tap goes silent;
+   - a live value sent just as a recompile installs can be dropped.
 
 ## 7. Files touched in this pass (uncommitted)
 

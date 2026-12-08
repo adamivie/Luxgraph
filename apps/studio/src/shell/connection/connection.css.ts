@@ -28,3 +28,5 @@ export const statusLine = style({
 });
 
 export const divider = style({ height: '1px', backgroundColor: vars.color.border.faint });
+
+export const rowLabel = style({ flex: '0 0 auto', color: vars.color.text.muted });

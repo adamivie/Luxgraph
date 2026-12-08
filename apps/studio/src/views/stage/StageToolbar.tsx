@@ -15,7 +15,9 @@ import { type ColourMode, DEFAULT_CAMERA, type ViewKind } from '@/viewport';
 import { BookmarksMenu } from './BookmarksMenu';
 import * as css from './stage.css';
 import { emitStageEvent } from './stageActions';
-import { useStageStoreApi, useStageUi, useViewportBus } from './stageContext';
+import { useStageDoc, useStageStoreApi, useStageUi, useViewportBus } from './stageContext';
+import { autoWiring } from './stageOverlays';
+import { selectedProps } from './stageStore';
 import { STAGE_TOOLS } from './tools';
 
 function ToolBtn({
@@ -78,6 +80,8 @@ export function StageToolbar({ placeModel = 'Line', onPlaceModel }: StageToolbar
   const snap = useStageUi((s) => s.snap);
   const space = useStageUi((s) => s.gizmoSpace);
   const wiring = useStageUi((s) => s.showWiring);
+  const doc = useStageDoc();
+  const auto = useStageUi((s) => !s.showWiring && autoWiring(selectedProps(s.selection), doc.props));
   const labels = useStageUi((s) => s.showLabels);
   const split = useStageUi((s) => s.split);
   const st = store.getState;
@@ -194,6 +198,15 @@ export function StageToolbar({ placeModel = 'Line', onPlaceModel }: StageToolbar
           }}
         >
           <span aria-hidden>⌁</span>
+          {auto && (
+            <span
+              className={css.autoTag}
+              data-testid="wiring-auto"
+              title="Shown because a matrix, tree or custom grid is selected"
+            >
+              Auto
+            </span>
+          )}
         </ToolBtn>
         <ToolBtn
           label="Show labels"
@@ -204,6 +217,16 @@ export function StageToolbar({ placeModel = 'Line', onPlaceModel }: StageToolbar
           }}
         >
           <span aria-hidden>Aa</span>
+        </ToolBtn>
+      </div>
+      <div className={css.toolbar} role="group" aria-label="Export">
+        <ToolBtn
+          label="Export points CSV…"
+          onClick={() => {
+            emitStageEvent(store, { t: 'exportPoints' });
+          }}
+        >
+          <span aria-hidden>⇩</span>
         </ToolBtn>
       </div>
       <BookmarksMenu

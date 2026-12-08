@@ -13,8 +13,11 @@ import { useEffect, useId, useMemo, useState } from 'react';
 import { Button, StatusChip } from '@/design';
 import {
   evaluateSelection,
+  engineErrorSpan,
+  type ErrorSpan,
   isDynamicSelection,
   type Json,
+  localErrorSpan,
   MODEL_LABELS,
   parseSelectionText,
   PROP_MODEL_TYPES,
@@ -40,6 +43,8 @@ export interface SelectionBuilderProps {
   readonly onApply?: (expr: Json, canonical: string) => void;
   /** Accessible name of the query field. */
   readonly label?: string;
+  /** `field`: a plain field label, for a builder inside a titled inspector section (W12). Default `title`. */
+  readonly labelStyle?: 'title' | 'field';
 }
 
 interface Resolved {
@@ -49,7 +54,12 @@ interface Resolved {
 
 const RESOLVE_MS = 150;
 
-export function SelectionBuilder({ initial = '', onApply, label = 'Selection query' }: SelectionBuilderProps) {
+export function SelectionBuilder({
+  initial = '',
+  onApply,
+  label = 'Selection query',
+  labelStyle = 'title',
+}: SelectionBuilderProps) {
   const services = useServices();
   const doc = useStageDoc();
   const store = useStageStoreApi();
@@ -81,6 +91,7 @@ export function SelectionBuilder({ initial = '', onApply, label = 'Selection que
 
   const remote = resolved.text === text ? resolved.result : null;
   let error: SelectionParseError | null = null;
+  let span: ErrorSpan | null = null;
   let count: number | null = null;
   let canonical = '';
   let expr: Json | null = null;
@@ -93,8 +104,10 @@ export function SelectionBuilder({ initial = '', onApply, label = 'Selection que
     dynamic = remote.dynamic;
   } else if (remote !== null) {
     error = remote.error;
+    span = engineErrorSpan(text, remote.error);
   } else if (local !== null && !local.ok) {
     error = local.error;
+    span = localErrorSpan(text, local.error);
   }
   if (local?.ok === true) {
     props = [...evaluateSelection(local.expr, doc)];
@@ -157,7 +170,7 @@ export function SelectionBuilder({ initial = '', onApply, label = 'Selection que
 
   return (
     <div className={css.inspector}>
-      <label htmlFor={id} className={css.sectionTitle}>
+      <label htmlFor={id} className={labelStyle === 'field' ? css.fieldLabel : css.sectionTitle}>
         {label}
       </label>
       <input
@@ -189,12 +202,12 @@ export function SelectionBuilder({ initial = '', onApply, label = 'Selection que
       {error !== null ? (
         <p id={errId} role="alert" className={css.error}>
           <span className={css.mono}>
-            {text.slice(0, error.offset)}
-            <mark>{text.slice(error.offset, error.offset + Math.max(1, error.len)) || ' '}</mark>
-            {text.slice(error.offset + Math.max(1, error.len))}
+            {text.slice(0, span?.start ?? 0)}
+            <mark>{text.slice(span?.start ?? 0, span?.end ?? 0) || ' '}</mark>
+            {text.slice(span?.end ?? 0)}
           </span>
           <br />
-          {`Column ${String(error.offset + 1)}: ${error.message}`}
+          {`Column ${String(span?.column ?? 1)}: ${error.message}`}
         </p>
       ) : (
         canonical !== '' && (

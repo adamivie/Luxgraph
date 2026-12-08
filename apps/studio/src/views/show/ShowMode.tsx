@@ -14,13 +14,25 @@ import { useStore } from 'zustand';
 
 import { Banner, Button, Fader, GlowChip, HoldButton, StatusChip, Toggle } from '@/design';
 import { mixerColor, mixerPaths, type TrackDoc } from '@/model';
-import { EmptyState, runAction, submitSet, useHasDocument, useLiveParam, useServices } from '@/shell';
+import { type LiveSetParams } from '@/net';
+import { useNavigate } from '@/router';
+import {
+  EmptyState,
+  LiveControlBadges,
+  MODES,
+  runAction,
+  useHasDocument,
+  useLiveParam,
+  useServices,
+  useShowLockNotices,
+} from '@/shell';
 
 import { useActiveOverlays } from '../output/ActiveTestsChip';
 import { stopAllTests } from '../output/tests';
 import { useLive } from '../perform/engineFeatures';
 import { percent, useStripGlow } from '../perform/stripParts';
 import { useMixer } from '../perform/useMixer';
+import { FloatingPreview } from '../stage/PreviewPip';
 import * as css from './show.css';
 import { type ShowLockApi, useShowLock } from './useShowLock';
 
@@ -32,42 +44,54 @@ function lockMessage(lock: NonNullable<ShowLockApi['lock']>, exempt: boolean): s
     : `Show locked by ${who} at ${since}. Edits are refused until an admin unlocks the show.`;
 }
 
+/**
+ * Show mode controls are live-only (07 §4.7, §27.6 test 3): mute is a
+ * `live.set` on the track's live mute parameter, never a document edit, so a
+ * show leaves no undo entries and works under the show lock. Solo has no live
+ * parameter in M1; it is shown as state only (document edits are not
+ * available in Show mode, 07 §19.6).
+ */
 function TrackCard({ track, master }: { readonly track: TrackDoc; readonly master: number }) {
   const services = useServices();
+  const client = services.host.connection?.client;
+  const muteParam = mixerPaths.trackParam(track.id, 'mute');
+  const mute = useLiveParam(muteParam, track.mixer.mute ? 1 : 0);
+  const muted = mute.value > 0.5;
   const color = mixerColor(track.color);
   const glow = useStripGlow({
     color,
-    mute: track.mixer.mute,
+    mute: muted,
     opacity: track.mixer.opacity,
     intensity: track.mixer.intensity,
     master,
     trackId: track.id,
   });
   return (
-    <section className={css.card} aria-label={`Track ${track.name}`} data-muted={track.mixer.mute || undefined}>
+    <section className={css.card} aria-label={`Track ${track.name}`} data-muted={muted || undefined}>
       <GlowChip color={color} source={glow} shape="bar" className={css.chip} />
       <span className={css.cardName}>{track.name}</span>
       <div className={css.cardButtons}>
         <Toggle
           size="show"
-          pressed={track.mixer.mute}
+          pressed={muted}
           aria-label={`Mute ${track.name}`}
-          onPressedChange={(on) =>
-            void submitSet(services, mixerPaths.trackStrip(track.id, 'mute'), on, `Mute ${track.name}`)
-          }
+          onPressedChange={(on) => {
+            const params: LiveSetParams = { path: muteParam, value: on };
+            if (client?.notify('live.set', params) !== true) {
+              services.toasts.push({
+                severity: 'warn',
+                message: `Mute ${track.name}: not connected to the engine.`,
+                key: 'live:offline',
+              });
+            }
+          }}
         >
           Mute
         </Toggle>
-        <Toggle
-          size="show"
-          pressed={track.mixer.solo}
-          aria-label={`Solo ${track.name}`}
-          onPressedChange={(on) =>
-            void submitSet(services, mixerPaths.trackStrip(track.id, 'solo'), on, `Solo ${track.name}`)
-          }
-        >
-          Solo
-        </Toggle>
+        {track.mixer.solo && <StatusChip state="info" label="Solo" lit />}
+      </div>
+      <div className={css.cardBadges}>
+        <LiveControlBadges binding={mute} label={`Mute ${track.name}`} size="show" />
       </div>
     </section>
   );
@@ -90,6 +114,7 @@ function MasterCard() {
         onGestureStart={binding.onGestureStart}
         onChange={binding.onChange}
         onGestureEnd={binding.onGestureEnd}
+        badge={<LiveControlBadges binding={binding} label="Master intensity" size="show" />}
       />
     </section>
   );
@@ -118,6 +143,46 @@ function useNoTestsInShow(live: boolean): void {
   }, [live, running, services]);
 }
 
+/**
+ * The lock banner, with the last refusal or declined mode switch said inline
+ * (07 §14.4, W6), and after an unlock the way back to the mode the lock left.
+ */
+function ShowLockBanners({ lock, exempt }: { lock: ShowLockApi['lock']; exempt: boolean }): ReactNode {
+  const notices = useShowLockNotices();
+  const navigate = useNavigate();
+  if (lock !== null) {
+    const who = lock.name || `client ${String(lock.by)}`;
+    const extra =
+      notices.refused !== null
+        ? ` ${notices.refused} refused: show locked by ${who}.`
+        : notices.blocked !== null
+          ? ` ${MODES[notices.blocked].label} is not available: show locked by ${who}.`
+          : '';
+    return (
+      <div>
+        <Banner severity={extra === '' ? 'warn' : 'error'} message={`${lockMessage(lock, exempt)}${extra}`} />
+      </div>
+    );
+  }
+  const unlocked = notices.unlocked;
+  if (unlocked === null) return <div />;
+  return (
+    <div>
+      <Banner
+        severity="info"
+        message={`Show unlocked by ${unlocked.by}.`}
+        action={{
+          label: `Back to ${MODES[unlocked.back].label}`,
+          run: () => {
+            navigate(MODES[unlocked.back].path);
+          },
+        }}
+        onDismiss={notices.dismissUnlocked}
+      />
+    </div>
+  );
+}
+
 export function ShowMode(): ReactNode {
   const services = useServices();
   const hasDoc = useHasDocument();
@@ -127,7 +192,7 @@ export function ShowMode(): ReactNode {
   const showLock = useShowLock();
   const blackout = useStore(services.store, (s) => s.status.engine?.blackout ?? false);
   const armed = useStore(services.store, (s) => s.status.engine?.armed ?? false);
-  const { lock, canToggle, exempt, setLocked } = showLock;
+  const { lock, canToggle, admin, exempt, setLocked } = showLock;
 
   if (!hasDoc) {
     return (
@@ -144,13 +209,21 @@ export function ShowMode(): ReactNode {
 
   return (
     <div className={css.root} data-testid="show-mode">
+      {/* Above the safety row: the preview never covers BLACKOUT / PANIC (07 §6.1, §14). */}
+      <FloatingPreview mode="show" bottom={150} />
       <div className={css.header}>
         <h2 className={css.title}>Show</h2>
         <span className={css.headerEnd}>
           <StatusChip state={armed ? 'armed' : 'ok'} label={armed ? 'Armed' : 'Outputs safe'} lit={armed} />
           {lock !== null && <StatusChip state="warn" label="Locked" lit />}
-          {canToggle ? (
-            <Button size="touch" aria-pressed={lock !== null} onClick={() => void setLocked(lock === null)}>
+          {admin ? (
+            <Button
+              size="touch"
+              aria-pressed={lock !== null}
+              disabled={!canToggle}
+              title={canToggle ? undefined : 'Not connected to the engine: the lock is unchanged until it reconnects.'}
+              onClick={() => void setLocked(lock === null)}
+            >
               {lock === null ? 'Lock show' : 'Unlock show'}
             </Button>
           ) : (
@@ -158,7 +231,7 @@ export function ShowMode(): ReactNode {
           )}
         </span>
       </div>
-      <div>{lock !== null && <Banner severity="warn" message={lockMessage(lock, exempt)} />}</div>
+      <ShowLockBanners lock={lock} exempt={exempt} />
       <div className={css.body}>
         {tracks.length === 0 ? (
           <EmptyState title="No tracks" next="Tracks of the open project appear here.">

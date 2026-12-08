@@ -69,7 +69,10 @@ export const cardName = style({
   whiteSpace: 'nowrap',
 });
 
-export const cardButtons = style({ display: 'flex', flexWrap: 'wrap', gap: '8px' });
+export const cardButtons = style({ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px' });
+
+/** Live / holder badges of a card sit in its top-right corner (no layout shift). */
+export const cardBadges = style({ position: 'absolute', top: '10px', right: '10px', display: 'flex', gap: '6px' });
 
 // The master fader has a fixed travel: the card hugs it instead of stretching an empty well down the column.
 export const master = style([

@@ -14,6 +14,7 @@ const capShort = createVar('fader-cap-short');
 export const root = style([
   glowHost,
   {
+    position: 'relative',
     display: 'inline-flex',
     alignItems: 'center',
     gap: '6px',
@@ -187,4 +188,21 @@ export const value = style({
   fontFeatureSettings: vars.type.mono.features,
   fontSize: vars.type.mono.size.sm,
   color: vars.color.text.primary,
+});
+
+/**
+ * Badges (live override, holder) float just above the top end of the travel, never shifting the
+ * layout and never covering the travel: a cap at full scale stays grabbable.
+ */
+export const badgeSlot = style({
+  position: 'absolute',
+  zIndex: 1,
+  display: 'flex',
+  flexDirection: 'column',
+  alignItems: 'center',
+  gap: '4px',
+  selectors: {
+    '[data-orientation="vertical"] > &': { bottom: 'calc(100% + 2px)', left: '50%', transform: 'translateX(-50%)' },
+    '[data-orientation="horizontal"] > &': { top: '-22px', left: 0 },
+  },
 });

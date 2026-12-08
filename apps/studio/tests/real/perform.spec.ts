@@ -14,10 +14,10 @@ import { expect, expectLive, openStudio, palette, test, trackErrors, undoHistory
  * - the blend menu and mute are document edits the engine applies, and a
  *   muted show is black on the wire;
  * - meters and clips say they are not served / read-only while the engine
- *   does not advertise `meters.v1` / `clips.v1` (D1 / B10 land with M1d);
- * - the show lock (`sys.config.set`, B9) set from Show mode refuses another
- *   client's edits until it is released; the owner session (admin) keeps
- *   editing;
+ *   does not advertise `meters.v1` / `clips.v1`;
+ * - the show lock (`sys.config.set`, B9) set from Show mode moves another
+ *   client to Show (W6): editing views and undo are refused with the reason,
+ *   Show's live overrides still work; unlocking offers the way back;
  * - entering Show stops a test pattern left on (07 §19.6 item 7);
  * - Show's Blackout blacks the wire and releases it.
  */
@@ -104,11 +104,12 @@ test('Perform: an opacity drag is live while it moves and one undo entry; blend 
     await page.getByRole('button', { name: 'Mute Rainbow chase', exact: true }).click();
     await expect.poll(() => recv.latest()?.sum ?? 0, { message: 'unmuting lights the wire again' }).toBeGreaterThan(0);
 
-    // This engine does not advertise meters.v1 / clips.v1 yet (D1 / B10 land with M1d):
-    // Perform says so instead of showing dead meters or launch buttons.
+    // The engine serves meters and clip launching (meters.v1 / clips.v1): Perform shows live
+    // meters and no "not served" / "read-only" notices (clips: clips.spec.ts).
+    expect(probe.serverFeatures).toEqual(expect.arrayContaining(['meters.v1', 'clips.v1']));
     const perform = page.getByTestId('perform-mode');
-    await expect(perform.getByText('not served')).toBeVisible();
-    await expect(perform.getByText('read-only')).toBeVisible();
+    await expect(perform.getByText('not served')).toHaveCount(0);
+    await expect(perform.getByText('read-only')).toHaveCount(0);
     expect(errors).toEqual([]);
   } finally {
     await recv.stop();
@@ -141,41 +142,59 @@ test('Show: the show lock refuses another client’s edits until it is released;
         message: 'the engine drops the overlay',
       })
       .toBe(0);
+    await probe.watchLive();
     const editor = await editorPage(browser, engine, probe, 'perform');
     await expect(editor.getByTestId('perform-mode')).toBeVisible();
+    // The editor makes one document edit first, so it has something to undo under the lock.
+    const initial = await probe.docGet(mixerPath(SPARKLE, 'opacity'));
+    await dragFaderDown(editor, 'Matrix sparkle opacity', 0.4);
+    await expect.poll(() => probe.docGet(mixerPath(SPARKLE, 'opacity'))).not.toEqual(initial);
+    const opacity = await probe.docGet(mixerPath(SPARKLE, 'opacity'));
 
     // The owner (admin) locks the show from Show mode: the engine reports the lock in its status.
     await page.getByRole('button', { name: 'Lock show' }).click();
     await expect(page.getByRole('button', { name: 'Unlock show' })).toHaveAttribute('aria-pressed', 'true');
     await expect.poll(async () => (await probe.status())['show_lock'] ?? null).not.toBeNull();
 
-    // The editor's Perform edit is refused by the engine; Show mode explains the lock.
-    await editor.getByRole('button', { name: 'Mute Rainbow chase', exact: true }).click();
-    await expect(editor.getByText(/Mute Rainbow chase: .*locked/i).first()).toBeVisible();
-    expect(await probe.docGet(mixerPath(RAINBOW, 'mute'))).not.toBe(true);
-    await editor.keyboard.press('Control+6');
+    // W6: the editor is moved to Show; editing views are unavailable and say why.
+    await expect(editor.getByTestId('show-mode')).toBeVisible();
     await expect(editor.getByText(/Show locked by .*Edits are refused until an admin unlocks the show/)).toBeVisible();
+    await editor.keyboard.press('Control+1');
+    await expect(editor.getByText(/Stage is not available: show locked by/).first()).toBeVisible();
+    await expect(editor.getByTestId('show-mode')).toBeVisible();
+
+    // Undo is a document edit: refused with the reason, the document keeps the edit.
+    await editor.keyboard.press('Control+z');
+    await expect(editor.getByText(/Undo refused: show locked by/).first()).toBeVisible();
+    expect(await probe.docGet(mixerPath(SPARKLE, 'opacity'))).toEqual(opacity);
+
+    // Show controls are live overrides, which the lock allows: no document edit.
     await editor
       .getByRole('group', { name: 'Tracks' })
       .getByRole('button', { name: 'Mute Rainbow chase', exact: true })
       .click();
-    await expect(editor.getByText(/Mute Rainbow chase: .*locked/i).first()).toBeVisible();
+    await expect.poll(() => probe.isLive(`/tracks/${RAINBOW}/mixer/mute`)).toBe(true);
     expect(await probe.docGet(mixerPath(RAINBOW, 'mute'))).not.toBe(true);
+    await editor
+      .getByRole('group', { name: 'Tracks' })
+      .getByRole('button', { name: 'Mute Rainbow chase', exact: true })
+      .click();
 
-    // The admin holds the show_lock permission and keeps editing through the lock.
-    const ownerMute = page.getByRole('group', { name: 'Tracks' }).getByRole('button', { name: 'Mute Matrix sparkle' });
+    // The admin holds the show_lock permission; its Show mutes are live overrides too.
+    const ownerMute = page
+      .getByRole('group', { name: 'Tracks' })
+      .getByRole('button', { name: 'Mute Matrix sparkle', exact: true });
     await ownerMute.click();
-    await expect.poll(() => probe.docGet(mixerPath(SPARKLE, 'mute'))).toBe(true);
+    await expect.poll(() => probe.isLive(`/tracks/${SPARKLE}/mixer/mute`)).toBe(true);
     await ownerMute.click();
-    await expect.poll(() => probe.docGet(mixerPath(SPARKLE, 'mute'))).toBe(false);
 
-    // Unlock: the editor's edit goes through.
+    // Unlock: the editor is told and offered its way back; undo goes through.
     await page.getByRole('button', { name: 'Unlock show' }).click();
-    await expect(editor.getByText(/Show locked by/)).toBeHidden();
-    await editor.getByRole('button', { name: 'Mute Rainbow chase', exact: true }).click();
-    await expect.poll(() => probe.docGet(mixerPath(RAINBOW, 'mute'))).toBe(true);
-    await editor.getByRole('button', { name: 'Mute Rainbow chase', exact: true }).click();
-    await expect.poll(() => probe.docGet(mixerPath(RAINBOW, 'mute'))).toBe(false);
+    await expect(editor.getByText(/Show unlocked by/).first()).toBeVisible();
+    await editor.getByRole('button', { name: 'Back to Perform' }).click();
+    await expect(editor.getByTestId('perform-mode')).toBeVisible();
+    await editor.keyboard.press('Control+z');
+    await expect.poll(() => probe.docGet(mixerPath(SPARKLE, 'opacity'))).toEqual(initial);
     await editor.context().close();
 
     // Show's Blackout: arm from the safety cluster, then black on the wire and back.

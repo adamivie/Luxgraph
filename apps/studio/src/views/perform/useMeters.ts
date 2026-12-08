@@ -14,17 +14,37 @@
 import { useEffect, useMemo } from 'react';
 
 import { type MeterSource } from '@/design';
-import { type MeterLevels, type MetersMsg } from '@/model';
 import { type EngineClient } from '@/net';
 import { useEngine } from '@/shell';
 
-import { useEngineFeature } from './engineFeatures';
+import { useEngineFeature, useLive } from './engineFeatures';
+
+/**
+ * One meter reading, normalised from the generated `Levels` (whose f64
+ * fields are `number | null`: serde writes NaN/∞ as null). Mean and peak are
+ * luminance ≥ 0 with no cap; colour is linear RGB.
+ */
+export interface Levels {
+  readonly mean: number;
+  readonly peak: number;
+  readonly color: readonly [number, number, number];
+}
+
+/** A parsed `meters` notification (generated `MetersMsg`, normalised). */
+export interface MetersReading {
+  readonly epoch: number;
+  readonly strips: readonly { readonly path: string; readonly levels: Levels }[];
+  readonly master_pre: Levels;
+  readonly master_post: Levels;
+}
 
 export interface MetersState {
   /** The engine serves meters (`meters.v1`); otherwise strips hide their meters. */
   readonly available: boolean;
-  /** Latest levels of a strip (`mixer.tracks.<id>`, `mixer.buses.<id>`), or null. */
-  readonly level: (path: string) => MeterLevels | null;
+  /** The connection is not live: meters freeze and are hatched (07 §4.2). */
+  readonly stale: boolean;
+  /** Latest levels of a strip (`/tracks/<id>`, `/buses/<id>`), or null. */
+  readonly level: (path: string) => Levels | null;
   /** Frame-sampled source for a strip's `Meter`. */
   readonly source: (path: string) => MeterSource;
   /** Frame-sampled master meter, before or after the master inserts / intensity. */
@@ -33,32 +53,36 @@ export interface MetersState {
 
 const SILENT = { mean: 0, peak: 0 } as const;
 
-/** Meter path of a track or bus strip (`MeterStrip.path`). */
+/**
+ * Meter path of a track or bus strip (`StripMeterMsg.path`): the engine names
+ * strips by their document path (`/tracks/{id}`, `/buses/{id}`); the master
+ * is reported separately as `master_pre` / `master_post`.
+ */
 export const meterPath = {
-  track: (id: string): string => `mixer.tracks.${id}`,
-  bus: (id: string): string => `mixer.buses.${id}`,
+  track: (id: string): string => `/tracks/${id}`,
+  bus: (id: string): string => `/buses/${id}`,
 } as const;
 
 type Rec = Readonly<Record<string, unknown>>;
 const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-function readLevels(v: unknown): MeterLevels | null {
+/** A finite number, or 0 for the `null` serde writes for NaN/∞ (and anything malformed). */
+const finite = (x: unknown): number => (typeof x === 'number' && Number.isFinite(x) ? x : 0);
+
+function readLevels(v: unknown): Levels | null {
   if (!isRec(v)) return null;
   const mean = v['mean'];
   const peak = v['peak'];
-  if (typeof mean !== 'number' || typeof peak !== 'number' || !Number.isFinite(mean) || !Number.isFinite(peak)) {
-    return null;
-  }
+  const numOrNull = (x: unknown): boolean => x === null || typeof x === 'number';
+  if (!numOrNull(mean) || !numOrNull(peak)) return null;
   const c = v['color'];
   const color: readonly [number, number, number] =
-    Array.isArray(c) && c.length === 3 && c.every((x) => typeof x === 'number')
-      ? [Number(c[0]), Number(c[1]), Number(c[2])]
-      : [0, 0, 0];
-  return { mean: Math.max(0, mean), peak: Math.max(0, peak), color };
+    Array.isArray(c) && c.length === 3 ? [finite(c[0]), finite(c[1]), finite(c[2])] : [0, 0, 0];
+  return { mean: Math.max(0, finite(mean)), peak: Math.max(0, finite(peak)), color };
 }
 
-/** Parses an untrusted `meters` notification; null when malformed. */
-export function parseMetersMsg(v: unknown): MetersMsg | null {
+/** Parses an untrusted `meters` notification (generated `MetersMsg`); null when malformed. */
+export function parseMetersMsg(v: unknown): MetersReading | null {
   if (!isRec(v)) return null;
   const pre = readLevels(v['master_pre']);
   const post = readLevels(v['master_post']);
@@ -73,9 +97,9 @@ export function parseMetersMsg(v: unknown): MetersMsg | null {
 
 /** The latest meters of one connection; shared by every strip. */
 export class MetersFeed {
-  private byPath = new Map<string, MeterLevels>();
-  private pre: MeterLevels | null = null;
-  private post: MeterLevels | null = null;
+  private byPath = new Map<string, Levels>();
+  private pre: Levels | null = null;
+  private post: Levels | null = null;
   private refs = 0;
   private off: (() => void) | null = null;
 
@@ -116,18 +140,18 @@ export class MetersFeed {
   ingest(params: unknown): void {
     const msg = parseMetersMsg(params);
     if (msg === null) return;
-    const next = new Map<string, MeterLevels>();
+    const next = new Map<string, Levels>();
     for (const s of msg.strips) next.set(s.path, s.levels);
     this.byPath = next;
     this.pre = msg.master_pre;
     this.post = msg.master_post;
   }
 
-  level(path: string): MeterLevels | null {
+  level(path: string): Levels | null {
     return this.byPath.get(path) ?? null;
   }
 
-  masterLevel(tap: 'pre' | 'post'): MeterLevels | null {
+  masterLevel(tap: 'pre' | 'post'): Levels | null {
     return tap === 'pre' ? this.pre : this.post;
   }
 }
@@ -146,6 +170,7 @@ export function metersFeedFor(client: Pick<EngineClient, 'subscribe' | 'onNotifi
 
 const UNAVAILABLE: MetersState = {
   available: false,
+  stale: false,
   level: () => null,
   source: () => () => SILENT,
   master: () => () => SILENT,
@@ -155,6 +180,7 @@ export function useMeters(): MetersState {
   const negotiated = useEngineFeature('meters.v1');
   const client = useEngine().connection?.client ?? null;
   const feed = negotiated && client !== null ? metersFeedFor(client) : null;
+  const live = useLive();
 
   useEffect(() => (feed === null ? undefined : feed.retain()), [feed]);
 
@@ -162,9 +188,10 @@ export function useMeters(): MetersState {
     if (feed === null) return UNAVAILABLE;
     return {
       available: true,
+      stale: !live,
       level: (path) => feed.level(path),
       source: (path) => () => feed.level(path) ?? SILENT,
       master: (tap) => () => feed.masterLevel(tap) ?? SILENT,
     };
-  }, [feed]);
+  }, [feed, live]);
 }

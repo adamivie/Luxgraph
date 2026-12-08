@@ -9,6 +9,9 @@ import { WORKSPACE_MODES } from '@/state';
 import { hostRequest, reported } from '../engine/calls';
 import { saveProject } from '../engine/projects';
 import { engine } from '../engine/requests';
+import { downloadSnapshot, snapshotReadiness } from '../engine/snapshot';
+import { showLockNotices } from '../engine/showLockNotices';
+import { showLockOf } from '../engine/useShowLockState';
 import {
   AREA_IDS,
   showPanel,
@@ -61,6 +64,11 @@ export function createBuiltinActions({ services, navigate }: BuiltinDeps): UiAct
     inTextInput: true,
     when: (ctx) => ctx.mode !== m,
     run: () => {
+      // Locked out by the show lock: say why inline instead of switching (07 §14.4).
+      if (m !== 'show' && showLockOf(store.getState()).lockedOut) {
+        showLockNotices(toasts).getState().block(m);
+        return;
+      }
       navigate(MODES[m].path);
     },
   }));
@@ -158,6 +166,19 @@ export function createBuiltinActions({ services, navigate }: BuiltinDeps): UiAct
       when: connected,
       run: async () => {
         await saveProject(services);
+      },
+    },
+    {
+      id: 'help.downloadSnapshot',
+      label: 'Download document snapshot',
+      group: 'help',
+      keywords: ['support', 'diagnostics', 'json', 'export', 'mirror'],
+      when: () => snapshotReadiness(store.getState()).ok,
+      run: () => {
+        const r = downloadSnapshot(store.getState());
+        if ('reason' in r)
+          toasts.push({ severity: 'warn', message: `Download document snapshot: ${r.reason}`, key: 'snapshot' });
+        else toasts.push({ severity: 'info', message: `Saved ${r.file}.`, key: 'snapshot' });
       },
     },
     {

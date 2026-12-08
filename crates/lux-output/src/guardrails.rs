@@ -33,7 +33,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::controller_db;
 use crate::encode::EncoderKind;
-use crate::plan::{ChannelInterval, DevicePlan, OutputPlan, RunPlace, RunPlan, RunStatus};
+use crate::plan::{
+    ChannelInterval, DevicePlan, OutputPlan, RunPlace, RunPlan, RunStatus, one_based,
+};
 
 /// Address overlap.
 pub const S0806: &str = "S0806";
@@ -224,11 +226,11 @@ fn overlaps(stage: &Stage, plan: &OutputPlan, out: &mut Vec<Guardrail>) {
             let message = format!(
                 "controller {:?} port {} run {} overlaps controller {:?} port {} run {}{where_}; {}",
                 dev.name,
-                later.port,
-                later.run,
+                one_based(later.port),
+                one_based(later.run),
                 controller_name(stage, ec),
-                er.port,
-                er.run,
+                one_based(er.port),
+                one_based(er.run),
                 if same {
                     "the later run is not output"
                 } else {
@@ -341,7 +343,9 @@ fn pin_gaps(dev: &DevicePlan, out: &mut Vec<Guardrail>) {
                         S0807,
                         format!(
                             "controller {:?} port {} run {} is pinned at U{universe}.{channel}, leaving {gap} unused universe(s) after U{prev}",
-                            dev.name, r.port, r.run
+                            dev.name,
+                            one_based(r.port),
+                            one_based(r.run)
                         ),
                     )
                     .with_target(run_target(dev.id, r.port, r.run)),
@@ -414,8 +418,8 @@ fn port_limits(stage: &Stage, dev: &DevicePlan, out: &mut Vec<Guardrail>) {
                 format!(
                     "controller {:?} port {} run {} reaches node {end} of the port limit {limit} (warning at {}%)",
                     c.name,
-                    r.port,
-                    r.run,
+                    one_based(r.port),
+                    one_based(r.run),
                     PORT_WARN_NUM * 100 / PORT_WARN_DEN
                 ),
             )

@@ -50,6 +50,33 @@ async function openDesign(page: Page): Promise<void> {
 const numbers = (css: string): number[] => (css.match(/-?\d*\.?\d+/g) ?? []).map(Number);
 
 /** Counts style/attribute writes under `root` during `ms` (glow drivers write only on change). */
+/** Attribute writes under `root` and animation frames, both counted over the same `ms` window. */
+async function writesPerFrame(root: Locator, ms: number): Promise<{ writes: number; frames: number }> {
+  return root.evaluate(
+    (el, wait) =>
+      new Promise<{ writes: number; frames: number }>((resolve) => {
+        let writes = 0;
+        let frames = 0;
+        let raf = 0;
+        const tick = (): void => {
+          frames += 1;
+          raf = requestAnimationFrame(tick);
+        };
+        raf = requestAnimationFrame(tick);
+        const obs = new MutationObserver((records) => {
+          writes += records.length;
+        });
+        obs.observe(el, { attributes: true, subtree: true });
+        setTimeout(() => {
+          obs.disconnect();
+          cancelAnimationFrame(raf);
+          resolve({ writes, frames });
+        }, wait);
+      }),
+    ms,
+  );
+}
+
 async function mutationsDuring(root: Locator, ms: number): Promise<number> {
   return root.evaluate(
     (el, wait) =>
@@ -161,12 +188,17 @@ test.describe('design system goldens', () => {
     expect(await mutationsDuring(demo, 600)).toBe(0);
     await expect(page.getByTestId('glow-demo')).toHaveScreenshot('vd4-glow.png');
 
-    // Waveform running: writes every frame, and the level moves.
+    // Waveform running: the glows are written on (nearly) every frame, and the level moves.
+    // Counted against the frames of the same window, so a slow software renderer cannot fail it.
     await page.getByRole('button', { name: 'Test waveform' }).click();
-    expect(await mutationsDuring(demo, 600)).toBeGreaterThan(10);
+    const running = await writesPerFrame(demo, 800);
+    expect(running.frames).toBeGreaterThan(1);
+    expect(running.writes).toBeGreaterThanOrEqual(running.frames);
     await expect.poll(intensity).not.toBe(level);
     await page.getByRole('button', { name: 'Test waveform' }).click();
-    await page.waitForTimeout(100);
+    // Stopping lands over the next frames (the glow settles on the frozen level); a writer that
+    // kept running would never give a quiet window, so waiting for one hides nothing.
+    await expect.poll(() => mutationsDuring(demo, 200)).toBe(0);
     expect(await mutationsDuring(demo, 400)).toBe(0);
   });
 

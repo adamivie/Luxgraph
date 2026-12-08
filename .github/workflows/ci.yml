@@ -191,15 +191,28 @@ jobs:
   # delete), the live 3D preview, the patching UI on the wire (test patterns,
   # walk pixels, colour-order wizard, universe map, find, guardrails), and
   # Perform/Show (fader gestures, blend, mute, show lock across clients,
-  # Show blackout). Functional, not pixel-golden, so it runs on the plain
-  # runner with Playwright's Chromium.
+  # Show blackout). M1c A2 (docs/dev/M1c-A2.md): 07 §27.6 exit tests 1 and 3–7
+  # (a2.spec.ts: snapshot deep-equal, Show live overrides, a socket cut
+  # mid-gesture through a loopback proxy, resume vs resync with a 4 s keep
+  # window, preemption naming the holder, meters) and clips.spec.ts (clip
+  # launch/stop on examples/neon-garden, live clip thumbnails and meters on the
+  # CPU and the GPU backend). lavapipe gives the engine a real (software) GPU
+  # adapter, and LUX_REQUIRE_GPU=1 makes the GPU-backend tests require it.
+  # Functional, not pixel-golden, so it runs on the plain runner with
+  # Playwright's Chromium.
   studio-real:
     name: studio e2e (real engine)
     runs-on: ubuntu-latest
+    env:
+      LUX_REQUIRE_GPU: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
+      - name: Install lavapipe (software Vulkan)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       - name: Build the engine and the virtual receiver
         run: cargo build -p lux-engine -p lux-recv --locked
       - uses: pnpm/action-setup@v4  # version from package.json "packageManager"

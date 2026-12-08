@@ -17,6 +17,7 @@
 
 import { type AssembledFrame } from './lxb1';
 import { type PixelDecodeError, PixelStreamDecoder } from './pixelDecoder';
+import { createThumbScratch, rasterThumb, type ThumbScratch } from './thumbRaster';
 
 /** A reassembled LXB1 frame as posted by the net worker (the buffer is transferred). */
 export interface EncodedFrameMsg {
@@ -48,7 +49,20 @@ export type DecoderInMsg =
    * that was terminated holds them for good): forget them, so the pool can allocate again.
    * The decoder state is kept, so the stream carries on with its next frame.
    */
-  | { readonly t: 'reclaim'; readonly streamId: number };
+  | { readonly t: 'reclaim'; readonly streamId: number }
+  /**
+   * Front-view bins for clip thumbnails (07 §12.3): pixel index → image cell, for one
+   * geometry version (`key`). Transferred; replaces an older table with the same key.
+   */
+  | {
+      readonly t: 'thumb_bins';
+      readonly key: string;
+      readonly width: number;
+      readonly height: number;
+      readonly bins: Int32Array;
+    }
+  /** Rasterize a stream's frames into thumbnails with the bins of `key` (null: deliver pixels again). */
+  | { readonly t: 'thumb_stream'; readonly streamId: number; readonly key: string | null };
 
 export interface DecodedFrameMsg {
   readonly t: 'pixels';
@@ -64,13 +78,32 @@ export interface DecodedFrameMsg {
   readonly format: number;
   readonly tap: number;
   readonly decimate: number;
+  /** Decode time of this frame (07 §27.8 telemetry; the perf harness reports it). */
+  readonly decodeMs: number;
   /** Pixel bytes are `new Uint8Array(buffer, 0, length)`; post the buffer back with `release`. */
+  readonly buffer: ArrayBuffer;
+  readonly length: number;
+}
+
+/** A rasterized clip thumbnail (RGBA8 `width × height`); post the buffer back with `release`. */
+export interface ThumbFrameMsg {
+  readonly t: 'thumb';
+  readonly streamId: number;
+  readonly seq: number;
+  readonly width: number;
+  readonly height: number;
+  readonly frozen: boolean;
+  /** Pixels that landed on the image. */
+  readonly landed: number;
+  /** Decode + raster time of this frame (07 §27.8 telemetry). */
+  readonly decodeMs: number;
   readonly buffer: ArrayBuffer;
   readonly length: number;
 }
 
 export type DecoderOutMsg =
   | DecodedFrameMsg
+  | ThumbFrameMsg
   | EncodedFrameMsg
   /** Ask the engine for a keyframe (`stream.update { force_keyframe: true }`, 07 §5.2), already rate-limited. */
   | { readonly t: 'keyframe_needed'; readonly streamId: number }
@@ -95,7 +128,16 @@ export interface DecodeHost {
   stats(): DecodeHostStreamStats[];
 }
 
+interface ThumbBins {
+  readonly width: number;
+  readonly height: number;
+  readonly bins: Int32Array;
+}
+
 interface StreamState {
+  /** Thumbnail bins key, or null for raw pixel delivery. */
+  thumbKey: string | null;
+  thumbScratch: ThumbScratch | null;
   readonly decoder: PixelStreamDecoder;
   readonly free: ArrayBuffer[];
   allocated: number;
@@ -105,7 +147,9 @@ interface StreamState {
 
 export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
   const poolSize = opts.poolSize ?? 3;
+  const now = opts.now ?? (() => performance.now());
   const streams = new Map<number, StreamState>();
+  const thumbBins = new Map<string, ThumbBins>();
   const frame: AssembledFrame = {
     kind: 1,
     flags: 0,
@@ -129,7 +173,15 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
         },
         ...(opts.now === undefined ? {} : { now: opts.now }),
       };
-      s = { decoder: new PixelStreamDecoder(decoderOpts), free: [], allocated: 0, delivered: 0, poolStarved: 0 };
+      s = {
+        thumbKey: null,
+        thumbScratch: null,
+        decoder: new PixelStreamDecoder(decoderOpts),
+        free: [],
+        allocated: 0,
+        delivered: 0,
+        poolStarved: 0,
+      };
       streams.set(streamId, s);
     }
     return s;
@@ -155,7 +207,56 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
     return null;
   };
 
-  const deliver = (s: StreamState, r: ReturnType<PixelStreamDecoder['decode']>): void => {
+  const deliverThumb = (
+    s: StreamState,
+    r: ReturnType<PixelStreamDecoder['decode']>,
+    t: ThumbBins,
+    startedAt: number,
+  ): void => {
+    const size = t.width * t.height * 4;
+    const buffer = acquire(s, size);
+    if (buffer === null) {
+      s.poolStarved++;
+      return;
+    }
+    if (s.thumbScratch?.accum.length !== t.width * t.height * 3) s.thumbScratch = createThumbScratch(t.width, t.height);
+    const landed = rasterThumb(
+      r.pixels,
+      r.format,
+      r.firstPixel,
+      r.count,
+      r.decimate,
+      t.bins,
+      t.width,
+      t.height,
+      new Uint8Array(buffer, 0, size),
+      s.thumbScratch,
+    );
+    s.delivered++;
+    opts.post(
+      {
+        t: 'thumb',
+        streamId: r.streamId,
+        seq: r.seq,
+        width: t.width,
+        height: t.height,
+        frozen: r.frozen,
+        landed,
+        decodeMs: now() - startedAt,
+        buffer,
+        length: size,
+      },
+      [buffer],
+    );
+  };
+
+  const deliver = (s: StreamState, r: ReturnType<PixelStreamDecoder['decode']>, startedAt = now()): void => {
+    const t = s.thumbKey === null ? undefined : thumbBins.get(s.thumbKey);
+    if (s.thumbKey !== null) {
+      // A thumbnail stream without its bins yet draws nothing (the bins follow the geometry).
+      if (t !== undefined) deliverThumb(s, r, t, startedAt);
+      return;
+    }
     const buffer = acquire(s, r.pixels.length);
     if (buffer === null) {
       s.poolStarved++;
@@ -178,6 +279,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
         format: r.format,
         tap: r.tap,
         decimate: r.decimate,
+        decodeMs: now() - startedAt,
         buffer,
         length: r.pixels.length,
       },
@@ -204,10 +306,11 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
           frame.bytes = new Uint8Array(msg.buffer);
           frame.offset = msg.offset;
           frame.length = msg.length;
+          const startedAt = now();
           const r = s.decoder.decode(frame);
           switch (r.status) {
             case 'ok':
-              deliver(s, r);
+              deliver(s, r, startedAt);
               return;
             case 'error':
               if (r.error !== null) opts.post({ t: 'decode_error', streamId: msg.streamId, error: r.error }, []);
@@ -239,6 +342,23 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
         case 'reclaim': {
           const s = streams.get(msg.streamId);
           if (s !== undefined) s.allocated = s.free.length;
+          return;
+        }
+        case 'thumb_bins':
+          thumbBins.set(msg.key, { width: msg.width, height: msg.height, bins: msg.bins });
+          // Older geometry versions are no longer referenced by any stream: drop them.
+          for (const k of [...thumbBins.keys()]) {
+            if (k !== msg.key && ![...streams.values()].some((st) => st.thumbKey === k)) thumbBins.delete(k);
+          }
+          return;
+        case 'thumb_stream': {
+          const s = stream(msg.streamId);
+          if (s.thumbKey !== msg.key) {
+            // Buffers change size between raw pixels and thumbnails: start the pool afresh.
+            s.thumbKey = msg.key;
+            s.free.length = 0;
+            s.allocated = 0;
+          }
           return;
         }
       }

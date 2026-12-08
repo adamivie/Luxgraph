@@ -15,6 +15,7 @@ import {
   type HelloResult,
   type HistoryChangedMsg,
   type LuxRpcError,
+  type ReconnectReport,
 } from '@/net';
 
 import {
@@ -40,8 +41,11 @@ export interface ConnSlice {
     readonly session: HelloResult | null;
     /** Last non-fatal protocol/transport problem (for the diagnostics panel). */
     readonly lastError: string | null;
+    /** How the last reconnect ended: resumed or re-synchronized (07 §4.4, connection panel). */
+    readonly lastReconnect: ReconnectReport | null;
   };
   readonly setConnState: (state: ConnState, session: HelloResult | null) => void;
+  readonly setLastReconnect: (r: ReconnectReport) => void;
   readonly setConnError: (message: string | null) => void;
 }
 
@@ -88,9 +92,12 @@ export type EngineSlices = ConnSlice & DocSlice & DiagSlice & HistorySlice & Sta
 const EMPTY_TARGETS: ReadonlyMap<string, readonly Diagnostic[]> = new Map();
 
 export const createEngineSlices: StateCreator<EngineSlices, [], [], EngineSlices> = (set, get) => ({
-  conn: { state: { kind: 'idle' }, session: null, lastError: null },
+  conn: { state: { kind: 'idle' }, session: null, lastError: null, lastReconnect: null },
   setConnState(state, session) {
     set((s) => ({ conn: { ...s.conn, state, session } }));
+  },
+  setLastReconnect(r) {
+    set((s) => ({ conn: { ...s.conn, lastReconnect: r } }));
   },
   setConnError(message) {
     set((s) => (s.conn.lastError === message ? s : { conn: { ...s.conn, lastError: message } }));

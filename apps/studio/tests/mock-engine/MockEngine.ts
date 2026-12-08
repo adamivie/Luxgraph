@@ -62,8 +62,8 @@ import {
 import { convertLive, type DocBinding, docBindingOf, demoDocument, emptyDocument, liveSlotsOf } from './demoProject';
 import { encodeMessage, encodeValuesPayload, KIND, type ValuesEntry } from './lxb1Encoder';
 import { expandPatchCommand, MockPatchService, PatchError } from './mockPatch';
-import { clipsStateOf, expandMixerCommand, metersOf } from './mockMixer';
-import { expandStageCommand, stageGeometry, touchesLayout } from './mockStage';
+import { expandMixerCommand, metersOf } from './mockMixer';
+import { expandStageCommand, stageBufferMap, stageGeometry, stagePointsCsv, touchesLayout } from './mockStage';
 
 type Json = unknown;
 
@@ -183,6 +183,18 @@ export interface MockEngineOptions {
   /** Wall clock for `HistoryItem.at_ms` (default `Date.now`). */
   readonly wallClock?: () => number;
   readonly sessionRetentionMs?: number;
+  /**
+   * Gesture grace after a disconnect (01 §10.7: 2 s). Open gestures of a dropped
+   * session hold their live values this long, then finish without commit; a resume
+   * inside the grace keeps them. 0 finishes them at once.
+   */
+  readonly gestureGraceMs?: number;
+  /**
+   * A freshly opened `values` stream first reports every slot (the engine's
+   * Control tick does so within a frame). Off by default so unit tests count
+   * only the frames they emit.
+   */
+  readonly valuesOnOpen?: boolean;
   /** Patch history ring size in revs (01 §10.9: 2 000). */
   readonly ringSize?: number;
   readonly serverMinor?: number;
@@ -322,6 +334,8 @@ export class MockEngine {
   permissionsFor: ((clientId: number) => readonly string[] | undefined) | null = null;
   /** Clip transport (B10 emulation): playing slot per track. */
   readonly clipsPlaying = new Map<string, number>();
+  /** Latest `presence.set` per client id (07 §6.3). */
+  private readonly presence = new Map<number, { readonly mode: string; readonly selection: Json[] }>();
   status: EngineStatus;
   transport: TransportSnap = { playing: false, bpm: 120, beat: 0, at_ns: 0 };
   /** The last `devices` payload (published by the engine's device monitor; tests set it). */
@@ -547,8 +561,22 @@ export class MockEngine {
     if (c.session?.conn === c) {
       c.session.conn = null;
       c.session.disconnectedAt = this.now();
-      // Disconnect grace elapses at once here: open gestures finish without commit.
-      for (const [key, g] of [...this.gestures]) if (g.client === c.session.clientId) this.finishGesture(key, g);
+      const session = c.session;
+      this.publish('presence', this.presenceMsg());
+      const finish = (): void => {
+        if (session.conn !== null) return; // resumed within the grace: the gestures carry on
+        const touched: string[] = [];
+        for (const [key, g] of [...this.gestures])
+          if (g.client === session.clientId) {
+            this.finishGesture(key, g);
+            touched.push(...g.paths.map((d) => d.live));
+          }
+        // The slots fall back to their document values (reported on the `values` stream).
+        if (touched.length > 0) this.publishLive(touched);
+      };
+      const grace = this.o.gestureGraceMs ?? 0;
+      if (grace <= 0) finish();
+      else setTimeout(finish, grace);
     }
   }
 
@@ -632,6 +660,7 @@ export class MockEngine {
         const s = this.sessionOf(c);
         if (p['mode'] === 'edit' || p['mode'] === 'show') s.mode = p['mode'];
         if (typeof p['name'] === 'string') s.user = p['name'];
+        this.publish('presence', this.presenceMsg());
         return {};
       }
       case 'sys.ping': {
@@ -668,6 +697,11 @@ export class MockEngine {
       case 'stream.open': {
         const id = this.nextStream++;
         this.sessionOf(c).streams.set(id, { kind: String(p['kind']), params: p['params'], forceKeyframes: 0 });
+        // After the reply: the client knows the stream id before the first frame.
+        if (p['kind'] === 'values' && this.o.valuesOnOpen === true)
+          setTimeout(() => {
+            this.emitAllValues();
+          }, 0);
         const r: StreamOpenResult = { stream_id: id };
         return r;
       }
@@ -682,6 +716,23 @@ export class MockEngine {
         if (p['force_keyframe'] === true) st.forceKeyframes++;
         return {};
       }
+      case 'presence.set': {
+        const s = this.sessionOf(c);
+        this.presence.set(s.clientId, {
+          mode: typeof p['mode'] === 'string' ? p['mode'] : 'edit',
+          selection: Array.isArray(p['selection']) ? p['selection'] : [],
+        });
+        this.publish('presence', this.presenceMsg());
+        return {};
+      }
+      case 'stage.buffer_map':
+        try {
+          return stageBufferMap(this.doc, p['target']);
+        } catch (err) {
+          throw RpcFailure.notFound('buffer target', err instanceof Error ? err.message : '');
+        }
+      case 'stage.export_points':
+        return { epoch: this.epoch, csv: stagePointsCsv(this.doc) };
       case 'stage.pixel_geometry':
         return this.pixelGeometry();
       case 'gesture.begin':
@@ -691,11 +742,14 @@ export class MockEngine {
       case 'live.set':
         this.liveSet(p, c);
         return {};
-      case 'live.release':
-        if (typeof p['path'] === 'string') this.live.delete(p['path']);
-        else this.live.clear();
-        this.publish('live.state', this.liveState());
+      case 'live.release': {
+        const released = typeof p['path'] === 'string' ? [p['path']] : [...this.live.keys()];
+        for (const path of released) this.live.delete(path);
+        this.publishLive(released);
         return {};
+      }
+      case 'live.capture':
+        return this.liveCapture(p, c);
       case 'project.new':
         return this.projectNew(p);
       case 'project.open':
@@ -854,6 +908,11 @@ export class MockEngine {
         session = s;
         resume = 'ok';
         replay = this.ring.filter((x) => x.rev > docRev);
+        // The kept `values` stream reports the current slots on the next tick.
+        if (this.o.valuesOnOpen === true)
+          setTimeout(() => {
+            this.emitAllValues();
+          }, 0);
       } else {
         resume = 'resync_required';
       }
@@ -951,7 +1010,8 @@ export class MockEngine {
       this.clipsPlaying.set(track, slot);
     } else if (typeof track === 'string') this.clipsPlaying.delete(track);
     else this.clipsPlaying.clear();
-    this.notifyTopic('clips.state', clipsStateOf(this.epoch, this.clipsPlaying));
+    // The session grid rides in `live.state.session` (E3); the mock launches unquantized.
+    this.publish('live.state', this.liveState());
     return {};
   }
 
@@ -975,9 +1035,8 @@ export class MockEngine {
     s.subs.set(id, { topic });
     // M1d / B10 emulation topics (design agent): their current value, then on change.
     const extra: string = topic;
-    if (extra === 'meters' || extra === 'clips.state') {
-      const msg = extra === 'meters' ? metersOf(this.doc, this.epoch) : clipsStateOf(this.epoch, this.clipsPlaying);
-      this.send(c, { jsonrpc: '2.0', method: extra, params: msg });
+    if (extra === 'meters') {
+      this.send(c, { jsonrpc: '2.0', method: extra, params: metersOf(this.doc, this.epoch) });
       return { sub: id };
     }
     // `hub.rs` `send_current`: state-like topics deliver their cached value at once.
@@ -988,6 +1047,8 @@ export class MockEngine {
 
   private currentOf(topic: Topic): Json {
     switch (topic) {
+      case 'presence':
+        return this.presenceMsg();
       case 'engine.status':
         return this.status;
       case 'health':
@@ -1011,7 +1072,6 @@ export class MockEngine {
       case 'doc.reset':
       case 'log':
       case 'meters':
-      case 'presence':
       case 'project.saved':
       case 'stage.layout':
       case 'telemetry.layout':
@@ -1031,12 +1091,30 @@ export class MockEngine {
     return { status, uptime_s: Math.floor(this.now() / 1000) };
   }
 
+  /** `presence` snapshot: every connected session, in client-id order. */
+  private presenceMsg(): Json {
+    const clients = [...this.sessions.values()]
+      .filter((s) => s.conn !== null)
+      .sort((a, b) => a.clientId - b.clientId)
+      .map((s) => {
+        const p = this.presence.get(s.clientId);
+        return {
+          client: s.clientId,
+          name: s.user ?? `client ${String(s.clientId)}`,
+          mode: p?.mode ?? s.mode,
+          selection: p?.selection ?? [],
+        };
+      });
+    return { clients };
+  }
+
   private liveState(): LiveStateMsg {
     const slots = liveSlotsOf(this.doc);
     return {
       epoch: this.epoch,
       transport: this.transport,
       live_slots: slots.flatMap((s, i) => (this.live.has(s.path) ? [i] : [])),
+      session: [...this.clipsPlaying].map(([track, playing]) => ({ track, playing, queued: null, stopping: false })),
     };
   }
 
@@ -1280,12 +1358,17 @@ export class MockEngine {
         if (g !== undefined && g.client !== s.clientId) {
           if (!result.preempted.includes(g.client)) result.preempted.push(g.client);
           const holder = [...this.sessions.values()].find((x) => x.clientId === g.client)?.conn;
-          // `service/control.rs`: the preempted gesture's id is not tracked; clients match on path.
+          // E5: the notice names the preempted gesture and the taker's display name.
           if (holder !== undefined && holder !== null)
             this.send(holder, {
               jsonrpc: '2.0',
               method: 'gesture.preempted',
-              params: { gesture: 0, path: d.live, by: s.clientId },
+              params: {
+                gesture: g.gesture,
+                path: d.live,
+                by: s.clientId,
+                ...(s.user === null ? {} : { by_name: s.user }),
+              },
             });
         }
       }
@@ -1324,15 +1407,30 @@ export class MockEngine {
     this.gestureEntries.delete(key);
     const g = this.gestures.get(key);
     if (g === undefined) throw RpcFailure.notFound('group', '');
+    if (p['commit'] === true && g.paths.length > 0) {
+      // E4: a commit under the show lock is refused; the gesture ends and its live values stay.
+      const lock = this.status.show_lock;
+      if (lock !== undefined && lock !== null && !s.permissions.includes('show_lock')) {
+        this.gestures.delete(key);
+        for (const d of g.paths) if (this.owner.get(d.live) === key) this.owner.delete(d.live);
+        throw new RpcFailure(-32012, 'show lock is on', { code: 'ShowLocked' });
+      }
+    }
     const sets = this.finishGesture(key, g, p['commit'] === true && isRec(p['final']) ? p['final'] : null);
-    this.publish('live.state', this.liveState());
-    if (sets.length === 0) return {};
+    const touched = g.paths.map((d) => d.live);
+    if (sets.length === 0) {
+      this.publishLive(touched);
+      return {};
+    }
     const { patch, entry } = this.execute(sets, this.originOf(c), setBatchLabel(sets.map((x) => x.path)), true, 0, s);
+    // After the commit: the slots fall back to the new document values.
+    this.publishLive(touched);
     return { rev: patch.rev, created: [], undo_entry: entry, diagnostics: [] };
   }
 
   private liveSet(p: Record<string, unknown>, c: Conn): void {
     const s = this.sessionOf(c);
+    const touched: string[] = [];
     const items = Array.isArray(p['items']) ? p['items'] : [p];
     for (const it of items) {
       if (!isRec(it) || typeof it['path'] !== 'string') throw RpcFailure.invalidParams('missing field `path`');
@@ -1342,8 +1440,67 @@ export class MockEngine {
       // A path held by another client's gesture ignores this client's writes.
       if (owner !== undefined && !owner.startsWith(`${String(s.clientId)}:`)) continue;
       this.live.set(path, it['value']);
+      touched.push(path);
     }
+    this.publishLive(touched);
+  }
+
+  /** The slot holds a live override (its `live_slots` mask bit, 01 §10.6). */
+  isLive(path: string): boolean {
+    return this.live.has(path);
+  }
+
+  /** The value a live slot shows: its override, else the document value (01 §10.6). */
+  liveValueOf(path: string): number | null {
+    const v = this.live.has(path)
+      ? this.live.get(path)
+      : (() => {
+          const b = docBindingOf(this.doc, path);
+          return b === null ? undefined : this.getAt(b.doc);
+        })();
+    if (typeof v === 'number') return v;
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    return null;
+  }
+
+  /** `live.state` plus a `values` frame for the touched slots (the engine's Control tick). */
+  private publishLive(paths: readonly string[]): void {
     this.publish('live.state', this.liveState());
+    const slots = liveSlotsOf(this.doc);
+    const entries: ValuesEntry[] = [];
+    for (const path of paths) {
+      const slot = slots.findIndex((x) => x.path === path);
+      const value = this.liveValueOf(path);
+      if (slot >= 0 && value !== null) entries.push({ slot, value });
+    }
+    if (entries.length > 0) this.emitValues(entries);
+  }
+
+  /**
+   * `live.capture {scope: param}`: the live value becomes the document value
+   * (one undo entry), the override is released (01 §10.6).
+   */
+  private liveCapture(p: Record<string, unknown>, c: Conn): Json {
+    this.checkShowLock(c);
+    const scope = isRec(p['scope']) ? p['scope'] : {};
+    const path = typeof scope['param'] === 'string' ? scope['param'] : null;
+    const paths = path === null ? [...this.live.keys()] : [path];
+    const sets: { path: string; value: Json }[] = [];
+    for (const live of paths) {
+      const b = docBindingOf(this.doc, live);
+      if (b === null || !this.live.has(live)) continue;
+      const v = convertLive(b.conv, this.live.get(live) ?? null);
+      if (v !== undefined && v !== null) sets.push({ path: b.doc, value: v });
+      this.live.delete(live);
+    }
+    if (sets.length === 0) {
+      this.publishLive(paths);
+      return {};
+    }
+    const label = typeof p['label'] === 'string' ? p['label'] : setBatchLabel(sets.map((x) => x.path));
+    const { patch, entry } = this.execute(sets, this.originOf(c), label, true, 0, this.sessionOf(c));
+    this.publishLive(paths);
+    return { rev: patch.rev, undo_entry: entry };
   }
 
   // ------------------------------------------------------------ projects
@@ -1462,7 +1619,35 @@ export class MockEngine {
       const { seq: _seq, ...rest } = patch.origin;
       this.sendPatchTo(s.conn, s, own ? patch : { ...patch, origin: rest });
     }
+    this.emitDocValues(ops);
     return patch;
+  }
+
+  /**
+   * The engine's `values` stream reports every slot each Control tick; the mock
+   * reports the slots a document change touched (without a live override they
+   * now show the new document value).
+   */
+  private emitDocValues(ops: readonly PatchOp[]): void {
+    const entries: ValuesEntry[] = [];
+    liveSlotsOf(this.doc).forEach((x, slot) => {
+      const b = docBindingOf(this.doc, x.path);
+      if (b === null || this.live.has(x.path)) return;
+      if (!ops.some((op) => b.doc === op.path || b.doc.startsWith(`${op.path}/`))) return;
+      const value = this.liveValueOf(x.path);
+      if (value !== null) entries.push({ slot, value });
+    });
+    if (entries.length > 0) this.emitValues(entries);
+  }
+
+  /** Every slot's current value: what a freshly opened `values` stream reports first. */
+  private emitAllValues(): void {
+    const entries: ValuesEntry[] = [];
+    liveSlotsOf(this.doc).forEach((x, slot) => {
+      const value = this.liveValueOf(x.path);
+      if (value !== null) entries.push({ slot, value });
+    });
+    if (entries.length > 0) this.emitValues(entries);
   }
 
   private sendPatchTo(c: Conn, s: Session, p: MockPatch): void {

@@ -203,6 +203,10 @@ pub struct RoleGrant {
     pub kind: ClientKind,
     /// Effective permissions.
     pub permissions: BTreeSet<Permission>,
+    /// Name of the token or pairing the grant came from (`"FOH editor"`), the default
+    /// display name of the connection (presence, show lock, preemption).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<CompactString>,
 }
 
 impl RoleGrant {
@@ -221,7 +225,16 @@ impl RoleGrant {
             role,
             kind,
             permissions,
+            label: None,
         }
+    }
+
+    /// The grant labelled with the token's or pairing's name (empty names are ignored).
+    #[must_use]
+    pub fn with_label(mut self, name: &str) -> Self {
+        let name = name.trim();
+        self.label = (!name.is_empty()).then(|| name.into());
+        self
     }
 
     /// Grant of a built-in role.
@@ -475,7 +488,7 @@ impl TokenVerifier for TokenRegistry {
         }
         let r = hit?;
         let perms = set.permissions_of(&r.role)?;
-        Some(RoleGrant::new(r.role.clone(), kind, perms))
+        Some(RoleGrant::new(r.role.clone(), kind, perms).with_label(&r.name))
     }
 
     fn issue(&self, request: &IssueRequest) -> Result<String, IssueError> {
@@ -702,7 +715,7 @@ impl TokenVerifier for TokenSet {
         }
         let r = hit?;
         let perms = self.permissions_of(&r.role)?;
-        Some(RoleGrant::new(r.role.clone(), kind, perms))
+        Some(RoleGrant::new(r.role.clone(), kind, perms).with_label(&r.name))
     }
 }
 

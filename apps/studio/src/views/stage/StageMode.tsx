@@ -16,6 +16,7 @@ import { type SelRef, useServices } from '@/shell';
 
 import { CanvasesPanel } from './CanvasInspector';
 import { CanvasView } from './CanvasView';
+import { exportPointsCsv } from './exportPoints';
 import { ImportDialog } from './ImportDialog';
 import { PropsList } from './PropsList';
 import { SelectionBuilder } from './SelectionBuilder';
@@ -142,6 +143,9 @@ export function StageMode() {
           }
           case 'import':
             setImporting({ open: true });
+            return;
+          case 'exportPoints':
+            void exportPointsCsv(services);
             return;
           case 'view':
           case 'frame':

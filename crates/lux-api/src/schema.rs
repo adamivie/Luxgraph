@@ -97,6 +97,10 @@ macro_rules! for_each_type {
         $m!(crate::proto::TxnCommitResult);
         $m!(crate::proto::GestureEndResult);
         $m!(crate::proto::GesturePreemptedMsg);
+        $m!(crate::proto::TrackSessionMsg);
+        $m!(crate::proto::ClipLaunchParams);
+        $m!(crate::proto::ClipStopParams);
+        $m!(crate::proto::ClipLaunchResult);
         $m!(crate::proto::LiveSetItem);
         $m!(crate::proto::LiveSetParams);
         $m!(crate::proto::LiveReleaseParams);
@@ -329,6 +333,16 @@ const METHODS: &[(&str, Option<&str>, Option<&str>)] = &[
     ),
     ("gesture.update", Some("LiveSetItem"), None),
     ("gesture.end", Some("GestureEnd"), Some("GestureEndResult")),
+    (
+        "clip.launch",
+        Some("ClipLaunchParams"),
+        Some("ClipLaunchResult"),
+    ),
+    (
+        "clip.stop",
+        Some("ClipStopParams"),
+        Some("ClipLaunchResult"),
+    ),
     ("live.set", Some("LiveSetParams"), None),
     ("live.release", Some("LiveReleaseParams"), None),
     ("live.trigger", Some("LivePathParams"), None),

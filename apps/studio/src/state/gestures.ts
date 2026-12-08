@@ -12,7 +12,7 @@
  *   agrees or max(300 ms, 2 × RTT) passes.
  * - Escape: `gesture.end {commit: false}`, override dropped (value snaps back).
  * - `gesture.preempted`: sending stops for that path, override dropped, the
- *   holder is exposed for 2 s.
+ *   holder (by name) is exposed for 2 s; the rest of that drag sends nothing.
  * - Wheel / keyboard nudges: an implicit gesture ended after 800 ms idle, so
  *   ten wheel ticks make one undo entry.
  * - Disconnect mid-drag: edit mode drops the override (the engine reverts the
@@ -38,7 +38,14 @@ export type GestureState =
       readonly mode: SessionMode;
       readonly owned: readonly boolean[];
     }
-  | { readonly kind: 'preempted'; readonly id: GestureId; readonly by: ClientId; readonly path: ParamPath }
+  | {
+      readonly kind: 'preempted';
+      readonly id: GestureId;
+      readonly by: ClientId;
+      /** The new holder's display name (07 §4.7 "Held by …"). */
+      readonly byName: string;
+      readonly path: ParamPath;
+    }
   | { readonly kind: 'ending'; readonly id: GestureId; readonly commit: boolean };
 
 /** The engine calls the gesture controller needs (an `EngineClient` satisfies it). */
@@ -145,6 +152,8 @@ interface Active {
 export class GestureController {
   private readonly active = new Map<string, Active>();
   private readonly states = new Map<string, GestureState>();
+  /** Keys whose pointer gesture was taken over: no implicit restart until the pointer is released. */
+  private readonly taken = new Set<string>();
   private readonly listeners = new Set<(key: string, s: GestureState) => void>();
   readonly sender: LiveSender;
   private readonly deps: GestureDeps;
@@ -184,6 +193,7 @@ export class GestureController {
    */
   begin(key: string, paths: readonly ParamPath[], start: readonly number[]): GestureId {
     if (this.active.has(key)) this.end(key, true);
+    this.taken.delete(key);
     const id = this.newId();
     const mode = this.deps.mode();
     const g: Active = {
@@ -229,8 +239,18 @@ export class GestureController {
     this.publish(g);
   }
 
+  /**
+   * True from a preemption of `key`'s gesture until its pointer is released
+   * (`end`) or a new pointerdown (`begin`): further moves of the same drag must
+   * not start a new gesture and take the control back (07 §4.7).
+   */
+  wasTaken(key: string): boolean {
+    return this.taken.has(key);
+  }
+
   /** pointerup (`commit = true`) or Escape (`commit = false`). */
   end(key: string, commit: boolean): void {
+    this.taken.delete(key);
     const g = this.active.get(key);
     if (g === undefined) return;
     this.active.delete(key);
@@ -283,15 +303,14 @@ export class GestureController {
   }
 
   /**
-   * `gesture.preempted {gesture, path, by}` notification. The M1 engine does
-   * not track the preempted gesture's id and sends `gesture: 0`
-   * (`lux-engine` `service/control.rs`); our ids start at 1, so 0 matches the
-   * gesture driving `path`.
+   * `gesture.preempted {gesture, path, by, by_name}` notification. The engine
+   * names the preempted gesture by its id; older engines sent `gesture: 0`
+   * (our ids start above 0), which matches the gesture driving `path`.
    */
-  onPreempted(gesture: GestureId, path: ParamPath, by: ClientId): void {
-    for (const g of this.active.values()) {
+  onPreempted(gesture: GestureId, path: ParamPath, by: ClientId, byName: string): void {
+    for (const g of [...this.active.values()]) {
       if ((gesture !== 0 && g.id !== gesture) || !g.paths.includes(path)) continue;
-      this.preemptPath(g, path, by);
+      this.preemptPath(g, path, by, byName);
     }
   }
 
@@ -315,16 +334,17 @@ export class GestureController {
     g.owned = res.owned;
     res.owned.forEach((o, i) => {
       const p = g.paths[i];
-      if (!o && p !== undefined) this.preemptPath(g, p, res.preempted[0] ?? -1);
+      const holder = res.preempted[0] ?? -1;
+      if (!o && p !== undefined) this.preemptPath(g, p, holder, `client ${String(holder)}`);
     });
     if (this.active.get(g.key) === g) this.publish(g);
   }
 
-  private preemptPath(g: Active, path: ParamPath, by: ClientId): void {
+  private preemptPath(g: Active, path: ParamPath, by: ClientId, byName: string): void {
     g.stopped.add(path);
     this.sender.forget(path);
     this.deps.bus.clearLocal(path, g.id);
-    this.setState(g.key, { kind: 'preempted', id: g.id, by, path });
+    this.setState(g.key, { kind: 'preempted', id: g.id, by, byName, path });
     const key = g.key;
     this.setTimer(() => {
       const s = this.states.get(key);
@@ -335,9 +355,10 @@ export class GestureController {
         else this.setState(key, { kind: 'idle' });
       }
     }, PREEMPTED_DISPLAY_MS);
-    // A gesture whose every path is taken is over for this client.
+    // A gesture whose every path is taken is over for this client (its drag stays dead until release).
     if (g.paths.every((p) => g.stopped.has(p)) && this.active.get(g.key) === g) {
       this.active.delete(g.key);
+      this.taken.add(g.key);
       if (g.implicitTimer !== null) this.clearTimer(g.implicitTimer);
     }
   }

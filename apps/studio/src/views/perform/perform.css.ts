@@ -35,14 +35,32 @@ export const headerEnd = style({ marginLeft: 'auto', display: 'flex', alignItems
 
 // ------------------------------------------------------------------ mixer
 
+/** The view (mixer or clip grid) and the docked preview column beside it (07 §6.1). */
+export const body = style({
+  display: 'grid',
+  gridTemplateColumns: 'minmax(0, 1fr) auto',
+  gap: '12px',
+  minHeight: 0,
+});
+
 export const mixer = style({
   display: 'flex',
   alignItems: 'stretch',
   gap: '10px',
   minHeight: 0,
+  minWidth: 0,
+  paddingBottom: '6px',
+});
+
+/** Tracks and buses: they scroll sideways; the master strip after them stays in view. */
+export const mixerScroll = style({
+  display: 'flex',
+  alignItems: 'stretch',
+  gap: '10px',
+  flex: '0 1 auto',
+  minWidth: 0,
   overflowX: 'auto',
   overflowY: 'hidden',
-  paddingBottom: '6px',
 });
 
 export const section = style({ display: 'flex', alignItems: 'stretch', gap: '10px', flex: '0 0 auto' });
@@ -131,7 +149,12 @@ export const foldButton = style({
   fontSize: vars.type.ui.size.xs,
 });
 
+/**
+ * A strip's fader row keeps room above the travel for the fader's control badges (`L Live` and
+ * "Held by …" stack there, 07 §4.7), so they never cover the knob value or the Safe chip above.
+ */
 export const faderRow = style({
+  paddingTop: '28px',
   display: 'flex',
   alignItems: 'flex-end',
   justifyContent: 'center',
@@ -144,7 +167,22 @@ export const faderSlot = style({ display: 'grid', placeItems: 'center', minHeigh
 
 export const meterWell = style([well, { display: 'flex', gap: '2px', padding: '3px', alignSelf: 'center' }]);
 
-export const buttons = style({ display: 'flex', gap: '4px', justifyContent: 'center', width: '100%' });
+export const buttons = style({
+  position: 'relative',
+  display: 'flex',
+  gap: '4px',
+  justifyContent: 'center',
+  width: '100%',
+});
+
+/** A live override on a toggle (mute) floats above the button row, never shifting the strip. */
+export const toggleBadge = style({
+  position: 'absolute',
+  zIndex: 1,
+  bottom: 'calc(100% + 4px)',
+  left: '50%',
+  transform: 'translateX(-50%)',
+});
 
 export const full = style({ width: '100%' });
 
@@ -160,13 +198,14 @@ export const rackTitle = style({
   color: vars.color.text.muted,
 });
 
+/** An insert: number toggle and name, then the mix knob and its value, then the actions. */
 export const insert = style([
   well,
   {
     display: 'grid',
-    gridTemplateColumns: 'auto minmax(0, 1fr) auto',
+    gridTemplateColumns: 'auto minmax(0, 1fr)',
     alignItems: 'center',
-    gap: '4px',
+    gap: '4px 8px',
     padding: '2px 4px',
     fontSize: vars.type.ui.size.xs,
     color: vars.color.text.primary,
@@ -175,6 +214,13 @@ export const insert = style([
 ]);
 
 export const insertActions = style({ gridColumn: '1 / -1', display: 'flex', gap: '2px', justifyContent: 'flex-end' });
+
+/** The mix knob's value beside it (the knob itself hides its text in the narrow rack). */
+export const insertMix = style({
+  fontFamily: vars.type.mono.family,
+  fontSize: vars.type.ui.size.xs,
+  color: vars.color.text.secondary,
+});
 
 export const insertName = style({ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
 
@@ -215,7 +261,13 @@ export const gridWrap = style([glassPanel, { minHeight: 0, overflow: 'auto', pad
 
 export const grid = style({ borderCollapse: 'separate', borderSpacing: '6px' });
 
+/** A track column: every column the same width, so empty slots match the clip tiles. */
 export const gridHead = style({
+  width: '120px',
+  minWidth: '120px',
+  maxWidth: '120px',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
   padding: '2px 4px',
   fontSize: vars.type.ui.size.sm,
   fontWeight: vars.type.ui.weight.medium,
@@ -232,4 +284,10 @@ export const sceneHead = style({
   whiteSpace: 'nowrap',
 });
 
-export const gridNote = style({ marginTop: '8px', fontSize: vars.type.ui.size.sm, color: vars.color.text.muted });
+export const gridNote = style({ flex: 1, minWidth: 0, fontSize: vars.type.ui.size.sm, color: vars.color.text.muted });
+
+/** Note + selection / stop-all actions under the grid. */
+export const gridFooter = style({ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px' });
+
+/** Live thumbnail / poster canvas inside a clip tile (07 §12.3): stretched to the tile. */
+export const clipThumb = style({ display: 'block', width: '100%', height: '100%', objectFit: 'cover' });

@@ -101,3 +101,8 @@ export const statusLink = style({
 });
 
 export const banners = style({ display: 'grid', gap: '6px' });
+
+/** Presence avatar stack (07 §6.3): overlapping initials, newest last. */
+export const presence = style({ display: 'flex', alignItems: 'center', gap: '2px', marginRight: '8px' });
+
+export const presenceMore = style({ fontSize: vars.type.ui.size.xs, color: vars.color.text.muted, marginLeft: '4px' });

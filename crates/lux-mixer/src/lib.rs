@@ -24,7 +24,7 @@
 pub mod compile;
 pub mod exec;
 pub mod gpu;
-pub use gpu::{MixerGpu, MixerGpuError, SourcePlanes};
+pub use gpu::{GpuStripTap, MixerGpu, MixerGpuError, NoGpuTap, SourcePlanes};
 pub mod meters;
 pub mod program;
 pub mod routing;
@@ -39,7 +39,7 @@ pub mod model {
 pub use compile::{
     InstanceLookup, MixerCompileCx, MixerCompileOutput, compile_mixer, compile_mixer_with,
 };
-pub use exec::{MixCx, MixerRt, PlayState, TrackSource, TransportCx};
+pub use exec::{MixCx, MixerRt, NoTap, PlayState, StripTap, TrackSource, TransportCx};
 pub use meters::{MeterBlock, StripMeter};
 pub use program::{
     FrameSlot, MASTER_EPILOGUE, MixOp, MixerProgram, ProgramError, Src, StripKind, StripRt,

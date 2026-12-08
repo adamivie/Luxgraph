@@ -27,6 +27,7 @@ import {
 } from '@/model';
 import { type SelRef, useServices } from '@/shell';
 
+import { BufferMapView } from './BufferMapView';
 import { CheckRow, CommitInput, NumberRow, Row, Section, SelectRow, TagsRow, TextRow, Vec3Row } from './controls';
 import { formatRanges, parseRanges } from './PropInspector';
 import { SelectionBuilder } from './SelectionBuilder';
@@ -249,6 +250,7 @@ function GroupInspector({ g, doc }: { readonly g: Group; readonly doc: StageDoc 
         </ul>
       </Section>
       <Section title="Buffer">
+        <BufferMapView target={{ group: g.id }} version={{ members: g.members, buffer: g.buffer }} />
         <SelectRow<GroupBufferStyle['kind']>
           label="Buffer style"
           value={buffer}
@@ -289,6 +291,9 @@ function SubPropInspector({ s, doc }: { readonly s: SubProp; readonly doc: Stage
   return (
     <>
       <Title glyph="◫" name={s.name} kind="Subprop" path={path} />
+      <Section title="Buffer">
+        <BufferMapView target={{ subprop: s.id }} version={{ nodes: s.nodes }} />
+      </Section>
       <Section title="Nodes">
         <Row label="Prop">
           <span>{doc.props[s.prop]?.name ?? s.prop}</span>
@@ -508,7 +513,8 @@ function SavedSelectionInspector({ s, doc }: { readonly s: NamedSelection; reado
         <SelectionBuilder
           key={text}
           initial={text}
-          label="Expression"
+          label="Query"
+          labelStyle="field"
           onApply={(expr) => {
             void setStage(services, `${path}/expr`, expr, 'Edit selection');
           }}

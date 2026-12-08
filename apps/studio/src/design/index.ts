@@ -33,6 +33,7 @@ export {
   reducedMotionSetting,
   vignette,
   visuallyHidden,
+  selectChevron,
   well,
 } from './recipes.css';
 export { GLYPHS, STATE_GLYPHS, stateColor } from './glyphs';
@@ -124,6 +125,17 @@ export {
   type ToggleProps,
 } from './widgets/Button';
 export { CLIP_GLYPHS, ClipSlot, type ClipSlotProps, type ClipSlotState } from './widgets/ClipSlot';
+export {
+  Avatar,
+  type AvatarProps,
+  type BadgeMenuHandlers,
+  clientColor,
+  HolderChip,
+  type HolderChipProps,
+  LiveBadge,
+  type LiveBadgeProps,
+  nameInitial,
+} from './widgets/ControlBadges';
 export { Fader, type FaderProps } from './widgets/Fader';
 export { Knob, type KnobProps } from './widgets/Knob';
 export { Meter, type MeterProps, type MeterSource } from './widgets/Meter';

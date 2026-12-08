@@ -34,6 +34,21 @@ pub struct GestureBeginResult {
     pub owned: Vec<bool>,
     /// Clients whose gestures on the same paths were preempted.
     pub preempted: Vec<ClientId>,
+    /// Every path taken over from another client's gesture, with that client and gesture
+    /// (`gesture.preempted` notifications, 01 §14.2). Not part of the wire result.
+    #[serde(skip)]
+    pub taken: Vec<Preempted>,
+}
+
+/// One path taken over from another client's gesture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preempted {
+    /// The previous holder.
+    pub client: ClientId,
+    /// Its gesture.
+    pub gesture: GestureId,
+    /// The path.
+    pub path: ParamPath,
 }
 
 /// `gesture.end` params.
@@ -122,8 +137,15 @@ impl GestureTable {
                 if let Some(g) = self.open.get_mut(&prev) {
                     g.paths.retain(|x| x.live != d.live);
                 }
-                if prev.0 != client && !result.preempted.contains(&prev.0) {
-                    result.preempted.push(prev.0);
+                if prev.0 != client {
+                    if !result.preempted.contains(&prev.0) {
+                        result.preempted.push(prev.0);
+                    }
+                    result.taken.push(Preempted {
+                        client: prev.0,
+                        gesture: prev.1,
+                        path: d.live.clone(),
+                    });
                 }
             }
             result.owned.push(true);
@@ -170,6 +192,23 @@ impl GestureTable {
             finish.release.push(d.live);
         }
         Ok(finish)
+    }
+
+    /// Ends a gesture without a document change and **without** releasing its live values
+    /// (show lock, 01 §14.4: the values the operator set stay live). Ownership of its paths is
+    /// released, so later `live.release` or other clients' gestures act on them normally.
+    ///
+    /// # Errors
+    /// [`CmdError::UnknownGroup`] if `client` has no such open gesture.
+    pub fn abandon(&mut self, client: ClientId, gesture: GestureId) -> Result<(), CmdError> {
+        let key = (client, gesture);
+        let g = self.open.remove(&key).ok_or(CmdError::UnknownGroup)?;
+        for d in g.paths {
+            if self.owner.get(&d.live) == Some(&key) {
+                self.owner.remove(&d.live);
+            }
+        }
+        Ok(())
     }
 
     /// Ids of `client`'s open gestures.

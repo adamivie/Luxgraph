@@ -84,9 +84,14 @@ gestures (live pixels, one undo step), undo/redo from the palette and the keyboa
 reopen, a second tab following live, engine crash and clean restart with reconnect, the Vite dev
 proxy, and the UDP output received by `lux-recv` after arming from the Studio. The M1c editors are
 covered against the same engine (§11): the stage editor, the live 3D preview, the patching UI on
-the wire, and Perform/Show. They run one at a time (fixed UDP ports). `LUX_ENGINE_BIN` /
-`LUX_RECV_BIN` select other binaries (default `target/debug/`). CI runs it in the `studio-real`
-job.
+the wire, and Perform/Show. The M1c A2 specs add the 07 §27.6 exit tests 1 and 3–7 (`a2.spec`,
+`perform.spec`) and clip launch with live meters and clip thumbnails (`clips.spec`, on
+`examples/neon-garden`, once with `--gpu off` and once on the GPU backend). The socket-drop tests
+put a small WebSocket proxy (`fixtures/wsProxy.ts`) between the Studio and the engine. They run
+one at a time (fixed UDP ports). `LUX_ENGINE_BIN` / `LUX_RECV_BIN` select other binaries
+(default `target/debug/`). The GPU runs use `--gpu auto` and fall back to the CPU without an
+adapter; `LUX_REQUIRE_GPU=1` makes them use `--gpu require`, so they fail instead. CI runs the
+suite in the `studio-real` job, which installs lavapipe and sets `LUX_REQUIRE_GPU=1`.
 
 ## 1. Build
 
@@ -270,6 +275,11 @@ Environment variables:
 * `LUX_GPU=0`: never open a GPU adapter (same as `--gpu off`).
 * `LUX_GPU_BACKENDS`: restrict wgpu backends, e.g. `vulkan`, `metal`, `dx12`, `gl`.
 * `LUX_REQUIRE_GPU=1` (tests only): a GPU test without an adapter fails instead of skipping.
+* `LUX_SESSION_KEEP_S=N` / hidden flag `--session-keep-s N` on `studio` and `serve` (tests
+  only, 1–3600, default 60 = 01 §10.9): how long a dropped session stays resumable. After it,
+  `session.hello {resume}` answers `resumed: false` (resync) and the session's `seq` dedupe
+  window and `session.set` settings are forgotten. Real e2e tests use a few seconds to prove
+  the expiry path (M1c A2 test 5) without sleeping a minute.
 
 ## 6. Threads (M0)
 
@@ -804,9 +814,13 @@ installer sheet (CSV and print).
 
 **Perform** (07 §11): one strip per track with intensity, opacity (0–100 %, no cap), mute, solo,
 blend mode, inserts and sends, the master strip and the clip grid. A fader drag sends `live.set`
-while it moves and commits one document edit on release. Meters and clip launch need the engine's
-`meters.v1` / `clips.v1` features (M1d); until the engine advertises them the header shows
-`Meters: not served` and `Clips: read-only`.
+while it moves and commits one document edit on release. The engine advertises `meters.v1` and
+`clips.v1`: strip meters show the engine's levels, a clip press sends `clip.launch` (Stop sends
+`clip.stop`), and each tile of a playing clip shows its track's live output through a track tap
+(`stream.open {"kind": "pixels", "params": {"tap": "track", "track_id"}}`, at most 8 at once). Track
+taps work on both render backends; on the GPU backend tapped tracks share readback lanes and take
+turns when there are more tapped tracks than lanes. Against an engine without these features the
+header says `Meters: not served` and `Clips: read-only`.
 
 **Show** (07 §14): big track cards, the master fader, Blackout and hold-for-Panic. Entering Show
 stops every test pattern (07 §19.6). An admin can lock the show (`sys.config.set
@@ -823,8 +837,10 @@ E2E coverage (real engine, `pnpm e2e:real`):
 | Spec | Flows |
 |---|---|
 | `tests/real/stage.spec.ts` | geometry fast path, topology remap, undo/redo, save and reopen; live preview pixels; click-to-address, engine-resolved selections and groups, canvases and the 2D view, place and delete |
-| `tests/real/patching.spec.ts` | test pattern, tests chip and Esc, Output blackout, find (with `lux-recv` on the wire); walk pixels; port settings, the colour-order wizard and the universe map; a guardrail raised and cleared |
-| `tests/real/perform.spec.ts` | opacity drag (live while moving, one undo entry), blend, mute on the wire, meters/clips feature states; Show stops tests, the show lock across an admin and a paired editor, Show blackout on the wire |
+| `tests/real/patching.spec.ts` | test pattern, tests chip and Esc, Output blackout, find (with `lux-recv` on the wire); walk pixels; port settings, the colour-order wizard and the universe map; guardrails S0807 and S0806 raised and cleared, with the engine's 1-based messages |
+| `tests/real/perform.spec.ts` | opacity drag (live while moving, one undo entry), blend, mute on the wire, meters and clips served; Show stops tests, the show lock across an admin and a paired editor, Show blackout on the wire |
+| `tests/real/a2.spec.ts` | 07 §27.6 exit 1 (mirror deep-equals `doc.snapshot`), 3 (Show overrides make no undo entry), 4 (socket drop mid-gesture), 5 (resume, resync after the keep window, idempotent `seq`), 6 (preemption names the holder), W7 real meters |
+| `tests/real/clips.spec.ts` | on `neon-garden`, CPU and GPU backends: clip launch from a press and the keyboard, the playing tile draws the track's pixels, meters move, Stop stops |
 | `tests/real/output.spec.ts` | arming, controller health, master fader and blackout on sACN, Art-Net and DDP |
 
 The mock-engine suites (`pnpm e2e`, `pnpm e2e:docker`) add the §23.2 Stage scenarios, the 1 M-pixel

@@ -112,6 +112,23 @@ pub enum ProjectRequest {
     ListRecent,
 }
 
+/// `clip.launch` / `clip.stop` after parsing (01 §10.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipRequest {
+    /// Launch slot `slot` (0-based) of `track`.
+    Launch {
+        /// Track.
+        track: lux_core::id::TrackId,
+        /// Slot index.
+        slot: u32,
+    },
+    /// Stop one track, or every content track (`None`).
+    Stop {
+        /// Track.
+        track: Option<lux_core::id::TrackId>,
+    },
+}
+
 /// `stream.open` params (01 §10.8).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StreamSpec {
@@ -144,8 +161,12 @@ pub struct StreamFrame {
 pub enum RequestBody {
     /// Connection registered (after a successful hello).
     Connected,
-    /// Connection closed: auto-commit txns, gesture grace.
+    /// Connection closed: auto-commit txns, gesture grace. The client's session settings
+    /// and `seq` dedupe window are kept for a resume.
     Disconnected,
+    /// The client's detached session expired (or was replaced by a failed resume): forget
+    /// everything kept for it (session settings, `seq` dedupe window). Sent by the hub.
+    SessionExpired,
     /// `session.set {mode, strict}`.
     SessionSet {
         /// `true` for show mode.
@@ -200,6 +221,14 @@ pub enum RequestBody {
     GestureBegin(GestureBegin),
     /// `gesture.end`.
     GestureEnd(GestureEnd),
+    /// `gesture.end {commit: true}` refused by the show lock (01 §14.4): end the gesture
+    /// without a document change and keep its live values (show semantics).
+    GestureAbandon {
+        /// The gesture.
+        gesture: lux_commands::GestureId,
+    },
+    /// `clip.launch` / `clip.stop` (01 §10.3, 05-14).
+    Clip(ClipRequest),
     /// `live.*`, `transport.*`, `output.*`, `panic`.
     Live(LiveOp),
     /// Several live ops at once (`live.set {items}`), applied in order.
@@ -469,6 +498,8 @@ pub struct ReadbackSnapshot {
     pub transport: TransportView,
     /// Strip and master meters of the readback frame (05-11), when the engine meters.
     pub meters: Option<Arc<crate::proto::MetersMsg>>,
+    /// Session grid: clip launch state of every launchable content track (01 §10.6).
+    pub session: Arc<[crate::proto::TrackSessionMsg]>,
 }
 
 /// What the server needs from the engine. Implemented by `lux-engine::service`.

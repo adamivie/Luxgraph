@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { type EngineStatus } from '@/net';
 
-import { deriveBanners } from './banners';
+import { deriveBanners, describeReconnect } from './banners';
 
 const status = (over: Partial<EngineStatus> = {}): EngineStatus => ({
   version: '0.1.0',
@@ -67,5 +67,25 @@ describe('deriveBanners', () => {
         status: bad,
       }).map((b) => b.kind),
     ).toEqual(['reconnecting']);
+  });
+});
+
+describe('describeReconnect', () => {
+  const at = (): string => '21:04:05';
+  it('says what a resume replayed and re-sent', () => {
+    expect(describeReconnect({ outcome: 'resumed', at: 0, replayedPatches: 0, retransmitted: 0 }, at)).toBe(
+      'Session resumed at 21:04:05: nothing missed.',
+    );
+    expect(describeReconnect({ outcome: 'resumed', at: 0, replayedPatches: 3, retransmitted: 1 }, at)).toBe(
+      'Session resumed at 21:04:05: 3 changes caught up, 1 edit re-sent.',
+    );
+  });
+  it('says why the document was reloaded and what was not applied', () => {
+    expect(describeReconnect({ outcome: 'resynced', at: 0, reason: 'session_expired', rejected: 2 }, at)).toBe(
+      'Document reloaded at 21:04:05 (the engine no longer kept the session); 2 unsent edits were not applied.',
+    );
+    expect(describeReconnect({ outcome: 'resynced', at: 0, reason: 'too_late', rejected: 0 }, at)).toBe(
+      'Document reloaded at 21:04:05 (offline too long to resume); no edits were lost.',
+    );
   });
 });

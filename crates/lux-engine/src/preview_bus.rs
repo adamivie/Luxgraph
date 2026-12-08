@@ -18,7 +18,7 @@
 //! keyframes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
@@ -29,6 +29,7 @@ use lux_api::stream::pixels::{
     PixelEncoder, PixelEncoderConfig, PixelTap, PixelsSubHeader, convert,
 };
 use lux_commands::ClientId;
+use lux_core::id::TrackId;
 use lux_core::{Epoch, FrameIndex, MonoNs};
 
 use crate::node_tap::{
@@ -100,20 +101,82 @@ impl PreviewTap {
     }
 }
 
-/// Subscriber bitmask written by the Preview thread, read by Render each tick (Relaxed).
+/// Subscriber bitmask written by the Preview thread, read by Render each tick (Relaxed), and
+/// the track each `Track(i)` slot is bound to (E7, 07 §12.3).
 #[derive(Debug, Default)]
-pub struct PreviewTaps(AtomicU64);
+pub struct PreviewTaps {
+    mask: AtomicU64,
+    tracks: [TrackCell; TRACK_SLOTS as usize],
+}
+
+/// One `Track(i)` binding: a seqlock over the track id (ULID halves) and the binding
+/// generation. Single writer (the Preview thread), lock-free readers (Render).
+#[derive(Debug, Default)]
+struct TrackCell {
+    seq: AtomicU32,
+    hi: AtomicU64,
+    lo: AtomicU64,
+    generation: AtomicU32,
+}
+
+/// What a `Track(i)` slot shows: a track of the document and the generation of the binding
+/// (frames written for an older generation never reach a stream of a newer one).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TrackBinding {
+    /// Track.
+    pub track: TrackId,
+    /// Binding generation (≥ 1).
+    pub generation: u32,
+}
 
 impl PreviewTaps {
     /// Current mask.
     #[must_use]
     pub fn load(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.mask.load(Ordering::Relaxed)
     }
 
     /// Replace the mask.
     pub fn store(&self, mask: u64) {
-        self.0.store(mask, Ordering::Relaxed);
+        self.mask.store(mask, Ordering::Relaxed);
+    }
+
+    /// Binds track slot `slot` (Preview thread only: single writer).
+    pub fn bind_track(&self, slot: u16, binding: TrackBinding) {
+        let Some(c) = self.tracks.get(usize::from(slot)) else {
+            return;
+        };
+        let raw = binding.track.to_u128();
+        let s = c.seq.load(Ordering::Relaxed);
+        c.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        let half = |v: u128| u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0);
+        c.hi.store(half(raw >> 64), Ordering::Relaxed);
+        c.lo.store(half(raw), Ordering::Relaxed);
+        c.generation.store(binding.generation, Ordering::Relaxed);
+        c.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// The binding of track slot `slot` (`None`: never bound, or being rebound right now).
+    /// Real-time safe: a few atomic loads.
+    #[must_use]
+    pub fn track(&self, slot: u16) -> Option<TrackBinding> {
+        let c = self.tracks.get(usize::from(slot))?;
+        let s1 = c.seq.load(Ordering::Acquire);
+        if s1 % 2 == 1 {
+            return None;
+        }
+        let hi = c.hi.load(Ordering::Relaxed);
+        let lo = c.lo.load(Ordering::Relaxed);
+        let generation = c.generation.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        if c.seq.load(Ordering::Relaxed) != s1 || generation == 0 {
+            return None;
+        }
+        Some(TrackBinding {
+            track: TrackId::from_u128((u128::from(hi) << 64) | u128::from(lo)),
+            generation,
+        })
     }
 
     /// `true` if `tap` has subscribers.
@@ -138,8 +201,9 @@ pub struct PreviewFrame {
     pub len: u32,
     /// Output frozen / blacked out (LXB1 flag bit4).
     pub frozen: bool,
-    /// `node_tap` slots: generation of the binding that wrote the frame (the Preview thread
-    /// drops frames of a previous owner of a reused slot); 0 for the other taps.
+    /// `node_tap` and track slots: generation of the binding that wrote the frame (the
+    /// Preview thread drops frames of a previous owner of a reused slot); 0 for the other
+    /// taps.
     pub node_generation: u32,
     /// `node_tap` slots: the frame holds one control value (`rgba[0]`) instead of pixels.
     pub node_scalar: bool,
@@ -197,6 +261,12 @@ impl PreviewInput {
     #[must_use]
     pub fn wants(&self, tap: PreviewTap) -> bool {
         self.taps.wants(tap)
+    }
+
+    /// The track bound to track slot `slot` ([`PreviewTaps::track`]). Real-time safe.
+    #[must_use]
+    pub fn track_binding(&self, slot: u16) -> Option<TrackBinding> {
+        self.taps.track(slot)
     }
 
     /// Fill and publish the frame of `tap` if it has subscribers. Real-time safe: no
@@ -321,6 +391,14 @@ pub enum PreviewCmd {
         /// Thumbnail or scalar.
         view: NodeTapView,
     },
+    /// Bind track slot `slot` (`PreviewTap::Track(slot)`) to a track before a stream opens on
+    /// it or is retargeted to it (Control's track tap registry, E7).
+    BindTrack {
+        /// Track slot.
+        slot: u16,
+        /// Track and generation.
+        binding: TrackBinding,
+    },
     /// Front-view pixel positions of a new stage (from the epoch they name on); the thread
     /// keeps the newest few, so frames of the previous epoch still find theirs.
     Geometry(Arc<ThumbGeometry>),
@@ -366,6 +444,8 @@ struct Stream {
     encoder: PixelEncoder,
     sink: StreamSink,
     last: Option<(Epoch, FrameIndex)>,
+    /// Track taps: generation of the slot binding the stream reads (0 for other taps).
+    generation: u32,
 }
 
 fn period(rate_hz: f32) -> Duration {
@@ -379,11 +459,14 @@ impl Stream {
         params: PixelsStreamParams,
         rate_hz: f32,
         sink: StreamSink,
+        taps: &PreviewTaps,
     ) -> Self {
+        let tap = PreviewTap::of(&params);
         Self {
             client,
             id,
-            tap: PreviewTap::of(&params),
+            generation: track_generation(taps, tap),
+            tap,
             encoder: PixelEncoder::new(PixelEncoderConfig::new(id, params.encoding)),
             params,
             period: period(rate_hz),
@@ -391,6 +474,14 @@ impl Stream {
             sink,
             last: None,
         }
+    }
+}
+
+/// The binding generation a stream on `tap` reads (track taps; 0 otherwise).
+fn track_generation(taps: &PreviewTaps, tap: PreviewTap) -> u32 {
+    match tap {
+        PreviewTap::Track(slot) => taps.track(slot).map_or(0, |b| b.generation),
+        _ => 0,
     }
 }
 
@@ -589,11 +680,11 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
         });
         match rx.recv_timeout(wait) {
             Ok(cmd) => {
-                if !apply(cmd, &mut streams, &mut outputs) {
+                if !apply(cmd, &mut streams, &mut outputs, taps) {
                     break;
                 }
                 while let Ok(cmd) = rx.try_recv() {
-                    if !apply(cmd, &mut streams, &mut outputs) {
+                    if !apply(cmd, &mut streams, &mut outputs, taps) {
                         taps.store(0);
                         return;
                     }
@@ -613,6 +704,10 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
             let Some(frame) = outputs.latest(s.tap) else {
                 continue;
             };
+            // A rebound track slot: frames of the previous track until Render catches up.
+            if frame.node_generation != s.generation {
+                continue;
+            }
             let key = (frame.epoch, frame.frame);
             if s.last == Some(key) {
                 continue;
@@ -661,7 +756,12 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
 }
 
 /// Apply a command; `false` to stop.
-fn apply(cmd: PreviewCmd, streams: &mut Streams, outputs: &mut PreviewOutputs) -> bool {
+fn apply(
+    cmd: PreviewCmd,
+    streams: &mut Streams,
+    outputs: &mut PreviewOutputs,
+    taps: &PreviewTaps,
+) -> bool {
     match cmd {
         PreviewCmd::Open {
             client,
@@ -673,8 +773,9 @@ fn apply(cmd: PreviewCmd, streams: &mut Streams, outputs: &mut PreviewOutputs) -
             close_stream(streams, client, stream_id);
             streams
                 .pixels
-                .push(Stream::new(client, stream_id, params, rate_hz, sink));
+                .push(Stream::new(client, stream_id, params, rate_hz, sink, taps));
         }
+        PreviewCmd::BindTrack { slot, binding } => taps.bind_track(slot, binding),
         PreviewCmd::OpenNodeTap {
             client,
             stream_id,
@@ -740,6 +841,7 @@ fn apply(cmd: PreviewCmd, streams: &mut Streams, outputs: &mut PreviewOutputs) -
                 }
                 if let Some(p) = params {
                     s.tap = PreviewTap::of(&p);
+                    s.generation = track_generation(taps, s.tap);
                     s.encoder.set_encoding(p.encoding);
                     s.params = p;
                 }

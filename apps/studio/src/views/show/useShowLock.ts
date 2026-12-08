@@ -12,12 +12,14 @@ import { useCallback, useMemo } from 'react';
 import { useStore } from 'zustand';
 
 import { type ShowLockInfo, type SysConfigSetParams } from '@/model';
-import { hasPermission, reportFailure, useServices } from '@/shell';
+import { hasPermission, reportFailure, useServices, useShowLockState } from '@/shell';
 
 export interface ShowLockApi {
   readonly lock: ShowLockInfo | null;
-  /** The session may engage / release the lock (`sys.config`). */
+  /** The session may engage / release the lock now (`sys.config`, connected). */
   readonly canToggle: boolean;
+  /** The session holds `sys.config` (an admin), connected or not: offline it keeps a disabled toggle. */
+  readonly admin: boolean;
   /** The session edits through an engaged lock (`show_lock` permission). */
   readonly exempt: boolean;
   /** Engages or releases the lock; failures are toasts. Resolves true on success. */
@@ -28,11 +30,11 @@ const NO_PERMISSIONS: readonly string[] = [];
 
 export function useShowLock(): ShowLockApi {
   const services = useServices();
-  const lock = useStore(services.store, (s) => s.status.engine?.show_lock ?? null);
+  const { lock, exempt } = useShowLockState();
   const live = useStore(services.store, (s) => s.conn.state.kind === 'live');
   const permissions = useStore(services.store, (s) => s.conn.session?.permissions ?? NO_PERMISSIONS);
-  const canToggle = live && hasPermission(permissions, 'sys.config');
-  const exempt = hasPermission(permissions, 'show_lock');
+  const admin = hasPermission(permissions, 'sys.config');
+  const canToggle = live && admin;
 
   const setLocked = useCallback(
     async (locked: boolean): Promise<boolean> => {
@@ -58,5 +60,5 @@ export function useShowLock(): ShowLockApi {
     [services],
   );
 
-  return useMemo(() => ({ lock, canToggle, exempt, setLocked }), [lock, canToggle, exempt, setLocked]);
+  return useMemo(() => ({ lock, canToggle, admin, exempt, setLocked }), [lock, canToggle, admin, exempt, setLocked]);
 }

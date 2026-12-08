@@ -14,7 +14,7 @@
  * stream) rather than written into a `SharedArrayBuffer` by the net worker.
  */
 
-import { type CtlSlotsMsg, type GestureId, type ParamPath } from '@/net';
+import { type CtlSlotsMsg, type GestureId, type ParamPath, type TrackSessionMsg } from '@/net';
 import {
   type AudioFeatures,
   createAudioFeatures,
@@ -39,6 +39,37 @@ export interface LocalOverride {
 
 export type Unsubscribe = () => void;
 
+/** One track's clip playback (the `live.state` session grid, 01 §10.6), normalised. */
+export interface TrackSession {
+  readonly track: string;
+  /** Playing slot (0-based), or null. */
+  readonly playing: number | null;
+  /** Slot waiting for its quantize grid line, or null. */
+  readonly queued: number | null;
+  /** A stop is waiting for its grid line. */
+  readonly stopping: boolean;
+  /** Transport beat of the pending launch or stop, or null. */
+  readonly queuedAtBeat: number | null;
+}
+
+const NO_SESSION: ReadonlyMap<string, TrackSession> = new Map();
+
+function normaliseSession(m: TrackSessionMsg): TrackSession {
+  return {
+    track: m.track,
+    playing: m.playing ?? null,
+    queued: m.queued ?? null,
+    stopping: m.stopping === true,
+    queuedAtBeat: m.queued_at_beat ?? null,
+  };
+}
+
+function sameSession(a: TrackSession, b: TrackSession | undefined): boolean {
+  return (
+    b?.playing === a.playing && a.queued === b.queued && a.stopping === b.stopping && a.queuedAtBeat === b.queuedAtBeat
+  );
+}
+
 /** |resolved − local| below this counts as "readback agrees" when settling. */
 export const SETTLE_EPSILON = 1e-4;
 
@@ -54,6 +85,9 @@ export class LiveBus {
   readonly audio: AudioFeatures = createAudioFeatures();
   readonly transport = new TransportModel();
   readonly local = new Map<ParamPath, LocalOverride>();
+  /** Clip playback per content track (`live.state.session`); replaced on change only. */
+  private sessionMap: ReadonlyMap<string, TrackSession> = NO_SESSION;
+  private readonly sessionSubs = new Set<() => void>();
 
   private pathToSlot = new Map<ParamPath, number>();
   private slotToPath: ParamPath[] = [];
@@ -146,6 +180,44 @@ export class LiveBus {
     return (((this.liveMask[slot >>> 5] ?? 0) >>> (slot & 31)) & 1) === 1;
   }
 
+  /** True while the engine holds a live override on `path` (07 §4.7 live badge). */
+  isLivePath(path: ParamPath): boolean {
+    const slot = this.pathToSlot.get(path);
+    return slot !== undefined && this.isLive(slot);
+  }
+
+  // ---------------------------------------------------------------- session grid (clips)
+
+  /** The latest clip playback per track; the same object until something changes. */
+  session(): ReadonlyMap<string, TrackSession> {
+    return this.sessionMap;
+  }
+
+  /**
+   * Session grid from `live.state` (document track order). Listeners run
+   * synchronously, only when a track's playback changed (`live.state` also
+   * carries the ≤ 30/s transport).
+   */
+  setSession(tracks: readonly TrackSessionMsg[]): void {
+    const next = new Map<string, TrackSession>();
+    let changed = tracks.length !== this.sessionMap.size;
+    for (const t of tracks) {
+      const n = normaliseSession(t);
+      next.set(n.track, n);
+      if (!sameSession(n, this.sessionMap.get(n.track))) changed = true;
+    }
+    if (!changed) return;
+    this.sessionMap = next.size === 0 ? NO_SESSION : next;
+    for (const cb of [...this.sessionSubs]) cb();
+  }
+
+  onSession(cb: () => void): Unsubscribe {
+    this.sessionSubs.add(cb);
+    return () => {
+      this.sessionSubs.delete(cb);
+    };
+  }
+
   // ---------------------------------------------------------------- writes from streams
 
   /** Applies a `values` frame payload. Returns the entry count or the decode error. */
@@ -180,6 +252,7 @@ export class LiveBus {
       this.liveMask[slot >>> 5] = ((this.liveMask[slot >>> 5] ?? 0) | (1 << (slot & 31))) >>> 0;
     }
     for (const s of this.slotSubs.keys()) this.dirtySlots.add(s);
+    for (const p of this.pathSubs.keys()) this.dirtyPaths.add(p);
     this.scheduleNotify();
     return true;
   }
@@ -192,6 +265,7 @@ export class LiveBus {
       if (slot !== undefined) this.liveMask[slot >>> 5] = ((this.liveMask[slot >>> 5] ?? 0) | (1 << (slot & 31))) >>> 0;
     }
     for (const s of this.slotSubs.keys()) this.dirtySlots.add(s);
+    for (const p of this.pathSubs.keys()) this.dirtyPaths.add(p);
     this.scheduleNotify();
   }
 

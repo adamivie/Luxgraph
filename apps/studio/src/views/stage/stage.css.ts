@@ -7,7 +7,7 @@
 
 import { globalStyle, style } from '@vanilla-extract/css';
 
-import { focusRing, raisedCard, vars, visuallyHidden, well } from '@/design';
+import { focusRing, raisedCard, selectChevron, vars, visuallyHidden, well } from '@/design';
 
 export const root = style({
   display: 'grid',
@@ -360,7 +360,7 @@ export const input = style([
 
 export const textarea = style([input, { height: 'auto', minHeight: '56px', padding: '6px 8px', resize: 'vertical' }]);
 
-export const select = style([input, { appearance: 'none', cursor: 'pointer' }]);
+export const select = style([input, selectChevron]);
 
 /** The place tool's model picker in the Stage toolbar: never squeezed below its longest label. */
 export const placeSelect = style([select, { flex: '0 0 auto', width: 'auto', minWidth: '12ch' }]);
@@ -422,10 +422,40 @@ export const pip = style({
   position: 'absolute',
   right: '10px',
   bottom: '44px',
-  width: '240px',
+  width: '280px',
   height: '150px',
   pointerEvents: 'auto',
 });
+
+/** The preview's top bar: status on the left, actions on the right, never overlapping. */
+export const pipBar = style({
+  position: 'absolute',
+  top: '8px',
+  left: '8px',
+  right: '8px',
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: '6px',
+  minWidth: 0,
+  pointerEvents: 'auto',
+});
+
+/** The preview in a column its mode reserves (Perform): in flow, the same size as the floating one. */
+export const pipColumn = style({
+  position: 'relative',
+  flex: '0 0 auto',
+  width: '280px',
+  height: '150px',
+});
+
+// Collapsed, the bar is the whole preview: it lays out in flow so the section keeps its height.
+globalStyle(`${pip}[data-collapsed] > ${pipBar}, ${pipColumn}[data-collapsed] > ${pipBar}`, {
+  position: 'static',
+  padding: '8px',
+});
+
+export const pipActions = style({ display: 'flex', gap: '6px', flexShrink: 0 });
 
 export const pipCanvas = style({ width: '100%', height: '100%', display: 'block', borderRadius: vars.radius.md });
 
@@ -471,3 +501,57 @@ export const vec3 = style({
 });
 
 export const axisField = style({ selectors: { '&&': { minWidth: 0 } } });
+
+/** "Auto" on the wiring toggle when the overlay is up because of the selection (W10). */
+export const autoTag = style({
+  marginLeft: '4px',
+  padding: '0 4px',
+  borderRadius: vars.radius.xs,
+  fontSize: vars.type.ui.size.xs,
+  lineHeight: '14px',
+  color: vars.color.accent.ui,
+  border: `1px solid ${vars.color.accent.ui}`,
+});
+
+/**
+ * Layer for the floating preview: the bottom right corner of the main area, above the mode's
+ * content, below the safety layer. Absolute, not fixed: the main panel's glass `backdrop-filter`
+ * made it the containing block of a fixed layer only with full effects; in low-FX (no
+ * backdrop-filter) a fixed layer escaped to the window corner, under the right panel (VD-6).
+ */
+export const pipLayer = style({
+  position: 'absolute',
+  right: 0,
+  bottom: 0,
+  width: 0,
+  height: 0,
+  zIndex: vars.z.floating,
+  pointerEvents: 'none',
+});
+
+/** The column a mode reserves for the docked preview: the preview sits at its bottom. */
+export const pipDock = style({
+  display: 'flex',
+  flexDirection: 'column',
+  justifyContent: 'flex-end',
+  minHeight: 0,
+});
+
+/** A plain field label inside an inspector section (the canvas "Query", W12). */
+export const fieldLabel = style({ fontSize: vars.type.ui.size.sm, color: vars.color.text.secondary });
+
+/** Buffer preview (B5, W10): dot grid on a well, size readout below. */
+export const bufferMap = style({ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' });
+
+export const bufferCanvas = style([well, { width: '240px', height: '120px', display: 'block' }]);
+
+/** Another client's initial over the prop it has selected (07 §6.3 presence). */
+export const presenceInitial = style({
+  fontFamily: vars.type.ui.family,
+  fontSize: vars.type.ui.size.sm,
+  fontWeight: vars.type.ui.weight.strong,
+  paintOrder: 'stroke',
+  stroke: vars.color.base[0],
+  strokeWidth: 3,
+  strokeLinejoin: 'round',
+});
