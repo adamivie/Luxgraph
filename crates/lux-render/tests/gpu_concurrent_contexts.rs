@@ -103,11 +103,13 @@ fn round(thread: usize, round: usize) -> bool {
     let got: Vec<u32> = slice
         .get_mapped_range()
         .expect("mapped range")
-        .chunks_exact(4)
-        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
         .collect();
-    for (i, (g, x)) in got.iter().zip(init.chunks_exact(4)).enumerate() {
-        let x = u32::from_le_bytes(x.try_into().unwrap());
+    for (i, (g, x)) in got.iter().zip(init.as_chunks::<4>().0).enumerate() {
+        let x = u32::from_le_bytes(*x);
         let i = u32::try_from(i).unwrap();
         assert_eq!(*g, x * 2 + i, "thread {thread} round {round} element {i}");
     }
