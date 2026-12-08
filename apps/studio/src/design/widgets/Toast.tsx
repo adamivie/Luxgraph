@@ -101,8 +101,14 @@ export function ToastRegion({ queue, inline = false, anchorRef, anchorInset = 12
     const layout = (): void => {
       const viewport = { width: window.innerWidth, height: window.innerHeight };
       const anchor = anchorRef?.current ?? null;
-      const home = anchor === null ? DEFAULT_INSETS : insetsAbove(viewport, anchor.getBoundingClientRect(), anchorInset);
-      const placed = placeToasts(viewport, { width: el.offsetWidth, height: el.offsetHeight }, home, openFloatingRects());
+      const home =
+        anchor === null ? DEFAULT_INSETS : insetsAbove(viewport, anchor.getBoundingClientRect(), anchorInset);
+      const placed = placeToasts(
+        viewport,
+        { width: el.offsetWidth, height: el.offsetHeight },
+        home,
+        openFloatingRects(),
+      );
       const wasDeferred = deferred.current;
       if (placed.kind === 'deferred') {
         deferred.current = true;

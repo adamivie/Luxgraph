@@ -23,7 +23,9 @@ function isRec(v: unknown): v is Rec {
 }
 
 /** Pixel ranges per enabled prop, in `stageGeometry`'s emitter order. */
-function propRanges(doc: unknown): { readonly id: string; readonly name: string; readonly first: number; readonly len: number }[] {
+function propRanges(
+  doc: unknown,
+): { readonly id: string; readonly name: string; readonly first: number; readonly len: number }[] {
   const raw = isRec(doc) && isRec(doc['stage']) ? doc['stage'] : {};
   const { doc: stage } = readStage(raw);
   const ids = (
@@ -44,7 +46,13 @@ function propRanges(doc: unknown): { readonly id: string; readonly name: string;
 }
 
 function globMatch(glob: string, name: string): boolean {
-  const re = new RegExp(`^${glob.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i');
+  const re = new RegExp(
+    `^${glob
+      .split('*')
+      .map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+      .join('.*')}$`,
+    'i',
+  );
   return re.test(name);
 }
 
@@ -76,17 +84,26 @@ function rgb565(r: number, g: number, b: number): number {
  * One frame of the track tap `params` (`{ tap: 'track', track_id, decimate, format }`): the
  * encoded LXB1 message(s), or null when the params do not name a track of the document.
  */
-export function trackTapMessages(doc: unknown, params: unknown, streamId: number, seq: number, epochLo: number): Uint8Array[] | null {
+export function trackTapMessages(
+  doc: unknown,
+  params: unknown,
+  streamId: number,
+  seq: number,
+  epochLo: number,
+): Uint8Array[] | null {
   if (!isRec(params) || params['tap'] !== 'track' || typeof params['track_id'] !== 'string') return null;
   const track = trackOf(doc, params['track_id']);
   if (track === null) return null;
-  const color = Array.isArray(track['color']) ? track['color'].map((c) => (typeof c === 'number' ? c : 255)) : [255, 255, 255];
+  const color = Array.isArray(track['color'])
+    ? track['color'].map((c) => (typeof c === 'number' ? c : 255))
+    : [255, 255, 255];
   const [r = 255, g = 255, b = 255] = color;
   const scope = isRec(track['scope']) ? track['scope'] : null;
   const invert = scope?.['invert'] === true;
   const ranges = propRanges(doc);
   const len = ranges.reduce((n, p) => n + p.len, 0);
-  const decimate = typeof params['decimate'] === 'number' && params['decimate'] >= 1 ? Math.floor(params['decimate']) : 1;
+  const decimate =
+    typeof params['decimate'] === 'number' && params['decimate'] >= 1 ? Math.floor(params['decimate']) : 1;
   const count = Math.ceil(len / decimate);
   const lit = new Uint8Array(len);
   for (const p of ranges) {

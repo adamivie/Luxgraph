@@ -112,7 +112,12 @@ function Poster({ bitmap, width, height }: { bitmap: ImageBitmap; width: number;
   return <canvas ref={ref} className={css.clipThumb} width={width} height={height} />;
 }
 
-export function thumbFor(thumbs: ClipThumbnails, track: string, slot: number, state: ClipSlotState): ReactNode | undefined {
+export function thumbFor(
+  thumbs: ClipThumbnails,
+  track: string,
+  slot: number,
+  state: ClipSlotState,
+): ReactNode | undefined {
   if (state === 'playing' || state === 'stopping') {
     const status = thumbs.status(track);
     if (status !== undefined) {

@@ -57,7 +57,7 @@ describe('clip tile previews', () => {
     expect(note.dataset['thumbStatus']).toBe('busy');
     expect(note).toHaveTextContent('Preview busy');
     expect(previewNote(busy, 't1', 'playing')).toBe('No live preview: All 16 preview slots are in use.');
-    expect(previewNote(busy, 't1', 'filled')).toBeUndefined();
+    expect(previewNote(busy, 't1', 'stopped')).toBeUndefined();
     view.unmount();
 
     const ended = fakeThumbs({ t2: { kind: 'ended', message: 'The track was removed.' } });
@@ -65,7 +65,7 @@ describe('clip tile previews', () => {
     expect(screen.getByTestId('clip-thumb-t2')).toHaveTextContent('Preview ended');
     // Empty slots and clips without a poster draw nothing.
     expect(thumbFor(ended, 't2', 1, 'empty')).toBeUndefined();
-    expect(thumbFor(ended, 't2', 1, 'filled')).toBeUndefined();
+    expect(thumbFor(ended, 't2', 1, 'stopped')).toBeUndefined();
   });
 });
 

@@ -26,7 +26,12 @@ const TRACK_TAP = { kind: 'pixels', rate_hz: 15, params: { tap: 'track', track_i
 describe('stream.closed routing (A2 deviation 12)', () => {
   it('parses only well-formed stream.closed params', () => {
     expect(
-      isStreamClosedMsg({ stream_id: 3, kind: 'pixels', reason: 'target_removed', message: 'Track "Glow" was removed' }),
+      isStreamClosedMsg({
+        stream_id: 3,
+        kind: 'pixels',
+        reason: 'target_removed',
+        message: 'Track "Glow" was removed',
+      }),
     ).toBe(true);
     expect(isStreamClosedMsg({ stream_id: 3, kind: 'pixels', reason: 'gone', message: '' })).toBe(false);
     expect(isStreamClosedMsg({ stream_id: '3', kind: 'pixels', reason: 'failed', message: '' })).toBe(false);
@@ -42,9 +47,14 @@ describe('stream.closed routing (A2 deviation 12)', () => {
     a.onEnded((e) => ends.push(e));
     await timers.advance(0);
     expect(a.streamId()).toBe(10);
-    expect(sm.endedByEngine({ stream_id: 10, kind: 'pixels', reason: 'target_removed', message: 'Track "Glow" was removed' })).toBe(
-      true,
-    );
+    expect(
+      sm.endedByEngine({
+        stream_id: 10,
+        kind: 'pixels',
+        reason: 'target_removed',
+        message: 'Track "Glow" was removed',
+      }),
+    ).toBe(true);
     expect(ends).toEqual([{ reason: 'target_removed', message: 'Track "Glow" was removed' }]);
     expect(a.ended()).toEqual(ends[0]);
     expect(b.ended()).toEqual(ends[0]);
@@ -90,7 +100,12 @@ describe('stream.closed routing (A2 deviation 12)', () => {
     await h.timers.advance(0);
     const id = lease.streamId();
     expect(id).not.toBeNull();
-    h.engine.notifyAll('stream.closed', { stream_id: id, kind: 'values', reason: 'failed', message: 'The engine stopped it' });
+    h.engine.notifyAll('stream.closed', {
+      stream_id: id,
+      kind: 'values',
+      reason: 'failed',
+      message: 'The engine stopped it',
+    });
     await flush();
     expect(seen).toEqual(['ended:failed', 'note:failed']);
     expect(lease.streamId()).toBeNull();
@@ -98,7 +113,8 @@ describe('stream.closed routing (A2 deviation 12)', () => {
 });
 
 describe('busyMessage (A2 deviation 11)', () => {
-  const busy = (data: Record<string, unknown>) => new LuxRpcError(-32011, 'busy', { code: 'Busy', ...data }, 'stream.open');
+  const busy = (data: Record<string, unknown>) =>
+    new LuxRpcError(-32011, 'busy', { code: 'Busy', ...data }, 'stream.open');
 
   it('returns the engine message of a Busy refusal', () => {
     expect(busyMessage(busy({ retry_after_ms: 0, message: 'all 8 track preview buffers are in use' }))).toBe(

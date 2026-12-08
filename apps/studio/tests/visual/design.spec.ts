@@ -163,6 +163,61 @@ test.describe('design system goldens', () => {
     await expect(page.locator('#ds-tree')).toHaveScreenshot('vd3-tree-perf.png');
   });
 
+  test('VD-3 status banners with actions: the title never wraps word by word', async ({ page }) => {
+    const matrix = page.getByTestId('status-banner-matrix');
+    for (const w of [560, 340, 240]) {
+      const cell = matrix.locator(`[data-banner-width="${String(w)}"]`);
+      const title = cell.locator('[data-banner-part="text"] strong, [data-banner-part="text"] > :first-child').first();
+      const text = cell.locator('[data-banner-part="text"]');
+      const actions = cell.locator('[data-banner-part="actions"]');
+      const t = await text.boundingBox();
+      const a = await actions.boundingBox();
+      if (t === null || a === null) throw new Error(`banner ${String(w)} has no box`);
+      // The text column keeps a readable measure: at least 18em-ish, never a one-word column.
+      expect(t.width).toBeGreaterThanOrEqual(Math.min(200, w - 80));
+      // Words per line: the title's line count stays near its width share.
+      const lines = await title.evaluate((el) => {
+        const lh = parseFloat(getComputedStyle(el).lineHeight);
+        return Math.round(el.getBoundingClientRect().height / (Number.isFinite(lh) ? lh : 16));
+      });
+      expect(lines).toBeLessThanOrEqual(w >= 500 ? 2 : 4);
+      if (w <= 340) {
+        // Narrow: the action wraps below the text instead of squeezing it.
+        expect(a.y).toBeGreaterThanOrEqual(t.y + t.height - 1);
+      } else {
+        // Wide: the action sits beside the text.
+        expect(a.x).toBeGreaterThanOrEqual(t.x + t.width - 1);
+      }
+    }
+    await expect(matrix).toHaveScreenshot('vd3-status-banners.png');
+  });
+
+  test('VD-3 a toast steps aside from an open popover instead of covering it', async ({ page }) => {
+    // A narrow window puts the popover where the toast stack lives (bottom right).
+    await page.setViewportSize({ width: 560, height: 700 });
+    const open = page.getByRole('button', { name: 'Open popover' });
+    await open.evaluate((el) => {
+      el.scrollIntoView({ block: 'end' });
+    });
+    // The toast first (a press outside would close the popover), then the popover opens over
+    // its home: the stack moves aside.
+    await page.getByRole('button', { name: 'Push toast' }).click();
+    await open.click();
+    const pop = page.getByRole('dialog', { name: 'Popover demo' });
+    await expect(pop).toBeVisible();
+    const region = page.getByRole('region', { name: 'Notifications' }).filter({ hasText: 'Switched to low-FX' });
+    await expect(region).toBeVisible();
+    await expect(region).toHaveAttribute('data-placement', /^(home|beside-popover)$/);
+    const p = await pop.boundingBox();
+    const t = await region.locator('[role="status"], [role="alert"]').first().boundingBox();
+    if (p === null || t === null) throw new Error('no boxes');
+    const overlapX = Math.min(p.x + p.width, t.x + t.width) - Math.max(p.x, t.x);
+    const overlapY = Math.min(p.y + p.height, t.y + t.height) - Math.max(p.y, t.y);
+    expect(overlapX <= 0 || overlapY <= 0).toBe(true);
+    await page.mouse.move(1, 1);
+    await expect(page).toHaveScreenshot('vd3-toast-beside-popover.png');
+  });
+
   test('VD-4 glow follows data and freezes with the engine', async ({ page }) => {
     const demo = page.getByTestId('glow-demo');
     const chip = demo.locator('[aria-label="Chip lit by meter"]');

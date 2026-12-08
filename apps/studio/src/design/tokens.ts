@@ -231,7 +231,8 @@ export const tokens = {
     // edge fades of a scroller with more content past that edge (C1 mixer overflow affordance)
     maskFadeStart: 'linear-gradient(90deg, rgba(0,0,0,0.08) 0, #000 44px)',
     maskFadeEnd: 'linear-gradient(270deg, rgba(0,0,0,0.08) 0, #000 44px)',
-    maskFadeBoth: 'linear-gradient(90deg, rgba(0,0,0,0.08) 0, #000 44px, #000 calc(100% - 44px), rgba(0,0,0,0.08) 100%)',
+    maskFadeBoth:
+      'linear-gradient(90deg, rgba(0,0,0,0.08) 0, #000 44px, #000 calc(100% - 44px), rgba(0,0,0,0.08) 100%)',
   },
   press: {
     sinkPx: { pad: 2, button: 1, knob: 1, fader: 1 },

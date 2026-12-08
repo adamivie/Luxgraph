@@ -24,7 +24,8 @@ const H = THUMB_HEIGHT;
 function grid(cols: number, rows: number, x0: number, y0: number, w: number, h: number): number[] {
   const out: number[] = [];
   for (let r = 0; r < rows; r += 1)
-    for (let c = 0; c < cols; c += 1) out.push(x0 + (c / Math.max(1, cols - 1)) * w, y0 + (r / Math.max(1, rows - 1)) * h, 0);
+    for (let c = 0; c < cols; c += 1)
+      out.push(x0 + (c / Math.max(1, cols - 1)) * w, y0 + (r / Math.max(1, rows - 1)) * h, 0);
   return out;
 }
 
@@ -35,7 +36,11 @@ function grid(cols: number, rows: number, x0: number, y0: number, w: number, h: 
 function scopedStage(): { pos: Float32Array; len: number; matrix: number } {
   const wall = grid(64, 32, 0, 0, 10, 5);
   const matrix = grid(8, 8, 8.5, 3.6, 1, 1);
-  return { pos: new Float32Array([...wall, ...matrix]), len: (wall.length + matrix.length) / 3, matrix: wall.length / 3 };
+  return {
+    pos: new Float32Array([...wall, ...matrix]),
+    len: (wall.length + matrix.length) / 3,
+    matrix: wall.length / 3,
+  };
 }
 
 /** rgb8 frame lighting pixels [from, to) in `color`. */

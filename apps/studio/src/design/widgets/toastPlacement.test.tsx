@@ -85,7 +85,8 @@ describe('placeToasts', () => {
 // ---------------------------------------------------------------------------------------------
 
 function box(el: HTMLElement, rect: FloatingRect): void {
-  el.getBoundingClientRect = () => DOMRect.fromRect({ x: rect.left, y: rect.top, width: rect.right - rect.left, height: rect.bottom - rect.top });
+  el.getBoundingClientRect = () =>
+    DOMRect.fromRect({ x: rect.left, y: rect.top, width: rect.right - rect.left, height: rect.bottom - rect.top });
 }
 
 function sized(el: HTMLElement, width: number, height: number): void {
