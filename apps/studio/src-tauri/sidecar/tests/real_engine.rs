@@ -480,19 +480,19 @@ fn stale_runtime_files_are_ignored() {
 }
 
 #[test]
-fn an_engine_that_cannot_start_loops_into_failed() {
+fn an_engine_that_rejects_its_arguments_fails_without_retries() {
     let sb = Sandbox::new();
     let mut cfg = sb.config();
-    // Rejected by the engine's argument parser at once (exit 2), every time.
+    // Rejected by the engine's argument parser at once (exit 2): retrying cannot help.
     cfg.extra_args = vec!["--no-such-flag".into()];
     cfg.machine.backoff = vec![Duration::from_millis(50)];
     let (sink, seen) = collect();
     let m = SidecarManager::start(cfg, sink).unwrap();
-    wait_notice(&seen, 0, "crash loop", |n| {
+    wait_notice(&seen, 0, "usage failure", |n| {
         matches!(
             n.event,
             Some(SidecarEvent::Failed {
-                error: SidecarError::CrashLoop { restarts: 3, .. }
+                error: SidecarError::ExitedEarly(Some(2))
             })
         )
     });
@@ -502,7 +502,7 @@ fn an_engine_that_cannot_start_loops_into_failed() {
         .iter()
         .filter(|n| matches!(n.event, Some(SidecarEvent::Restarted { .. })))
         .count();
-    assert_eq!(restarts, 3);
+    assert_eq!(restarts, 0);
     assert!(m.logs_tail(20).unwrap().contains("--no-such-flag"));
     m.shutdown();
 }
