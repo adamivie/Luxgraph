@@ -238,6 +238,7 @@ function streamFromEngine(
     conn.dispose();
     return () => undefined;
   }
+  conn.client.connect();
   const lease = conn.client.openStream({
     kind: 'pixels',
     rate_hz: STREAM_HZ,
