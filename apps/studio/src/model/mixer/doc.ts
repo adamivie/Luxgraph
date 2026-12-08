@@ -146,8 +146,7 @@ function isRec(v: unknown): v is Rec {
 const num = (v: unknown, fallback: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
 const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
 const bool = (v: unknown): boolean => v === true;
-const ids = (v: unknown): EntityId[] =>
-  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+const ids = (v: unknown): EntityId[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
 /** Canonical JSON → `Json` (drops functions, symbols, non-finite numbers). */
 function toJson(v: unknown): Json {
@@ -346,7 +345,13 @@ export function readMixer(mixerJson: unknown): MixerView {
 
 /** `#rrggbb` of a document `[u8; 3]` colour. */
 export function mixerColor(c: readonly [number, number, number]): string {
-  return `#${c.map((x) => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, '0')).join('')}`;
+  return `#${c
+    .map((x) =>
+      Math.max(0, Math.min(255, Math.round(x)))
+        .toString(16)
+        .padStart(2, '0'),
+    )
+    .join('')}`;
 }
 
 // ---- paths ---------------------------------------------------------------------------------
@@ -362,7 +367,8 @@ export type InsertOwnerRef =
   | { readonly kind: 'bus'; readonly id: EntityId }
   | { readonly kind: 'master' };
 /** Owner of a send (`lux-model::SendOwner`). */
-export type SendOwnerRef = { readonly kind: 'track'; readonly id: EntityId } | { readonly kind: 'bus'; readonly id: EntityId };
+export type SendOwnerRef =
+  { readonly kind: 'track'; readonly id: EntityId } | { readonly kind: 'bus'; readonly id: EntityId };
 
 const esc = (seg: string): string => seg.replace(/~/g, '~0').replace(/\//g, '~1');
 
@@ -374,6 +380,8 @@ export const mixerPaths = {
   masterIntensity: '/mixer/master/intensity' satisfies DocPath,
   masterIntensityParam: '/master/intensity' satisfies ParamPath,
   fadeToBlack: '/mixer/master/fade_to_black/time_s' satisfies DocPath,
+  /** The whole insert chain (a `Set` of the reordered array moves an insert). */
+  insertList: (owner: InsertOwnerRef): DocPath => `${ownerBase(owner)}/inserts`,
   insertField: (owner: InsertOwnerRef, index: number, field: 'bypass' | 'mix' | 'name'): DocPath =>
     `${ownerBase(owner)}/inserts/${String(index)}/${field}`,
   sendField: (owner: SendOwnerRef, bus: EntityId, field: keyof SendDoc): DocPath =>

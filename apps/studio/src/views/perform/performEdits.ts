@@ -12,7 +12,7 @@
  * Owner: design agent.
  */
 
-import { useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { type MixerCommand, mixerCommand } from '@/model';
 import { type DocPath } from '@/net';
@@ -47,8 +47,21 @@ export interface DocGesture {
 /** Local-preview gesture on a document value; one `Set` of `path` on a committed release. */
 export function useDocGesture(path: DocPath, docValue: number, label: string): DocGesture {
   const services = useServices();
+  return useCommitGesture(docValue, (v) => submitSet(services, path, v, label));
+}
+
+/**
+ * Local-preview gesture: `commit(final)` runs once on a committed release that
+ * changed the value; the preview is held until the commit settles (by then the
+ * prediction or the engine's patch carries the new value).
+ */
+export function useCommitGesture(docValue: number, commit: (value: number) => Promise<unknown>): DocGesture {
   const [preview, setPreview] = useState<number | null>(null);
   const latest = useRef<number | null>(null);
+  const commitRef = useRef(commit);
+  useLayoutEffect(() => {
+    commitRef.current = commit;
+  });
   const value = preview ?? docValue;
 
   return useMemo<DocGesture>(
@@ -66,8 +79,7 @@ export function useDocGesture(path: DocPath, docValue: number, label: string): D
         const final = latest.current;
         latest.current = null;
         if (committed && final !== null && final !== docValue) {
-          // Keep the preview until the prediction lands, then hand back to the document.
-          void submitSet(services, path, final, label).finally(() => {
+          void commitRef.current(final).finally(() => {
             setPreview(null);
           });
           return;
@@ -75,6 +87,6 @@ export function useDocGesture(path: DocPath, docValue: number, label: string): D
         setPreview(null);
       },
     }),
-    [services, path, docValue, label, value],
+    [docValue, value],
   );
 }

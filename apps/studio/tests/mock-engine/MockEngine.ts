@@ -62,6 +62,7 @@ import {
 import { convertLive, type DocBinding, docBindingOf, demoDocument, emptyDocument, liveSlotsOf } from './demoProject';
 import { encodeMessage, encodeValuesPayload, KIND, type ValuesEntry } from './lxb1Encoder';
 import { expandPatchCommand, MockPatchService, PatchError } from './mockPatch';
+import { clipsStateOf, expandMixerCommand, metersOf } from './mockMixer';
 import { expandStageCommand, stageGeometry, touchesLayout } from './mockStage';
 
 type Json = unknown;
@@ -79,6 +80,8 @@ interface Session {
   readonly kind: ClientKind;
   user: string | null;
   readonly dedupe: Map<number, ApplyResult>;
+  /** Granted permissions (01 §15.2); fixed at hello. */
+  readonly permissions: readonly string[];
   readonly subs: Map<number, Sub>;
   readonly streams: Map<number, { kind: string; params: unknown; forceKeyframes: number }>;
   conn: Conn | null;
@@ -185,6 +188,8 @@ export interface MockEngineOptions {
   readonly serverMinor?: number;
   readonly supportedMajors?: readonly number[];
   readonly permissions?: readonly string[];
+  /** Negotiable features the engine advertises (default: all the mock serves). */
+  readonly features?: readonly string[];
 }
 
 export type MethodHandler = (params: unknown, conn: Conn) => Json;
@@ -284,7 +289,13 @@ const DEFAULT_PERMISSIONS = [
   'live.output',
   'project.open',
   'project.save',
+  // Perform / Show (design agent): clip launch and the show lock (admin).
+  'live.launch',
+  'sys.config',
 ];
+
+/** Features the mock serves (01 §10.2); `meters.v1` / `clips.v1` back the Perform views (design agent). */
+const DEFAULT_FEATURES = ['patches.v1', 'binary.v1', 'meters.v1', 'clips.v1'];
 
 export class MockEngine {
   doc: Record<string, Json>;
@@ -307,6 +318,10 @@ export class MockEngine {
   /** The open project's location (null: untitled). */
   projectPath: string | null;
   readOnly = false;
+  /** Per-client permissions (tests: an operator and an admin on one engine); null = the defaults. */
+  permissionsFor: ((clientId: number) => readonly string[] | undefined) | null = null;
+  /** Clip transport (B10 emulation): playing slot per track. */
+  readonly clipsPlaying = new Map<string, number>();
   status: EngineStatus;
   transport: TransportSnap = { playing: false, bpm: 120, beat: 0, at_ns: 0 };
   /** The last `devices` payload (published by the engine's device monitor; tests set it). */
@@ -630,14 +645,18 @@ export class MockEngine {
       case 'doc.get':
         return { rev: this.rev, value: this.getAt(typeof p['path'] === 'string' ? p['path'] : '') };
       case 'cmd.apply':
+        this.checkShowLock(c);
         return this.apply(p, c);
       case 'undo':
+        this.checkShowLock(c);
         return this.undo(this.originOf(c));
       case 'redo':
+        this.checkShowLock(c);
         return this.redo(this.originOf(c));
       case 'history.list':
         return this.historyList(typeof p['limit'] === 'number' ? p['limit'] : 100);
       case 'history.jump':
+        this.checkShowLock(c);
         return this.historyJump(Number(p['entry']), this.originOf(c));
       case 'sub.add':
         return this.subAdd(p, c);
@@ -714,6 +733,11 @@ export class MockEngine {
         this.setStatus({ blackout: p['on'] });
         this.syncOverlays();
         return {};
+      case 'sys.config.set':
+        return this.sysConfigSet(p, c);
+      case 'clip.launch':
+      case 'clip.stop':
+        return this.clipCall(method, p, c);
       case 'panic':
         this.patch.clear();
         this.setStatus({ blackout: true, armed: false });
@@ -841,6 +865,7 @@ export class MockEngine {
         kind,
         user: null,
         dedupe: new Map(),
+        permissions: [...(this.permissionsFor?.(this.nextClientId - 1) ?? this.o.permissions ?? DEFAULT_PERMISSIONS)],
         subs: new Map(),
         streams: new Map(),
         conn: null,
@@ -865,8 +890,10 @@ export class MockEngine {
       server: { name: 'lux-engine', version: '0.1.0-mock', build: null, os: 'linux-x86_64' },
       protocol,
       role: 'owner',
-      permissions: [...(this.o.permissions ?? DEFAULT_PERMISSIONS)],
-      features: ['patches.v1', 'binary.v1'],
+      permissions: [...session.permissions],
+      features: (this.o.features ?? DEFAULT_FEATURES).filter(
+        (f) => !Array.isArray(p['features']) || (p['features'] as unknown[]).includes(f),
+      ),
       doc_rev: this.rev,
       show_epoch: this.epoch,
       ...(resume === undefined ? {} : { resume }),
@@ -879,11 +906,80 @@ export class MockEngine {
     };
   }
 
+  /** `ShowLocked` (-32012) for doc edits while the show lock is on and the session lacks `show_lock`. */
+  private checkShowLock(c: Conn): void {
+    const lock = this.status.show_lock;
+    if (lock === undefined || lock === null) return;
+    if (this.sessionOf(c).permissions.includes('show_lock')) return;
+    throw new RpcFailure(-32012, 'show lock is on', { code: 'ShowLocked' });
+  }
+
+  /** `sys.config.set {show_lock}` (admin: `sys.config`). */
+  private sysConfigSet(p: Record<string, unknown>, c: Conn): Json {
+    const s = this.sessionOf(c);
+    if (!s.permissions.includes('sys.config')) throw RpcFailure.forbidden('sys.config');
+    const on = p['show_lock'];
+    if (on === true) {
+      if (this.status.show_lock === undefined || this.status.show_lock === null)
+        this.setStatus({
+          show_lock: { by: s.clientId, name: s.user ?? `client ${String(s.clientId)}`, since_ms: this.wall() },
+        });
+    } else if (on === false) {
+      const { show_lock: _released, ...rest } = this.status;
+      this.status = { ...rest, doc_rev: this.rev, epoch: this.epoch };
+      this.publish('engine.status', this.status);
+    }
+    return {};
+  }
+
+  /** `clip.launch` / `clip.stop` (B10 emulation, `live.launch`): immediate launch, no quantize. */
+  private clipCall(method: string, p: Record<string, unknown>, c: Conn): Json {
+    if (!this.sessionOf(c).permissions.includes('live.launch')) throw RpcFailure.forbidden('live.launch');
+    const mixer = isRec(this.doc['mixer']) ? this.doc['mixer'] : {};
+    const tracks = isRec(mixer['tracks']) ? mixer['tracks'] : {};
+    const track = p['track'];
+    if (track !== undefined && (typeof track !== 'string' || !isRec(tracks[track])))
+      throw RpcFailure.notFound('track', JSON.stringify(track));
+    if (method === 'clip.launch') {
+      const slot = p['slot'];
+      if (typeof track !== 'string' || typeof slot !== 'number' || !Number.isInteger(slot) || slot < 0)
+        throw RpcFailure.invalidParams('clip.launch needs track and slot');
+      const t = tracks[track];
+      const slots: unknown[] = isRec(t) && Array.isArray(t['clip_slots']) ? (t['clip_slots'] as unknown[]) : [];
+      const target = slots[slot];
+      if (!isRec(target) || !isRec(target['clip'])) throw RpcFailure.notFound('clip slot', `${track}/${String(slot)}`);
+      this.clipsPlaying.set(track, slot);
+    } else if (typeof track === 'string') this.clipsPlaying.delete(track);
+    else this.clipsPlaying.clear();
+    this.notifyTopic('clips.state', clipsStateOf(this.epoch, this.clipsPlaying));
+    return {};
+  }
+
+  /** Publishes on a topic outside the generated `Topic` union (M1d / B10 emulation). */
+  private notifyTopic(topic: string, params: Json): void {
+    for (const s of this.sessions.values()) {
+      if (s.conn === null || ![...s.subs.values()].some((x) => x.topic === topic)) continue;
+      this.send(s.conn, { jsonrpc: '2.0', method: topic, params });
+    }
+  }
+
+  /** Re-publishes the derived meters after a document change (design agent). */
+  private publishMeters(): void {
+    this.notifyTopic('meters', metersOf(this.doc, this.epoch));
+  }
+
   private subAdd(p: Record<string, unknown>, c: Conn): SubRef {
     const s = this.sessionOf(c);
     const topic = String(p['topic']) as Topic;
     const id = this.nextSub++;
     s.subs.set(id, { topic });
+    // M1d / B10 emulation topics (design agent): their current value, then on change.
+    const extra: string = topic;
+    if (extra === 'meters' || extra === 'clips.state') {
+      const msg = extra === 'meters' ? metersOf(this.doc, this.epoch) : clipsStateOf(this.epoch, this.clipsPlaying);
+      this.send(c, { jsonrpc: '2.0', method: extra, params: msg });
+      return { sub: id };
+    }
     // `hub.rs` `send_current`: state-like topics deliver their cached value at once.
     const current = this.currentOf(topic);
     if (current !== undefined) this.send(c, { jsonrpc: '2.0', method: topic, params: current });
@@ -952,7 +1048,8 @@ export class MockEngine {
     if (cached !== undefined) return cached;
     if (this.readOnly) throw RpcFailure.forbidden('doc.edit (the project is read-only)');
     const commands = Array.isArray(p['commands']) ? p['commands'] : [];
-    if (commands.some((cmd) => isRec(cmd) && cmd['kind'] === 'stage')) return this.applyStage(p, c, commands);
+    if (commands.some((cmd) => isRec(cmd) && (cmd['kind'] === 'stage' || cmd['kind'] === 'mixer')))
+      return this.applyStage(p, c, commands);
     const sets = commands.map((cmd, index) => {
       if (!isRec(cmd) || cmd['kind'] !== 'set' || !isRec(cmd['args']) || typeof cmd['args']['path'] !== 'string')
         throw RpcFailure.invalidParams('unsupported command');
@@ -995,7 +1092,10 @@ export class MockEngine {
         else {
           try {
             const args = isRec(cmd) ? cmd['args'] : null;
-            expanded = expandPatchCommand(this.doc, args) ?? expandStageCommand(this.doc, args);
+            expanded =
+              expandMixerCommand(this.doc, cmd) ??
+              expandPatchCommand(this.doc, args) ??
+              expandStageCommand(this.doc, args);
           } catch (err) {
             throw new RpcFailure(-32010, 'validation failed', {
               code: 'ValidationFailed',
@@ -1095,6 +1195,7 @@ export class MockEngine {
       this.publish('history.changed', this.historyChanged());
     }
     this.setStatus({ dirty: true });
+    if (forward.some((op) => op.path.startsWith('/mixer/'))) this.publishMeters();
     return { patch, entry };
   }
 

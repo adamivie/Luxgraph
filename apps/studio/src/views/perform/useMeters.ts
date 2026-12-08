@@ -79,7 +79,11 @@ export class MetersFeed {
   private refs = 0;
   private off: (() => void) | null = null;
 
-  constructor(private readonly client: Pick<EngineClient, 'subscribe' | 'onNotification'>) {}
+  private readonly client: Pick<EngineClient, 'subscribe' | 'onNotification'>;
+
+  constructor(client: Pick<EngineClient, 'subscribe' | 'onNotification'>) {
+    this.client = client;
+  }
 
   /** Starts the subscription on the first holder; returns the release function. */
   retain(): () => void {

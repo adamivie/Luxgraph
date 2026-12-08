@@ -11,6 +11,8 @@ import { type ComponentType } from 'react';
 import { type ShellContributions } from '@/shell';
 
 import { OutputMode } from './output/OutputMode';
+import { PerformMode } from './perform/PerformMode';
+import { ShowMode } from './show/ShowMode';
 import { PortInspector } from './output/PortInspector';
 import { CanvasInspector } from './stage/CanvasInspector';
 import { OrgInspector } from './stage/OrgInspector';
@@ -18,7 +20,7 @@ import { PropInspector } from './stage/PropInspector';
 import { StageMode } from './stage/StageMode';
 
 export const WORKBENCH: ShellContributions = {
-  modes: { stage: StageMode, output: OutputMode },
+  modes: { stage: StageMode, output: OutputMode, perform: PerformMode, show: ShowMode },
   inspectors: [
     // Stage (stage agent).
     { kinds: ['prop'], component: PropInspector },
@@ -94,7 +96,7 @@ export { stopAllTests } from './output/tests';
 // Perform (design agent).
 export { BusStrip, type BusStripProps } from './perform/BusStrip';
 export { ChannelStrip, type ChannelStripProps } from './perform/ChannelStrip';
-export { ClipGrid } from './perform/ClipGrid';
+export { ClipGrid, type ClipGridProps } from './perform/ClipGrid';
 export { InsertRack, type InsertRackProps } from './perform/InsertRack';
 export { MasterStrip } from './perform/MasterStrip';
 export { PerformMode } from './perform/PerformMode';

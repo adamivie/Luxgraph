@@ -63,7 +63,7 @@ export const strip = style([
   {
     position: 'relative',
     display: 'grid',
-    gridTemplateRows: 'auto auto minmax(0, 1fr) auto auto auto',
+    gridTemplateRows: 'auto auto minmax(0, 1fr) auto auto auto auto',
     gridTemplateColumns: 'minmax(0, 1fr)',
     justifyItems: 'center',
     gap: '8px',
@@ -174,6 +174,8 @@ export const insert = style([
   },
 ]);
 
+export const insertActions = style({ gridColumn: '1 / -1', display: 'flex', gap: '2px', justifyContent: 'flex-end' });
+
 export const insertName = style({ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
 
 export const empty = style({ fontSize: vars.type.ui.size.xs, color: vars.color.text.muted });
@@ -197,7 +199,11 @@ export const tap = style({
 
 export const masterMeters = style({ display: 'flex', gap: '6px', alignItems: 'flex-end' });
 
-export const meterCaption = style({ fontSize: vars.type.ui.size.xs, color: vars.color.text.muted, textAlign: 'center' });
+export const meterCaption = style({
+  fontSize: vars.type.ui.size.xs,
+  color: vars.color.text.muted,
+  textAlign: 'center',
+});
 
 export const meterCol = style({ display: 'grid', justifyItems: 'center', gap: '4px' });
 

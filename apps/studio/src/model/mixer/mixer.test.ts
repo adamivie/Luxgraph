@@ -145,9 +145,10 @@ describe('mixer helpers', () => {
   it('serialises owners and commands as lux-commands expects', () => {
     expect(insertOwnerJson({ kind: 'master' })).toEqual({ kind: 'master' });
     expect(insertOwnerJson({ kind: 'track', id: 't1' })).toEqual({ kind: 'track', id: 't1' });
-    expect(
-      mixerCommand({ op: 'set_send', owner: { kind: 'track', id: 't1' }, bus: 'b1', send: null }),
-    ).toEqual({ kind: 'mixer', args: { op: 'set_send', owner: { kind: 'track', id: 't1' }, bus: 'b1', send: null } });
+    expect(mixerCommand({ op: 'set_send', owner: { kind: 'track', id: 't1' }, bus: 'b1', send: null })).toEqual({
+      kind: 'mixer',
+      args: { op: 'set_send', owner: { kind: 'track', id: 't1' }, bus: 'b1', send: null },
+    });
     expect(mixerCommand({ op: 'move_track', track: 't1', to: 0 })).toEqual({
       kind: 'mixer',
       args: { op: 'move_track', track: 't1', to: 0 },
