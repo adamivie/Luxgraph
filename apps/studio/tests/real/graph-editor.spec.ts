@@ -39,6 +39,7 @@ const G = '01JFG000000000000000GR0001';
 const RAINBOW = '01JFG000000000000000ND0001';
 const CHASE = '01JFG000000000000000ND0002';
 const BLEND = '01JFG000000000000000ND0003';
+const OUT = '01JFG000000000000000ND0004';
 const nodePath = (node: string, rest = ''): string => `/graphs/${G}/nodes/${node}${rest}`;
 
 const rec = (v: unknown): Rec => (typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Rec) : {});
@@ -137,7 +138,10 @@ test('track graph from Perform: palette + auto converter, params of five kinds, 
     'data-thumb-state',
     'live',
   );
-  await expect.poll(() => litShare(rainbowThumb), { message: 'the Rainbow thumbnail shows light' }).toBeGreaterThan(0.002);
+  // (Element screenshots are slow under software rendering: a generous poll.)
+  await expect
+    .poll(() => litShare(rainbowThumb), { message: 'the Rainbow thumbnail shows light', timeout: 45_000 })
+    .toBeGreaterThan(0.002);
 
   await expect.poll(() => masterSum(probe), { message: 'the engine renders the track' }).toBeGreaterThan(0);
 
@@ -159,15 +163,11 @@ test('track graph from Perform: palette + auto converter, params of five kinds, 
     '▦',
   );
 
-  // Blur's output into the blend's base input (replacing Rainbow there): a Frame into a Spatial
-  // variable, wired by pointer.
-  await dragWire(
-    page,
-    page.locator(`[data-port="${blur}|out|out"]`),
-    page.locator(`[data-port="${BLEND}|in|a"]`),
-  );
-  await expect.poll(() => wires(probe)).toContain(`${blur}→${BLEND}:a`);
-  expect(await wires(probe)).not.toContain(`${RAINBOW}→${BLEND}:a`);
+  // Blur's output (a Frame) straight into the track output, wired by pointer: it replaces the
+  // blend's rasterized wire there (an input takes one wire).
+  await dragWire(page, page.locator(`[data-port="${blur}|out|out"]`), page.locator(`[data-port="${OUT}|in|in"]`));
+  await expect.poll(() => wires(probe)).toContain(`${blur}→${OUT}:in`);
+  expect(await wires(probe)).not.toContain(`${BLEND}→${OUT}:in`);
   const diagnostics = async (): Promise<string[]> => {
     const r = rec(await probe.call('graph.diagnostics', { graph: G }));
     const list = Array.isArray(r['diagnostics']) ? (r['diagnostics'] as unknown[]) : [];
@@ -176,11 +176,13 @@ test('track graph from Perform: palette + auto converter, params of five kinds, 
   await expect.poll(diagnostics, { message: 'the edited graph compiles without errors' }).toEqual([]);
 
   // Params of five kinds through the inspector; each lands on the engine.
-  // int (Blur radius, structural): End → the max.
+  // int (Blur radius, structural): typed into the value field.
   await selectNode(page, 'Blur');
-  const radius = inspector(page).getByRole('slider', { name: 'Radius' });
+  const radius = inspector(page).getByRole('spinbutton', { name: 'Radius' });
   await radius.focus();
-  await radius.press('End');
+  await radius.press('Enter');
+  await inspector(page).getByRole('textbox', { name: 'Radius value' }).fill('8');
+  await page.keyboard.press('Enter');
   await expect.poll(() => probe.docGet(nodePath(blur, '/params/radius'))).toBe(8);
 
   // bool + colour (Chase).
@@ -201,7 +203,7 @@ test('track graph from Perform: palette + auto converter, params of five kinds, 
     }, { message: 'the chase colour goes dark' })
     .toBeLessThan(0.05);
 
-  // enum + float (Blend): mode Add, then opacity to 0 and Rainbow intensity to 0 → black output.
+  // enum + float (Blend, now off the output path), then Rainbow intensity to 0 → black output.
   await selectNode(page, 'Chase over rainbow');
   await inspector(page).getByRole('radio', { name: 'Add' }).click();
   await expect.poll(() => probe.docGet(nodePath(BLEND, '/params/mode'))).toBe('add');
@@ -243,7 +245,7 @@ test('subgraph enter/edit/exit, graph preset save + recall, save, reopen and eng
   await page.keyboard.press('Control+g');
   await expect.poll(() => nodeIds(probe), { message: 'Chase moved into a host node' }).not.toContain(CHASE);
   const ids = await nodeIds(probe);
-  const host = ids.find((id) => ![RAINBOW, BLEND, '01JFG000000000000000ND0004'].includes(id)) ?? '';
+  const host = ids.find((id) => ![RAINBOW, BLEND, OUT].includes(id)) ?? '';
   const hostDoc = rec(await probe.docGet(nodePath(host)));
   expect(hostDoc['subgraph']).toBeTruthy();
   await expect.poll(() => masterSum(probe), { message: 'the grouped graph still renders' }).toBeGreaterThan(0);
