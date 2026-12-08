@@ -1,4 +1,4 @@
-import { type CSSProperties, type PointerEvent as ReactPointerEvent, useId, useMemo, useRef } from 'react';
+import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, useId, useMemo, useRef } from 'react';
 
 import { glowFromCss } from '../glow/glow';
 import { type GlowSource } from '../glow/GlowDriver';
@@ -41,6 +41,12 @@ export interface FaderProps {
   readonly ghostValue?: number;
   readonly disabled?: boolean;
   readonly hideText?: boolean;
+  /**
+   * Control badges over the top of the travel (07 §7.3, §4.7): the live
+   * override `LiveBadge`, the preemption `HolderChip`. Rendered outside the
+   * slider so they keep their own role and name.
+   */
+  readonly badge?: ReactNode;
   readonly demoState?: DemoState;
   readonly className?: string;
 }
@@ -72,6 +78,7 @@ export function Fader({
   ghostValue,
   disabled = false,
   hideText = false,
+  badge,
   demoState,
   className,
 }: FaderProps) {
@@ -160,6 +167,7 @@ export function Fader({
           ))}
         </div>
       </div>
+      {badge !== undefined && badge !== null && badge !== false && <div className={css.badgeSlot}>{badge}</div>}
       {hideText ? (
         <span id={labelId} hidden>
           {label}

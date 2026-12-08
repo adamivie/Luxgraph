@@ -85,6 +85,38 @@ struct ClientState {
     next_sub: u32,
     streams: Vec<OpenStream>,
     last_client_error: HashMap<String, Instant>,
+    /// `session.set {name}` (kept across a resume).
+    name: Option<String>,
+    /// The hello's `client.name`, the last fallback of the display name.
+    user: Option<String>,
+}
+
+/// Longest display name `session.set {name}` accepts, in characters.
+pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
+
+/// Validates a `session.set {name}`: trimmed, 1..=64 characters, no control characters.
+///
+/// # Errors
+/// `InvalidParams` with `path: "name"`.
+pub fn validate_display_name(name: &str) -> Result<String, LuxError> {
+    let t = name.trim();
+    let n = t.chars().count();
+    let bad = |message: String| LuxError::InvalidParams {
+        message,
+        path: Some("name".to_owned()),
+    };
+    if n == 0 {
+        return Err(bad("the name must not be empty".to_owned()));
+    }
+    if n > MAX_DISPLAY_NAME_CHARS {
+        return Err(bad(format!(
+            "the name has {n} characters; at most {MAX_DISPLAY_NAME_CHARS} are allowed"
+        )));
+    }
+    if t.chars().any(char::is_control) {
+        return Err(bad("the name must not contain control characters".to_owned()));
+    }
+    Ok(t.to_owned())
 }
 
 /// A connected client.
@@ -127,6 +159,23 @@ impl ClientEntry {
         let mut st = lock(&self.state);
         st.streams.retain(|o| o.stream_id != s.stream_id);
         st.streams.push(s);
+    }
+
+    /// Records the hello's `client.name` (the display name's last fallback).
+    pub fn set_user(&self, user: Option<String>) {
+        lock(&self.state).user = user.filter(|u| !u.trim().is_empty());
+    }
+
+    /// Display name: `session.set {name}`, else the token's or pairing's name, else the
+    /// hello's `client.name`, else `client {id}`.
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        let st = lock(&self.state);
+        st.name
+            .clone()
+            .or_else(|| self.grant.label.as_deref().map(str::to_owned))
+            .or_else(|| st.user.clone())
+            .unwrap_or_else(|| format!("client {}", self.id.0))
     }
 
     /// Forget a stream.
@@ -250,7 +299,23 @@ struct HubState {
     show_lock: Option<crate::proto::ShowLockInfo>,
     /// Latest `presence.set` of every connected client.
     presence: std::collections::BTreeMap<u32, crate::proto::PresenceEntry>,
+    /// Ids of detached sessions that expired (or were replaced by a failed resume) and
+    /// not yet reported by [`Hub::expire_sessions`].
+    expired: Vec<ClientId>,
 }
+
+impl HubState {
+    /// Drops detached sessions whose keep window has passed, remembering their ids.
+    fn prune_detached(&mut self, now: Instant) {
+        let expired = &mut self.expired;
+        self.detached.retain(|_, d| {
+            let keep = d.expires > now;
+            if !keep {
+                expired.push(d.id);
+            }
+            keep
+        });
+    }
 
 fn presence_text(
     presence: &std::collections::BTreeMap<u32, crate::proto::PresenceEntry>,
@@ -350,15 +415,23 @@ impl Hub {
     ) -> Attached {
         let mut st = lock(&self.state);
         let now = Instant::now();
-        st.detached.retain(|_, d| d.expires > now);
+        st.prune_detached(now);
         if let Some((session, rev)) = resume {
             let replay = st.ring.since(rev);
-            if let (Some(replay), Some(d)) = (
-                replay,
-                st.detached
-                    .remove(&session)
-                    .filter(|d| d.kind == kind && !st.clients.contains_key(&d.id)),
-            ) {
+            let detached = st.detached.remove(&session);
+            let d = match (replay, detached) {
+                (Some(replay), Some(d)) if d.kind == kind && !st.clients.contains_key(&d.id) => {
+                    Some((replay, d))
+                }
+                (_, Some(d)) => {
+                    // The session cannot be resumed (the ring no longer reaches its rev, or
+                    // the hello does not match it): it is gone for good.
+                    st.expired.push(d.id);
+                    None
+                }
+                (_, None) => None,
+            };
+            if let Some((replay, d)) = d {
                 let streams = d.state.streams.clone();
                 let entry = Arc::new(ClientEntry {
                     id: d.id,
@@ -475,6 +548,47 @@ impl Hub {
         let mut s = EngineStatus::clone(&s);
         s.show_lock = lock_info;
         Arc::new(s)
+    }
+
+    /// `session.set {name}`: validates and stores the display name; a client with presence
+    /// has its entry renamed and the snapshot re-broadcast.
+    ///
+    /// # Errors
+    /// `InvalidParams` (see [`validate_display_name`]).
+    pub fn set_name(&self, client: &ClientEntry, name: &str) -> Result<(), LuxError> {
+        let name = validate_display_name(name)?;
+        lock(&client.state).name = Some(name.clone());
+        let (presence, lock_info) = {
+            let mut st = lock(&self.state);
+            let mut lock_info = None;
+            if let Some(l) = st.show_lock.as_mut().filter(|l| l.by == client.id.0) {
+                l.name.clone_from(&name);
+                lock_info = Some(l.clone());
+            }
+            let presence = match st.presence.get_mut(&client.id.0) {
+                Some(e) => {
+                    e.name = name;
+                    Some(presence_text(&st.presence))
+                }
+                None => None,
+            };
+            (presence, lock_info)
+        };
+        if lock_info.is_some() {
+            self.set_show_lock(lock_info);
+        }
+        if let Some(t) = presence {
+            self.broadcast(Topic::Presence, &t);
+        }
+        Ok(())
+    }
+
+    /// Display name of a connected client (see [`ClientEntry::display_name`]); `client {id}`
+    /// for an unknown one.
+    #[must_use]
+    pub fn display_name(&self, client: ClientId) -> String {
+        let entry = lock(&self.state).clients.get(&client).cloned();
+        entry.map_or_else(|| format!("client {}", client.0), |c| c.display_name())
     }
 
     /// Records one client's presence and fans the snapshot out on `presence`.
@@ -805,9 +919,12 @@ impl Hub {
                     },
                 ));
             }
-            Outbound::GesturePreempted { client, msg } => {
+            Outbound::GesturePreempted { client, mut msg } => {
                 let c = lock(&self.state).clients.get(&client).cloned();
                 if let Some(c) = c {
+                    if msg.by_name.is_empty() {
+                        msg.by_name = self.display_name(ClientId(msg.by));
+                    }
                     c.outbox
                         .push_control(notification_text("gesture.preempted", &msg));
                 }
@@ -839,7 +956,7 @@ impl Hub {
                 at_ns: rb.transport.at_ns,
             },
             live_slots,
-            session: Vec::new(),
+            session: rb.session.to_vec(),
         };
         {
             let mut st = lock(&self.state);
@@ -863,10 +980,20 @@ impl Hub {
         self.broadcast(Topic::Meters, &note(Topic::Meters, m.as_ref()));
     }
 
-    /// Drop expired detached sessions.
-    pub fn expire_sessions(&self) {
+    /// Drops expired detached sessions and returns the client ids of every session that is
+    /// gone for good since the last call (expired, or replaced by a failed resume), so the
+    /// engine can forget their per-client state (dedupe window, session settings).
+    pub fn expire_sessions(&self) -> Vec<ClientId> {
         let now = Instant::now();
-        lock(&self.state).detached.retain(|_, d| d.expires > now);
+        let mut st = lock(&self.state);
+        st.prune_detached(now);
+        std::mem::take(&mut st.expired)
+    }
+
+    /// Puts back ids [`Hub::expire_sessions`] returned that could not be handed to the
+    /// engine (Control busy); they are returned again by the next call.
+    pub fn requeue_expired(&self, ids: impl IntoIterator<Item = ClientId>) {
+        lock(&self.state).expired.extend(ids);
     }
 }
 

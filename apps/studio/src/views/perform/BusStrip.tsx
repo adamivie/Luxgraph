@@ -77,6 +77,7 @@ export function BusStrip({ bus: id }: BusStripProps): ReactNode {
             source={meters.source(meterPath.bus(id))}
             color={color}
             length={faderLength}
+            stale={meters.stale}
           />
         )}
       </div>

@@ -153,6 +153,7 @@ export function ChannelStrip({ track: id, depth = 0 }: ChannelStripProps): React
             source={meters.source(meterPath.track(id))}
             color={color}
             length={faderLength}
+            stale={meters.stale}
           />
         )}
       </div>

@@ -50,12 +50,12 @@ describe('perform helpers', () => {
     expect(parseMetersMsg({ strips: [] })).toBeNull();
     const msg = parseMetersMsg({
       epoch: 3,
-      strips: [{ path: 'mixer.tracks.t1', levels: { mean: 2, peak: 2.5, color: [1, 0, 0] } }, { path: 4 }],
+      strips: [{ path: '/tracks/t1', levels: { mean: 2, peak: 2.5, color: [1, 0, 0] } }, { path: 4 }],
       master_pre: { mean: 0.5, peak: 0.6 },
       master_post: { mean: 0.4, peak: 0.5 },
     });
     // Values above 1 (HDR before output) are kept: no cap.
-    expect(msg?.strips).toEqual([{ path: 'mixer.tracks.t1', levels: { mean: 2, peak: 2.5, color: [1, 0, 0] } }]);
+    expect(msg?.strips).toEqual([{ path: '/tracks/t1', levels: { mean: 2, peak: 2.5, color: [1, 0, 0] } }]);
 
     let listener: ((m: string, p: unknown) => void) | null = null;
     let subs = 0;
@@ -77,18 +77,18 @@ describe('perform helpers', () => {
     const b = feed.retain();
     expect(subs).toBe(1);
     (listener as ((m: string, p: unknown) => void) | null)?.('meters', {
-      strips: [{ path: 'mixer.buses.b1', levels: { mean: 0.3, peak: 0.4 } }],
+      strips: [{ path: '/buses/b1', levels: { mean: 0.3, peak: 0.4 } }],
       master_pre: { mean: 0.1, peak: 0.1 },
       master_post: { mean: 0.2, peak: 0.2 },
     });
-    expect(feed.level('mixer.buses.b1')?.mean).toBe(0.3);
+    expect(feed.level('/buses/b1')?.mean).toBe(0.3);
     expect(feed.masterLevel('post')?.mean).toBe(0.2);
     a();
     a();
     expect(subs).toBe(1);
     b();
     expect(subs).toBe(0);
-    expect(feed.level('mixer.buses.b1')).toBeNull();
+    expect(feed.level('/buses/b1')).toBeNull();
   });
 
   it('derives clip slot states', () => {

@@ -201,6 +201,7 @@ fn serve_options(args: &RunArgs) -> Option<ServeOptions> {
     opts.project = std::path::absolute(&args.common.project).ok();
     opts.allowed_hosts.clone_from(&args.web.allow_host);
     opts.allowed_origins.clone_from(&args.web.allow_origin);
+    opts.session_keep_s = args.web.session_keep_s;
     opts.local_pairing = if args.web.no_local_pairing {
         LocalPairing::Off
     } else {

@@ -155,6 +155,17 @@ pub struct WebArgs {
     /// Never grant local browser sessions without a pairing code (01 §15.3).
     #[arg(long)]
     pub no_local_pairing: bool,
+    /// How long a dropped WebSocket session can be resumed, in seconds (01 §10.9: 60).
+    /// A test hook: end-to-end tests shorten it to prove the expiry path in seconds.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        env = "LUX_SESSION_KEEP_S",
+        hide = true,
+        default_value_t = lux_api::server::DEFAULT_SESSION_KEEP_S,
+        value_parser = clap::value_parser!(u32).range(1..=3600)
+    )]
+    pub session_keep_s: u32,
 }
 
 /// Validates `--allow-host`: a host name or IP literal, no scheme, port or path.

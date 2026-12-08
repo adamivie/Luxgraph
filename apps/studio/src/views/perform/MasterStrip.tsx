@@ -49,6 +49,7 @@ export function MasterStrip(): ReactNode {
               source={meters.master('pre')}
               color={tokens.color.state.ok}
               length={faderLength}
+              stale={meters.stale}
             />
             <span className={css.meterCaption}>Pre</span>
           </div>
@@ -75,6 +76,7 @@ export function MasterStrip(): ReactNode {
               source={meters.master('post')}
               color={tokens.color.state.ok}
               length={faderLength}
+              stale={meters.stale}
             />
             <span className={css.meterCaption}>Post</span>
           </div>

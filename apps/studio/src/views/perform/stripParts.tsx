@@ -88,15 +88,18 @@ export function StripMeter({
   source,
   color,
   length,
+  stale = false,
 }: {
   readonly label: string;
   readonly source: MeterSource;
   readonly color: string;
   readonly length: number;
+  /** Not connected: frozen and hatched (07 §4.2). */
+  readonly stale?: boolean;
 }) {
   return (
     <div className={css.meterWell}>
-      <Meter label={label} source={source} color={color} length={length} thickness={6} />
+      <Meter label={label} source={source} color={color} length={length} thickness={6} stale={stale} />
     </div>
   );
 }

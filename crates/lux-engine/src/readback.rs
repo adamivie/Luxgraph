@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwapOption;
 use lux_api::ReadbackSnapshot;
 use lux_api::control::TransportView;
-use lux_api::proto::{MeterLevels, MetersMsg, StripMeterMsg};
+use lux_api::proto::{MeterLevels, MetersMsg, StripMeterMsg, TrackSessionMsg};
 use lux_core::rt::SlotState;
 use lux_core::{Epoch, FrameIndex, MonoNs};
 use lux_mixer::program::{MixerProgram, StripKind};
-use lux_mixer::{MeterBlock, StripMeter};
+use lux_mixer::{MeterBlock, MixerRt, PlayState, StripMeter};
 use lux_show::transport::{PlayStateTag, TransportSnapshot};
 
 /// Maximum republish rate of the API view (01 §5.6: ≤ 30 Hz).
@@ -45,6 +45,41 @@ pub struct Readback {
     /// Document path of each meter strip (`/tracks/{id}`, `/buses/{id}`, `/master`), set by
     /// Control when it sizes the buffer; Render never touches it.
     pub strip_paths: Arc<[String]>,
+    /// Clip launch state per strip (preallocated, one per strip of `strip_paths`).
+    pub play: Box<[PlayState]>,
+    /// `play` holds this frame's values.
+    pub have_play: bool,
+    /// The launchable (content) strips reported in the session grid, set by Control.
+    pub session: Arc<[SessionStrip]>,
+}
+
+/// One launchable strip of the session grid (01 §10.6): its strip index and track id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionStrip {
+    /// Strip index in the mixer program.
+    pub strip: u16,
+    /// Track id (canonical text).
+    pub track: String,
+}
+
+/// What a readback buffer is sized and named for: meter strip paths and session strips.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StripLayout {
+    /// Document path per strip (see [`strip_paths`]).
+    pub paths: Arc<[String]>,
+    /// Launchable strips (see [`session_strips`]).
+    pub session: Arc<[SessionStrip]>,
+}
+
+impl StripLayout {
+    /// The layout of `program`.
+    #[must_use]
+    pub fn of(program: &MixerProgram) -> Self {
+        Self {
+            paths: strip_paths(program),
+            session: session_strips(program),
+        }
+    }
 }
 
 impl Readback {
@@ -64,21 +99,65 @@ impl Readback {
             meters: MeterBlock::default(),
             have_meters: false,
             strip_paths: Arc::from([]),
+            play: Box::default(),
+            have_play: false,
+            session: Arc::from([]),
         }
     }
 
     /// Preallocate for `slots` slots and the meter strips named by `strip_paths` (see
     /// [`strip_paths`]).
     #[must_use]
-    pub fn for_show(slots: usize, strip_paths: Arc<[String]>) -> Self {
+    pub fn for_show(slots: usize, layout: &StripLayout) -> Self {
+        let strips = layout.paths.len();
         Self {
             meters: MeterBlock {
-                strips: vec![StripMeter::default(); strip_paths.len()].into_boxed_slice(),
+                strips: vec![StripMeter::default(); strips].into_boxed_slice(),
                 ..MeterBlock::default()
             },
-            strip_paths,
+            strip_paths: Arc::clone(&layout.paths),
+            play: vec![PlayState::default(); strips].into_boxed_slice(),
+            session: Arc::clone(&layout.session),
             ..Self::with_capacity(slots)
         }
+    }
+
+    /// Copies the mixer's clip launch state (Render, tick end). RT-safe: bounded copy, no
+    /// allocation; a mixer of another strip count is ignored.
+    pub fn fill_play(&mut self, mixer: &MixerRt) {
+        if mixer.program().strips.len() != self.play.len() {
+            self.have_play = false;
+            return;
+        }
+        for (i, p) in self.play.iter_mut().enumerate() {
+            *p = mixer.play_state(u16::try_from(i).unwrap_or(u16::MAX));
+        }
+        self.have_play = true;
+    }
+
+    /// The session grid of this readback (allocates; Control thread only).
+    fn session_msgs(&self) -> Vec<TrackSessionMsg> {
+        if !self.have_play {
+            return Vec::new();
+        }
+        self.session
+            .iter()
+            .filter_map(|s| {
+                let p = self.play.get(usize::from(s.strip))?;
+                let (queued, stopping, queued_at_beat) = match p.pending {
+                    Some((0, at)) => (None, true, Some(at)),
+                    Some((v, at)) => (Some(u32::from(v - 1)), false, Some(at)),
+                    None => (None, false, None),
+                };
+                Some(TrackSessionMsg {
+                    track: s.track.clone(),
+                    playing: p.playing.checked_sub(1).map(u32::from),
+                    queued,
+                    stopping,
+                    queued_at_beat,
+                })
+            })
+            .collect()
     }
 
     /// Copies this frame's meters (Render, tick end). RT-safe: bounded copy, no allocation;
@@ -179,6 +258,7 @@ impl Readback {
             });
         ReadbackSnapshot {
             meters,
+            session: self.session_msgs().into(),
             epoch: self.epoch,
             frame: self.frame,
             frame_time: self.frame_time,
@@ -201,13 +281,28 @@ pub fn readback_buffer(slots: usize) -> (ReadbackInput, ReadbackOutput) {
     triple_buffer::triple_buffer(&Readback::with_capacity(slots))
 }
 
-/// [`readback_buffer`] with meters for the strips named by `strip_paths`.
+/// [`readback_buffer`] with meters and launch state for the strips of `layout`.
 #[must_use]
-pub fn readback_buffer_for(
-    slots: usize,
-    strip_paths: Arc<[String]>,
-) -> (ReadbackInput, ReadbackOutput) {
-    triple_buffer::triple_buffer(&Readback::for_show(slots, strip_paths))
+pub fn readback_buffer_for(slots: usize, layout: &StripLayout) -> (ReadbackInput, ReadbackOutput) {
+    triple_buffer::triple_buffer(&Readback::for_show(slots, layout))
+}
+
+/// The content strips that launch clips (have a play program), in strip order.
+#[must_use]
+pub fn session_strips(program: &MixerProgram) -> Arc<[SessionStrip]> {
+    program
+        .strips
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let track = s.track?;
+            s.play.as_ref()?;
+            Some(SessionStrip {
+                strip: u16::try_from(i).ok()?,
+                track: track.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Document path of each strip of `program`, in meter order (empty for the master strip,
@@ -325,7 +420,11 @@ mod tests {
 
     #[test]
     fn meters_are_copied_and_named() {
-        let mut rb = Readback::for_show(2, Arc::from(vec!["/tracks/a".to_owned(), String::new()]));
+        let layout = StripLayout {
+            paths: Arc::from(vec!["/tracks/a".to_owned(), String::new()]),
+            session: Arc::from([]),
+        };
+        let mut rb = Readback::for_show(2, &layout);
         let m = |v: f32| StripMeter {
             mean: v,
             peak: 2.0 * v,

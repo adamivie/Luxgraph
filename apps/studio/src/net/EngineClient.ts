@@ -104,7 +104,35 @@ export interface EngineClientOptions {
   readonly sessionRetentionMs?: number;
   /** For pairing over REST (web). */
   readonly fetch?: FetchLike;
+  /** Wall clock for {@link ReconnectReport.at} (default `Date.now`). */
+  readonly wallClock?: () => number;
 }
+
+/**
+ * How the last reconnect ended (07 §4.4, 01 §10.9), for the connection panel
+ * and the reconnect banner: the session was resumed (missed patches replayed,
+ * unacknowledged commands retransmitted with their `seq`) or the document was
+ * re-synchronized from a snapshot (unacknowledged commands reported as not
+ * applied, never retransmitted).
+ */
+export type ReconnectReport =
+  | {
+      readonly outcome: 'resumed';
+      /** Wall-clock time (ms since the epoch). */
+      readonly at: number;
+      /** Patches the engine replayed (doc revisions missed while away). */
+      readonly replayedPatches: number;
+      /** Unacknowledged commands sent again with the same `seq` (idempotent, 01 §6.1). */
+      readonly retransmitted: number;
+    }
+  | {
+      readonly outcome: 'resynced';
+      readonly at: number;
+      /** `session_expired`: the engine no longer kept the session; `too_late`: the client gave up resuming. */
+      readonly reason: 'session_expired' | 'too_late';
+      /** Unacknowledged commands reported as not applied. */
+      readonly rejected: number;
+    };
 
 export interface SnapshotEvent {
   readonly rev: DocRev;
@@ -133,6 +161,8 @@ export class EngineClient {
   private readonly frameEvents = new Emitter<[StreamFrameMsg]>();
   private readonly errorEvents = new Emitter<[string]>();
   private readonly streamIdEvents = new Emitter<['opened' | 'closed', StreamSpec, number]>();
+  private readonly reconnectEvents = new Emitter<[ReconnectReport]>();
+  private lastReconnectValue: ReconnectReport | null = null;
 
   private readonly opts: EngineClientOptions;
   private readonly timers: Timers;
@@ -237,6 +267,15 @@ export class EngineClient {
   }
 
   /** Non-fatal problems (protocol violations, failed subscriptions) for logs and diagnostics. */
+  /** The outcome of each reconnect after a session existed (not the first connect). */
+  onReconnect(listener: (r: ReconnectReport) => void): () => void {
+    return this.reconnectEvents.on(listener);
+  }
+
+  get lastReconnect(): ReconnectReport | null {
+    return this.lastReconnectValue;
+  }
+
   onError(listener: (message: string) => void): () => void {
     return this.errorEvents.on(listener);
   }
@@ -499,19 +538,29 @@ export class EngineClient {
     this.lastSessionAliveAt = this.timers.now();
     this.startPing(gen);
 
+    const wall = this.opts.wallClock ?? Date.now;
     if (resumed) {
       // The engine replays missed patches and re-establishes subscriptions and streams (01 §10.9).
       this.subscriptions.resumed();
       this.streams.resumed();
       this.goLive();
+      const pending = [...this.unacked.values()].filter((u) => !u.sent);
       for (const u of this.unacked.values()) this.sendUnacked(u);
+      this.report({
+        outcome: 'resumed',
+        at: wall(),
+        replayedPatches: Math.max(0, result.doc_rev - (rev ?? result.doc_rev)),
+        retransmitted: pending.length,
+      });
       return;
     }
 
     // New server session: everything client-side that referenced the old one is void.
     this.subscriptions.sessionLost();
     this.streams.sessionLost();
+    const rejected = this.unacked.size;
     this.rejectUnacked('the session could not be resumed; the document was re-synchronized');
+    const lostSession = prev !== null;
     const reason: 'initial' | ResyncReason = resumable ? 'resume_failed' : 'initial';
     this.bufferedPatches = [];
     if (reason === 'initial') this.setState({ kind: 'syncing', phase: 'subscriptions' });
@@ -524,6 +573,13 @@ export class EngineClient {
     await this.streams.establishAll();
     if (gen !== this.connGen) return;
     this.goLive();
+    if (lostSession)
+      this.report({ outcome: 'resynced', at: wall(), reason: resumable ? 'session_expired' : 'too_late', rejected });
+  }
+
+  private report(r: ReconnectReport): void {
+    this.lastReconnectValue = r;
+    this.reconnectEvents.emit(r);
   }
 
   private onHelloError(err: unknown): void {

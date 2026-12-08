@@ -33,6 +33,7 @@ import {
   type ClientErrorMsg,
   LuxRpcError,
   type DocPatch,
+  type SessionSetParams,
   type StreamFrameMsg,
   type StreamLease,
   type SubSpec,
@@ -80,9 +81,20 @@ export interface EngineSync {
    * `doc.errors` for the inline error / toast).
    */
   readonly submit: (edit: EditRequest) => Promise<ApplyResult>;
-  /** Session mode for gestures (07 §4.7); mirrors `session.set {mode}`. */
+  /**
+   * Session mode for gestures (07 §4.7); mirrors `session.set {mode}`. Applies
+   * locally at once (show mode never opens a gesture) and is re-asserted on the
+   * engine on every entry into `live` (a resynced session is a new session).
+   */
   readonly setMode: (mode: SessionMode) => Promise<void>;
   readonly mode: () => SessionMode;
+  /** Display name (`session.set {name}`, 01 §14.2): presence, show lock, preemption notices. */
+  readonly setName: (name: string | null) => Promise<void>;
+  /**
+   * Names other clients for notices that carry only a client id (an older
+   * engine's `gesture.preempted` without `by_name`): the presence feed.
+   */
+  readonly setClientNames: (resolve: (client: number) => string | null) => void;
   readonly dispose: () => void;
 }
 
@@ -113,6 +125,8 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
   const now = opts.now ?? (() => performance.now());
   const bus = new LiveBus(scheduler, now);
   let mode: SessionMode = 'edit';
+  let name: string | null = null;
+  let clientName: (client: number) => string | null = () => null;
   const gestures = new GestureController({
     transport: {
       request: (m, p) => client.request(m, p),
@@ -132,15 +146,30 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
     store.getState().setConnState(client.state, client.session);
   };
   publishConn();
+  // `session.set {mode, name}` on every entry into live: after a resync the engine holds a new
+  // session with default settings, and a resumed one is re-asserted for good measure.
+  const assertSession = (): void => {
+    const params: SessionSetParams = name === null ? { mode } : { mode, name };
+    client.request('session.set', params).catch((err: unknown) => {
+      store.getState().setConnError(`session.set failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  };
+  let wasLive = client.state.kind === 'live';
   disposers.push(
     client.onState((s) => {
       publishConn();
       if (s.kind === 'reconnecting' || s.kind === 'idle' || s.kind === 'auth_required' || s.kind === 'incompatible') {
         gestures.onDisconnected();
       }
+      const isLive = s.kind === 'live';
+      if (isLive && !wasLive) assertSession();
+      wasLive = isLive;
     }),
     client.onError((m) => {
       store.getState().setConnError(m);
+    }),
+    client.onReconnect((r) => {
+      store.getState().setLastReconnect(r);
     }),
   );
 
@@ -198,10 +227,15 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
           if (isLiveStateMsg(params)) {
             bus.transport.onSnapshot(params.transport, client.clock, now());
             bus.setLiveSlots(params.epoch, params.live_slots);
+            bus.setSession(params.session ?? []);
           }
           return;
         case 'gesture.preempted':
-          if (isGesturePreemptedMsg(params)) gestures.onPreempted(params.gesture, params.path, params.by);
+          if (isGesturePreemptedMsg(params)) {
+            const named = params.by_name ?? '';
+            const byName = named !== '' ? named : (clientName(params.by) ?? `client ${String(params.by)}`);
+            gestures.onPreempted(params.gesture, params.path, params.by, byName);
+          }
           return;
         case 'client.error':
           // Failures of notification-style requests (`live.set` on an unknown path, …).
@@ -301,8 +335,15 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
   };
 
   const setMode = async (m: SessionMode): Promise<void> => {
-    await client.request('session.set', { mode: m });
+    if (m === mode) return;
     mode = m;
+    if (client.state.kind === 'live') await client.request('session.set', { mode: m } satisfies SessionSetParams);
+  };
+  const setName = async (n: string | null): Promise<void> => {
+    if (n === name) return;
+    name = n;
+    if (n !== null && client.state.kind === 'live')
+      await client.request('session.set', { name: n } satisfies SessionSetParams);
   };
 
   return {
@@ -311,6 +352,10 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
     submit,
     setMode,
     mode: () => mode,
+    setName,
+    setClientNames(resolve) {
+      clientName = resolve;
+    },
     dispose() {
       for (const d of disposers.splice(0)) d();
       valuesLease?.release();

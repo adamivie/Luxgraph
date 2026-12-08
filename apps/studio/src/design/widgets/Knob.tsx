@@ -1,4 +1,4 @@
-import { useId, useMemo } from 'react';
+import { type ReactNode, useId, useMemo } from 'react';
 
 import { glowFromCss } from '../glow/glow';
 import { glowInlineStyle } from '../glow/useGlow';
@@ -41,6 +41,11 @@ export interface KnobProps {
   readonly automated?: boolean;
   /** Hide the label/value text (dense layouts that label elsewhere). */
   readonly hideText?: boolean;
+  /**
+   * Interactive badges (the live override `LiveBadge`, a preemption
+   * `HolderChip`); when given they replace the static `L` badge.
+   */
+  readonly badge?: ReactNode;
   readonly demoState?: DemoState;
   readonly className?: string;
 }
@@ -76,6 +81,7 @@ export function Knob({
   mapped = false,
   automated = false,
   hideText = false,
+  badge,
   demoState,
   className,
 }: KnobProps) {
@@ -172,9 +178,10 @@ export function Knob({
           </span>
         </>
       )}
-      {(liveOverride || mapped || automated) && (
+      {badge !== undefined && badge !== null && badge !== false && <span className={css.badges}>{badge}</span>}
+      {((liveOverride && badge === undefined) || mapped || automated) && (
         <span className={css.badges} aria-hidden="true">
-          {liveOverride && (
+          {liveOverride && badge === undefined && (
             <span className={css.badge} data-badge="live">
               L
             </span>

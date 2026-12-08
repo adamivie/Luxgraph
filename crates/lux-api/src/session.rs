@@ -32,7 +32,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::auth::{Role, RoleGrant, authorize_commands};
-use crate::control::{ControlResponse, ProjectRequest, RequestBody, StreamFrame, StreamSpec};
+use crate::control::{
+    ClipRequest, ControlResponse, ProjectRequest, RequestBody, StreamFrame, StreamSpec,
+};
 use crate::dispatch::{
     self, Bucket, Caller, live_item, live_items, method_permission, output_op, parse,
     parse_or_default, response_json, to_json, transport_op, via_json,
@@ -230,7 +232,7 @@ fn authenticate(
         Some(HelloAuth::Pairing { pairing_code }) => {
             ctx.pairing.redeem(pairing_code, now).ok().and_then(|r| {
                 let perms = Role::from_name(&r.role)?.default_permissions();
-                Some(RoleGrant::new(r.role, kind, perms))
+                Some(RoleGrant::new(r.role, kind, perms).with_label(&r.name))
             })
         }
     };
@@ -384,6 +386,7 @@ impl Conn {
             origin,
             grant: client.grant.clone(),
         };
+        client.set_user(Some(info.name.clone()));
         let (stream_tx, mut stream_rx) = mpsc::channel::<StreamFrame>(64);
         let outbox = client.outbox.clone();
         let forwarder = tokio::spawn(async move {
@@ -714,6 +717,9 @@ impl Conn {
             }
             "session.set" => {
                 let p: SessionSetParams = parse(params)?;
+                if let Some(name) = &p.name {
+                    self.ctx.hub.set_name(&self.client, name)?;
+                }
                 if let Some(s) = p.strict {
                     self.strict = s;
                 }
@@ -934,6 +940,24 @@ impl Conn {
                     self.client
                         .grant
                         .require(crate::auth::Permission::DOC_EDIT)?;
+                    if let Err(locked) = self.ctx.hub.check_show_lock(&self.client.grant) {
+                        // 01 §14.4: no document change under the show lock. The gesture ends
+                        // and its live values stay (show semantics), then the commit is
+                        // refused.
+                        let reply = self.control(
+                            RequestBody::GestureAbandon { gesture: g.gesture },
+                            true,
+                            |r| Ok(response_json(r)),
+                        );
+                        return Ok(match reply {
+                            Reply::Later(f) => Reply::Later(Box::pin(async move {
+                                f.await?;
+                                Err(locked)
+                            })),
+                            Reply::Now(r) => Reply::Now(r.and(Err(locked))),
+                            Reply::Nothing => Reply::Now(Err(locked)),
+                        });
+                    }
                 }
                 self.control(RequestBody::GestureEnd(g), true, |r| match r {
                     ControlResponse::Applied(a) => Ok(to_json(&GestureEndResult {
@@ -986,6 +1010,22 @@ impl Conn {
                 self.control_default(RequestBody::Live(op), want)
             }
             "panic" => self.control_default(RequestBody::Live(LiveOp::Panic), want),
+            "clip.launch" => {
+                let p: crate::proto::ClipLaunchParams = parse(params)?;
+                let track = parse_track(&p.track)?;
+                self.control_default(
+                    RequestBody::Clip(ClipRequest::Launch {
+                        track,
+                        slot: p.slot,
+                    }),
+                    want,
+                )
+            }
+            "clip.stop" => {
+                let p: crate::proto::ClipStopParams = parse_or_default(params)?;
+                let track = p.track.as_deref().map(parse_track).transpose()?;
+                self.control_default(RequestBody::Clip(ClipRequest::Stop { track }), want)
+            }
             m if m.starts_with("transport.") => {
                 let op = transport_op(&m["transport.".len()..], params)?;
                 self.control_default(RequestBody::Live(LiveOp::Transport(op)), want)
@@ -1037,12 +1077,7 @@ impl Conn {
             "sys.config.set" => {
                 let p: crate::proto::SysConfigSetParams = parse(params)?;
                 if let Some(on) = p.show_lock {
-                    let name = self
-                        .caller
-                        .origin
-                        .user
-                        .as_deref()
-                        .map_or_else(|| format!("client {}", self.client.id.0), str::to_owned);
+                    let name = self.client.display_name();
                     self.ctx
                         .hub
                         .set_show_lock(on.then(|| crate::proto::ShowLockInfo {
@@ -1055,12 +1090,7 @@ impl Conn {
             }
             "presence.set" => {
                 let p: crate::proto::PresenceSetParams = parse(params)?;
-                let name = self
-                    .caller
-                    .origin
-                    .user
-                    .as_deref()
-                    .map_or_else(|| format!("client {}", self.client.id.0), str::to_owned);
+                let name = self.client.display_name();
                 self.ctx.hub.set_presence(crate::proto::PresenceEntry {
                     client: self.client.id.0,
                     name,
@@ -1612,6 +1642,14 @@ impl Conn {
             result
         }))
     }
+}
+
+/// A track id parameter (`InvalidParams` with `path: "track"` if malformed).
+fn parse_track(s: &str) -> Result<lux_core::id::TrackId, LuxError> {
+    s.parse().map_err(|e| LuxError::InvalidParams {
+        message: format!("{s:?} is not a track id: {e}"),
+        path: Some("track".to_owned()),
+    })
 }
 
 /// Lower-case hex.

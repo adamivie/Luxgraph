@@ -139,7 +139,7 @@ export function metersOf(doc: Readonly<Record<string, unknown>>, epoch: number):
       if (coll === 'tracks') sum = Math.max(sum, mean);
       const c = list(raw['color']).map(Number);
       strips.push({
-        path: `mixer.${coll}.${id}`,
+        path: `/${coll}/${id}`,
         levels: levels(mean, [(c[0] ?? 0) / 255, (c[1] ?? 0) / 255, (c[2] ?? 0) / 255]),
       });
     }

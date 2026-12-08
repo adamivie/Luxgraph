@@ -53,7 +53,9 @@ pub use envelope::{
     AnyId, ApplyResult, ClientId, CommandEnvelope, GestureId, GroupRef, Origin, TxnId, UndoEntryId,
     UndoPolicy,
 };
-pub use gesture::{GestureBegin, GestureBeginResult, GestureEnd, GestureFinish, GestureTable};
+pub use gesture::{
+    GestureBegin, GestureBeginResult, GestureEnd, GestureFinish, GestureTable, Preempted,
+};
 pub use handler::{
     Applied, ApplyCx, Change, CmdError, CommandHandler, DocLimits, NodeCatalog, ParamCheck,
     ParamCheckError, ValidationReason,

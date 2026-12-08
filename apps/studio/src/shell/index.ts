@@ -37,6 +37,8 @@ export { Dialog, type DialogProps } from './dialogs/Dialog';
 export { EmptyState } from './modes/EmptyState';
 // Additive for the M1c Perform/Show views (design agent).
 export { hasPermission } from './commands/registry';
-export { type LiveParamBinding, useLiveParam } from './engine/useLiveParam';
+export { type GestureHolder, type LiveParamBinding, useLiveParam } from './engine/useLiveParam';
+export { LiveControlBadges, type LiveControlBadgesProps } from './engine/LiveControlBadges';
+export { showLockOf, type ShowLockState, useShowLockState } from './engine/useShowLockState';
 export { useHasDocument } from './engine/useDoc';
 export { getActionCtx, runAction, useActionCtx } from './commands/useActions';
