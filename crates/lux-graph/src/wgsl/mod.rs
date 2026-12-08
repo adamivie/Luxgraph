@@ -22,6 +22,7 @@
 pub mod abi;
 pub mod canvas;
 pub mod prelude;
+pub mod user;
 
 use std::fmt::Write as _;
 
@@ -45,6 +46,10 @@ pub struct WgslKernel {
     pub workgroup: [u32; 3],
     /// Line ranges of the source mapped to the node they were lowered from (for `E0701`).
     pub source_map: Box<[(std::ops::Range<u32>, NodeId)]>,
+    /// Kernel input port of each `io` entry (`FrameIn` / `TextureIn`; `u16::MAX` for entries
+    /// without a port: masks, state, outputs). Same length as `io`. User shader textures and
+    /// opaque shader frames are extra entries whose port may repeat a port already bound.
+    pub io_ports: Box<[u16]>,
 }
 
 impl WgslKernel {
@@ -105,6 +110,37 @@ pub trait CanvasEmitter: Send + Sync {
     fn params_bytes(&self) -> Vec<u8>;
 }
 
+/// How a texel kernel writes its texture (M1c-B1 §4.1). Both targets run the same compute
+/// body over 16×16 workgroups; only the store differs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TexelTarget {
+    /// `rgba16float` write-only storage texture (`textureStore`, [`abi::IoBinding::TextureOut`]).
+    Storage,
+    /// Adapters without `rgba16float` storage textures: packed f16 texels into a storage
+    /// buffer ([`abi::IoBinding::TexelBuf`], `pack2x16float`), copied into level 0 by the
+    /// executor. Deviation from the design's fragment-pass fallback (M1c-B1 §4.1): the same
+    /// compute kernel and pipeline cache serve both targets, and the f32 → f16 conversion is
+    /// the one WGSL storage stores use, so both targets have identical bounds.
+    Attachment,
+}
+
+/// The domain a kernel is emitted for.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EmitDomain {
+    /// One invocation per stage pixel, writing a frame.
+    #[default]
+    Pixels,
+    /// One invocation per texel of a `w × h` texture.
+    Texels {
+        /// Width.
+        w: u32,
+        /// Height.
+        h: u32,
+        /// Output kind.
+        target: TexelTarget,
+    },
+}
+
 /// Inputs of one emission.
 #[derive(Clone, Copy)]
 pub struct EmitCx<'a> {
@@ -112,6 +148,8 @@ pub struct EmitCx<'a> {
     pub caps: &'a GpuCaps,
     /// Canvas hook (absent before M1e).
     pub canvas: Option<&'a dyn CanvasEmitter>,
+    /// Domain (pixels or texels).
+    pub domain: EmitDomain,
 }
 
 impl std::fmt::Debug for EmitCx<'_> {
@@ -119,6 +157,7 @@ impl std::fmt::Debug for EmitCx<'_> {
         f.debug_struct("EmitCx")
             .field("caps", self.caps)
             .field("canvas", &self.canvas.is_some())
+            .field("domain", &self.domain)
             .finish()
     }
 }
@@ -304,9 +343,10 @@ fn insn_expr(insn: &Insn, state_elems: u8) -> Result<Option<String>, CodegenErro
         Op::Mask => format!("mask{imm}[i]"),
         Op::StLoad => format!("state[i * {state_elems}u + {imm}u]"),
         Op::StStore => return Ok(None),
+        // Manual bilinear / trilinear sampling (`lux_render::texture`, M1c-B1 §4.3); the
+        // section walk shares one sample between the channels of the same UV and level.
         Op::SampleTex => format!(
-            "textureSampleLevel(tex{}, tex{}_s, vec2<f32>({a}, {b}), {c}).{}",
-            imm >> 8,
+            "lx_tex_sample_level(tex{}, vec2<f32>({a}, {b}), {c}).{}",
             imm >> 8,
             ch(imm & 0xff)
         ),
@@ -344,6 +384,8 @@ fn insn_expr(insn: &Insn, state_elems: u8) -> Result<Option<String>, CodegenErro
         Op::Smoothstep => format!("lx_smoothstep({a}, {b}, {c})"),
         Op::Noise3 => format!("lx_noise3({a}, {b}, {c})"),
         Op::Hsv2Rgb => format!("lx_hsv2rgb({a}, {b}, {c}, {imm}u)"),
+        // User shader calls are emitted by the section walk (`user::emit_insn`).
+        Op::CallArg | Op::ShaderCall | Op::ShaderOut => return Ok(None),
     }))
 }
 
@@ -361,14 +403,32 @@ pub fn emit_program(
 ) -> Result<WgslKernel, CodegenError> {
     let frames = frame_ports(prog);
     let textures = texture_ports(prog);
+    let texels = match cx.domain {
+        EmitDomain::Pixels => None,
+        EmitDomain::Texels { w, h, target } => {
+            // A Texels-domain program is a pure field (02 §7.1, E0204/E0202 at compile).
+            if !frames.is_empty() || !prog.masks.is_empty() || prog.state_elems > 0 {
+                return Err(CodegenError::UnsupportedOp(
+                    "frame inputs, masks or state in a Texels-domain kernel",
+                ));
+            }
+            Some((w, h, target))
+        }
+    };
     let mut io: Vec<abi::IoBinding> = Vec::new();
     io.extend(frames.iter().map(|_| abi::IoBinding::FrameIn));
     io.extend(textures.iter().map(|_| abi::IoBinding::TextureIn));
+    let user_io = user::bindings(&prog.shader_calls);
+    io.extend(user_io.iter().map(|u| u.binding));
     io.extend(prog.masks.iter().map(|_| abi::IoBinding::Mask));
     if prog.state_elems > 0 {
         io.push(abi::IoBinding::State);
     }
-    io.push(abi::IoBinding::FrameOut);
+    io.push(match texels {
+        None => abi::IoBinding::FrameOut,
+        Some((_, _, TexelTarget::Storage)) => abi::IoBinding::TextureOut,
+        Some((_, _, TexelTarget::Attachment)) => abi::IoBinding::TexelBuf,
+    });
     let pixels = pixel_buffers(prog);
     // Group 0 (params, domain_idx, derived, ctl) + the StageGpu buffers read (group 1; the
     // header is a uniform) + group 2.
@@ -422,6 +482,9 @@ pub fn emit_program(
         );
         b += 2;
     }
+    // User shader modules (02 §10): their texture / frame globals take the next bindings.
+    user::module_items(&prog.shader_calls, g2, b, &mut w)?;
+    b += user_io.iter().map(|u| u.binding.bindings()).sum::<u32>();
     for k in 0..prog.masks.len() {
         let _ = writeln!(
             w,
@@ -436,32 +499,118 @@ pub fn emit_program(
         );
         b += 1;
     }
-    let _ = writeln!(
-        w,
-        "@group({g2}) @binding({b}) var<storage, read_write> out_rgbw: array<vec2<u32>>;\n\
-         @group({g2}) @binding({}) var<storage, read_write> out_a: array<f32>;",
-        b + 1
-    );
-    let wg = abi::WORKGROUP_PIXELS.min(cx.caps.max_workgroup_size_x.max(1));
+    let _ = match texels {
+        None => writeln!(
+            w,
+            "@group({g2}) @binding({b}) var<storage, read_write> out_rgbw: array<vec2<u32>>;\n\
+             @group({g2}) @binding({}) var<storage, read_write> out_a: array<f32>;",
+            b + 1
+        ),
+        Some((_, _, TexelTarget::Storage)) => writeln!(
+            w,
+            "@group({g2}) @binding({b}) var out_tex: texture_storage_2d<rgba16float, write>;"
+        ),
+        Some((_, _, TexelTarget::Attachment)) => writeln!(
+            w,
+            "@group({g2}) @binding({b}) var<storage, read_write> out_texels: array<vec2<u32>>;"
+        ),
+    };
     let body_start = w.lines().count() as u32;
-    let _ = writeln!(
-        w,
-        "@compute @workgroup_size({wg})\nfn {}(@builtin(global_invocation_id) gid: vec3<u32>) {{",
-        abi::ENTRY_POINT
-    );
-    w.push_str("    let i = gid.x;\n    if (i >= frame_u.n) { return; }\n");
+    let workgroup = match texels {
+        None => {
+            let wg = abi::WORKGROUP_PIXELS.min(cx.caps.max_workgroup_size_x.max(1));
+            let _ = writeln!(
+                w,
+                "@compute @workgroup_size({wg})\n\
+                 fn {}(@builtin(global_invocation_id) gid: vec3<u32>) {{",
+                abi::ENTRY_POINT
+            );
+            w.push_str("    let i = gid.x;\n    if (i >= frame_u.n) { return; }\n");
+            [wg, 1, 1]
+        }
+        Some((tw, th, _)) => {
+            // One invocation per texel; `i` indexes the texel table row-major. `frame_u` is
+            // shadowed so `n` (pixel count, user shader calls) is the texel count.
+            let wg = abi::WORKGROUP_TEXELS;
+            let n = u64::from(tw) * u64::from(th);
+            let n = u32::try_from(n).map_err(|_| CodegenError::UnsupportedOp("texture size"))?;
+            let _ = writeln!(
+                w,
+                "@compute @workgroup_size({wg}, {wg})\n\
+                 fn {}(@builtin(global_invocation_id) gid: vec3<u32>) {{\n    \
+                 if (gid.x >= {tw}u || gid.y >= {th}u) {{ return; }}\n    \
+                 let i = gid.y * {tw}u + gid.x;\n    \
+                 let frame_u = FrameU(frame_u.t, frame_u.dt, frame_u.beat, frame_u.frame_idx, \
+                 {n}u, vec3<u32>(0u));",
+                abi::ENTRY_POINT
+            );
+            [wg, wg, 1]
+        }
+    };
     for r in 0..prog.n_uregs {
         let _ = writeln!(w, "    var ur{r}: f32 = 0.0;");
     }
     for r in 0..prog.n_vregs {
         let _ = writeln!(w, "    var vr{r}: f32 = 0.0;");
     }
-    for insn in &prog.uniform {
+    for (pos, insn) in prog.uniform.iter().enumerate() {
+        if insn.op.is_shader() {
+            user::emit_insn(prog, false, pos, &mut w)?;
+            continue;
+        }
         if let Some(e) = insn_expr(insn, prog.state_elems)? {
             let _ = writeln!(w, "    ur{} = {e};", insn.dst);
         }
     }
-    for insn in &prog.varying {
+    // The last texture sample (port, u, v, lod → local): the channels of one sample read
+    // it instead of sampling again while its operand registers are unchanged.
+    let mut sample: Option<(u32, Src, Src, Src, usize)> = None;
+    let mut samples = 0usize;
+    for (pos, insn) in prog.varying.iter().enumerate() {
+        if insn.op.is_shader() {
+            user::emit_insn(prog, true, pos, &mut w)?;
+            if let Some((_, a, b, c, _)) = sample
+                && [a, b, c].contains(&Src::V(insn.dst))
+            {
+                sample = None;
+            }
+            continue;
+        }
+        if insn.op == Op::SampleTex {
+            let key = (insn.imm >> 8, insn.a, insn.b, insn.c);
+            let id = match sample {
+                Some((p, a, b, c, id)) if (p, a, b, c) == key => id,
+                _ => {
+                    let id = samples;
+                    samples += 1;
+                    let _ = writeln!(
+                        w,
+                        "    let ts{id} = lx_tex_sample_level(tex{}, vec2<f32>({}, {}), {});",
+                        key.0,
+                        src(key.1),
+                        src(key.2),
+                        src(key.3)
+                    );
+                    sample = Some((key.0, key.1, key.2, key.3, id));
+                    id
+                }
+            };
+            let ch = ["x", "y", "z", "w"]
+                .get((insn.imm & 0xff) as usize)
+                .copied()
+                .unwrap_or("x");
+            let _ = writeln!(w, "    vr{} = ts{id}.{ch};", insn.dst);
+            if [key.1, key.2, key.3].contains(&Src::V(insn.dst)) {
+                sample = None;
+            }
+            continue;
+        }
+        if let Some((_, a, b, c, _)) = sample
+            && [a, b, c].contains(&Src::V(insn.dst))
+            && insn.op != Op::StStore
+        {
+            sample = None;
+        }
         match insn_expr(insn, prog.state_elems)? {
             Some(e) => {
                 let _ = writeln!(w, "    vr{} = {e};", insn.dst);
@@ -478,17 +627,41 @@ pub fn emit_program(
         }
     }
     let o = prog.outputs.map(src);
-    let _ = writeln!(
-        w,
-        "    out_rgbw[i] = lx_pack(vec4<f32>({}, {}, {}, {}));\n    out_a[i] = {};\n}}",
-        o[0], o[1], o[2], o[3], o[4]
-    );
+    // Textures keep premultiplied RGBA (no W plane, `CpuImage`).
+    let _ = match texels {
+        None => writeln!(
+            w,
+            "    out_rgbw[i] = lx_pack(vec4<f32>({}, {}, {}, {}));\n    out_a[i] = {};\n}}",
+            o[0], o[1], o[2], o[3], o[4]
+        ),
+        Some((_, _, TexelTarget::Storage)) => writeln!(
+            w,
+            "    textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>({}, {}, {}, {}));\n}}",
+            o[0], o[1], o[2], o[4]
+        ),
+        Some((tw, _, TexelTarget::Attachment)) => writeln!(
+            w,
+            "    out_texels[gid.y * {}u + gid.x] = vec2<u32>(pack2x16float(vec2<f32>({}, {})), \
+             pack2x16float(vec2<f32>({}, {})));\n}}",
+            abi::texel_row_texels(tw),
+            o[0],
+            o[1],
+            o[2],
+            o[4]
+        ),
+    };
     let body_end = w.lines().count() as u32;
+    let mut io_ports: Vec<u16> = Vec::with_capacity(io.len());
+    io_ports.extend(frames.iter().map(|p| u16::try_from(*p).unwrap_or(u16::MAX)));
+    io_ports.extend(textures.iter().map(|p| u16::try_from(*p).unwrap_or(u16::MAX)));
+    io_ports.extend(user_io.iter().map(|u| u.port));
+    io_ports.resize(io.len(), u16::MAX);
     Ok(WgslKernel {
         source: w,
         entry: abi::ENTRY_POINT,
+        io_ports: io_ports.into_boxed_slice(),
         io: io.into_boxed_slice(),
-        workgroup: [wg, 1, 1],
+        workgroup,
         source_map: nodes
             .last()
             .map(|n| vec![(body_start..body_end, *n)])

@@ -35,6 +35,20 @@ impl fmt::Display for Severity {
     }
 }
 
+/// A location inside a text source attached to a node (02 §10.3 `DiagLocation::ShaderSpan`):
+/// the diagnostic's `target` is still the node, the span refines it to the user's shader
+/// text. Lines are 1-based; `col` is the 1-based UTF-16 column (the editor's unit) and `len`
+/// the length in UTF-16 code units (0 when unknown).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SourceSpan {
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based UTF-16 column.
+    pub col: u32,
+    /// Length in UTF-16 code units (0 = unknown / point).
+    pub len: u32,
+}
+
 /// One compile/load/runtime diagnostic.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Diagnostic {
@@ -55,6 +69,9 @@ pub struct Diagnostic {
     /// Epoch of the compile that produced it (`Epoch::BOOT` for load-time diagnostics).
     #[serde(default)]
     pub epoch: Epoch,
+    /// Source span inside the target's text (shader nodes, 02 §10.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SourceSpan>,
 }
 
 impl Diagnostic {
@@ -71,6 +88,7 @@ impl Diagnostic {
             target: None,
             related: Vec::new(),
             epoch: Epoch::BOOT,
+            span: None,
         }
     }
 
@@ -110,6 +128,13 @@ impl Diagnostic {
         self
     }
 
+    /// Sets the source span (see [`SourceSpan`]).
+    #[must_use]
+    pub fn with_span(mut self, span: SourceSpan) -> Self {
+        self.span = Some(span);
+        self
+    }
+
     /// True for [`Severity::Error`].
     #[must_use]
     pub fn is_error(&self) -> bool {
@@ -122,6 +147,9 @@ impl fmt::Display for Diagnostic {
         write!(f, "{}[{}]: {}", self.severity, self.code, self.message)?;
         if let Some(t) = &self.target {
             write!(f, " (at {t})")?;
+        }
+        if let Some(s) = &self.span {
+            write!(f, " [{}:{}]", s.line, s.col)?;
         }
         Ok(())
     }

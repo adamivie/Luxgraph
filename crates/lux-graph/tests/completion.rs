@@ -28,6 +28,7 @@ fn stage() -> (Stage, Arc<CompiledStage>) {
 fn compile(g: &Graph, reg: &NodeRegistry) -> CompiledInstance {
     let (doc, st) = stage();
     let cx = CompileCx {
+        backend: lux_graph::BackendKind::Cpu,
         registry: reg,
         stage: &st,
         doc_stage: &doc,

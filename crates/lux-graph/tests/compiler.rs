@@ -28,6 +28,7 @@ fn stage() -> (Stage, Arc<CompiledStage>) {
 
 fn compile(g: &Graph, reg: &NodeRegistry, doc: &Stage, st: &CompiledStage) -> CompiledInstance {
     let cx = CompileCx {
+        backend: lux_graph::BackendKind::Cpu,
         registry: reg,
         stage: st,
         doc_stage: doc,
@@ -528,6 +529,7 @@ proptest! {
         let ci = compile(&g, &reg, &doc, &st);
         check_program(&ci);
         let _ = GraphCompiler.validate(&g, &CompileCx {
+            backend: lux_graph::BackendKind::Cpu,
             registry: &reg,
             stage: &st,
             doc_stage: &doc,

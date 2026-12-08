@@ -378,6 +378,7 @@ const SWITCH_IN: &[PortDescriptor] = &[
 
 const SWITCH_PARAMS: &[ParamDescriptor] = &[
     ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key: "index",
         label: "Index",
         kind: ParamKind::Int {
@@ -954,6 +955,7 @@ const REGION_PARAMS: &[ParamDescriptor] = &[
         "Region shape (structural).",
     ),
     ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key: "center",
         label: "Centre",
         kind: ParamKind::Vec {
@@ -965,6 +967,7 @@ const REGION_PARAMS: &[ParamDescriptor] = &[
         doc: "Centre in normalised stage coordinates (0..1 per axis; structural).",
     },
     ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key: "size",
         label: "Size",
         kind: ParamKind::Vec {

@@ -466,6 +466,9 @@ impl ShowCompiler {
             self.gpu = None;
         }
         let render_hz = sanitize_hz(render_hz, &mut diagnostics);
+        // Programs are compiled for the backend that will run them (02 §6.9): GPU-only node
+        // types (WGSL shaders) are E0501 + black on the CPU.
+        let compile_backend = self.backend();
 
         // Stage (03).
         let stage = self.stage.compile(&doc.stage);
@@ -574,7 +577,7 @@ impl ShowCompiler {
                 instance: owner.instance_id(),
                 structure: GraphCache::structure_hash(&graph, &self.registry),
                 registry: registry_gen,
-                caps: render_hz.to_bits().into(),
+                caps: u64::from(render_hz.to_bits()) | (u64::from(compile_backend as u8) << 32),
                 taps: taps_hash(&taps),
                 topology,
             };
@@ -587,9 +590,11 @@ impl ShowCompiler {
                     let graph = graph.clone();
                     let prefix = prefix.clone();
                     let fusion = self.fusion;
+                    let backend = compile_backend;
                     Work::Miss(self.workers.spawn(move || {
                         catch_unwind(AssertUnwindSafe(|| {
                             let cx = CompileCx {
+                                backend,
                                 registry: &registry,
                                 stage: &stage,
                                 doc_stage: &doc_stage,

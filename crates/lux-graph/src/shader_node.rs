@@ -305,6 +305,7 @@ fn parse_param(args: &str) -> Result<ParamDescriptor, String> {
         _ => return Err(format!("unsupported param type {ty:?}")),
     };
     Ok(ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key,
         label: key,
         kind,
@@ -539,6 +540,7 @@ impl ShaderNodeType {
             ShaderKind::Image | ShaderKind::Compute => Category::Filter,
         };
         let source = ParamDescriptor {
+            ui: crate::registry::ParamUi::DEFAULT,
             key: SHADER_SOURCE_PARAM,
             label: "Source",
             kind: ParamKind::Text { default: "" },
@@ -546,6 +548,7 @@ impl ShaderNodeType {
             doc: "WGSL source of the shader (02 §10).",
         };
         let file = ParamDescriptor {
+            ui: crate::registry::ParamUi::DEFAULT,
             key: SHADER_FILE_PARAM,
             label: "File",
             kind: ParamKind::Text { default: "" },

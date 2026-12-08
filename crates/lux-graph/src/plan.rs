@@ -221,6 +221,20 @@ pub enum PlanStep {
         /// Resource.
         res: ResSlot,
     },
+    /// Regenerate mip levels 1.. of a texture resource from level 0 (2×2 box per level,
+    /// matching `CpuImage::downsample_into`; M1c-B1 §4.2).
+    GenerateMips {
+        /// Texture resource.
+        tex: ResSlot,
+    },
+    /// Start-of-tick copy of last tick's GPU→CPU readback into a CPU frame (one frame of
+    /// latency, `W0502`; M1c-B1 §4.6).
+    ReadbackFrameConsume {
+        /// Ring.
+        ring: ReadbackRingId,
+        /// Destination resource.
+        dst: ResSlot,
+    },
 }
 
 /// One argument of a kernel in resource terms (group-2 binding order = argument order).
@@ -299,6 +313,14 @@ pub struct RenderPlan {
     /// Transient arena requirement: slot count per resource class (02 §6.13
     /// `TransientRequirements`), merged by max over graphs into the show-level arena.
     pub transient: Box<[(ResourceDesc, u32)]>,
+    /// Per program step (index = `GraphProgram::steps` index): `true` when the step's data
+    /// work runs on the CPU in this plan (M1c-B1 §4.6 per-step mixing). The CPU backend marks
+    /// every step; the GPU backend marks CPU-only nodes (`Step::Cpu`), whose outputs are
+    /// uploaded in the same tick (no latency).
+    pub cpu_steps: Box<[bool]>,
+    /// Node slots of CPU steps that read a GPU-produced frame: they see last tick's value
+    /// (one frame of latency through `ReadbackIssue` → `ReadbackFrameConsume`, `W0502`).
+    pub latent: Box<[u32]>,
 }
 
 /// Linear-scan allocation of transient values (02 §6.13). Writes [`PlannedResource::slot`] and
@@ -399,6 +421,15 @@ impl RenderPlan {
         let mut steps: Vec<PlanStep> = Vec::with_capacity(input.steps.len() + 2);
         let mut kernel_io: Vec<(u16, KernelIo)> = Vec::new();
         let mut feedback: Vec<u32> = Vec::new();
+        // Per-step CPU/GPU mixing (M1c-B1 §4.6): which program steps run on the CPU, which
+        // frame registers a CPU step produced this tick, registers that must not alias
+        // (uploads land before the tick's commands; readback sources are read after them),
+        // and the GPU → CPU edges (ring, register) read back with one frame of latency.
+        let mut cpu_steps: Vec<bool> = vec![!gpu; input.steps.len()];
+        let mut cpu_written = vec![false; nf];
+        let mut pin_extra: Vec<u16> = Vec::new();
+        let mut readbacks: Vec<(ReadbackRingId, u16)> = Vec::new();
+        let mut latent: Vec<u32> = Vec::new();
         let fb_id = |state: u32, fb: &mut Vec<u32>| -> FeedbackId {
             let i = fb.iter().position(|&s| s == state).unwrap_or_else(|| {
                 fb.push(state);
@@ -433,7 +464,7 @@ impl RenderPlan {
         };
         // Control steps first (they are already first in program order).
         let mut composed = false;
-        for st in input.steps {
+        for (si, st) in input.steps.iter().enumerate() {
             let is_control = matches!(st, Step::Control { .. });
             if !is_control && !composed {
                 steps.push(PlanStep::ComposeParams);
@@ -524,6 +555,14 @@ impl RenderPlan {
                         },
                     ));
                     steps.push(kernel_step(gpu, *kernel));
+                    // GPU texel kernels regenerate the texture's mip chain on the device (the
+                    // CPU runtime downsamples after its own texel run).
+                    if gpu
+                        && let Some(tex) = tres(*texture)
+                        && td.is_some_and(|t| t.mips)
+                    {
+                        steps.push(PlanStep::GenerateMips { tex });
+                    }
                 }
                 Step::Cpu {
                     node,
@@ -531,16 +570,38 @@ impl RenderPlan {
                     frame_out,
                     ..
                 } => {
+                    if let Some(c) = cpu_steps.get_mut(si) {
+                        *c = true;
+                    }
                     for f in frames_of(inputs) {
                         touch(f, at, &mut first, &mut last);
+                        // A GPU-produced frame read by a CPU node: last tick's GPU value is
+                        // read back (one frame of latency, W0502).
+                        if gpu && !cpu_written.get(usize::from(f)).copied().unwrap_or(true) {
+                            if !readbacks.iter().any(|&(_, r)| r == f) {
+                                let ring =
+                                    ReadbackRingId::try_from(readbacks.len()).unwrap_or(u16::MAX);
+                                readbacks.push((ring, f));
+                                pin_extra.push(f);
+                            }
+                            if !latent.contains(&u32::from(*node)) {
+                                latent.push(u32::from(*node));
+                            }
+                        }
                     }
                     steps.push(PlanStep::Cpu {
                         node: u32::from(*node),
                     });
                     if let Some(o) = frame_out {
                         touch(*o, at, &mut first, &mut last);
+                        if let Some(w) = cpu_written.get_mut(usize::from(*o)) {
+                            *w = true;
+                        }
                         if gpu && let Some(r) = fres(*o) {
+                            // Same-tick upload (no latency): queue writes land before the
+                            // tick's commands, so the destination must not alias.
                             steps.push(PlanStep::Upload { src: r, dst: r });
+                            pin_extra.push(*o);
                         }
                     }
                 }
@@ -626,14 +687,62 @@ impl RenderPlan {
                         });
                     }
                 }
+                // Image-flavour shader (02 §10.1): a node-encoded render pass into the texture,
+                // then its mip chain. The CPU backend runs the node's (black) CPU arm.
+                Step::ShaderImage { node, texture, .. } => {
+                    let node = u32::from(*node);
+                    if gpu {
+                        steps.push(PlanStep::GpuPass { node });
+                        if let Some(tex) = tres(*texture)
+                            && input
+                                .textures
+                                .get(usize::from(*texture))
+                                .is_some_and(|t| t.mips)
+                        {
+                            steps.push(PlanStep::GenerateMips { tex });
+                        }
+                    } else {
+                        steps.push(PlanStep::Cpu { node });
+                    }
+                }
             }
         }
         if !composed {
             steps.push(PlanStep::ComposeParams);
         }
+        // GPU → CPU edges: consume last tick's download at the start of the tick (before the
+        // CPU partition), issue this tick's download after the GPU steps.
+        if !readbacks.is_empty() {
+            let mut consume: Vec<PlanStep> = readbacks
+                .iter()
+                .filter_map(|&(ring, f)| {
+                    fres(f).map(|dst| PlanStep::ReadbackFrameConsume { ring, dst })
+                })
+                .collect();
+            let shift = consume.len();
+            consume.append(&mut steps);
+            steps = consume;
+            // Step indices moved; shift the recorded intervals.
+            let shift = StepIdx::try_from(shift).unwrap_or(StepIdx::MAX);
+            for (a, b) in first.iter_mut().zip(last.iter_mut()) {
+                if *a != StepIdx::MAX {
+                    *a = a.saturating_add(shift);
+                    *b = b.saturating_add(shift);
+                }
+            }
+            for &(ring, f) in &readbacks {
+                if let Some(src) = fres(f) {
+                    steps.push(PlanStep::ReadbackIssue { src, ring });
+                }
+            }
+        }
         // Resources: frame registers, then textures, then feedback buffers.
         for f in 0..nf {
-            let pinned = input.pinned.iter().any(|&p| usize::from(p) == f);
+            let pinned = input
+                .pinned
+                .iter()
+                .chain(pin_extra.iter())
+                .any(|&p| usize::from(p) == f);
             let lifetime = if input.output.is_some_and(|o| usize::from(o) == f) {
                 Lifetime::Exported
             } else if pinned {
@@ -710,6 +819,8 @@ impl RenderPlan {
             steps: steps.into_boxed_slice(),
             resources: resources.into_boxed_slice(),
             transient,
+            cpu_steps: cpu_steps.into_boxed_slice(),
+            latent: latent.into_boxed_slice(),
         }
     }
 }
@@ -754,6 +865,132 @@ mod tests {
         let req = allocate(&mut r);
         assert_eq!(r[1].slot, 1);
         assert_eq!(req[0].1, 1);
+    }
+
+    fn build(steps: &[Step], nf: u16, textures: &[TextureDesc], gpu: bool) -> RenderPlan {
+        RenderPlan::build(
+            &PlanInput {
+                steps,
+                frame_regs: nf,
+                textures,
+                output: Some(nf - 1),
+                pinned: &[],
+                state_keys: &[],
+            },
+            FusionPlan::default(),
+            if gpu {
+                BackendKind::Gpu
+            } else {
+                BackendKind::Cpu
+            },
+        )
+    }
+
+    fn cpu_step(node: u16, input: Option<u16>, out: u16) -> Step {
+        Step::Cpu {
+            node,
+            inputs: input.map(ValueRef::Frame).into_iter().map(Some).collect(),
+            frame_out: Some(out),
+            controls_out: SmallVec::new(),
+        }
+    }
+
+    fn kernel(node: u16, k: u16, input: Option<u16>, out: u16) -> Step {
+        Step::Kernel {
+            node,
+            kernel: k,
+            inputs: input.map(ValueRef::Frame).into_iter().map(Some).collect(),
+            output: out,
+        }
+    }
+
+    /// M1c-B1 §4.6: a CPU node feeding the GPU uploads in the same tick (pinned destination,
+    /// no latency); the CPU backend marks every step as CPU work.
+    #[test]
+    fn cpu_to_gpu_edge_uploads_same_tick() {
+        let steps = [cpu_step(0, None, 0), kernel(1, 0, Some(0), 1)];
+        let p = build(&steps, 2, &[], true);
+        assert_eq!(&*p.cpu_steps, &[true, false]);
+        assert!(p.latent.is_empty());
+        let up = p
+            .steps
+            .iter()
+            .position(|s| matches!(s, PlanStep::Upload { src: 0, dst: 0 }))
+            .expect("upload");
+        let k = p
+            .steps
+            .iter()
+            .position(|s| matches!(s, PlanStep::GpuKernel { kernel: 0 }))
+            .expect("kernel");
+        assert!(up < k, "{:?}", p.steps);
+        assert_eq!(p.resources[0].lifetime, Lifetime::Pinned);
+        assert!(!p.steps.iter().any(|s| matches!(
+            s,
+            PlanStep::ReadbackIssue { .. } | PlanStep::ReadbackFrameConsume { .. }
+        )));
+        let c = build(&steps, 2, &[], false);
+        assert_eq!(&*c.cpu_steps, &[true, true]);
+        assert!(!c.steps.iter().any(|s| matches!(s, PlanStep::Upload { .. })));
+    }
+
+    /// M1c-B1 §4.6: a GPU-produced frame read by a CPU node is read back with one frame of
+    /// latency: consume at the start of the tick, issue at the end, source pinned, node latent.
+    #[test]
+    fn gpu_to_cpu_edge_reads_back_with_latency() {
+        let steps = [kernel(0, 0, None, 0), cpu_step(1, Some(0), 1)];
+        let p = build(&steps, 2, &[], true);
+        assert_eq!(&*p.latent, &[1]);
+        assert!(matches!(
+            p.steps.first(),
+            Some(PlanStep::ReadbackFrameConsume { ring: 0, dst: 0 })
+        ));
+        assert!(matches!(
+            p.steps.last(),
+            Some(PlanStep::ReadbackIssue { src: 0, ring: 0 })
+        ));
+        assert_eq!(p.resources[0].lifetime, Lifetime::Pinned);
+        // CPU-produced inputs need no readback.
+        let steps = [cpu_step(0, None, 0), cpu_step(1, Some(0), 1)];
+        let p = build(&steps, 2, &[], true);
+        assert!(p.latent.is_empty());
+        assert!(!p.steps.iter().any(|s| matches!(s, PlanStep::ReadbackIssue { .. })));
+    }
+
+    /// M1c-B1 §4.2: GPU texel kernels into a mipped texture regenerate the chain; the CPU
+    /// backend (which downsamples inside its texel run) and mip-less textures do not.
+    #[test]
+    fn gpu_texel_kernel_regenerates_mips() {
+        let texel = |texture| Step::TexelKernel {
+            kernel: 0,
+            members: smallvec::smallvec![0],
+            prepare: smallvec::smallvec![0],
+            inputs: SmallVec::new(),
+            texture,
+        };
+        let tex = [
+            TextureDesc {
+                w: 5,
+                h: 3,
+                mips: true,
+            },
+            TextureDesc {
+                w: 4,
+                h: 4,
+                mips: false,
+            },
+        ];
+        let p = build(&[texel(0)], 1, &tex, true);
+        let gm = p
+            .steps
+            .iter()
+            .position(|s| matches!(s, PlanStep::GenerateMips { tex: 1 }))
+            .expect("mips");
+        assert!(matches!(p.steps[gm - 1], PlanStep::GpuKernel { kernel: 0 }));
+        assert_eq!(p.kernel_io[0].domain, Domain::Texels { w: 5, h: 3 });
+        let p = build(&[texel(1)], 1, &tex, true);
+        assert!(!p.steps.iter().any(|s| matches!(s, PlanStep::GenerateMips { .. })));
+        let p = build(&[texel(0)], 1, &tex, false);
+        assert!(!p.steps.iter().any(|s| matches!(s, PlanStep::GenerateMips { .. })));
     }
 
     proptest! {

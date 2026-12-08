@@ -784,6 +784,7 @@ fn instance_kernels(
         lux_graph::caps::BackendKind::Gpu,
     );
     let emit = EmitCx {
+        domain: lux_graph::wgsl::EmitDomain::Pixels,
         caps: gpu_caps,
         canvas,
     };

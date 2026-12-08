@@ -236,5 +236,48 @@ fn lx_sanitize(x: f32, hi: f32) -> f32 {
     if (x != x) { return 0.0; }
     return clamp(x, 0.0, hi);
 }
+// Bilinear sample of mip level `k` (`lux_render::texture::sample_planes`): taps by
+// `textureLoad` (no hardware filtering, whose precision WGSL leaves implementation-defined),
+// clamp-to-edge, the CPU's association order. A non-finite UV component reads as 0.
+fn lx_tex_level(t: texture_2d<f32>, uv: vec2<f32>, k: i32) -> vec4<f32> {
+    let d = textureDimensions(t, k);
+    let w = f32(d.x);
+    let h = f32(d.y);
+    let u = select(0.0, uv.x, lx_finite(uv.x));
+    let v = select(0.0, uv.y, lx_finite(uv.y));
+    let x = u * w - 0.5;
+    let y = v * h - 0.5;
+    let x0 = floor(x);
+    let y0 = floor(y);
+    let fx = x - x0;
+    let fy = y - y0;
+    let xa = i32(clamp(x0, 0.0, w - 1.0));
+    let xb = i32(clamp(x0 + 1.0, 0.0, w - 1.0));
+    let ya = i32(clamp(y0, 0.0, h - 1.0));
+    let yb = i32(clamp(y0 + 1.0, 0.0, h - 1.0));
+    let t00 = textureLoad(t, vec2<i32>(xa, ya), k);
+    let t10 = textureLoad(t, vec2<i32>(xb, ya), k);
+    let t01 = textureLoad(t, vec2<i32>(xa, yb), k);
+    let t11 = textureLoad(t, vec2<i32>(xb, yb), k);
+    let top = t00 + (t10 - t00) * fx;
+    let bot = t01 + (t11 - t01) * fx;
+    return top + (bot - top) * fy;
+}
+// Bilinear sample of level 0 (`CpuImage::sample`).
+fn lx_tex_sample(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    return lx_tex_level(t, uv, 0);
+}
+// Trilinear sample at mip level `lod` (`CpuImage::sample_level`): `lod` clamped to the
+// texture's levels (non-finite reads as 0), blend of the two nearest levels.
+fn lx_tex_sample_level(t: texture_2d<f32>, uv: vec2<f32>, lod: f32) -> vec4<f32> {
+    let mx = f32(textureNumLevels(t) - 1u);
+    let l = select(0.0, clamp(lod, 0.0, mx), lx_finite(lod));
+    let k0 = floor(l);
+    let f = l - k0;
+    let a = lx_tex_level(t, uv, i32(k0));
+    if (f <= 0.0) { return a; }
+    let b = lx_tex_level(t, uv, i32(k0) + 1);
+    return a + (b - a) * f;
+}
 // ---- end prelude ----
 ";

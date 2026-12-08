@@ -125,7 +125,7 @@ libm = "0.2.16"
 
 # ---- M1d: GPU backend (added by the M1d interfaces pass) ----
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "metal", "dx12"] }
-naga = { version = "31.0.1", features = ["wgsl-in"] }
+naga = { version = "31.0.1", features = ["wgsl-in", "wgsl-out"] }
 pollster = "1.0.3"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 blake3 = "1.8.9"

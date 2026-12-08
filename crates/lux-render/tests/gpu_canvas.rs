@@ -594,6 +594,7 @@ fn check(
 
 fn emit(gpu: &GpuContext, slots: &CanvasSlots, k: u32, dir: ProjectionDir) -> WgslKernel {
     let cx = EmitCx {
+        domain: lux_graph::wgsl::EmitDomain::Pixels,
         caps: &gpu.caps,
         canvas: Some(slots),
     };
@@ -691,6 +692,7 @@ fn canvas_unproject_gpu_matches_cpu_within_precision_contract() {
         if !slots.has_unproject(k32) {
             // No surface inverse: codegen refuses the kernel.
             let cx = EmitCx {
+                domain: lux_graph::wgsl::EmitDomain::Pixels,
                 caps: &gpu.caps,
                 canvas: Some(&slots),
             };

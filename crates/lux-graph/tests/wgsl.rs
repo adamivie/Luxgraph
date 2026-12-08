@@ -82,6 +82,7 @@ fn chain(reg: &NodeRegistry, chain: &[&str]) -> Graph {
 fn compile(g: &Graph, reg: &NodeRegistry, fusion: FusionMode) -> CompiledInstance {
     let (doc, st) = stage();
     let cx = CompileCx {
+        backend: lux_graph::BackendKind::Cpu,
         registry: reg,
         stage: &st,
         doc_stage: &doc,
@@ -116,6 +117,7 @@ fn prelude_validates() {
 fn every_catalogue_kernel_validates() {
     let reg = NodeRegistry::builtin();
     let cx = EmitCx {
+        domain: lux_graph::wgsl::EmitDomain::Pixels,
         caps: &caps(),
         canvas: None,
     };
@@ -177,6 +179,7 @@ fn fused_kernel_snapshot() {
         &ci.program.kernels[0],
         &[NodeId::from_u128(2)],
         &EmitCx {
+            domain: lux_graph::wgsl::EmitDomain::Pixels,
             caps: &caps(),
             canvas: None,
         },
@@ -211,6 +214,7 @@ fn division_perturbation_hook_emits_valid_wgsl() {
             &ci.program.kernels[0],
             &[NodeId::from_u128(1)],
             &EmitCx {
+                domain: lux_graph::wgsl::EmitDomain::Pixels,
                 caps: &caps(),
                 canvas: None,
             },

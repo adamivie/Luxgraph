@@ -187,12 +187,14 @@ struct KernelRun<'r, 'f> {
 
 /// What [`GraphRuntime`] evaluates in one call.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum RunMode {
+enum RunMode<'m> {
     /// Every step, pixels included (CPU backend).
     Full,
-    /// Control nodes, param composition and kernel `prepare` only: the pixel work runs on the
-    /// GPU from the composed block, the derived values and the control registers.
-    ControlOnly,
+    /// GPU backend: control nodes, param composition and kernel `prepare` for every step, and
+    /// the full evaluation of the steps flagged in the mask (index = program step; the CPU
+    /// partition of `RenderPlan::cpu_steps`, M1c-B1 §4.6). Everything else runs on the GPU
+    /// from the composed block, the derived values and the control registers.
+    Gpu(&'m [bool]),
 }
 
 /// Composes and prepares every node of `prepare` (the control part of a kernel). Returns
@@ -542,7 +544,42 @@ impl GraphRuntime {
     ///
     /// [`eval`]: Self::eval
     pub fn eval_controls(&mut self, fx: &FrameCtx<'_>, store: &mut StateStore) {
-        self.run(fx, store, false, RunMode::ControlOnly, &[]);
+        self.run(fx, store, false, RunMode::Gpu(&[]), &[]);
+    }
+
+    /// [`eval_controls`](Self::eval_controls) plus the CPU partition of a program whose other
+    /// pixel work runs on the GPU (M1c-B1 §4.6): every program step `i` with `cpu[i]` set
+    /// (CPU nodes such as `gen.fire`, CPU-closed kernels; `RenderPlan::cpu_steps`) runs in
+    /// full over the CPU frame registers. Their frame inputs produced on the GPU are what the
+    /// last [`frame_mut`](Self::frame_mut) writes left there (the executor's
+    /// `ReadbackFrameConsume`); their outputs are read with [`frame`](Self::frame) and uploaded.
+    /// RT-safe (the parallel setup of [`eval`](Self::eval) applies).
+    pub fn eval_partition(
+        &mut self,
+        fx: &FrameCtx<'_>,
+        store: &mut StateStore,
+        pool: &rayon::ThreadPool,
+        cpu: &[bool],
+    ) {
+        let big = self.pixels >= PAR_MIN && cpu.iter().any(|&c| c);
+        if big && pool.current_thread_index().is_none() {
+            pool.install(|| self.run(fx, store, true, RunMode::Gpu(cpu), &[]));
+        } else {
+            let par = big && pool.current_thread_index().is_some();
+            self.run(fx, store, par, RunMode::Gpu(cpu), &[]);
+        }
+    }
+
+    /// Frame register `reg` (CPU partition outputs, taps). RT-safe.
+    #[must_use]
+    pub fn frame(&self, reg: u16) -> Option<FrameRef<'_>> {
+        self.frames.get(usize::from(reg)).map(Frame::view)
+    }
+
+    /// Mutable frame register `reg` (GPU → CPU readbacks land here before
+    /// [`eval_partition`](Self::eval_partition)). RT-safe.
+    pub fn frame_mut(&mut self, reg: u16) -> Option<FrameMut<'_>> {
+        self.frames.get_mut(usize::from(reg)).map(Frame::view_mut)
     }
 
     /// The composed param block of the last evaluation (index = `ParamLayout` offset).
@@ -637,7 +674,7 @@ impl GraphRuntime {
         fx: &FrameCtx<'_>,
         store: &mut StateStore,
         par: bool,
-        mode: RunMode,
+        mode: RunMode<'_>,
         inputs: &[FrameRef<'_>],
     ) {
         let Self {
@@ -657,16 +694,32 @@ impl GraphRuntime {
             textures,
             texel_frames,
         } = self;
-        let control_only = mode == RunMode::ControlOnly;
         let program: &GraphProgram = program;
         let base = *state_base;
-        for step in &program.steps {
+        for (si, step) in program.steps.iter().enumerate() {
+            // GPU backend: only the CPU partition's steps run in full.
+            let control_only = match mode {
+                RunMode::Full => false,
+                RunMode::Gpu(cpu) => !cpu.get(si).copied().unwrap_or(false),
+            };
             if control_only
                 && !matches!(
                     step,
-                    Step::Control { .. } | Step::Kernel { .. } | Step::FusedKernel { .. }
+                    Step::Control { .. }
+                        | Step::Kernel { .. }
+                        | Step::FusedKernel { .. }
+                        | Step::TexelKernel { .. }
                 )
             {
+                // Node-encoded GPU passes still need their composed params (the executor
+                // stages the whole block).
+                let node = match step {
+                    Step::Builtin { node, .. } | Step::ShaderImage { node, .. } => Some(*node),
+                    _ => None,
+                };
+                if let Some(spec) = node.and_then(|n| program.nodes.get(usize::from(n))) {
+                    compose(program, param_block, controls, fx.slots, spec);
+                }
                 // Pixel work: done by the GPU executor.
                 continue;
             }
@@ -862,8 +915,36 @@ impl GraphRuntime {
                     texture,
                 } => {
                     let t = usize::from(*texture);
-                    let ok = !control_only
-                        && members.iter().all(|m| !faulted[usize::from(*m)])
+                    if control_only {
+                        // The GPU runs the body; its members' control part runs here.
+                        let ok = members.iter().all(|m| !faulted[usize::from(*m)])
+                            && prepare_kernel(
+                                &mut KernelRun {
+                                    program,
+                                    param_block,
+                                    derived,
+                                    uregs,
+                                    frames,
+                                    controls,
+                                    impls,
+                                    faulted,
+                                    fault_pending,
+                                    store,
+                                    base,
+                                    pixels: *pixels,
+                                    domain,
+                                    fx,
+                                    par,
+                                    textures,
+                                },
+                                prepare,
+                            );
+                        if let Some(k) = kernel_ok.get_mut(usize::from(*kernel)) {
+                            *k = ok;
+                        }
+                        continue;
+                    }
+                    let ok = members.iter().all(|m| !faulted[usize::from(*m)])
                         && match (texel_frames.get_mut(t), program.texel_tables.get(t)) {
                             (Some(out), Some(table)) => run_texel(
                                 &mut KernelRun {
@@ -892,9 +973,6 @@ impl GraphRuntime {
                             ),
                             _ => false,
                         };
-                    if control_only {
-                        continue;
-                    }
                     if let Some(img) = textures.get_mut(t) {
                         match texel_frames.get(t) {
                             Some(f) if ok => {
@@ -1113,6 +1191,13 @@ impl GraphRuntime {
                             }
                             None => b[..5 * n].fill(0.0),
                         }
+                    }
+                }
+                // Image-flavour shaders are GPU passes (02 §10.1); the CPU backend never
+                // compiles them (E0501), so a program carrying one renders it transparent.
+                Step::ShaderImage { texture, .. } => {
+                    if !control_only && let Some(img) = textures.get_mut(usize::from(*texture)) {
+                        img.clear();
                     }
                 }
                 _ => {}

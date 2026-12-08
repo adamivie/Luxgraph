@@ -41,6 +41,7 @@ fn kernel(body: &str, io: &[IoBinding], tag: &str) -> WgslKernel {
         source,
         entry: ENTRY_POINT,
         io: io.into(),
+        io_ports: vec![u16::MAX; io.len()].into(),
         workgroup: [WORKGROUP_PIXELS, 1, 1],
         source_map: vec![(0..lines + 1, lux_core::id::NodeId::from_u128(0x5eed))].into(),
     }
@@ -334,6 +335,7 @@ pub fn bind(kernel: Arc<CompiledKernel>, src: &WgslKernel, refs: &[IoRef]) -> Ke
         kernel,
         io: src.io.clone(),
         refs: refs.into(),
+        columns: None,
     }
 }
 
@@ -396,6 +398,7 @@ impl Build<'_> {
                 inputs: &[],
                 buffers: Vec::new(),
                 passes: Vec::new(),
+                pass_builders: Vec::new(),
                 carried: Vec::new(),
                 uniform_floats: 16,
                 control_regs: self.control_regs,

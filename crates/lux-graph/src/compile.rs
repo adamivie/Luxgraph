@@ -52,6 +52,10 @@ pub struct CompileCx<'a> {
     pub render_hz: f32,
     /// Kernel fusion (02 §6.11); `FusionMode::Off` emits one kernel per node.
     pub fusion: FusionMode,
+    /// Backend the program will execute on (02 §6.9): a node whose type lacks it is disabled
+    /// with `E0501` (black). GPU-only kernels compiled for the GPU still output black if the
+    /// show ends up on the CPU (`GraphProgram::gpu_only`).
+    pub backend: crate::caps::BackendKind,
 }
 
 /// Node implementations built for one instance, index = node slot (moved to Render in the
@@ -394,6 +398,8 @@ fn black_instance(
             state: Box::new([]),
             output: None,
             diagnostics: diags.into(),
+            gpu_only: Box::new([]),
+            shaders: Box::new([]),
         },
         impls: Box::new([]),
         live: Box::new([]),
@@ -1359,6 +1365,14 @@ enum VStep {
         output: u32,
         state_node: Option<u16>,
     },
+    /// Image-flavour shader pass (`Step::ShaderImage`).
+    ShaderImage {
+        node: u16,
+        shader: u16,
+        inputs: SmallVec<[Option<u16>; 2]>,
+        texture: u16,
+        params: (u32, u32),
+    },
     /// Texels-domain kernel writing texture register `texture` (`Step::TexelKernel`).
     Texel {
         kernel: u16,
@@ -1438,6 +1452,8 @@ struct Builder<'a> {
     /// Texture registers and their texel-domain tables (`Step::TexelKernel`).
     textures: Vec<crate::program::TextureDesc>,
     texel_tables: Vec<Arc<lux_stage::PixelTable>>,
+    /// Image-flavour shader nodes (`Step::ShaderImage`).
+    shaders: Vec<crate::shader::ImageShaderNode>,
     diags: Vec<Diagnostic>,
 }
 
@@ -1485,6 +1501,7 @@ impl<'a> Builder<'a> {
             inputs: Vec::new(),
             textures: Vec::new(),
             texel_tables: Vec::new(),
+            shaders: Vec::new(),
             diags: Vec::new(),
         }
     }
@@ -1739,7 +1756,22 @@ impl<'a> Builder<'a> {
                 seed: node_seed,
             };
             self.pending_recipe = Some(recipe);
-            match ty.build(&req) {
+            let built = if ty.backends().contains(self.cx.backend) {
+                ty.build(&req)
+            } else {
+                Err(Diagnostic::error(
+                    "E0501",
+                    format!(
+                        "node type {} has no implementation on the {} backend; it renders black",
+                        desc.ty,
+                        match self.cx.backend {
+                            crate::caps::BackendKind::Cpu => "CPU",
+                            crate::caps::BackendKind::Gpu => "GPU",
+                        }
+                    ),
+                ))
+            };
+            match built {
                 Ok(b) => Some(b),
                 Err(d) => {
                     let d = self.node_diag(node_id, d);
@@ -2026,6 +2058,46 @@ impl<'a> Builder<'a> {
                     frame_out,
                     controls_out,
                 });
+            }
+            Some(BuiltNode::Shader(crate::shader::ShaderBuilt::Image(img))) => {
+                // Image-flavour shader (02 §10.1): a render pass into a texture register.
+                let inputs: SmallVec<[Option<u16>; 2]> = (0..desc.inputs.len())
+                    .map(|i| match input_vref(self, i, false) {
+                        Some(VRef::Ctl(ValueRef::Texture(t))) => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                let params = (
+                    block_start + img.param_local,
+                    block_start + img.param_local + img.template.param_len,
+                );
+                match (
+                    u16::try_from(self.textures.len()),
+                    u16::try_from(self.shaders.len()),
+                ) {
+                    (Ok(texture), Ok(shader)) => {
+                        self.textures.push(crate::program::TextureDesc {
+                            w: img.width,
+                            h: img.height,
+                            mips: true,
+                        });
+                        // Image textures are not texel-evaluated: no texel table.
+                        self.texel_tables
+                            .push(Arc::new(lux_stage::PixelTable::empty()));
+                        self.shaders.push(img);
+                        self.render_steps.push(VStep::ShaderImage {
+                            node: slot,
+                            shader,
+                            inputs,
+                            texture,
+                            params,
+                        });
+                        for port in 0..out_types.len() {
+                            self.values.insert((v, port), Value::Texture(texture));
+                        }
+                    }
+                    _ => disabled = true,
+                }
             }
             Some(BuiltNode::Builtin(op)) => {
                 let inputs: SmallVec<[Option<u32>; 2]> = (0..desc.inputs.len())
@@ -2488,7 +2560,7 @@ impl<'a> Builder<'a> {
             };
         for (s, st) in vsteps.iter().enumerate() {
             match st {
-                VStep::Control { .. } | VStep::Texel { .. } => {}
+                VStep::Control { .. } | VStep::Texel { .. } | VStep::ShaderImage { .. } => {}
                 VStep::Kernel { inputs, output, .. }
                 | VStep::Fused { inputs, output, .. }
                 | VStep::Cpu {
@@ -2687,6 +2759,19 @@ impl<'a> Builder<'a> {
                         inputs,
                         texture,
                     },
+                    VStep::ShaderImage {
+                        node,
+                        shader,
+                        inputs,
+                        texture,
+                        params,
+                    } => Step::ShaderImage {
+                        node,
+                        shader,
+                        inputs,
+                        texture,
+                        params,
+                    },
                 });
             }
         }
@@ -2714,6 +2799,12 @@ impl<'a> Builder<'a> {
             })
             .collect();
         let kernels = compact_kernels(&mut steps, self.kernels);
+        let gpu_only: Box<[u16]> = kernels
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| k.usage.gpu_only)
+            .filter_map(|(i, _)| u16::try_from(i).ok())
+            .collect();
         let frame_regs = if overflow { 0 } else { n_regs as u16 };
         let state_keys: Vec<crate::state::StateKey> = self
             .state
@@ -2759,6 +2850,8 @@ impl<'a> Builder<'a> {
             state: self.state.into_boxed_slice(),
             output,
             diagnostics: diags.into(),
+            gpu_only,
+            shaders: std::mem::take(&mut self.shaders).into_boxed_slice(),
         };
         CompiledInstance {
             program,

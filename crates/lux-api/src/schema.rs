@@ -19,6 +19,7 @@ macro_rules! for_each_type {
         $m!(crate::wire::ClientKind);
         $m!(crate::wire::Severity);
         $m!(crate::wire::Diagnostic);
+        $m!(crate::wire::SourceSpan);
         $m!(crate::wire::Origin);
         $m!(crate::wire::PatchOrigin);
         $m!(crate::wire::PatchOp);
