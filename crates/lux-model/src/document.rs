@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use lux_core::id::{AssetId, GraphId, IdMap, ProjectId};
+use indexmap::IndexMap;
+use lux_core::id::{AssetId, GraphId, IdMap, PresetId, ProjectId};
 use lux_core::time::DocRev;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::doc::asset::AssetRef;
 use crate::doc::graph::Graph;
 use crate::doc::mixer::MixerDoc;
+use crate::doc::preset::NodePreset;
 use crate::doc::stage::Stage;
 use crate::schema::SchemaTag;
 
@@ -120,6 +122,11 @@ pub struct ProjectMeta {
     /// Extension data.
     #[serde(default)]
     pub extensions: serde_json::Value,
+    /// Project node preset library (02 §16.1, M1c-C1 X4), in UI order; document path
+    /// `/project/node_presets/{id}`. Not written while empty.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    #[schemars(with = "BTreeMap<String, NodePreset>")]
+    pub node_presets: IndexMap<PresetId, NodePreset>,
 }
 
 #[cfg(test)]
@@ -136,5 +143,28 @@ mod tests {
         assert_eq!(p.settings.render_hz, 40.0);
         assert_eq!(p.settings.bpm, 120.0);
         assert!(p.settings.other.contains_key("timeline_mode"));
+        assert!(p.node_presets.is_empty());
+        // An empty library is not written: pre-C1 project bytes stay unchanged.
+        assert!(
+            serde_json::to_value(&p)
+                .unwrap()
+                .get("node_presets")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn node_presets_keep_their_order() {
+        let p: ProjectMeta = serde_json::from_str(
+            r#"{"schema":"luxgraph/project@1.0.0","id":"01JD8V7Q9H2N4K6M8P0R2T4V6X",
+                "node_presets":{
+                  "01JD8V7Q9H2N4K6M8P0R2T4V6Z":{"id":"01JD8V7Q9H2N4K6M8P0R2T4V6Z","ty":"gen.plasma","name":"B"},
+                  "01JD8V7Q9H2N4K6M8P0R2T4V6Y":{"id":"01JD8V7Q9H2N4K6M8P0R2T4V6Y","ty":"gen.plasma","name":"A"}}}"#,
+        )
+        .unwrap();
+        let names: Vec<&str> = p.node_presets.values().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["B", "A"]);
+        let back: ProjectMeta = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
     }
 }

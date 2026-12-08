@@ -124,6 +124,10 @@ macro_rules! for_each_type {
         $m!(crate::proto::DiagMsg);
         $m!(crate::proto::DocResetMsg);
         $m!(crate::proto::ClientErrorMsg);
+        $m!(crate::proto::StreamClosedReason);
+        $m!(crate::proto::StreamClosedMsg);
+        $m!(crate::proto::TelemetryFramesParams);
+        $m!(crate::proto::TelemetryNodeOrigin);
         $m!(crate::proto::GraphTypesParams);
         $m!(crate::proto::PortTypeInfo);
         $m!(crate::proto::GraphTypesResult);

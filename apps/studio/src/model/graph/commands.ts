@@ -87,11 +87,28 @@ export type GraphOp =
       readonly params?: Readonly<Record<string, Json>>;
       readonly label?: string;
       readonly index?: number;
+    }
+  | {
+      // M1c-C1 X2 (feature `graph.materialize.v1`): the auto-converter chain of `edge` becomes
+      // real nodes with the compiler's derived ids, so converter state survives.
+      readonly op: 'materialize_converter';
+      readonly graph: EntityId;
+      readonly edge: EntityId;
     };
 
 /** Wraps a graph op in the generic command envelope item (`{kind: "graph", args}`). */
 export function graphCommand(op: GraphOp): Command {
   return { kind: 'graph', args: op };
+}
+
+/**
+ * A graph op addressed inside an inline subgraph (M1c-C1 X1, feature
+ * `graph.at.v1`): `at` is the host chain inside `op.graph`, outermost first, as
+ * a sibling member of `op` on the wire. An empty chain is the plain
+ * {@link graphCommand} (the member is omitted, as the engine does).
+ */
+export function graphCommandAt(op: GraphOp, at: readonly EntityId[]): Command {
+  return at.length === 0 ? graphCommand(op) : { kind: 'graph', args: { ...op, at: [...at] } };
 }
 
 /**

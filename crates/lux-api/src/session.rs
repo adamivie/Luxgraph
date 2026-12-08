@@ -587,7 +587,7 @@ impl Conn {
                 };
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.ctx.metrics.throttled.fetch_add(1, Ordering::Relaxed);
-                    self.respond(Some(id), Err(LuxError::Busy { retry_after_ms: 50 }));
+                    self.respond(Some(id), Err(LuxError::busy(50)));
                     return;
                 };
                 let outbox = self.client.outbox.clone();
@@ -633,9 +633,7 @@ impl Conn {
                         Ok(Err(_)) => {
                             Err(LuxError::internal("the control thread dropped a request"))
                         }
-                        Err(_) => Err(LuxError::Busy {
-                            retry_after_ms: 1000,
-                        }),
+                        Err(_) => Err(LuxError::busy(1000)),
                     }
                 }))
             }
@@ -1458,9 +1456,7 @@ impl Conn {
                         RequestBody::StreamClose { stream_id },
                         false,
                     );
-                    Err(LuxError::Busy {
-                        retry_after_ms: 1000,
-                    })
+                    Err(LuxError::busy(1000))
                 }
             };
             match r {
@@ -1525,9 +1521,7 @@ impl Conn {
             )));
         }
         if self.uploads.len() >= 4 {
-            return Reply::Now(Err(LuxError::Busy {
-                retry_after_ms: 1000,
-            }));
+            return Reply::Now(Err(LuxError::busy(1000)));
         }
         let upload_id = self.next_upload;
         self.next_upload = self.next_upload.checked_add(1).unwrap_or(1);

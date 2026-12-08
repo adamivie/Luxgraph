@@ -248,7 +248,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"result":{"t":2}}"#
         );
         assert_eq!(
-            err_text(&json!("x"), &LuxError::Busy { retry_after_ms: 50 }),
+            err_text(&json!("x"), &LuxError::busy(50)),
             r#"{"jsonrpc":"2.0","id":"x","error":{"code":-32011,"message":"busy, retry after 50 ms","data":{"code":"Busy","retry_after_ms":50}}}"#
         );
         assert_eq!(

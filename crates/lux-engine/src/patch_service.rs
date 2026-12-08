@@ -102,7 +102,7 @@ pub struct PatchService {
 
 fn engine_err(e: &EngineError) -> LuxError {
     match e {
-        EngineError::RingFull(_) => LuxError::Busy { retry_after_ms: 20 },
+        EngineError::RingFull(_) => LuxError::busy(20),
         other => LuxError::internal(other.to_string()),
     }
 }

@@ -164,6 +164,15 @@ pub struct ParsedTap {
     pub view: NodeTapView,
 }
 
+/// `node_tap` inside an inline subgraph (`NodeTapParams.at`, M1c-C1 X1).
+#[expect(
+    clippy::unimplemented,
+    reason = "M1c-C1 skeleton, implemented by the engine agent (docs/dev/M1c-C1.md)"
+)]
+fn inline_tap_skeleton(hosts: usize) -> ! {
+    unimplemented!("owner: engine agent (M1c-C1 X1: node_tap inside {hosts} inline hosts)")
+}
+
 impl ParsedTap {
     /// Parses `node_tap` params (01 §10.8).
     ///
@@ -184,6 +193,9 @@ impl ParsedTap {
             .map_err(|_| LuxError::invalid_params(format!("bad node id {:?}", p.node)))?;
         if p.port.is_empty() {
             return Err(LuxError::invalid_params("port must not be empty"));
+        }
+        if !p.at.is_empty() {
+            inline_tap_skeleton(p.at.len());
         }
         let instance = match p.instance {
             None | Some(serde_json::Value::Null) => TapInstance::Auto,
@@ -297,9 +309,7 @@ impl NodeTapRegistry {
             Some(i) => self.open.swap_remove(i).request.slot,
             None => (0..NODE_SLOTS)
                 .find(|s| self.open.iter().all(|o| o.request.slot != *s))
-                .ok_or(LuxError::Busy {
-                    retry_after_ms: 1000,
-                })?,
+                .ok_or(LuxError::busy(1000))?,
         };
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let request = NodeTapRequest {

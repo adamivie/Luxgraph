@@ -548,7 +548,7 @@ impl ControlService {
             let env = CommandEnvelope {
                 client: ClientId::SYSTEM,
                 seq: 0,
-                commands: vec![lux_commands::Command::Graph(
+                commands: vec![lux_commands::Command::graph(
                     lux_commands::GraphCommand::SetShaderSource {
                         graph: r.graph,
                         node: r.node,
@@ -1441,8 +1441,7 @@ impl ControlService {
             .preview
             .as_ref()
             .ok_or_else(|| unavailable("pixel preview"))?;
-        p.try_send(cmd)
-            .map_err(|_| LuxError::Busy { retry_after_ms: 50 })?;
+        p.try_send(cmd).map_err(|_| LuxError::busy(50))?;
         Ok(ControlResponse::Empty)
     }
 

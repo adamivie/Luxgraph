@@ -178,6 +178,22 @@ fn apply_project(
             })];
             applied.changes = changes;
         }
+        #[expect(
+            clippy::unimplemented,
+            reason = "M1c-C1 skeleton, implemented by the engine agent (docs/dev/M1c-C1.md)"
+        )]
+        ProjectCommand::SaveNodePreset { preset, index } => {
+            let _ = (preset, index);
+            unimplemented!("owner: engine agent (M1c-C1 X4: save_node_preset)")
+        }
+        #[expect(
+            clippy::unimplemented,
+            reason = "M1c-C1 skeleton, implemented by the engine agent (docs/dev/M1c-C1.md)"
+        )]
+        ProjectCommand::DeleteNodePreset { preset } => {
+            let _ = preset;
+            unimplemented!("owner: engine agent (M1c-C1 X4: delete_node_preset)")
+        }
     }
     Ok(applied)
 }

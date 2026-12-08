@@ -28,8 +28,11 @@ use crate::wire;
 
 /// Protocol major of this build.
 pub const PROTOCOL_MAJOR: u32 = 1;
-/// Protocol minor of this build.
-pub const PROTOCOL_MINOR: u32 = 0;
+/// Protocol minor of this build. Minor 1 (M1c-C1): `GraphEdit.at`, `materialize_converter`,
+/// node preset project commands, the `telemetry_frames` stream, `stream.closed`, `Busy.message`,
+/// `NodeTapParams.at`, `TelemetryInstance.origins`. Every behaviour is also gated by a feature
+/// in [`features`].
+pub const PROTOCOL_MINOR: u32 = 1;
 /// WebSocket subprotocol.
 pub const SUBPROTOCOL: &str = "luxgraph.v1";
 /// Majors this server speaks (`VersionMismatch.supported`).
@@ -43,6 +46,24 @@ pub const SERVER_FEATURES: &[&str] = &[
     "meters.v1",
     "clips.v1",
 ];
+
+/// Feature names of the M1c-C1 additions (01 §10.2). The engine lists a feature in
+/// [`SERVER_FEATURES`] only in the change that makes it work, and the Studio gates on the
+/// negotiated set (the A2 rule).
+pub mod features {
+    /// Graph commands carry `at` (inline subgraph host chain, X1); `node_tap` accepts `at`;
+    /// diagnostics and quick-fixes inside inline subgraphs carry nested targets.
+    pub const GRAPH_AT: &str = "graph.at.v1";
+    /// `materialize_converter` graph command (X2).
+    pub const MATERIALIZE: &str = "graph.materialize.v1";
+    /// Project node presets: `/project/node_presets`, `save_node_preset`,
+    /// `delete_node_preset` (X4).
+    pub const NODE_PRESETS: &str = "node_presets.v1";
+    /// `stream.open {kind: "telemetry_frames"}` (X5).
+    pub const TELEMETRY_FRAMES: &str = "telemetry.frames.v1";
+    /// `stream.closed` notifications (A2 deviation 12).
+    pub const STREAM_CLOSED: &str = "stream.closed.v1";
+}
 
 /// `{major, minor}`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
@@ -1168,6 +1189,26 @@ pub struct TelemetryInstance {
     pub nodes: Vec<String>,
     /// Kernels.
     pub kernels: Vec<KernelInfo>,
+    /// Document location of each node index (parallel to `nodes`; M1c-C1 X1/X5). Empty when
+    /// every node is a node of the document graph itself (then `nodes[i]` is its id).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<TelemetryNodeOrigin>,
+}
+
+/// Where a compiled node comes from in the document (07 §8.8 overlay inside subgraphs and on
+/// converter glyphs).
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct TelemetryNodeOrigin {
+    /// Inline subgraph host chain inside the instance's graph (outermost first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<String>,
+    /// Node id inside that (inline) graph; for a hidden converter its derived id.
+    pub node: String,
+    /// For a hidden auto-converter node: the edge it converts (in the same inline graph).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<String>,
 }
 
 /// `telemetry.layout` notification (07 R9).
@@ -1556,6 +1597,67 @@ pub struct NodeTapParams {
     pub port: String,
     /// Preview kind.
     pub preview: NodeTapPreview,
+    /// Inline subgraph host chain inside `graph` (outermost first; `node` is then a node of
+    /// that inline graph). Empty: `node` is a node of the document graph (M1c-C1 X1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<String>,
+}
+
+/// `telemetry_frames` stream params (01 §17.1, 07 §8.8, M1c-C1 X5).
+///
+/// The stream carries one LXB1 kind-7 message per send (at the stream's `rate_hz`, at most
+/// 30 Hz) holding every rendered frame since the previous send, up to
+/// [`crate::stream::telemetry::MAX_RECORDS`] (older frames are dropped and counted). See
+/// [`crate::stream::telemetry`] for the binary layout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(default)]
+pub struct TelemetryFramesParams {
+    /// Include per-node timings (`false`: frame and phase timings only).
+    pub nodes: bool,
+    /// Only node timings of these instances (`telemetry.layout` `idx`); all if absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instances: Option<Vec<u32>>,
+    /// At most this many node entries per frame (1..=64; the engine's top-64 by cost).
+    pub max_nodes: u16,
+}
+
+impl Default for TelemetryFramesParams {
+    fn default() -> Self {
+        Self {
+            nodes: true,
+            instances: None,
+            max_nodes: 64,
+        }
+    }
+}
+
+/// Why the engine ended a stream on its own (`stream.closed`, A2 deviation 12).
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StreamClosedReason {
+    /// The tapped track, graph or node was removed from the document.
+    TargetRemoved,
+    /// The project was closed or replaced (`project.open`, recover).
+    ProjectClosed,
+    /// The engine could not keep serving the stream (the message says why).
+    Failed,
+}
+
+/// `stream.closed` notification: the engine ended a stream. It sends no more frames, the id is
+/// free on the connection, and a later `stream.close` of it answers `NotFound`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct StreamClosedMsg {
+    /// Stream.
+    pub stream_id: u16,
+    /// Stream kind.
+    pub kind: StreamKind,
+    /// Why.
+    pub reason: StreamClosedReason,
+    /// Human-readable detail with names, never ids alone (e.g. "Track \"Glow\" was removed").
+    pub message: String,
 }
 
 /// `values` stream params.

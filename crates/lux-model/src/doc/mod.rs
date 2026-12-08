@@ -7,6 +7,7 @@ pub mod graph;
 pub mod mixer;
 pub mod output;
 pub mod patch;
+pub mod preset;
 pub mod stage;
 pub mod stage_models;
 pub mod stage_org;

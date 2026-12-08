@@ -98,18 +98,14 @@ impl TrackTapRegistry {
             (Some(i), _, _) | (None, Some(i), _) => i,
             (None, None, Some(p)) => usize::from(p),
             (None, None, None) => {
-                return Err(LuxError::Busy {
-                    retry_after_ms: 1000,
-                });
+                return Err(LuxError::busy(1000));
             }
         };
         if previous.is_some() {
             self.close(client, stream_id);
         }
         let slot = u16::try_from(target).unwrap_or(0);
-        let entry = self.slots.get_mut(target).ok_or(LuxError::Busy {
-            retry_after_ms: 1000,
-        })?;
+        let entry = self.slots.get_mut(target).ok_or(LuxError::busy(1000))?;
         let binding = match entry {
             Some(u) => {
                 u.refs += 1;

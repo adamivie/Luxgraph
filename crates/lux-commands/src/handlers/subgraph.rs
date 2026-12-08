@@ -310,7 +310,7 @@ pub(super) fn set_exposed(
     };
     Ok(Applied {
         forward: None,
-        inverse: smallvec![Command::Graph(GraphCommand::SetParam {
+        inverse: smallvec![Command::graph(GraphCommand::SetParam {
             graph: g,
             node: n,
             param: key.to_owned(),
@@ -755,7 +755,7 @@ fn replace_whole(
     check_graph_ids(doc, &new, &allowed)?;
     a.touched.extend(ids_of(&new));
     *graph_mut(doc, g)? = new;
-    a.inverse = smallvec![Command::Graph(GraphCommand::ReplaceGraph {
+    a.inverse = smallvec![Command::graph(GraphCommand::ReplaceGraph {
         graph: old,
         order: Some(old_order),
     })];
@@ -848,7 +848,7 @@ pub(super) fn apply(
             if let Some(node) = graph_mut(doc, *g)?.nodes.get_mut(n) {
                 node.subgraph = new;
             }
-            a.inverse = smallvec![Command::Graph(GraphCommand::SetSubgraph {
+            a.inverse = smallvec![Command::graph(GraphCommand::SetSubgraph {
                 graph: *g,
                 node: *n,
                 subgraph: old,
@@ -886,12 +886,12 @@ pub(super) fn apply(
             exposed.shift_insert(at, key.clone(), probe);
             let change = member_change(base, &key, before, exposed.len());
             a.inverse = match old {
-                Some((i, j)) => smallvec![Command::Graph(GraphCommand::ExposeParam {
+                Some((i, j)) => smallvec![Command::graph(GraphCommand::ExposeParam {
                     graph: *g,
                     param: j,
                     index: Some(idx(i)),
                 })],
-                None => smallvec![Command::Graph(GraphCommand::UnexposeParam {
+                None => smallvec![Command::graph(GraphCommand::UnexposeParam {
                     graph: *g,
                     key: key.to_string(),
                 })],
@@ -911,7 +911,7 @@ pub(super) fn apply(
             let before = gr.exposed.len();
             graph_mut(doc, *g)?.exposed.shift_remove(key.as_str());
             let change = member_change(graph_path(*g).key("exposed"), key, before, before - 1);
-            a.inverse = smallvec![Command::Graph(GraphCommand::ExposeParam {
+            a.inverse = smallvec![Command::graph(GraphCommand::ExposeParam {
                 graph: *g,
                 param: old,
                 index: Some(idx(i)),
@@ -940,7 +940,7 @@ pub(super) fn apply(
             replace_whole(doc, *g, new, &mut a)?;
             if generated {
                 a.created.push(any(host_id));
-                a.forward = Some(Command::Graph(GraphCommand::GroupIntoSubgraph {
+                a.forward = Some(Command::graph(GraphCommand::GroupIntoSubgraph {
                     graph: *g,
                     nodes: nodes.clone(),
                     host: Some(host_id),
@@ -984,7 +984,7 @@ pub(super) fn apply(
                 None => len,
             };
             if generated || captured {
-                a.forward = Some(Command::Graph(GraphCommand::SavePreset {
+                a.forward = Some(Command::graph(GraphCommand::SavePreset {
                     graph: *g,
                     preset: view::to_json(&p, &path)?,
                     index: *index,
@@ -994,7 +994,7 @@ pub(super) fn apply(
                 a.created.push(any(id));
             }
             graph_mut(doc, *g)?.presets.shift_insert(at, id, p);
-            a.inverse = smallvec![Command::Graph(GraphCommand::DeletePreset {
+            a.inverse = smallvec![Command::graph(GraphCommand::DeletePreset {
                 graph: *g,
                 preset: id,
             })];
@@ -1019,7 +1019,7 @@ pub(super) fn apply(
                 before,
                 before - 1,
             );
-            a.inverse = smallvec![Command::Graph(GraphCommand::SavePreset {
+            a.inverse = smallvec![Command::graph(GraphCommand::SavePreset {
                 graph: *g,
                 preset: old,
                 index: Some(idx(i)),
@@ -1127,7 +1127,7 @@ pub(super) fn apply(
                     node.params.insert(ParamKey(k.into()), ParamValue(v));
                 }
             }
-            a.inverse = smallvec![Command::Graph(GraphCommand::SetShaderSource {
+            a.inverse = smallvec![Command::graph(GraphCommand::SetShaderSource {
                 graph: *g,
                 node: *n,
                 source: old,

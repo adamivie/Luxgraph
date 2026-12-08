@@ -878,7 +878,12 @@ reason: unknown } |
 /**  -32011 / 503. Also returned when C5 is full. */
 { code: "Busy"; 
 /**  Retry hint. */
-retry_after_ms: number } | 
+retry_after_ms: number; 
+/**
+ *  What is busy, with names (e.g. "every preview slot of this session is in use (8 of
+ *  8)"; A2 deviation 11). Absent for plain back-pressure.
+ */
+message?: string | null } | 
 /**  -32012 / 423. */
 { code: "ShowLocked" } | 
 /**  -32013 / 426. */
@@ -952,6 +957,11 @@ export type NodeTapParams = {
 	port: string,
 	/**  Preview kind. */
 	preview: NodeTapPreview,
+	/**
+	 *  Inline subgraph host chain inside `graph` (outermost first; `node` is then a node of
+	 *  that inline graph). Empty: `node` is a node of the document graph (M1c-C1 X1).
+	 */
+	at?: string[],
 };
 
 /**  `node_tap` preview spec. */
@@ -2042,6 +2052,30 @@ export type StreamCloseParams = {
 	stream_id: number,
 };
 
+/**
+ *  `stream.closed` notification: the engine ended a stream. It sends no more frames, the id is
+ *  free on the connection, and a later `stream.close` of it answers `NotFound`.
+ */
+export type StreamClosedMsg = {
+	/**  Stream. */
+	stream_id: number,
+	/**  Stream kind. */
+	kind: StreamKind,
+	/**  Why. */
+	reason: StreamClosedReason,
+	/**  Human-readable detail with names, never ids alone (e.g. "Track \"Glow\" was removed"). */
+	message: string,
+};
+
+/**  Why the engine ended a stream on its own (`stream.closed`, A2 deviation 12). */
+export type StreamClosedReason = 
+/**  The tapped track, graph or node was removed from the document. */
+"target_removed" | 
+/**  The project was closed or replaced (`project.open`, recover). */
+"project_closed" | 
+/**  The engine could not keep serving the stream (the message says why). */
+"failed";
+
 /**  Stream kind byte. */
 export type StreamKind = 
 /**  Pixel frames. */
@@ -2128,6 +2162,23 @@ export type SysConfigSetParams = {
 	show_lock?: boolean | null,
 };
 
+/**
+ *  `telemetry_frames` stream params (01 §17.1, 07 §8.8, M1c-C1 X5).
+ * 
+ *  The stream carries one LXB1 kind-7 message per send (at the stream's `rate_hz`, at most
+ *  30 Hz) holding every rendered frame since the previous send, up to
+ *  [`crate::stream::telemetry::MAX_RECORDS`] (older frames are dropped and counted). See
+ *  [`crate::stream::telemetry`] for the binary layout.
+ */
+export type TelemetryFramesParams = {
+	/**  Include per-node timings (`false`: frame and phase timings only). */
+	nodes?: boolean,
+	/**  Only node timings of these instances (`telemetry.layout` `idx`); all if absent. */
+	instances?: number[] | null,
+	/**  At most this many node entries per frame (1..=64; the engine's top-64 by cost). */
+	max_nodes?: number,
+};
+
 /**  `telemetry.layout` instance (07 R9). */
 export type TelemetryInstance = {
 	/**  Instance index (`NodeTiming.instance`). */
@@ -2140,6 +2191,11 @@ export type TelemetryInstance = {
 	nodes: string[],
 	/**  Kernels. */
 	kernels: KernelInfo[],
+	/**
+	 *  Document location of each node index (parallel to `nodes`; M1c-C1 X1/X5). Empty when
+	 *  every node is a node of the document graph itself (then `nodes[i]` is its id).
+	 */
+	origins?: TelemetryNodeOrigin[],
 };
 
 /**  `telemetry.layout` notification (07 R9). */
@@ -2148,6 +2204,19 @@ export type TelemetryLayout = {
 	epoch: number,
 	/**  Instances. */
 	instances: TelemetryInstance[],
+};
+
+/**
+ *  Where a compiled node comes from in the document (07 §8.8 overlay inside subgraphs and on
+ *  converter glyphs).
+ */
+export type TelemetryNodeOrigin = {
+	/**  Inline subgraph host chain inside the instance's graph (outermost first). */
+	at?: string[],
+	/**  Node id inside that (inline) graph; for a hidden converter its derived id. */
+	node: string,
+	/**  For a hidden auto-converter node: the edge it converts (in the same inline graph). */
+	edge?: string | null,
 };
 
 /**

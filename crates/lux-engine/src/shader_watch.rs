@@ -91,9 +91,13 @@ pub fn resolve_shader_files(
     use lux_api::LuxError;
     use std::path::Component;
     for c in commands {
-        let lux_commands::Command::Graph(lux_commands::GraphCommand::AddShaderNode {
-            source: source @ None,
-            file: Some(file),
+        let lux_commands::Command::Graph(lux_commands::GraphEdit {
+            cmd:
+                lux_commands::GraphCommand::AddShaderNode {
+                    source: source @ None,
+                    file: Some(file),
+                    ..
+                },
             ..
         }) = c
         else {

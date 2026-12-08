@@ -20,7 +20,7 @@ use super::util::{
     CLAMPED, check_strings, coalesce_key, ensure_new, id_occurrences, idx, object, out_of_range,
     take_id, uidx,
 };
-use crate::command::{Command, GraphCommand, GraphOrder, NodeMove};
+use crate::command::{Command, GraphCommand, GraphEdit, GraphOrder, NodeMove};
 use crate::handler::{
     Applied, ApplyCx, Change, CmdError, CommandHandler, ParamCheckError, ValidationReason,
 };
@@ -35,16 +35,38 @@ use crate::view;
 pub struct GraphHandler;
 
 impl CommandHandler for GraphHandler {
-    type Cmd = GraphCommand;
+    type Cmd = GraphEdit;
 
     fn apply(
         &self,
         doc: &mut Document,
-        cmd: &GraphCommand,
+        cmd: &GraphEdit,
         cx: &mut ApplyCx<'_>,
     ) -> Result<Applied, CmdError> {
-        apply_graph(doc, cmd, cx).map_err(fail)
+        if cmd.at.is_empty() {
+            return apply_graph(doc, &cmd.cmd, cx).map_err(fail);
+        }
+        apply_graph_at(doc, cmd, cx).map_err(fail)
     }
+}
+
+/// A graph command inside an inline subgraph (M1c-C1 X1, [`GraphEdit::at`]): resolve the
+/// host chain, apply the command to the inline graph, re-address the forward command and every
+/// inverse to the same `at`, and report the outermost graph's dirt limited to that subgraph.
+#[expect(
+    clippy::unimplemented,
+    reason = "M1c-C1 skeleton, implemented by the engine agent (docs/dev/M1c-C1.md)"
+)]
+fn apply_graph_at(
+    doc: &mut Document,
+    cmd: &GraphEdit,
+    cx: &mut ApplyCx<'_>,
+) -> Result<Applied, ValidationReason> {
+    let _ = (doc, cx);
+    unimplemented!(
+        "owner: engine agent (M1c-C1 X1: graph command at {} inline hosts)",
+        cmd.at.len()
+    )
 }
 
 pub(super) fn graph_path(g: GraphId) -> DocPath {
@@ -275,7 +297,7 @@ pub(crate) fn set_param(
     };
     Ok(Applied {
         forward: None,
-        inverse: smallvec![Command::Graph(GraphCommand::SetParam {
+        inverse: smallvec![Command::graph(GraphCommand::SetParam {
             graph: g,
             node: n,
             param: key.to_owned(),
@@ -425,14 +447,14 @@ fn remove_node(
         path: node_path(g, n),
     });
     a.touched.push(any(n));
-    let mut inverse: SmallVec<[Command; 1]> = smallvec![Command::Graph(GraphCommand::AddNode {
+    let mut inverse: SmallVec<[Command; 1]> = smallvec![Command::graph(GraphCommand::AddNode {
         graph: g,
         node: node_json,
         index: Some(idx(node_idx)),
     })];
     // Ascending original index restores the original edge order.
     for (i, e) in edge_json {
-        inverse.push(Command::Graph(GraphCommand::Connect {
+        inverse.push(Command::graph(GraphCommand::Connect {
             graph: g,
             edge: e,
             index: Some(idx(i)),
@@ -458,9 +480,9 @@ fn apply_graph(
             doc.graphs.insert(id, std::sync::Arc::new(g));
             if generated {
                 a.created.push(any(id));
-                a.forward = Some(Command::Graph(GraphCommand::AddGraph { graph: v }));
+                a.forward = Some(Command::graph(GraphCommand::AddGraph { graph: v }));
             }
-            a.inverse = smallvec![Command::Graph(GraphCommand::RemoveGraph { graph: id })];
+            a.inverse = smallvec![Command::graph(GraphCommand::RemoveGraph { graph: id })];
             a.changes = smallvec![Change::Add {
                 path: graph_path(id)
             }];
@@ -486,7 +508,7 @@ fn apply_graph(
             let old = view::to_json(g, &graph_path(*id))?;
             a.touched.extend(ids_of(g));
             doc.graphs.remove(id);
-            a.inverse = smallvec![Command::Graph(GraphCommand::AddGraph { graph: old })];
+            a.inverse = smallvec![Command::graph(GraphCommand::AddGraph { graph: old })];
             a.changes = smallvec![Change::Remove {
                 path: graph_path(*id)
             }];
@@ -518,7 +540,7 @@ fn apply_graph(
             }
             a.touched.extend(ids_of(&g));
             doc.graphs.insert(id, std::sync::Arc::new(g));
-            a.inverse = smallvec![Command::Graph(GraphCommand::ReplaceGraph {
+            a.inverse = smallvec![Command::graph(GraphCommand::ReplaceGraph {
                 graph: old,
                 order: Some(old_order),
             })];
@@ -555,13 +577,13 @@ fn apply_graph(
             graph_mut(doc, *g)?.nodes.shift_insert(at, id, n);
             if generated {
                 a.created.push(any(id));
-                a.forward = Some(Command::Graph(GraphCommand::AddNode {
+                a.forward = Some(Command::graph(GraphCommand::AddNode {
                     graph: *g,
                     node: v,
                     index: *index,
                 }));
             }
-            a.inverse = smallvec![Command::Graph(GraphCommand::RemoveNode {
+            a.inverse = smallvec![Command::graph(GraphCommand::RemoveNode {
                 graph: *g,
                 node: id
             })];
@@ -616,7 +638,7 @@ fn apply_graph(
                 .find(|(_, (_, x))| x.to == e.to)
                 .map(|(i, (eid, x))| (i, *eid, view::to_json(x, &edge_path(*g, *eid))));
             let mut inverse: SmallVec<[Command; 1]> =
-                smallvec![Command::Graph(GraphCommand::Disconnect {
+                smallvec![Command::graph(GraphCommand::Disconnect {
                     graph: *g,
                     edge: id
                 })];
@@ -627,7 +649,7 @@ fn apply_graph(
                     path: edge_path(*g, old_id),
                 });
                 a.touched.push(any(old_id));
-                inverse.push(Command::Graph(GraphCommand::Connect {
+                inverse.push(Command::graph(GraphCommand::Connect {
                     graph: *g,
                     edge: old_json,
                     index: Some(idx(i)),
@@ -644,7 +666,7 @@ fn apply_graph(
             graph_mut(doc, *g)?.edges.shift_insert(at, id, e);
             if generated {
                 a.created.push(any(id));
-                a.forward = Some(Command::Graph(GraphCommand::Connect {
+                a.forward = Some(Command::graph(GraphCommand::Connect {
                     graph: *g,
                     edge: v,
                     index: *index,
@@ -660,7 +682,7 @@ fn apply_graph(
             let path = edge_path(*g, *id);
             let old = view::to_json(&gr.edges[i], &path)?;
             graph_mut(doc, *g)?.edges.shift_remove(id);
-            a.inverse = smallvec![Command::Graph(GraphCommand::Connect {
+            a.inverse = smallvec![Command::graph(GraphCommand::Connect {
                 graph: *g,
                 edge: old,
                 index: Some(idx(i)),
@@ -705,7 +727,7 @@ fn apply_graph(
             }
             // Replaying the old positions in reverse restores duplicates correctly.
             old.reverse();
-            a.inverse = smallvec![Command::Graph(GraphCommand::MoveNodes {
+            a.inverse = smallvec![Command::graph(GraphCommand::MoveNodes {
                 graph: *g,
                 moves: old
             })];
@@ -726,6 +748,14 @@ fn apply_graph(
         | GraphCommand::ApplyNodePreset { .. }
         | GraphCommand::SetShaderSource { .. } => {
             return super::subgraph::apply(doc, cmd, cx);
+        }
+        #[expect(
+            clippy::unimplemented,
+            reason = "M1c-C1 skeleton, implemented by the engine agent (docs/dev/M1c-C1.md)"
+        )]
+        GraphCommand::MaterializeConverter { graph, edge } => {
+            let _ = (graph, edge);
+            unimplemented!("owner: engine agent (M1c-C1 X2: materialize_converter)")
         }
         GraphCommand::AddShaderNode {
             graph: g,
@@ -793,7 +823,7 @@ fn apply_graph(
                 node.bypass = *bypass;
             }
             let path = node_path(*g, *n).key("bypass");
-            a.inverse = smallvec![Command::Graph(GraphCommand::SetBypass {
+            a.inverse = smallvec![Command::graph(GraphCommand::SetBypass {
                 graph: *g,
                 node: *n,
                 bypass: old,

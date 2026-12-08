@@ -236,9 +236,7 @@ impl Core {
     }
 
     fn submit(&self, job: PersistJob) -> Result<(), LuxError> {
-        self.persist.submit(job).map_err(|_| LuxError::Busy {
-            retry_after_ms: 100,
-        })
+        self.persist.submit(job).map_err(|_| LuxError::busy(100))
     }
 
     /// Sends queued journal lines; `false` if the worker queue is full (kept for later).
@@ -600,9 +598,7 @@ impl Core {
             }
         };
         for ev in events {
-            self.engine
-                .send(ev)
-                .map_err(|_| LuxError::Busy { retry_after_ms: 20 })?;
+            self.engine.send(ev).map_err(|_| LuxError::busy(20))?;
         }
         Ok(())
     }
@@ -851,7 +847,7 @@ fn saved(report: SaveReport) -> ProjectDone {
 
 fn save_error(e: SaveError) -> LuxError {
     match e {
-        SaveError::Superseded => LuxError::Busy { retry_after_ms: 0 },
+        SaveError::Superseded => LuxError::busy(0),
         SaveError::ReadOnly => LuxError::Forbidden {
             permission: "project.save (the project is read-only or locked by another engine)"
                 .to_owned(),
@@ -1033,6 +1029,9 @@ pub fn show_info(show: &CompiledShow, rev: DocRev) -> ShowInfo {
                         })
                     })
                     .collect(),
+                // Filled by the engine agent with the inline host chains and converter edges
+                // (M1c-C1 X1/X5); empty means "every node is a document graph node".
+                origins: Vec::new(),
             })
         })
         .collect();

@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
 import { type Json } from '../json';
-import { applyLocalEdits, editAt, editLabel, edgeJson, graphCommand, type LocalEdit, nodeJson } from './commands';
+import {
+  applyLocalEdits,
+  editAt,
+  editLabel,
+  edgeJson,
+  graphCommand,
+  graphCommandAt,
+  type LocalEdit,
+  nodeJson,
+} from './commands';
 import { type GraphDoc, readGraphAt, readGraphJson } from './doc';
 
 const out = (key: string) => ({ dir: 'out', key }) as const;
@@ -182,5 +191,23 @@ describe('builders', () => {
     ).toBe('Move 2 nodes');
     expect(editLabel([{ kind: 'remove_nodes', nodes: ['A'] }])).toBe('Delete node');
     expect(editLabel([])).toBe('Edit graph');
+  });
+});
+
+describe('graphCommandAt (M1c-C1 X1)', () => {
+  it('omits `at` for the document graph and adds it as a sibling of `op` inside an inline subgraph', () => {
+    const op = { op: 'remove_node', graph: 'G', node: 'X' } as const;
+    expect(graphCommandAt(op, [])).toEqual(graphCommand(op));
+    expect(graphCommandAt(op, ['H', 'H2'])).toEqual({
+      kind: 'graph',
+      args: { op: 'remove_node', graph: 'G', node: 'X', at: ['H', 'H2'] },
+    });
+  });
+
+  it('carries materialize_converter like any other op', () => {
+    expect(graphCommandAt({ op: 'materialize_converter', graph: 'G', edge: 'E' }, ['H'])).toEqual({
+      kind: 'graph',
+      args: { op: 'materialize_converter', graph: 'G', edge: 'E', at: ['H'] },
+    });
   });
 });

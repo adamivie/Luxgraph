@@ -932,6 +932,16 @@ impl Hub {
                         .push_control(notification_text("gesture.preempted", &msg));
                 }
             }
+            Outbound::StreamClosed { client, msg } => {
+                let c = lock(&self.state).clients.get(&client).cloned();
+                if let Some(c) = c
+                    && c.remove_stream(msg.stream_id).is_some()
+                {
+                    c.outbox.drop_stream(msg.stream_id);
+                    c.outbox
+                        .push_control(notification_text("stream.closed", &msg));
+                }
+            }
         }
     }
 

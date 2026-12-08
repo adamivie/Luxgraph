@@ -22,6 +22,7 @@
 //! | [`frame`] | splitting an encoded frame into LXB1 messages, and the [`frame::Reassembler`] |
 //! | [`image`] | the `surface` / `node_tap` payload: image sub-header and codecs |
 //! | [`pixels`] | the `pixels` payload: sub-header, pixel formats, raw / lz4 / delta_lz4 encoder and decoder |
+//! | [`telemetry`] | the `telemetry_frames` payload: per-frame `FrameStats` records with per-node CPU / GPU timings |
 //! | [`values`] | the `values` payload: changed-slot encoder with periodic keyframes, decoder |
 //!
 //! Wire contract (shared with the Studio decoder, `apps/studio/tests/fixtures/lxb1/README.md`):
@@ -35,6 +36,7 @@
 pub mod frame;
 pub mod image;
 pub mod pixels;
+pub mod telemetry;
 pub mod values;
 
 use schemars::JsonSchema;

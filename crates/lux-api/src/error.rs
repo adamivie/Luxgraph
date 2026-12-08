@@ -126,10 +126,17 @@ pub enum LuxError {
         reason: ValidationReason,
     },
     /// -32011 / 503. Also returned when C5 is full.
-    #[error("busy, retry after {retry_after_ms} ms")]
+    #[error(
+        "busy, retry after {retry_after_ms} ms{}",
+        message.as_deref().map(|m| format!(": {m}")).unwrap_or_default()
+    )]
     Busy {
         /// Retry hint.
         retry_after_ms: u32,
+        /// What is busy, with names (e.g. "every preview slot of this session is in use (8 of
+        /// 8)"; A2 deviation 11). Absent for plain back-pressure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// -32012 / 423.
     #[error("show lock is on")]
@@ -237,6 +244,24 @@ impl LuxError {
 }
 
 impl LuxError {
+    /// `Busy` without a message (plain back-pressure: a full queue or ring).
+    #[must_use]
+    pub const fn busy(retry_after_ms: u32) -> Self {
+        Self::Busy {
+            retry_after_ms,
+            message: None,
+        }
+    }
+
+    /// `Busy` that says what is busy (A2 deviation 11: a refused tap names the resource).
+    #[must_use]
+    pub fn busy_because(retry_after_ms: u32, message: impl Into<String>) -> Self {
+        Self::Busy {
+            retry_after_ms,
+            message: Some(message.into()),
+        }
+    }
+
     /// An internal error with a fresh incident id; the full context is logged with the id
     /// (01 §21: clients only see the id).
     #[must_use]
@@ -314,12 +339,22 @@ mod tests {
 
     #[test]
     fn wire_shape_and_codes() {
-        let e = LuxError::Busy { retry_after_ms: 50 };
+        let e = LuxError::busy(50);
         assert_eq!(e.rpc_code(), -32011);
         assert_eq!(e.http_status(), 503);
         assert_eq!(
             serde_json::to_value(&e).unwrap(),
             serde_json::json!({"code": "Busy", "retry_after_ms": 50})
+        );
+        let e = LuxError::busy_because(1000, "every preview slot is in use");
+        assert_eq!(
+            e.to_string(),
+            "busy, retry after 1000 ms: every preview slot is in use"
+        );
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({"code": "Busy", "retry_after_ms": 1000,
+                               "message": "every preview slot is in use"})
         );
     }
 }

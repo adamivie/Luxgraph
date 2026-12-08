@@ -62,6 +62,35 @@ pub trait NodeCatalog: Send + Sync {
         let _ = source;
         Err("shader nodes are not supported by this node catalog".to_owned())
     }
+
+    /// The real nodes and edges that replace the auto-converter chain of `edge` in `graph`
+    /// (`materialize_converter`, 02 §3.6, M1c-C1 X2): exactly the hidden nodes and edges the
+    /// compiler's converter pass would insert (same derived ids, same params), so their state
+    /// survives. `Err` (human-readable) if the edge needs no converter node or the types do not
+    /// resolve.
+    ///
+    /// The default implementation knows no converters.
+    ///
+    /// # Errors
+    /// Why the edge cannot be materialized.
+    fn materialize_converter(
+        &self,
+        graph: &lux_model::doc::graph::Graph,
+        edge: lux_core::id::EdgeId,
+    ) -> Result<MaterializedChain, String> {
+        let _ = (graph, edge);
+        Err("converters are not supported by this node catalog".to_owned())
+    }
+}
+
+/// Outcome of [`NodeCatalog::materialize_converter`]: the converter nodes in chain order
+/// (source side first) and the edges `source → conv₁ → … → convₙ → destination`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MaterializedChain {
+    /// Converter nodes with their derived ids.
+    pub nodes: Vec<lux_model::doc::graph::NodeInstance>,
+    /// Chain edges with their derived ids.
+    pub edges: Vec<lux_model::doc::graph::Edge>,
 }
 
 /// Outcome of [`NodeCatalog::check_param`].

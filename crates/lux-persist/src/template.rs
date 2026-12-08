@@ -34,6 +34,7 @@ pub fn blank(name: &str, ids: &mut IdGen, now: SystemTime) -> Document {
             kinds: std::collections::BTreeMap::new(),
             settings: ProjectSettings::default(),
             extensions: serde_json::Value::Object(serde_json::Map::new()),
+            node_presets: Default::default(),
         },
         stage: Stage::default(),
         graphs: lux_core::id::IdMap::new(),

@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 
 use lux_model::doc::asset::Sha256;
 
-use crate::command::{AssetCommand, Command, GraphCommand};
+use crate::command::{AssetCommand, Command, GraphCommand, GraphEdit};
 use crate::envelope::{AnyId, ClientId, GroupRef, Origin, UndoEntryId};
 use crate::handler::CmdError;
 use crate::json;
@@ -521,9 +521,14 @@ fn entry_bytes(e: &UndoEntry) -> u32 {
 fn overwrite_targets(cmd: &Command) -> Option<SmallVec<[DocPath; 2]>> {
     match cmd {
         Command::Set(s) => Some(smallvec::smallvec![s.path.clone()]),
-        Command::Graph(GraphCommand::SetParam {
-            graph, node, param, ..
-        }) => Some(smallvec::smallvec![
+        // Commands inside inline subgraphs (`at` non-empty) are treated as structural here: no
+        // reordering across them (conservative and always correct).
+        Command::Graph(GraphEdit {
+            at,
+            cmd: GraphCommand::SetParam {
+                graph, node, param, ..
+            },
+        }) if at.is_empty() => Some(smallvec::smallvec![
             DocPath::root()
                 .key("graphs")
                 .key(graph.to_string())
@@ -532,7 +537,10 @@ fn overwrite_targets(cmd: &Command) -> Option<SmallVec<[DocPath; 2]>> {
                 .key("params")
                 .key(param.as_str())
         ]),
-        Command::Graph(GraphCommand::MoveNodes { graph, moves }) => Some(
+        Command::Graph(GraphEdit {
+            at,
+            cmd: GraphCommand::MoveNodes { graph, moves },
+        }) if at.is_empty() => Some(
             moves
                 .iter()
                 .map(|m| {

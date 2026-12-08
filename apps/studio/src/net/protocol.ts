@@ -148,7 +148,7 @@ export type {
 } from '@/gen/proto';
 
 /** Protocol version this client speaks (`luxgraph.v1`, minor negotiated in `hello`). */
-export const PROTOCOL: ProtocolVersion = { major: 1, minor: 0 };
+export const PROTOCOL: ProtocolVersion = { major: 1, minor: 1 };
 
 /** `DocRev` (u64 on the wire, below 2⁵³ in practice: 01 §10.2, M1a-interfaces §7). */
 export type DocRev = number;
