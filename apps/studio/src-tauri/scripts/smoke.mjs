@@ -22,7 +22,7 @@
 // On Linux without a display it runs under `xvfb-run`. Uses CARGO_TARGET_DIR when set.
 
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,6 +81,30 @@ async function waitAlive(pid, want, ms) {
     await sleep(100);
   }
   return true;
+}
+
+/**
+ * Linux: pids of WebKit helper processes (web, network, GPU) started for this scenario, found by
+ * the scratch HOME in their environment (they re-parent to init once the app is gone).
+ * @param {string} scratch
+ * @returns {number[]}
+ */
+function webkitLeftovers(scratch) {
+  if (process.platform !== 'linux') return [];
+  const home = `HOME=${scratch}\0`;
+  /** @type {number[]} */
+  const found = [];
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const comm = readFileSync(`/proc/${entry}/comm`, 'utf8');
+      if (!comm.startsWith('WebKit')) continue;
+      if (readFileSync(`/proc/${entry}/environ`, 'latin1').includes(home)) found.push(Number(entry));
+    } catch {
+      // Gone meanwhile, or not ours to read.
+    }
+  }
+  return found;
 }
 
 /** @param {string} scratch */
@@ -218,6 +242,11 @@ async function run(scenario) {
 
     if (exit.code !== 0)
       return `the app exited with ${String(exit.code ?? exit.signal)} (verdict ${verdict ?? 'none'})`;
+    // Quitting must take the WebKit processes with it: a web process left behind keeps the
+    // Studio page running (rendering, reconnecting) with nobody to show it to.
+    await sleep(2000);
+    const leftovers = webkitLeftovers(scratch);
+    if (leftovers.length > 0) return `WebKit processes outlived the app: ${leftovers.join(', ')}`;
     if (!(verdict?.startsWith('ok') ?? false)) return `verdict ${verdict ?? 'none'}`;
     const last = pids.at(-1);
     if (last === undefined) return 'no live session was reported';
