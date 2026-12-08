@@ -51,7 +51,7 @@ const PERF_CAMERA: CameraState = {
 interface DecodeReport {
   /** Decoded frames per second, one entry per window (newest last). */
   readonly fps: readonly number[];
-  /** Mean decode time per frame in the last window, ms. */
+  /** Mean decode time per frame in the last window that decoded frames, ms. */
   readonly decodeMs: number;
   readonly framesDecoded: number;
   /** `stream.update {force_keyframe}` requests the decoder raised. */
@@ -288,10 +288,12 @@ function streamFromEngine(
       decoder.post({ t: 'release', streamId: id, buffer: msg.data }, [msg.data]);
   });
   let last = performance.now();
+  let decodeMs = 0;
   const tick = setInterval(() => {
     const now = performance.now();
     const fps = (windowFrames * 1000) / Math.max(1, now - last);
-    const decodeMs = windowFrames === 0 ? 0 : windowDecodeMs / windowFrames;
+    // A window without frames (the viewport still drawing in software) keeps the last measurement.
+    if (windowFrames > 0) decodeMs = windowDecodeMs / windowFrames;
     last = now;
     windowFrames = 0;
     windowDecodeMs = 0;

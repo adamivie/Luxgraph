@@ -76,6 +76,7 @@ async function run(page: Page, engine: PerfStreamServer): Promise<void> {
     })
     .toBeGreaterThan(software ? 0 : 4);
   const sentBefore = await page.evaluate(() => (window as PerfWindow).__luxgraphFramesSent ?? 0);
+  const wireBefore = engine.framesSent();
   const t0 = Date.now();
   // Main thread (07 §23.2 "main-thread p95 ≤ 12 ms" with the 1 M stream): how late a 16 ms timer
   // fires over the same 5 s. Event-loop lag measures main-thread work directly; rAF would
@@ -101,6 +102,7 @@ async function run(page: Page, engine: PerfStreamServer): Promise<void> {
       }),
   );
   const sentAfter = await page.evaluate(() => (window as PerfWindow).__luxgraphFramesSent ?? 0);
+  const wireAfter = engine.framesSent();
   const elapsed = Date.now() - t0;
   const report = await page.evaluate(() => (window as PerfWindow).__luxgraphPerf ?? null);
   expect(report).not.toBeNull();
@@ -137,10 +139,20 @@ async function run(page: Page, engine: PerfStreamServer): Promise<void> {
     type: 'perf',
     description: `decode worker: ${decodedMedian.toFixed(1)} frames/s, ${decode.decodeMs.toFixed(2)} ms per frame, ${String(decode.framesDecoded)} decoded, ${String(decode.keyframeRequests)} keyframe requests, fixture sent ${String(engine.framesSent())}`,
   });
-  // Software (SwiftShader shares the CPUs with the decoder and the fixture): the stream still flows.
-  expect(sentRate).toBeGreaterThan(software ? 10 : 30);
-  expect(decodedMedian).toBeGreaterThanOrEqual(software ? 10 : 55);
+  // The stream is on the wire at 60 Hz (the fixture skips pushes only while the socket drains).
+  const wireRate = ((wireAfter - wireBefore) * 1000) / Math.max(1, elapsed);
+  expect(wireRate).toBeGreaterThan(30);
+  if (software) {
+    // Decoded buffers return to the decoder's pool when the viewport takes the next frame; a
+    // software viewport drawing 1 M bulbs every few seconds paces delivery, so here the path is
+    // proven by frames arriving decoded, not by their rate.
+    expect(decode.framesDecoded).toBeGreaterThanOrEqual(3);
+  } else {
+    expect(sentRate).toBeGreaterThan(30);
+    expect(decodedMedian).toBeGreaterThanOrEqual(55);
+  }
   // Decode time per frame (07 §27.8): well inside a 60 Hz frame on hardware.
+  expect(decode.decodeMs).toBeGreaterThan(0);
   expect(decode.decodeMs).toBeLessThan(software ? 100 : 8);
   // No keyframe-request loop: the stream starts on a keyframe and deltas apply cleanly.
   expect(decode.decodeErrors).toBe(0);
