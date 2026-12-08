@@ -36,7 +36,6 @@ import { parseString, useServices } from '@/shell';
 import * as css from './canvas/canvas.css';
 import { GraphCanvas } from './canvas/GraphCanvas';
 import { editBlock, registerGraphActions } from './commands/graphActions';
-import { sendGraphOps } from './commands/graphEdits';
 import {
   graphStoreFor,
   useCatalogue,
@@ -48,9 +47,12 @@ import {
 import { type FocusedInstance } from './graphEditorStore';
 import { Breadcrumb } from './panels/Breadcrumb';
 import { DiagnosticsGutter } from './panels/DiagnosticsGutter';
-import { useEditBlock } from './panels/editAccess';
+import { hasGraph, whenDoc } from './panels/awaitDoc';
+import { sendCommands, useEditBlock } from './panels/editAccess';
 import { graphOfTrack, openGraphIn, ownerLabelOf } from './panels/graphNavigation';
 import { GraphPicker } from './panels/GraphPicker';
+import { newGraphCommand, nextGraphName } from './panels/playOnTrack';
+import { PlayOnTrackDialog } from './panels/PlayOnTrackDialog';
 import { NodePalette } from './panels/NodePalette';
 import { PresetBar } from './panels/PresetBar';
 import { SubgraphBanner } from './panels/SubgraphBanner';
@@ -102,6 +104,7 @@ export function GraphMode(): ReactElement {
   const diagnostics = useGraphDiagnostics(root);
   const block = useEditBlock(storeReadOnly);
   const [picker, setPicker] = useState(false);
+  const [playing, setPlaying] = useState(false);
 
   // Graph actions while the mode is mounted.
   useEffect(() => registerGraphActions(services, store), [services, store]);
@@ -199,26 +202,12 @@ export function GraphMode(): ReactElement {
                 disabled={editBlock(services, store) !== null}
                 onClick={() => {
                   const id = newUlid();
-                  void sendGraphOps(
-                    services,
-                    [
-                      {
-                        op: 'add_graph',
-                        graph: {
-                          schema: 'luxgraph/graph@1.0.0',
-                          id,
-                          name: 'Graph',
-                          kind: 'Content',
-                          nodes: {},
-                          edges: {},
-                        },
-                      },
-                    ],
-                    'New graph',
-                    `/graphs`,
-                  ).then((ok) => {
-                    if (ok) store.getState().open({ root: id, chain: [] });
-                  });
+                  const name = nextGraphName(summaries);
+                  void sendCommands(services, [newGraphCommand(id, name, newUlid())], `New graph “${name}”`)
+                    .then((ok) => ok && whenDoc(services, hasGraph(id)))
+                    .then((ok) => {
+                      if (ok) store.getState().open({ root: id, chain: [] });
+                    });
                 }}
               >
                 New graph
@@ -250,6 +239,19 @@ export function GraphMode(): ReactElement {
             {read.graph.nodes.size} {read.graph.nodes.size === 1 ? 'node' : 'nodes'} · {read.graph.edges.size}{' '}
             {read.graph.edges.size === 1 ? 'wire' : 'wires'} · {read.graph.kind}
           </span>
+        )}
+        {root !== null && read !== null && target?.chain.length === 0 && read.graph.kind === 'Content' && (
+          <Button
+            size="compact"
+            aria-haspopup="dialog"
+            disabled={block !== null}
+            title={block ?? 'Add this graph as a clip on a track, then launch it'}
+            onClick={() => {
+              setPlaying(true);
+            }}
+          >
+            Play on track…
+          </Button>
         )}
         <Button
           size="compact"
@@ -295,6 +297,15 @@ export function GraphMode(): ReactElement {
       <div>
         {target !== null && read !== null && <PresetBar target={target} graph={read.graph} readOnly={block !== null} />}
       </div>
+      {playing && root !== null && read !== null && (
+        <PlayOnTrackDialog
+          graph={root}
+          graphName={read.graph.name}
+          onClose={() => {
+            setPlaying(false);
+          }}
+        />
+      )}
       {picker && (
         <GraphPicker
           onClose={() => {

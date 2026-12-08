@@ -58,7 +58,9 @@ export type GraphEvent =
   /** Return keyboard focus to the canvas (after the palette closes, after entering a subgraph). */
   | { readonly t: 'focus' }
   /** Open the add-node palette at a free spot near the view centre (keyboard / command palette). */
-  | { readonly t: 'add-node' };
+  | { readonly t: 'add-node' }
+  /** Pan (zoom kept when it fits) so a node just created or jumped to is fully on screen. */
+  | { readonly t: 'reveal'; readonly node: string };
 
 type Listener = (ev: GraphEvent) => void;
 const channels = new WeakMap<GraphEditorStore, Set<Listener>>();

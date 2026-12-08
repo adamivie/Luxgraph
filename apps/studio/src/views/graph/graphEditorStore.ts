@@ -102,7 +102,16 @@ export interface PaletteState {
   readonly query: string;
   /** Highlighted hit (ghost preview follows it). */
   readonly active: number;
+  /**
+   * Where a card of a given size lands (keyboard-opened palette): the nearest
+   * free spot to the requested point for that card's real footprint, so a tall
+   * node never covers an existing one. Null: exactly at `at`.
+   */
+  readonly place: PlaceFn | null;
 }
+
+/** Top-left world position for a new card of `size` (see {@link PaletteState.place}). */
+export type PlaceFn = (size: { readonly w: number; readonly h: number }) => readonly [number, number];
 
 /**
  * Which instance thumbnails and live values come from (07 §8.6 "which
@@ -160,7 +169,7 @@ export interface GraphEditorActions {
   readonly setHover: (node: EntityId | null, edge: EntityId | null, at: number) => void;
   readonly setInteraction: (i: Interaction) => void;
   readonly toggle: (flag: 'snap' | 'showMinimap') => void;
-  readonly openPalette: (at: readonly [number, number], fromPort: PortEnd | null) => void;
+  readonly openPalette: (at: readonly [number, number], fromPort: PortEnd | null, place?: PlaceFn | null) => void;
   readonly setPaletteQuery: (query: string) => void;
   readonly setPaletteActive: (index: number) => void;
   readonly closePalette: () => void;
@@ -196,7 +205,7 @@ export function initialGraphEditorState(): GraphEditorState {
   };
 }
 
-const CLOSED_PALETTE: PaletteState = { open: false, at: [0, 0], fromPort: null, query: '', active: 0 };
+const CLOSED_PALETTE: PaletteState = { open: false, at: [0, 0], fromPort: null, query: '', active: 0, place: null };
 
 /** How long a node counts as "recently edited" for tap priority (07 §8.6). */
 const RECENT_EDIT_MS = 5000;
@@ -306,8 +315,8 @@ export function createGraphEditorStore(initial?: Partial<GraphEditorState>): Gra
         if (flag === 'snap') set({ snap: !get().snap });
         else set({ showMinimap: !get().showMinimap });
       },
-      openPalette: (at, fromPort) => {
-        set({ palette: { open: true, at: [at[0], at[1]], fromPort, query: '', active: 0 } });
+      openPalette: (at, fromPort, place = null) => {
+        set({ palette: { open: true, at: [at[0], at[1]], fromPort, query: '', active: 0, place } });
       },
       setPaletteQuery: (query) => {
         set({ palette: { ...get().palette, query, active: 0 } });

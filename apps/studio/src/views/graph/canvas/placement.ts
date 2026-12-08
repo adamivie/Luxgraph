@@ -7,7 +7,10 @@
  * Owner: canvas agent (integration).
  */
 
+import { type NodeDescriptor } from '@/model';
+
 import { NODE_METRICS } from './metrics';
+import { nodeGeometry } from './nodeGeometry';
 import { type Rect } from './viewportMath';
 
 /** Nominal footprint of a new card before its descriptor-driven geometry exists. */
@@ -67,4 +70,29 @@ export function freeSpot(
     }
   }
   return at;
+}
+
+/**
+ * Footprint of a fresh card of `descriptor` at full detail (no wires yet):
+ * the real height with its thumbnail and param rows, so placement keeps a
+ * tall generator clear of the cards below it.
+ */
+export function cardSize(descriptor: NodeDescriptor): { readonly w: number; readonly h: number } {
+  const g = nodeGeometry(
+    {
+      id: '',
+      ty: descriptor.ty,
+      label: null,
+      params: {},
+      bypass: false,
+      onError: null,
+      pos: [0, 0],
+      subgraph: null,
+    },
+    descriptor,
+    [],
+    'full',
+    false,
+  );
+  return { w: g.w, h: g.h };
 }

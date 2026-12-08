@@ -73,11 +73,15 @@ import { NodeLayer } from './NodeLayer';
 import { portId, shownType } from './NodeCard';
 import { buildScene, type Scene } from './scene';
 import { freeSpot, NEW_NODE_SIZE } from './placement';
+
+/** Frames a reveal request waits for a just-created node to enter the scene. */
+const REVEAL_TRIES = 30;
 import { SpatialIndex } from './spatialIndex';
 import {
   fitBounds,
   intersects,
   type Rect,
+  revealRect,
   screenToWorld,
   visibleWorld,
   wheelZoomFactor,
@@ -563,19 +567,38 @@ export function GraphCanvas({
     else store.getState().setViewport({ x: -size.w / 2, y: -size.h / 2, zoom: 1 }, performance.now());
   }, [hasSize, key, read.graph.ui.viewport, store, index, frameRect, size]);
 
+  // A node just created (or jumped to) is brought fully on screen; it may appear in the scene a
+  // frame or two after the edit resolves, so the request retries on the next frames.
+  const revealNode = useCallback(
+    (node: string, tries: number): void => {
+      const { scene: sc, viewport: v, size: sz } = latest.current;
+      const rect = nodeRect(sc, node);
+      if (rect === null) {
+        if (tries > 0)
+          requestAnimationFrame(() => {
+            revealNode(node, tries - 1);
+          });
+        return;
+      }
+      if (sz.w === 0) return;
+      const next = revealRect(v, rect, sz.w, sz.h);
+      if (next !== v) store.getState().setViewport(next, performance.now());
+    },
+    [store],
+  );
+
   // Keyboard-opened palette: the new node lands at the requested point (default: the view centre)
   // or the nearest free spot, never on top of an existing card (placement.ts).
   const openPaletteFree = useCallback(
     (at: readonly [number, number] | null, fromPort: PortEnd | null) => {
       const { indexed: ix, viewport: v, size: sz } = latest.current;
-      const want: readonly [number, number] = at ?? [
-        v.x + sz.w / 2 / v.zoom - NEW_NODE_SIZE.w / 2,
-        v.y + sz.h / 2 / v.zoom - NEW_NODE_SIZE.h / 2,
-      ];
-      store.getState().openPalette(
-        freeSpot(want, (area) => ix.index.query(area).length > 0),
-        fromPort,
-      );
+      const occupied = (area: Rect): boolean => ix.index.query(area).length > 0;
+      const want = (card: { readonly w: number; readonly h: number }): readonly [number, number] =>
+        at ?? [v.x + sz.w / 2 / v.zoom - card.w / 2, v.y + sz.h / 2 / v.zoom - card.h / 2];
+      // `at` places the palette; `place` re-runs the search with the chosen node's real size.
+      store
+        .getState()
+        .openPalette(freeSpot(want(NEW_NODE_SIZE), occupied), fromPort, (card) => freeSpot(want(card), occupied, card));
     },
     [store],
   );
@@ -592,11 +615,15 @@ export function GraphCanvas({
           openPaletteFree(null, null);
           return;
         }
+        if (ev.t === 'reveal') {
+          revealNode(ev.node, REVEAL_TRIES);
+          return;
+        }
         const { scene: sc, indexed: ix, selection: sel } = latest.current;
         if (ev.what === 'all') frameRect(ix.index.bounds());
         else frameRect(unionRects([...sel.nodes].map((id) => nodeRect(sc, id)).filter((r) => r !== null)));
       }),
-    [store, frameRect, openPaletteFree],
+    [store, frameRect, openPaletteFree, revealNode],
   );
 
   // ------------------------------------------------------------------ hit testing

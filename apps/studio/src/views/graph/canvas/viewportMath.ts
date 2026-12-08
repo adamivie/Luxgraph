@@ -72,3 +72,24 @@ export function intersects(a: Rect, b: Rect): boolean {
 export function rectFromCorners(x0: number, y0: number, x1: number, y1: number): Rect {
   return { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) };
 }
+
+/**
+ * The viewport that brings `rect` fully into a `w × h` canvas with
+ * {@link FIT_MARGIN_PX} around it by panning only (the zoom stays), or
+ * `v` itself when it is already visible. A rect too large for the current
+ * zoom is fitted instead ({@link fitBounds}).
+ */
+export function revealRect(v: Viewport, rect: Rect, w: number, h: number): Viewport {
+  const m = FIT_MARGIN_PX / v.zoom;
+  const viewW = w / v.zoom;
+  const viewH = h / v.zoom;
+  if (rect.w + 2 * m > viewW || rect.h + 2 * m > viewH) return fitBounds(rect, w, h);
+  const axis = (origin: number, span: number, lo: number, size: number): number => {
+    if (lo - m < origin) return lo - m;
+    if (lo + size + m > origin + span) return lo + size + m - span;
+    return origin;
+  };
+  const x = axis(v.x, viewW, rect.x, rect.w);
+  const y = axis(v.y, viewH, rect.y, rect.h);
+  return x === v.x && y === v.y ? v : { x, y, zoom: v.zoom };
+}

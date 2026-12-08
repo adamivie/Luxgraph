@@ -69,8 +69,7 @@ export function contentTracks(view: unknown): readonly TrackDoc[] {
 
 /** Where to put the graph: an existing track, or a new one with this name. */
 export type TrackChoice =
-  | { readonly kind: 'track'; readonly track: EntityId }
-  | { readonly kind: 'new'; readonly name: string };
+  { readonly kind: 'track'; readonly track: EntityId } | { readonly kind: 'new'; readonly name: string };
 
 export interface PlayOnTrackPlan {
   readonly commands: readonly Command[];

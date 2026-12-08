@@ -18,6 +18,7 @@ import { Button } from '@/design';
 import { graphSummaries, newUlid } from '@/model';
 import { Dialog, useServices } from '@/shell';
 
+import { hasGraph, whenDoc } from './awaitDoc';
 import { sendCommands, useEditBlock } from './editAccess';
 import { type GraphPlace, graphPlaces, openGraphIn, PLACE_GROUP_LABELS } from './graphNavigation';
 import * as css from './graphPanels.css';
@@ -58,7 +59,9 @@ export function GraphPicker({ onClose }: GraphPickerProps): ReactElement {
     const id = newUlid();
     const name = nextGraphName(graphSummaries(view));
     setCreating(true);
-    const ok = await sendCommands(services, [newGraphCommand(id, name, newUlid())], `New graph ${name}`);
+    const ok =
+      (await sendCommands(services, [newGraphCommand(id, name, newUlid())], `New graph “${name}”`)) &&
+      (await whenDoc(services, hasGraph(id)));
     setCreating(false);
     if (!ok) return;
     openGraphIn(services, { graph: id, instance: { kind: 'auto' } });

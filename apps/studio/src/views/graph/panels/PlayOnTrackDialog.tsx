@@ -16,6 +16,7 @@ import { type EntityId, newUlid } from '@/model';
 import { Dialog, useServices } from '@/shell';
 
 import { useClipState } from '../../perform/useClipState';
+import { hasTrack, whenDoc } from './awaitDoc';
 import { sendCommands } from './editAccess';
 import * as css from './graphPanels.css';
 import { openGraphIn } from './graphNavigation';
@@ -55,7 +56,9 @@ export function PlayOnTrackDialog({ graph, graphName, onClose }: PlayOnTrackDial
       return;
     }
     setBusy(true);
-    const ok = await sendCommands(services, plan.commands, `Play ${name} on a track`);
+    const ok =
+      (await sendCommands(services, plan.commands, `Play “${name}” on ${plan.trackName}`)) &&
+      (await whenDoc(services, hasTrack(plan.track)));
     setBusy(false);
     if (!ok) return;
     if (launch) clips.launch(plan.track, plan.slot);
