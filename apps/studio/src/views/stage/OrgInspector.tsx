@@ -83,11 +83,7 @@ export function OrgInspector({ selection }: OrgInspectorProps) {
     case 'port':
       body = null;
   }
-  return (
-    <div className={css.inspector}>
-      {body ?? <p className={css.muted}>This item no longer exists.</p>}
-    </div>
-  );
+  return <div className={css.inspector}>{body ?? <p className={css.muted}>This item no longer exists.</p>}</div>;
 }
 
 function Title({
@@ -124,7 +120,15 @@ function Title({
   );
 }
 
-function TransformSection({ t, path, disabled }: { readonly t: Transform3; readonly path: string; readonly disabled: boolean }) {
+function TransformSection({
+  t,
+  path,
+  disabled,
+}: {
+  readonly t: Transform3;
+  readonly path: string;
+  readonly disabled: boolean;
+}) {
   const services = useServices();
   const send = (next: Transform3, g: StageGesture | null): void => {
     void setStage(services, `${path}/transform`, next as unknown as Json, 'Transform', g?.group);
@@ -299,7 +303,11 @@ function SubPropInspector({ s, doc }: { readonly s: SubProp; readonly doc: Stage
           ]}
           onChange={(kind) => {
             const nodes =
-              kind === 'ranges' ? { kind, nodes: [{ start: 0, end: 1 }] } : kind === 'strands' ? { kind, strands: [0] } : { kind, strings: [0] };
+              kind === 'ranges'
+                ? { kind, nodes: [{ start: 0, end: 1 }] }
+                : kind === 'strands'
+                  ? { kind, strands: [0] }
+                  : { kind, strings: [0] };
             void setStage(services, `${path}/nodes`, nodes, 'Subprop nodes');
           }}
         />
@@ -312,9 +320,15 @@ function SubPropInspector({ s, doc }: { readonly s: SubProp; readonly doc: Stage
               const r = parseRanges(text);
               if (r !== null) nodes = { kind: 'ranges', nodes: r as unknown as Json };
             } else {
-              const list = text.split(/[,\s]+/).filter((x) => x !== '').map(Number);
+              const list = text
+                .split(/[,\s]+/)
+                .filter((x) => x !== '')
+                .map(Number);
               if (list.every((n) => Number.isInteger(n) && n >= 1))
-                nodes = s.nodes.kind === 'strands' ? { kind: 'strands', strands: list.map((n) => n - 1) } : { kind: 'strings', strings: list.map((n) => n - 1) };
+                nodes =
+                  s.nodes.kind === 'strands'
+                    ? { kind: 'strands', strands: list.map((n) => n - 1) }
+                    : { kind: 'strings', strings: list.map((n) => n - 1) };
             }
             if (nodes === null) {
               services.toasts.push({ severity: 'warn', message: 'Use numbers or ranges like "1-10, 25".' });

@@ -179,7 +179,12 @@ export const toolButton = style({
   },
 });
 
-export const toolbarSep = style({ width: '1px', alignSelf: 'stretch', margin: '3px 4px', background: vars.color.border.normal });
+export const toolbarSep = style({
+  width: '1px',
+  alignSelf: 'stretch',
+  margin: '3px 4px',
+  background: vars.color.border.normal,
+});
 
 // ------------------------------------------------------------------ tree
 
@@ -303,7 +308,10 @@ export const checkbox = style({ accentColor: vars.color.accent.ui, width: '16px'
 
 export const actions = style({ display: 'flex', flexWrap: 'wrap', gap: '6px' });
 
-export const tag = style([chip, { height: '22px', padding: '0 4px 0 8px', gap: '2px', color: vars.color.text.primary }]);
+export const tag = style([
+  chip,
+  { height: '22px', padding: '0 4px 0 8px', gap: '2px', color: vars.color.text.primary },
+]);
 
 export const tagRemove = style({
   border: 'none',
@@ -365,3 +373,21 @@ export const legend = style({ display: 'flex', alignItems: 'center', gap: '8px' 
 export const swatch = style({ width: '10px', height: '10px', borderRadius: vars.radius.pill });
 
 globalStyle(`${section} > ${sectionTitle} + *`, { marginTop: 0 });
+
+/* `/__perf/stage` harness. */
+export const perfRoot = style({
+  position: 'fixed',
+  inset: 0,
+  display: 'grid',
+  gridTemplateRows: '1fr auto',
+  background: vars.color.base[0],
+});
+
+export const perfViewport = style({ position: 'relative', minHeight: 0, overflow: 'hidden' });
+
+export const perfReadout = style({
+  padding: '6px 12px',
+  fontFamily: vars.type.mono.family,
+  fontSize: '12px',
+  color: vars.color.text.secondary,
+});

@@ -67,9 +67,11 @@ pub struct StageEmitterInfo {
     pub strand_count: u32,
     /// Native buffer `[w, h]`.
     pub native: [u32; 2],
-    /// World bounds, minimum corner.
+    /// World bounds, minimum corner (finite; an emitter without pixels reports zeros).
+    #[specta(type = [Number; 3])]
     pub bounds_min: [f32; 3],
-    /// World bounds, maximum corner.
+    /// World bounds, maximum corner (finite).
+    #[specta(type = [Number; 3])]
     pub bounds_max: [f32; 3],
 }
 
@@ -192,9 +194,11 @@ pub struct CanvasInfo {
     pub projection: String,
     /// Texture size `[w, h]`.
     pub resolution: [u32; 2],
-    /// Resolved projection-space bounds `[min, max]`.
+    /// Resolved projection-space bounds `[min, max]` (finite).
+    #[specta(type = [[Number; 2]; 2])]
     pub bounds: [[f32; 2]; 2],
-    /// Fit bounds (what `FitCanvasToMembers` freezes).
+    /// Fit bounds (what `FitCanvasToMembers` freezes; finite).
+    #[specta(type = [[Number; 2]; 2])]
     pub fit_bounds: [[f32; 2]; 2],
     /// Member pixels.
     pub members: u32,

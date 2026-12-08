@@ -35,7 +35,18 @@ import {
 } from '@/model';
 import { type SelRef, useServices } from '@/shell';
 
-import { CheckRow, CommitInput, NumberRow, Row, Section, SelectRow, splitCamel, TagsRow, TextRow, Vec3Row } from './controls';
+import {
+  CheckRow,
+  CommitInput,
+  NumberRow,
+  Row,
+  Section,
+  SelectRow,
+  splitCamel,
+  TagsRow,
+  TextRow,
+  Vec3Row,
+} from './controls';
 import * as css from './stage.css';
 import { useStageDoc, useStageUi } from './stageContext';
 import { applyStage, esc, setStage, setTransforms, type StageGesture, writeStage } from './stageEdits';
@@ -59,7 +70,9 @@ function getIn(v: unknown, key: string): unknown {
 
 /** `[{0,10},{20,30}]` → `1–10, 21–30` (1-based inclusive, as installers count). */
 export function formatRanges(set: NodeRangeSet): string {
-  return set.map((r) => (r.end - r.start === 1 ? String(r.start + 1) : `${String(r.start + 1)}-${String(r.end)}`)).join(', ');
+  return set
+    .map((r) => (r.end - r.start === 1 ? String(r.start + 1) : `${String(r.start + 1)}-${String(r.end)}`))
+    .join(', ');
 }
 
 /** Inverse of {@link formatRanges}; `null` on malformed text. Ranges are sorted and merged. */
@@ -147,7 +160,11 @@ export function PropInspector({ selection }: PropInspectorProps) {
     multi.length > 1 && multi.includes(prop.id)
       ? multi.map((id) => doc.props[id]).filter((p): p is Prop => p !== undefined)
       : [prop];
-  return props.length > 1 ? <MultiPropInspector props={props} doc={doc} /> : <SinglePropInspector prop={prop} doc={doc} />;
+  return props.length > 1 ? (
+    <MultiPropInspector props={props} doc={doc} />
+  ) : (
+    <SinglePropInspector prop={prop} doc={doc} />
+  );
 }
 
 function Header({ glyph, title, meta }: { readonly glyph: string; readonly title: ReactNode; readonly meta: string }) {
@@ -427,7 +444,8 @@ function ModelFieldRow({
     case 'int':
     case 'float': {
       if (typeof value !== 'number') return null;
-      const unit = k.k === 'float' ? ({ m: 'm', deg: '°', ratio: undefined, count: undefined } as const)[k.unit] : undefined;
+      const unit =
+        k.k === 'float' ? ({ m: 'm', deg: '°', ratio: undefined, count: undefined } as const)[k.unit] : undefined;
       return (
         <NumberRow
           label={label}
@@ -531,9 +549,7 @@ function ModelFieldRow({
       const n = Array.isArray(value) ? value.length : 0;
       return (
         <Row label={label}>
-          <span className={css.muted}>
-            {n} vertices · draw with the polyline tool (D)
-          </span>
+          <span className={css.muted}>{n} vertices · draw with the polyline tool (D)</span>
         </Row>
       );
     }
@@ -593,9 +609,20 @@ function Vec2Fields({
   );
 }
 
-function NodeAssignmentRow({ value, path, disabled }: { readonly value: unknown; readonly path: string; readonly disabled: boolean }) {
+function NodeAssignmentRow({
+  value,
+  path,
+  disabled,
+}: {
+  readonly value: unknown;
+  readonly path: string;
+  readonly disabled: boolean;
+}) {
   const services = useServices();
-  const v = (typeof value === 'object' && value !== null ? value : {}) as Record<string, Record<string, unknown> | undefined>;
+  const v = (typeof value === 'object' && value !== null ? value : {}) as Record<
+    string,
+    Record<string, unknown> | undefined
+  >;
   const kind = 'Total' in v ? 'Total' : 'PerSegment' in v ? 'PerSegment' : 'Pitch';
   const total = typeof v['Total']?.['nodes'] === 'number' ? v['Total']['nodes'] : 50;
   const pitch = typeof v['Pitch']?.['pitch_m'] === 'number' ? v['Pitch']['pitch_m'] : 0.033;
@@ -613,7 +640,11 @@ function NodeAssignmentRow({ value, path, disabled }: { readonly value: unknown;
         disabled={disabled}
         onChange={(k) => {
           const next =
-            k === 'Total' ? { Total: { nodes: total } } : k === 'Pitch' ? { Pitch: { pitch_m: pitch } } : { PerSegment: { nodes: [total] } };
+            k === 'Total'
+              ? { Total: { nodes: total } }
+              : k === 'Pitch'
+                ? { Pitch: { pitch_m: pitch } }
+                : { PerSegment: { nodes: [total] } };
           void setStage(services, path, next, 'Node assignment');
         }}
       />
@@ -652,7 +683,8 @@ function NodeAssignmentRow({ value, path, disabled }: { readonly value: unknown;
           disabled={disabled}
           onCommit={(text) => {
             const n = parseNumbers(text, true);
-            if (n !== null && n.length > 0) void setStage(services, path, { PerSegment: { nodes: n } }, 'Nodes per segment');
+            if (n !== null && n.length > 0)
+              void setStage(services, path, { PerSegment: { nodes: n } }, 'Nodes per segment');
           }}
         />
       )}
@@ -660,7 +692,15 @@ function NodeAssignmentRow({ value, path, disabled }: { readonly value: unknown;
   );
 }
 
-function RingNodesRow({ value, path, disabled }: { readonly value: unknown; readonly path: string; readonly disabled: boolean }) {
+function RingNodesRow({
+  value,
+  path,
+  disabled,
+}: {
+  readonly value: unknown;
+  readonly path: string;
+  readonly disabled: boolean;
+}) {
   const services = useServices();
   const v = (typeof value === 'object' && value !== null ? value : {}) as Record<string, unknown>;
   const constant = typeof v['Constant'] === 'number' ? v['Constant'] : null;
@@ -759,9 +799,15 @@ function MultiPropInspector({ props, doc }: { readonly props: readonly Prop[]; r
         />
         <SelectRow<ColorKind | 'mixed'>
           label="Colour model"
-          value={new Set(props.map((p) => colorKind(p.color_model))).size === 1 ? colorKind(props[0]?.color_model ?? 'Rgb') : 'mixed'}
+          value={
+            new Set(props.map((p) => colorKind(p.color_model))).size === 1
+              ? colorKind(props[0]?.color_model ?? 'Rgb')
+              : 'mixed'
+          }
           options={[
-            ...(new Set(props.map((p) => colorKind(p.color_model))).size === 1 ? [] : [{ value: 'mixed' as const, label: 'Mixed' }]),
+            ...(new Set(props.map((p) => colorKind(p.color_model))).size === 1
+              ? []
+              : [{ value: 'mixed' as const, label: 'Mixed' }]),
             { value: 'Rgb', label: 'RGB' },
             { value: 'Rgbw', label: 'RGBW' },
             { value: 'Single', label: 'Single colour' },

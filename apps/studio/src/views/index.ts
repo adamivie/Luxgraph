@@ -6,13 +6,28 @@
  * inspector entries to `WORKBENCH` only once they render real content, so
  * the built-in placeholders stay until then.
  */
+import { type ComponentType } from 'react';
+
 import { type ShellContributions } from '@/shell';
 
-export const WORKBENCH: ShellContributions = { modes: {}, inspectors: [] };
+import { CanvasInspector } from './stage/CanvasInspector';
+import { OrgInspector } from './stage/OrgInspector';
+import { PropInspector } from './stage/PropInspector';
+import { StageMode } from './stage/StageMode';
+
+export const WORKBENCH: ShellContributions = {
+  modes: { stage: StageMode },
+  inspectors: [
+    // Stage (stage agent).
+    { kinds: ['prop'], component: PropInspector },
+    { kinds: ['assembly', 'group', 'subprop', 'scenery', 'view', 'selection'], component: OrgInspector },
+    { kinds: ['canvas'], component: CanvasInspector },
+  ],
+};
 
 // Stage (stage agent).
 export { BookmarksMenu, type BookmarksMenuProps } from './stage/BookmarksMenu';
-export { CanvasInspector, type CanvasInspectorProps } from './stage/CanvasInspector';
+export { CanvasesPanel, CanvasInspector, type CanvasInspectorProps, useCanvasInfo } from './stage/CanvasInspector';
 export { CanvasView, type CanvasViewProps } from './stage/CanvasView';
 export { ImportDialog, type ImportDialogProps } from './stage/ImportDialog';
 export { OrgInspector, type OrgInspectorProps } from './stage/OrgInspector';
@@ -21,7 +36,7 @@ export { PropInspector, type PropInspectorProps } from './stage/PropInspector';
 export { PropsList } from './stage/PropsList';
 export { SelectionBuilder, type SelectionBuilderProps } from './stage/SelectionBuilder';
 export { StageMode } from './stage/StageMode';
-export { StageToolbar } from './stage/StageToolbar';
+export { StageToolbar, type StageToolbarProps } from './stage/StageToolbar';
 export { StageViewport, type StageViewportProps } from './stage/StageViewport';
 export { WiringOverlay, type WiringOverlayProps } from './stage/WiringOverlay';
 export { createStageActions } from './stage/stageActions';
@@ -39,6 +54,9 @@ export { type DrawEvent, type DrawResult, type DrawState, STAGE_TOOLS, type Stag
 export { GizmoDrag } from './stage/gizmo';
 export { predictEmitters, worldMatrix } from './stage/prediction';
 export { type PixelPreviewState, usePixelPreview } from './stage/usePixelPreview';
+export { type ViewportHostState, useViewportHost } from './stage/useViewportHost';
+export { stageStoreFor, useStageStoreApi, useStageUi, viewportBusFor, ViewportBus } from './stage/stageContext';
+export { emitStageEvent, onStageEvent, type StageEvent } from './stage/stageActions';
 
 // Output (patch agent).
 export { ActiveTestsChip } from './output/ActiveTestsChip';
@@ -81,3 +99,6 @@ export { type MetersState, useMeters } from './perform/useMeters';
 // Show (design agent).
 export { ShowMode } from './show/ShowMode';
 export { type ShowLockApi, useShowLock } from './show/useShowLock';
+
+/** The `/__perf/stage` renderer harness, code-split (loaded only by its route). */
+export const loadPerfStage = (): Promise<{ default: ComponentType }> => import('./stage/PerfStage');

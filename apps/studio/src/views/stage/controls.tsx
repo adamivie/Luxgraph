@@ -154,7 +154,8 @@ function AxisField({
   readonly send: (v: number, gesture: StageGesture | null) => void;
 }) {
   const edit = useGestureEdit(send, value);
-  return <ValueField label={label} value={value} {...rest} {...edit} />;
+  // A finite range enables scrubbing and arrow keys (ValueField needs one).
+  return <ValueField label={label} value={value} min={-10_000} max={10_000} {...rest} {...edit} />;
 }
 
 export function TextRow({

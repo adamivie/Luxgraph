@@ -248,6 +248,27 @@ Each item below lists the Rust request/response shapes. The provisional TS mirro
 
 **Coordination:** B10 and D1 must be coordinated with the M1d team. Their mixer owns clip-slot instances and the meters topic, so B10 should land in their handler module, or with their review.
 
+### 5.1 Backend status (M1c part A)
+
+B1–B9 are implemented and generated into `src/gen/proto.ts`; `src/model/api.ts` keeps only the B10/D1 shapes and a narrowed `SelectionResolveResult`. Protocol types are in `lux-api` (`stage.rs` for B1, B3–B5 and `stage.export_points`; `patch.rs` for B6–B8; `proto.rs` for B2 and B9), the reads in `lux-engine` (`stage_service.rs`, `patch_service.rs`).
+
+| # | Status | Notes |
+|---|---|---|
+| B1 | done | `topo` / `geom` mismatch → `Conflict` with `detail: {kind: "stage", expected, current}` (new `ConflictDetail::Stage`). Bounds are finite (non-finite → 0). |
+| B2 | done | New LXPG sections `node` (bit 16, u32 wire node), `native_xy` (bit 32, 2 × u32), `uv` (bit 64, 2 × f32, NaN = invalid; needs `canvas`, else `InvalidParams`). The flags section is padded to 4 bytes when a later section follows. `pos_local` comes from the compiled prop geometry (`CompiledStage.geometry`). `color` is the prop's single design colour converted to sRGB (white otherwise). **Deviation:** the model has no preview style, so `bulb_m` is half the median spacing of the prop's consecutive nodes, clamped to 4 mm – 25 cm (35 mm for a single node). |
+| B3 | done | `ok` is `boolean` in the generated type (serde has no boolean tags); `api.ts` narrows it to `true` / `false`. `error.offset` is a **byte** offset into `text`, `len` the length of the offending character. |
+| B4 | done | `bounds` is derived from the compiled sampling parameters; `projection` is the projection's `kind`. |
+| B5 | done | LXBM: `"LXBM"`, u32 `w`, u32 `h`, u32 `count` (little-endian, 16-byte header), then `count` × (u32 pixel, u16 x, u16 y). Without `style`, groups and subprops use the precompiled buffer; with one, `buffer_for`. Missing target → `NotFound`. |
+| B6 | done | `target` and `controller` together → `InvalidParams`. The overlay covers the prop's wire runs. |
+| B7a | done | Render overlay on the port's lowest wire node, `len` 1, with the solid component mapped through the port's wire order (no Output command). Cleared by blackout and panic; listed in `engine.status.overlays` as `wire_byte`. A byte beyond the port's channel count → `InvalidParams`. |
+| B7b | done | One `Set` on `/stage/controllers/{c}/ports/{i}/color_order`, one undo entry; `WizardError` → `InvalidParams`. Rate limited like `cmd.apply`. |
+| B8 | done | `runs` / `spans` are omitted unless `detail`. **Mapping:** `overlaps` = the plan reports the run overlapping another (also `spans[].conflict`), `truncated` = the plan addresses fewer nodes than the run's node range asks for, `duplicate` = a mirror run (a second copy of a string), `disabled` = not in the plan or the controller is disabled. |
+| B9a | done | The lock lives in the API hub and is merged into `sys.status` / `engine.status` and the status topic. While set, every `doc.edit` method (WS and REST) gets `ShowLocked` (-32012) unless the caller holds the `show_lock` permission (admin only). |
+| B9b | done | `presence` topic carries full snapshots `{clients: [{client, name, mode, selection, camera?}]}`, so latest-wins delivery is safe; a client's entry is removed when it disconnects. |
+| B10, D1 | **not done** | Owned by the M1d mixer work (coordination rule above); the provisional shapes stay in `api.ts`. |
+
+Also added: `stage.export_points` (WS, read) → `{epoch, csv}`, `GET /api/v1/stage/points.csv`, and `lux-engine export-points` (03 §20 `csv_points`, M1e 03-5). Tests: `crates/lux-api/tests/m1c_api.rs` (permission matrix, show lock, presence), `crates/lux-engine/tests/m1c_api.rs` (every method end to end, wire bytes checked on loopback receivers).
+
 ---
 
 ## 6. Test obligations

@@ -25,7 +25,8 @@ type Ctx2d = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 const GLOW_SCALE = 4;
 
 export function createRaster2d(canvas: OffscreenCanvas | HTMLCanvasElement, maxPoints: number): Raster2d {
-  const ctx = canvas.getContext('2d') as Ctx2d | null;
+  // Branch per canvas type so each `getContext` overload resolves to a 2D context.
+  const ctx: Ctx2d | null = 'transferControlToOffscreen' in canvas ? canvas.getContext('2d') : canvas.getContext('2d');
   if (ctx === null) throw new Error('2D canvas unavailable');
   let geometry: PixelGeometry | null = null;
   let width = 1;

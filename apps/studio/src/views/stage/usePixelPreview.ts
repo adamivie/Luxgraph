@@ -99,9 +99,7 @@ export function usePixelPreview(host: ViewportHost | null): PixelPreviewState {
   const doc = useStageDoc();
   const enabledOrder = useMemo(
     () =>
-      effectiveEmitterOrder(doc).flatMap((e) =>
-        'Prop' in e && doc.props[e.Prop]?.enabled !== false ? [e.Prop] : [],
-      ),
+      effectiveEmitterOrder(doc).flatMap((e) => ('Prop' in e && doc.props[e.Prop]?.enabled !== false ? [e.Prop] : [])),
     [doc],
   );
   const orderRef = useRef(enabledOrder);

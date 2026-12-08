@@ -227,8 +227,11 @@ export function SelectionBuilder({ initial = '', onApply, label = 'Selection que
         </Button>
       </div>
       <p className={css.muted}>
-        Terms: prop:, tag:, group:, model: ({PROP_MODEL_TYPES.slice(0, 3).map((m) => MODEL_LABELS[m]).join(', ')}…),
-        canvas:, region(…); combine with | & - !
+        Terms: prop:, tag:, group:, model: (
+        {PROP_MODEL_TYPES.slice(0, 3)
+          .map((m) => MODEL_LABELS[m])
+          .join(', ')}
+        …), canvas:, region(…); combine with | & - !
       </p>
     </div>
   );

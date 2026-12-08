@@ -414,11 +414,21 @@ fn send_buffer_smaller_than_the_burst_raises_w0424() {
     let rx = receiver();
     let plan = plan_for(rx.local_addr().unwrap().port());
     let mut pkg = OutputRtPackage::build(Arc::clone(&plan));
-    let w0424 = |pkg: &OutputRtPackage| pkg.diagnostics().iter().filter(|d| d.code == "W0424").count();
+    let w0424 = |pkg: &OutputRtPackage| {
+        pkg.diagnostics()
+            .iter()
+            .filter(|d| d.code == "W0424")
+            .count()
+    };
 
     pkg.check_send_buffers_with(|_| Ok(1));
     assert_eq!(w0424(&pkg), 1, "{:?}", pkg.diagnostics());
-    let msg = &pkg.diagnostics().iter().find(|d| d.code == "W0424").unwrap().message;
+    let msg = &pkg
+        .diagnostics()
+        .iter()
+        .find(|d| d.code == "W0424")
+        .unwrap()
+        .message;
     assert!(msg.contains("send buffer of 1 bytes"), "{msg}");
 
     pkg.check_send_buffers_with(|_| Ok(usize::MAX));

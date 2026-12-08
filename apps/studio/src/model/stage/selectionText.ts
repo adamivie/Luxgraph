@@ -298,7 +298,8 @@ export function parseSelectionText(text: string, doc: StageDoc): SelectionParse 
   try {
     return { ok: true, expr: new Parser(text, doc).parse() };
   } catch (err) {
-    if (err instanceof ParseFailure) return { ok: false, error: { offset: err.offset, len: err.len, message: err.message } };
+    if (err instanceof ParseFailure)
+      return { ok: false, error: { offset: err.offset, len: err.len, message: err.message } };
     throw err;
   }
 }

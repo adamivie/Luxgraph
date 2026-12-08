@@ -227,8 +227,8 @@ pub fn emitters(
                 strand_first: e.strand_first,
                 strand_count: e.strand_count,
                 native: [e.native_w, e.native_h],
-                bounds_min: [e.bounds_min[0], e.bounds_min[1], e.bounds_min[2]],
-                bounds_max: [e.bounds_max[0], e.bounds_max[1], e.bounds_max[2]],
+                bounds_min: [0, 1, 2].map(|k| finite(e.bounds_min[k])),
+                bounds_max: [0, 1, 2].map(|k| finite(e.bounds_max[k])),
             })
             .collect(),
     })
@@ -405,8 +405,8 @@ pub fn canvases(show: &CompiledShow, doc: &Document) -> StageCanvasesResult {
                         .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
                         .unwrap_or_default(),
                     resolution: s.sampling.size,
-                    bounds: [min, max],
-                    fit_bounds: s.fit_bounds,
+                    bounds: [min.map(finite), max.map(finite)],
+                    fit_bounds: s.fit_bounds.map(|c| c.map(finite)),
                     members: u32::try_from(s.pixels.len()).unwrap_or(u32::MAX),
                     invalid: u32::try_from(
                         s.uv.iter()
@@ -506,4 +506,10 @@ pub fn export_points(
             &CsvAddresses::new(map, &doc.stage),
         ),
     }
+}
+
+/// JSON has no NaN or infinity (`serde_json` writes `null`): report non-finite bounds as 0 so
+/// the generated `number` types hold.
+fn finite(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
 }

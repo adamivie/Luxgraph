@@ -50,7 +50,11 @@ const PANE_VIEWS: readonly ViewKind[] = ['perspective', 'top', 'front', 'side'];
 const CLICK_PX = 4;
 type Slot = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
 
-function pointer(e: PointerEvent<HTMLElement> | WheelEvent<HTMLElement>, type: PointerLike['type'], rect: DOMRect): PointerLike {
+function pointer(
+  e: PointerEvent<HTMLElement> | WheelEvent<HTMLElement>,
+  type: PointerLike['type'],
+  rect: DOMRect,
+): PointerLike {
   return {
     type,
     x: e.clientX - rect.left,
@@ -155,7 +159,10 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
         const mods = pending.current.get(msg.id);
         pending.current.delete(msg.id);
         if (mods === undefined) break;
-        selectFromEmitters(msg.emitter === null ? [] : [msg.emitter], mods.ctrl ? 'toggle' : mods.shift ? 'add' : 'replace');
+        selectFromEmitters(
+          msg.emitter === null ? [] : [msg.emitter],
+          mods.ctrl ? 'toggle' : mods.shift ? 'add' : 'replace',
+        );
         break;
       }
       case 'pickedRect': {
@@ -242,7 +249,10 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
     if (host === null) return;
     const e = walk === null ? undefined : busState.emitterOfProp.get(walk.prop);
     const r = e === undefined ? undefined : busState.ranges[e];
-    const ranges = walk === null || r === undefined ? new Uint32Array(0) : Uint32Array.of(r.first + walk.node, r.first + walk.node + 1);
+    const ranges =
+      walk === null || r === undefined
+        ? new Uint32Array(0)
+        : Uint32Array.of(r.first + walk.node, r.first + walk.node + 1);
     host.send({ t: 'overlay', layer: 'walk', ranges });
   }, [host, walk, busState.ranges, busState.emitterOfProp]);
 
@@ -290,7 +300,11 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
       ? centroid(
           gizmoProps.map((p) => {
             const w = worldMatrix(doc, p);
-            return { translation: [w[12] ?? 0, w[13] ?? 0, w[14] ?? 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] } satisfies Transform3;
+            return {
+              translation: [w[12] ?? 0, w[13] ?? 0, w[14] ?? 0],
+              rotation: [0, 0, 0, 1],
+              scale: [1, 1, 1],
+            } satisfies Transform3;
           }),
         )
       : null;
@@ -303,7 +317,9 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
     const unit: Vec3 = axis === 'x' ? [1, 0, 0] : axis === 'y' ? [0, 1, 0] : axis === 'z' ? [0, 0, 1] : [1, 0, 0];
     const tip = toScreen([anchor[0] + unit[0], anchor[1] + unit[1], anchor[2] + unit[2]]);
     const axisPx: readonly [number, number] = tip === null ? [80, 0] : [tip[0] - anchorPx[0], tip[1] - anchorPx[1]];
-    const start: readonly Transform3[] = gizmoProps.map((p) => doc.props[p]?.transform ?? { translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] });
+    const start: readonly Transform3[] = gizmoProps.map(
+      (p) => doc.props[p]?.transform ?? { translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] },
+    );
     const gesture = beginGesture(services);
     const label = mode === 'move' ? 'Move' : mode === 'rotate' ? 'Rotate' : 'Scale';
     const drag = new GizmoDrag(
@@ -418,7 +434,8 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
       return;
     }
     if (isDrawTool && draw.t !== 'idle') {
-      const ev = e.key === 'Enter' ? 'enter' : e.key === 'Escape' ? 'escape' : e.key === 'Backspace' ? 'backspace' : null;
+      const ev =
+        e.key === 'Enter' ? 'enter' : e.key === 'Escape' ? 'escape' : e.key === 'Backspace' ? 'backspace' : null;
       if (ev !== null) {
         e.preventDefault();
         drawStep({ t: ev });
@@ -430,7 +447,11 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
       e.preventDefault();
       if (e.ctrlKey || e.metaKey) {
         store.getState().saveBookmark(slot, camera);
-        services.toasts.push({ severity: 'info', message: `Saved camera bookmark ${String(slot)}.`, key: 'stage:bookmark' });
+        services.toasts.push({
+          severity: 'info',
+          message: `Saved camera bookmark ${String(slot)}.`,
+          key: 'stage:bookmark',
+        });
       } else {
         const cam = bookmarks[slot];
         if (cam !== undefined) host?.send({ t: 'camera', cam, animateMs: 200 });
@@ -438,7 +459,16 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
       return;
     }
     // Keyboard camera: arrows orbit, Shift+arrows pan, +/- zoom (07 §22.1 keyboard paths).
-    const step = e.key === 'ArrowLeft' ? [-20, 0] : e.key === 'ArrowRight' ? [20, 0] : e.key === 'ArrowUp' ? [0, -20] : e.key === 'ArrowDown' ? [0, 20] : null;
+    const step =
+      e.key === 'ArrowLeft'
+        ? [-20, 0]
+        : e.key === 'ArrowRight'
+          ? [20, 0]
+          : e.key === 'ArrowUp'
+            ? [0, -20]
+            : e.key === 'ArrowDown'
+              ? [0, 20]
+              : null;
     if (step !== null && host !== null) {
       e.preventDefault();
       const cx = size.w / 2;
@@ -447,12 +477,24 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
       const buttons = e.shiftKey ? 4 : 1;
       host.send({ t: 'input', ev: { type: 'down', x: cx, y: cy, buttons, ...base } });
       host.send({ t: 'input', ev: { type: 'move', x: cx + (step[0] ?? 0), y: cy + (step[1] ?? 0), buttons, ...base } });
-      host.send({ t: 'input', ev: { type: 'up', x: cx + (step[0] ?? 0), y: cy + (step[1] ?? 0), buttons: 0, ...base } });
+      host.send({
+        t: 'input',
+        ev: { type: 'up', x: cx + (step[0] ?? 0), y: cy + (step[1] ?? 0), buttons: 0, ...base },
+      });
     } else if ((e.key === '+' || e.key === '=' || e.key === '-') && host !== null) {
       e.preventDefault();
       host.send({
         t: 'input',
-        ev: { type: 'wheel', x: size.w / 2, y: size.h / 2, buttons: 0, shift: false, alt: false, ctrl: false, deltaY: e.key === '-' ? 120 : -120 },
+        ev: {
+          type: 'wheel',
+          x: size.w / 2,
+          y: size.h / 2,
+          buttons: 0,
+          shift: false,
+          alt: false,
+          ctrl: false,
+          deltaY: e.key === '-' ? 120 : -120,
+        },
       });
     }
   };
@@ -468,9 +510,19 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
     return `${prop.name} · node ${String(hoverPixel.pixel - r.first + 1)} · pixel ${String(hoverPixel.pixel + 1)}`;
   })();
   const status = error !== null ? 'unavailable' : preview.status;
-  const draft = draw.t === 'polyline' ? draw.points : draw.t === 'matrix' && draw.from !== null ? [draw.from, draw.to ?? draw.from] : draw.t === 'measure' && draw.a !== null ? [draw.a, draw.b ?? draw.a] : [];
+  const draft =
+    draw.t === 'polyline'
+      ? draw.points
+      : draw.t === 'matrix' && draw.from !== null
+        ? [draw.from, draw.to ?? draw.from]
+        : draw.t === 'measure' && draw.a !== null
+          ? [draw.a, draw.b ?? draw.a]
+          : [];
   const draftPx = draft.map(toScreen).filter((q): q is readonly [number, number] => q !== null);
-  const measure = draw.t === 'measure' && draw.a !== null && draw.b !== null ? Math.hypot(draw.b[0] - draw.a[0], draw.b[1] - draw.a[1], draw.b[2] - draw.a[2]) : null;
+  const measure =
+    draw.t === 'measure' && draw.a !== null && draw.b !== null
+      ? Math.hypot(draw.b[0] - draw.a[0], draw.b[1] - draw.a[1], draw.b[2] - draw.a[2])
+      : null;
 
   const axes: readonly { axis: 'x' | 'y' | 'z'; colour: string; dir: Vec3 }[] = [
     { axis: 'x', colour: tokens.color.state.error, dir: [1, 0, 0] },
@@ -533,7 +585,11 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
           {anchorPx !== null && anchor !== null && (
             <g aria-label={`${tool} gizmo`}>
               {axes.map((a) => {
-                const tip = toScreen([anchor[0] + a.dir[0] * 0.5, anchor[1] + a.dir[1] * 0.5, anchor[2] + a.dir[2] * 0.5]);
+                const tip = toScreen([
+                  anchor[0] + a.dir[0] * 0.5,
+                  anchor[1] + a.dir[1] * 0.5,
+                  anchor[2] + a.dir[2] * 0.5,
+                ]);
                 if (tip === null) return null;
                 const len = Math.hypot(tip[0] - anchorPx[0], tip[1] - anchorPx[1]);
                 const k = len < 1 ? 0 : 70 / len;
@@ -555,7 +611,11 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
                       stroke={a.colour}
                       strokeWidth={2}
                       onPointerDown={(e) => {
-                        startGizmo(e, tool === 'rotate' ? 'rotate' : tool === 'scale' ? 'scale' : 'move', tool === 'scale' ? 'screen' : a.axis);
+                        startGizmo(
+                          e,
+                          tool === 'rotate' ? 'rotate' : tool === 'scale' ? 'scale' : 'move',
+                          tool === 'scale' ? 'screen' : a.axis,
+                        );
                       }}
                     />
                   </g>
@@ -567,7 +627,9 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
         </svg>
       </div>
       <div className={css.overlayTopLeft}>
-        <span className={css.chip}>{pane === 0 ? (camera.kind === 'perspective' ? 'Perspective' : camera.kind) : (PANE_VIEWS[pane] ?? '')}</span>
+        <span className={css.chip}>
+          {pane === 0 ? (camera.kind === 'perspective' ? 'Perspective' : camera.kind) : (PANE_VIEWS[pane] ?? '')}
+        </span>
         {ready !== null && <span className={css.chip}>{ready === 'webgpu' ? 'WebGPU' : 'WebGL2'}</span>}
         {preview.effective !== '' && <span className={css.chip}>{preview.effective}</span>}
       </div>
@@ -590,8 +652,8 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
       {propCount === 0 && (
         <div className={css.empty}>
           <p>
-            The stage is empty. Pick the place tool (A) and click to drop a {MODEL_LABELS[placeModel].toLowerCase()}, draw a polyline (D) or a matrix (M),
-            or import a point list.
+            The stage is empty. Pick the place tool (A) and click to drop a {MODEL_LABELS[placeModel].toLowerCase()},
+            draw a polyline (D) or a matrix (M), or import a point list.
           </p>
         </div>
       )}

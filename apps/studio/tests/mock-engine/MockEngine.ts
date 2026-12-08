@@ -61,6 +61,7 @@ import {
 
 import { convertLive, type DocBinding, docBindingOf, demoDocument, emptyDocument, liveSlotsOf } from './demoProject';
 import { encodeMessage, encodeValuesPayload, KIND, type ValuesEntry } from './lxb1Encoder';
+import { expandStageCommand, stageGeometry, touchesLayout } from './mockStage';
 
 type Json = unknown;
 
@@ -261,8 +262,9 @@ interface UndoEntry {
   readonly label: string;
   readonly origin: Origin;
   readonly at: number;
-  readonly forward: readonly PatchOp[];
-  readonly inverse: readonly PatchOp[];
+  /** Mutable so a gesture's grouped commands coalesce into one entry. */
+  readonly forward: PatchOp[];
+  readonly inverse: PatchOp[];
 }
 
 interface OpenGesture {
@@ -313,6 +315,10 @@ export class MockEngine {
   private readonly undoStack: UndoEntry[] = [];
   private readonly redoStack: UndoEntry[] = [];
   private nextEntry = 1;
+  /** Open gesture key → the undo entry its grouped commands coalesce into (stage agent). */
+  private readonly gestureEntries = new Map<string, number>();
+  private stageTopo = 1n;
+  private stageGeom = 1n;
   private readonly held: (() => void)[] = [];
   private nextClientId = FIRST_CLIENT_ID;
   private nextSession = 1;
@@ -654,6 +660,8 @@ export class MockEngine {
         if (p['force_keyframe'] === true) st.forceKeyframes++;
         return {};
       }
+      case 'stage.pixel_geometry':
+        return this.pixelGeometry();
       case 'gesture.begin':
         return this.gestureBegin(p, c);
       case 'gesture.end':
@@ -874,6 +882,7 @@ export class MockEngine {
     if (cached !== undefined) return cached;
     if (this.readOnly) throw RpcFailure.forbidden('doc.edit (the project is read-only)');
     const commands = Array.isArray(p['commands']) ? p['commands'] : [];
+    if (commands.some((cmd) => isRec(cmd) && cmd['kind'] === 'stage')) return this.applyStage(p, c, commands);
     const sets = commands.map((cmd, index) => {
       if (!isRec(cmd) || cmd['kind'] !== 'set' || !isRec(cmd['args']) || typeof cmd['args']['path'] !== 'string')
         throw RpcFailure.invalidParams('unsupported command');
@@ -889,10 +898,73 @@ export class MockEngine {
     });
     const label = typeof p['label'] === 'string' ? p['label'] : setBatchLabel(sets.map((x) => x.path));
     const origin = this.originOf(c);
-    const { patch, entry } = this.execute(sets, origin, label, p['undo'] !== 'skip', seq, s);
+    const { patch, entry } = this.execute(sets, origin, label, p['undo'] !== 'skip', seq, s, this.groupKey(p, s));
     const result: ApplyResult = { rev: patch.rev, created: [], undo_entry: entry, diagnostics: [] };
     if (seq !== 0) s.dedupe.set(seq, result);
     return result;
+  }
+
+  /** The open gesture an envelope's `group` names, if any. */
+  private groupKey(p: Record<string, unknown>, s: Session): string | null {
+    const g = p['group'];
+    if (!isRec(g) || typeof g['gesture'] !== 'number') return null;
+    return `${String(s.clientId)}:${String(g['gesture'])}`;
+  }
+
+  /** `cmd.apply` with stage commands: expanded in order against the evolving document (stage agent). */
+  private applyStage(p: Record<string, unknown>, c: Conn, commands: readonly unknown[]): ApplyResult {
+    const s = this.sessionOf(c);
+    const seq = Number(p['seq']);
+    const before = clone(this.doc);
+    const sets: { path: string; value: Json }[] = [];
+    try {
+      commands.forEach((cmd, index) => {
+        let expanded: { path: string; value: Json }[];
+        if (isRec(cmd) && cmd['kind'] === 'set' && isRec(cmd['args']) && typeof cmd['args']['path'] === 'string')
+          expanded = [{ path: cmd['args']['path'], value: cmd['args']['value'] }];
+        else {
+          try {
+            expanded = expandStageCommand(this.doc, isRec(cmd) ? cmd['args'] : null);
+          } catch (err) {
+            throw new RpcFailure(-32010, 'validation failed', {
+              code: 'ValidationFailed',
+              index,
+              reason: { Other: { message: err instanceof Error ? err.message : String(err) } },
+            });
+          }
+        }
+        // Later commands see earlier ones (the engine applies a batch sequentially).
+        for (const x of expanded)
+          this.applyOp(
+            x.value === undefined ? { op: 'remove', path: x.path } : { op: 'add', path: x.path, value: x.value },
+          );
+        sets.push(...expanded);
+      });
+    } finally {
+      this.doc = before;
+    }
+    if (p['dry_run'] === true) return { rev: this.rev, created: [], undo_entry: null, diagnostics: [] };
+    const label = typeof p['label'] === 'string' ? p['label'] : 'Edit stage';
+    const { patch, entry } = this.execute(
+      sets,
+      this.originOf(c),
+      label,
+      p['undo'] !== 'skip',
+      seq,
+      s,
+      this.groupKey(p, s),
+    );
+    const result: ApplyResult = { rev: patch.rev, created: [], undo_entry: entry, diagnostics: [] };
+    if (seq !== 0) s.dedupe.set(seq, result);
+    return result;
+  }
+
+  /** `stage.pixel_geometry`: LXPG of the current props (base64 over WS). */
+  private pixelGeometry(): Json {
+    const buf = new Uint8Array(stageGeometry(this.doc, this.stageTopo, this.stageGeom));
+    let bin = '';
+    for (const b of buf) bin += String.fromCharCode(b);
+    return { encoding: 'base64', data: btoa(bin) };
   }
 
   /** Applies `set`s as one batch: one patch, optionally one undo entry. */
@@ -903,6 +975,7 @@ export class MockEngine {
     record: boolean,
     seq: number | null,
     originSession: Session | null,
+    group: string | null = null,
   ): { patch: MockPatch; entry: number | null } {
     const forward: PatchOp[] = [];
     const inverse: PatchOp[] = [];
@@ -910,6 +983,15 @@ export class MockEngine {
     try {
       for (const { path, value } of sets) {
         const prev = this.getAt(path);
+        if (value === undefined) {
+          // A stage removal (stage agent).
+          if (prev === undefined) continue;
+          const op: PatchOp = { op: 'remove', path };
+          inverse.unshift({ op: 'add', path, value: clone(prev) });
+          this.applyOp(op);
+          forward.push(op);
+          continue;
+        }
         const op: PatchOp = prev === undefined ? { op: 'add', path, value } : { op: 'replace', path, value };
         inverse.unshift(prev === undefined ? { op: 'remove', path } : { op: 'replace', path, value: clone(prev) });
         this.applyOp(op);
@@ -921,9 +1003,22 @@ export class MockEngine {
     }
     const patchOrigin: PatchOrigin = { client: origin.client, kind: origin.kind, label, seq };
     const patch = this.commitPatch(forward, patchOrigin, originSession);
+    if (forward.some((op) => touchesLayout(op.path))) {
+      this.stageTopo += 1n;
+      this.stageGeom += 1n;
+      this.publish('stage.layout', { topo_version: Number(this.stageTopo), geom_version: Number(this.stageGeom) });
+    }
     let entry: number | null = null;
-    if (record) {
+    const open = group === null ? undefined : this.gestureEntries.get(group);
+    const top = this.undoStack[this.undoStack.length - 1];
+    if (record && open !== undefined && top?.id === open) {
+      // One undo entry per gesture: grouped commands coalesce (01 §6.5).
+      entry = open;
+      top.forward.push(...forward);
+      top.inverse.unshift(...inverse);
+    } else if (record) {
       entry = this.nextEntry++;
+      if (group !== null) this.gestureEntries.set(group, entry);
       this.undoStack.push({ id: entry, label, origin, at: this.wall(), forward, inverse });
       this.redoStack.length = 0;
       this.publish('history.changed', this.historyChanged());
@@ -1053,6 +1148,7 @@ export class MockEngine {
   private gestureEnd(p: Record<string, unknown>, c: Conn): ApplyResult | Record<string, never> {
     const s = this.sessionOf(c);
     const key = `${String(s.clientId)}:${String(gestureIdOf(p))}`;
+    this.gestureEntries.delete(key);
     const g = this.gestures.get(key);
     if (g === undefined) throw RpcFailure.notFound('group', '');
     const sets = this.finishGesture(key, g, p['commit'] === true && isRec(p['final']) ? p['final'] : null);

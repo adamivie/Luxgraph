@@ -33,7 +33,14 @@ export interface WirePoint {
 }
 
 /** Projects world positions to the two axes with the largest extent, fitted into `w × h`. */
-export function wirePicture(pos: Float32Array, first: number, len: number, w: number, h: number, pad: number): WirePoint[] {
+export function wirePicture(
+  pos: Float32Array,
+  first: number,
+  len: number,
+  w: number,
+  h: number,
+  pad: number,
+): WirePoint[] {
   const min = [Infinity, Infinity, Infinity];
   const max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < len; i += 1)
@@ -47,7 +54,8 @@ export function wirePicture(pos: Float32Array, first: number, len: number, w: nu
   // Prefer X/Y (front view); fall back to the widest pair for flat props in other planes.
   const order = [0, 1, 2].sort((a, b) => (ext[b] ?? 0) - (ext[a] ?? 0));
   let [ax, ay] = [0, 1];
-  if ((ext[0] ?? 0) === 0 || (ext[1] ?? 0) === 0) [ax, ay] = [order[0] ?? 0, order[1] ?? 1].sort((a, b) => a - b) as [number, number];
+  if ((ext[0] ?? 0) === 0 || (ext[1] ?? 0) === 0)
+    [ax, ay] = [order[0] ?? 0, order[1] ?? 1].sort((a, b) => a - b) as [number, number];
   const ex = Math.max(ext[ax] ?? 0, 1e-6);
   const ey = Math.max(ext[ay] ?? 0, 1e-6);
   const scale = Math.min((w - 2 * pad) / ex, (h - 2 * pad) / ey);
@@ -123,7 +131,15 @@ export function WiringOverlay({ prop }: WiringOverlayProps) {
         style={{ display: 'block', background: vars.color.well.fill, borderRadius: vars.radius.md }}
       >
         <defs>
-          <marker id={`${scrubId}-arrow`} viewBox="0 0 6 6" refX="5" refY="3" markerWidth="5" markerHeight="5" orient="auto">
+          <marker
+            id={`${scrubId}-arrow`}
+            viewBox="0 0 6 6"
+            refX="5"
+            refY="3"
+            markerWidth="5"
+            markerHeight="5"
+            orient="auto"
+          >
             <path d="M0,0 L6,3 L0,6 z" fill={vars.color.text.secondary} />
           </marker>
         </defs>
@@ -205,7 +221,9 @@ export function WiringOverlay({ prop }: WiringOverlayProps) {
               store.getState().setWalk(v === 0 ? null : { prop, node: v - 1 });
             }}
           />
-          <span className={css.rowMeta}>{node === null ? 'Off' : `${String(node + 1)} / ${String(points.length)}`}</span>
+          <span className={css.rowMeta}>
+            {node === null ? 'Off' : `${String(node + 1)} / ${String(points.length)}`}
+          </span>
         </div>
       </div>
     </div>

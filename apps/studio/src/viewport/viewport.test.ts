@@ -261,7 +261,11 @@ describe('geometry cache', () => {
     const signals: AbortSignal[] = [];
     const fetch = vi.fn((_k: GeometryKey, signal: AbortSignal) => {
       signals.push(signal);
-      return new Promise<ArrayBuffer>((resolve) => setTimeout(() => resolve(new ArrayBuffer(8)), 5));
+      return new Promise<ArrayBuffer>((resolve) => {
+        setTimeout(() => {
+          resolve(new ArrayBuffer(8));
+        }, 5);
+      });
     });
     const cache = new PixelGeometryCache(fetch, { maxEntries: 2, settleMs: 0 });
     const a = cache.get(key(1n));

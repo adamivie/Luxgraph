@@ -1249,7 +1249,7 @@ mod tests {
         };
         let cmd = edit_command(&FixEdit::SetStart {
             run: at,
-            start: lux_model::doc::patch::StartAddress::Auto,
+            start: StartAddress::Auto,
         })
         .unwrap_or_else(|e| panic!("{e}"));
         assert!(matches!(

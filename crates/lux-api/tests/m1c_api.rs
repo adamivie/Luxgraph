@@ -19,8 +19,10 @@ const OPERATOR: &str = "test-operator-token-0123456789abcdefghijklmno";
 
 fn start() -> (ApiServer, Arc<common::FakeEngine>) {
     let engine = fake_engine();
-    let mut config = ServerConfig::default();
-    config.bind = "127.0.0.1:0".parse().unwrap();
+    let config = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ..ServerConfig::default()
+    };
     let mut tokens = TokenSet::with_owner_token(TOKEN).unwrap();
     tokens.add(TokenRecord::new("editor", "editor", EDITOR).unwrap());
     tokens.add(TokenRecord::new("viewer", "viewer", VIEWER).unwrap());

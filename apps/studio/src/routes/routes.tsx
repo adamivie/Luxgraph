@@ -2,7 +2,7 @@ import { type ComponentType, lazy, type LazyExoticComponent } from 'react';
 
 import { type RouteDef } from '@/router';
 import { MODES, ShellContributionsProvider, StudioShell, TAB_MODES } from '@/shell';
-import { WORKBENCH } from '@/views';
+import { loadPerfStage, WORKBENCH } from '@/views';
 
 export interface AppRoute extends RouteDef {
   /** Document title suffix shown while the route is active. */
@@ -33,4 +33,6 @@ export const routes: readonly AppRoute[] = [
   { path: '/', title: 'Studio', component: Workspace },
   ...TAB_MODES.map((m) => ({ path: MODES[m].path, title: 'Studio', component: Workspace })),
   { path: '/design', title: 'Design system', component: lazy(() => import('@/design/DesignSystemPage')) },
+  /** Renderer perf harness (synthetic 1 M-pixel stream, docs/dev/M1c-frontend.md §7), loaded on demand. */
+  { path: '/__perf/stage', title: 'Stage perf', component: lazy(loadPerfStage) },
 ];

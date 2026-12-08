@@ -39,7 +39,12 @@ export function detectFormat(name: string, text: string): ImportFormat | null {
   if (lower.includes('networks') && lower.endsWith('.xml')) return 'xlights_networks';
   if (lower.endsWith('.csv') || lower.endsWith('.json') || lower.endsWith('.txt')) return 'points';
   const t = text.trimStart();
-  if (t.startsWith('<')) return t.includes('<networks') ? 'xlights_networks' : t.includes('<xrgb') ? 'xlights_rgb_effects' : 'xlights_xmodel';
+  if (t.startsWith('<'))
+    return t.includes('<networks')
+      ? 'xlights_networks'
+      : t.includes('<xrgb')
+        ? 'xlights_rgb_effects'
+        : 'xlights_xmodel';
   if (t.startsWith('[') || t.startsWith('{') || /^[\s\d.,;+-eExyzXYZ]+$/.test(t.slice(0, 512))) return 'points';
   return null;
 }
@@ -62,10 +67,15 @@ export function parsePoints(text: string): [number, number, number][] | string {
       const v = Array.isArray(p)
         ? (p as unknown[])
         : typeof p === 'object' && p !== null
-          ? [(p as Record<string, unknown>)['x'], (p as Record<string, unknown>)['y'], (p as Record<string, unknown>)['z'] ?? 0]
+          ? [
+              (p as Record<string, unknown>)['x'],
+              (p as Record<string, unknown>)['y'],
+              (p as Record<string, unknown>)['z'] ?? 0,
+            ]
           : [];
       const [x, y, z = 0] = v;
-      if (typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number') return `Point ${String(out.length + 1)} is not numeric.`;
+      if (typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number')
+        return `Point ${String(out.length + 1)} is not numeric.`;
       out.push([x, y, z]);
     }
     return out;
@@ -88,17 +98,31 @@ export function parsePoints(text: string): [number, number, number][] | string {
 }
 
 /** Points in metres, Y up, as the engine's points CSV. */
-export function pointsCsv(points: readonly (readonly [number, number, number])[], units: ImportUnits, scale: number, axes: ImportAxes): string {
+export function pointsCsv(
+  points: readonly (readonly [number, number, number])[],
+  units: ImportUnits,
+  scale: number,
+  axes: ImportAxes,
+): string {
   const k = UNIT_M[units] * scale;
   const fmt = (n: number): string => String(Math.round(n * 1e6) / 1e6);
-  const rows = points.map(([x, y, z]) => (axes === 'z_up' ? [x * k, z * k, -y * k] : [x * k, y * k, z * k]).map(fmt).join(','));
+  const rows = points.map(([x, y, z]) =>
+    (axes === 'z_up' ? [x * k, z * k, -y * k] : [x * k, y * k, z * k]).map(fmt).join(','),
+  );
   return `x,y,z\n${rows.join('\n')}\n`;
 }
 
 type Stage =
   | { readonly k: 'pick' }
   | { readonly k: 'options'; readonly name: string; readonly text: string; readonly format: ImportFormat }
-  | { readonly k: 'review'; readonly name: string; readonly format: ImportFormat; readonly data: string; readonly ok: boolean; readonly report: readonly string[] };
+  | {
+      readonly k: 'review';
+      readonly name: string;
+      readonly format: ImportFormat;
+      readonly data: string;
+      readonly ok: boolean;
+      readonly report: readonly string[];
+    };
 
 const FORMAT_LABELS: Readonly<Record<ImportFormat, string>> = {
   points: 'Point list (CSV / JSON)',
@@ -165,7 +189,14 @@ export function ImportDialog({ open, onClose, file }: ImportDialogProps) {
     }
     const client = services.host.connection?.client;
     if (client === undefined) {
-      setStage({ k: 'review', name: s.name, format: s.format, data, ok: false, report: ['Not connected to the engine.'] });
+      setStage({
+        k: 'review',
+        name: s.name,
+        format: s.format,
+        data,
+        ok: false,
+        report: ['Not connected to the engine.'],
+      });
       return;
     }
     setBusy(true);
@@ -197,7 +228,10 @@ export function ImportDialog({ open, onClose, file }: ImportDialogProps) {
     if (sync === undefined) return;
     setBusy(true);
     try {
-      await sync.submit({ commands: [stageCommand({ op: 'import', format: s.format, data: s.data })], label: `Import ${s.name}` });
+      await sync.submit({
+        commands: [stageCommand({ op: 'import', format: s.format, data: s.data })],
+        label: `Import ${s.name}`,
+      });
       emitStageEvent(store, { t: 'frame', what: 'all' });
       close();
     } catch (err) {
@@ -246,7 +280,9 @@ export function ImportDialog({ open, onClose, file }: ImportDialogProps) {
             if (f !== undefined) void load(f);
           }}
         >
-          <p>Drop a file here, or choose one. Point lists (CSV or JSON, one x, y, z per row) become a point-cloud prop.</p>
+          <p>
+            Drop a file here, or choose one. Point lists (CSV or JSON, one x, y, z per row) become a point-cloud prop.
+          </p>
           <label htmlFor={fileId} className={css.sectionTitle}>
             File
           </label>
@@ -316,7 +352,9 @@ export function ImportDialog({ open, onClose, file }: ImportDialogProps) {
               </Row>
             </>
           ) : (
-            <p className={css.muted}>xLights files are sent to the engine as they are; it reports what it can import.</p>
+            <p className={css.muted}>
+              xLights files are sent to the engine as they are; it reports what it can import.
+            </p>
           )}
         </div>
       )}

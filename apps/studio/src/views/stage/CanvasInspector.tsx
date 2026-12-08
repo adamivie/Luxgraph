@@ -215,7 +215,11 @@ function CanvasForm({ c, info }: { readonly c: Canvas; readonly info: CanvasInfo
             { value: 'fixed', label: 'Fixed' },
           ]}
           onChange={(k) => {
-            set('resolution', k === 'auto' ? { kind: 'auto', max: 512 } : { kind: 'fixed', w: 128, h: 64 }, 'Canvas resolution');
+            set(
+              'resolution',
+              k === 'auto' ? { kind: 'auto', max: 512 } : { kind: 'fixed', w: 128, h: 64 },
+              'Canvas resolution',
+            );
           }}
         />
         {c.resolution.kind === 'auto' ? (
@@ -279,7 +283,11 @@ function CanvasForm({ c, info }: { readonly c: Canvas; readonly info: CanvasInfo
             { value: 'area', label: 'Area' },
           ]}
           onChange={(k) => {
-            set('filter', k === 'auto' ? null : k === 'area' ? { kind: 'area', taps: 4 } : { kind: k }, 'Canvas filter');
+            set(
+              'filter',
+              k === 'auto' ? null : k === 'area' ? { kind: 'area', taps: 4 } : { kind: k },
+              'Canvas filter',
+            );
           }}
         />
         <SelectRow

@@ -55,9 +55,9 @@ fn wait_packet(cap: &Capture, what: &str, mut want: impl FnMut(Protocol, u16, &[
             continue;
         };
         let ok = match decode(p, &b) {
-            Ok(Decoded::SacnData { universe, data, .. } | Decoded::ArtDmx { universe, data, .. }) => {
-                want(p, universe, data)
-            }
+            Ok(
+                Decoded::SacnData { universe, data, .. } | Decoded::ArtDmx { universe, data, .. },
+            ) => want(p, universe, data),
             _ => false,
         };
         if ok {
@@ -99,17 +99,34 @@ async fn stage_queries() {
 
     // B2: LXPG with prop-local positions, wire nodes, native cells, bulb size and colour.
     let fields = "pos,emitter,flags,pos_local,node,native_xy";
-    let blob = c.ok("stage.pixel_geometry", json!({"fields": fields})).await;
+    let blob = c
+        .ok("stage.pixel_geometry", json!({"fields": fields}))
+        .await;
     let (g, f) = PixelGeometry::decode(&bytes_of(&blob)).unwrap();
     assert_eq!(f, LxpgFields::parse(Some(fields)).unwrap());
     assert_eq!(g.len() as u64, total);
-    assert_eq!(&g.node[..GOLDEN_LINE_PX], &(0..GOLDEN_LINE_PX as u32).collect::<Vec<_>>()[..]);
-    assert!(g.emitters.iter().all(|e| e.bulb_m > 0.0 && e.color_rgb == 0x00FF_FFFF));
+    assert_eq!(
+        &g.node[..GOLDEN_LINE_PX],
+        &(0..GOLDEN_LINE_PX as u32).collect::<Vec<_>>()[..]
+    );
+    assert!(
+        g.emitters
+            .iter()
+            .all(|e| e.bulb_m > 0.0 && e.color_rgb == 0x00FF_FFFF)
+    );
     // The line's local positions run along x around its own origin; its world positions are
     // offset by the prop transform (pos_local is not a copy of pos).
-    assert!(g.pos_local[..GOLDEN_LINE_PX].iter().all(|p| p.iter().all(|c| c.is_finite())));
+    assert!(
+        g.pos_local[..GOLDEN_LINE_PX]
+            .iter()
+            .all(|p| p.iter().all(|c| c.is_finite()))
+    );
     assert_ne!(g.pos_local, g.pos, "pos_local must be prop-local");
-    assert!(g.native_xy[GOLDEN_LINE_PX..].iter().all(|xy| xy[0] < 4 && xy[1] < 2));
+    assert!(
+        g.native_xy[GOLDEN_LINE_PX..]
+            .iter()
+            .all(|xy| xy[0] < 4 && xy[1] < 2)
+    );
     // A stale geometry version is refused.
     let stale = c
         .call("stage.pixel_geometry", json!({"geom": g.geom_version + 7}))
@@ -117,20 +134,32 @@ async fn stage_queries() {
     assert_eq!(stale["error"]["code"], -32009, "{stale}");
 
     // B3: selection resolve, canonical text, errors with offsets.
-    let all = c.ok("stage.selection.resolve", json!({"text": "all"})).await;
+    let all = c
+        .ok("stage.selection.resolve", json!({"text": "all"}))
+        .await;
     assert_eq!(all["ok"], true);
     assert_eq!(all["count"], total);
     assert_eq!(all["emitters"], 2);
     assert_eq!(all["ranges"], json!([[0, total]]));
     assert_eq!(all["dynamic"], false);
-    let tag = c.ok("stage.selection.resolve", json!({"text": "tag:mat", "ranges_limit": 1})).await;
+    let tag = c
+        .ok(
+            "stage.selection.resolve",
+            json!({"text": "tag:mat", "ranges_limit": 1}),
+        )
+        .await;
     assert_eq!(tag["dynamic"], true, "{tag}");
     assert_eq!(tag["count"], GOLDEN_MATRIX_PX as u64, "{tag}");
     let by_expr = c
-        .ok("stage.selection.resolve", json!({"expr": tag["expr"].clone()}))
+        .ok(
+            "stage.selection.resolve",
+            json!({"expr": tag["expr"].clone()}),
+        )
         .await;
     assert_eq!(by_expr["count"], tag["count"]);
-    let bad = c.ok("stage.selection.resolve", json!({"text": "all | ("})).await;
+    let bad = c
+        .ok("stage.selection.resolve", json!({"text": "all | ("}))
+        .await;
     assert_eq!(bad["ok"], false, "{bad}");
     assert!(bad["error"]["offset"].as_u64().unwrap() <= 7, "{bad}");
 
@@ -169,7 +198,10 @@ async fn stage_queries() {
     assert_eq!(info["members"], total);
     assert!(info["resolution"][0].as_u64().unwrap() > 0, "{cv}");
     let uv = c
-        .ok("stage.pixel_geometry", json!({"fields": "uv", "canvas": CANVAS}))
+        .ok(
+            "stage.pixel_geometry",
+            json!({"fields": "uv", "canvas": CANVAS}),
+        )
         .await;
     let (g, _) = PixelGeometry::decode(&bytes_of(&uv)).unwrap();
     assert_eq!(g.uv.len() as u64, total);
@@ -199,11 +231,20 @@ async fn stage_queries() {
     let csv = c.ok("stage.export_points", json!({})).await;
     let text = csv["csv"].as_str().unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines[0], "name,node,x,y,z,strand,controller,port,universe,channel");
+    assert_eq!(
+        lines[0],
+        "name,node,x,y,z,strand,controller,port,universe,channel"
+    );
     assert_eq!(lines.len() as u64, total + 1);
     assert!(lines[1].ends_with(",0,7,1"), "{text}");
-    assert!(lines.iter().any(|l| l.contains("Matrix DDP RGBW,0,,")), "{text}");
-    assert!(lines.iter().any(|l| l.contains("Matrix Art-Net,0,3,")), "{text}");
+    assert!(
+        lines.iter().any(|l| l.contains("Matrix DDP RGBW,0,,")),
+        "{text}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("Matrix Art-Net,0,3,")),
+        "{text}"
+    );
 
     drop(c);
     let report = served.stop();
@@ -266,13 +307,17 @@ async fn patch_mode_additions_on_the_wire() {
         if s["overlays"].as_array().is_none_or(Vec::is_empty) {
             break;
         }
-        assert!(Instant::now() < deadline, "wire byte survived blackout: {s}");
+        assert!(
+            Instant::now() < deadline,
+            "wire byte survived blackout: {s}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     c.ok("output.blackout", json!({"on": false})).await;
 
     // B7b: the answers become the colour order in one undo entry.
-    let path = json!({"path": "/stage/controllers/".to_owned() + C_ARTNET + "/ports/0/color_order"});
+    let path =
+        json!({"path": "/stage/controllers/".to_owned() + C_ARTNET + "/ports/0/color_order"});
     let before = c.ok("doc.get", path.clone()).await;
     assert_eq!(before["value"], "Grb", "{before}");
     let r = c
@@ -296,9 +341,15 @@ async fn patch_mode_additions_on_the_wire() {
 
     // B8: per-run rows and universe spans.
     let plain = c.ok("patch.summary", json!({"controller": C_SACN})).await;
-    assert!(plain["controllers"][0]["ports"][0].get("runs").is_none(), "{plain}");
+    assert!(
+        plain["controllers"][0]["ports"][0].get("runs").is_none(),
+        "{plain}"
+    );
     let s = c
-        .ok("patch.summary", json!({"controller": C_SACN, "detail": true}))
+        .ok(
+            "patch.summary",
+            json!({"controller": C_SACN, "detail": true}),
+        )
         .await;
     let run = &s["controllers"][0]["ports"][0]["runs"][0];
     assert_eq!(run["kind"], "string", "{s}");
@@ -314,7 +365,10 @@ async fn patch_mode_additions_on_the_wire() {
     assert_eq!(span["len"], GOLDEN_LINE_PX as u64 * 3);
     assert_eq!(span["conflict"], false);
     let ddp = c
-        .ok("patch.summary", json!({"controller": C_DDP, "detail": true}))
+        .ok(
+            "patch.summary",
+            json!({"controller": C_DDP, "detail": true}),
+        )
         .await;
     let run = &ddp["controllers"][0]["ports"][0]["runs"][0];
     assert_eq!(run["byte_first"], 0, "{ddp}");

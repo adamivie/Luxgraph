@@ -26,7 +26,14 @@ export function demoDocument(name = 'Demo Show'): Record<string, Json> {
   return {
     project: { name, notes: '' },
     stage: {
-      props: { p1: { id: 'p1', name: 'Truss' } },
+      props: {
+        p1: {
+          id: 'p1',
+          name: 'Truss',
+          model: { type: 'Line', nodes: 50, strings: 1, length_m: 2, spacing: 'Centers' },
+          transform: { translation: [0, 2, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] },
+        },
+      },
       controllers: {
         c1: {
           id: 'c1',

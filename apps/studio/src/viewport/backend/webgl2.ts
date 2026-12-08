@@ -120,7 +120,9 @@ export const createWebgl2Backend: BackendFactory = (canvas) => {
     preserveDrawingBuffer: true,
     powerPreference: 'high-performance',
   };
-  const gl = canvas.getContext('webgl2', attrs) as GL | null;
+  // Branch per canvas type so each `getContext` overload resolves to the WebGL2 context.
+  const gl: GL | null =
+    'transferControlToOffscreen' in canvas ? canvas.getContext('webgl2', attrs) : canvas.getContext('webgl2', attrs);
   if (gl === null) return Promise.reject(new Error('WebGL2 unavailable'));
   try {
     return Promise.resolve(build(gl, canvas));

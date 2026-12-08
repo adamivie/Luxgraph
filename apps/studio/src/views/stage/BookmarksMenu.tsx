@@ -91,7 +91,9 @@ export function BookmarksMenu({ onRecall, current }: BookmarksMenuProps) {
                   <span className={css.rowMeta} style={{ width: 14 }}>
                     {slot}
                   </span>
-                  <span style={{ flex: '1 1 auto' }}>{cam === undefined ? 'Empty' : cam.kind === 'perspective' ? 'Perspective' : cam.kind}</span>
+                  <span style={{ flex: '1 1 auto' }}>
+                    {cam === undefined ? 'Empty' : cam.kind === 'perspective' ? 'Perspective' : cam.kind}
+                  </span>
                   <Button
                     size="compact"
                     disabled={cam === undefined}
@@ -162,7 +164,11 @@ export function BookmarksMenu({ onRecall, current }: BookmarksMenuProps) {
                 [
                   {
                     op: 'add_view',
-                    view: { id: newEntityId('view'), name: `View ${String(views.length + 1)}`, camera: specFromCamera(current()) },
+                    view: {
+                      id: newEntityId('view'),
+                      name: `View ${String(views.length + 1)}`,
+                      camera: specFromCamera(current()),
+                    },
                   },
                 ],
                 'Save shared view',

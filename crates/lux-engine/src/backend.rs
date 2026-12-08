@@ -1740,7 +1740,13 @@ mod tests {
         assert_eq!(info.slots.len(), show.params.len());
         assert_eq!(info.pixel_count() as usize, show.pixel_count());
         assert_eq!(info.telemetry.instances.len(), show.instances.len());
-        let geo = pixel_geometry(show);
+        let geo = crate::stage_service::pixel_geometry(
+            show,
+            &prepared.document,
+            lux_api::lxpg::LxpgFields::parse(None).unwrap(),
+            None,
+        )
+        .unwrap();
         assert_eq!(geo.len(), show.pixel_count());
         assert!(
             geo.emitter

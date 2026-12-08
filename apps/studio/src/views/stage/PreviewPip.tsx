@@ -48,7 +48,11 @@ export function PreviewPip({ placement }: PreviewPipProps) {
         }}
       />
       <div className={css.overlayTopLeft}>
-        {status === 'live' ? <StatusChip state="ok" label="Preview" lit /> : <StatusChip state={status === 'unavailable' ? 'warn' : 'info'} label="Preview" value={status} />}
+        {status === 'live' ? (
+          <StatusChip state="ok" label="Preview" lit />
+        ) : (
+          <StatusChip state={status === 'unavailable' ? 'warn' : 'info'} label="Preview" value={status} />
+        )}
       </div>
       <div className={css.overlayTopRight}>
         <Button

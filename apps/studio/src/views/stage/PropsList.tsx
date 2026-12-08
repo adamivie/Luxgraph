@@ -34,7 +34,12 @@ interface FlatRow {
   readonly node: PropsTreeNode;
 }
 
-function flatten(nodes: readonly PropsTreeNode[], depth: number, keep: (n: PropsTreeNode) => boolean, out: FlatRow[]): void {
+function flatten(
+  nodes: readonly PropsTreeNode[],
+  depth: number,
+  keep: (n: PropsTreeNode) => boolean,
+  out: FlatRow[],
+): void {
   for (const n of nodes) {
     if (n.kind === 'assembly') {
       const before = out.length;
@@ -138,28 +143,44 @@ export function PropsList() {
         label: 'Enable',
         disabled: none,
         onSelect: () => {
-          void applyStage(services, ids.map((id) => stageSet(`/stage/props/${esc(id)}/enabled`, true)), 'Enable props');
+          void applyStage(
+            services,
+            ids.map((id) => stageSet(`/stage/props/${esc(id)}/enabled`, true)),
+            'Enable props',
+          );
         },
       },
       {
         label: 'Disable',
         disabled: none,
         onSelect: () => {
-          void applyStage(services, ids.map((id) => stageSet(`/stage/props/${esc(id)}/enabled`, false)), 'Disable props');
+          void applyStage(
+            services,
+            ids.map((id) => stageSet(`/stage/props/${esc(id)}/enabled`, false)),
+            'Disable props',
+          );
         },
       },
       {
         label: 'Lock',
         disabled: none,
         onSelect: () => {
-          void applyStage(services, ids.map((id) => stageSet(`/stage/props/${esc(id)}/locked`, true)), 'Lock props');
+          void applyStage(
+            services,
+            ids.map((id) => stageSet(`/stage/props/${esc(id)}/locked`, true)),
+            'Lock props',
+          );
         },
       },
       {
         label: 'Unlock',
         disabled: none,
         onSelect: () => {
-          void applyStage(services, ids.map((id) => stageSet(`/stage/props/${esc(id)}/locked`, false)), 'Unlock props');
+          void applyStage(
+            services,
+            ids.map((id) => stageSet(`/stage/props/${esc(id)}/locked`, false)),
+            'Unlock props',
+          );
         },
       },
       {
@@ -280,7 +301,9 @@ export function PropsList() {
       <div className={css.sideScroll}>
         {rows.length === 0 ? (
           <p className={css.muted}>
-            {total === 0 ? 'No props yet. Place one with the place tool (A) or import a point list.' : 'No props match the filter.'}
+            {total === 0
+              ? 'No props yet. Place one with the place tool (A) or import a point list.'
+              : 'No props match the filter.'}
           </p>
         ) : (
           <ul
@@ -375,7 +398,11 @@ export function PropsList() {
                         const v = e.currentTarget.value.trim();
                         setRenaming(null);
                         if (v !== '' && v !== name)
-                          void applyStage(services, [stageSet(`/stage/props/${esc(n.prop.id)}/name`, v)], 'Rename prop');
+                          void applyStage(
+                            services,
+                            [stageSet(`/stage/props/${esc(n.prop.id)}/name`, v)],
+                            'Rename prop',
+                          );
                       }}
                     />
                   ) : (
@@ -398,7 +425,16 @@ export function PropsList() {
           size="compact"
           onClick={() => {
             const id = newEntityId('asm');
-            void applyStage(services, [{ op: 'add_assembly', assembly: { id, name: `Assembly ${String(Object.keys(doc.assemblies).length + 1)}` } }], 'Add assembly');
+            void applyStage(
+              services,
+              [
+                {
+                  op: 'add_assembly',
+                  assembly: { id, name: `Assembly ${String(Object.keys(doc.assemblies).length + 1)}` },
+                },
+              ],
+              'Add assembly',
+            );
           }}
         >
           New assembly

@@ -67,10 +67,10 @@ export type CanvasInfo = {
 	projection: string,
 	/**  Texture size `[w, h]`. */
 	resolution: [number, number],
-	/**  Resolved projection-space bounds `[min, max]`. */
-	bounds: [([(number | null), (number | null)]), ([(number | null), (number | null)])],
-	/**  Fit bounds (what `FitCanvasToMembers` freezes). */
-	fit_bounds: [([(number | null), (number | null)]), ([(number | null), (number | null)])],
+	/**  Resolved projection-space bounds `[min, max]` (finite). */
+	bounds: [([number, number]), ([number, number])],
+	/**  Fit bounds (what `FitCanvasToMembers` freezes; finite). */
+	fit_bounds: [([number, number]), ([number, number])],
 	/**  Member pixels. */
 	members: number,
 	/**  Members with an invalid projection (uv NaN). */
@@ -1709,10 +1709,10 @@ export type StageEmitterInfo = {
 	strand_count: number,
 	/**  Native buffer `[w, h]`. */
 	native: [number, number],
-	/**  World bounds, minimum corner. */
-	bounds_min: [(number | null), (number | null), (number | null)],
-	/**  World bounds, maximum corner. */
-	bounds_max: [(number | null), (number | null), (number | null)],
+	/**  World bounds, minimum corner (finite; an emitter without pixels reports zeros). */
+	bounds_min: [number, number, number],
+	/**  World bounds, maximum corner (finite). */
+	bounds_max: [number, number, number],
 };
 
 /**  Kind of a compiled emitter. */

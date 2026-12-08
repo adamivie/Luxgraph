@@ -10,13 +10,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { Button, StatusChip, tokens } from '@/design';
-import {
-  type Canvas,
-  type CanvasProjection,
-  evaluateSelection,
-  parseSelectionExpr,
-  type Vec2,
-} from '@/model';
+import { type Canvas, type CanvasProjection, evaluateSelection, parseSelectionExpr, type Vec2 } from '@/model';
 import { useServices } from '@/shell';
 import { cross, lookAt, multiply, normalize, perspective, project, sub, type V3, vdot as dot } from '@/viewport';
 
@@ -29,13 +23,15 @@ export interface CanvasViewProps {
   readonly canvas: string;
 }
 
-
 /** Projects a world point into the canvas' projection space (03 §10.2); `null` when invalid. */
 export function projectPoint(proj: CanvasProjection, p: V3): Vec2 | null {
   switch (proj.kind) {
     case 'planar': {
       const d = sub(p, proj.basis.origin);
-      return [dot(d, proj.basis.u) / Math.max(1e-12, dot(proj.basis.u, proj.basis.u)), dot(d, proj.basis.v) / Math.max(1e-12, dot(proj.basis.v, proj.basis.v))];
+      return [
+        dot(d, proj.basis.u) / Math.max(1e-12, dot(proj.basis.u, proj.basis.u)),
+        dot(d, proj.basis.v) / Math.max(1e-12, dot(proj.basis.v, proj.basis.v)),
+      ];
     }
     case 'polar': {
       const d = sub(p, proj.basis.origin);
@@ -55,7 +51,8 @@ export function projectPoint(proj: CanvasProjection, p: V3): Vec2 | null {
       const d = sub(p, proj.center);
       const r = Math.hypot(d[0], d[1], d[2]);
       if (r === 0) return null;
-      if (proj.mapping === 'equirect') return [(Math.atan2(d[0], d[2]) / (2 * Math.PI) + 1) % 1, 0.5 + Math.asin(d[1] / r) / Math.PI];
+      if (proj.mapping === 'equirect')
+        return [(Math.atan2(d[0], d[2]) / (2 * Math.PI) + 1) % 1, 0.5 + Math.asin(d[1] / r) / Math.PI];
       const n = [d[0] / r, d[1] / r, d[2] / r];
       const l1 = Math.abs(n[0] ?? 0) + Math.abs(n[1] ?? 0) + Math.abs(n[2] ?? 0);
       let x = (n[0] ?? 0) / l1;
@@ -64,13 +61,21 @@ export function projectPoint(proj: CanvasProjection, p: V3): Vec2 | null {
       return [x * 0.5 + 0.5, y * 0.5 + 0.5];
     }
     case 'perspective': {
-      const m = multiply(perspective((proj.fov_deg * Math.PI) / 180, 1, 0.01, 1000, true), lookAt(proj.eye, proj.target, proj.up));
+      const m = multiply(
+        perspective((proj.fov_deg * Math.PI) / 180, 1, 0.01, 1000, true),
+        lookAt(proj.eye, proj.target, proj.up),
+      );
       const q = project(m, p[0], p[1], p[2]);
       return q === null ? null : [q[0] * 0.5 + 0.5, q[1] * 0.5 + 0.5];
     }
     case 'custom':
       return null;
   }
+}
+
+/** Generated `Vec2`s may carry nulls (non-finite floats). */
+function orZero(v: number | null | undefined): number {
+  return v ?? 0;
 }
 
 const SIZE_W = 640;
@@ -119,7 +124,10 @@ function CanvasPlot({ c }: { readonly c: Canvas }) {
   }, [c, doc, bus]);
 
   const fit: Rect | null = useMemo(() => {
-    if (info !== undefined) return { min: info.fit_bounds[0], max: info.fit_bounds[1] };
+    if (info !== undefined) {
+      const [lo, hi] = info.fit_bounds;
+      return { min: [orZero(lo[0]), orZero(lo[1])], max: [orZero(hi[0]), orZero(hi[1])] };
+    }
     if (uv === null || uv.points.length === 0) return null;
     let x0 = Infinity;
     let y0 = Infinity;
@@ -171,7 +179,8 @@ function CanvasPlot({ c }: { readonly c: Canvas }) {
     el.height = SIZE_H * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, SIZE_W, SIZE_H);
-    const periodic = c.projection.kind === 'cylindrical' || c.projection.kind === 'polar' || c.projection.kind === 'spherical';
+    const periodic =
+      c.projection.kind === 'cylindrical' || c.projection.kind === 'polar' || c.projection.kind === 'spherical';
     if (periodic) {
       // Seam lines at u = 0 and u = 1.
       ctx.strokeStyle = tokens.color.state.warn;
@@ -203,7 +212,8 @@ function CanvasPlot({ c }: { readonly c: Canvas }) {
     );
   };
 
-  const corners = bounds === null ? null : [view.toPx(bounds.min[0], bounds.min[1]), view.toPx(bounds.max[0], bounds.max[1])];
+  const corners =
+    bounds === null ? null : [view.toPx(bounds.min[0], bounds.min[1]), view.toPx(bounds.max[0], bounds.max[1])];
   const resolution = info?.resolution ?? (c.resolution.kind === 'fixed' ? [c.resolution.w, c.resolution.h] : null);
 
   return (
@@ -284,7 +294,9 @@ function CanvasPlot({ c }: { readonly c: Canvas }) {
       <div className={css.overlayTopLeft}>
         <span className={css.chip}>{c.name}</span>
         <span className={css.chip}>{c.projection.kind}</span>
-        {resolution !== null && <span className={css.chip}>{`${String(resolution[0])} × ${String(resolution[1])}`}</span>}
+        {resolution !== null && (
+          <span className={css.chip}>{`${String(resolution[0])} × ${String(resolution[1])}`}</span>
+        )}
         {(info?.invalid ?? uv?.invalid ?? 0) > 0 && (
           <StatusChip state="warn" label="Invalid" value={String(info?.invalid ?? uv?.invalid ?? 0)} />
         )}
@@ -307,9 +319,7 @@ function CanvasPlot({ c }: { readonly c: Canvas }) {
           Back to 3D
         </Button>
       </div>
-      {uv === null && (
-        <p className={css.empty}>Member pixels appear once the engine has sent the pixel layout.</p>
-      )}
+      {uv === null && <p className={css.empty}>Member pixels appear once the engine has sent the pixel layout.</p>}
     </div>
   );
 }
