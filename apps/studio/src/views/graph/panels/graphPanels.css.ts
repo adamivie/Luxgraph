@@ -151,6 +151,8 @@ export const inputType = style({ ...mono, color: vars.color.text.muted });
 
 export const paramRow = style({
   display: 'grid',
+  // A whole row of the inspector section's two-column grid (label | widget | badges inside).
+  gridColumn: '1 / -1',
   gridTemplateColumns: 'minmax(72px, 0.8fr) minmax(0, 1.6fr) auto',
   alignItems: 'center',
   gap: '8px',

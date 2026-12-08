@@ -98,6 +98,34 @@ describe('Content mode (node editor)', () => {
     });
   });
 
+  it('opens the graph a track plays (on its clip instance) when the track is selected', async () => {
+    const doc = demoDocument();
+    const mixer = doc['mixer'] as { tracks: Record<string, Record<string, unknown>> };
+    const t2 = mixer.tracks['t2'];
+    if (t2 === undefined) throw new Error('demo track t2 missing');
+    mixer.tracks['t2'] = { ...t2, fixed_clip: { clip: 'c9', graph: 'g1' } };
+    const prefs = new Prefs(memoryPrefsBackend());
+    prefs.set(LAST_GRAPH_PREF, 'g2');
+    const h = renderShell({ path: '/content', prefs, engine: { doc: { ...doc, graphs: demoGraphs() } } });
+    await h.connect();
+    const store = graphStoreFor(h.services);
+    await waitFor(() => {
+      expect(store.getState().target?.root).toBe('g2');
+    });
+    act(() => {
+      h.services.ui.getState().select({ k: 'track', id: 't2' });
+    });
+    await waitFor(() => {
+      expect(store.getState().target?.root).toBe('g1');
+    });
+    expect(store.getState().focusedInstance).toEqual({ kind: 'clip', track: 't2', clip: 'c9' });
+    // A track without a graph leaves the editor where it is.
+    act(() => {
+      h.services.ui.getState().select({ k: 'track', id: 't3' });
+    });
+    expect(store.getState().target?.root).toBe('g1');
+  });
+
   it('shows the empty-project state with a working "New graph" button', async () => {
     const h = renderShell({ path: '/content', engine: { doc: { ...demoDocument(), graphs: {} } } });
     await h.connect();

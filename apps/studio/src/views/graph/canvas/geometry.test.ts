@@ -184,8 +184,11 @@ describe('nodeGeometry', () => {
     expect(full.thumbnail?.kind).toBe('thumb');
     const compact = nodeGeometry(n, blend, [], 'compact', false);
     expect(compact.w).toBe(NODE_METRICS.compactWidth);
-    expect(compact.thumbnail).toBeNull();
+    // Compact keeps the (narrower) thumbnail — light is the content — and drops the param rows.
+    expect(compact.thumbnail?.kind).toBe('thumb');
+    expect(compact.thumbnail?.w).toBeLessThan(full.thumbnail?.w ?? 0);
     expect(compact.h).toBeLessThan(full.h);
+    expect(nodeGeometry(n, blend, [], 'blocks', false).thumbnail).toBeNull();
     const collapsed = nodeGeometry(n, blend, [], 'full', true);
     expect(collapsed.h).toBe(NODE_METRICS.header);
   });

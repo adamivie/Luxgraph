@@ -23,7 +23,7 @@ import {
   tapSlotsFull,
 } from '../../../../tests/mock-engine/mockGraphApi';
 import { materializeEdits } from '../inspector/EdgeInspector';
-import { fixCommands, worstSeverity } from './diagnosticLook';
+import { entityNames, fixCommands, nameEntities, worstSeverity } from './diagnosticLook';
 import { graphOpAt, withMapEntry } from './editAccess';
 import { exposedKeyError, suggestKey } from './ExposeParamDialog';
 import { filterPlaces } from './GraphPicker';
@@ -260,5 +260,34 @@ describe('mock graph API (panels)', () => {
     expect(Object.keys(g.nodes)).toHaveLength(12);
     expect(tapSlotsFull(NODE_TAP_SLOTS - 1)).toBe(false);
     expect(tapSlotsFull(NODE_TAP_SLOTS)).toBe(true);
+  });
+});
+
+describe('engine messages name entities', () => {
+  const G = '01JFG000000000000000GR0001';
+  const T = '01JFG000000000000000TR0001';
+  const N = '01JFG000000000000000ND0003';
+  const view = {
+    graphs: { [G]: { name: 'Rainbow chase', nodes: { [N]: { label: 'Chase over rainbow' }, x: { label: null } } } },
+    mixer: { tracks: { [T]: { name: 'Main' } } },
+  };
+
+  it('collects graph, node and track names', () => {
+    const names = entityNames(view);
+    expect(names.get(G)).toBe('Rainbow chase');
+    expect(names.get(N)).toBe('Chase over rainbow');
+    expect(names.get(T)).toBe('Main');
+    expect(names.has('x')).toBe(false);
+    expect(entityNames(null).size).toBe(0);
+  });
+
+  it('replaces known ids and keeps unknown ones', () => {
+    const names = entityNames(view);
+    expect(nameEntities(`graph ${G} (track ${T}) runs on the CPU`, names)).toBe(
+      'graph “Rainbow chase” (track “Main”) runs on the CPU',
+    );
+    const unknown = '01JFG000000000000000GR0999';
+    expect(nameEntities(`node ${unknown} of ${G}`, names)).toBe(`node ${unknown} of “Rainbow chase”`);
+    expect(nameEntities('no ids here', names)).toBe('no ids here');
   });
 });

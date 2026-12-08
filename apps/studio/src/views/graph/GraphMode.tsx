@@ -6,8 +6,9 @@
  * inspector panel (contribution `{kinds: ['node'], component: NodeInspector}`).
  *
  * Opening: from a route state / reveal (`{k:'graph'}` or `{k:'node'}`), from
- * Perform (track or clip → its graph and instance, `graphNavigation.ts`), or
- * the last graph of the project (prefs). Without a document: the shell's
+ * a track selected in Perform or the Browser (`{k:'track'}` → the graph it plays,
+ * on that track's clip instance, `graphNavigation.ts`), or the last graph of the
+ * project (prefs). Without a document: the shell's
  * empty state.
  *
  * Registered in `WORKBENCH.modes.content` only in the change that makes it
@@ -48,7 +49,7 @@ import { type FocusedInstance } from './graphEditorStore';
 import { Breadcrumb } from './panels/Breadcrumb';
 import { DiagnosticsGutter } from './panels/DiagnosticsGutter';
 import { useEditBlock } from './panels/editAccess';
-import { ownerLabelOf } from './panels/graphNavigation';
+import { graphOfTrack, openGraphIn, ownerLabelOf } from './panels/graphNavigation';
 import { GraphPicker } from './panels/GraphPicker';
 import { NodePalette } from './panels/NodePalette';
 import { PresetBar } from './panels/PresetBar';
@@ -70,13 +71,18 @@ export function initialGraph(
   return (summaries.find((g) => g.kind === 'Content') ?? summaries[0])?.id ?? null;
 }
 
-function instanceLabel(i: FocusedInstance, owner: string | null): string | null {
+/**
+ * The focused-instance chip (07 §8.6): which running instance thumbnails and the inspector
+ * read. The owner itself is the breadcrumb's first crumb, so the chip names the instance kind.
+ */
+export function instanceLabel(i: FocusedInstance): string | null {
   switch (i.kind) {
     case 'auto':
       return null;
     case 'clip':
+      return 'Clip instance';
     case 'insert':
-      return owner;
+      return 'Insert instance';
   }
 }
 
@@ -100,6 +106,14 @@ export function GraphMode(): ReactElement {
   // Graph actions while the mode is mounted.
   useEffect(() => registerGraphActions(services, store), [services, store]);
 
+  // Entering Content with a track selected (picked in Perform or the Browser): edit its graph.
+  useEffect(() => {
+    const sel = services.ui.getState().selection;
+    if (sel?.k !== 'track') return;
+    const req = graphOfTrack(services.store.getState().doc.view, sel.id);
+    if (req !== null && store.getState().target?.root !== req.graph) openGraphIn(services, req);
+  }, [services, store]);
+
   // Open a graph when there is none; follow the document when the target disappears.
   useEffect(() => {
     const view = { graphs: graphsView };
@@ -109,6 +123,12 @@ export function GraphMode(): ReactElement {
         services.ui.getState().selection,
         services.prefs.get(LAST_GRAPH_PREF, parseString, ''),
       );
+      const sel = services.ui.getState().selection;
+      const track = sel?.k === 'track' ? graphOfTrack(services.store.getState().doc.view, sel.id) : null;
+      if (track !== null) {
+        openGraphIn(services, track);
+        return;
+      }
       if (id !== null) store.getState().open({ root: id, chain: [] });
       return;
     }
@@ -141,6 +161,12 @@ export function GraphMode(): ReactElement {
       const sel = next.selection;
       if (sel === prev.selection || sel === null) return;
       const st = store.getState();
+      if (sel.k === 'track') {
+        // A track picked in the Browser or in Perform: edit the graph it plays, on its instance.
+        const req = graphOfTrack(services.store.getState().doc.view, sel.id);
+        if (req !== null) openGraphIn(services, req);
+        return;
+      }
       if (
         sel.k === 'graph' &&
         sel.id !== st.target?.root &&
@@ -214,7 +240,7 @@ export function GraphMode(): ReactElement {
             target={target}
             names={names}
             ownerLabel={owner}
-            instanceChip={instanceLabel(focused, owner)}
+            instanceChip={instanceLabel(focused)}
             readOnly={block !== null}
           />
         )}

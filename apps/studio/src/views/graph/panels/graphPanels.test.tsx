@@ -111,6 +111,44 @@ describe('node editor panels', () => {
     );
   });
 
+  it('opens the gutter by itself for errors and warnings, keeps it collapsed for notes only', async () => {
+    const h = panelsShell();
+    const diag = (severity: string, code: string) => ({
+      diagnostic: { severity, code, message: `${code} message`, target: '/graphs/g2', related: [] },
+      fixes: [],
+    });
+    let list = [diag('Info', 'I0001')];
+    h.m1a.engine.overrides.set('graph.diagnostics', () => ({ diagnostics: list }));
+    await ready(h);
+    const gutter = screen.getByRole('region', { name: 'Graph diagnostics' });
+    const toggle = within(gutter).getByRole('button', { name: /Diagnostics/ });
+    await waitFor(() => {
+      expect(within(gutter).getByLabelText('1 notes')).toBeInTheDocument();
+    });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(within(gutter).queryByText(/I0001 message/)).toBeNull();
+    // A warning arrives (any graph change refetches): the gutter opens itself.
+    list = [diag('Info', 'I0001'), diag('Warning', 'W0002')];
+    const sync = h.services.host.connection?.sync;
+    if (sync === undefined) throw new Error('not connected');
+    await act(async () => {
+      await sync.submit({
+        commands: [{ kind: 'graph', args: { op: 'set_bypass', graph: 'g2', node: 'n5', bypass: true } }],
+        label: 'Bypass',
+      });
+    });
+    await waitFor(
+      () => {
+        expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      },
+      { timeout: 3000 },
+    );
+    expect(within(gutter).getByText(/W0002 message/)).toBeInTheDocument();
+    // A click pins it closed even with warnings.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  });
+
   it('applies a quick fix as one command batch', async () => {
     const h = panelsShell();
     h.m1a.engine.overrides.set('graph.diagnostics', () => ({

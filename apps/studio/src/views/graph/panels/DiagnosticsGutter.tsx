@@ -3,12 +3,14 @@
  * warnings of the graph (`graph.diagnostics` + `diag`) with severity glyphs,
  * code and message; click = select + frame the target node/edge; each
  * quick-fix is a button that applies its command batch as one envelope.
- * Collapsible; the count shows in the breadcrumb bar.
+ * Collapsible: open by itself while there are errors or warnings, collapsed
+ * to its counts otherwise (a click pins either state).
  *
  * Owner: panels agent.
  */
 
-import { type ReactElement, useId, useState } from 'react';
+import { type ReactElement, useId, useMemo, useState } from 'react';
+import { useStore } from 'zustand';
 
 import { Button } from '@/design';
 import { type GraphDiagnosticInfo, type GraphTarget } from '@/model';
@@ -16,7 +18,7 @@ import { useServices } from '@/shell';
 
 import { emitGraphEvent } from '../commands/graphActions';
 import { graphStoreFor, type NodeDiagnostics } from '../graphContext';
-import { SEVERITY_GLYPH, SEVERITY_LABEL } from './diagnosticLook';
+import { entityNames, nameEntities, SEVERITY_GLYPH, SEVERITY_LABEL } from './diagnosticLook';
 import * as css from './graphPanels.css';
 import { applyQuickFix } from './QuickFixMenu';
 
@@ -37,10 +39,17 @@ function pointsAt(
 
 export function DiagnosticsGutter({ target, diagnostics }: DiagnosticsGutterProps): ReactElement {
   const services = useServices();
-  const [open, setOpen] = useState(true);
+  const graphsView = useStore(services.store, (s) => s.doc.view['graphs']);
+  const mixerView = useStore(services.store, (s) => s.doc.view['mixer']);
+  const names = useMemo(() => entityNames({ graphs: graphsView, mixer: mixerView }), [graphsView, mixerView]);
+  // `null`: automatic — open while the graph has errors or warnings, collapsed when only
+  // infos (or nothing) remain, so the canvas keeps its width; a click pins the choice.
+  const [pinned, setPinned] = useState<boolean | null>(null);
   const listId = useId();
   const errors = diagnostics.all.filter((d) => d.diagnostic.severity === 'Error').length;
   const warnings = diagnostics.all.filter((d) => d.diagnostic.severity === 'Warning').length;
+  const infos = diagnostics.all.length - errors - warnings;
+  const open = pinned ?? errors + warnings > 0;
   const editable = target.chain.length === 0;
 
   const reveal = (d: GraphDiagnosticInfo): void => {
@@ -66,7 +75,7 @@ export function DiagnosticsGutter({ target, diagnostics }: DiagnosticsGutterProp
           aria-expanded={open}
           aria-controls={listId}
           onClick={() => {
-            setOpen(!open);
+            setPinned(!open);
           }}
         >
           {open ? '▾' : '▸'} Diagnostics
@@ -77,6 +86,11 @@ export function DiagnosticsGutter({ target, diagnostics }: DiagnosticsGutterProp
         <span className={css.severityGlyph.Warning} aria-label={`${String(warnings)} warnings`}>
           {SEVERITY_GLYPH.Warning} {warnings}
         </span>
+        {infos > 0 && (
+          <span className={css.severityGlyph.Info} aria-label={`${String(infos)} notes`}>
+            {SEVERITY_GLYPH.Info} {infos}
+          </span>
+        )}
       </div>
       {open && (
         <ul id={listId} className={css.gutterList}>
@@ -92,7 +106,7 @@ export function DiagnosticsGutter({ target, diagnostics }: DiagnosticsGutterProp
                 {at === null ? (
                   <span>
                     <span className={css.gutterCode}>{d.diagnostic.code}</span>
-                    {d.diagnostic.message}
+                    {nameEntities(d.diagnostic.message, names)}
                   </span>
                 ) : (
                   <button
@@ -104,7 +118,7 @@ export function DiagnosticsGutter({ target, diagnostics }: DiagnosticsGutterProp
                     }}
                   >
                     <span className={css.gutterCode}>{d.diagnostic.code}</span>
-                    {d.diagnostic.message}
+                    {nameEntities(d.diagnostic.message, names)}
                   </button>
                 )}
                 {d.fixes.length > 0 && (
