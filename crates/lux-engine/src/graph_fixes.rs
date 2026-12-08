@@ -367,12 +367,11 @@ mod tests {
         );
     }
 
-    const PIXEL: &str = "//! @kind pixel
-//! @param gain: f32 = 0.5 [0, 2]
-struct PixelCtx { index: u32 }
-struct Ctx { t: f32 }
-fn pixel(px: PixelCtx, ctx: Ctx) -> vec4<f32> {
-    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    const PIXEL: &str = "//! lux.param gain : f32 = 0.5 range(0, 2)
+struct Params { gain: f32 }
+@group(0) @binding(0) var<uniform> params: Params;
+fn field(ctx: LuxCtx) -> vec4<f32> {
+    return vec4<f32>(params.gain, 0.0, 0.0, 1.0);
 }
 ";
 
@@ -393,7 +392,7 @@ fn pixel(px: PixelCtx, ctx: Ctx) -> vec4<f32> {
         let top = shader_node(900, PIXEL);
         g.nodes.insert(top.id, top);
         // A different source inside an inline subgraph.
-        let inner_src = PIXEL.replace("0.5 [0, 2]", "0.25 [0, 4]");
+        let inner_src = PIXEL.replace("0.5 range(0, 2)", "0.25 range(0, 4)");
         let mut inner: Graph = serde_json::from_value(json!({
             "schema": "luxgraph/graph@1.0.0",
             "id": GraphId::from_u128(901).to_string(),
