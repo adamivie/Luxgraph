@@ -426,7 +426,11 @@ export type MixerCommand =
   | { readonly op: 'remove_insert'; readonly owner: Json; readonly insert: EntityId }
   | { readonly op: 'group_tracks'; readonly tracks: readonly EntityId[]; readonly group: Json }
   | { readonly op: 'ungroup'; readonly group: EntityId }
-  | { readonly op: 'move_track'; readonly track: EntityId; readonly to: number };
+  | { readonly op: 'move_track'; readonly track: EntityId; readonly to: number }
+  /** A new track (`Track` JSON; `id` optional) at `index` of `track_order` (append when absent). */
+  | { readonly op: 'add_track'; readonly track: Json; readonly index?: number }
+  /** A clip slot (`ClipSlot` JSON, default empty with stop) appended to (or inserted into) a track's grid. */
+  | { readonly op: 'add_clip_slot'; readonly track: EntityId; readonly slot?: Json; readonly index?: number };
 
 /** One `Command::Mixer` (`{"kind":"mixer","args":{"op":…}}`); `index` is omitted when absent. */
 export function mixerCommand(cmd: MixerCommand): Command {
