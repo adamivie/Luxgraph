@@ -148,7 +148,6 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 /// Builds and runs the app: single-instance (focus the running window), window state,
 /// dialog, the sidecar manager in managed state, native menus, the IPC handler, and the
 /// close/exit hooks that route quitting through [`quit`].
-#[must_use]
 pub fn run() -> ExitCode {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
