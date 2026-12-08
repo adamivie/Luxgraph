@@ -115,3 +115,14 @@ export class LuxRpcError extends Error {
     return new LuxRpcError(err['code'], message, data, method);
   }
 }
+
+/**
+ * The engine's account of what is busy (`Busy.message`, A2 deviation 11: e.g. "all 8 track
+ * preview buffers are in use (tracks "Glow", "Bass", …)"), or null for plain back-pressure
+ * and for every other error.
+ */
+export function busyMessage(err: unknown): string | null {
+  if (!(err instanceof LuxRpcError) || err.kind !== 'Busy') return null;
+  const m = err.data?.['message'];
+  return typeof m === 'string' && m.trim() !== '' ? m : null;
+}

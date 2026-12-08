@@ -228,6 +228,10 @@ export const tokens = {
     hatch: 'repeating-linear-gradient(135deg, rgba(255,255,255,0.07) 0 2px, rgba(255,255,255,0) 2px 6px)', // stale data (§7.4)
     queuedStripes: 'repeating-linear-gradient(135deg, rgba(124,243,255,0.30) 0 3px, rgba(124,243,255,0) 3px 8px)', // reduced motion (§7.5)
     maskSolid: 'linear-gradient(#000 0 0)', // mask layer for gradient borders
+    // edge fades of a scroller with more content past that edge (C1 mixer overflow affordance)
+    maskFadeStart: 'linear-gradient(90deg, rgba(0,0,0,0.08) 0, #000 44px)',
+    maskFadeEnd: 'linear-gradient(270deg, rgba(0,0,0,0.08) 0, #000 44px)',
+    maskFadeBoth: 'linear-gradient(90deg, rgba(0,0,0,0.08) 0, #000 44px, #000 calc(100% - 44px), rgba(0,0,0,0.08) 100%)',
   },
   press: {
     sinkPx: { pad: 2, button: 1, knob: 1, fader: 1 },

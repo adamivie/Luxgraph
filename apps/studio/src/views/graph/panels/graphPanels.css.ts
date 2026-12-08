@@ -130,6 +130,8 @@ export const thumbFrame = style([
     borderRadius: vars.radius.md,
     aspectRatio: '16 / 9',
     width: '100%',
+    // A wide inspector (the docked shader editor, M1c-C1) keeps the preview small so the editor stays in view.
+    maxWidth: '320px',
   },
 ]);
 

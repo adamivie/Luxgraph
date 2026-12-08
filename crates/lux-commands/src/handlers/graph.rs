@@ -120,7 +120,9 @@ impl Scope<'_> {
     /// `/graphs/{graph}/…` → the same member under the inline graph.
     fn path(&self, p: &DocPath) -> DocPath {
         match p.segs() {
-            [Seg::Key(k), Seg::Key(g), rest @ ..] if k == "graphs" && *g == self.graph.to_string() => {
+            [Seg::Key(k), Seg::Key(g), rest @ ..]
+                if k == "graphs" && *g == self.graph.to_string() =>
+            {
                 let mut segs = view::graph_path_at(self.graph, self.at).segs().to_vec();
                 segs.extend_from_slice(rest);
                 DocPath::from_segs(segs)
@@ -306,10 +308,7 @@ fn apply_graph_at(
     // elsewhere in it (the rest of the document was checked by the scoped apply).
     let mut after = BTreeSet::new();
     collect_ids(&new_inner, None, &mut after);
-    if let Some(dup) = after
-        .difference(&before)
-        .find(|u| outside.contains(*u))
-    {
+    if let Some(dup) = after.difference(&before).find(|u| outside.contains(*u)) {
         return Err(ValidationReason::DuplicateId {
             id: lux_core::Id::from_u128(*dup),
         });
@@ -795,7 +794,10 @@ fn materialize(
         // Evenly spaced between the endpoints (UI only).
         #[allow(clippy::cast_precision_loss)]
         let t = (k + 1) as f32 / (count + 1) as f32;
-        n.pos = [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t];
+        n.pos = [
+            from[0] + (to[0] - from[0]) * t,
+            from[1] + (to[1] - from[1]) * t,
+        ];
     }
     let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
     let gm = graph_mut(doc, g)?;

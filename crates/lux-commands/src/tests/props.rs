@@ -118,12 +118,24 @@ const NP2: &str = "01JFG000000000000000NP0002";
 fn nested_setup() -> Vec<Command> {
     let g = |v: Value| cmd(json!({"kind": "graph", "args": v}));
     vec![
-        g(json!({"op": "group_into_subgraph", "graph": G1, "nodes": [ND1, ND2], "host": HS1, "name": "One"})),
-        g(json!({"op": "add_node", "graph": G1, "at": [HS1], "node": {"id": NA1, "ty": "lux.gen.solid@1"}})),
-        g(json!({"op": "add_node", "graph": G1, "at": [HS1], "node": {"id": NA2, "ty": "lux.comp.blend@1"}})),
-        g(json!({"op": "group_into_subgraph", "graph": G1, "at": [HS1], "nodes": [NA1, NA2], "host": HS2, "name": "Two"})),
-        g(json!({"op": "add_node", "graph": G1, "at": [HS1, HS2], "node": {"id": NA3, "ty": "lux.gen.chase@1"}})),
-        g(json!({"op": "group_into_subgraph", "graph": G1, "at": [HS1, HS2], "nodes": [NA3], "host": HS3, "name": "Three"})),
+        g(
+            json!({"op": "group_into_subgraph", "graph": G1, "nodes": [ND1, ND2], "host": HS1, "name": "One"}),
+        ),
+        g(
+            json!({"op": "add_node", "graph": G1, "at": [HS1], "node": {"id": NA1, "ty": "lux.gen.solid@1"}}),
+        ),
+        g(
+            json!({"op": "add_node", "graph": G1, "at": [HS1], "node": {"id": NA2, "ty": "lux.comp.blend@1"}}),
+        ),
+        g(
+            json!({"op": "group_into_subgraph", "graph": G1, "at": [HS1], "nodes": [NA1, NA2], "host": HS2, "name": "Two"}),
+        ),
+        g(
+            json!({"op": "add_node", "graph": G1, "at": [HS1, HS2], "node": {"id": NA3, "ty": "lux.gen.chase@1"}}),
+        ),
+        g(
+            json!({"op": "group_into_subgraph", "graph": G1, "at": [HS1, HS2], "nodes": [NA3], "host": HS3, "name": "Three"}),
+        ),
     ]
 }
 

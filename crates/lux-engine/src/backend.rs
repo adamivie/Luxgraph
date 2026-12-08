@@ -236,7 +236,10 @@ impl Core {
     }
 
     fn submit(&self, job: PersistJob) -> Result<(), LuxError> {
-        self.persist.submit(job).map_err(|_| LuxError::busy(100))
+        // A resource refusal names the resource (A2 deviation 11).
+        self.persist
+            .submit(job)
+            .map_err(|_| LuxError::busy_because(100, "the save queue is full"))
     }
 
     /// Sends queued journal lines; `false` if the worker queue is full (kept for later).
@@ -847,7 +850,9 @@ fn saved(report: SaveReport) -> ProjectDone {
 
 fn save_error(e: SaveError) -> LuxError {
     match e {
-        SaveError::Superseded => LuxError::busy(0),
+        SaveError::Superseded => {
+            LuxError::busy_because(0, "a newer save of the project replaced this one")
+        }
         SaveError::ReadOnly => LuxError::Forbidden {
             permission: "project.save (the project is read-only or locked by another engine)"
                 .to_owned(),
@@ -1021,47 +1026,47 @@ pub fn show_info_for(show: &CompiledShow, rev: DocRev, doc: Option<&Document>) -
     // LXB1 / layout epochs carry the low 32 bits.
     #[allow(clippy::cast_possible_truncation)]
     let epoch32 = show.epoch.0 as u32;
-    let instances = show
-        .instances
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, inst)| {
-            let program = show.graphs.get(inst.program as usize)?;
-            Some(TelemetryInstance {
-                idx: u32::try_from(idx).ok()?,
-                owner: serde_json::to_value(inst.owner).unwrap_or(Value::Null),
-                graph: program.graph.to_string(),
-                nodes: program.nodes.iter().map(|n| n.id.to_string()).collect(),
-                kernels: (0..program.kernels.len())
-                    .filter_map(|k| {
-                        Some(KernelInfo {
-                            id: u32::try_from(k).ok()?,
-                            nodes: Vec::new(),
+    let instances =
+        show.instances
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, inst)| {
+                let program = show.graphs.get(inst.program as usize)?;
+                Some(TelemetryInstance {
+                    idx: u32::try_from(idx).ok()?,
+                    owner: serde_json::to_value(inst.owner).unwrap_or(Value::Null),
+                    graph: program.graph.to_string(),
+                    nodes: program.nodes.iter().map(|n| n.id.to_string()).collect(),
+                    kernels: (0..program.kernels.len())
+                        .filter_map(|k| {
+                            Some(KernelInfo {
+                                id: u32::try_from(k).ok()?,
+                                nodes: Vec::new(),
+                            })
                         })
-                    })
-                    .collect(),
-                origins: doc
-                    .and_then(|d| {
-                        let graph = d.graphs.get(&program.graph)?;
-                        let o = tables.entry(program.graph).or_insert_with(|| {
-                            // Converter lookups cost a few hashes per edge: only when the
-                            // program has nodes that are neither document nor inner nodes.
-                            let o = crate::origins::Origins::of(d, graph);
-                            let hidden = program.nodes.iter().any(|n| {
-                                !graph.nodes.contains_key(&n.id) && o.get(n.id).is_none()
+                        .collect(),
+                    origins: doc
+                        .and_then(|d| {
+                            let graph = d.graphs.get(&program.graph)?;
+                            let o = tables.entry(program.graph).or_insert_with(|| {
+                                // Converter lookups cost a few hashes per edge: only when the
+                                // program has nodes that are neither document nor inner nodes.
+                                let o = crate::origins::Origins::of(d, graph);
+                                let hidden = program.nodes.iter().any(|n| {
+                                    !graph.nodes.contains_key(&n.id) && o.get(n.id).is_none()
+                                });
+                                if hidden {
+                                    crate::origins::Origins::with_converters(d, graph)
+                                } else {
+                                    o
+                                }
                             });
-                            if hidden {
-                                crate::origins::Origins::with_converters(d, graph)
-                            } else {
-                                o
-                            }
-                        });
-                        telemetry_origins(o, program.graph, &program.nodes)
-                    })
-                    .unwrap_or_default(),
+                            telemetry_origins(o, program.graph, &program.nodes)
+                        })
+                        .unwrap_or_default(),
+                })
             })
-        })
-        .collect();
+            .collect();
     ShowInfo {
         epoch: show.epoch,
         rev,
@@ -2095,11 +2100,21 @@ mod tests {
             .expect("instance of the grouped graph");
         assert_eq!(inst.origins.len(), inst.nodes.len());
         let inner = lux_graph::subgraph::runtime_node_id(&[host], nd1).to_string();
-        let i = inst.nodes.iter().position(|n| *n == inner).expect("inner node");
+        let i = inst
+            .nodes
+            .iter()
+            .position(|n| *n == inner)
+            .expect("inner node");
         assert_eq!(inst.origins[i].at, vec![host.to_string()]);
         assert_eq!(inst.origins[i].node, nd1.to_string());
         // Without the document (or for a flat graph) there are no origins.
-        assert!(show_info(show, DocRev(1)).telemetry.instances.iter().all(|i| i.origins.is_empty()));
+        assert!(
+            show_info(show, DocRev(1))
+                .telemetry
+                .instances
+                .iter()
+                .all(|i| i.origins.is_empty())
+        );
     }
 
     #[test]

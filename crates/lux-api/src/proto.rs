@@ -46,6 +46,9 @@ pub const SERVER_FEATURES: &[&str] = &[
     "meters.v1",
     "clips.v1",
     features::STREAM_CLOSED,
+    features::GRAPH_AT,
+    features::MATERIALIZE,
+    features::NODE_PRESETS,
 ];
 
 /// Feature names of the M1c-C1 additions (01 §10.2). The engine lists a feature in

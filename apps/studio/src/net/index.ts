@@ -28,6 +28,7 @@ export {
 } from './EngineClient';
 export { Emitter, stableStringify } from './emitter';
 export {
+  busyMessage,
   CLIENT_ERROR_CODES,
   type ClientErrorName,
   type ErrorName,
@@ -62,5 +63,14 @@ export {
 export { createInProcessPort, type NetWorkerPort, portFromWorker, spawnNetWorker, type WorkerLike } from './port';
 export * from './protocol';
 export { realTimers, type RequestOptions, RpcClient, type TimerHandle, type Timers } from './rpc';
-export { type FrameListener, STREAM_CLOSE_GRACE_MS, type StreamLease, StreamManager, type StreamSpec } from './streams';
+export {
+  type FrameListener,
+  isStreamClosedMsg,
+  type ManagedStreamLease,
+  STREAM_CLOSE_GRACE_MS,
+  type StreamEnd,
+  type StreamLease,
+  StreamManager,
+  type StreamSpec,
+} from './streams';
 export { type RpcCall, SubscriptionManager, type SubSpec } from './subscriptions';

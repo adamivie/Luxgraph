@@ -192,6 +192,8 @@ export function StudioShell() {
   const { everLive } = useEngine();
   const connectionOpen = useShellUi((s) => s.connectionOpen);
   const setConnectionOpen = useShellUi((s) => s.setConnectionOpen);
+  // Toasts sit just above the status bar's right cluster (C1 polish).
+  const statusBar = useRef<HTMLElement>(null);
 
   useBuiltins(services);
   useGlobalShortcuts(services);
@@ -243,7 +245,7 @@ export function StudioShell() {
             </main>
           </DockLayout>
         </div>
-        <StatusBar />
+        <StatusBar ref={statusBar} />
       </div>
       <CommandPalette />
       <ShellDialogs />
@@ -263,7 +265,7 @@ export function StudioShell() {
         </Dialog>
       )}
       <div className={css.toasts}>
-        <ToastRegion queue={services.toasts} />
+        <ToastRegion queue={services.toasts} anchorRef={statusBar} />
       </div>
       <div className={visuallyHidden} aria-live="polite" role="status">
         {announcement}

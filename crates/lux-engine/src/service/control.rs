@@ -350,6 +350,8 @@ pub struct ControlService {
     tap: lux_show::tap_tempo::TapTempo,
     /// Time base of the tap timestamps.
     tap_base: Instant,
+    /// Number of the current tap-tempo run (one history entry per run, M1c-C1 §3.9).
+    tap_run: u64,
     /// Shader file hot reload (02 §10.4); `None` if the watcher thread could not start.
     shaders: Option<crate::shader_watch::ShaderWatch>,
     /// Document rev the shader watch set was last synced at (`None` after a project request,
@@ -458,6 +460,7 @@ impl ControlService {
             pending_projects: HashMap::new(),
             tap: lux_show::tap_tempo::TapTempo::new(),
             tap_base: Instant::now(),
+            tap_run: 0,
             shaders: crate::shader_watch::ShaderWatch::start()
                 .map_err(|e| tracing::warn!("shader hot reload unavailable: {e}"))
                 .ok(),
@@ -1282,14 +1285,19 @@ impl ControlService {
             // The tempo is document state (`/project/settings/bpm`, undoable and saved): the
             // command's batch reaches Render through `ControlHost::on_batch`.
             LiveOp::Transport(TransportOp::SetBpm { bpm }) => {
-                return self.set_doc_bpm(origin, *bpm);
+                return self.set_doc_bpm(origin, *bpm, None);
             }
             LiveOp::Transport(TransportOp::TapTempo) => {
                 let t = lux_core::MonoNs(
                     u64::try_from(self.tap_base.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 );
-                return match self.tap.tap(t) {
-                    Some(bpm) => self.set_doc_bpm(origin, bpm),
+                let bpm = self.tap.tap(t);
+                if self.tap.taps() == 1 {
+                    // The tap started a new run (first tap, or a restart after a pause).
+                    self.tap_run = self.tap_run.wrapping_add(1);
+                }
+                return match bpm {
+                    Some(bpm) => self.set_doc_bpm(origin, bpm, Some(self.tap_run)),
                     None => Ok(ControlResponse::Empty),
                 };
             }
@@ -1410,7 +1418,16 @@ impl ControlService {
     }
 
     /// Writes `bpm` to `/project/settings/bpm` as one undoable command from `origin`.
-    fn set_doc_bpm(&mut self, origin: &Origin, bpm: f64) -> Result<ControlResponse, LuxError> {
+    /// Sets `/project/settings/bpm`. The tempos of one tap run (`tap_run`) merge into one
+    /// history entry "Tap tempo" whose undo restores the tempo before the run (M1c-C1 §3.9):
+    /// they share an undo group of the tapping client, a gesture id outside the range clients
+    /// use ([`TAP_RUN_GROUP`]).
+    fn set_doc_bpm(
+        &mut self,
+        origin: &Origin,
+        bpm: f64,
+        tap_run: Option<u64>,
+    ) -> Result<ControlResponse, LuxError> {
         if !bpm.is_finite() {
             return Err(LuxError::invalid_params("bpm must be a finite number"));
         }
@@ -1426,9 +1443,18 @@ impl ControlService {
                     patch: serde_json::json!({ "bpm": bpm }),
                 },
             )],
-            label: Some("Set tempo".to_owned()),
+            label: Some(
+                if tap_run.is_some() {
+                    "Tap tempo"
+                } else {
+                    "Set tempo"
+                }
+                .to_owned(),
+            ),
             undo: lux_commands::UndoPolicy::default(),
-            group: None,
+            group: tap_run.map(|run| {
+                lux_commands::GroupRef::Gesture(lux_commands::GestureId(TAP_RUN_GROUP | run))
+            }),
             base_rev: None,
             dry_run: false,
             force: false,
@@ -1619,8 +1645,12 @@ impl ControlService {
         }
         self.host.check_node_tap(self.processor.doc(), tap)?;
         let names = &self.client_names;
-        let name_of =
-            |c: ClientId| names.get(&c).cloned().unwrap_or_else(|| format!("client {}", c.0));
+        let name_of = |c: ClientId| {
+            names
+                .get(&c)
+                .cloned()
+                .unwrap_or_else(|| format!("client {}", c.0))
+        };
         let request = self.node_taps.open(client, stream_id, tap, &name_of)?;
         if let Err(e) = self.host.set_node_taps(self.node_taps.requests()) {
             self.node_tap_unbind(client, stream_id);
@@ -1658,6 +1688,10 @@ impl ControlService {
         .map(|_| ())
     }
 }
+
+/// Undo-group gesture ids of tap-tempo runs: the run number with the top bit set, a range the
+/// Studio's gesture counters never reach, so a run does not merge into a client's gesture.
+const TAP_RUN_GROUP: u64 = 1 << 63;
 
 /// `name` with its first letter in upper case (`track "Glow"` → `Track "Glow"`).
 fn capitalized(name: &str) -> String {

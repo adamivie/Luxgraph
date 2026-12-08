@@ -17,7 +17,14 @@
 
 import { type AssembledFrame } from './lxb1';
 import { type PixelDecodeError, PixelStreamDecoder } from './pixelDecoder';
-import { createThumbScratch, rasterThumb, type ThumbScratch } from './thumbRaster';
+import {
+  createThumbScratch,
+  rasterThumb,
+  resetThumbView,
+  type ThumbGeometry,
+  thumbZoom,
+  type ThumbScratch,
+} from './thumbRaster';
 
 /** A reassembled LXB1 frame as posted by the net worker (the buffer is transferred). */
 export interface EncodedFrameMsg {
@@ -51,17 +58,21 @@ export type DecoderInMsg =
    */
   | { readonly t: 'reclaim'; readonly streamId: number }
   /**
-   * Front-view bins for clip thumbnails (07 §12.3): pixel index → image cell, for one
-   * geometry version (`key`). Transferred; replaces an older table with the same key.
+   * Front-view layout for clip thumbnails (07 §12.3, `thumbGeometry`) of one geometry
+   * version (`key`), and the image size. `uv` is transferred; replaces an older layout
+   * with the same key.
    */
   | {
-      readonly t: 'thumb_bins';
+      readonly t: 'thumb_geometry';
       readonly key: string;
       readonly width: number;
       readonly height: number;
-      readonly bins: Int32Array;
+      readonly uv: Float32Array;
+      readonly extentU: number;
+      readonly extentV: number;
+      readonly spacing: number;
     }
-  /** Rasterize a stream's frames into thumbnails with the bins of `key` (null: deliver pixels again). */
+  /** Rasterize a stream's frames into thumbnails with the layout of `key` (null: deliver pixels again). */
   | { readonly t: 'thumb_stream'; readonly streamId: number; readonly key: string | null };
 
 export interface DecodedFrameMsg {
@@ -95,6 +106,8 @@ export interface ThumbFrameMsg {
   readonly frozen: boolean;
   /** Pixels that landed on the image. */
   readonly landed: number;
+  /** How much of the stage the image frames (1: all of it; smaller: zoomed to the lit pixels). */
+  readonly zoom: number;
   /** Decode + raster time of this frame (07 §27.8 telemetry). */
   readonly decodeMs: number;
   readonly buffer: ArrayBuffer;
@@ -128,14 +141,14 @@ export interface DecodeHost {
   stats(): DecodeHostStreamStats[];
 }
 
-interface ThumbBins {
+interface ThumbLayout {
   readonly width: number;
   readonly height: number;
-  readonly bins: Int32Array;
+  readonly geom: ThumbGeometry;
 }
 
 interface StreamState {
-  /** Thumbnail bins key, or null for raw pixel delivery. */
+  /** Thumbnail layout key, or null for raw pixel delivery. */
   thumbKey: string | null;
   thumbScratch: ThumbScratch | null;
   readonly decoder: PixelStreamDecoder;
@@ -149,7 +162,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
   const poolSize = opts.poolSize ?? 3;
   const now = opts.now ?? (() => performance.now());
   const streams = new Map<number, StreamState>();
-  const thumbBins = new Map<string, ThumbBins>();
+  const thumbLayouts = new Map<string, ThumbLayout>();
   const frame: AssembledFrame = {
     kind: 1,
     flags: 0,
@@ -210,7 +223,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
   const deliverThumb = (
     s: StreamState,
     r: ReturnType<PixelStreamDecoder['decode']>,
-    t: ThumbBins,
+    t: ThumbLayout,
     startedAt: number,
   ): void => {
     const size = t.width * t.height * 4;
@@ -226,11 +239,12 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
       r.firstPixel,
       r.count,
       r.decimate,
-      t.bins,
+      t.geom,
       t.width,
       t.height,
       new Uint8Array(buffer, 0, size),
       s.thumbScratch,
+      startedAt,
     );
     s.delivered++;
     opts.post(
@@ -242,6 +256,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
         height: t.height,
         frozen: r.frozen,
         landed,
+        zoom: thumbZoom(s.thumbScratch.view, t.geom),
         decodeMs: now() - startedAt,
         buffer,
         length: size,
@@ -251,9 +266,9 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
   };
 
   const deliver = (s: StreamState, r: ReturnType<PixelStreamDecoder['decode']>, startedAt = now()): void => {
-    const t = s.thumbKey === null ? undefined : thumbBins.get(s.thumbKey);
+    const t = s.thumbKey === null ? undefined : thumbLayouts.get(s.thumbKey);
     if (s.thumbKey !== null) {
-      // A thumbnail stream without its bins yet draws nothing (the bins follow the geometry).
+      // A thumbnail stream without its layout yet draws nothing (the layout follows the geometry).
       if (t !== undefined) deliverThumb(s, r, t, startedAt);
       return;
     }
@@ -333,9 +348,12 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
           if (held !== null) deliver(s, held);
           return;
         }
-        case 'reset_stream':
-          streams.get(msg.streamId)?.decoder.reset();
+        case 'reset_stream': {
+          const s = streams.get(msg.streamId);
+          s?.decoder.reset();
+          if (s !== undefined && s.thumbScratch !== null) resetThumbView(s.thumbScratch.view);
           return;
+        }
         case 'close_stream':
           streams.delete(msg.streamId);
           return;
@@ -344,11 +362,15 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
           if (s !== undefined) s.allocated = s.free.length;
           return;
         }
-        case 'thumb_bins':
-          thumbBins.set(msg.key, { width: msg.width, height: msg.height, bins: msg.bins });
+        case 'thumb_geometry':
+          thumbLayouts.set(msg.key, {
+            width: msg.width,
+            height: msg.height,
+            geom: { uv: msg.uv, extentU: msg.extentU, extentV: msg.extentV, spacing: msg.spacing },
+          });
           // Older geometry versions are no longer referenced by any stream: drop them.
-          for (const k of [...thumbBins.keys()]) {
-            if (k !== msg.key && ![...streams.values()].some((st) => st.thumbKey === k)) thumbBins.delete(k);
+          for (const k of [...thumbLayouts.keys()]) {
+            if (k !== msg.key && ![...streams.values()].some((st) => st.thumbKey === k)) thumbLayouts.delete(k);
           }
           return;
         case 'thumb_stream': {
@@ -358,6 +380,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
             s.thumbKey = msg.key;
             s.free.length = 0;
             s.allocated = 0;
+            if (s.thumbScratch !== null) resetThumbView(s.thumbScratch.view);
           }
           return;
         }

@@ -9,8 +9,8 @@ use lux_model::doc::graph::{Edge, NodeInstance, NodeTypeRef, PortKey, PortRef, S
 use serde_json::{Value, json};
 
 use super::*;
-use crate::processor::CommandProcessor;
 use crate::handler::{MaterializedChain, NodeCatalog};
+use crate::processor::CommandProcessor;
 use crate::undo::UndoScope;
 use crate::{CmdError, ValidationReason};
 
@@ -142,8 +142,16 @@ fn graph_commands_inside_inline_subgraphs_are_exact() {
     assert!(!inner.nodes.contains_key(&ND2.parse::<NodeId>().unwrap()));
     // The document graph itself only holds the host and the untouched nodes.
     let g1: GraphId = G1.parse().unwrap();
-    assert!(p.doc().graphs[&g1].nodes.contains_key(&HS1.parse::<NodeId>().unwrap()));
-    assert!(!p.doc().graphs[&g1].nodes.contains_key(&NA1.parse::<NodeId>().unwrap()));
+    assert!(
+        p.doc().graphs[&g1]
+            .nodes
+            .contains_key(&HS1.parse::<NodeId>().unwrap())
+    );
+    assert!(
+        !p.doc().graphs[&g1]
+            .nodes
+            .contains_key(&NA1.parse::<NodeId>().unwrap())
+    );
 }
 
 #[test]
@@ -151,8 +159,8 @@ fn replace_graph_with_at_replaces_the_inline_graph() {
     let mut p = processor();
     let now = Instant::now();
     apply_at(&mut p, 1, 1, vec![group()], now).unwrap();
-    let mut inner = view::to_json(inline_at(p.doc(), &[HS1]), &crate::path::DocPath::root())
-        .unwrap();
+    let mut inner =
+        view::to_json(inline_at(p.doc(), &[HS1]), &crate::path::DocPath::root()).unwrap();
     inner["name"] = json!("Renamed");
     let before = p.doc().clone();
     let out = apply_at(
@@ -211,7 +219,10 @@ fn bad_host_chains_are_rejected_and_leave_the_document_unchanged() {
         other => panic!("{other:?}"),
     }
     // Document graphs are not created or removed through `at`.
-    let r = run(&mut p, json!({"op": "remove_graph", "graph": G1, "at": [HS1]}));
+    let r = run(
+        &mut p,
+        json!({"op": "remove_graph", "graph": G1, "at": [HS1]}),
+    );
     assert!(matches!(r, ValidationReason::TypeMismatch { .. }), "{r:?}");
     // A new inner node must not reuse an id of the outer graph (D2).
     let r = run(
@@ -226,8 +237,9 @@ fn bad_host_chains_are_rejected_and_leave_the_document_unchanged() {
     );
     match r {
         ValidationReason::NoSuchPath { path } => assert!(
-            path.to_string()
-                .starts_with(&format!("/graphs/{G1}/nodes/{HS1}/subgraph/Inline/nodes/{ND1}")),
+            path.to_string().starts_with(&format!(
+                "/graphs/{G1}/nodes/{HS1}/subgraph/Inline/nodes/{ND1}"
+            )),
             "{path}"
         ),
         other => panic!("{other:?}"),
@@ -244,7 +256,11 @@ fn at_is_a_sibling_of_op_and_omitted_at_the_root() {
     assert_eq!(v["args"]["at"], json!([HS1, HS2]));
     assert_eq!(serde_json::from_value::<Command>(v).unwrap(), c);
     let root = graph_cmd(json!({"op": "set_bypass", "graph": G1, "node": ND1, "bypass": true}));
-    assert!(serde_json::to_value(&root).unwrap()["args"].get("at").is_none());
+    assert!(
+        serde_json::to_value(&root).unwrap()["args"]
+            .get("at")
+            .is_none()
+    );
 }
 
 #[test]
@@ -253,14 +269,20 @@ fn moves_inside_a_subgraph_coalesce_by_nested_target() {
     let now = Instant::now();
     apply_at(&mut p, 1, 1, vec![group()], now).unwrap();
     let mv = |at: Value, node: &str, x: f32| {
-        graph_cmd(json!({"op": "move_nodes", "graph": G1, "at": at, "moves": [{"node": node, "pos": [x, 0.0]}]}))
+        graph_cmd(
+            json!({"op": "move_nodes", "graph": G1, "at": at, "moves": [{"node": node, "pos": [x, 0.0]}]}),
+        )
     };
     let depth = p.history().len();
     apply_at(&mut p, 1, 2, vec![mv(json!([HS1]), ND1, 1.0)], now).unwrap();
     apply_at(&mut p, 1, 3, vec![mv(json!([HS1]), ND1, 2.0)], now).unwrap();
     assert_eq!(p.history().len(), depth + 1, "same target coalesces");
     apply_at(&mut p, 1, 4, vec![mv(json!([]), ND3, 3.0)], now).unwrap();
-    assert_eq!(p.history().len(), depth + 2, "another target is a new entry");
+    assert_eq!(
+        p.history().len(),
+        depth + 2,
+        "another target is a new entry"
+    );
     let before = p.doc().clone();
     apply_at(&mut p, 1, 5, vec![mv(json!([HS1]), ND1, 4.0)], now).unwrap();
     p.undo(UndoScope::Global, &origin(1), &AnyCatalog, now)
@@ -290,12 +312,22 @@ fn shader_presets_need_the_shader_in_the_document() {
     let ty = AnyCatalog.prepare_shader(SRC).unwrap();
     let mut p = processor();
     let now = Instant::now();
-    let save = || project_cmd(json!({"op": "save_node_preset", "preset": {"ty": ty, "name": "Warm"}}));
+    let save =
+        || project_cmd(json!({"op": "save_node_preset", "preset": {"ty": ty, "name": "Warm"}}));
     let r = reason(
-        p.apply(envelope(1, 1, vec![save()]), &origin(1), &Strict::default(), false, now)
-            .unwrap_err(),
+        p.apply(
+            envelope(1, 1, vec![save()]),
+            &origin(1),
+            &Strict::default(),
+            false,
+            now,
+        )
+        .unwrap_err(),
     );
-    assert!(matches!(r, ValidationReason::UnknownNodeType { .. }), "{r:?}");
+    assert!(
+        matches!(r, ValidationReason::UnknownNodeType { .. }),
+        "{r:?}"
+    );
     // With the shader node in a graph (added with a catalog that knows it), the preset saves.
     p.apply(
         envelope(1, 2, vec![graph_cmd(json!({"op": "add_node", "graph": G1, "node": {"ty": ty, "params": {"source": SRC}}}))]),
@@ -305,8 +337,14 @@ fn shader_presets_need_the_shader_in_the_document() {
         now,
     )
     .unwrap();
-    p.apply(envelope(1, 3, vec![save()]), &origin(1), &Strict::default(), false, now)
-        .unwrap();
+    p.apply(
+        envelope(1, 3, vec![save()]),
+        &origin(1),
+        &Strict::default(),
+        false,
+        now,
+    )
+    .unwrap();
     assert_eq!(p.doc().project.node_presets.len(), 1);
 }
 
@@ -380,7 +418,9 @@ fn materialize_converter_is_exact_and_keeps_the_derived_ids() {
             graph_cmd(
                 json!({"op": "connect", "graph": G1, "at": [HS1], "edge": {"id": EA1, "from": {"node": ND2, "port": {"Out": "out"}}, "to": {"node": NA2, "port": {"In": "a"}}}}),
             ),
-            graph_cmd(json!({"op": "materialize_converter", "graph": G1, "at": [HS1], "edge": EA1})),
+            graph_cmd(
+                json!({"op": "materialize_converter", "graph": G1, "at": [HS1], "edge": EA1}),
+            ),
         ],
         &ConvCatalog,
     );
@@ -393,7 +433,11 @@ fn materialize_converter_is_exact_and_keeps_the_derived_ids() {
     assert!(g.nodes.contains_key(&conv));
     let inner = inline_at(p.doc(), &[HS1]);
     let ea1: EdgeId = EA1.parse().unwrap();
-    assert!(inner.nodes.contains_key(&NodeId::from_u128(ea1.to_u128() ^ 0xc0)));
+    assert!(
+        inner
+            .nodes
+            .contains_key(&NodeId::from_u128(ea1.to_u128() ^ 0xc0))
+    );
 }
 
 #[test]
@@ -402,7 +446,13 @@ fn materialize_rejects_plain_edges_and_repeats() {
     let now = Instant::now();
     let catalog = ConvCatalog;
     let apply = |p: &mut CommandProcessor, seq: u64, v: Value| {
-        p.apply(envelope(1, seq, vec![graph_cmd(v)]), &origin(1), &catalog, false, now)
+        p.apply(
+            envelope(1, seq, vec![graph_cmd(v)]),
+            &origin(1),
+            &catalog,
+            false,
+            now,
+        )
     };
     // ED0002 enters a `b` input: no converter node.
     let r = reason(
@@ -411,7 +461,12 @@ fn materialize_rejects_plain_edges_and_repeats() {
     );
     assert!(matches!(r, ValidationReason::TypeMismatch { .. }), "{r:?}");
     let r = reason(
-        apply(&mut p, 2, json!({"op": "materialize_converter", "graph": G1, "edge": EA1})).unwrap_err(),
+        apply(
+            &mut p,
+            2,
+            json!({"op": "materialize_converter", "graph": G1, "edge": EA1}),
+        )
+        .unwrap_err(),
     );
     assert!(matches!(r, ValidationReason::DanglingId { .. }), "{r:?}");
     // The default catalog knows no converters.
@@ -449,7 +504,9 @@ fn node_presets_save_replace_delete_exactly() {
             project_cmd(
                 json!({"op": "save_node_preset", "preset": {"id": NP1, "ty": "lux.gen.rainbow@1", "name": "Slowest", "values": {}}, "index": 0}),
             ),
-            project_cmd(json!({"op": "save_node_preset", "preset": {"ty": "lux.gen.rainbow@1", "name": "Generated"}})),
+            project_cmd(
+                json!({"op": "save_node_preset", "preset": {"ty": "lux.gen.rainbow@1", "name": "Generated"}}),
+            ),
             project_cmd(json!({"op": "delete_node_preset", "preset": NP2})),
             project_cmd(json!({"op": "delete_node_preset", "preset": NP1})),
         ],
@@ -526,14 +583,20 @@ fn live_param_edits_inside_subgraphs_target_the_expanded_slot() {
     let out = run(
         &mut p,
         2,
-        graph_cmd(json!({"op": "set_param", "graph": G1, "at": [HS1], "node": ND1, "param": "speed", "value": 0.5})),
+        graph_cmd(
+            json!({"op": "set_param", "graph": G1, "at": [HS1], "node": ND1, "param": "speed", "value": 0.5}),
+        ),
     );
     let ups = &out.dirty.value_updates;
     assert!(!ups.is_empty(), "value fast path");
     let hs1: NodeId = HS1.parse().unwrap();
     let runtime = lux_model::doc::subgraph::runtime_node_id(&[hs1], ND1.parse().unwrap());
     for (path, v) in ups {
-        assert!(path.as_str().contains(&format!("/nodes/{runtime}/params/speed")), "{path:?}");
+        assert!(
+            path.as_str()
+                .contains(&format!("/nodes/{runtime}/params/speed")),
+            "{path:?}"
+        );
         assert_eq!(*v, json!(0.5));
     }
     // Once an exposed param of the inline graph drives the param, the host overrides it: the
@@ -541,12 +604,16 @@ fn live_param_edits_inside_subgraphs_target_the_expanded_slot() {
     run(
         &mut p,
         3,
-        graph_cmd(json!({"op": "expose_param", "graph": G1, "at": [HS1], "param": {"key": "spd", "label": "Speed", "targets": [{"node": ND1, "param": "speed"}]}})),
+        graph_cmd(
+            json!({"op": "expose_param", "graph": G1, "at": [HS1], "param": {"key": "spd", "label": "Speed", "targets": [{"node": ND1, "param": "speed"}]}}),
+        ),
     );
     let out = run(
         &mut p,
         4,
-        graph_cmd(json!({"op": "set_param", "graph": G1, "at": [HS1], "node": ND1, "param": "speed", "value": 0.7})),
+        graph_cmd(
+            json!({"op": "set_param", "graph": G1, "at": [HS1], "node": ND1, "param": "speed", "value": 0.7}),
+        ),
     );
     assert!(out.dirty.value_updates.is_empty());
     assert!(out.dirty.graphs.contains(&G1.parse().unwrap()));

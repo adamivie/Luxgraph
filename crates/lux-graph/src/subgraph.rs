@@ -210,23 +210,37 @@ mod tests {
         mid.nodes.insert(
             h12,
             serde_json::from_value(json!({
-                "id": nid(12), "ty": lux_model::doc::subgraph::SUBGRAPH, "subgraph": deep
+                "id": nid(12), "ty": SUBGRAPH, "subgraph": deep
             }))
             .unwrap(),
         );
-        let g = host_graph(json!({"Inline": serde_json::to_value(&mid).unwrap()}), json!({}));
+        let g = host_graph(
+            json!({"Inline": serde_json::to_value(&mid).unwrap()}),
+            json!({}),
+        );
         let e = expand(&g, &|_| None);
-        assert!(!lux_core::diag::has_errors(&e.diagnostics), "{:?}", e.diagnostics);
+        assert!(
+            !lux_core::diag::has_errors(&e.diagnostics),
+            "{:?}",
+            e.diagnostics
+        );
         let h11 = NodeId::from_u128(11);
         let two = NodeId::from_u128(2);
         assert!(e.graph.nodes.contains_key(&runtime_node_id(&[h11], two)));
-        assert!(e.graph.nodes.contains_key(&runtime_node_id(&[h11, h12], two)));
+        assert!(
+            e.graph
+                .nodes
+                .contains_key(&runtime_node_id(&[h11, h12], two))
+        );
         assert_eq!(runtime_node_id(&[], two), two);
         // Edges between ordinary inner nodes derive the same way (interface edges are rewired).
-        let e1 = lux_core::id::EdgeId::from_u128(0xabc);
+        let e1 = EdgeId::from_u128(0xabc);
         assert_eq!(
             runtime_edge_id(&[h11, h12], e1),
-            lux_model::doc::graph::derived_edge_id(h11, lux_model::doc::graph::derived_edge_id(h12, e1))
+            lux_model::doc::graph::derived_edge_id(
+                h11,
+                lux_model::doc::graph::derived_edge_id(h12, e1)
+            )
         );
     }
 

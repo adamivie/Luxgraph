@@ -100,6 +100,7 @@ export function ChannelStrip({ track: id, depth = 0 }: ChannelStripProps): React
       className={`${css.strip} ${depthClass}`}
       aria-label={`Track ${name}`}
       data-testid={`strip-${id}`}
+      data-mixer-strip
       data-focus-key={`track:${id}`}
       data-selected={selected || undefined}
       data-muted={strip.mute || undefined}
@@ -126,21 +127,23 @@ export function ChannelStrip({ track: id, depth = 0 }: ChannelStripProps): React
           {name}
         </button>
       </div>
-      <Knob
-        label={`${name} intensity`}
-        caption="Intensity"
-        value={intensity.value}
-        min={0}
-        max={4}
-        defaultValue={1}
-        format={gain}
-        color={color}
-        onGestureStart={intensity.onGestureStart}
-        onChange={intensity.onChange}
-        onGestureEnd={intensity.onGestureEnd}
-        liveOverride={intensity.live}
-        badge={<LiveControlBadges binding={intensity} label={`${name} intensity`} />}
-      />
+      <div className={css.zone.top}>
+        <Knob
+          label={`${name} intensity`}
+          caption="Intensity"
+          value={intensity.value}
+          min={0}
+          max={4}
+          defaultValue={1}
+          format={gain}
+          color={color}
+          onGestureStart={intensity.onGestureStart}
+          onChange={intensity.onChange}
+          onGestureEnd={intensity.onGestureEnd}
+          liveOverride={intensity.live}
+          badge={<LiveControlBadges binding={intensity} label={`${name} intensity`} />}
+        />
+      </div>
       <div className={css.faderRow}>
         <div ref={faderSlot} className={css.faderSlot} data-focus-key={`param:${mixerPaths.trackParam(id, 'opacity')}`}>
           <Fader
@@ -169,50 +172,52 @@ export function ChannelStrip({ track: id, depth = 0 }: ChannelStripProps): React
           />
         )}
       </div>
-      <div className={css.buttons}>
-        <Toggle
+      <div className={css.zone.controls}>
+        <div className={css.buttons}>
+          <Toggle
+            size="compact"
+            pressed={strip.mute}
+            aria-label={`Mute ${name}`}
+            onPressedChange={(on) => {
+              set('mute', on, `Mute ${name}`);
+            }}
+          >
+            M
+          </Toggle>
+          {muteLive.live && (
+            <span className={css.toggleBadge}>
+              <LiveControlBadges binding={muteLive} label={`Mute ${name}`} />
+            </span>
+          )}
+          <Toggle
+            size="compact"
+            pressed={strip.solo}
+            aria-label={`Solo ${name}`}
+            onPressedChange={(on) => {
+              set('solo', on, `Solo ${name}`);
+            }}
+          >
+            S
+          </Toggle>
+        </div>
+        <MenuButton
           size="compact"
-          pressed={strip.mute}
-          aria-label={`Mute ${name}`}
-          onPressedChange={(on) => {
-            set('mute', on, `Mute ${name}`);
-          }}
+          className={css.full}
+          label={`${name} blend mode`}
+          aria-label={`${name} blend mode: ${strip.blend}`}
+          items={() =>
+            BLEND_MODE_NAMES.map((b) => ({
+              label: b,
+              checked: b === strip.blend,
+              onSelect: () => {
+                set('blend', b, `Blend ${name}: ${b}`);
+              },
+            }))
+          }
         >
-          M
-        </Toggle>
-        {muteLive.live && (
-          <span className={css.toggleBadge}>
-            <LiveControlBadges binding={muteLive} label={`Mute ${name}`} />
-          </span>
-        )}
-        <Toggle
-          size="compact"
-          pressed={strip.solo}
-          aria-label={`Solo ${name}`}
-          onPressedChange={(on) => {
-            set('solo', on, `Solo ${name}`);
-          }}
-        >
-          S
-        </Toggle>
+          {strip.blend}
+        </MenuButton>
       </div>
-      <MenuButton
-        size="compact"
-        className={css.full}
-        label={`${name} blend mode`}
-        aria-label={`${name} blend mode: ${strip.blend}`}
-        items={() =>
-          BLEND_MODE_NAMES.map((b) => ({
-            label: b,
-            checked: b === strip.blend,
-            onSelect: () => {
-              set('blend', b, `Blend ${name}: ${b}`);
-            },
-          }))
-        }
-      >
-        {strip.blend}
-      </MenuButton>
       <InsertRack owner={{ kind: 'track', id }} ownerName={name} inserts={track.inserts} color={color} />
       <SendKnobs owner={{ kind: 'track', id }} ownerName={name} sends={track.sends} buses={mixer.buses} />
     </section>

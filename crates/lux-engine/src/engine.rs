@@ -590,9 +590,24 @@ enum RestartCause {
 struct LiveRestore {
     sets: Vec<SetArg>,
     playing: bool,
+    /// Live values sent since Render last acknowledged a new epoch, with the epoch each was
+    /// resolved for (A2 deviation 14): Render discards an event of another epoch, so a value
+    /// sent around a swap can be lost; these are re-resolved and re-sent once Render runs the
+    /// new epoch.
+    unconfirmed: Vec<(String, Epoch)>,
+    /// The acknowledged epoch `unconfirmed` is relative to.
+    acked: Epoch,
 }
 
 impl LiveRestore {
+    fn note_sent(&mut self, path: &str, epoch: Epoch) {
+        if let Some(e) = self.unconfirmed.iter_mut().find(|(p, _)| p == path) {
+            e.1 = epoch;
+        } else {
+            self.unconfirmed.push((path.to_owned(), epoch));
+        }
+    }
+
     fn record_set(&mut self, set: &SetArg) {
         if let Some(s) = self.sets.iter_mut().find(|s| s.path == set.path) {
             s.value = set.value.clone();
@@ -794,10 +809,7 @@ impl Engine {
             ..
         } = prepared;
         let show = Arc::clone(&swap.show);
-        let mut live = LiveRestore {
-            sets: Vec::new(),
-            playing: false,
-        };
+        let mut live = LiveRestore::default();
         for set in &opts.sets {
             live.record_set(set);
         }
@@ -1192,11 +1204,48 @@ impl Engine {
             path: path.to_owned(),
             value: value.clone(),
         });
+        if let Some(show) = self.current.load().as_ref() {
+            self.live.note_sent(path, show.epoch);
+        }
     }
 
     /// Forgets recorded live values whose path satisfies `released` (after `live.release*`).
     pub fn forget_live(&mut self, released: impl Fn(&str) -> bool) {
         self.live.sets.retain(|s| !released(&s.path));
+        self.live.unconfirmed.retain(|(p, _)| !released(p));
+    }
+
+    /// A2 deviation 14: once Render acknowledges a new epoch, the live values sent since the
+    /// previous acknowledgement (they may have been resolved for, or reached Render under,
+    /// another epoch and been discarded) are resolved against the running show and sent again
+    /// with its epoch. A value that arrived in time is applied twice, which is idempotent. A
+    /// path the new show no longer has is dropped with a log line naming it. While a newer
+    /// show is still on its way to Render the values wait for its acknowledgement.
+    fn resend_raced_live(&mut self) {
+        let acked = self.acked_epoch();
+        if acked == self.live.acked {
+            return;
+        }
+        let Some(show) = self.show() else { return };
+        if show.epoch != acked {
+            return;
+        }
+        self.live.acked = acked;
+        for (path, _) in std::mem::take(&mut self.live.unconfirmed) {
+            let Some(set) = self.live.sets.iter().find(|s| s.path == path).cloned() else {
+                continue;
+            };
+            match resolve_set(&show, &set) {
+                Ok((slot, value)) => {
+                    if self.events.push(set_event(&show, slot, value)).is_err() {
+                        tracing::warn!(path = %path, "live value not re-sent: the event ring is full");
+                    }
+                }
+                Err(e) => {
+                    tracing::info!(path = %path, error = %e, "live value dropped: the recompiled show has no such parameter");
+                }
+            }
+        }
     }
 
     /// Recompiles `doc` (full compile) and publishes the new epoch: the output package goes
@@ -1472,6 +1521,7 @@ impl Engine {
         if !fresh.is_empty() {
             self.recover_fresh(fresh);
         }
+        self.resend_raced_live();
         self.sweep_graveyard();
         let blackout = self.overrides.blackout();
         if blackout != self.blackout_seen {

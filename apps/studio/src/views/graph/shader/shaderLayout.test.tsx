@@ -14,17 +14,24 @@ describe('shader editor layout', () => {
     const s = defaultLayout();
     const home = findPanel(s.modes.content, 'inspector');
     expect(home).toBe('right');
-    const before = { area: home, size: s.modes.content.right.size };
-    const wide = shaderLayout(s, 'content', { docked: false, width: SHADER_DEFAULT_WIDTH, home: 'right' });
+    const before = { area: home, size: s.modes.content.right.size, bottom: s.modes.content.bottom.size };
+    const wide = shaderLayout(s, 'content', { docked: false, width: SHADER_DEFAULT_WIDTH, height: 480, home: 'right' });
     expect(wide.modes.content.right.size).toBe(420);
-    const docked = shaderLayout(wide, 'content', { docked: true, width: SHADER_DEFAULT_WIDTH, home: 'right' });
+    const docked = shaderLayout(wide, 'content', {
+      docked: true,
+      width: SHADER_DEFAULT_WIDTH,
+      height: 480,
+      home: 'right',
+    });
     expect(findPanel(docked.modes.content, 'inspector')).toBe('bottom');
-    const undocked = shaderLayout(docked, 'content', { docked: false, width: 400, home: 'right' });
+    expect(docked.modes.content.bottom.size).toBe(480);
+    const undocked = shaderLayout(docked, 'content', { docked: false, width: 400, height: 480, home: 'right' });
     expect(findPanel(undocked.modes.content, 'inspector')).toBe('right');
     expect(undocked.modes.content.right.size).toBe(400);
     const back = restoreLayout(docked, 'content', before);
     expect(findPanel(back.modes.content, 'inspector')).toBe('right');
     expect(back.modes.content.right.size).toBe(before.size);
+    expect(back.modes.content.bottom.size).toBe(before.bottom);
   });
 
   it('collapses an empty problems list to one summary line', () => {

@@ -26,6 +26,12 @@ export interface StatusBannerProps {
  * Inline status banner (07 §7.3, §21.4): inset well, glowing state chip,
  * glyph + title + detail, actions. Errors use `role="alert"`, the rest
  * `role="status"`.
+ *
+ * Layout (C1 polish): `chip · body`, where the body is a wrapping row of the
+ * text and the actions. The text claims at least `textMin` of the row, so when
+ * the banner is too narrow for the text and the actions side by side the
+ * actions wrap below the text instead of squeezing the title into a column of
+ * single words.
  */
 export function StatusBanner({ tone, glyph, title, children, actions, id, className }: StatusBannerProps) {
   const palette = usePalette();
@@ -47,11 +53,17 @@ export function StatusBanner({ tone, glyph, title, children, actions, id, classN
           {glyph}
         </span>
       </span>
-      <span className={css.text}>
-        <span className={css.title}>{title}</span>
-        {children !== undefined && <span className={css.detail}>{children}</span>}
+      <span className={css.body}>
+        <span className={css.text} data-banner-part="text">
+          <span className={css.title}>{title}</span>
+          {children !== undefined && <span className={css.detail}>{children}</span>}
+        </span>
+        {actions !== undefined && (
+          <span className={css.actions} data-banner-part="actions">
+            {actions}
+          </span>
+        )}
       </span>
-      {actions !== undefined && <span className={css.actions}>{actions}</span>}
     </div>
   );
 }

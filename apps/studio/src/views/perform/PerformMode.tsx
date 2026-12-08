@@ -9,7 +9,7 @@
 
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 
-import { SegmentedControl, StatusChip } from '@/design';
+import { Button, SegmentedControl, StatusChip } from '@/design';
 import { EmptyState, useHasDocument, useServices } from '@/shell';
 
 import { FloatingPreview } from '../stage/PreviewPip';
@@ -17,6 +17,7 @@ import { BusStrip } from './BusStrip';
 import { ChannelStrip } from './ChannelStrip';
 import { ClipGrid } from './ClipGrid';
 import { MasterStrip } from './MasterStrip';
+import { type OverflowEdges, useOverflowEdges } from './overflowEdges';
 import * as css from './perform.css';
 import { createPerformActions } from './performActions';
 import { type ClipStateApi, useClipState } from './useClipState';
@@ -30,8 +31,18 @@ const VIEW_OPTIONS = [
   { value: 'clips', label: 'Clips' },
 ] as const;
 
+const plural = (n: number): string => (n === 1 ? 'strip' : 'strips');
+
+/** Which edges of the strip scroller fade (each edge with more strips past it). */
+function fadeOf(e: OverflowEdges): 'none' | 'start' | 'end' | 'both' {
+  if (e.start && e.end) return 'both';
+  if (e.start) return 'start';
+  return e.end ? 'end' : 'none';
+}
+
 function Mixer() {
   const mixer = useMixer();
+  const { attach: attachScroller, edges, reveal } = useOverflowEdges();
   if (mixer.rows.length === 0 && mixer.buses.length === 0) {
     return (
       <EmptyState title="No tracks yet" next="Tracks are created from the Content editors (M1c-B).">
@@ -40,23 +51,51 @@ function Mixer() {
     );
   }
   return (
-    <div className={css.mixer} role="group" aria-label="Mixer">
+    <div className={css.mixer} role="group" aria-label="Mixer" data-sends={mixer.buses.length > 0 ? 'some' : 'none'}>
       {/* Tracks and buses scroll; the master stays in view beside them. */}
-      <div className={css.mixerScroll}>
-        <div className={css.section} role="group" aria-label="Tracks">
-          {mixer.rows.map((r) => (
-            <ChannelStrip key={r.id} track={r.id} depth={r.depth} />
-          ))}
-        </div>
-        {mixer.buses.length > 0 && (
-          <div className={css.section} role="group" aria-label="Buses">
-            <span className={css.sectionLabel} aria-hidden>
-              Buses
-            </span>
-            {mixer.buses.map((b) => (
-              <BusStrip key={b.id} bus={b.id} />
+      <div className={css.mixerViewport}>
+        <div ref={attachScroller} className={css.mixerScroll} data-fade={fadeOf(edges)} data-testid="mixer-scroll">
+          <div className={css.section} role="group" aria-label="Tracks">
+            {mixer.rows.map((r) => (
+              <ChannelStrip key={r.id} track={r.id} depth={r.depth} />
             ))}
           </div>
+          {mixer.buses.length > 0 && (
+            <div className={css.section} role="group" aria-label="Buses">
+              <span className={css.sectionLabel} aria-hidden>
+                Buses
+              </span>
+              {mixer.buses.map((b) => (
+                <BusStrip key={b.id} bus={b.id} />
+              ))}
+            </div>
+          )}
+        </div>
+        {edges.hiddenStart > 0 && (
+          <span className={`${css.moreChip} ${css.moreChipStart}`}>
+            <Button
+              size="compact"
+              aria-label={`Scroll to ${String(edges.hiddenStart)} more ${plural(edges.hiddenStart)} before`}
+              onClick={() => {
+                reveal('start');
+              }}
+            >
+              ← {edges.hiddenStart} more
+            </Button>
+          </span>
+        )}
+        {edges.hiddenEnd > 0 && (
+          <span className={`${css.moreChip} ${css.moreChipEnd}`}>
+            <Button
+              size="compact"
+              aria-label={`Scroll to ${String(edges.hiddenEnd)} more ${plural(edges.hiddenEnd)} after`}
+              onClick={() => {
+                reveal('end');
+              }}
+            >
+              {edges.hiddenEnd} more →
+            </Button>
+          </span>
         )}
       </div>
       <MasterStrip />

@@ -52,7 +52,14 @@ import {
   PROTOCOL,
 } from './protocol';
 import { realTimers, type RequestOptions, RpcClient, type TimerHandle, type Timers } from './rpc';
-import { type StreamEvents, type StreamLease, StreamManager, type StreamSpec, type FrameListener } from './streams';
+import {
+  type FrameListener,
+  isStreamClosedMsg,
+  type ManagedStreamLease,
+  type StreamEvents,
+  StreamManager,
+  type StreamSpec,
+} from './streams';
 import { type SubSpec, SubscriptionManager } from './subscriptions';
 
 /** Connection state (07 §4.2). */
@@ -399,7 +406,7 @@ export class EngineClient {
   }
 
   /** Open (or share) a binary stream (07 §5.1). */
-  openStream(spec: StreamSpec, listener?: FrameListener): StreamLease {
+  openStream(spec: StreamSpec, listener?: FrameListener): ManagedStreamLease {
     return this.streams.acquire(spec, listener);
   }
 
@@ -680,6 +687,9 @@ export class EngineClient {
       }
       return;
     }
+    // The engine ended a stream (A2 deviation 12): its leases end with the reason, then the
+    // notification goes on to the listeners (node taps read it too).
+    if (method === 'stream.closed' && isStreamClosedMsg(params)) this.streams.endedByEngine(params);
     if (method === 'engine.status' && isRecord(params)) {
       const e = params['epoch'];
       if (typeof e === 'number' && e !== this.epoch) {

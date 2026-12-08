@@ -204,7 +204,10 @@ async fn inline_subgraph_node_tap_streams_and_closes_with_its_host() {
 
     // The document id alone no longer names a node of the graph; with the host chain it does.
     let flat = c.call("stream.open", tap_params(SOLID, "out")).await;
-    assert!(flat.get("error").is_some(), "grouped node at the root: {flat}");
+    assert!(
+        flat.get("error").is_some(),
+        "grouped node at the root: {flat}"
+    );
     let mut params = tap_params(SOLID, "out");
     params["params"]["at"] = json!([HOST]);
     let r = c.ok("stream.open", params).await;

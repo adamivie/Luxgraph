@@ -2,7 +2,8 @@
  * Shader editor layout (M1c-C1, B3 §6): while a shader node's inspector is
  * shown, the inspector opens at the remembered shader width (420 px by
  * default), or, when the user docked the editor, the inspector moves to the
- * bottom dock below the canvas (full width, resizable). Both are remembered;
+ * bottom dock below the canvas (full width, resizable, 480 px tall by
+ * default). Width, height and the dock choice are remembered;
  * the layout the user had for other nodes comes back when the shader node is
  * deselected.
  *
@@ -25,6 +26,9 @@ import {
 export const SHADER_WIDTH_PREF = 'graph.shader.inspectorWidth';
 export const SHADER_DOCKED_PREF = 'graph.shader.docked';
 export const SHADER_DEFAULT_WIDTH = 420;
+export const SHADER_DOCK_HEIGHT_PREF = 'graph.shader.dockHeight';
+/** Tall enough for the toolbar and ~15 lines of code above the fold. */
+export const SHADER_DEFAULT_DOCK_HEIGHT = 480;
 
 function parseWidth(raw: unknown): number | undefined {
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
@@ -35,6 +39,8 @@ type Area = 'left' | 'right' | 'bottom';
 interface Before {
   readonly area: Area | null;
   readonly size: number | null;
+  /** The bottom area's height before docking. */
+  readonly bottom: number | null;
 }
 
 function modeOf(services: ShellServices) {
@@ -49,9 +55,9 @@ function layoutOf(services: ShellServices): LayoutState {
 export function shaderLayout(
   s: LayoutState,
   mode: Parameters<typeof resizeArea>[1],
-  opts: { readonly docked: boolean; readonly width: number; readonly home: Area },
+  opts: { readonly docked: boolean; readonly width: number; readonly height: number; readonly home: Area },
 ): LayoutState {
-  if (opts.docked) return movePanel(s, mode, 'inspector', 'bottom');
+  if (opts.docked) return resizeArea(movePanel(s, mode, 'inspector', 'bottom'), mode, 'bottom', opts.height);
   const placed = findPanel(s.modes[mode], 'inspector') === 'bottom' ? movePanel(s, mode, 'inspector', opts.home) : s;
   const area = findPanel(placed.modes[mode], 'inspector');
   return area === 'left' || area === 'right' ? resizeArea(placed, mode, area, opts.width) : placed;
@@ -64,6 +70,7 @@ export function restoreLayout(s: LayoutState, mode: Parameters<typeof resizeArea
   if (before.area !== null && now !== before.area) next = movePanel(next, mode, 'inspector', before.area);
   if (before.size !== null && before.area !== null && before.area !== 'bottom')
     next = resizeArea(next, mode, before.area, before.size);
+  if (before.bottom !== null) next = resizeArea(next, mode, 'bottom', before.bottom);
   return next;
 }
 
@@ -81,9 +88,13 @@ export function useShaderLayout(): { readonly docked: boolean; readonly setDocke
         AREA_LIMITS.right.max,
         services.prefs.get(SHADER_WIDTH_PREF, parseWidth, SHADER_DEFAULT_WIDTH),
       );
+      const height = Math.min(
+        AREA_LIMITS.bottom.max,
+        services.prefs.get(SHADER_DOCK_HEIGHT_PREF, parseWidth, SHADER_DEFAULT_DOCK_HEIGHT),
+      );
       const home = before.current?.area === 'left' ? 'left' : 'right';
       applying.current = true;
-      services.ui.getState().updateLayout((s) => shaderLayout(s, mode, { docked: dock, width, home }));
+      services.ui.getState().updateLayout((s) => shaderLayout(s, mode, { docked: dock, width, height, home }));
       applying.current = false;
     },
     [services],
@@ -93,16 +104,17 @@ export function useShaderLayout(): { readonly docked: boolean; readonly setDocke
     const mode = modeOf(services);
     const m = layoutOf(services).modes[mode];
     const area = findPanel(m, 'inspector');
-    before.current = { area, size: area === null ? null : m[area].size };
+    before.current = { area, size: area === null ? null : m[area].size, bottom: m.bottom.size };
     apply(services.prefs.get(SHADER_DOCKED_PREF, parseBool, false));
-    // The user's own resizes of the side area become the remembered shader width.
+    // The user's own resizes become the remembered shader width (side) or dock height (bottom).
     const unsub = services.ui.subscribe((s, prev) => {
       if (applying.current) return;
       const md = modeOf(services);
       const at = findPanel(s.layout.modes[md], 'inspector');
-      if (at !== 'left' && at !== 'right') return;
+      if (at === null) return;
       const size = s.layout.modes[md][at].size;
-      if (size !== prev.layout.modes[md][at].size) services.prefs.set(SHADER_WIDTH_PREF, size);
+      if (size === prev.layout.modes[md][at].size) return;
+      services.prefs.set(at === 'bottom' ? SHADER_DOCK_HEIGHT_PREF : SHADER_WIDTH_PREF, size);
     });
     return () => {
       unsub();

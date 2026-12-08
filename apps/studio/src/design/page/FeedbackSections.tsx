@@ -7,6 +7,7 @@ import { stateColor, STATE_GLYPHS } from '../glyphs';
 import { GlowChip } from '../glow/GlowChip';
 import { type StateColor, tokens } from '../tokens';
 import { Button } from '../widgets/Button';
+import { StatusBanner } from '../widgets/StatusBanner';
 import { StatusChip } from '../widgets/StatusChip';
 import { Tabs } from '../widgets/Tabs';
 import { Banner, ToastRegion, ToastView } from '../widgets/Toast';
@@ -90,6 +91,9 @@ export function ChipsSection({ engine, intensity }: { readonly engine: Synthetic
 type DemoTab = 'stage' | 'content' | 'perform' | 'arrange' | 'output';
 
 /** Tabs, tooltip, popover (elevation 3), toasts and banners. */
+/** A status banner with an action at a wide, a medium and a narrow width (no one-word-per-line title). */
+const BANNER_WIDTHS = [560, 340, 240] as const;
+
 export function FeedbackSection() {
   const [tab, setTab] = useState<DemoTab>('perform');
   const [open, setOpen] = useState(false);
@@ -184,6 +188,21 @@ export function FeedbackSection() {
             <Banner severity="info" message="Resyncing…" />
             <Banner severity="ok" message="Recovered autosave from 14:02" onDismiss={() => undefined} />
           </div>
+        </div>
+        <h3 className={css.subhead}>Status banners with actions</h3>
+        <div className={css.rowTop} data-testid="status-banner-matrix">
+          {BANNER_WIDTHS.map((w) => (
+            <div key={w} style={{ width: w }} data-banner-width={w}>
+              <StatusBanner
+                tone="warn"
+                glyph="▲"
+                title="The engine renders on the CPU — shader nodes are GPU-only and render black"
+                actions={<Button size="compact">Retry GPU</Button>}
+              >
+                Diagnostics lists E0501 and W0503.
+              </StatusBanner>
+            </div>
+          ))}
         </div>
         <ToastRegion queue={queue} />
       </div>

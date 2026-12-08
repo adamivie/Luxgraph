@@ -114,6 +114,16 @@ function Poster({ bitmap, width, height }: { bitmap: ImageBitmap; width: number;
 
 function thumbFor(thumbs: ClipThumbnails, track: string, slot: number, state: ClipSlotState): ReactNode | undefined {
   if (state === 'playing' || state === 'stopping') {
+    const status = thumbs.status(track);
+    if (status !== undefined) {
+      // No live preview (refused or ended by the engine): say so on the tile, never retry.
+      return (
+        <span className={css.thumbNote} data-thumb-status={status.kind} data-testid={`clip-thumb-${track}`}>
+          <span aria-hidden="true">{status.kind === 'busy' ? '◷' : '◌'}</span>
+          {status.kind === 'busy' ? 'Preview busy' : 'Preview ended'}
+        </span>
+      );
+    }
     return (
       <canvas
         ref={(el) => {
@@ -129,6 +139,13 @@ function thumbFor(thumbs: ClipThumbnails, track: string, slot: number, state: Cl
   if (state === 'empty') return undefined;
   const poster = thumbs.poster(track, slot);
   return poster === undefined ? undefined : <Poster bitmap={poster} width={thumbs.width} height={thumbs.height} />;
+}
+
+/** The engine's message for a playing tile without a live preview (shown as the tile's tooltip). */
+function previewNote(thumbs: ClipThumbnails, track: string, state: ClipSlotState): string | undefined {
+  if (state !== 'playing' && state !== 'stopping') return undefined;
+  const status = thumbs.status(track);
+  return status === undefined ? undefined : `No live preview: ${status.message}`;
 }
 
 export function ClipGrid({ clips }: ClipGridProps): ReactNode {
@@ -229,7 +246,11 @@ export function ClipGrid({ clips }: ClipGridProps): ReactNode {
                 const hasStop = slot?.has_stop ?? true;
                 const launchable = state !== 'empty' || hasStop;
                 return (
-                  <td key={t.id} title={reason ?? undefined} data-cell={`${String(s)}:${String(col)}`}>
+                  <td
+                    key={t.id}
+                    title={reason ?? previewNote(thumbs, t.id, state)}
+                    data-cell={`${String(s)}:${String(col)}`}
+                  >
                     <ClipSlot
                       state={state}
                       name={name}

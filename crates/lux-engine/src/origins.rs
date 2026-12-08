@@ -309,7 +309,10 @@ mod tests {
 
     /// G1 ⊃ host 10 (inline: 11, host 12 (inline: 13)), host 20 linked to G2 (21).
     fn doc() -> Document {
-        let deepest = graph(300, json!({ nid(13).to_string(): node(13, "lux.gen.solid@1") }));
+        let deepest = graph(
+            300,
+            json!({ nid(13).to_string(): node(13, "lux.gen.solid@1") }),
+        );
         let mut h12 = node(12, "lux.struct.subgraph@1");
         h12["subgraph"] = json!({"Inline": deepest});
         let mid = graph(
@@ -325,9 +328,12 @@ mod tests {
             json!({ nid(10).to_string(): h10, nid(20).to_string(): h20,
                     nid(1).to_string(): node(1, "lux.gen.solid@1") }),
         );
-        let g2 = graph(2, json!({ nid(21).to_string(): node(21, "lux.gen.solid@1") }));
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/first-light");
+        let g2 = graph(
+            2,
+            json!({ nid(21).to_string(): node(21, "lux.gen.solid@1") }),
+        );
+        let root =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/first-light");
         let mut d = lux_model::load_project(&root).unwrap().document;
         d.graphs.insert(g1.id, Arc::new(g1));
         d.graphs.insert(g2.id, Arc::new(g2));
@@ -340,7 +346,9 @@ mod tests {
         let g1 = &d.graphs[&GraphId::from_u128(1)];
         let o = Origins::of(&d, g1);
         assert!(o.get(nid(1)).is_none(), "root nodes are not inner");
-        let deep = o.get(runtime_node_id(&[nid(10), nid(12)], nid(13))).unwrap();
+        let deep = o
+            .get(runtime_node_id(&[nid(10), nid(12)], nid(13)))
+            .unwrap();
         assert_eq!(deep.at, vec![nid(10), nid(12)]);
         assert_eq!((deep.graph, deep.node), (g1.id, nid(13)));
         let host = o.get(runtime_node_id(&[nid(10)], nid(12))).unwrap();
@@ -373,6 +381,9 @@ mod tests {
                 .as_str()
             )
         );
-        assert_eq!(diags[0].related[0], format!("/graphs/{g1}/nodes/{}", nid(1)));
+        assert_eq!(
+            diags[0].related[0],
+            format!("/graphs/{g1}/nodes/{}", nid(1))
+        );
     }
 }

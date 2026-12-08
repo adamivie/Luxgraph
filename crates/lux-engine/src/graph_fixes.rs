@@ -211,6 +211,7 @@ pub fn graph_diagnostics(
         .map(|mut fd| {
             let fixes = fixes_of(&fd.diagnostic, &fd.fixes);
             origins.nest(std::slice::from_mut(&mut fd.diagnostic));
+            crate::names::humanize_all(doc, std::slice::from_mut(&mut fd.diagnostic));
             let diagnostic = serde_json::to_value(&fd.diagnostic)
                 .and_then(serde_json::from_value)
                 .map_err(LuxError::internal)?;
@@ -590,7 +591,10 @@ mod tests {
         )
         .unwrap();
         assert!(
-            after.diagnostics.iter().all(|x| x.diagnostic.code != "E0101"),
+            after
+                .diagnostics
+                .iter()
+                .all(|x| x.diagnostic.code != "E0101"),
             "{:?}",
             after.diagnostics
         );

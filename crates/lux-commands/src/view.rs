@@ -395,10 +395,9 @@ fn host_error(graph: &Graph, host: NodeId, base: &DocPath) -> ValidationReason {
             path: base.clone().key("nodes").key(host.to_string()),
             message: format!(
                 "{} is not an inline subgraph",
-                n.label.as_deref().map_or_else(
-                    || format!("the {} node", n.ty.0),
-                    |l| format!("node {l:?}")
-                )
+                n.label
+                    .as_deref()
+                    .map_or_else(|| format!("the {} node", n.ty.0), |l| format!("node {l:?}"))
             ),
         },
     }

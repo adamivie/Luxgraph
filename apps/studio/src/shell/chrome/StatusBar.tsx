@@ -1,3 +1,4 @@
+import { type Ref } from 'react';
 import { useStore } from 'zustand';
 
 import { useFxMode } from '@/design';
@@ -10,7 +11,12 @@ import { useEngine, useServices } from '../services';
 import * as css from './chrome.css';
 
 /** Status bar (07 §6.1): endpoint, session, document revision, pending edits, view settings. */
-export function StatusBar() {
+export interface StatusBarProps {
+  /** The footer element (the toast stack sits just above it). */
+  readonly ref?: Ref<HTMLElement>;
+}
+
+export function StatusBar({ ref }: StatusBarProps = {}) {
   const services = useServices();
   const { url } = useEngine();
   const session = useStore(services.store, (s) => s.conn.session);
@@ -21,7 +27,7 @@ export function StatusBar() {
   const clients = usePresence().length;
   const paletteKey = services.registry.keysOf('palette.open')[0];
   return (
-    <footer className={css.statusBar} aria-label="Status bar">
+    <footer ref={ref} className={css.statusBar} aria-label="Status bar">
       <span className={css.statusItem} title="Engine endpoint">
         {url ?? 'not connected'}
       </span>

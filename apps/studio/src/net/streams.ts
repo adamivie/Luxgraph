@@ -4,13 +4,19 @@
  * grace to avoid open/close churn, re-open after a session loss, and frame
  * dispatch by stream id to the consumers of main-thread kinds (values, meters,
  * audio, telemetry_frames).
+ *
+ * The engine can also end a stream on its own (`stream.closed`, A2 deviation
+ * 12: the tapped track or node was removed, the project closed). The stream's
+ * leases then report {@link StreamEnd} and are never reopened; a later
+ * `acquire` of the same spec opens a fresh stream.
  */
 
 import { type StreamKindName } from '@/preview';
 
+import { type StreamClosedMsg, type StreamClosedReason } from '@/gen/proto';
 import { stableStringify } from './emitter';
 import { type StreamFrameMsg } from './messages';
-import { isStreamOpenResult } from './protocol';
+import { isRecord, isStreamOpenResult } from './protocol';
 import { type TimerHandle, type Timers } from './rpc';
 import { type RpcCall } from './subscriptions';
 
@@ -22,6 +28,26 @@ export interface StreamSpec {
 
 export type FrameListener = (frame: StreamFrameMsg) => void;
 
+/** Why the engine ended a stream (`stream.closed`), with its human-readable message. */
+export interface StreamEnd {
+  readonly reason: StreamClosedReason;
+  readonly message: string;
+}
+
+const CLOSED_REASONS: ReadonlySet<string> = new Set<StreamClosedReason>(['target_removed', 'project_closed', 'failed']);
+
+/** `stream.closed` params (01 §10.8 + A2 deviation 12), or false when malformed. */
+export function isStreamClosedMsg(v: unknown): v is StreamClosedMsg {
+  return (
+    isRecord(v) &&
+    typeof v['stream_id'] === 'number' &&
+    typeof v['kind'] === 'string' &&
+    typeof v['reason'] === 'string' &&
+    CLOSED_REASONS.has(v['reason']) &&
+    typeof v['message'] === 'string'
+  );
+}
+
 export interface StreamLease {
   /** Current engine stream id, or null while not open. */
   readonly streamId: () => number | null;
@@ -31,6 +57,14 @@ export interface StreamLease {
    * where a lingering stream would refuse the next open).
    */
   readonly release: (opts?: { readonly immediate?: boolean }) => void;
+}
+
+/** A lease of the {@link StreamManager}: also tells when the engine ended the stream. */
+export interface ManagedStreamLease extends StreamLease {
+  /** Set once the engine ended the stream (`stream.closed`); the lease then stays closed. */
+  readonly ended: () => StreamEnd | null;
+  /** Called once when the engine ends the stream. Returns the unsubscribe function. */
+  readonly onEnded: (listener: (end: StreamEnd) => void) => () => void;
 }
 
 export interface StreamEvents {
@@ -51,6 +85,9 @@ interface Entry {
   /** Bumped when the session is lost, so a `stream.open` reply from the old session is ignored. */
   openGen: number;
   graceTimer: TimerHandle | null;
+  /** The engine ended this stream: never reopened. */
+  ended: StreamEnd | null;
+  readonly endListeners: Set<(end: StreamEnd) => void>;
 }
 
 export const STREAM_CLOSE_GRACE_MS = 2000;
@@ -69,11 +106,22 @@ export class StreamManager {
     this.events = events;
   }
 
-  acquire(spec: StreamSpec, listener?: FrameListener): StreamLease {
+  acquire(spec: StreamSpec, listener?: FrameListener): ManagedStreamLease {
     const key = stableStringify(spec);
     let e = this.entries.get(key);
     if (e === undefined) {
-      e = { key, spec, listeners: new Set(), refs: 0, streamId: null, opening: false, openGen: 0, graceTimer: null };
+      e = {
+        key,
+        spec,
+        listeners: new Set(),
+        refs: 0,
+        streamId: null,
+        opening: false,
+        openGen: 0,
+        graceTimer: null,
+        ended: null,
+        endListeners: new Set(),
+      };
       this.entries.set(key, e);
     }
     const entry = e;
@@ -87,6 +135,13 @@ export class StreamManager {
     let released = false;
     return {
       streamId: () => entry.streamId,
+      ended: () => entry.ended,
+      onEnded: (l) => {
+        entry.endListeners.add(l);
+        return () => {
+          entry.endListeners.delete(l);
+        };
+      },
       release: (opts) => {
         if (released) return;
         released = true;
@@ -109,6 +164,31 @@ export class StreamManager {
     const e = this.byId.get(frame.streamId);
     if (e === undefined) return false;
     for (const l of e.listeners) l(frame);
+    return true;
+  }
+
+  /**
+   * The engine ended a stream (`stream.closed`): forget its id without `stream.close` (the
+   * engine already freed it), end its leases with the reason, and never reopen it. A later
+   * `acquire` of the same spec opens a new stream. Returns false for unknown ids.
+   */
+  endedByEngine(msg: StreamClosedMsg): boolean {
+    const e = this.byId.get(msg.stream_id);
+    if (e === undefined) return false;
+    this.byId.delete(msg.stream_id);
+    e.streamId = null;
+    e.opening = false;
+    e.openGen++;
+    const end: StreamEnd = { reason: msg.reason, message: msg.message };
+    e.ended = end;
+    if (this.entries.get(e.key) === e) this.entries.delete(e.key);
+    if (e.graceTimer !== null) {
+      this.timers.clearTimeout(e.graceTimer);
+      e.graceTimer = null;
+    }
+    this.events.onClosed(e.spec, msg.stream_id);
+    for (const l of [...e.endListeners]) l(end);
+    e.endListeners.clear();
     return true;
   }
 
@@ -197,7 +277,8 @@ export class StreamManager {
   }
 
   private close(e: Entry): void {
-    this.entries.delete(e.key);
+    // An entry the engine ended is no longer in the map (a newer one may hold its key).
+    if (this.entries.get(e.key) === e) this.entries.delete(e.key);
     if (e.streamId === null) return;
     const id = e.streamId;
     e.streamId = null;

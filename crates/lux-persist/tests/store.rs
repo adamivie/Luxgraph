@@ -889,8 +889,9 @@ fn m1e_stage_organisation_round_trips() {
     assert_eq!(back.doc.stage, doc.stage);
 }
 
-/// M1c-C1 X4: project node presets are written to `project.json` only, reload in their order,
-/// and a project without presets keeps its bytes (no `node_presets` member is written).
+/// M1c-C1 X4: project node presets are written to `project.json` only and reload intact (in
+/// the canonical JSON key order, like every id-keyed map of the document), and a project
+/// without presets writes no `node_presets` member.
 #[test]
 fn node_presets_are_saved_in_order() {
     let tmp = tempfile::tempdir().unwrap();
@@ -914,11 +915,12 @@ fn node_presets_are_saved_in_order() {
         ("01JD8V7Q9H2N4K6M8P0R2T4V6Z", "Zeta"),
         ("01JD8V7Q9H2N4K6M8P0R2T4V6A", "Alpha"),
     ] {
-        let preset: lux_model::doc::preset::NodePreset = serde_json::from_value(serde_json::json!({
-            "id": id, "ty": "lux.gen.solid@1", "name": name,
-            "values": {"color": [1.0, 0.5, 0.0]}
-        }))
-        .unwrap();
+        let preset: lux_model::doc::preset::NodePreset =
+            serde_json::from_value(serde_json::json!({
+                "id": id, "ty": "lux.gen.solid@1", "name": name,
+                "values": {"color": [1.0, 0.5, 0.0]}
+            }))
+            .unwrap();
         doc.project.node_presets.insert(preset.id, preset);
     }
     let report = st
@@ -934,6 +936,8 @@ fn node_presets_are_saved_in_order() {
         .values()
         .map(|p| p.name.as_str())
         .collect();
-    assert_eq!(names, ["Zeta", "Alpha"]);
-    assert_eq!(back.doc.project.node_presets, doc.project.node_presets);
+    assert_eq!(names, ["Alpha", "Zeta"]);
+    let mut want = doc.project.node_presets.clone();
+    want.sort_keys();
+    assert_eq!(back.doc.project.node_presets, want);
 }

@@ -191,9 +191,9 @@ fn apply_project(
         ProjectCommand::DeleteNodePreset { preset } => {
             let path = presets_path().key(preset.to_string());
             let lib = &doc.project.node_presets;
-            let (i, _, p) = lib.get_full(preset).ok_or(ValidationReason::DanglingId {
-                id: preset.cast(),
-            })?;
+            let (i, _, p) = lib
+                .get_full(preset)
+                .ok_or(ValidationReason::DanglingId { id: preset.cast() })?;
             let old = view::to_json(p, &path)?;
             let before = lib.len();
             doc.project.node_presets.shift_remove(preset);
@@ -275,17 +275,16 @@ fn save_node_preset(
         }
         if p.ty.starts_with(SHADER_TYPE_PREFIX) && !cx.catalog.has_type(&p.ty) {
             // A shader type is known once its source was prepared (02 §10).
-            let source = shader_source_of(doc, &p.ty).ok_or_else(|| {
-                ValidationReason::UnknownNodeType {
+            let source =
+                shader_source_of(doc, &p.ty).ok_or_else(|| ValidationReason::UnknownNodeType {
                     type_id: p.ty.clone(),
-                }
-            })?;
-            cx.catalog
-                .prepare_shader(source)
-                .map_err(|message| ValidationReason::TypeMismatch {
+                })?;
+            cx.catalog.prepare_shader(source).map_err(|message| {
+                ValidationReason::TypeMismatch {
                     path: path.clone().key("ty"),
                     message,
-                })?;
+                }
+            })?;
         }
         if !cx.catalog.has_type(&p.ty) {
             return Err(ValidationReason::UnknownNodeType {
@@ -297,8 +296,7 @@ fn save_node_preset(
             let vpath = path.clone().key("values").key(key.as_str());
             match value {
                 Some(x) => {
-                    let (stored, _) =
-                        super::graph::check_param_value(cx, &ty, key, x, &vpath)?;
+                    let (stored, _) = super::graph::check_param_value(cx, &ty, key, x, &vpath)?;
                     *x = stored;
                 }
                 None => {
@@ -347,7 +345,9 @@ fn save_node_preset(
             preset: j,
             index: Some(idx(i)),
         })],
-        None => smallvec![Command::Project(ProjectCommand::DeleteNodePreset { preset: id })],
+        None => smallvec![Command::Project(ProjectCommand::DeleteNodePreset {
+            preset: id
+        })],
     };
     applied.changes = smallvec![library_change(&id.to_string(), before, lib.len())];
     // Presets are UI data: no compile (02 §4.7); the document is still dirty for save.

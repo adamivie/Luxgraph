@@ -3,7 +3,9 @@ import { createPortal } from 'react-dom';
 
 import { glassFloating } from '../recipes.css';
 import { cx } from '../widgets/types';
+import { notifyFloatingChanged, registerFloating } from './floatingLayers';
 import * as css from './glass.css';
+import { observeResize } from './observeResize';
 import { type Align, placeFloating, type Side } from './position';
 
 export type PopoverCloseReason = 'escape' | 'outside';
@@ -65,13 +67,19 @@ export function GlassPopover({
       el.style.top = `${String(p.top)}px`;
       el.dataset['side'] = p.side;
       el.style.visibility = 'visible';
+      // Toasts keep clear of open popovers (floatingLayers.ts): tell them it moved.
+      notifyFloatingChanged();
     };
     place();
+    const unregister = registerFloating(el);
+    const stopResize = observeResize(el, notifyFloatingChanged);
     window.addEventListener('resize', place);
     window.addEventListener('scroll', place, true);
     return () => {
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
+      stopResize();
+      unregister();
     };
   }, [open, anchorRef, side, align]);
 

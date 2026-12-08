@@ -460,12 +460,18 @@ mod tests {
                 message: Some(m), ..
             } => {
                 assert!(m.contains("all 8 track preview buffers"), "{m}");
-                assert!(m.contains("track \"T1\"") && m.contains("track \"T8\""), "{m}");
+                assert!(
+                    m.contains("track \"T1\"") && m.contains("track \"T8\""),
+                    "{m}"
+                );
             }
             other => panic!("{other:?}"),
         }
         // A ninth stream of an already bound track still fits.
-        assert_eq!(r.open(ClientId(3), 2, id(5), &tname).unwrap().binding.track, id(5));
+        assert_eq!(
+            r.open(ClientId(3), 2, id(5), &tname).unwrap().binding.track,
+            id(5)
+        );
         // Releasing one reader keeps the slot; releasing the last frees it.
         assert!(r.close(ClientId(1), 1));
         assert_eq!(r.bound(), 8);
@@ -480,8 +486,8 @@ mod tests {
 
     #[test]
     fn streams_of_removed_tracks_are_found() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/first-light");
+        let root =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/first-light");
         let mut doc = lux_model::load_project(&root).unwrap().document;
         let tracks: Vec<TrackId> = doc.mixer.tracks.keys().copied().collect();
         let mut r = TrackTapRegistry::default();

@@ -219,14 +219,13 @@ impl ParsedTap {
         if p.port.is_empty() {
             return Err(LuxError::invalid_params("port must not be empty"));
         }
-        let at = p
-            .at
-            .iter()
-            .map(|h| {
-                h.parse::<NodeId>()
-                    .map_err(|_| LuxError::invalid_params(format!("bad host id {h:?} in at")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let at =
+            p.at.iter()
+                .map(|h| {
+                    h.parse::<NodeId>()
+                        .map_err(|_| LuxError::invalid_params(format!("bad host id {h:?} in at")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
         let instance = match p.instance {
             None | Some(serde_json::Value::Null) => TapInstance::Auto,
             Some(v) => match serde_json::from_value::<GraphOwner>(v) {
@@ -309,14 +308,17 @@ impl ParsedTap {
                     ))
                 })?;
         }
-        let node = graph.nodes.get(&self.node).ok_or_else(|| LuxError::NotFound {
-            what: if self.at.is_empty() {
-                "node".to_owned()
-            } else {
-                format!("node inside {}", names.graph_label(graph))
-            },
-            id: self.node.to_string(),
-        })?;
+        let node = graph
+            .nodes
+            .get(&self.node)
+            .ok_or_else(|| LuxError::NotFound {
+                what: if self.at.is_empty() {
+                    "node".to_owned()
+                } else {
+                    format!("node inside {}", names.graph_label(graph))
+                },
+                id: self.node.to_string(),
+            })?;
         if let Some(ty) = registry.and_then(|r| r.get(&node.ty)) {
             let outputs = &ty.descriptor().outputs;
             if !outputs.iter().any(|o| o.key == &*self.port) {
@@ -390,11 +392,12 @@ impl NodeTapRegistry {
         }
         let slot = match existing {
             Some(i) => self.open.swap_remove(i).request.slot,
-            None => match (0..NODE_SLOTS).find(|s| self.open.iter().all(|o| o.request.slot != *s))
-            {
-                Some(s) => s,
-                None => return Err(self.pool_full(name_of)),
-            },
+            None => {
+                match (0..NODE_SLOTS).find(|s| self.open.iter().all(|o| o.request.slot != *s)) {
+                    Some(s) => s,
+                    None => return Err(self.pool_full(name_of)),
+                }
+            }
         };
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let runtime = tap.runtime_node();
@@ -633,8 +636,10 @@ impl<'a> TapPlan<'a> {
                     Diagnostic::warning(
                         codes::NODE_TAP,
                         format!(
-                            "node_tap: port {:?} of node {} is not a previewable value of graph {}",
-                            r.port, r.node, r.graph
+                            "node_tap: port {:?} of {} is not a previewable value (in {})",
+                            r.port,
+                            r.target(),
+                            format_args!("/graphs/{}", r.graph)
                         ),
                     )
                     .with_target(r.target())
@@ -1289,7 +1294,10 @@ mod tests {
         // A third session is refused only because the pool is full, naming the holders.
         let m = busy_message(reg.open(ClientId(3), 1, &tap, &name_of));
         assert!(m.contains("all 16 preview slots"), "{m}");
-        assert!(m.contains("FOH editor: 8") && m.contains("Lighting desk: 8"), "{m}");
+        assert!(
+            m.contains("FOH editor: 8") && m.contains("Lighting desk: 8"),
+            "{m}"
+        );
         // Closing frees exactly one slot.
         reg.close(ClientId(2), 0).unwrap();
         let third = reg.open(ClientId(3), 1, &tap, &name_of).unwrap();
@@ -1312,8 +1320,8 @@ mod tests {
 
     #[test]
     fn inline_taps_resolve_to_runtime_ids_and_vanish_with_their_host() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/first-light");
+        let root =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/first-light");
         let mut doc = lux_model::load_project(&root).unwrap().document;
         let g1: GraphId = "01JFG000000000000000GR0001".parse().unwrap();
         let nd1: NodeId = "01JFG000000000000000ND0001".parse().unwrap();
@@ -1354,7 +1362,10 @@ mod tests {
         let mut bad = tap.clone();
         bad.at = vec![nd1];
         let e = bad.validate(&doc, None).unwrap_err().to_string();
-        assert!(e.contains("is not an inline subgraph") && !crate::names::contains_ulid(&e), "{e}");
+        assert!(
+            e.contains("is not an inline subgraph") && !crate::names::contains_ulid(&e),
+            "{e}"
+        );
         // Removing the host makes the tap vanish.
         Arc::make_mut(doc.graphs.get_mut(&g1).unwrap())
             .nodes

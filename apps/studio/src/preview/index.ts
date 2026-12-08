@@ -73,10 +73,12 @@ export {
 } from './decodeHost';
 export {
   createThumbScratch,
+  fitWindow,
   rasterThumb,
   THUMB_HEIGHT,
   THUMB_WIDTH,
-  thumbBins,
+  type ThumbGeometry,
+  thumbGeometry,
   type ThumbScratch,
 } from './thumbRaster';
 export { type DecodeWorkerHandle, spawnDecodeWorker } from './decodeWorkerPort';

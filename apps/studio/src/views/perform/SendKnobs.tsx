@@ -102,7 +102,7 @@ export function SendKnobs({ owner, ownerName, sends, buses }: SendKnobsProps): R
   const targets = buses.filter((b) => !(owner.kind === 'bus' && b.id === owner.id));
   if (targets.length === 0) return null;
   return (
-    <div className={css.sends} role="group" aria-label={`${ownerName} sends`}>
+    <div className={`${css.zone.sends} ${css.sends}`} role="group" aria-label={`${ownerName} sends`}>
       {targets.map((b) => (
         <SendKnob key={b.id} owner={owner} ownerName={ownerName} bus={b} send={sends[b.id]} />
       ))}
