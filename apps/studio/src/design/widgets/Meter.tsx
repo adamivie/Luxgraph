@@ -138,6 +138,7 @@ export function Meter({
     const lowFx = document.documentElement.getAttribute('data-fx') === 'low';
     let frame = 0;
     let lastKey = '';
+    let lastLevel = '';
     const paint = (t: number): void => {
       const cur = latest.current;
       // Stale data freezes: the last frame stays (and the peak hold does not decay).
@@ -149,8 +150,13 @@ export function Meter({
       if (key !== lastKey) {
         lastKey = key;
         drawMeter(ctx, w, h, dpr, vertical, reading.mean, heldPeak, palette, lowFx);
-        // The current level as data (tests, automation): written without a React render.
-        rootRef.current?.setAttribute('data-level', reading.mean.toFixed(3));
+        // The current level as data (tests, automation): written without a React render, and
+        // only when it changes (a peak-hold decay alone writes nothing to the DOM, VD-4).
+        const level = reading.mean.toFixed(3);
+        if (level !== lastLevel) {
+          lastLevel = level;
+          rootRef.current?.setAttribute('data-level', level);
+        }
       }
     };
     if (!live) {

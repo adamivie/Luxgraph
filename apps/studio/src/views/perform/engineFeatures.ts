@@ -5,7 +5,7 @@
  * talking to does not serve.
  *
  * - `meters.v1`: the `meters` topic (D1, M1d mixer meters).
- * - `clips.v1`: `clip.launch` / `clip.stop` and the `clips.state` topic (B10).
+ * - `clips.v1`: `clip.launch` / `clip.stop` and the session grid in `live.state` (B10).
  *
  * Owner: design agent.
  */

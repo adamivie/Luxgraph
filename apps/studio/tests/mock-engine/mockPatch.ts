@@ -504,7 +504,9 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
               severity: 'Error',
               code: 'S0806',
               message: `${runLabel(c.name, port.index, ri)} overlaps ${runLabel(overlapWith.controllerName, overlapWith.port, overlapWith.runIndex)}${
-                overlapAt === null ? '' : ` in universe ${String(overlapAt.universe)} channel ${String(overlapAt.channel)}`
+                overlapAt === null
+                  ? ''
+                  : ` in universe ${String(overlapAt.universe)} channel ${String(overlapAt.channel)}`
               }; ${overlapWith.controller === c.id ? 'the later run is not output' : 'both are sent to the same receiver'}`,
               target: runTarget(c, pos, ri),
             },
@@ -615,7 +617,6 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
   }
   return { byPixel, all, summaries, guardrails, propRanges };
 }
-
 
 // ------------------------------------------------------------------ queries
 
