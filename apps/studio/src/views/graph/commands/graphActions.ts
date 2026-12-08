@@ -56,7 +56,9 @@ import { applyGraphEdits, sendGraphOps } from './graphEdits';
 export type GraphEvent =
   | { readonly t: 'frame'; readonly what: 'all' | 'selection' }
   /** Return keyboard focus to the canvas (after the palette closes, after entering a subgraph). */
-  | { readonly t: 'focus' };
+  | { readonly t: 'focus' }
+  /** Open the add-node palette at a free spot near the view centre (keyboard / command palette). */
+  | { readonly t: 'add-node' };
 
 type Listener = (ev: GraphEvent) => void;
 const channels = new WeakMap<GraphEditorStore, Set<Listener>>();
@@ -265,7 +267,7 @@ export function registerGraphActions(
       keywords: ['palette', 'create', 'insert', 'node'],
       when: canEdit,
       run: () => {
-        store.getState().openPalette(viewportCentre(), null);
+        emitGraphEvent(store, { t: 'add-node' });
       },
     },
     {

@@ -72,6 +72,7 @@ import { anchorWorld, findAnchor, type NodeGeometry } from './nodeGeometry';
 import { NodeLayer } from './NodeLayer';
 import { portId, shownType } from './NodeCard';
 import { buildScene, type Scene } from './scene';
+import { freeSpot, NEW_NODE_SIZE } from './placement';
 import { SpatialIndex } from './spatialIndex';
 import {
   fitBounds,
@@ -562,7 +563,22 @@ export function GraphCanvas({
     else store.getState().setViewport({ x: -size.w / 2, y: -size.h / 2, zoom: 1 }, performance.now());
   }, [hasSize, key, read.graph.ui.viewport, store, index, frameRect, size]);
 
-  // Requests from actions (frame, focus).
+  // Keyboard-opened palette: the new node lands at the requested point (default: the view centre)
+  // or the nearest free spot, never on top of an existing card (placement.ts).
+  const openPaletteFree = useCallback(
+    (at: readonly [number, number] | null, fromPort: PortEnd | null) => {
+      const { indexed: ix, viewport: v, size: sz } = latest.current;
+      const want: readonly [number, number] =
+        at ?? [v.x + sz.w / 2 / v.zoom - NEW_NODE_SIZE.w / 2, v.y + sz.h / 2 / v.zoom - NEW_NODE_SIZE.h / 2];
+      store.getState().openPalette(
+        freeSpot(want, (area) => ix.index.query(area).length > 0),
+        fromPort,
+      );
+    },
+    [store],
+  );
+
+  // Requests from actions (frame, focus, add node).
   useEffect(
     () =>
       onGraphEvent(store, (ev) => {
@@ -570,11 +586,15 @@ export function GraphCanvas({
           rootRef.current?.focus();
           return;
         }
+        if (ev.t === 'add-node') {
+          openPaletteFree(null, null);
+          return;
+        }
         const { scene: sc, indexed: ix, selection: sel } = latest.current;
         if (ev.what === 'all') frameRect(ix.index.bounds());
         else frameRect(unionRects([...sel.nodes].map((id) => nodeRect(sc, id)).filter((r) => r !== null)));
       }),
-    [store, frameRect],
+    [store, frameRect, openPaletteFree],
   );
 
   // ------------------------------------------------------------------ hit testing
@@ -1016,13 +1036,11 @@ export function GraphCanvas({
       const n = id === null ? undefined : sc.nodes.get(id);
       const g = id === null ? undefined : sc.geometry.get(id);
       if (id === null || n === undefined || g === undefined) {
-        const v = latest.current.viewport;
-        const sz = latest.current.size;
-        st.openPalette([v.x + sz.w / 2 / v.zoom, v.y + sz.h / 2 / v.zoom], null);
+        openPaletteFree(null, null);
         return;
       }
       const out = g.outputs[0];
-      st.openPalette([n.pos[0] + g.w + 80, n.pos[1]], out === undefined ? null : { node: id, port: out.port });
+      openPaletteFree([n.pos[0] + g.w + 80, n.pos[1]], out === undefined ? null : { node: id, port: out.port });
     }
   };
 

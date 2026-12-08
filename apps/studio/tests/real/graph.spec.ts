@@ -55,25 +55,54 @@ async function openGraph(page: Page, name: string): Promise<void> {
   await expect(page.getByRole('application', { name: `Graph ${name}` })).toBeVisible();
 }
 
-/** Node-tap stream bookkeeping from the Studio's own WebSocket frames. */
-function watchTaps(page: Page): { readonly opens: () => string[]; readonly closes: () => number } {
+/**
+ * Node-tap stream bookkeeping from the Studio's own WebSocket frames: `stream.open {kind:
+ * "node_tap"}` requests are matched with their replies (the stream id, or an error such as
+ * Busy), and only closes of those stream ids count, so pixel/meter streams never skew it.
+ */
+function watchTaps(page: Page): {
+  readonly opens: () => string[];
+  readonly closes: () => number;
+  readonly held: () => number;
+} {
   const opens: string[] = [];
+  const requests = new Map<unknown, string>();
+  const live = new Map<number, string>();
   let closes = 0;
+  const parse = (payload: string | Buffer): Rec | null => {
+    if (typeof payload !== 'string') return null;
+    try {
+      const v: unknown = JSON.parse(payload);
+      return typeof v === 'object' && v !== null ? (v as Rec) : null;
+    } catch {
+      return null;
+    }
+  };
   page.on('websocket', (ws) => {
     ws.on('framesent', (f) => {
-      if (typeof f.payload !== 'string') return;
-      let msg: unknown;
-      try {
-        msg = JSON.parse(f.payload);
-      } catch {
-        return;
+      const m = parse(f.payload);
+      if (m === null) return;
+      const params = m['params'] as Rec | undefined;
+      if (m['method'] === 'stream.open' && params?.['kind'] === 'node_tap') {
+        const n = nodeOf(params['params']);
+        opens.push(n);
+        requests.set(m['id'], n);
       }
-      const m = msg as { method?: unknown; params?: Rec };
-      if (m.method === 'stream.open' && m.params?.['kind'] === 'node_tap') opens.push(nodeOf(m.params['params']));
-      if (m.method === 'stream.close') closes += 1;
+      if (m['method'] === 'stream.close') {
+        const id = params?.['stream_id'];
+        if (typeof id === 'number' && live.delete(id)) closes += 1;
+      }
+    });
+    ws.on('framereceived', (f) => {
+      const m = parse(f.payload);
+      if (m === null || !requests.has(m['id'])) return;
+      const n = requests.get(m['id']) ?? '';
+      requests.delete(m['id']);
+      const id = (m['result'] as Rec | undefined)?.['stream_id'];
+      if (typeof id === 'number') live.set(id, n);
     });
   });
-  return { opens: () => [...opens], closes: () => closes };
+  return { opens: () => [...opens], closes: () => closes, held: () => live.size };
 }
 
 /** How many `node_tap` streams a probe can still open before the engine answers Busy. */
@@ -157,14 +186,23 @@ test('07 §27.6 test 8: 12 visible nodes → ≤ 8 node taps; none change during
 }) => {
   const errors = trackErrors(page);
   const graph = ulid('GR', 2);
+  // Three rows of plasma → hue shift → brightness → hue shift (compact filter cards, so all
+  // twelve fit the canvas at full detail, as in the mock e2e twin).
   const nodes: Rec = {};
+  const edges: Rec = {};
   const ids: string[] = [];
   for (let i = 0; i < 12; i += 1) {
     const id = ulid('ND', 100 + i);
     ids.push(id);
-    nodes[id] = node(id, 'lux.gen.plasma@1', (i % 4) * 300, Math.floor(i / 4) * 240);
+    const ty = i % 4 === 0 ? 'lux.gen.plasma@1' : i % 2 === 0 ? 'lux.fx.hue_shift@1' : 'lux.fx.brightness@1';
+    nodes[id] = node(id, ty, (i % 4) * 300, Math.floor(i / 4) * 240);
+    const prev = ids[i - 1];
+    if (i % 4 !== 0 && prev !== undefined) {
+      const e = ulid('ED', 100 + i);
+      edges[e] = { id: e, from: { node: prev, port: { Out: 'out' } }, to: { node: id, port: { In: 'in' } } };
+    }
   }
-  await addGraph(probe, { id: graph, name: 'B2 twelve', nodes });
+  await addGraph(probe, { id: graph, name: 'B2 twelve', nodes, edges });
   const taps = watchTaps(page);
   await openStudio(page, engine);
   await openGraph(page, 'B2 twelve');
@@ -175,7 +213,7 @@ test('07 §27.6 test 8: 12 visible nodes → ≤ 8 node taps; none change during
 
   await expect.poll(() => taps.opens().length, { message: 'thumbnails open taps' }).toBeGreaterThan(0);
   await page.waitForTimeout(1500);
-  const held = taps.opens().length - taps.closes();
+  const held = taps.held();
   expect(held).toBeLessThanOrEqual(8);
   // The engine agrees: its 8 global slots minus the Studio's leave the rest for the probe.
   const first = ids[0] ?? '';
@@ -206,6 +244,6 @@ test('07 §27.6 test 8: 12 visible nodes → ≤ 8 node taps; none change during
   await expect
     .poll(() => taps.opens().includes(target), { message: 'the selected node gets a tap after settle', timeout: 5000 })
     .toBe(true);
-  expect(taps.opens().length - taps.closes()).toBeLessThanOrEqual(8);
+  expect(taps.held()).toBeLessThanOrEqual(8);
   expect(errors).toEqual([]);
 });
