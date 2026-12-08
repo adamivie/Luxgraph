@@ -114,6 +114,42 @@ fn math_lifts_to_pixels_and_runs_at_control_rate() {
 }
 
 #[test]
+fn quantize_snaps_exactly_per_pixel_and_at_control_rate() {
+    // Per pixel: 0.3 / 0.375 (a tie) / 1.0 (a multiple) with step 0.25.
+    for (mode, want) in [
+        ("round", [0.25, 0.5, 1.0]),
+        ("floor", [0.25, 0.25, 1.0]),
+        ("ceil", [0.5, 0.5, 1.0]),
+    ] {
+        let mut g = G::default();
+        solid(&mut g, 1, [0.3, 0.375, 1.0]);
+        g.node(2, "ctl.quantize", json!({"step": 0.25, "mode": mode}))
+            .input(1, "out", 2, "in");
+        g.output(2, "out");
+        let p = px0(&g);
+        assert_eq!([p[0], p[1], p[2]], want, "{mode}: {p:?}");
+    }
+    // Step 0 passes through.
+    let mut g = G::default();
+    solid(&mut g, 1, [0.3, 0.375, 1.0]);
+    g.node(2, "ctl.quantize", json!({"step": 0.0})).input(1, "out", 2, "in");
+    g.output(2, "out");
+    let p = px0(&g);
+    assert!(close(p[0], 0.3) && close(p[1], 0.375), "{p:?}");
+    // Control rate, negative tie: round(-0.375 / 0.25) is half away from zero → -0.5, so
+    // 1.25 + (-0.5) = 0.75 drives the intensity.
+    let mut g = G::default();
+    g.node(1, "ctl.math", json!({"op": "sub", "a": 0.125, "b": 0.5}));
+    g.node(2, "ctl.quantize", json!({"step": 0.25})).input(1, "out", 2, "in");
+    g.node(3, "ctl.math", json!({"op": "add", "b": 1.25})).input(2, "out", 3, "a");
+    g.node(4, "gen.solid", json!({"color": [1.0, 1.0, 1.0]}))
+        .param(3, "out", 4, "intensity");
+    g.output(4, "out");
+    let p = px0(&g);
+    assert!(close(p[0], 0.75), "{p:?}");
+}
+
+#[test]
 fn map_range_and_compare_at_control_rate() {
     let mut g = G::default();
     g.node(1, "ctl.time", json!({}));

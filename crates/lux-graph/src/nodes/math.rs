@@ -701,21 +701,36 @@ fn lower_quantize(b: &mut IrBuilder, p: &ParamRefs, l: &L<u32>) -> Result<(), Di
     let x = comps(b, l, 0);
     let step = pv(b, p, "step");
     let zero = b.konst(0.0);
-    let one = b.konst(1.0);
-    // The quotient is uniform (1/step); the per-pixel ratio is a multiply.
-    let inv = b.div(one, step);
+    let half = b.konst(0.5);
+    let h = b.mul(step, half);
     let pass = b.bin(Op::Step, step, zero);
+    // Precision contract: the snap is a discontinuity, so it is taken from the exact `Mod`
+    // (canonical remainder, independent of how a backend rounds `v / step`), never from
+    // `floor(v · (1 / step))`: a GPU reciprocal 2 ULP off would move values that sit exactly
+    // on a multiple to the neighbouring one.
     let out = x.map(|v| {
-        let q = b.mul(v, inv);
-        let q = b.un(
-            match l.cfg {
-                1 => Op::Floor,
-                2 => Op::Ceil,
-                _ => Op::Round,
-            },
-            q,
-        );
-        let q = b.mul(q, step);
+        let q = match l.cfg {
+            // floor: v − (v mod step).
+            1 => {
+                let r = b.bin(Op::Mod, v, step);
+                b.sub(v, r)
+            }
+            // ceil: v + (−v mod step).
+            2 => {
+                let nv = b.un(Op::Neg, v);
+                let r = b.bin(Op::Mod, nv, step);
+                b.add(v, r)
+            }
+            // round half away from zero: sign(v) · floor_step(|v| + step / 2).
+            _ => {
+                let a = b.un(Op::Abs, v);
+                let a = b.add(a, h);
+                let r = b.bin(Op::Mod, a, step);
+                let m = b.sub(a, r);
+                let s = b.un(Op::Sign, v);
+                b.mul(m, s)
+            }
+        };
         b.select(pass, v, q)
     });
     emit_value(b, out);
