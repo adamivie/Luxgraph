@@ -6,7 +6,7 @@
  * Owner: canvas agent.
  */
 
-import { type Viewport } from '../graphEditorStore';
+import { MAX_ZOOM, MIN_ZOOM, type Viewport } from '../graphEditorStore';
 
 export interface Rect {
   readonly x: number;
@@ -15,30 +15,60 @@ export interface Rect {
   readonly h: number;
 }
 
-export function screenToWorld(_v: Viewport, _sx: number, _sy: number): readonly [number, number] {
-  throw new Error('owner: canvas agent');
+export function screenToWorld(v: Viewport, sx: number, sy: number): readonly [number, number] {
+  return [v.x + sx / v.zoom, v.y + sy / v.zoom];
 }
 
-export function worldToScreen(_v: Viewport, _wx: number, _wy: number): readonly [number, number] {
-  throw new Error('owner: canvas agent');
+export function worldToScreen(v: Viewport, wx: number, wy: number): readonly [number, number] {
+  return [(wx - v.x) * v.zoom, (wy - v.y) * v.zoom];
+}
+
+function clampZoom(z: number): number {
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));
 }
 
 /** Zooms by `factor` keeping the world point under `(sx, sy)` fixed. */
-export function zoomAt(_v: Viewport, _factor: number, _sx: number, _sy: number): Viewport {
-  throw new Error('owner: canvas agent');
+export function zoomAt(v: Viewport, factor: number, sx: number, sy: number): Viewport {
+  const zoom = clampZoom(v.zoom * (Number.isFinite(factor) && factor > 0 ? factor : 1));
+  const [wx, wy] = screenToWorld(v, sx, sy);
+  return { x: wx - sx / zoom, y: wy - sy / zoom, zoom };
 }
 
+/** Margin (screen px) left around fitted bounds. */
+export const FIT_MARGIN_PX = 48;
+
 /** The viewport that shows `bounds` in a `w × h` canvas (zoom clamped, never above 1). */
-export function fitBounds(_bounds: Rect, _w: number, _h: number): Viewport {
-  throw new Error('owner: canvas agent');
+export function fitBounds(bounds: Rect, w: number, h: number): Viewport {
+  const availW = Math.max(1, w - 2 * FIT_MARGIN_PX);
+  const availH = Math.max(1, h - 2 * FIT_MARGIN_PX);
+  const zoom = clampZoom(Math.min(1, availW / Math.max(1, bounds.w), availH / Math.max(1, bounds.h)));
+  const cx = bounds.x + bounds.w / 2;
+  const cy = bounds.y + bounds.h / 2;
+  return { x: cx - w / 2 / zoom, y: cy - h / 2 / zoom, zoom };
 }
 
 /** The world rectangle visible in a `w × h` canvas, grown by `marginPx` screen pixels. */
-export function visibleWorld(_v: Viewport, _w: number, _h: number, _marginPx: number): Rect {
-  throw new Error('owner: canvas agent');
+export function visibleWorld(v: Viewport, w: number, h: number, marginPx: number): Rect {
+  const m = marginPx / v.zoom;
+  return { x: v.x - m, y: v.y - m, w: w / v.zoom + 2 * m, h: h / v.zoom + 2 * m };
 }
 
 /** Wheel delta → zoom factor (trackpad pinch sends ctrlKey wheels; line/page modes normalised). */
-export function wheelZoomFactor(_deltaY: number, _deltaMode: number, _ctrlKey: boolean): number {
-  throw new Error('owner: canvas agent');
+export function wheelZoomFactor(deltaY: number, deltaMode: number, ctrlKey: boolean): number {
+  // DOM_DELTA_LINE = 1, DOM_DELTA_PAGE = 2: normalise to pixels.
+  const px = deltaMode === 1 ? deltaY * 16 : deltaMode === 2 ? deltaY * 400 : deltaY;
+  // Pinch deltas are small and precise; mouse wheels are coarse.
+  const k = ctrlKey ? 0.01 : 0.0015;
+  const clamped = Math.max(-400, Math.min(400, px));
+  return Math.exp(-clamped * k);
+}
+
+/** True when two rectangles overlap (touching edges count). */
+export function intersects(a: Rect, b: Rect): boolean {
+  return a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h;
+}
+
+/** The rectangle spanned by two corners. */
+export function rectFromCorners(x0: number, y0: number, x1: number, y1: number): Rect {
+  return { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) };
 }

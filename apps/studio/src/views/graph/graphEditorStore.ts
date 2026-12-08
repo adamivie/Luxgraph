@@ -18,7 +18,7 @@
  * inspectorTab — are written by the panels agent through the actions below).
  */
 
-import { type StoreApi } from 'zustand/vanilla';
+import { createStore, type StoreApi } from 'zustand/vanilla';
 
 import { type EntityId, type GraphTarget, type PortKeyDoc, type DropClass } from '@/model';
 
@@ -65,6 +65,14 @@ export type Interaction =
   | {
       readonly kind: 'drag-nodes';
       readonly nodes: readonly EntityId[];
+      /** The pressed node: its snapped position drives the offset. */
+      readonly anchor: EntityId;
+      /** Pointer-down position (screen px) and whether the drag threshold was crossed. */
+      readonly startX: number;
+      readonly startY: number;
+      readonly moved: boolean;
+      /** Modifier state at press (a click without drag narrows a multi-selection to the node). */
+      readonly plainClick: boolean;
       /** World-space offset applied to `nodes` until drop. */
       readonly dx: number;
       readonly dy: number;
@@ -162,12 +170,185 @@ export interface GraphEditorActions {
 export type GraphEditor = GraphEditorState & GraphEditorActions;
 export type GraphEditorStore = StoreApi<GraphEditor>;
 
-/** Creates the store (one per window). */
-export function createGraphEditorStore(_initial?: Partial<GraphEditorState>): GraphEditorStore {
-  throw new Error('owner: canvas agent');
+/** Default editor state (no target, origin at the world origin, zoom 1). */
+export function initialGraphEditorState(): GraphEditorState {
+  return {
+    target: null,
+    readOnlyReason: null,
+    viewport: { x: 0, y: 0, zoom: 1 },
+    viewportSize: { w: 0, h: 0 },
+    viewportSettledAt: 0,
+    selection: EMPTY_SELECTION,
+    hoverNode: null,
+    hoverNodeSince: 0,
+    hoverEdge: null,
+    interaction: { kind: 'idle' },
+    snap: true,
+    gridPx: 16,
+    showMinimap: true,
+    palette: CLOSED_PALETTE,
+    pinned: new Set(),
+    focusedInstance: { kind: 'auto' },
+    recentlyEdited: new Map(),
+  };
 }
 
+const CLOSED_PALETTE: PaletteState = { open: false, at: [0, 0], fromPort: null, query: '', active: 0 };
+
+/** How long a node counts as "recently edited" for tap priority (07 §8.6). */
+const RECENT_EDIT_MS = 5000;
+
+function sameTarget(a: GraphTarget | null, b: GraphTarget | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.root === b.root && a.chain.length === b.chain.length && a.chain.every((h, i) => b.chain[i] === h);
+}
+
+function clampZoom(z: number): number {
+  return Number.isFinite(z) ? Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z)) : 1;
+}
+
+function applySet(
+  base: ReadonlySet<EntityId>,
+  ids: readonly EntityId[],
+  mode: 'replace' | 'add' | 'toggle',
+): ReadonlySet<EntityId> {
+  if (mode === 'replace') return new Set(ids);
+  const next = new Set(base);
+  for (const id of ids) {
+    if (mode === 'add') next.add(id);
+    else if (next.has(id)) next.delete(id);
+    else next.add(id);
+  }
+  return next;
+}
+
+/** Creates the store (one per window). */
+export function createGraphEditorStore(initial?: Partial<GraphEditorState>): GraphEditorStore {
+  return createStore<GraphEditor>()((set, get) => {
+    /** Leaving a graph level resets everything that belongs to it. */
+    const levelReset = {
+      selection: EMPTY_SELECTION,
+      hoverNode: null,
+      hoverEdge: null,
+      interaction: { kind: 'idle' },
+      palette: CLOSED_PALETTE,
+    } as const satisfies Partial<GraphEditorState>;
+    return {
+      ...initialGraphEditorState(),
+      ...initial,
+      open: (target, opts) => {
+        const s = get();
+        const keep = sameTarget(s.target, target);
+        set({
+          ...(keep ? {} : levelReset),
+          target,
+          readOnlyReason: opts?.readOnlyReason ?? null,
+          ...(opts?.instance === undefined ? {} : { focusedInstance: opts.instance }),
+        });
+      },
+      enter: (host) => {
+        const t = get().target;
+        if (t === null) return;
+        set({ ...levelReset, target: { root: t.root, chain: [...t.chain, host] } });
+      },
+      exitTo: (depth) => {
+        const t = get().target;
+        if (t === null) return;
+        const d = Math.max(0, Math.min(t.chain.length, Math.floor(depth)));
+        if (d === t.chain.length) return;
+        set({ ...levelReset, target: { root: t.root, chain: t.chain.slice(0, d) } });
+      },
+      setViewport: (v, at) => {
+        if (!Number.isFinite(v.x) || !Number.isFinite(v.y)) return;
+        set({ viewport: { x: v.x, y: v.y, zoom: clampZoom(v.zoom) }, viewportSettledAt: at });
+      },
+      setViewportSize: (w, h) => {
+        const cur = get().viewportSize;
+        if (cur.w === w && cur.h === h) return;
+        set({ viewportSize: { w: Math.max(0, w), h: Math.max(0, h) } });
+      },
+      select: (sel, mode, primary) => {
+        const s = get().selection;
+        const nodes = applySet(s.nodes, sel.nodes ?? [], mode);
+        const edges = applySet(s.edges, sel.edges ?? [], mode);
+        let p: EntityId | null;
+        if (primary !== undefined) p = primary;
+        else {
+          const last = sel.nodes?.[sel.nodes.length - 1];
+          p =
+            last !== undefined && nodes.has(last)
+              ? last
+              : s.primary !== null && nodes.has(s.primary)
+                ? s.primary
+                : null;
+          if (p === null && nodes.size > 0) p = [...nodes][nodes.size - 1] ?? null;
+        }
+        if (p !== null && !nodes.has(p)) p = null;
+        set({ selection: { nodes, edges, primary: p } });
+      },
+      clearSelection: () => {
+        if (get().selection === EMPTY_SELECTION) return;
+        set({ selection: EMPTY_SELECTION });
+      },
+      setHover: (node, edge, at) => {
+        const s = get();
+        if (s.hoverNode === node && s.hoverEdge === edge) return;
+        set({ hoverNode: node, hoverEdge: edge, hoverNodeSince: s.hoverNode === node ? s.hoverNodeSince : at });
+      },
+      setInteraction: (i) => {
+        set({ interaction: i });
+      },
+      toggle: (flag) => {
+        if (flag === 'snap') set({ snap: !get().snap });
+        else set({ showMinimap: !get().showMinimap });
+      },
+      openPalette: (at, fromPort) => {
+        set({ palette: { open: true, at: [at[0], at[1]], fromPort, query: '', active: 0 } });
+      },
+      setPaletteQuery: (query) => {
+        set({ palette: { ...get().palette, query, active: 0 } });
+      },
+      setPaletteActive: (index) => {
+        set({ palette: { ...get().palette, active: Math.max(0, Math.floor(index)) } });
+      },
+      closePalette: () => {
+        if (!get().palette.open) return;
+        set({ palette: CLOSED_PALETTE });
+      },
+      togglePinned: (node) => {
+        set({ pinned: applySet(get().pinned, [node], 'toggle') });
+      },
+      setFocusedInstance: (i) => {
+        set({ focusedInstance: i });
+      },
+      noteEdited: (nodes, at) => {
+        const next = new Map<EntityId, number>();
+        for (const [id, t] of get().recentlyEdited) if (at - t < RECENT_EDIT_MS) next.set(id, t);
+        for (const id of nodes) next.set(id, at);
+        set({ recentlyEdited: next });
+      },
+    };
+  });
+}
+
+/** Zoom thresholds between LODs (07 §8.1): `full` ≥ 0.55 > `compact` ≥ 0.3 > `blocks`. */
+export const LOD_THRESHOLDS = { compact: 0.3, full: 0.55 } as const;
+const HYSTERESIS = 0.05;
+
 /** Level of detail for a zoom (hysteresis ±5 % around the thresholds so LOD does not flap while zooming). */
-export function lodFor(_zoom: number, _previous: Lod): Lod {
-  throw new Error('owner: canvas agent');
+export function lodFor(zoom: number, previous: Lod): Lod {
+  const up = 1 + HYSTERESIS;
+  const down = 1 - HYSTERESIS;
+  const { compact, full } = LOD_THRESHOLDS;
+  switch (previous) {
+    case 'full':
+      if (zoom >= full * down) return 'full';
+      return zoom >= compact * down ? 'compact' : 'blocks';
+    case 'compact':
+      if (zoom >= full * up) return 'full';
+      return zoom >= compact * down ? 'compact' : 'blocks';
+    case 'blocks':
+      if (zoom < compact * up) return 'blocks';
+      return zoom >= full * up ? 'full' : 'compact';
+  }
 }

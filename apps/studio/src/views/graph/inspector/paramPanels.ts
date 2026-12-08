@@ -31,8 +31,13 @@ export const PARAM_PANELS: readonly ParamPanelContribution[] = [];
 
 /** Contributions for a node type, in order. */
 export function panelsFor(
-  _ty: string,
-  _registry?: readonly ParamPanelContribution[],
+  ty: string,
+  registry: readonly ParamPanelContribution[] = PARAM_PANELS,
 ): readonly ParamPanelContribution[] {
-  throw new Error('owner: panels agent');
+  return registry.filter((c) => c.matches(ty));
+}
+
+/** Param keys hidden from the generic rows by the matching contributions. */
+export function hiddenParams(panels: readonly ParamPanelContribution[]): ReadonlySet<string> {
+  return new Set(panels.flatMap((p) => p.hidesParams));
 }

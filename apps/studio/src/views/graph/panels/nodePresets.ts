@@ -25,7 +25,67 @@ export interface NodePresetLibrary {
   readonly subscribe: (fn: () => void) => () => void;
 }
 
+export const NODE_PRESETS_PREF = 'graph.nodePresets';
+
+/** Longest preset name kept (longer names are truncated, never refused). */
+export const PRESET_NAME_MAX = 64;
+
+function isRecord(v: unknown): v is Readonly<Record<string, unknown>> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isJson(v: unknown): v is Json {
+  if (v === null || typeof v === 'boolean' || typeof v === 'string') return true;
+  if (typeof v === 'number') return Number.isFinite(v);
+  if (Array.isArray(v)) return v.every(isJson);
+  if (isRecord(v)) return Object.values(v).every(isJson);
+  return false;
+}
+
+function parseEntry(v: unknown): NodePresetEntry | null {
+  if (!isRecord(v)) return null;
+  const { id, name, ty, values } = v;
+  if (typeof id !== 'string' || typeof name !== 'string' || typeof ty !== 'string' || !isRecord(values)) return null;
+  const out: Record<string, Json | null> = {};
+  for (const [k, value] of Object.entries(values)) {
+    if (!isJson(value)) return null;
+    out[k] = value;
+  }
+  return { id, name, ty, values: out };
+}
+
+/** Parses the stored list; malformed entries are skipped (a damaged pref never hides the rest). */
+export function parseNodePresets(raw: unknown): readonly NodePresetEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.flatMap((v) => {
+    const e = parseEntry(v);
+    return e === null ? [] : [e];
+  });
+}
+
 /** The library over a prefs store (`get`/`set` of `graph.nodePresets`). */
-export function createNodePresetLibrary(_prefs: Prefs): NodePresetLibrary {
-  throw new Error('owner: panels agent');
+export function createNodePresetLibrary(prefs: Prefs, mint: () => string = () => crypto.randomUUID()): NodePresetLibrary {
+  const read = (): readonly NodePresetEntry[] => prefs.get(NODE_PRESETS_PREF, parseNodePresets, []);
+  return {
+    list: (ty) =>
+      read()
+        .filter((e) => e.ty === ty)
+        .toSorted((a, b) => a.name.localeCompare(b.name)),
+    save: (entry) => {
+      const name = entry.name.trim().slice(0, PRESET_NAME_MAX) || 'Preset';
+      const saved: NodePresetEntry = { id: mint(), name, ty: entry.ty, values: { ...entry.values } };
+      prefs.set(NODE_PRESETS_PREF, [...read(), saved]);
+      return saved;
+    },
+    remove: (id) => {
+      prefs.set(
+        NODE_PRESETS_PREF,
+        read().filter((e) => e.id !== id),
+      );
+    },
+    subscribe: (fn) =>
+      prefs.subscribe((key) => {
+        if (key === NODE_PRESETS_PREF) fn();
+      }),
+  };
 }

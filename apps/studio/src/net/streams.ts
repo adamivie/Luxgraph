@@ -25,7 +25,12 @@ export type FrameListener = (frame: StreamFrameMsg) => void;
 export interface StreamLease {
   /** Current engine stream id, or null while not open. */
   readonly streamId: () => number | null;
-  readonly release: () => void;
+  /**
+   * Drops this reference. The stream closes after {@link STREAM_CLOSE_GRACE_MS} once unreferenced,
+   * or at once with `immediate` (scarce engine resources such as the 8 `node_tap` preview slots,
+   * where a lingering stream would refuse the next open).
+   */
+  readonly release: (opts?: { readonly immediate?: boolean }) => void;
 }
 
 export interface StreamEvents {
@@ -82,12 +87,14 @@ export class StreamManager {
     let released = false;
     return {
       streamId: () => entry.streamId,
-      release: () => {
+      release: (opts) => {
         if (released) return;
         released = true;
         if (listener !== undefined) entry.listeners.delete(listener);
         entry.refs--;
-        if (entry.refs === 0) {
+        if (entry.refs === 0 && opts?.immediate === true) {
+          this.close(entry);
+        } else if (entry.refs === 0) {
           entry.graceTimer = this.timers.setTimeout(() => {
             entry.graceTimer = null;
             if (entry.refs === 0) this.close(entry);

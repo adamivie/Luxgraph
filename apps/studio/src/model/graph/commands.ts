@@ -19,7 +19,7 @@
 import { type Command } from '@/net';
 
 import { type EntityId, type Json, type Vec2 } from '../json';
-import { type GraphDoc, type GraphTarget, type PortKeyDoc } from './doc';
+import { escapePointer, type GraphDoc, type GraphTarget, nodePointer, type PortKeyDoc, portKeyJson } from './doc';
 
 export interface NodeMoveArg {
   readonly node: EntityId;
@@ -72,8 +72,8 @@ export type GraphOp =
   | { readonly op: 'set_shader_source'; readonly graph: EntityId; readonly node: EntityId; readonly source: string };
 
 /** Wraps a graph op in the generic command envelope item (`{kind: "graph", args}`). */
-export function graphCommand(_op: GraphOp): Command {
-  throw new Error('owner: canvas agent');
+export function graphCommand(op: GraphOp): Command {
+  return { kind: 'graph', args: op };
 }
 
 /**
@@ -106,34 +106,253 @@ export type LocalEdit =
  * emitted as one `set_subgraph` on `target.chain[0]` (nested levels rebuilt).
  * Labels use the generic `set` on the node's `label` pointer.
  */
-export function editAt(_target: GraphTarget, _outer: GraphDoc, _edits: readonly LocalEdit[]): readonly Command[] {
-  throw new Error('owner: canvas agent');
+export function editAt(target: GraphTarget, outer: GraphDoc, edits: readonly LocalEdit[]): readonly Command[] {
+  if (target.chain.length === 0) return edits.flatMap((e) => nativeCommands(target.root, e));
+  const params = edits.filter((e): e is Extract<LocalEdit, { kind: 'set_param' }> => e.kind === 'set_param');
+  if (params.length === edits.length) {
+    return params.map((e): Command => ({
+      kind: 'set',
+      args: { path: `${nodePointer(target, e.node)}/params/${escapePointer(e.param)}`, value: e.value },
+    }));
+  }
+  // Inline subgraph (engine gap X1): rewrite the innermost graph and rebuild every level up to the
+  // outermost host, sent as one `set_subgraph` (one undo entry).
+  const levels: Readonly<Record<string, Json>>[] = [outer.raw];
+  for (const host of target.chain) {
+    const parent = levels[levels.length - 1] ?? outer.raw;
+    levels.push(inlineOf(parent, host));
+  }
+  let rebuilt = applyLocalEdits(levels[levels.length - 1] ?? outer.raw, edits);
+  for (let depth = target.chain.length - 1; depth >= 1; depth -= 1) {
+    const parent = levels[depth];
+    const host = target.chain[depth];
+    if (parent === undefined || host === undefined) throw new Error('unreachable');
+    rebuilt = withInline(parent, host, rebuilt);
+  }
+  const first = target.chain[0];
+  if (first === undefined) throw new Error('unreachable');
+  return [graphCommand({ op: 'set_subgraph', graph: target.root, node: first, subgraph: { Inline: rebuilt } })];
 }
 
 /** Pure application of local edits to a graph JSON (used by {@link editAt} and by predictions). */
 export function applyLocalEdits(
-  _graph: Readonly<Record<string, Json>>,
-  _edits: readonly LocalEdit[],
+  graph: Readonly<Record<string, Json>>,
+  edits: readonly LocalEdit[],
 ): Readonly<Record<string, Json>> {
-  throw new Error('owner: canvas agent');
+  const nodes = new Map<string, Json>(Object.entries(recordOf(graph['nodes'])));
+  const edges = new Map<string, Json>(Object.entries(recordOf(graph['edges'])));
+  for (const e of edits) {
+    switch (e.kind) {
+      case 'add_node': {
+        const n = canonicalNode(e.node);
+        if (nodes.has(n.id)) throw new Error(`node ${n.id} already exists`);
+        nodes.set(n.id, n.json);
+        break;
+      }
+      case 'remove_nodes': {
+        const gone = new Set(e.nodes);
+        for (const id of e.nodes) {
+          if (!nodes.has(id)) throw new Error(`node ${id} does not exist`);
+          nodes.delete(id);
+        }
+        for (const [id, edge] of [...edges]) {
+          const ends = edgeEnds(edge);
+          if (ends !== null && (gone.has(ends.from) || gone.has(ends.to))) edges.delete(id);
+        }
+        break;
+      }
+      case 'connect': {
+        const { edge } = e;
+        if (!nodes.has(edge.from.node) || !nodes.has(edge.to.node))
+          throw new Error(`edge ${edge.id} references a missing node`);
+        if (edges.has(edge.id)) throw new Error(`edge ${edge.id} already exists`);
+        const toKey = JSON.stringify(portKeyJson(edge.to.port));
+        // One edge per input (02 I1): an existing edge into the same input is replaced.
+        for (const [id, old] of [...edges]) {
+          const ends = edgeEnds(old);
+          if (ends !== null && ends.to === edge.to.node && ends.toPort === toKey) edges.delete(id);
+        }
+        edges.set(edge.id, edgeJson(edge));
+        break;
+      }
+      case 'disconnect':
+        if (!edges.has(e.edge)) throw new Error(`edge ${e.edge} does not exist`);
+        edges.delete(e.edge);
+        break;
+      case 'set_param':
+        nodes.set(
+          e.node,
+          updateNode(nodes, e.node, (n) => {
+            const params = new Map<string, Json>(Object.entries(recordOf(n['params'])));
+            if (e.value === null) params.delete(e.param);
+            else params.set(e.param, e.value);
+            return { ...n, params: Object.fromEntries(params) };
+          }),
+        );
+        break;
+      case 'move_nodes':
+        for (const m of e.moves)
+          nodes.set(
+            m.node,
+            updateNode(nodes, m.node, (n) => ({ ...n, pos: [m.pos[0], m.pos[1]] })),
+          );
+        break;
+      case 'set_bypass':
+        nodes.set(
+          e.node,
+          updateNode(nodes, e.node, (n) => ({ ...n, bypass: e.bypass })),
+        );
+        break;
+      case 'set_label':
+        nodes.set(
+          e.node,
+          updateNode(nodes, e.node, (n) => ({ ...n, label: e.label })),
+        );
+        break;
+    }
+  }
+  return { ...graph, nodes: Object.fromEntries(nodes), edges: Object.fromEntries(edges) };
 }
 
 /** Node JSON for `add_node` (`params` only holds non-default values). */
-export function nodeJson(_args: {
+export function nodeJson(args: {
   readonly id: EntityId;
   readonly ty: string;
   readonly pos: Vec2;
   readonly params?: Readonly<Record<string, Json>>;
   readonly label?: string | null;
 }): Json {
-  throw new Error('owner: canvas agent');
+  return {
+    id: args.id,
+    ty: args.ty,
+    label: args.label ?? null,
+    params: { ...(args.params ?? {}) },
+    bypass: false,
+    on_error: null,
+    pos: [args.pos[0], args.pos[1]],
+  };
 }
 
 /** Edge JSON for `connect`. */
-export function edgeJson(_args: {
+export function edgeJson(args: {
   readonly id: EntityId;
   readonly from: { readonly node: EntityId; readonly port: PortKeyDoc };
   readonly to: { readonly node: EntityId; readonly port: PortKeyDoc };
 }): Json {
-  throw new Error('owner: canvas agent');
+  return {
+    id: args.id,
+    from: { node: args.from.node, port: portKeyJson(args.from.port) },
+    to: { node: args.to.node, port: portKeyJson(args.to.port) },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+type JsonRecord = Readonly<Record<string, Json>>;
+
+function isJsonRecord(v: Json | undefined): v is JsonRecord {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function recordOf(v: Json | undefined): JsonRecord {
+  return isJsonRecord(v) ? v : {};
+}
+
+function canonicalNode(node: Json): { readonly id: EntityId; readonly json: JsonRecord } {
+  if (!isJsonRecord(node) || typeof node['id'] !== 'string' || typeof node['ty'] !== 'string')
+    throw new Error('add_node needs a node with an id and a type');
+  const pos = node['pos'];
+  return {
+    id: node['id'],
+    json: {
+      label: null,
+      params: {},
+      bypass: false,
+      on_error: null,
+      ...node,
+      pos: Array.isArray(pos) && pos.length === 2 ? pos : [0, 0],
+    },
+  };
+}
+
+function updateNode(nodes: ReadonlyMap<string, Json>, id: EntityId, fn: (n: JsonRecord) => JsonRecord): JsonRecord {
+  const n = nodes.get(id);
+  if (!isJsonRecord(n)) throw new Error(`node ${id} does not exist`);
+  return fn(n);
+}
+
+function edgeEnds(edge: Json): { readonly from: string; readonly to: string; readonly toPort: string } | null {
+  if (!isJsonRecord(edge)) return null;
+  const from = edge['from'];
+  const to = edge['to'];
+  if (!isJsonRecord(from) || !isJsonRecord(to) || typeof from['node'] !== 'string' || typeof to['node'] !== 'string')
+    return null;
+  return { from: from['node'], to: to['node'], toPort: JSON.stringify(to['port'] ?? null) };
+}
+
+function inlineOf(graph: JsonRecord, host: EntityId): JsonRecord {
+  const node = recordOf(recordOf(graph['nodes'])[host]);
+  const inline = recordOf(node['subgraph'])['Inline'];
+  if (!isJsonRecord(inline)) throw new Error(`node ${host} has no inline subgraph`);
+  return inline;
+}
+
+function withInline(graph: JsonRecord, host: EntityId, inline: JsonRecord): JsonRecord {
+  const nodes = recordOf(graph['nodes']);
+  const node = recordOf(nodes[host]);
+  return { ...graph, nodes: { ...nodes, [host]: { ...node, subgraph: { Inline: inline } } } };
+}
+
+/** The native wire commands of one local edit on a document graph. */
+function nativeCommands(graph: EntityId, e: LocalEdit): readonly Command[] {
+  switch (e.kind) {
+    case 'add_node':
+      return [graphCommand({ op: 'add_node', graph, node: e.node })];
+    case 'remove_nodes':
+      return e.nodes.length === 0 ? [] : [graphCommand({ op: 'remove_nodes', graph, nodes: e.nodes })];
+    case 'connect':
+      return [graphCommand({ op: 'connect', graph, edge: edgeJson(e.edge) })];
+    case 'disconnect':
+      return [graphCommand({ op: 'disconnect', graph, edge: e.edge })];
+    case 'set_param':
+      return [graphCommand({ op: 'set_param', graph, node: e.node, param: e.param, value: e.value })];
+    case 'move_nodes':
+      return e.moves.length === 0 ? [] : [graphCommand({ op: 'move_nodes', graph, moves: e.moves })];
+    case 'set_bypass':
+      return [graphCommand({ op: 'set_bypass', graph, node: e.node, bypass: e.bypass })];
+    case 'set_label':
+      return [
+        {
+          kind: 'set',
+          args: { path: `${nodePointer({ root: graph, chain: [] }, e.node)}/label`, value: e.label },
+        },
+      ];
+  }
+}
+
+/** Short undo label of a batch of local edits ("Move 3 nodes", "Connect", "Delete 2 nodes"). */
+export function editLabel(edits: readonly LocalEdit[]): string {
+  const first = edits[0];
+  if (first === undefined) return 'Edit graph';
+  const plural = (n: number, noun: string): string => (n === 1 ? noun : `${String(n)} ${noun}s`);
+  switch (first.kind) {
+    case 'add_node':
+      return `Add ${plural(edits.filter((e) => e.kind === 'add_node').length, 'node')}`;
+    case 'remove_nodes':
+      return `Delete ${plural(first.nodes.length, 'node')}`;
+    case 'connect':
+      return 'Connect';
+    case 'disconnect':
+      return 'Disconnect';
+    case 'set_param':
+      return `Set ${first.param}`;
+    case 'move_nodes':
+      return `Move ${plural(first.moves.length, 'node')}`;
+    case 'set_bypass':
+      return first.bypass ? 'Bypass node' : 'Enable node';
+    case 'set_label':
+      return 'Rename node';
+  }
 }
