@@ -596,6 +596,15 @@ impl ControlService {
 
     /// The rejected shader file edits of `graph` that still apply (the node exists and still
     /// runs the source that was live when the edit was rejected).
+    /// The backend of the installed epoch (CPU until a GPU epoch is installed), for the
+    /// document-side graph checks (`graph.diagnostics`, `shader.status`).
+    fn graph_backend(&self) -> lux_graph::caps::BackendKind {
+        match self.status().backend.map(|b| b.kind) {
+            Some(lux_api::proto::RenderBackendKind::Gpu) => lux_graph::caps::BackendKind::Gpu,
+            _ => lux_graph::caps::BackendKind::Cpu,
+        }
+    }
+
     fn shader_reject_diagnostics(&self, graph: &str) -> Vec<lux_core::Diagnostic> {
         let Ok(gid) = graph.parse::<lux_core::id::GraphId>() else {
             return Vec::new();
@@ -940,13 +949,7 @@ impl ControlService {
                 .graph_types(self.processor.doc(), p)
                 .map(ControlResponse::Json),
             RequestBody::GraphDiagnostics(p) => {
-                // The backend of the installed epoch (CPU until a GPU epoch is installed).
-                let backend = match self.status().backend.map(|b| b.kind) {
-                    Some(lux_api::proto::RenderBackendKind::Gpu) => {
-                        lux_graph::caps::BackendKind::Gpu
-                    }
-                    _ => lux_graph::caps::BackendKind::Cpu,
-                };
+                let backend = self.graph_backend();
                 let mut extra = self.shader_reject_diagnostics(&p.graph);
                 if let Ok(gid) = p.graph.parse::<lux_core::id::GraphId>() {
                     extra.extend(self.host.show_node_diagnostics(gid));
@@ -961,6 +964,18 @@ impl ControlService {
                 // An editor reflects as the user types: each new source is prepared (and
                 // cached) without a document change, so the bound is applied here too.
                 let r = crate::graph_fixes::shader_reflect(p).map(ControlResponse::Json);
+                self.trim_shader_cache();
+                r
+            }
+            RequestBody::ShaderStatus(p) => {
+                let backend = self.graph_backend();
+                let mut build = self.shader_reject_diagnostics(&p.graph);
+                if let Ok(gid) = p.graph.parse::<lux_core::id::GraphId>() {
+                    build.extend(self.host.show_node_diagnostics(gid));
+                }
+                let r = crate::graph_fixes::shader_status(self.processor.doc(), p, backend, &build)
+                    .map(ControlResponse::Json);
+                // Reflecting stored sources may prepare types the document no longer uses.
                 self.trim_shader_cache();
                 r
             }

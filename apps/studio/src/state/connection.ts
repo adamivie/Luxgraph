@@ -13,6 +13,7 @@ import {
   autoTokenStore,
   type ClientInfo,
   EngineClient,
+  type FetchLike,
   indexedDbTokenStore,
   memoryTokenStore,
   type NetWorkerPort,
@@ -42,6 +43,8 @@ export interface EngineConnectionOptions {
     readonly deviceName: string;
   };
   readonly client?: Partial<ClientInfo>;
+  /** REST pairing transport (desktop shell: `engine_pair` over IPC, the webview origin is not the engine's). */
+  readonly fetch?: FetchLike;
   readonly store?: StudioStore;
   readonly raf?: RafLike;
   /** Defaults to spawning the module workers. */
@@ -134,6 +137,7 @@ export function createEngineConnection(opts: EngineConnectionOptions = {}): Engi
       ...(opts.client?.instance === undefined ? {} : { instance: opts.client.instance }),
     },
     docRev: () => store.getState().doc.rev,
+    ...(opts.fetch === undefined ? {} : { fetch: opts.fetch }),
   });
   const sync = connectEngineSync({ client, store, scheduler });
 

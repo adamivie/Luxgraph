@@ -2,7 +2,8 @@
 //! `shader.reflect` reports spans without changing anything; `cmd.apply` of `add_shader_node`
 //! with a project-relative `file` gets its type computed by the engine; `graph.node_types`
 //! includes the shader's descriptor; `graph.diagnostics` reports E0501 for the GPU-only node
-//! of a graph that is not playing; `shader.enable` answers for unknown types.
+//! of a graph that is not playing; `shader.enable` answers for unknown types; `shader.status`
+//! (M1c-B3) reports the node as `cpu_backend` and refuses an unknown graph.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -161,6 +162,22 @@ async fn shader_methods_over_the_api() {
         .ok("shader.enable", json!({ "ty": shader_type_ref(SHADER) }))
         .await;
     assert_eq!(r["was_suspect"], json!(false));
+
+    // shader.status (M1c-B3): the CPU backend renders GPU-only shader nodes black.
+    let r = c.ok("shader.status", json!({ "graph": G_FREE })).await;
+    assert_eq!(r["backend"], json!("cpu"), "{r}");
+    let nodes = r["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "{r}");
+    assert_eq!(nodes[0]["node"], json!(node));
+    assert_eq!(nodes[0]["ty"], json!(shader_type_ref(SHADER)));
+    assert_eq!(nodes[0]["state"], json!("cpu_backend"));
+    let r = c
+        .call(
+            "shader.status",
+            json!({ "graph": "01JSA000000000000000GR0077" }),
+        )
+        .await;
+    assert!(r.get("error").is_some(), "{r}");
 
     drop(c);
     served.stop();

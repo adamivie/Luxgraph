@@ -2,7 +2,7 @@
 //! quick-fix turned into ready-to-apply graph commands. Also `graph.node_types` (07 §8.2): the
 //! built-in descriptors plus those of a graph's registered user node types
 //! (`user.shader:<sha256>`), which the Studio cannot know from its generated built-in
-//! catalogue, and `shader.reflect`.
+//! catalogue, `shader.reflect` and `shader.status` (M1c-B3: how each shader node runs).
 //!
 //! The diagnostics come from [`lux_graph::quickfix::diagnose_on`] (subgraph expansion plus the
 //! stage-free analysis and the backend-dependent checks), so they are available whether or not the graph is playing. Each
@@ -21,7 +21,8 @@ use std::sync::OnceLock;
 use lux_api::LuxError;
 use lux_api::proto::{
     GraphDiagnosticInfo, GraphDiagnosticsParams, GraphDiagnosticsResult, GraphNodeTypesParams,
-    GraphNodeTypesResult, GraphQuickFix, ShaderReflectParams, ShaderReflectResult,
+    GraphNodeTypesResult, GraphQuickFix, ShaderBuildState, ShaderNodeStatus, ShaderReflectParams,
+    ShaderReflectResult, ShaderStatusParams, ShaderStatusResult,
 };
 use lux_core::id::{GraphId, NodeId};
 use lux_graph::NodeRegistry;
@@ -277,6 +278,96 @@ pub fn shader_reflect(p: &ShaderReflectParams) -> Result<Value, LuxError> {
     .map_err(LuxError::internal)
 }
 
+/// `shader.status` (M1c-B3): how each top-level shader node of `p.graph` runs, from its
+/// stored source (does it reflect), the engine's `backend`, the shader guard's suspect set
+/// (`W0704`) and `build`: the diagnostics the installed show and the hot-reload watcher hold
+/// for the graph's nodes (GPU rejections, whose message ends in
+/// [`crate::gpu_show::codes::SHADER_LAST_GOOD_SUFFIX`] when the last good version runs,
+/// else [`crate::gpu_show::codes::SHADER_BLACK_SUFFIX`]; file rejections).
+///
+/// # Errors
+/// `invalid_params` for an unknown graph id.
+pub fn shader_status(
+    doc: &Document,
+    p: &ShaderStatusParams,
+    backend: BackendKind,
+    build: &[lux_core::Diagnostic],
+) -> Result<Value, LuxError> {
+    use crate::gpu_show::codes;
+    let gid: GraphId = p.graph.parse().map_err(LuxError::invalid_params)?;
+    let graph = doc
+        .graphs
+        .get(&gid)
+        .ok_or_else(|| LuxError::invalid_params(format!("unknown graph {gid}")))?;
+    let mut nodes = Vec::new();
+    for n in graph
+        .nodes
+        .values()
+        .filter(|n| n.ty.0.starts_with(lux_graph::model::SHADER_TYPE_PREFIX))
+    {
+        let target = format!("/graphs/{gid}/nodes/{}", n.id);
+        let mut diags: Vec<lux_core::Diagnostic> = build
+            .iter()
+            .filter(|d| d.target.as_deref() == Some(target.as_str()))
+            .cloned()
+            .collect();
+        let source = n
+            .params
+            .get(&lux_model::doc::graph::ParamKey(
+                lux_model::doc::graph::SHADER_SOURCE_PARAM.into(),
+            ))
+            .and_then(|v| v.0.as_str())
+            .unwrap_or_default();
+        let report = lux_graph::shader_node::reflect_source(source);
+        let rejected = diags
+            .iter()
+            .find(|d| d.message.starts_with(codes::SHADER_GPU_REJECTED_MSG))
+            .map(|d| d.message.ends_with(codes::SHADER_LAST_GOOD_SUFFIX));
+        let state = match &report.node_type {
+            None => {
+                diags.extend(
+                    report
+                        .diagnostics
+                        .iter()
+                        .cloned()
+                        .map(|d| d.with_target(target.clone())),
+                );
+                ShaderBuildState::Invalid
+            }
+            Some(_) if report.ty.as_deref() != Some(n.ty.0.as_str()) => {
+                diags.push(
+                    lux_core::Diagnostic::error(
+                        "E0701",
+                        "the node type does not match its source (the document was edited \
+                         outside the engine); set the source again to repair it",
+                    )
+                    .with_target(target.clone()),
+                );
+                ShaderBuildState::Invalid
+            }
+            Some(_) if backend == BackendKind::Cpu => ShaderBuildState::CpuBackend,
+            Some(t) if lux_graph::shader::is_suspect(&t.semantic_hash) => ShaderBuildState::Suspect,
+            Some(_) => match rejected {
+                Some(true) => ShaderBuildState::RejectedLastGood,
+                Some(false) => ShaderBuildState::RejectedBlack,
+                None => ShaderBuildState::Ok,
+            },
+        };
+        nodes.push(ShaderNodeStatus {
+            node: n.id.to_string(),
+            ty: n.ty.0.to_string(),
+            state,
+            diagnostics: wire_diagnostics(&diags)?,
+        });
+    }
+    let backend = if backend == BackendKind::Gpu {
+        lux_api::proto::RenderBackendKind::Gpu
+    } else {
+        lux_api::proto::RenderBackendKind::Cpu
+    };
+    serde_json::to_value(ShaderStatusResult { backend, nodes }).map_err(LuxError::internal)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -483,6 +574,108 @@ fn field(ctx: LuxCtx) -> vec4<f32> {
             graph: Some(GraphId::from_u128(77).to_string()),
         };
         assert!(node_types(&doc(), &unknown).is_err());
+    }
+
+    /// `shader.status` of graph G1 with `nodes` added, on `backend`, with `build` diagnostics.
+    fn status_of(
+        nodes: Vec<lux_graph::model::NodeInstance>,
+        backend: BackendKind,
+        build: &[lux_core::Diagnostic],
+    ) -> ShaderStatusResult {
+        let mut d = doc();
+        let gid: GraphId = G1.parse().unwrap();
+        let g = std::sync::Arc::make_mut(d.graphs.get_mut(&gid).unwrap());
+        for n in nodes {
+            g.nodes.insert(n.id, n);
+        }
+        let p = ShaderStatusParams { graph: G1.into() };
+        serde_json::from_value(shader_status(&d, &p, backend, build).unwrap()).unwrap()
+    }
+
+    fn rejection(node: u128, suffix: &str) -> lux_core::Diagnostic {
+        lux_core::Diagnostic::error(
+            "E0701",
+            format!(
+                "{}: driver said no; {suffix}",
+                crate::gpu_show::codes::SHADER_GPU_REJECTED_MSG
+            ),
+        )
+        .with_target(format!("/graphs/{G1}/nodes/{}", NodeId::from_u128(node)))
+    }
+
+    #[test]
+    fn shader_status_reports_each_build_state() {
+        use crate::gpu_show::codes;
+        let ok = shader_node(910, PIXEL);
+        let last_good_src = PIXEL.replace("0.5 range", "0.75 range");
+        let last_good = shader_node(911, &last_good_src);
+        let black_src = PIXEL.replace("0.5 range", "0.625 range");
+        let black = shader_node(912, &black_src);
+        // A broken stored source (as a project saved elsewhere could hold).
+        let broken_src = "fn field(ctx: LuxCtx) -> vec4<f32> {\n    return nope;\n}\n";
+        let broken = shader_node(913, broken_src);
+        let build = [
+            rejection(911, codes::SHADER_LAST_GOOD_SUFFIX),
+            rejection(912, codes::SHADER_BLACK_SUFFIX),
+        ];
+        let r = status_of(vec![ok, last_good, black, broken], BackendKind::Gpu, &build);
+        assert_eq!(r.backend, lux_api::proto::RenderBackendKind::Gpu);
+        let state = |id: u128| {
+            r.nodes
+                .iter()
+                .find(|n| n.node == NodeId::from_u128(id).to_string())
+                .unwrap()
+        };
+        assert_eq!(state(910).state, ShaderBuildState::Ok);
+        assert!(state(910).diagnostics.is_empty());
+        assert_eq!(
+            state(910).ty,
+            lux_graph::shader_node::shader_type_ref(PIXEL)
+        );
+        assert_eq!(state(911).state, ShaderBuildState::RejectedLastGood);
+        assert_eq!(state(911).diagnostics.len(), 1);
+        assert_eq!(state(912).state, ShaderBuildState::RejectedBlack);
+        let inv = state(913);
+        assert_eq!(inv.state, ShaderBuildState::Invalid);
+        assert!(
+            inv.diagnostics
+                .iter()
+                .any(|d| d.code == "E0701" && d.span.is_some_and(|s| s.line == 2)),
+            "{:?}",
+            inv.diagnostics
+        );
+        // Only shader nodes are listed, in node order.
+        assert_eq!(r.nodes.len(), 4);
+    }
+
+    #[test]
+    fn shader_status_on_cpu_and_for_suspects() {
+        // A source no other test uses: the suspect set is process-global.
+        let src = PIXEL.replace("0.5 range", "0.3125 range");
+        let node = shader_node(920, &src);
+        let cpu = status_of(vec![node.clone()], BackendKind::Cpu, &[]);
+        assert_eq!(cpu.backend, lux_api::proto::RenderBackendKind::Cpu);
+        assert_eq!(cpu.nodes[0].state, ShaderBuildState::CpuBackend);
+        let hash = lux_graph::shader_node::prepare(&src).unwrap().semantic_hash;
+        lux_graph::shader::set_suspect(hash, true);
+        let gpu = status_of(vec![node.clone()], BackendKind::Gpu, &[]);
+        lux_graph::shader::set_suspect(hash, false);
+        assert_eq!(gpu.nodes[0].state, ShaderBuildState::Suspect);
+        let after = status_of(vec![node], BackendKind::Gpu, &[]);
+        assert_eq!(after.nodes[0].state, ShaderBuildState::Ok);
+    }
+
+    #[test]
+    fn shader_status_flags_a_type_that_does_not_match_its_source() {
+        let mut n = shader_node(930, PIXEL);
+        n.ty = NodeTypeRef(lux_graph::shader_node::shader_type_ref("something else").into());
+        let r = status_of(vec![n], BackendKind::Gpu, &[]);
+        assert_eq!(r.nodes[0].state, ShaderBuildState::Invalid);
+        assert!(r.nodes[0].diagnostics.iter().any(|d| d.code == "E0701"));
+        let unknown = ShaderStatusParams {
+            graph: GraphId::from_u128(77).to_string(),
+        };
+        assert!(shader_status(&doc(), &unknown, BackendKind::Gpu, &[]).is_err());
     }
 
     #[test]

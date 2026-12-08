@@ -36,6 +36,8 @@ export interface ReceivedFrame {
   readonly lit: number;
   /** Mean x of the lit PNG pixels, 0 (left) … 1 (right); null when nothing is lit. */
   readonly litX: number | null;
+  /** Sums of the red, green and blue bytes of the PNG (`r + g + b === sum`). */
+  readonly rgb: readonly [number, number, number];
 }
 
 export class LuxRecv {
@@ -103,17 +105,21 @@ export class LuxRecv {
         let sum = 0;
         let lit = 0;
         let xs = 0;
+        const channels: [number, number, number] = [0, 0, 0];
         for (let px = 0; px < img.width * img.height; px++) {
           const r = img.rgb[px * 3] ?? 0;
           const g = img.rgb[px * 3 + 1] ?? 0;
           const b = img.rgb[px * 3 + 2] ?? 0;
           sum += r + g + b;
+          channels[0] += r;
+          channels[1] += g;
+          channels[2] += b;
           if (r + g + b > 0) {
             lit++;
             xs += (px % img.width) / (img.width - 1);
           }
         }
-        return { n: f.n, sum, lit, litX: lit === 0 ? null : xs / lit };
+        return { n: f.n, sum, lit, litX: lit === 0 ? null : xs / lit, rgb: channels };
       } catch {
         // Still being written: use the previous frame.
       }

@@ -54,3 +54,6 @@ export { useHasDocument } from './engine/useDoc';
 export { getActionCtx, runAction, useActionCtx } from './commands/useActions';
 export { type ShowLockNotices, showLockNotices, useShowLockNotices } from './engine/showLockNotices';
 export { useOwnClientId, usePresence } from './engine/presence';
+
+// Desktop shell seam (M1c-B3, docs/dev/M1c-B3.md §4.7): implemented by `@/platform` in the Tauri webview.
+export * from './desktop';

@@ -471,9 +471,9 @@ impl ShowCompiler {
                 Diagnostic::error(
                     code.clone(),
                     format!(
-                        "{}: {reason}; the last good version keeps running until the new one \
-                         builds",
-                        gpu_codes::SHADER_GPU_REJECTED_MSG
+                        "{}: {reason}; {}",
+                        gpu_codes::SHADER_GPU_REJECTED_MSG,
+                        gpu_codes::SHADER_LAST_GOOD_SUFFIX
                     ),
                 )
                 .with_target(format!("/graphs/{}/nodes/{node}", src.graph_id))

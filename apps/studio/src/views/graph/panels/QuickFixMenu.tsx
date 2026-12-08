@@ -17,8 +17,16 @@ import { fixCommands } from './diagnosticLook';
 import { sendCommands } from './editAccess';
 import * as css from './graphPanels.css';
 
+/** A menu item that is not an engine fix (e.g. "Open shader editor at error line"). */
+export interface QuickFixExtra {
+  readonly label: string;
+  readonly run: () => void;
+}
+
 export interface QuickFixMenuProps {
   readonly fixes: readonly GraphQuickFix[];
+  /** Items listed before the fixes. */
+  readonly extra?: readonly QuickFixExtra[];
   readonly anchor: HTMLElement;
   readonly onClose: () => void;
 }
@@ -33,7 +41,7 @@ export function applyQuickFix(services: ReturnType<typeof useServices>, fix: Gra
   return sendCommands(services, commands, fix.label);
 }
 
-export function QuickFixMenu({ fixes, anchor, onClose }: QuickFixMenuProps): ReactElement {
+export function QuickFixMenu({ fixes, extra = [], anchor, onClose }: QuickFixMenuProps): ReactElement {
   const services = useServices();
   const anchorRef = useMemo(() => ({ current: anchor }), [anchor]);
   const list = useRef<HTMLDivElement | null>(null);
@@ -54,6 +62,20 @@ export function QuickFixMenu({ fixes, anchor, onClose }: QuickFixMenuProps): Rea
   return (
     <GlassPopover open anchorRef={anchorRef} label="Quick fixes" role="menu" onClose={onClose}>
       <div ref={list} className={css.gutterList} onKeyDown={onKeyDown}>
+        {extra.map((item) => (
+          <button
+            key={`extra:${item.label}`}
+            type="button"
+            role="menuitem"
+            className={css.crumb}
+            onClick={() => {
+              onClose();
+              item.run();
+            }}
+          >
+            {item.label}
+          </button>
+        ))}
         {fixes.map((fix) => (
           <button
             key={fix.label}

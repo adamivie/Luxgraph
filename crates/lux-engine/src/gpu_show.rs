@@ -116,6 +116,13 @@ pub mod codes {
     /// Start of the message of every GPU-build rejection reported at a shader node (with
     /// [`SHADER_GPU_REJECTED`] or the code the build error names, e.g. `E0707`).
     pub const SHADER_GPU_REJECTED_MSG: &str = "GPU pipeline rejected shader";
+    /// End of a rejection message when the node's last good version keeps running (02 §10.4
+    /// F3); `shader.status` reports it as `rejected_last_good`.
+    pub const SHADER_LAST_GOOD_SUFFIX: &str =
+        "the last good version keeps running until the new one builds";
+    /// End of a rejection message when the node has no last good version and renders black;
+    /// `shader.status` reports it as `rejected_black`.
+    pub const SHADER_BLACK_SUFFIX: &str = "the node renders black until the source is fixed";
     /// A CPU node reads a frame produced on the GPU: it sees the previous tick's value (one
     /// frame of latency, 02 §6.9; warning, once per build, targeted at the consuming node).
     pub const GPU_CPU_LATENCY: &str = "W0502";
@@ -1716,8 +1723,9 @@ pub fn build(
                     Diagnostic::error(
                         rejection_code(&reason).to_owned(),
                         format!(
-                            "{}: {reason}; the node renders black until the source is fixed",
-                            codes::SHADER_GPU_REJECTED_MSG
+                            "{}: {reason}; {}",
+                            codes::SHADER_GPU_REJECTED_MSG,
+                            codes::SHADER_BLACK_SUFFIX
                         ),
                     )
                     .with_target(format!("/graphs/{}/nodes/{}", program.graph, spec.id))

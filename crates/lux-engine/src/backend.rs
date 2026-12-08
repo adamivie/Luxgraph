@@ -1617,6 +1617,7 @@ impl Backend {
 
         let mut serve = opts.serve.clone();
         serve.project = Some(loaded.location.user_path().to_owned());
+        serve.safe_mode = engine.safe_mode().is_some();
         let mut served = Served::start(&serve, Arc::clone(engine.overrides()))?;
         let (requests, outbound) = served
             .take_control()

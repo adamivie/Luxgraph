@@ -55,6 +55,8 @@ pub struct ServeOptions {
     pub local_pairing: LocalPairing,
     /// Resume window of dropped sessions, seconds (`--session-keep-s`, 01 §10.9).
     pub session_keep_s: u32,
+    /// The engine runs in safe mode (health says so before the first status).
+    pub safe_mode: bool,
 }
 
 impl ServeOptions {
@@ -73,6 +75,7 @@ impl ServeOptions {
             studio: None,
             local_pairing: LocalPairing::default(),
             session_keep_s: lux_api::server::DEFAULT_SESSION_KEEP_S,
+            safe_mode: false,
         }
     }
 }
@@ -129,6 +132,7 @@ impl Served {
             studio: opts.studio.clone(),
             local_pairing: opts.local_pairing,
             session_keep_s: opts.session_keep_s.max(1),
+            boot_safe_mode: opts.safe_mode,
             ..ServerConfig::default()
         };
         // Paired devices are added to the token file; local browser sessions stay in memory.

@@ -8,7 +8,8 @@
  *   unbound variables resolve to `Frame` (lifted ones to `Scalar`).
  * - `graph.diagnostics`: `E0103` (required input not connected) per node,
  *   as `lux-graph` `compile.rs` reports it; bypassed nodes are skipped.
- * - `graph.node_types`: the built-in descriptors, no user types (`{types, diagnostics: []}`).
+ * - `graph.node_types`: the built-in descriptors plus the graph's shader types
+ *   (inline subgraphs included), reflected by `mockShader.ts` (M1c B3).
  * - `node_tap` streams: at most {@link NODE_TAP_SLOTS} across every session
  *   (`lux-engine` `NodeTapRegistry`, `NODE_SLOTS`), else `Busy` (-32011,
  *   retry after 1 s); every frame is a deterministic RGBA8 image (codec 1)
@@ -19,6 +20,7 @@
 
 import { NODE_DESCRIPTORS, type NodeDescriptor } from '../../src/gen/nodes';
 import { type Json } from '../../src/model/json';
+import { descriptorOf, SHADER_PREFIX } from './mockShader';
 
 type Rec = Record<string, unknown>;
 
@@ -172,14 +174,41 @@ export function graphDiagnostics(doc: Readonly<Record<string, unknown>>, params:
   return { diagnostics };
 }
 
+/** Shader descriptors of a graph's `user.shader:` nodes (inline subgraphs included), deduplicated by type. */
+function shaderTypes(graph: Rec, out: Map<string, Json>, depth = 0): void {
+  if (depth > 16) return;
+  const nodes = graph['nodes'];
+  if (!isRec(nodes)) return;
+  for (const n of Object.values(nodes)) {
+    if (!isRec(n)) continue;
+    const ty = n['ty'];
+    const params = isRec(n['params']) ? n['params'] : {};
+    if (
+      typeof ty === 'string' &&
+      ty.startsWith(SHADER_PREFIX) &&
+      !out.has(ty) &&
+      typeof params['source'] === 'string'
+    ) {
+      const d = descriptorOf(params['source']);
+      if (d !== null) out.set(ty, d);
+    }
+    const sub = isRec(n['subgraph']) ? n['subgraph']['Inline'] : undefined;
+    if (isRec(sub)) shaderTypes(sub, out, depth + 1);
+  }
+}
+
 /**
- * `graph.node_types` (the engine's shape): the built-in descriptors; the mock
- * reflects no WGSL, so it registers no user types and reports no `E0701`.
+ * `graph.node_types` (the engine's shape): the built-in descriptors plus the
+ * graph's shader types (`mockShader.ts` reflection; a stored source that does
+ * not reflect has no descriptor, like the engine's `E0701` case).
  */
 export function graphNodeTypes(doc: Readonly<Record<string, unknown>>, params: Rec): Json {
   const g = params['graph'];
-  if (g !== undefined && g !== null && graphOf(doc, g) === null) throw new Error(`unknown graph ${JSON.stringify(g)}`);
-  return { types: NODE_DESCRIPTORS as unknown as Json, diagnostics: [] };
+  const graph = g === undefined || g === null ? null : graphOf(doc, g);
+  if (g !== undefined && g !== null && graph === null) throw new Error(`unknown graph ${JSON.stringify(g)}`);
+  const user = new Map<string, Json>();
+  if (graph !== null) shaderTypes(graph, user);
+  return { types: [...(NODE_DESCRIPTORS as unknown as Json[]), ...user.values()], diagnostics: [] };
 }
 
 /** Answers one of the graph query methods, or null when `method` is not one. */

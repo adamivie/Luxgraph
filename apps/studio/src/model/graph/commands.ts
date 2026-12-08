@@ -69,7 +69,25 @@ export type GraphOp =
       readonly node: EntityId;
       readonly values: Readonly<Record<string, Json | null>>;
     }
-  | { readonly op: 'set_shader_source'; readonly graph: EntityId; readonly node: EntityId; readonly source: string };
+  | {
+      readonly op: 'set_shader_source';
+      readonly graph: EntityId;
+      readonly node: EntityId;
+      readonly source: string;
+      /** Exact params other than `source` (absent: the engine reconciles, M1c-B1 §6). */
+      readonly params?: Readonly<Record<string, Json>>;
+    }
+  | {
+      // M1c-B3: the engine computes the type (`user.shader:<sha256>`) from `source`.
+      readonly op: 'add_shader_node';
+      readonly graph: EntityId;
+      readonly id?: EntityId;
+      readonly source: string;
+      readonly pos: readonly [number, number];
+      readonly params?: Readonly<Record<string, Json>>;
+      readonly label?: string;
+      readonly index?: number;
+    };
 
 /** Wraps a graph op in the generic command envelope item (`{kind: "graph", args}`). */
 export function graphCommand(op: GraphOp): Command {

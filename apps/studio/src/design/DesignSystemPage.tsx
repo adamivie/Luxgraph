@@ -20,6 +20,7 @@ import {
 import { ChipsSection, FeedbackSection } from './page/FeedbackSections';
 import { GlowSection, MotionSection, ViewportGlassSection } from './page/GlowSection';
 import { GraphWidgetsSection } from './page/GraphWidgetSections';
+import { ShaderEditorSection } from './page/ShaderEditorSection';
 import * as css from './page/page.css';
 import { createSyntheticEngine } from './page/synthetic';
 import { ColorTokens, ContrastTable, ElevationLadder, Typography } from './page/TokenSections';
@@ -145,6 +146,7 @@ export default function DesignSystemPage() {
           <MotionSection />
           <ViewportGlassSection />
         </div>
+        <ShaderEditorSection />
       </main>
     </div>
   );

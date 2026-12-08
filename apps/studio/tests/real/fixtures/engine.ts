@@ -21,6 +21,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { EngineProbe } from './probe';
+
 /** Repository root. */
 export const REPO = fileURLToPath(new URL('../../../../..', import.meta.url));
 /** The Studio build the engine serves (built by the Playwright web-server step). */
@@ -40,6 +42,8 @@ export const FIRST_LIGHT_PIXELS = 812;
 
 const START_TIMEOUT_MS = 60_000;
 const STOP_TIMEOUT_MS = 15_000;
+/** Consecutive master frames, with no render stall reported, that make a booted engine settled. */
+const SETTLED_FRAMES = 5;
 const LOG_LIMIT = 256 * 1024;
 
 function envPath(name: string): string | undefined {
@@ -285,6 +289,7 @@ export class EngineProcess {
     // Relaunches keep the port, so a reconnecting Studio finds the engine where it was.
     this.fixedPort = this.runtime.port;
     await this.waitHealthy();
+    await this.waitRendering();
   }
 
   /** Polls the runtime directory for the file this process wrote. */
@@ -323,5 +328,36 @@ export class EngineProcess {
       await sleep(100);
     }
     throw new Error(`the engine never answered /api/v1/health (${last})\n${this.logText}`);
+  }
+
+  /**
+   * Waits until the render loop runs steadily: {@link SETTLED_FRAMES} master frames in a row
+   * while `sys.status` reports no render stall. A booting engine can stall Render for a second
+   * (first GPU pipelines on a software adapter), and the Studio shows that as a banner over the
+   * workspace; tests start once boot is over, like a user who opens the app after it is up, so a
+   * transient boot banner does not move controls under a gesture.
+   */
+  private async waitRendering(): Promise<void> {
+    const probe = await EngineProbe.connect(this);
+    try {
+      const deadline = Date.now() + START_TIMEOUT_MS;
+      let base: number | null = null;
+      let last = 'no status yet';
+      while (Date.now() < deadline) {
+        const status = await probe.status();
+        if (status['render_stalled'] === true) {
+          base = null;
+          last = 'render stalled';
+        } else {
+          base ??= probe.frames;
+          if (probe.frames - base >= SETTLED_FRAMES) return;
+          last = `${String(probe.frames - base)} of ${String(SETTLED_FRAMES)} frames since the last stall`;
+        }
+        await sleep(50);
+      }
+      throw new Error(`the engine never rendered steadily (${last})\n${this.logText}`);
+    } finally {
+      probe.close();
+    }
   }
 }

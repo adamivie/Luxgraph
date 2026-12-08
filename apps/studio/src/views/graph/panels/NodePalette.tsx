@@ -10,6 +10,10 @@
  * when the types need one); Shift+Enter creates without wiring; dragging a
  * row onto the canvas hands the type over as `NODE_TYPE_MIME`.
  *
+ * "New shader node" templates (Field / Pixel / Image, M1c B3) join the hits
+ * through `useCatalogueWithTemplates` (`../shader/templateHits.ts`): Enter
+ * sends `add_shader_node` (+ wiring) and focuses the new node's code editor.
+ *
  * ARIA: combobox + listbox pattern (APG), `aria-activedescendant`.
  *
  * Owner: panels agent.
@@ -52,6 +56,9 @@ import { emitGraphEvent } from '../commands/graphActions';
 import { type PaletteState, type PortEnd } from '../graphEditorStore';
 import { graphStoreFor, useGraphEditor, useGraphRead, useResolvedTypes } from '../graphContext';
 import { nodePresetLibraryFor } from '../inspector/NodePresetsMenu';
+import { isTemplateType, sendTemplateCreation } from '../shader/createFromTemplate';
+import { requestShaderFocus } from '../shader/focusRequest';
+import { useCatalogueWithTemplates } from '../shader/templateHits';
 import { accentStyle, categoryLook } from './categoryLook';
 import { sendEdits, useEditBlock } from './editAccess';
 import { type GhostNodeProps } from './GhostNode';
@@ -142,11 +149,13 @@ function categoryOfQuery(text: string): { readonly text: string; readonly catego
 
 /** The palette's ranked hits for the store's current palette state (shared by the overlay and the ghost). */
 export function usePaletteHits(
-  catalogue: NodeCatalogue,
+  given: NodeCatalogue,
   context: GraphKind,
   libraries: readonly { readonly id: string; readonly name: string }[],
 ): {
   readonly hits: readonly NodeSearchHit[];
+  /** The catalogue the hits come from (the given one plus the shader templates when offered). */
+  readonly catalogue: NodeCatalogue;
   readonly palette: PaletteState;
   readonly category: NodeCategory | null;
   /** No node takes the wire for this text: the hits are added without one. */
@@ -155,6 +164,7 @@ export function usePaletteHits(
   const services = useServices();
   const palette = useGraphEditor((s) => s.palette);
   const target = useGraphEditor((s) => s.target);
+  const catalogue = useCatalogueWithTemplates(given, target, context);
   const graph = useGraphRead(target)?.graph ?? null;
   const types = useResolvedTypes(target?.root ?? null);
   const presets = useMemo(() => nodePresetLibraryFor(services), [services]);
@@ -179,7 +189,7 @@ export function usePaletteHits(
     if (wired.length > 0 || fromPort === undefined || q.text.trim() === '') return { list: wired, unwired: false };
     return { list: run(undefined), unwired: true };
   }, [palette.open, catalogue, q.text, q.category, context, fromPort, frecency, libraries, presets]);
-  return { hits: hits.list, palette, category: q.category, unwired: hits.unwired };
+  return { hits: hits.list, catalogue, palette, category: q.category, unwired: hits.unwired };
 }
 
 /** Ghost preview of the active palette row (null while closed / nothing matches), for the canvas world layer. */
@@ -189,10 +199,10 @@ export function usePaletteGhost(
   libraries: readonly { readonly id: string; readonly name: string }[],
   anchorOf: (end: PortEnd) => readonly [number, number] | null,
 ): GhostNodeProps | null {
-  const { hits, palette } = usePaletteHits(catalogue, context, libraries);
+  const { hits, palette, catalogue: cat } = usePaletteHits(catalogue, context, libraries);
   const hit = hits[Math.min(palette.active, hits.length - 1)];
   if (!palette.open || hit === undefined) return null;
-  const d = descriptorOf(hit, catalogue);
+  const d = descriptorOf(hit, cat);
   if (d === undefined) return null;
   const from = palette.fromPort === null ? null : anchorOf(palette.fromPort);
   return {
@@ -304,13 +314,17 @@ async function createHit(
   store.getState().closePalette();
   emitGraphEvent(store, { t: 'focus' });
   if (made === null) return;
+  const template = isTemplateType(made.ty);
   const label = catalogue.get(made.ty)?.label ?? made.ty;
-  const ok = await sendEdits(services, target, made.edits, `Add ${label}`);
+  const ok = template
+    ? await sendTemplateCreation(services, target, made.ty, made.node, made.edits)
+    : await sendEdits(services, target, made.edits, `Add ${label}`);
   if (!ok) return;
   prefsFrecency(services.prefs).note(made.ty);
   store.getState().select({ nodes: [made.node] }, 'replace', made.node);
   store.getState().noteEdited([made.node], performance.now());
   emitGraphEvent(store, { t: 'reveal', node: made.node });
+  if (template) requestShaderFocus(services, made.node);
 }
 
 // ------------------------------------------------------------------ view
@@ -383,9 +397,9 @@ function hitLabel(
   }
 }
 
-export function NodePalette({ catalogue, context, libraries }: NodePaletteProps): ReactElement | null {
+export function NodePalette({ catalogue: base, context, libraries }: NodePaletteProps): ReactElement | null {
   const services = useServices();
-  const { hits, palette, category, unwired } = usePaletteHits(catalogue, context, libraries);
+  const { hits, catalogue, palette, category, unwired } = usePaletteHits(base, context, libraries);
   const target = useGraphEditor((s) => s.target);
   const viewport = useGraphEditor((s) => s.viewport);
   const size = useGraphEditor((s) => s.viewportSize);
@@ -462,6 +476,8 @@ export function NodePalette({ catalogue, context, libraries }: NodePaletteProps)
       style={{ left, top }}
       role="dialog"
       aria-label={fromWire ? 'Add a node to the wire' : 'Add node'}
+      // A click on a row focuses the dialog, not the page: the blur below keeps it open.
+      tabIndex={-1}
       onPointerDown={(e) => {
         e.stopPropagation();
       }}
@@ -534,9 +550,10 @@ export function NodePalette({ catalogue, context, libraries }: NodePaletteProps)
               role="option"
               aria-selected={i === active}
               className={css.paletteRow}
-              draggable={hit.hit.kind === 'node'}
+              draggable={hit.hit.kind === 'node' && !isTemplateType(hit.hit.ty)}
               onDragStart={(e) => {
-                if (hit.hit.kind === 'node') e.dataTransfer.setData(NODE_TYPE_MIME, hit.hit.ty);
+                if (hit.hit.kind === 'node' && !isTemplateType(hit.hit.ty))
+                  e.dataTransfer.setData(NODE_TYPE_MIME, hit.hit.ty);
               }}
               onPointerMove={() => {
                 if (i !== active) store.getState().setPaletteActive(i);
@@ -555,6 +572,9 @@ export function NodePalette({ catalogue, context, libraries }: NodePaletteProps)
               <span className={css.paletteLabel}>
                 {hit.hit.kind === 'node' ? <Highlighted text={label} ranges={hit.highlights} /> : label}
                 {hit.hit.kind === 'library' && <span className={css.paletteSig}> · library subgraph</span>}
+                {hit.hit.kind === 'node' && isTemplateType(hit.hit.ty) && (
+                  <span className={css.paletteSig}> · new shader</span>
+                )}
               </span>
               <span className={css.paletteSig}>
                 {hit.drop !== undefined && <DropBadge drop={hit.drop} />} {d === undefined ? '' : portSignature(d)}

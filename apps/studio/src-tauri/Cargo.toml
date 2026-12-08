@@ -1,0 +1,110 @@
+# LuxGraph Studio desktop shell (07 §2, M1-plan 07-4). Owner: desktop agent (docs/dev/M1c-B3.md).
+#
+# A SEPARATE Cargo workspace on purpose: the Tauri/WebKit dependency tree (webkit2gtk, soup,
+# javascriptcore on Linux) must never be pulled into engine builds (`cargo build` at the repo
+# root). The root workspace lists its members explicitly and does not include this directory;
+# the `[workspace]` table below makes this directory its own workspace root, so cargo never
+# walks up to the engine workspace. Build with the shared target dir like every other build:
+# `CARGO_TARGET_DIR=<repo>/target cargo build --manifest-path apps/studio/src-tauri/Cargo.toml`.
+
+[workspace]
+resolver = "3"
+members = [".", "sidecar"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/luxgraph/luxgraph"
+publish = false
+
+[workspace.dependencies]
+lux-sidecar = { path = "sidecar" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+ureq = { version = "3.6.0", default-features = false, features = ["json"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"
+mem_forget = "warn"
+semicolon_if_nothing_returned = "warn"
+explicit_iter_loop = "warn"
+manual_let_else = "warn"
+redundant_closure_for_method_calls = "warn"
+cast_lossless = "warn"
+
+[package]
+name = "lux-studio"
+description = "LuxGraph Studio desktop shell: Tauri 2 window around the Studio web build, sidecar engine manager"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+default-run = "lux-studio"
+
+[lib]
+name = "lux_studio_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+lux-sidecar.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tauri = { version = "2.13.0", features = [] }
+tauri-plugin-single-instance = "2.5.5"
+tauri-plugin-window-state = "2.5.1"
+tauri-plugin-dialog = "2.9.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The WebKitGTK view behind Tauri's webview (the version wry uses), for
+# `terminate_web_process` on exit (see `exit_now`).
+webkit2gtk = { version = "3.1.0", features = ["v2_34"] }
+
+[features]
+# Embeds the Studio build (`../dist`) and serves it on `tauri://localhost`, as `tauri build`
+# does. Without it a debug build loads `build.devUrl` (the Vite dev server of `pnpm tauri:dev`),
+# so a plain `cargo run` needs `--features custom-protocol` (RUNNING.md §0, desktop app).
+custom-protocol = ["tauri/custom-protocol"]
+# Compiles the `smoke_report` IPC command and `LUX_STUDIO_SMOKE` exit path used by the
+# headless launch check (docs/dev/M1c-B3.md §4.9). Never enabled in release bundles. It also
+# embeds the Studio build (`custom-protocol`), so the check runs the bundled assets on
+# `tauri://localhost` rather than the Vite dev server.
+smoke = ["custom-protocol"]
+
+[lints]
+workspace = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "debuginfo"

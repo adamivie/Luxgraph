@@ -1829,6 +1829,36 @@ export type Severity =
 /**  Error. */
 "Error";
 
+/**  How a shader node is running (M1c-B3; 02 §10.4, M1c-B1 §6 step 4 and §7.2). */
+export type ShaderBuildState = 
+/**  The current source reflects and nothing reports a problem with its build. */
+"ok" | 
+/**
+ *  The stored source does not reflect (e.g. a project saved with a broken source): the
+ *  node renders black; `diagnostics` holds the reflection errors with spans.
+ */
+"invalid" | 
+/**
+ *  The engine runs on the CPU backend: shader nodes are GPU-only and render black
+ *  (`E0501`) until a GPU backend is active (`engine.gpu_retry`).
+ */
+"cpu_backend" | 
+/**
+ *  The shader was running when the GPU was lost (`W0704`): it builds black until
+ *  `shader.enable {ty}`.
+ */
+"suspect" | 
+/**
+ *  The GPU rejected the current version; its last good version keeps running until the
+ *  new one builds (02 §10.4 F3, "last good version running").
+ */
+"rejected_last_good" | 
+/**
+ *  The GPU rejected the current version and there is no last good version (this
+ *  process never built one): the node renders black until the source is fixed.
+ */
+"rejected_black";
+
 /**  `shader.enable` params (M1c-B1 §7.2): re-enable a shader suspected of losing the GPU. */
 export type ShaderEnableParams = {
 	/**  Node type ref (`user.shader:<sha256>`). */
@@ -1839,6 +1869,24 @@ export type ShaderEnableParams = {
 export type ShaderEnableResult = {
 	/**  `true` if the shader was suspect (it is armed again and rebuilds on the GPU). */
 	was_suspect: boolean,
+};
+
+/**  One shader node's build state. */
+export type ShaderNodeStatus = {
+	/**  Node id. */
+	node: string,
+	/**  The node's type ref (`user.shader:<sha256>`), the `ty` of `shader.enable`. */
+	ty: string,
+	/**
+	 *  How it runs. Precedence when several apply: `invalid`, `cpu_backend`, `suspect`,
+	 *  `rejected_last_good` / `rejected_black`, `ok`.
+	 */
+	state: ShaderBuildState,
+	/**
+	 *  The diagnostics behind `state`, plus a hot-reload file rejection (the `.wgsl` file
+	 *  on disk does not reflect; the document keeps the last good source).
+	 */
+	diagnostics?: Diagnostic[],
 };
 
 /**  `shader.reflect` params (M1c-B1 §8): reflect a WGSL source without changing anything. */
@@ -1855,6 +1903,23 @@ export type ShaderReflectResult = {
 	descriptor?: unknown | null,
 	/**  Every diagnostic, with source spans. */
 	diagnostics: Diagnostic[],
+};
+
+/**
+ *  `shader.status` params (M1c-B3): the build state of a graph's WGSL shader nodes, for the
+ *  shader code editor (07 §8.11, 02 §10.4 F3).
+ */
+export type ShaderStatusParams = {
+	/**  Graph id (its top-level shader nodes are reported). */
+	graph: string,
+};
+
+/**  `shader.status` result. */
+export type ShaderStatusResult = {
+	/**  The installed epoch's backend. */
+	backend: RenderBackendKind,
+	/**  Every top-level shader node of the graph, in node order. */
+	nodes: ShaderNodeStatus[],
 };
 
 /**

@@ -35,6 +35,8 @@ export interface EngineControls {
   setDevices(payload: unknown): void;
   /** Patches `engine.status` (Perform/Show goldens: show lock, armed, blackout). */
   setStatus(patch: Record<string, unknown>): void;
+  /** Scripts a shader node's build state (`shader.status`; M1c B3 editor e2e). */
+  setShaderState(node: string, state: string, diagnostics?: readonly unknown[]): void;
   /** Open `node_tap` streams across every session (node editor e2e, test 8). */
   openNodeTaps(): number;
   /** The engine's live override on a doc path (Show mode controls), else undefined. */

@@ -2,7 +2,7 @@
 
 The operator UI for LuxGraph (spec: [`docs/spec/07-studio-ux.md`](../../docs/spec/07-studio-ux.md)).
 This package is the web build: Vite + React 19 + TypeScript (strict), styled with vanilla-extract
-from design tokens, state in Zustand. The Tauri desktop shell (07 §2) will wrap the same bundle.
+from design tokens, state in Zustand. The Tauri desktop shell (07 §2, `src-tauri/`) wraps the same bundle.
 
 Visual reference: the approved prototypes in [`docs/design/prototype/`](../../docs/design/prototype/).
 The design system (07 §7) is a hard requirement: all colours, shadows and filters come from
@@ -13,21 +13,26 @@ The design system (07 §7) is a hard requirement: all colours, shadows and filte
 Run from the repo root with `pnpm -C apps/studio <script>`, or from this folder with `pnpm <script>`.
 Install once at the repo root: `pnpm install` (one lockfile, `pnpm-lock.yaml`).
 
-| Script              | What it does                                                                                                                                      |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dev`               | Vite dev server on http://localhost:5173 (cross-origin isolated)                                                                                  |
-| `build`             | Production build into `dist/`                                                                                                                     |
-| `preview`           | Serve `dist/` on http://localhost:4173                                                                                                            |
-| `lint`              | ESLint (type-aware, design-token rules, module boundaries) + `prettier --check`                                                                   |
-| `lint:fix`          | ESLint `--fix` + `prettier --write`                                                                                                               |
-| `format`            | `prettier --write .`                                                                                                                              |
-| `typecheck`         | `tsc -b` over app, tooling and e2e projects                                                                                                       |
-| `test`              | vitest: `unit` project (jsdom) and `node` project (lint rules, repo hygiene)                                                                      |
-| `e2e`               | Playwright (Chromium) against `build` + `preview` and a mock engine: `tests/e2e` and `tests/visual`                                               |
-| `e2e:real`          | Playwright project `real` (`tests/real`): the real `lux-engine studio` serving `dist/` (`cargo build -p lux-engine -p lux-recv` first; see below) |
-| `e2e:update`        | Regenerate goldens on the host (not authoritative; use `e2e:docker:update`)                                                                       |
-| `e2e:docker`        | e2e + visual inside the pinned Playwright image, as CI runs them (needs Docker)                                                                   |
-| `e2e:docker:update` | Regenerate visual goldens in that image (only together with the token/recipe change that needs it)                                                |
+| Script               | What it does                                                                                                                                      |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dev`                | Vite dev server on http://localhost:5173 (cross-origin isolated)                                                                                  |
+| `build`              | Production build into `dist/`                                                                                                                     |
+| `preview`            | Serve `dist/` on http://localhost:4173                                                                                                            |
+| `lint`               | ESLint (type-aware, design-token rules, module boundaries) + `prettier --check`                                                                   |
+| `lint:fix`           | ESLint `--fix` + `prettier --write`                                                                                                               |
+| `format`             | `prettier --write .`                                                                                                                              |
+| `typecheck`          | `tsc -b` over app, tooling and e2e projects                                                                                                       |
+| `test`               | vitest: `unit` project (jsdom) and `node` project (lint rules, repo hygiene)                                                                      |
+| `e2e`                | Playwright (Chromium) against `build` + `preview` and a mock engine: `tests/e2e` and `tests/visual`                                               |
+| `e2e:real`           | Playwright project `real` (`tests/real`): the real `lux-engine studio` serving `dist/` (`cargo build -p lux-engine -p lux-recv` first; see below) |
+| `e2e:update`         | Regenerate goldens on the host (not authoritative; use `e2e:docker:update`)                                                                       |
+| `e2e:docker`         | e2e + visual inside the pinned Playwright image, as CI runs them (needs Docker)                                                                   |
+| `e2e:docker:update`  | Regenerate visual goldens in that image (only together with the token/recipe change that needs it)                                                |
+| `tauri`              | The Tauri CLI (`pnpm tauri info`, …)                                                                                                              |
+| `tauri:stage-engine` | Build `lux-engine` and stage it as the sidecar (`src-tauri/binaries/lux-engine-<triple>`; needed before any desktop build)                        |
+| `tauri:dev`          | Stage the engine, then the desktop app with the Vite dev server (hot reload)                                                                      |
+| `tauri:build`        | Release engine + desktop bundles                                                                                                                  |
+| `tauri:smoke`        | Build `dist/`, stage the engine and run the headless launch check (`src-tauri/scripts/smoke.mjs`)                                                 |
 
 ## Run against the real engine
 
@@ -43,7 +48,13 @@ Install once at the repo root: `pnpm install` (one lockfile, `pnpm-lock.yaml`).
   `graph-editor.spec.ts`: a track graph opened from Perform, palette + auto converter, params,
   live thumbnails and output, subgraph, presets, undo/redo, save/reopen, engine restart).
   `a2.spec` runs the 07 §27.6 exit tests 1 and 3–6, and `clips.spec` launches clips with real
-  meters and thumbnails on `examples/neon-garden`, on the CPU and the GPU backend.
+  meters and thumbnails on `examples/neon-garden`, on the CPU and the GPU backend. The WGSL
+  shader editor: `shader-editor.spec.ts` (templates reflect clean, typed edits auto-apply) and
+  `shader-live.spec.ts` (GPU backend: UTF-16 diagnostic columns after non-ASCII text, apply,
+  reflected params in the inspector, pixels on the stream, the Stage viewport and the wire via
+  `lux-recv`, a GPU-rejected version keeping the last good program under its banner, undo/redo,
+  save/reopen). GPU specs need an adapter (`LUX_REQUIRE_GPU=1` with lavapipe, as in CI);
+  `shader-live` is skipped on a CPU-only engine.
 - Real fixtures (`tests/real/fixtures/`): `engine.ts` starts the engine on a temporary copy of an
   example (`EngineOptions.example`: `first-light` or `neon-garden`; `gpu`: `off`, `auto` or
   `require`; `GPU_WANTED` is `require` when `LUX_REQUIRE_GPU=1`). `probe.ts` is a scripted client
@@ -67,6 +78,27 @@ The views plug into the shell through `WORKBENCH` (`src/views/index.ts`, docs/de
 §3.2); Content (the node editor, M1c part B) and Arrange keep the shell's built-in views. The
 3D/2D preview renderer lives in `src/viewport/` (WebGL2 reference backend, WebGPU when available,
 OffscreenCanvas worker); `/__perf/stage` is its 1 M-pixel perf harness (`tests/e2e/perf.spec.ts`).
+
+### WGSL shader editor (M1c-B3)
+
+Selecting a `user.shader:` node in Content opens its source in the inspector
+(`src/views/graph/shader/`, registered in `inspector/paramPanels.ts`; read models and command
+builders in `src/model/shader/`).
+
+| Piece                  | Where                                         | Engine API                                                                      |
+| ---------------------- | --------------------------------------------- | ------------------------------------------------------------------------------- |
+| Editor (CodeMirror 6)  | `ShaderCodeEditor.tsx` (lazy chunk)           | `shader.reflect` as you type (150 ms debounce, one in flight, memoised)         |
+| Apply                  | `ShaderEditorPanel.tsx`                       | `set_shader_source` (one envelope per apply; auto 600 ms after a clean reflect) |
+| Build banner, problems | `ShaderBuildBanner.tsx`, `ShaderProblems.tsx` | `shader.status`, `shader.enable`, `engine.gpu_retry`; `graph.diagnostics` spans |
+| New shader node        | palette templates (`templateHits.ts`)         | `add_shader_node` (Field, Pixel, Image templates)                               |
+| Draft and view memo    | prefs `shaderEditor:<project>:<graph>:<node>` | —                                                                               |
+
+Keys in the editor: Ctrl/Cmd+Enter or Ctrl/Cmd+S apply, F8 / Shift+F8 walk the problems,
+Escape twice gives the keyboard back to the inspector, Ctrl/Cmd+Shift+E focuses the editor of the
+selected shader node. Tests: `src/views/graph/shader/*.test.ts(x)`, `tests/unit/mockShader.test.ts`,
+`tests/e2e/shader-editor.spec.ts`, `tests/real/shader-editor.spec.ts`,
+`tests/real/shader-live.spec.ts` (the whole flow on the real engine and the wire) and
+`tests/visual/shader-editor.spec.ts` (the `/design` "WGSL editor" section).
 
 Playwright uses the Chromium build matching the pinned `@playwright/test`
 (`pnpm exec playwright install chromium`). To use a preinstalled browser instead, set
@@ -98,3 +130,25 @@ tests/
 ```
 
 Module boundaries, ownership and conventions: [`docs/dev/M1b-frontend.md`](../../docs/dev/M1b-frontend.md).
+
+## Desktop app (Tauri, M1c-B3)
+
+`src-tauri/` is the desktop shell, a separate Cargo workspace (`lux-studio` plus the
+`lux-sidecar` crate) so the WebKit dependency tree never reaches engine builds. It loads this
+package's `dist/` (`tauri://localhost`), runs the engine as a sidecar (spawn, attach to a running
+engine, restart with backoff, crash-loop stop), hands the Studio the endpoint and owner token over
+IPC, and asks before quitting while the show is live. Build and test it with the shared target
+dir (`CARGO_TARGET_DIR=<repo>/target`), after `pnpm tauri:stage-engine`:
+
+```sh
+cd src-tauri
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings                    # and with --features smoke
+cargo test --workspace                                                    # includes the sidecar against the real engine
+node scripts/smoke.mjs                                                    # the app itself: spawn, attach, restart, quit-keep, quit-stop
+```
+
+Studio side: `src/platform/` (the only importer of `@tauri-apps/api`: `DesktopHost` over Tauri
+IPC, payload narrowing) and `src/shell/desktop/` (engine chip, start / failure screen, quit
+dialog, native menu bridge, owner-token connection, remote pairing through the shell). In the
+web build `ShellServices.desktop` is `null` and none of it runs. Running the app: RUNNING.md §0.

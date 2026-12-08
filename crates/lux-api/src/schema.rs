@@ -137,6 +137,8 @@ macro_rules! for_each_type {
         $m!(crate::proto::ShaderReflectResult);
         $m!(crate::proto::ShaderEnableParams);
         $m!(crate::proto::ShaderEnableResult);
+        $m!(crate::proto::ShaderStatusParams);
+        $m!(crate::proto::ShaderStatusResult);
         $m!(crate::proto::GpuRetryResult);
         $m!(crate::proto::PixelGeometryParams);
         $m!(crate::proto::ParamsListParams);
@@ -414,6 +416,11 @@ const METHODS: &[(&str, Option<&str>, Option<&str>)] = &[
         "shader.enable",
         Some("ShaderEnableParams"),
         Some("ShaderEnableResult"),
+    ),
+    (
+        "shader.status",
+        Some("ShaderStatusParams"),
+        Some("ShaderStatusResult"),
     ),
     ("engine.gpu_retry", None, Some("GpuRetryResult")),
     ("stage.pixel_geometry", Some("PixelGeometryParams"), None),
