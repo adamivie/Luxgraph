@@ -88,7 +88,9 @@ async function openStates(page: Page, engine: MockEngineServer): Promise<Locator
 }
 
 /** Thumbnails stream from the mock taps; masked here (VD-5 owns them). */
-const thumbs = (page: Page): Locator => page.locator('[aria-roledescription="node"] canvas');
+// The thumbnail slot, not its canvas: the canvas mounts only once the first bitmap has
+// filled, so a canvas locator can match nothing when the screenshot is taken early.
+const thumbs = (page: Page): Locator => page.locator('[aria-roledescription="node"] [data-thumb-state]');
 
 test('canvas states: selected, bypassed and wired nodes', async ({ page, engine }) => {
   const canvas = await openStates(page, engine);
