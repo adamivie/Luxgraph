@@ -507,7 +507,7 @@ At runtime `process::bundled_engine` resolves the engine next to `current_exe()`
 | Unit | state machine (every transition, backoff, window), runtime file parse/validate (schema, stale pid, malformed, token redaction in `Debug`), args, log tail/prune, health parse | `sidecar/src/*` `#[cfg(test)]` | Linux, macOS, Windows |
 | Integration (real engine) | spawn on a temp copy of `examples/first-light` with runtime/data/config dirs redirected → Attached; owner token opens a WebSocket session; SIGKILL / `TerminateProcess` → Restarting → Attached with a new pid; `sys.shutdown` → Stopped; attach to an engine started independently (`spawned_by_us: false`) and never restart it; stale runtime file ignored; a binary that exits 1 at once → CrashLoop → Failed; exit 4 (project locked) → Failed without retries | `sidecar/tests/real_engine.rs` (engine from `LUX_ENGINE_BIN` or the target dir; fails with instructions, never skips) | Linux, macOS, Windows |
 | App unit | quit flow (every phase, including the `asking` acknowledgment), menu table (unique ids, every id is a literal in `builtins.ts` / a mode in `modes.ts`, enablement rules), event names and commands equal the TS mirror, IPC payload serde, remote URL validation | `src-tauri/src/*` `#[cfg(test)]` | all |
-| Headless launch | `lux-studio` built with `--features smoke`, `LUX_STUDIO_SMOKE=1`, the staged engine, a throwaway home / data / config / runtime dir: the app starts, spawns the engine, the Studio connects with the owner token and reports `smoke_report{ok:true}` once the session is live and the document loaded; the app stops the engine and exits 0 (60 s deadline in the app, 90 s in the script) | `src-tauri/scripts/smoke.mjs` (`pnpm tauri:smoke`) | Linux (`xvfb-run`), macOS, Windows (runner desktops) |
+| Headless launch (real app, real engine) | `lux-studio` built with `--features smoke`, `LUX_STUDIO_SMOKE=1`, the staged engine, a throwaway home / data / config / runtime dir per scenario (`LUX_STUDIO_SMOKE_SCENARIO`): **spawn** (the shell spawns the engine, the Studio connects with the owner token and reports once the session is live and the document loaded; the app stops the engine and exits 0), **attach** (an engine started by the script first is attached through its runtime file as not-ours and survives the app), **restart** (the script `SIGKILL`s the engine after the first session; the shell restarts it and the Studio reports a live session on the new pid), **quit-keep** / **quit-stop** (the engine is spawned with `--arm`; the shell requests a quit, the Studio must acknowledge with `asking` (its dialog, not the native fallback); the check reads the dialog in the page — "Outputs are armed." — and clicks "Quit Studio, keep show running" / "Stop engine and quit"; the app exits 0 through the real quit flow and the script checks the engine is still running / gone). 90 s deadline in the app, 120 s per scenario in the script | `src-tauri/src/smoke.rs` (scenario logic unit-tested), `src-tauri/scripts/smoke.mjs` (`pnpm tauri:smoke`) | Linux (`xvfb-run`), macOS, Windows (runner desktops) |
 | Studio unit | IPC narrowing of every Rust status shape, command arguments, error mapping (status / `PairError` / string), early unsubscribe; owner-token store (per-attempt token, waits for a restart); pairing through the shell; menu bridge (every native menu id is a registered command in the real registry, unknown ids warn once, deduplicated `menu_sync`); the desktop shell against the mock engine (start screen, connect with the owner token as `studio`, chip states and popover, restart / safe mode / log, failure screen, native menu commands, quit: nothing live stops without asking, armed asks with keep focused, cancel, stop sends `sys.shutdown`, engines not ours never stopped, smoke reports) | `src/platform/*.test.ts`, `src/shell/desktop/*.test.ts(x)` | all |
 | Visual + axe | §4.10, with an in-page fake of the Tauri IPC (`__TAURI_INTERNALS__`) whose engine is the mock engine | `tests/visual/desktop.spec.ts` | Linux (pinned image) |
 
@@ -517,7 +517,8 @@ CI (`.github/workflows/ci.yml`, desktop-owned additions):
   Linux; Rust 1.97.0; `pnpm install`; `pnpm -C apps/studio build`; `node
   apps/studio/src-tauri/scripts/stage-engine.mjs`; `cargo fmt --check`, `cargo clippy
   --workspace --all-targets --locked -- -D warnings` (with and without `--features smoke`),
-  `cargo test --workspace --locked` in `apps/studio/src-tauri`; the headless launch check.
+  `cargo test --workspace --locked` (with and without `--features smoke`) in
+  `apps/studio/src-tauri`; the five headless launch scenarios.
 * `desktop-latest-stable` (non-blocking): clippy of the desktop workspace on the newest stable.
 
 ### 4.10 Goldens
@@ -581,10 +582,10 @@ The two meet nowhere in code: the editor runs identically in the desktop webview
   gutter, hover, problems; fix → auto-apply → params rows change; Ctrl+Z on the canvas undoes
   the apply (one entry); suspect → Enable; CPU → Retry GPU; persistence across reload; keyboard
   only path; 10 000-line perf.
-* **Real engine (`tests/real/shader-editor.spec.ts`, CPU and GPU via lavapipe):** templates
-  reflect clean and render (GPU), an edit with a param rename reconciles, an invalid edit keeps
-  the last source, a GPU-rejected Image shader (output larger than the adapter allows, E0707)
-  shows "last good version running", undo/redo across applies, save and reopen.
+* **Real engine:** `tests/real/shader-editor.spec.ts` (either backend): the three templates
+  reflect clean on the engine, a template creates the node in one undo step, an error is never
+  sent, the fix auto-applies with a new `ty`, `shader.status` answers. `tests/real/shader-live.spec.ts`
+  (GPU backend; lavapipe in CI, skipped without an adapter) — the B3 integration flow, §9.
 
 ### Desktop
 
@@ -627,5 +628,54 @@ states sink, engine-driven glows, AA contrast and glyphs, reduced motion, low-FX
 | 07 §2.2 | — | an attached engine this shell did not spawn that stops is re-probed for 10 s before the shell spawns its own | an install engine restarting (or a user restarting it) must not race a second engine for the project lock |
 | 07 §2.2 | webview answers the quit request | the webview acknowledges with `asking` as soon as its dialog shows; only a page that neither answers nor acknowledges within 5 s gets the native dialog | the user may take longer than 5 s to read the dialog; a hung page still gets the native fallback |
 | 07 §2.1 | native menus with accelerators | Studio items carry no native accelerators (only Quit has Cmd/Ctrl+Q); the Studio's own shortcut resolver handles keys | a native accelerator would fire twice (menu event + webview keydown) and steal keys from text fields (`Cmd+Z` in the shader editor) |
-| M1c-B3 §4.9 | WebDriver smoke (`tauri-driver`) and `tauri build --debug --bundles` in CI | not added | WebDriver is optional in the task; the headless smoke covers launch → spawn → owner-token session → document → clean stop on all three OSes. Bundling was not run here (disk), so it is not claimed |
+| M1c-B3 §4.9 | WebDriver smoke (`tauri-driver`) and `tauri build --debug --bundles` in CI | not added; the smoke scenarios drive the page from the shell instead (`WebviewWindow::eval` of a script that reads the quit dialog and clicks its button, reporting through the smoke-only `smoke_report`) | `tauri-driver` has no macOS driver, so a WebDriver suite would cover two of three OSes; the in-app driver runs the same five scenarios on all three. Bundling was not run here (disk), so it is not claimed |
 | 07 §2.1 | `Updater`, `CrashReporter`, `DeepLinks`, multi-window | not in B3 | M1 exit criteria need spawn/attach/restart only; later milestones |
+
+---
+
+## 9. Integration (B3)
+
+Both deliverables checked end to end against the real engine built from this tree
+(`CARGO_TARGET_DIR` shared; `LUX_ENGINE_BIN` / `LUX_RECV_BIN` for the Playwright runs).
+
+### 9.1 Shader editor on the real engine (`tests/real/shader-live.spec.ts`, CI `studio-real`)
+
+On First Light's "Rainbow chase" track graph, with "Matrix sparkle" muted so the roofline and
+the wire carry only the shader:
+
+| Step | Checked on |
+|---|---|
+| Palette → "Image shader": `add_shader_node`, one history entry, the editor takes focus, "No problems" | `history.list`, page |
+| Select all, type a source whose line 10 is `let shade = /* 🎨 ünïcödé */ undefined_level;` | page |
+| The engine's reflect span is the UTF-16 column (`🎨` = 2 units, 4 UTF-8 bytes; the test asserts the byte column differs): the squiggle covers exactly `undefined_level`, one error gutter marker, the hover tooltip shows `E0701`, the problems list shows `10:<col>`; "✕ Has errors — not applied"; after the auto-apply pause the engine still holds the template | page, `doc.get` |
+| The fix auto-applies (one more history entry); the reflected `Level` param appears as an inspector slider | `doc.get`, page |
+| Wire the shader into the track output (Texture → Frame, the compiler's Project converter) | `doc.get` edges |
+| The roofline is green and only green on the master pixel stream; armed, `lux-recv` decodes green-only frames | probe, `tools/lux-recv` |
+| Inspector `Level` Home → 0: black on the stream and the wire; End → 1: green again | probe, `lux-recv` |
+| Stage mode: the viewport shows green LEDs (WebGL2 preview of the same stream) | viewport screenshot |
+| Apply `size(65536, 64)`: naga accepts it, the GPU rejects it (E0707 `max_texture_dimension_2d`): "Last good version running — the GPU rejected this version" with the driver message; `shader.status` = `rejected_last_good`; the roofline stays green on the stream and the wire | page, `shader.status`, probe, `lux-recv` |
+| Engine Undo (history panel): the good source returns, the editor follows (no draft), the banner clears; Redo: rejected again, banner back; Undo | `doc.get`, page |
+| Save: the graph file holds the node, `ty`, the source and `level: 1` | file |
+| An unsaved apply, then Open project (keeping the last save when the autosave recovery dialog offers it): the saved source is back in the editor and lights the roofline | `doc.get`, page, probe |
+
+Not automated on the real engine: GPU-suspect → Enable (needs a real device loss; the mock e2e
+and unit tests cover the banner and `shader.enable`), and the CPU-backend banner (covered by
+`shader-editor.spec.ts` when the engine has no adapter, and by the mock e2e).
+
+### 9.2 Desktop app against the real engine
+
+Automated (`scripts/smoke.mjs`, CI `desktop` on ubuntu / macOS / Windows; passed here under
+Xvfb): **spawn**, **attach**, **restart** after `SIGKILL` (new pid, new port, new owner token;
+the window reconnects by itself), **quit-keep** and **quit-stop** with the outputs armed through
+the Studio's quit dialog (§4.9). The sidecar's real-engine integration tests run on all three
+OSes too.
+
+Found and fixed during integration: `stale_runtime_files_are_ignored` ended with `stop()` +
+`shutdown()` without waiting, which left its engine running after the test (a detached
+sidecar outlives the shell by design); it now waits with `stop_and_wait` and asserts the pid is
+gone. In smoke mode the Studio now reports a live session once per attached engine (after the
+previous session went down), which the restart scenario needs.
+
+By hand (RUNNING.md §0 "The desktop app"): native menu items, the native quit dialog of a hung
+page, single instance (needs a D-Bus session on Linux), window geometry restored on the next
+launch, installers from `tauri:build`.

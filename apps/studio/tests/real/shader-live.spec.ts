@@ -334,6 +334,18 @@ test('shader node from a template: UTF-16 diagnostics, apply, params, pixels on 
     await open.getByLabel('Project path on the engine').fill(engine.project);
     await open.getByRole('button', { name: 'Open' }).click();
     await expect(open).toHaveCount(0);
+    // The engine autosaves the unsaved edit after a few seconds; when it has, reopening offers
+    // to recover it: the user keeps the last save.
+    const recover = page.getByRole('dialog').filter({ hasText: 'Recover project' });
+    const offered = await recover.waitFor({ state: 'visible', timeout: 5_000 }).then(
+      () => true,
+      () => false,
+    );
+    if (offered) {
+      await recover.getByRole('radio', { name: /^Open last save/ }).check();
+      await recover.getByRole('button', { name: 'Continue' }).click();
+      await expect(recover).toHaveCount(0);
+    }
     await expect.poll(() => docValue(probe, sourcePath), { timeout: 20_000 }).toBe(GOOD);
     await page.keyboard.press('Control+2');
     await expect(canvasOf(page)).toBeVisible();

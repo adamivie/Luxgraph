@@ -199,6 +199,16 @@ impl QuitState {
             == QuitPhase::Exiting
     }
 
+    /// The current phase.
+    #[must_use]
+    pub fn phase(&self) -> QuitPhase {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .phase()
+    }
+
     fn apply(&self, event: QuitEvent) -> (Vec<QuitEffect>, u64) {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let effects = g.0.on(event);

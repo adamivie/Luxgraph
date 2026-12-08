@@ -92,6 +92,13 @@ undo/redo, a subgraph entered and edited, a graph preset saved and recalled, sav
 engine restart, and ≤ 8 tap streams for 12 visible nodes. The M1c A2 specs add the 07 §27.6 exit
 tests 1 and 3–7 (`a2.spec`, `perform.spec`) and clip launch with live meters and clip thumbnails
 (`clips.spec`, on `examples/neon-garden`, once with `--gpu off` and once on the GPU backend). The
+M1c B3 specs cover the WGSL shader editor (`shader-editor.spec`: the three palette templates
+reflect clean, a typed edit auto-applies; `shader-live.spec`, GPU backend: an Image shader from
+the palette, an error after non-ASCII text squiggled at its exact UTF-16 column with gutter,
+hover and problems list, the fix applied with its `Level` param appearing in the inspector, the
+roofline turning green on the pixel stream, in the Stage viewport and on the wire, the param
+driving it, a version the GPU rejects (E0707) keeping the last good program lit under the
+"Last good version running" banner, undo/redo, save and reopen). The
 socket-drop tests put a small WebSocket proxy (`fixtures/wsProxy.ts`) between the Studio and the
 engine. They run one at a time (fixed UDP ports). `LUX_ENGINE_BIN` / `LUX_RECV_BIN` select other
 binaries (default `target/debug/`). The GPU runs use `--gpu auto` and fall back to the CPU without
@@ -110,8 +117,67 @@ stops and says why), and connects with the engine's owner token (no pairing on t
 # Linux needs WebKitGTK: libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev
 pnpm -C apps/studio tauri:dev          # stage the engine sidecar, then `tauri dev` (Vite + hot reload)
 pnpm -C apps/studio tauri:build        # release engine + release app bundle (.deb/.AppImage, .app/.dmg, NSIS/MSI)
-pnpm -C apps/studio tauri:smoke        # headless launch check (xvfb-run on Linux without a display)
+pnpm -C apps/studio tauri:smoke        # headless launch checks (xvfb-run on Linux without a display)
 ```
+
+Running it by hand, step by step (Linux shown; macOS and Windows are the same without the
+apt line):
+
+```sh
+sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev \
+  libjavascriptcoregtk-4.1-dev xvfb xauth                       # once
+export CARGO_TARGET_DIR=$PWD/target                             # every cargo command
+pnpm install && pnpm -C apps/studio build                       # the Studio build the app embeds
+node apps/studio/src-tauri/scripts/stage-engine.mjs             # build + stage lux-engine as the sidecar
+(cd apps/studio/src-tauri && cargo run)                         # the app: spawns or attaches to an engine
+(cd apps/studio/src-tauri && cargo run -- ~/shows/tonight)      # …with a project
+```
+
+Rebuild `dist/` before `cargo run` after Studio changes: a debug build of the app embeds it
+(`pnpm tauri:dev` serves it from Vite instead).
+
+**Spawn or attach.** With no engine running for this user, the app starts its own (chip
+"Engine: running", popover "Connected to the engine."). To try attach mode, start an engine
+first (`cargo run -p lux-engine -- studio`) and then the app: it finds the runtime file
+(`engine-<port>.json`, §7), connects with its owner token, shows "Engine: attached" ("Connected
+to an engine that was already running."), never restarts that engine and never stops it when
+quitting.
+
+**Crash and restart.** Kill the app's engine (`kill -9 <pid>` with the pid from the chip
+popover, or Task Manager on Windows): the chip counts the restart down ("Engine: restarting
+1/3 in 1 s"),
+a new engine starts on a new port and the window reconnects to it with its new owner token;
+the document reloads from the engine (unsaved edits live in the engine's autosave). Three
+crashes within 120 s stop the restarts: the failure screen shows the reason and the log, with
+**Start the engine** and **Start in safe mode**.
+
+**Quit with the show running.** Arm the outputs (or start the transport) and close the window
+(or Ctrl/Cmd+Q, File ▸ Quit): the Studio's dialog lists what is live with **Quit Studio, keep
+show running** focused. Keep: the app exits and the engine keeps sending (the next launch
+attaches to it); Stop: the engine shuts down cleanly first. With nothing live the app stops
+its own engine without asking. A page that does not answer within 5 s gets the native dialog
+with the same choices.
+
+**Automated** (`node apps/studio/src-tauri/scripts/smoke.mjs [scenario …]`, CI job `desktop`
+on Linux under Xvfb, macOS and Windows): the real app with the real engine in throwaway
+directories, one scenario at a time:
+
+| Scenario | Checks |
+|---|---|
+| `spawn` | the app spawns the engine, the Studio connects with the owner token and loads the document; on exit the engine is stopped |
+| `attach` | an engine started first is attached through its runtime file (not as owner); after the app exits it is still running |
+| `restart` | the engine is `SIGKILL`ed after the first session; the app restarts it (new pid) and the Studio reconnects to the new process |
+| `quit-keep` | the engine runs armed (`--arm`); a quit request brings up the Studio's quit dialog listing "Outputs are armed." (not the native fallback); "Quit Studio, keep show running" exits 0 and the engine keeps running |
+| `quit-stop` | the same dialog; "Stop engine and quit" exits 0 and the engine is gone |
+
+`cargo test` in `apps/studio/src-tauri` adds the sidecar manager against the real engine binary
+(spawn, kill → restart with a new pid and token, `sys.shutdown`, attach without ever restarting,
+stale runtime files, crash loop → failed, project locked) and the quit-flow state machine.
+
+**Checked by hand only** (no automation drives native UI here): the native menu bar (each item
+runs its Studio command; macOS app menu), the native quit dialog of a hung page, single
+instance (a second launch focuses the first window; needs a D-Bus session on Linux), window
+size and position restored on the next launch, and the installers of `tauri:build`.
 
 All cargo builds share the target dir: `CARGO_TARGET_DIR=<repo>/target`.
 `tauri:stage-engine` (`src-tauri/scripts/stage-engine.mjs [--release] [--target T]`) builds
@@ -132,7 +198,7 @@ All cargo builds share the target dir: `CARGO_TARGET_DIR=<repo>/target`.
   code; the pairing request goes through the app.
 - **Native menus** run the same Studio commands as the palette and the shortcuts.
 - **Environment:** `LUX_ENGINE_BIN` (engine to start), `LUX_STUDIO_LOG` (log filter, e.g.
-  `debug`), `LUX_STUDIO_SMOKE=1` (smoke builds only).
+  `debug`), `LUX_STUDIO_SMOKE=1` and `LUX_STUDIO_SMOKE_SCENARIO` (smoke builds only).
 
 ## 1. Build
 

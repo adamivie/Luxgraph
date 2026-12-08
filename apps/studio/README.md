@@ -48,7 +48,13 @@ Install once at the repo root: `pnpm install` (one lockfile, `pnpm-lock.yaml`).
   `graph-editor.spec.ts`: a track graph opened from Perform, palette + auto converter, params,
   live thumbnails and output, subgraph, presets, undo/redo, save/reopen, engine restart).
   `a2.spec` runs the 07 §27.6 exit tests 1 and 3–6, and `clips.spec` launches clips with real
-  meters and thumbnails on `examples/neon-garden`, on the CPU and the GPU backend.
+  meters and thumbnails on `examples/neon-garden`, on the CPU and the GPU backend. The WGSL
+  shader editor: `shader-editor.spec.ts` (templates reflect clean, typed edits auto-apply) and
+  `shader-live.spec.ts` (GPU backend: UTF-16 diagnostic columns after non-ASCII text, apply,
+  reflected params in the inspector, pixels on the stream, the Stage viewport and the wire via
+  `lux-recv`, a GPU-rejected version keeping the last good program under its banner, undo/redo,
+  save/reopen). GPU specs need an adapter (`LUX_REQUIRE_GPU=1` with lavapipe, as in CI);
+  `shader-live` is skipped on a CPU-only engine.
 - Real fixtures (`tests/real/fixtures/`): `engine.ts` starts the engine on a temporary copy of an
   example (`EngineOptions.example`: `first-light` or `neon-garden`; `gpu`: `off`, `auto` or
   `require`; `GPU_WANTED` is `require` when `LUX_REQUIRE_GPU=1`). `probe.ts` is a scripted client
@@ -90,7 +96,8 @@ builders in `src/model/shader/`).
 Keys in the editor: Ctrl/Cmd+Enter or Ctrl/Cmd+S apply, F8 / Shift+F8 walk the problems,
 Escape twice gives the keyboard back to the inspector, Ctrl/Cmd+Shift+E focuses the editor of the
 selected shader node. Tests: `src/views/graph/shader/*.test.ts(x)`, `tests/unit/mockShader.test.ts`,
-`tests/e2e/shader-editor.spec.ts`, `tests/real/shader-editor.spec.ts` and
+`tests/e2e/shader-editor.spec.ts`, `tests/real/shader-editor.spec.ts`,
+`tests/real/shader-live.spec.ts` (the whole flow on the real engine and the wire) and
 `tests/visual/shader-editor.spec.ts` (the `/design` "WGSL editor" section).
 
 Playwright uses the Chromium build matching the pinned `@playwright/test`
@@ -138,6 +145,7 @@ cd src-tauri
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings                    # and with --features smoke
 cargo test --workspace                                                    # includes the sidecar against the real engine
+node scripts/smoke.mjs                                                    # the app itself: spawn, attach, restart, quit-keep, quit-stop
 ```
 
 Studio side: `src/platform/` (the only importer of `@tauri-apps/api`: `DesktopHost` over Tauri

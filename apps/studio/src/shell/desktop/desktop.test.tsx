@@ -11,6 +11,9 @@ async function live(h: ReturnType<typeof renderDesktopShell>): Promise<void> {
   });
 }
 
+/** The restarted engine listens on a new port (`--port 0`). */
+const RESTARTED_URL = 'ws://127.0.0.1:7711/ws';
+
 const chip = () => within(screen.getByTestId('engine-sidecar-chip')).getByRole('button');
 
 describe('desktop shell', () => {
@@ -207,6 +210,36 @@ describe('desktop shell', () => {
       expect(h.host.calls.filter((c) => c.cmd === 'smoke_report')).toHaveLength(1);
     });
     expect(h.host.calls.find((c) => c.cmd === 'smoke_report')?.args).toMatchObject({ ok: true });
+  });
+
+  it('reports a new live session to the smoke test after the shell replaced its engine', async () => {
+    const h = renderDesktopShell({ status: attached(DESKTOP_URL), smoke: true });
+    await live(h);
+    const reports = () => h.host.calls.filter((c) => c.cmd === 'smoke_report');
+    await waitFor(() => {
+      expect(reports()).toHaveLength(1);
+    });
+    // The same engine attached again while the session stays up: nothing new to report.
+    act(() => {
+      h.host.setStatus(attached(DESKTOP_URL));
+    });
+    // The engine dies; the shell restarts it as a new process and the window reconnects.
+    act(() => {
+      h.m1a.engine.dropAll();
+    });
+    await waitFor(() => {
+      expect(h.services.store.getState().conn.state.kind).not.toBe('live');
+    });
+    expect(reports()).toHaveLength(1);
+    act(() => {
+      h.host.setStatus(attached(RESTARTED_URL, { pid: 4343 }));
+    });
+    await live(h);
+    await waitFor(() => {
+      expect(reports()).toHaveLength(2);
+    });
+    expect(reports()[1]?.args).toMatchObject({ ok: true });
+    expect(h.services.host.getSnapshot().url).toBe(RESTARTED_URL);
   });
 
   it('reports a failed engine to the smoke test', async () => {

@@ -224,7 +224,10 @@ jobs:
       - name: Install Chromium for Playwright
         run: pnpm -C apps/studio exec playwright install --with-deps chromium
       # Every spec under apps/studio/tests/real, including the node editor on the real engine
-      # (graph.spec.ts: 07 §27.6 tests 2 and 8; graph-editor.spec.ts: the M1c B2 flows).
+      # (graph.spec.ts: 07 §27.6 tests 2 and 8; graph-editor.spec.ts: the M1c B2 flows) and the
+      # WGSL shader editor (shader-editor.spec.ts: templates, reflect, auto-apply;
+      # shader-live.spec.ts: UTF-16 diagnostics, params, pixels on the stream / Stage viewport /
+      # wire, the GPU-rejected last good program, undo/redo, save/reopen; GPU via lavapipe).
       - name: Real-engine e2e (Playwright project `real`)
         run: pnpm -C apps/studio e2e:real
       - name: Upload Playwright report
@@ -240,11 +243,11 @@ jobs:
   # Desktop shell (apps/studio/src-tauri, its own Cargo workspace so the WebKit tree never
   # reaches engine builds; docs/dev/M1c-B3.md): rustfmt, clippy with and without the `smoke`
   # feature, the shell and sidecar tests (including spawn/attach/restart/crash-loop against
-  # the real engine binary), and a headless launch smoke test: the app spawns the engine,
-  # the webview connects with the owner token, loads the document and reports back; the
-  # app then stops the engine and exits 0 (xvfb on Linux, the runner desktop on macOS and
-  # Windows). The engine binary is staged as the Tauri sidecar first (tauri-build checks
-  # `bundle.externalBin` even for `cargo build`), sharing the target dir with the engine.
+  # the real engine binary), and headless launch smoke tests of the real app (spawn, attach,
+  # restart after a kill, quit with the show running: keep / stop the engine; xvfb on Linux,
+  # the runner desktop on macOS and Windows). The engine binary is staged as the Tauri
+  # sidecar first (tauri-build checks `bundle.externalBin` even for `cargo build`), sharing
+  # the target dir with the engine.
   desktop:
     name: desktop (${{ matrix.os }})
     strategy:
@@ -288,7 +291,12 @@ jobs:
           cargo clippy --workspace --all-targets --locked --features smoke -- -D warnings
       - name: test (shell + sidecar, real engine)
         working-directory: apps/studio/src-tauri
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked
+          cargo test --workspace --locked --features smoke
+      # Five scenarios against the real engine (scripts/smoke.mjs): spawn, attach to a running
+      # engine, restart after an external kill, and quit with the show running (armed) through
+      # the Studio's quit dialog, keeping or stopping the engine.
       - name: Launch smoke test
         run: node apps/studio/src-tauri/scripts/smoke.mjs
 

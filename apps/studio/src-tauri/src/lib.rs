@@ -76,6 +76,12 @@ fn sidecar_config(app: &AppHandle) -> tauri::Result<SidecarConfig> {
     let log_dir = app.path().app_log_dir()?.join("engine");
     let mut cfg = SidecarConfig::new(lux_sidecar::process::bundled_engine(&exe), log_dir);
     cfg.project = project_arg();
+    #[cfg(feature = "smoke")]
+    if smoke::enabled()
+        && let Some(scenario) = smoke::Scenario::from_env()
+    {
+        cfg.extra_args.extend(scenario.engine_args());
+    }
     Ok(cfg)
 }
 
