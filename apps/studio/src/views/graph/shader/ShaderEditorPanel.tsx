@@ -37,7 +37,7 @@ import {
   AUTO_APPLY_MS,
   DEFAULT_MEMO,
   flavourOf,
-  graphCommand,
+  graphCommandAt,
   hasErrorDiagnostics,
   isDefaultMemo,
   MEMO_WRITE_MS,
@@ -58,6 +58,7 @@ import { useCatalogue, useGraphEditor, useGraphRead } from '../graphContext';
 import { useEditBlock } from '../panels/editAccess';
 import { type ParamPanelProps } from '../inspector/paramPanels';
 import { onShaderFocusRequest, type ShaderFocusRequest, takeShaderFocus } from './focusRequest';
+import { GRAPH_FEATURES, useGraphFeature } from '../graphFeatures';
 import { ShaderBuildBanner } from './ShaderBuildBanner';
 import { type ShaderEditorHandle, type ShaderViewState } from './editorTypes';
 import * as css from './shaderEditor.css';
@@ -67,9 +68,9 @@ import { useShaderStatus } from './useShaderStatus';
 
 const ShaderCodeEditor = lazy(() => import('./ShaderCodeEditor').then((m) => ({ default: m.ShaderCodeEditor })));
 
-/** X1: graph commands cannot address inline subgraphs. */
+/** Engines without `graph.at.v1` (M1c-C1 X1) cannot address inline subgraphs. */
 export const INLINE_SUBGRAPH_REASON =
-  'Shader nodes inside an inline subgraph are edited in its library graph or after exploding it.';
+  'This engine edits shader nodes inside an inline subgraph only in its library graph or after exploding it.';
 
 /** Unknown read-only cause (the inspector said read-only without a reason). */
 const READ_ONLY_REASON = 'This graph is read-only here.';
@@ -176,7 +177,8 @@ function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps)
   const bannerId = `${ids}-banner`;
   const editorReason = useGraphEditor((s) => (s.target?.root === target.root ? s.readOnlyReason : null));
   const blocked = useEditBlock(editorReason);
-  const inline = target.chain.length > 0;
+  const nativeAt = useGraphFeature(GRAPH_FEATURES.at);
+  const inline = target.chain.length > 0 && !nativeAt;
   const reason = inline ? INLINE_SUBGRAPH_REASON : (blocked ?? (readOnly ? READ_ONLY_REASON : null));
   const projectKey = useStore(services.store, (s) => s.status.engine?.project ?? 'default');
   const key = memoKey(projectKey, target.root, node);
@@ -334,7 +336,7 @@ function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps)
     setChip({ kind: 'applying', source: t });
     setRejection(null);
     try {
-      await sync.submit({ commands: [graphCommand(setShaderSourceOp(target.root, node, t))], label: APPLY_LABEL });
+      await sync.submit({ commands: [graphCommandAt(setShaderSourceOp(target.root, node, t), target.chain)], label: APPLY_LABEL });
     } catch (err) {
       sent.current.delete(t);
       setChip({ kind: 'idle' });
