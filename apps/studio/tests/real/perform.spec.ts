@@ -180,7 +180,9 @@ test('Show: the show lock refuses another client’s edits until it is released;
       .click();
 
     // The admin holds the show_lock permission; its Show mutes are live overrides too.
-    const ownerMute = page.getByRole('group', { name: 'Tracks' }).getByRole('button', { name: 'Mute Matrix sparkle' });
+    const ownerMute = page
+      .getByRole('group', { name: 'Tracks' })
+      .getByRole('button', { name: 'Mute Matrix sparkle', exact: true });
     await ownerMute.click();
     await expect.poll(() => probe.isLive(`/tracks/${SPARKLE}/mixer/mute`)).toBe(true);
     await ownerMute.click();

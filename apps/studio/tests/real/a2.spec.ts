@@ -1,9 +1,10 @@
 import { readFile } from 'node:fs/promises';
 
-import { type Browser, type BrowserContext, type Locator, type Page, type WebSocketRoute } from '@playwright/test';
+import { type Browser, type Locator, type Page } from '@playwright/test';
 
 import { type EngineProcess } from './fixtures/engine';
 import { type EngineProbe } from './fixtures/probe';
+import { WsProxy } from './fixtures/wsProxy';
 import { expect, expectLive, openStudio, palette, projectButton, reconnectBanner, test } from './fixtures/test';
 
 /**
@@ -16,8 +17,8 @@ import { expect, expectLive, openStudio, palette, projectButton, reconnectBanner
  * 6. preemption names the holder ("Held by FOH editor");
  * 7. (perform.spec.ts) the show lock moves other clients to Show.
  *
- * The socket is dropped through `context.routeWebSocket` (the net worker's socket is routed
- * like the page's), so the engine sees a plain disconnect.
+ * The socket is cut in a loopback proxy ({@link WsProxy}): the net worker's socket is not
+ * visible to `routeWebSocket`, and the engine must see a plain disconnect.
  */
 
 const RAINBOW = '01JFG000000000000000TR0001';
@@ -54,40 +55,16 @@ async function downloadSnapshot(
   return { file: file.suggestedFilename(), rev: body.rev, doc: body.doc };
 }
 
-/** Routes the engine WebSocket of a context so tests can drop it and refuse reconnects. */
-async function routeEngine(ctx: BrowserContext): Promise<{ drop(): Promise<void>; block(on: boolean): void }> {
-  const open: { readonly client: WebSocketRoute; readonly server: WebSocketRoute }[] = [];
-  let blocked = false;
-  await ctx.routeWebSocket(/\/ws$/, (client) => {
-    if (blocked) {
-      void client.close({ code: 1012, reason: 'engine unreachable (test)' });
-      return;
-    }
-    console.log('ROUTE', client.url());
-    open.push({ client, server: client.connectToServer() });
-  });
-  return {
-    async drop() {
-      console.log('DROP open', open.length);
-      await Promise.all(
-        open.splice(0).flatMap((s) => [s.client.close({ code: 1012, reason: 'dropped (test)' }), s.server.close()]),
-      );
-    },
-    block(on: boolean) {
-      blocked = on;
-    },
-  };
-}
-
-async function routedStudio(
+/** A Studio page reached through a {@link WsProxy}, so the test can cut its engine socket. */
+async function proxiedStudio(
   browser: Browser,
   engine: EngineProcess,
   path: string,
-): Promise<{ page: Page; net: Awaited<ReturnType<typeof routeEngine>> }> {
+): Promise<{ page: Page; net: WsProxy }> {
+  const net = await WsProxy.start(engine);
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'dark' });
-  const net = await routeEngine(ctx);
   const page = await ctx.newPage();
-  await openStudio(page, engine, path);
+  await openStudio(page, net, path);
   return { page, net };
 }
 
@@ -187,12 +164,12 @@ test('exit 4: a socket dropped mid-gesture — the edit reverts after the grace,
 }) => {
   test.setTimeout(120_000);
   await probe.watchLive();
-  const { page, net } = await routedStudio(browser, engine, 'perform');
+  const { page, net } = await proxiedStudio(browser, engine, 'perform');
   const fader = 'Rainbow chase opacity';
   await dragFader(page, fader, 0.5, false);
   await expect.poll(() => probe.isLive(liveTrack(RAINBOW, 'opacity'))).toBe(true);
   net.block(true);
-  await net.drop();
+  net.drop();
   await expect(reconnectBanner(page)).toBeVisible();
   await page.mouse.up();
   // The engine holds the override for its 2 s grace, then drops it without a commit.
@@ -209,7 +186,7 @@ test('exit 4: a socket dropped mid-gesture — the edit reverts after the grace,
   await dragFader(page, 'Master intensity', 0.5, false);
   await expect.poll(() => probe.isLive(MASTER_LIVE)).toBe(true);
   net.block(true);
-  await net.drop();
+  net.drop();
   await expect(reconnectBanner(page)).toBeVisible();
   await page.mouse.up();
   await page.waitForTimeout(3_000);
@@ -218,6 +195,7 @@ test('exit 4: a socket dropped mid-gesture — the edit reverts after the grace,
   await expect(reconnectBanner(page)).toHaveCount(0, { timeout: 20_000 });
   await expect(page.getByRole('button', { name: 'Live override on Master intensity, press to release' })).toBeVisible();
   await page.context().close();
+  await net.close();
 });
 
 test.describe('exit 5 (keep window 4 s)', () => {
@@ -229,11 +207,11 @@ test.describe('exit 5 (keep window 4 s)', () => {
     probe,
   }) => {
     test.setTimeout(120_000);
-    const { page, net } = await routedStudio(browser, engine, 'perform');
+    const { page, net } = await proxiedStudio(browser, engine, 'perform');
 
     // (a) Offline 1 s while another client edits: resumed, the edit is caught up.
     net.block(true);
-    await net.drop();
+    net.drop();
     await probe.call('cmd.apply', {
       commands: [{ kind: 'set', args: { path: mixerPath(SPARKLE, 'opacity'), value: 0.5 } }],
     });
@@ -245,7 +223,7 @@ test.describe('exit 5 (keep window 4 s)', () => {
 
     // (c) Offline 6 s (past the 4 s window): re-synchronized from a fresh snapshot.
     net.block(true);
-    await net.drop();
+    net.drop();
     await page.waitForTimeout(6_000);
     net.block(false);
     await expect(reconnectBanner(page)).toHaveCount(0, { timeout: 30_000 });
@@ -253,6 +231,7 @@ test.describe('exit 5 (keep window 4 s)', () => {
       .poll(() => lastReconnect(page))
       .toMatch(/^Document reloaded at .*\(the engine no longer kept the session\); no edits were lost\./);
     await page.context().close();
+    await net.close();
   });
 });
 
