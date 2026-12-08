@@ -923,7 +923,11 @@ fn every_ctx_field_matches_its_twin() {
     let t = lux_graph::shader_node::reflect_source(ALL_CTX);
     let nt = t.node_type.expect("reflects");
     let tpl = nt.template.as_ref().unwrap();
-    assert_eq!(tpl.ctx_mask, lux_graph::shader::CtxMask::ALL, "every field read");
+    assert_eq!(
+        tpl.ctx_mask,
+        lux_graph::shader::CtxMask::ALL,
+        "every field read"
+    );
     assert!(t.diagnostics.iter().any(|d| d.code == "I0705"));
     for sel in 0..5u32 {
         let p = project(
@@ -939,9 +943,12 @@ fn every_ctx_field_matches_its_twin() {
             let pr = prepared(&format!("ctx sel {sel}"), &p, fusion, Some(&ctx));
             let want = all_ctx_twin(&table(&pr), sel);
             let got = render(pr, 1, |_, _| {});
-            assert_close(&format!("ctx sel {sel} ({fusion:?})"), &want, &got[0], |_, _, v| {
-                f16_bound(v)
-            });
+            assert_close(
+                &format!("ctx sel {sel} ({fusion:?})"),
+                &want,
+                &got[0],
+                |_, _, v| f16_bound(v),
+            );
         }
     }
     // The clock: time advances by dt, beat stays in [0, 1024), dt is the tick period.
@@ -1018,7 +1025,12 @@ fn empty_single_pixel_and_large_stages() {
         ]
     };
     // Empty stage.
-    let p = project(dir.path(), "empty", &field_nodes(1.0), &[(1, "out", 2, "in")]);
+    let p = project(
+        dir.path(),
+        "empty",
+        &field_nodes(1.0),
+        &[(1, "out", 2, "in")],
+    );
     set_stage(&p, json!([]), 100_000);
     let mut opts = EngineOptions::new(&p);
     opts.play = true;
@@ -1036,7 +1048,10 @@ fn empty_single_pixel_and_large_stages() {
         "{d:?}"
     );
     let frames = render(pr, 3, |_, _| {});
-    assert!(frames.iter().all(Vec::is_empty), "an empty stage has no pixels");
+    assert!(
+        frames.iter().all(Vec::is_empty),
+        "an empty stage has no pixels"
+    );
 
     // One single-pixel line: both neighbours of pixel 0 are out of range.
     let p = project(
@@ -1061,12 +1076,22 @@ fn empty_single_pixel_and_large_stages() {
     let got = render(pr, 2, |_, _| {});
     for f in &got {
         assert_eq!(f.len(), 1);
-        assert_eq!(f[0][..4], [0.0; 4], "out-of-range neighbours read 0: {:?}", f[0]);
+        assert_eq!(
+            f[0][..4],
+            [0.0; 4],
+            "out-of-range neighbours read 0: {:?}",
+            f[0]
+        );
         assert_eq!(f[0][4], 1.0);
     }
 
     // A large matrix.
-    let p = project(dir.path(), "large", &field_nodes(1.5), &[(1, "out", 2, "in")]);
+    let p = project(
+        dir.path(),
+        "large",
+        &field_nodes(1.5),
+        &[(1, "out", 2, "in")],
+    );
     set_stage(
         &p,
         json!([{ "id": "01JFG000000000000000PR0002", "name": "Wall",

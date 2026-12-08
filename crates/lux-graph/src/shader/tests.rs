@@ -435,7 +435,10 @@ fn malformed_directives_are_errors_with_spans() {
     for (k, d) in cases.iter().enumerate() {
         let src = format!("// header\n{d}\n{body}");
         let e = prepare(&src).expect_err(d);
-        let first = e.0.iter().find(|x| x.is_error()).unwrap_or_else(|| panic!("{d}: {e:?}"));
+        let first =
+            e.0.iter()
+                .find(|x| x.is_error())
+                .unwrap_or_else(|| panic!("{d}: {e:?}"));
         assert_eq!(first.code, "E0701", "case {k} {d}: {e:?}");
         // The directive itself, or the member it fails to declare, is at line 2.
         let span = first.span.as_deref().copied();
@@ -454,7 +457,8 @@ fn duplicate_enum_options_are_rejected() {
         );
         let e = prepare(&src).expect_err(opts);
         assert!(
-            e.0.iter().any(|d| d.code == "E0701" && d.message.contains("duplicate enum option")),
+            e.0.iter()
+                .any(|d| d.code == "E0701" && d.message.contains("duplicate enum option")),
             "{opts}: {e:?}"
         );
         assert_eq!(e.0[0].span.as_deref().copied().unwrap().line, 1);
@@ -479,7 +483,10 @@ fn params_mismatches_point_at_lines() {
     )
     .unwrap_err();
     assert!(e.0[0].message.contains("unsupported type"), "{e:?}");
-    assert!(e.0[0].span.is_some(), "unsupported member type without a span: {e:?}");
+    assert!(
+        e.0[0].span.is_some(),
+        "unsupported member type without a span: {e:?}"
+    );
     // Extra member without a directive: default descriptor (unbounded), still prepares.
     let t = prepare(
         "struct P { x: f32, extra: vec3<f32> }\n@group(0) @binding(0) var<uniform> p: P;\n\
@@ -493,8 +500,11 @@ fn params_mismatches_point_at_lines() {
 /// splices) never panic the reflection / rewrite / emission pipeline.
 #[test]
 fn mutated_sources_never_panic() {
-    let seeds = [FIELD, "//! lux.input src : frame\nfn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {\n    return lux_load(src, i + 1u) * ctx.strand_u;\n}\n",
-        "//! lux.output out : texture size(16, 8)\n//! lux.input t : texture\n@group(0) @binding(0) var t: texture_2d<f32>;\nfn image(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {\n    return lux_sample_level(t, uv, px.x);\n}\n"];
+    let seeds = [
+        FIELD,
+        "//! lux.input src : frame\nfn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {\n    return lux_load(src, i + 1u) * ctx.strand_u;\n}\n",
+        "//! lux.output out : texture size(16, 8)\n//! lux.input t : texture\n@group(0) @binding(0) var t: texture_2d<f32>;\nfn image(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {\n    return lux_sample_level(t, uv, px.x);\n}\n",
+    ];
     let alphabet: Vec<char> = "abc(){}<>;:,.=+-*/!#\"'\n 0123456789_éλ😀\t//!lux.paramf32"
         .chars()
         .collect();
@@ -595,4 +605,48 @@ fn trimmed_types_are_prepared_again() {
     let refs = shader_type_refs([&g]);
     assert_eq!(refs.len(), 2);
     assert!(refs.contains(&ta) && refs.contains(&tb));
+}
+
+/// A construct left open at the end of the user's source (an edit in progress: `fn f(`,
+/// an open block, an open block comment) swallows the generated call wrapper; the error is
+/// still reported in the user's source, never as "in the generated call wrapper" at 1:1
+/// (M1c-B1 audit: the live edit storm surfaced it).
+#[test]
+fn open_constructs_at_the_end_are_reported_in_the_user_source() {
+    let body = "struct Params { x: f32 }\n@group(0) @binding(0) var<uniform> params: Params;\n\
+                fn field(c: LuxCtx) -> f32 { return params.x; }\n";
+    let tails = [
+        "fn broken(",
+        "fn broken(a: f32",
+        "fn broken(a: f32) -> f32 {",
+        "fn broken(a: f32) -> f32 { return a;",
+        "struct Open {",
+        "const k = (1.0",
+        "/* an open block comment",
+        "fn broken() { /* open",
+        "@group(0)",
+    ];
+    let user_lines = u32::try_from(body.lines().count()).unwrap() + 1;
+    for t in tails {
+        let src = format!("{body}{t}");
+        let e = prepare(&src).expect_err(t);
+        let first =
+            e.0.iter()
+                .find(|x| x.is_error())
+                .unwrap_or_else(|| panic!("{t}: {e:?}"));
+        assert_eq!(first.code, "E0701", "{t}: {e:?}");
+        assert!(
+            !first.message.contains("generated call wrapper"),
+            "{t}: {first:?}"
+        );
+        let span = first
+            .span
+            .as_deref()
+            .copied()
+            .unwrap_or_else(|| panic!("{t}: {first:?}"));
+        assert!(
+            span.line >= 4 && span.line <= user_lines,
+            "{t}: the error is at the open construct (line 4): {first:?}"
+        );
+    }
 }

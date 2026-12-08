@@ -12,7 +12,7 @@ use smol_str::SmolStr;
 
 use super::directives::{self, DefaultVal, Directives, InputKind, PType};
 use super::prelude;
-use super::source_map::SourceMap;
+use super::source_map::{Located, SourceMap};
 use super::template::{CtxField, CtxMask, Flavour, MemberType};
 
 /// One member of the user's params struct.
@@ -89,7 +89,7 @@ pub fn parse_validate(
     map: &SourceMap,
     caps: naga::valid::Capabilities,
 ) -> Result<(Module, naga::valid::ModuleInfo), Vec<Diagnostic>> {
-    let module = naga::front::wgsl::parse_str(text).map_err(|e| {
+    let parse_error = |e: &naga::front::wgsl::ParseError| {
         let span = e.labels().next().map(|(s, _)| s);
         let mut msg = format!("WGSL parse error: {}", e.message());
         if let Some((_, label)) = e.labels().next()
@@ -97,7 +97,23 @@ pub fn parse_validate(
         {
             msg.push_str(&format!(" ({label})"));
         }
-        let d = Diagnostic::error("E0701", msg);
+        (Diagnostic::error("E0701", msg), span)
+    };
+    let module = naga::front::wgsl::parse_str(text).map_err(|e| {
+        let (mut d, mut span) = parse_error(&e);
+        // A construct the user left open at the end of the source (`fn f(`, `{`, `/*`)
+        // swallows the generated suffix, so naga reports it inside the call wrapper. The
+        // user's part on its own (`prefix ++ user`, which never refers to the suffix) then
+        // fails too, at a user offset: report that error instead.
+        let user_end = map.prefix_len() + map.user_len();
+        if matches!(
+            span.and_then(|s| map.locate_span(s)),
+            Some(Located::Generated)
+        ) && let Some(head) = text.get(..user_end)
+            && let Err(e2) = naga::front::wgsl::parse_str(head)
+        {
+            (d, span) = parse_error(&e2);
+        }
         vec![match span {
             Some(s) => map.attach(d, s),
             None => d,
@@ -304,7 +320,7 @@ pub fn reflect(src: &str) -> Result<Reflection, Vec<Diagnostic>> {
         }
     };
     let fspan = |h: Handle<naga::Function>| match map.locate_span(m.functions.get_span(h)) {
-        Some(super::source_map::Located::User(s)) => Some(s),
+        Some(Located::User(s)) => Some(s),
         _ => None,
     };
     // ---- step 3: flavour ----
@@ -407,7 +423,7 @@ pub fn reflect(src: &str) -> Result<Reflection, Vec<Diagnostic>> {
     for (h, g) in m.global_variables.iter() {
         let name = g.name.clone().unwrap_or_default();
         let gspan = match map.locate_span(m.global_variables.get_span(h)) {
-            Some(super::source_map::Located::User(s)) => Some(s),
+            Some(Located::User(s)) => Some(s),
             _ => None,
         };
         let inner = &m.types[g.ty].inner;
@@ -461,7 +477,7 @@ pub fn reflect(src: &str) -> Result<Reflection, Vec<Diagnostic>> {
         params_type = m.types[ty].name.clone();
         // naga keeps no member spans: errors about a member point at its struct.
         let struct_span = match map.locate_span(m.types.get_span(ty)) {
-            Some(super::source_map::Located::User(s)) => Some(s),
+            Some(Located::User(s)) => Some(s),
             _ => None,
         };
         if let TypeInner::Struct { members: ms, .. } = &m.types[ty].inner {

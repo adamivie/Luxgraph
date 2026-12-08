@@ -621,7 +621,11 @@ fn texel_evaluation_of_a_pixel_table_shader_is_a_node_error() {
             (3, "lux.conv.project@1", proj(0.0)),
             (4, "lux.struct.graph_output@1", json!({})),
         ],
-        &[(1, "out", 2, "in"), (2, "out", 3, "in"), (3, "out", 4, "in")],
+        &[
+            (1, "out", 2, "in"),
+            (2, "out", 3, "in"),
+            (3, "out", 4, "in"),
+        ],
     );
     let mut opts = EngineOptions::new(&p);
     opts.play = true;
@@ -638,7 +642,9 @@ fn texel_evaluation_of_a_pixel_table_shader_is_a_node_error() {
         .map(|d| (d.code.to_string(), d.target.clone()))
         .collect();
     assert!(
-        errors.iter().any(|(c, t)| c == "E0202" && t.as_deref().is_some_and(|t| t.contains("/nodes/"))),
+        errors
+            .iter()
+            .any(|(c, t)| c == "E0202" && t.as_deref().is_some_and(|t| t.contains("/nodes/"))),
         "{errors:?}"
     );
     // Renders (black) without faults.

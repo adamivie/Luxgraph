@@ -64,6 +64,12 @@ impl SourceMap {
         self.prefix.len()
     }
 
+    /// Byte length of the user's source.
+    #[must_use]
+    pub fn user_len(&self) -> usize {
+        self.user_len
+    }
+
     /// Span of user bytes `[start, end)` (user-relative offsets).
     #[must_use]
     pub fn user_span(&self, start: usize, end: usize) -> SourceSpan {

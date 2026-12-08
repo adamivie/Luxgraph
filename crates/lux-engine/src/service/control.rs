@@ -336,7 +336,10 @@ fn rejected_reload_diagnostics(
         .filter(lux_core::Diagnostic::is_error)
         .collect();
     if errors.is_empty() {
-        errors.push(lux_core::Diagnostic::error("E0701", command_error.to_owned()));
+        errors.push(lux_core::Diagnostic::error(
+            "E0701",
+            command_error.to_owned(),
+        ));
     }
     errors
         .into_iter()
@@ -539,7 +542,11 @@ impl ControlService {
         };
         let doc = self.processor.doc();
         let mut out: Vec<lux_core::Diagnostic> = Vec::new();
-        let mut keys: Vec<_> = self.shader_rejects.keys().filter(|(g, _)| *g == gid).collect();
+        let mut keys: Vec<_> = self
+            .shader_rejects
+            .keys()
+            .filter(|(g, _)| *g == gid)
+            .collect();
         keys.sort();
         for key in keys {
             let r = &self.shader_rejects[key];
@@ -567,7 +574,8 @@ impl ControlService {
         if shader::cached_len() <= SHADER_CACHE_SLACK {
             return;
         }
-        let used = shader::shader_type_refs(self.processor.doc().graphs.values().map(AsRef::as_ref));
+        let used =
+            shader::shader_type_refs(self.processor.doc().graphs.values().map(AsRef::as_ref));
         if shader::cached_len() > used.len() + SHADER_CACHE_SLACK {
             let dropped = shader::retain_types(|ty| used.contains(ty));
             tracing::debug!(dropped, kept = used.len(), "trimmed the shader type cache");
@@ -875,7 +883,11 @@ impl ControlService {
                 crate::graph_fixes::node_types(self.processor.doc(), p).map(ControlResponse::Json)
             }
             RequestBody::ShaderReflect(p) => {
-                crate::graph_fixes::shader_reflect(p).map(ControlResponse::Json)
+                // An editor reflects as the user types: each new source is prepared (and
+                // cached) without a document change, so the bound is applied here too.
+                let r = crate::graph_fixes::shader_reflect(p).map(ControlResponse::Json);
+                self.trim_shader_cache();
+                r
             }
             RequestBody::ShaderEnable(p) => self.host.shader_enable(&p.ty).and_then(|was| {
                 serde_json::to_value(lux_api::proto::ShaderEnableResult { was_suspect: was })

@@ -268,7 +268,8 @@ mod tests {
         g.nodes.get_mut(&nid).unwrap().ty = NodeTypeRef("lux.gen.rainbo@1".into());
         let p = GraphDiagnosticsParams { graph: G1.into() };
         let r: GraphDiagnosticsResult =
-            serde_json::from_value(graph_diagnostics(&d, &p, BackendKind::Cpu, &[]).unwrap()).unwrap();
+            serde_json::from_value(graph_diagnostics(&d, &p, BackendKind::Cpu, &[]).unwrap())
+                .unwrap();
         let e = r
             .diagnostics
             .iter()

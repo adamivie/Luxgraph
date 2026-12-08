@@ -275,13 +275,20 @@ async fn shaders_play_preview_and_hot_reload_on_the_gpu() {
         if !e.is_empty() {
             break e;
         }
-        assert!(tokio::time::Instant::now() < deadline, "rejected edit never reported");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rejected edit never reported"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(errors.len(), 1, "{errors:?}");
     let d = &errors[0]["diagnostic"];
     assert_eq!(d["code"], "E0701", "{d}");
-    assert_eq!(d["target"], format!("/graphs/{G_PLAYED}/nodes/{N_PLAYED}"), "{d}");
+    assert_eq!(
+        d["target"],
+        format!("/graphs/{G_PLAYED}/nodes/{N_PLAYED}"),
+        "{d}"
+    );
     assert!(
         d["message"]
             .as_str()
@@ -301,7 +308,10 @@ async fn shaders_play_preview_and_hot_reload_on_the_gpu() {
     std::fs::write(&file, &relabelled).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !errors_of(&mut c, G_PLAYED).await.is_empty() {
-        assert!(tokio::time::Instant::now() < deadline, "report never cleared");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "report never cleared"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
@@ -324,7 +334,10 @@ async fn shaders_play_preview_and_hot_reload_on_the_gpu() {
         .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while doc_value(&mut c, &ty_path).await != json!(shader_type_ref(&last)) {
-        assert!(tokio::time::Instant::now() < deadline, "storm never settled");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "storm never settled"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(errors_of(&mut c, G_PLAYED).await.is_empty());

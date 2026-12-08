@@ -520,8 +520,13 @@ Everything below goes through the same WebSocket session as §7 (and through `lu
 **Shader hot reload.** When a shader node names a `file` (relative paths resolve against the
 project directory), the `lux-shader-watch` thread polls it every 250 ms. Each change becomes a
 `set_shader_source` command from the system client: it is recorded in undo history and
-recompiles only that node. A file that does not validate is rejected and the node keeps its
-last good source.
+recompiles only that node. A file is reported when its content changes (not on timestamp
+alone, so a same-size save within one second is still seen). A file that does not validate is
+rejected and the node keeps its last good source; `graph.diagnostics` then reports the
+rejected edit's errors at the node (`E0701` with line/column, message prefixed "shader file
+edit rejected, last good version running") until the file compiles again or is reverted.
+Prepared shader types are cached; the engine keeps at most 64 beyond those the document uses
+(an editor calling `shader.reflect` per keystroke does not grow memory without bound).
 
 Node descriptors for the Studio are generated into `apps/studio/src/gen/nodes.ts` (see §1).
 
@@ -709,7 +714,8 @@ returns the descriptors including the graph's shaders.
 **Hot reload**: edit the file while the engine runs; the node's source follows within ~250 ms
 (an undoable `set_shader_source`). Params are reconciled: same-named params keep valid values,
 removed ones are pruned, new ones read their defaults. An edit that does not compile is
-rejected with its diagnostics and the last good source keeps rendering. Changing only `//!`
+rejected with its diagnostics (also listed by `graph.diagnostics` for that graph while the
+bad file stays on disk) and the last good source keeps rendering. Changing only `//!`
 lines (labels, ranges, defaults) reuses the compiled GPU pipeline.
 
 **On the GPU**: a node whose GPU pipeline cannot be built (for example an Image output

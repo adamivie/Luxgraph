@@ -1,6 +1,7 @@
 # M1d verification (render + mixer runtime)
 
-Two independent audits. **§A (2026-12-08)** re-audits the M1d completion on branch
+Three independent audits. **§B (2026-12-08, later)** audits M1c-B1 (row 02-21, WGSL shader
+nodes and the GPU texture path) on branch `claude/m1c-shaders`. **§A (2026-12-08)** re-audits the M1d completion on branch
 `claude/m1d-complete` (after M1d PR #7), row by row. **§1–§7** are the original 2026-12-07 audit
 of branch `claude/m1d-render`, kept as history (its rows were later annotated by the completion
 agents; §A supersedes them). Neither verifier wrote the code it audits. Every claim comes from a
@@ -9,6 +10,119 @@ so.
 
 Status key: **PASS** = done and tested; **PARTIAL** = the core is in place and tested, but part of
 the item is missing or not reachable from the running engine; **FAIL** = missing.
+
+## B. Audit of M1c-B1: WGSL shader nodes and the GPU texture path (2026-12-08)
+
+Adversarial re-audit of row 02-21 on branch `claude/m1c-shaders`, against spec 02 §10.1–§10.5
+line by line, plus the GPU texture path. Linux, lavapipe (Mesa 25.2.8 llvmpipe, Vulkan),
+toolchain 1.97 plus latest stable clippy, `CARGO_TARGET_DIR=/home/user/luxgraph/target`. The
+auditor did not write the M1c-B1 code. **Row 02-21 moves from PASS to PARTIAL** (B.2, item
+§10.4; §A.4 and its tally are updated).
+
+### B.1 Gates
+
+GATES_TBD
+
+### B.2 Spec 02 §10 item by item
+
+| § | Item | Status | Evidence |
+|---|---|---|---|
+| 10.1 | Flavours Field / Pixel / Image | **PASS** | Field and Pixel lower into fused kernels, Image is an `ImagePass` step: `gpu_shaders.rs` (twins, fused == unfused bit for bit, two instances in one kernel), `gpu_shader_textures.rs`, `showcase.rs::shader_tracks`; live (B.4) both neon-garden shaders lit on the GPU. Compute is `E0706` (not M1: the 02 M1 roadmap row names Field/Pixel/Image only) |
+| 10.2 | `LuxCtx` fields and helpers | **PASS** | New `gpu_shaders.rs::every_ctx_field_matches_its_twin`: one shader reads every `LuxCtx` field (selector 0–4), fused and unfused under `f16_bound`, against a Rust twin; the ctx mask is complete; `normal` is 0 with `I0705`; `time` advances by `dt`. Neighbour loads at strand ends read 0 (`empty_single_pixel_and_large_stages`, single-pixel strand) |
+| 10.3 | `//! lux.*` grammar, reflection steps 1–7, spans | **PASS** (2 defects fixed) | 30 malformed directives all `E0701` at the directive's line (`lux-graph shader::tests::malformed_directives_are_errors_with_spans`); missing/extra/mistyped `Params` members point at their lines (`params_mismatches_point_at_lines`, fix B.3-2); duplicate enum options rejected (`duplicate_enum_options_are_rejected`, fix B.3-1); open constructs at the end of a source are reported in the user's text (`open_constructs_at_the_end_are_reported_in_the_user_source`, fix B.3-3); 50 000 mutated sources in release never panic (`mutated_sources_never_panic`, 600 rounds by default, `LUX_SHADER_FUZZ_ROUNDS`) |
+| 10.4 | Hot reload: last good version on errors, spans, directive-only edits keep the pipeline | **PARTIAL** | Done: a naga-level error keeps the last good source and is now *reported* while the bad file stays on disk (fix B.3-4; `shader_gpu_live.rs`: exactly one `E0701` at the node, span 1:45, cleared on revert; live B.4); a 40-save mixed valid/invalid edit storm settles on the last save (`shader_gpu_live.rs`, live 30-save storm); a same-size save within one second is seen (fix B.3-5, `shader_watch::tests::a_changed_file_is_read_again`); directive-only edits hit the pipeline cache (`directive_only_edit_hits_the_pipeline_cache`, `directive_only_edit_keeps_emitted_text`). **Gap:** a source that naga accepts but the GPU build rejects (e.g. `E0707`, Image output wider than `max_texture_dimension_2d`) replaces the previous program: the node is black with an error at the node (`rejected_gpu_build_is_an_error_at_the_shader_node`), whereas §10.4 says "the previous pipeline stays live until the new one validates" |
+| 10.5 | Loop guards, suspects on device loss | **PASS** | IR guards with per-node `loop_limit`/`loop_budget` (`loop_guards_terminate`); suspects `W0704` + `shader.enable` (`gpu_shaders.rs` guard tests). Device *re-creation* after a loss is engine-level (01 §8.4, E9), not part of this row: the engine falls back to the CPU for the rest of the process (`compile.rs` `set_gpu`, "one-way"); see B.6 |
+| — | CPU backend: `E0501` at the node, `W0503` per instance, black | **PASS** | `validate` on neon-garden: 2 × `E0501`, 2 × `W0503`; live `--gpu off` (B.4): `graph.diagnostics` E0501 at both nodes, W0503 in the log, taps and receiver black for the shader tracks |
+| — | GPU texture path (sampling, LOD, out-of-range UV) | **PASS** (1 defect fixed) | New `gpu_shader_textures.rs::field_shader_samples_at_varying_lod_and_out_of_range_uv` (uv·3−1, lod = 7·x, both texel targets, fused and unfused, `tex_tolerance` from the WGSL table) failed on lavapipe before fix B.3-6; `texel_evaluation_of_a_pixel_table_shader_is_a_node_error` (`E0202` at the node) |
+| — | Degenerate and large stages | **PASS** | `empty_single_pixel_and_large_stages`: an empty stage builds for the CPU with one `W01-GPU-BUILD` "no pixels" note (by design, `gpu_show.rs`); a single-pixel strand; a 614 400-pixel matrix equal to its twin |
+
+### B.3 Defects found and fixed (each with a regression test that failed before the fix)
+
+1. **Duplicate enum options accepted** (`shader/directives.rs`): `enum(a, b, A)` made an
+   unreachable option (the decoder matches names case-insensitively). Now `E0701` at the
+   repeat. Test: `duplicate_enum_options_are_rejected`.
+2. **Unsupported `Params` member types had no span** (`shader/reflect.rs`): now located at
+   the member. Test: `params_mismatches_point_at_lines`.
+3. **Open constructs at the end of a source were reported "in the generated call wrapper" at
+   1:1** (`shader/reflect.rs`, `source_map.rs`): `fn f(`, an open block or block comment
+   swallowed the generated suffix. Found by the live edit storm. On a parse error located in
+   the wrapper, `prefix ++ user` is parsed alone (it never refers to the suffix) and its error
+   is reported. Test: `open_constructs_at_the_end_are_reported_in_the_user_source` (9 cases).
+4. **A rejected shader file edit was invisible after the fact** (`service/control.rs`,
+   `graph_fixes.rs`): the log had a warning, but `graph.diagnostics` showed nothing while the
+   node silently ran the old version. `ControlService::shader_rejects` keeps the rejected
+   edit's diagnostics (prefixed "shader file edit rejected, last good version running") while
+   the node still runs the last good source; cleared on revert, on success and on project
+   replace. Tests: `shader_gpu_live.rs`, `showcase.rs::shader_tracks`.
+5. **The file watcher missed same-size saves within the timestamp resolution**
+   (`shader_watch.rs`): changes were detected by (mtime, len). The watcher now compares
+   content; an unreadable file keeps its last content. Test:
+   `a_changed_file_is_read_again` (same-length edit with mtime forced back).
+6. **`lx_tex_level` returned 0 at lane-varying LOD on lavapipe** (`shader/prelude.wgsl`):
+   `textureDimensions(t, k)` with a non-uniform `k` is wrong there. The level size now comes
+   from level 0 (`max(d0 >> k, 1)`, integer shifts, no quotient). Test:
+   `field_shader_samples_at_varying_lod_and_out_of_range_uv` (pixel 43: gpu 0, cpu 0.0157
+   before).
+7. **Prepared shader types were cached forever** (`shader/mod.rs`, `service/control.rs`):
+   about 40 KB per distinct source, so an editor reflecting per keystroke or a long edit
+   session grew memory without bound. New `cached_len` / `shader_type_refs` /
+   `retain_types`, and `ControlService::trim_shader_cache` after every applied batch and every
+   `shader.reflect` keeps at most 64 types beyond the document's (templates whose hash no kept
+   type uses are dropped too); trimmed types are prepared again from source. Tests:
+   `trimmed_types_are_prepared_again`, `shader_cache_bound.rs` (300 reflects, 200 edits, 150
+   undos; peak 300 without the reflect-path trim).
+
+### B.4 The release engine live (`lux-engine studio`, copy of `examples/neon-garden`)
+
+Release binaries, isolated `XDG_*`/`HOME`, `--arm --play`, a Node 22 WebSocket client
+(`session.hello`, `sys.status`, `graph.types`, `graph.node_types`, `graph.diagnostics`,
+`doc.get`, `stream.open node_tap` 32×16 Rgba8 thumbnails), output received by `tools/lux-recv`
+(sACN + Art-Net + DDP, PNG per frame).
+
+* **`--gpu require`** (llvmpipe): backend `gpu`; no diagnostics on either shader graph; the
+  Pulse (Pixel) tap lit (102/512 texels) and animating; the Kaleido (Image) shader checked
+  through the `conv.project` tap that samples its texture (104 lit), and a hot reload of
+  `kaleido.wgsl` to solid red turned that tap entirely red, the restore brought it back.
+  Hot reload of `pulse.wgsl`: valid edit applied; invalid edit rejected with exactly one
+  `E0701` at the node (span 7:15) while the previous source kept running; restore cleared it;
+  30-save storm (every third save broken) settled on the final save, tap lit. 218 binary
+  WebSocket frames, 0 malformed. Shutdown: `frames=3201 late=1 node_faults=0 packets=19524
+  errors=0 rt_violations=0`; lux-recv `frames 3253 packets 19524 ignored 0 malformed 0`; PNGs
+  lit (1162 of 16 384 texels). The one late frame is the first frame (pipeline compile on
+  llvmpipe, 1.3 s render stall at start).
+* **Shader-only output at the receiver**: tracks TR0001–TR0003 at opacity 0. GPU: every PNG
+  lit (1110 texels, max 255), `rt_violations=0`, 2814 packets, 0 malformed. Same project
+  `--gpu off`: every PNG black (0 lit). The light at the receiver is the shaders'.
+* **`--gpu off`**: backend `cpu` ("GPU disabled by configuration"); `graph.diagnostics`
+  `E0501` at both shader nodes, `W0503` per instance in the log; both taps 0 lit; hot reload
+  and the rejected-edit report work as on the GPU; `rt_violations=0`, 0 malformed packets.
+
+### B.5 RT-safety and precision review
+
+* Render thread: none of the B.3 fixes touch it. Watcher, reject tracking and cache trimming
+  are Control/compiler-side (the watcher waits on a channel timeout, no `sleep`). Read again:
+  `gpu_shader.rs`, the `ShaderImage` arm of `runtime.rs`, the shader guard (bounded, no
+  allocation on Render). Measured: `zero_alloc` (release) and the live runs report 0 RT
+  violations.
+* Precision: the prelude change uses integer shifts. User shaders are outside the contract
+  by nature; the twins' tolerances come from the WGSL accuracy table (`f16_bound`,
+  `tex_tolerance`), none fitted. The kaleido fold is a triangle wave (continuous).
+
+### B.6 Remaining issues (not fixed here)
+
+1. **§10.4 GPU-build rejection** (row 02-21 PARTIAL): keeping the previous program when a
+   naga-valid source fails the GPU build needs the compiler to fall back to the node's last
+   good source per instance while the document holds the new one.
+2. **No device re-creation after a GPU loss** (01 §8.4, E9): the process stays on the CPU
+   backend; suspects are handled. Not counted against 02-21.
+3. **`node_tap` cannot preview texture ports** (`node_tap.rs` docs, `W01-NODE-TAP`): an Image
+   shader's own output is checked through a downstream projection. Affects `conv.field_to_tex`
+   too. 01-10 scope.
+4. Above about 4.19 M pixels the 1-D dispatch (65 535 × 64) and the storage-binding limit
+   (about 8.4 M pixels) cap a single GPU stage. Engine-wide, not shader-specific.
+5. The suspect timeout is time-based (trusted after a period without loss), not per frame
+   count.
+
 
 ## A. Re-audit of the M1d completion (2026-12-08)
 
@@ -88,7 +202,7 @@ One 84 ms `render stalled` at the first GPU frames (lavapipe JIT on first dispat
 | 02-18 | `migrate_into`, fresh-state panic recovery | **PASS** | `StatePlan.migrate` applied by `StateStore::install` (lux-render migrate tests); NodeFault → forced-fresh recompile (`compile_swap`). Gap: pixel state uses an identity remap |
 | 02-19 | Diagnostics with quick-fixes | **PASS** | `graph.diagnostics` live on all 8 graphs (A.2); quick-fixes as `cmd.apply` batches (`graph_fixes` tests). Gap: no quick-fixes inside subgraphs; since M1c-B1 `graph.diagnostics` adds the backend-dependent checks (`E0501`) and node types' static notes (shader `W0703`/`I0705`, `W0704`) for graphs nothing plays |
 | 02-20 | Node descriptors exported to TS | **PASS** | `apps/studio/src/gen/nodes.ts`, staleness test in `lux-api/tests/generated.rs` |
-| 02-21 | WGSL shader nodes, directive reflection, hot reload | **PASS** | Done in M1c-B1 (`docs/dev/M1c-B1-shaders.md`): the 02 §10.3 `//! lux.*` grammar (legacy `@param`/`@kind` is `E0701` with a migration hint), the `LuxCtx` prelude and helpers, reflection with UTF-16 source spans, Field (fused and unfused), Pixel (own-pixel loads fuse; neighbour loads make the shader opaque) and Image (texture pass) flavours executed on the GPU, IR loop guards (`loop_limit` / `loop_budget`), hot reload that keeps the last good source (directive-only edits hit the pipeline cache), device-loss suspects (`W0704`, `shader.enable`), `E0501` at the node plus `W0503` per instance on the CPU backend (also from `graph.diagnostics` for graphs nothing plays), `add_shader_node` / `set_shader_source.params`, `graph.node_types`, `shader.reflect`. Criteria, green on lavapipe with `LUX_REQUIRE_GPU=1`: `lux-engine/tests/gpu_shaders.rs` (Rust twins under derived bounds, fused == unfused bit for bit, two instances in one kernel, loop guards, pipeline cache hit/miss, suspects), `showcase.rs::shader_tracks` (neon-garden pulse (Pixel) and kaleido (Image shader in a texture graph) lit on the GPU, pulse matching its twin, kaleido with `twist = 0` matching the CPU texture chain within `tex_tolerance`; black with `E0501` + `W0503` at both nodes on the CPU; GPU taps on both shader graphs), `gpu_shader_textures.rs` (Field shader → texture, texture input sampling, Image shader in a chain and against its UV twin, fused == unfused), `shader_gpu_live.rs` (served GPU engine: played shader, tap, unplayed preview, hot reload while playing), `gpu_shaders.rs::rejected_gpu_build_is_an_error_at_the_shader_node`, `zero_alloc.rs::gpu_shader_and_tap_steady_state_is_allocation_free`, `shader_api.rs`, `shader_commands.rs`, the `lux-graph` shader unit tests and corpus round trip. Integration (taps read back on the GPU, previews of unplayed graphs on the GPU, rejected builds as node errors): M1d-interfaces "Completion (02-21 shaders + GPU textures)". |
+| 02-21 | WGSL shader nodes, directive reflection, hot reload | **PARTIAL** (§B, 2026-12-08) | §B.2: everything below holds and 7 defects were fixed (§B.3), but a naga-valid source whose GPU build is rejected replaces the previous program instead of keeping it (02 §10.4). Done in M1c-B1 (`docs/dev/M1c-B1-shaders.md`): the 02 §10.3 `//! lux.*` grammar (legacy `@param`/`@kind` is `E0701` with a migration hint), the `LuxCtx` prelude and helpers, reflection with UTF-16 source spans, Field (fused and unfused), Pixel (own-pixel loads fuse; neighbour loads make the shader opaque) and Image (texture pass) flavours executed on the GPU, IR loop guards (`loop_limit` / `loop_budget`), hot reload that keeps the last good source (directive-only edits hit the pipeline cache), device-loss suspects (`W0704`, `shader.enable`), `E0501` at the node plus `W0503` per instance on the CPU backend (also from `graph.diagnostics` for graphs nothing plays), `add_shader_node` / `set_shader_source.params`, `graph.node_types`, `shader.reflect`. Criteria, green on lavapipe with `LUX_REQUIRE_GPU=1`: `lux-engine/tests/gpu_shaders.rs` (Rust twins under derived bounds, fused == unfused bit for bit, two instances in one kernel, loop guards, pipeline cache hit/miss, suspects), `showcase.rs::shader_tracks` (neon-garden pulse (Pixel) and kaleido (Image shader in a texture graph) lit on the GPU, pulse matching its twin, kaleido with `twist = 0` matching the CPU texture chain within `tex_tolerance`; black with `E0501` + `W0503` at both nodes on the CPU; GPU taps on both shader graphs), `gpu_shader_textures.rs` (Field shader → texture, texture input sampling, Image shader in a chain and against its UV twin, fused == unfused), `shader_gpu_live.rs` (served GPU engine: played shader, tap, unplayed preview, hot reload while playing), `gpu_shaders.rs::rejected_gpu_build_is_an_error_at_the_shader_node`, `zero_alloc.rs::gpu_shader_and_tap_steady_state_is_allocation_free`, `shader_api.rs`, `shader_commands.rs`, the `lux-graph` shader unit tests and corpus round trip. Integration (taps read back on the GPU, previews of unplayed graphs on the GPU, rejected builds as node errors): M1d-interfaces "Completion (02-21 shaders + GPU textures)". |
 | 02-22 | NodePresets and graph Presets | **PASS** | commands with inverses; live recall + undo restore exact values (A.2) |
 | 02-23 | M1 catalogue (§15) | **PASS** (one documented gap) | 115 node types in `nodes.ts`, incl. every named addition; catalogue parity + division conformance over all pixel nodes. Gap: `gen.image` needs the M2 asset pipeline. **Found and fixed:** `ctl.quantize` broke the precision contract (A.5 item 1) |
 | 02-24 | Exit tests | **PASS** | E1–E5 |
@@ -108,7 +222,7 @@ One 84 ms `render stalled` at the first GPU frames (lavapipe JIT on first dispat
 | 05-15 | Exit tests | **PASS** | E6–E8 |
 | 09-1 | No limiter, 20 Hz strobe test | **PASS** | E10 |
 
-**Tally: 35 PASS, 0 PARTIAL, 0 FAIL** (02-21 moved to PASS by M1c-B1) over the 35 rows of this table; E1–E10 all PASS.
+**Tally: 34 PASS, 1 PARTIAL, 0 FAIL** (02-21 moved to PASS by M1c-B1, then to PARTIAL by the §B audit) over the 35 rows of this table; E1–E10 all PASS.
 
 ### A.5 Fixes made by this audit
 
@@ -156,8 +270,9 @@ One 84 ms `render stalled` at the first GPU frames (lavapipe JIT on first dispat
 
 ### A.7 Open items
 
-1. ~~**02-21: execute user WGSL on the GPU**~~ Done (M1c-B1, row 02-21 PASS). Remaining shader
-   items are listed under "Known gaps (shader)" in M1d-interfaces (Completion: shader).
+1. ~~**02-21: execute user WGSL on the GPU**~~ Done (M1c-B1). Remaining shader
+   items are listed under "Known gaps (shader)" in M1d-interfaces (Completion: shader) and in
+   §B.6 (row 02-21 PARTIAL since the §B audit).
 2. ~~Texture graphs and CPU nodes (`gen.fire`) run through the per-instance CPU fallback~~
    Done in M1c-B1: texel kernels on the GPU, `gen.fire` in a CPU partition, node taps read back.
 3. Hardware validation (Metal, WARP, discrete GPUs) is still not done here; confidence for those
