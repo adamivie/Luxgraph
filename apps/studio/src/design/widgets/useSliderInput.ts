@@ -9,7 +9,7 @@ import {
 } from 'react';
 
 import { tokens } from '../tokens';
-import { dragValue, keyboardValue, snap, type ValueRange, wheelValue } from './slider';
+import { dragValue, keyboardValue, snap, type ValueRange, wheelValue } from './valueRange';
 
 /**
  * Pointer / keyboard / wheel input for continuous controls (07 §7.3, §22.1,

@@ -11,7 +11,7 @@ import {
 import { glowFromCss } from '../glow/glow';
 import { glowInlineStyle } from '../glow/useGlow';
 import { tokens } from '../tokens';
-import { fromNorm, toNorm, type ValueRange } from './slider';
+import { fromNorm, toNorm, type ValueRange } from './valueRange';
 import * as css from './slider.css';
 import { cx, type DemoState, flag, inlineVars } from './types';
 import { useSliderInput } from './useSliderInput';

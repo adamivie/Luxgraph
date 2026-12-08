@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 
 import { tokens } from '../tokens';
-import { baseIncrement, type ValueRange } from './slider';
+import { baseIncrement, type ValueRange } from './valueRange';
 import { cx, type DemoState, flag } from './types';
 import { useSliderInput } from './useSliderInput';
 import * as css from './valueField.css';
