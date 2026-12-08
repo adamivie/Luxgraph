@@ -187,8 +187,8 @@ test('X1: add and wire a node inside an inline subgraph; its thumbnail is live; 
   // Thumbnails inside the subgraph: `node_tap` with `at` (X1).
   await expect(thumbOf(page, 'Chase')).toHaveAttribute('data-thumb-state', 'live', { timeout: 20_000 });
 
-  // Palette → Hue shift (one `add_node` at the subgraph's path), then a wire from Chase by
-  // pointer (one `connect` there).
+  // Palette → Hue shift with Chase selected: one history entry adds the node at the subgraph's
+  // path and wires it from Chase there, as on the top level (an unwired add would be E0103).
   const chase = (await card(page, 'Chase').getAttribute('data-node')) ?? '';
   await selectNode(page, 'Chase');
   await canvasOf(page).focus();
@@ -203,28 +203,56 @@ test('X1: add and wire a node inside an inline subgraph; its thumbnail is live; 
   expect(hue).not.toBe('');
   const inner = async (): Promise<string> => JSON.stringify(await docValue(probe, nodePath(host)));
   const wired = async (): Promise<boolean> =>
-    edgesIn(await docValue(probe, nodePath(host))).some((e) => e.endsWith(`→${hue}`));
+    edgesIn(await docValue(probe, nodePath(host))).some((e) => e.startsWith(chase) && e.endsWith(`→${hue}`));
   await expect.poll(inner, { message: 'the new node lands inside the subgraph' }).toContain('lux.fx.hue_shift@1');
   expect(await nodeIds(probe)).not.toContain(hue);
-  await dragWire(page, page.locator(`[data-port="${chase}|out|out"]`), page.locator(`[data-port="${hue}|in|in"]`));
-  await expect.poll(wired, { message: 'the new node is wired inside the subgraph' }).toBe(true);
+  await expect.poll(wired, { message: 'the new node is wired from Chase inside the subgraph' }).toBe(true);
   await expect(thumbOf(page, 'Hue shift')).toHaveAttribute('data-thumb-state', 'live', { timeout: 20_000 });
 
-  // Undo walks back the wire and then the node; redo brings both back.
+  // A wire by pointer inside the subgraph (one `connect` there): add Invert (the palette may wire
+  // it from the selection), then drag a wire into it from the other card; undo and redo walk that
+  // wire alone.
   const history = page.getByRole('region', { name: 'Bottom panels' });
   const undo = history.getByRole('button', { name: 'Undo', exact: true });
   const redo = history.getByRole('button', { name: 'Redo', exact: true });
+  await canvasOf(page).focus();
+  await page.keyboard.press('Tab');
+  await pal.getByRole('combobox', { name: 'Search nodes' }).fill('invert');
+  await expect(page.locator('[data-ghost="lux.fx.invert@1"]')).toBeVisible();
+  await page.keyboard.press('Enter');
+  await expect(pal).toHaveCount(0);
+  await expect(card(page, 'Invert')).toBeVisible();
+  const inv = (await card(page, 'Invert').getAttribute('data-node')) ?? '';
+  expect(inv).not.toBe('');
+  const edgeInto = async (from: string): Promise<boolean> =>
+    edgesIn(await docValue(probe, nodePath(host))).includes(`${from}→${inv}`);
+  const src = (await edgeInto(hue)) ? chase : hue;
+  const dragged = (): Promise<boolean> => edgeInto(src);
+  expect(await dragged()).toBe(false);
+  // Fit with the minimap hidden, so both ports are on screen and not under the minimap.
+  await page.getByRole('button', { name: 'Map', exact: true }).click();
+  await page.getByRole('button', { name: 'Fit', exact: true }).click();
+  await dragWire(page, page.locator(`[data-port="${src}|out|out"]`), page.locator(`[data-port="${inv}|in|in"]`));
+  await expect.poll(dragged, { message: 'the pointer wire lands inside the subgraph' }).toBe(true);
   await undo.click();
-  await expect.poll(wired, { message: 'undo removes the wire' }).toBe(false);
-  await expect(card(page, 'Hue shift')).toBeVisible();
+  await expect.poll(dragged, { message: 'undo removes the pointer wire' }).toBe(false);
+  await expect(card(page, 'Invert')).toBeVisible();
+  await redo.click();
+  await expect.poll(dragged, { message: 'redo restores the pointer wire' }).toBe(true);
+  // Back out the pointer wire and Invert, so the history ends at Hue shift.
   await undo.click();
-  await expect.poll(inner, { message: 'undo removes the node' }).not.toContain('lux.fx.hue_shift@1');
+  await expect.poll(dragged, { message: 'undo removes the pointer wire again' }).toBe(false);
+  await undo.click();
+  await expect(card(page, 'Invert')).toHaveCount(0);
+
+  // One undo walks back the node and its wire together; redo brings both back.
+  await undo.click();
+  await expect.poll(inner, { message: 'one undo removes the node and its wire' }).not.toContain('lux.fx.hue_shift@1');
   await expect(card(page, 'Hue shift')).toHaveCount(0);
   await redo.click();
   await expect.poll(inner, { message: 'redo restores the node' }).toContain('lux.fx.hue_shift@1');
-  expect(await wired()).toBe(false);
-  await redo.click();
   await expect.poll(wired, { message: 'redo restores the wire' }).toBe(true);
+
   await expect(card(page, 'Hue shift')).toBeVisible();
   await expect(thumbOf(page, 'Hue shift')).toHaveAttribute('data-thumb-state', 'live', { timeout: 20_000 });
   expect(errors).toEqual([]);

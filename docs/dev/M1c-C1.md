@@ -696,7 +696,7 @@ Every C1 flow runs against the real engine in `apps/studio/tests/real` (CI job `
 
 | Flow | Spec |
 |---|---|
-| X1: add a node inside an inline subgraph (one `add_node` at `at`), wire it by pointer, its thumbnail goes live (`node_tap` with `at`), undo/redo walk wire then node | `c1-graph.spec.ts` "X1" |
+| X1: add a node inside an inline subgraph from the palette (one entry: `add_node` and `connect` from the selection at `at`, as on the top level), wire another by pointer, thumbnails go live (`node_tap` with `at`), undo/redo walk the pointer wire, then the node and its wire | `c1-graph.spec.ts` "X1" |
 | X2: Materialize on a glyph gives the hidden Field-to-texture node's derived id; the roofline never drops a frame while it recompiles; one undo entry | `c1-graph.spec.ts` "X2" |
 | X4: a node preset saved from the inspector lands in `/project/node_presets` and `project.json`, a second Studio sees it live, it survives a reopen and recalls its values | `c1-graph.spec.ts` "X4" |
 | X5: `P` shows per-node cost badges from `telemetry_frames`, on the CPU backend (no GPU part) and the GPU backend (measured GPU time, or `GPU —` with the reason) | `c1-graph.spec.ts` "X5 perf overlay" (both backends) |
@@ -749,9 +749,10 @@ serving engine with a `telemetry_frames` subscriber, both allocation-free),
 
 ### 10.3 Known gaps
 
-- §3.8 GPU feedback history across recompiles is not done: a GPU feedback loop restarts black
-  after a structural recompile (`gpu_e2e::feedback_history_survives_a_param_recompile` is not
-  written). CPU feedback state carries over.
+- §3.8 is closed by the C1 verification (`M1c-C1-VERIFICATION.md`): `GpuStatePool` keeps each
+  persistent feedback frame by its `StateKey`, so a param recompile keeps the GPU loop's history
+  (`gpu_e2e::feedback_history_survives_a_param_recompile`). A stage topology change (pixel remap)
+  still starts the GPU loop black; CPU state is remapped.
 - A node tap on a specific clip instance whose track is removed is not closed: it falls back
   to the session's preview instance (by design, `TapInstance::Owner`); only removing the node
   or graph ends it.
