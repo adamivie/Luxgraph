@@ -44,6 +44,30 @@ export function useActionCtx(): ActionCtx {
   );
 }
 
+/**
+ * A key that changes whenever any action's enablement changes, for views that
+ * list actions and must not show stale availability (the palette). `when`
+ * predicates may read more than {@link ActionCtx} — the document mirror, say,
+ * whose edits settle while the palette is open — so this re-evaluates every
+ * action on each store change; the string compares by value, so the view only
+ * re-renders when some action actually turns on or off.
+ */
+export function useEnablementKey(): string {
+  const { store, registry } = useServices();
+  const version = useRegistryVersion();
+  const select = useCallback(
+    // Keyed by `version` too, so actions registered or rebound later re-render the view.
+    (s: StudioState): string => {
+      const ctx = ctxOf(s);
+      let key = `${String(version)}:`;
+      for (const a of registry.list()) key += registry.isEnabled(a.id, ctx) ? '1' : '0';
+      return key;
+    },
+    [registry, version],
+  );
+  return useStore(store, select);
+}
+
 /** Re-renders when actions or key bindings change. */
 export function useRegistryVersion(): number {
   const { registry } = useServices();

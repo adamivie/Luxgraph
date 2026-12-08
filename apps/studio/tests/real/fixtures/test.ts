@@ -73,13 +73,73 @@ export async function openStudio(
   await expect(page.getByRole('button', { name: `Project: ${project}` })).toBeVisible();
 }
 
-/** Runs a command through the command palette (Ctrl+K). */
+/**
+ * Runs a command through the command palette (Ctrl+K). Like a user who sees
+ * "unavailable now", it waits for the highlighted result to become available
+ * before pressing Enter: a command can be briefly off while the Studio's mirror
+ * catches up with an edit the engine has already applied.
+ */
 export async function palette(page: Page, command: string): Promise<void> {
   await page.keyboard.press('Control+k');
   const input = page.getByRole('combobox', { name: 'Search commands, tracks and parameters' });
   await input.fill(command);
+  const highlighted = page.getByRole('dialog', { name: 'Search palette' }).getByRole('option', { selected: true });
+  await expect(highlighted).not.toHaveAttribute('aria-disabled', 'true');
   await input.press('Enter');
   await expect(input).toHaveCount(0);
+}
+
+type Box = NonNullable<Awaited<ReturnType<Locator['boundingBox']>>>;
+
+/** Frames a port must hold still for before a drag starts from or aims at it. */
+const STILL_FRAMES = 3;
+
+/**
+ * The element's box once it has held still for {@link STILL_FRAMES} animation
+ * frames: the graph view re-centres when its canvas resizes (a panel, a banner
+ * or a status chip changing width), and a drag aimed at a box read just before
+ * lands somewhere else.
+ */
+async function settledBox(page: Page, el: Locator): Promise<Box> {
+  const deadline = Date.now() + 5_000;
+  let last: Box | null = null;
+  let still = 0;
+  for (;;) {
+    const box = await el.boundingBox();
+    if (box !== null && last !== null && box.x === last.x && box.y === last.y) still += 1;
+    else still = 0;
+    if (box !== null && still >= STILL_FRAMES) return box;
+    if (Date.now() > deadline) throw new Error(`${String(el)} did not hold still for ${String(STILL_FRAMES)} frames`);
+    last = box;
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => {
+            resolve();
+          }),
+        ),
+    );
+  }
+}
+
+const centre = (b: Box): { x: number; y: number } => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 });
+
+/**
+ * Drags a wire from one port to another the way a user does: in small steps
+ * (the canvas classifies the drop live), starting once both ports hold still,
+ * and aiming the last steps at where the target port is by then.
+ */
+export async function dragWire(page: Page, from: Locator, to: Locator): Promise<void> {
+  const a = centre(await settledBox(page, from));
+  const b0 = centre(await settledBox(page, to));
+  const steps = 12;
+  await page.mouse.move(a.x, a.y);
+  await page.mouse.down();
+  for (let i = 1; i < steps; i += 1)
+    await page.mouse.move(a.x + ((b0.x - a.x) * i) / steps, a.y + ((b0.y - a.y) * i) / steps);
+  const b = centre(await settledBox(page, to));
+  await page.mouse.move(b.x, b.y);
+  await page.mouse.up();
 }
 
 export const projectButton = (page: Page): Locator => page.getByRole('button', { name: /^Project: / });

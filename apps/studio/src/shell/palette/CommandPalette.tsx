@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 
 import { displayChord } from '../commands/keys';
 import { pushRecent } from '../commands/fuzzy';
-import { runAction, useActionCtx, useRegistryVersion } from '../commands/useActions';
+import { getActionCtx, runAction, useActionCtx, useEnablementKey, useRegistryVersion } from '../commands/useActions';
 import { useControllers, useTracks } from '../engine/useDoc';
 import { PREF_KEYS, parseStringList } from '../prefs/prefs';
 import { useReveal } from '../reveal';
@@ -67,6 +67,7 @@ function PaletteDialog() {
   const seed = useShellUi((s) => s.paletteSeed);
   const ctx = useActionCtx();
   const version = useRegistryVersion();
+  const enablement = useEnablementKey();
   const tracks = useTracks();
   const controllers = useControllers();
   const reveal = useReveal();
@@ -79,8 +80,9 @@ function PaletteDialog() {
   const previousFocus = useRef<HTMLElement | null>(null);
 
   const recent = prefs.get(PREF_KEYS.paletteRecent, parseStringList, []);
-  // A fresh registry handle per `version` re-collects when actions or bindings change.
-  const registryAt = useMemo(() => ({ registry, version }), [registry, version]);
+  // A fresh registry handle per `version` re-collects when actions or bindings change, and per
+  // `enablement` when an action turns on or off while the palette is open (an edit settling).
+  const registryAt = useMemo(() => ({ registry, version, enablement }), [registry, version, enablement]);
   const items = useMemo(
     () => collectItems({ registry: registryAt.registry, ctx, tracks, controllers }),
     [registryAt, ctx, tracks, controllers],
@@ -114,6 +116,8 @@ function PaletteDialog() {
 
   const choose = (r: RankedItem | undefined): void => {
     if (r === undefined || r.item.disabled) return;
+    // Enablement as of now, not as of the last render: the state a `when` reads can change between.
+    if (r.item.target.t === 'action' && !registry.isEnabled(r.item.target.id, getActionCtx(services))) return;
     prefs.set(PREF_KEYS.paletteRecent, pushRecent(recent, r.item.key));
     close();
     const t = r.item.target;

@@ -1,7 +1,7 @@
 import { type Page } from '@playwright/test';
 
 import { type EngineProbe } from './fixtures/probe';
-import { expect, openStudio, test, trackErrors } from './fixtures/test';
+import { dragWire, expect, openStudio, test, trackErrors } from './fixtures/test';
 
 /**
  * The node editor against the real engine (CPU backend; 07 §27.6 tests 2 and
@@ -159,16 +159,7 @@ test('07 §27.6 test 2: palette → ghost → solid; Field<Color> → Frame show
   };
   await expect.poll(codes, { message: 'the engine reports the unconnected Blur input' }).toContain('E0103');
 
-  const from = page.locator(`[data-port="${source}|out|out"]`);
-  const to = blur.locator('[data-port$="|in|in"]');
-  const a = await from.boundingBox();
-  const b = await to.boundingBox();
-  if (a === null || b === null) throw new Error('ports have no boxes');
-  await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
-  await page.mouse.down();
-  for (let i = 1; i <= 10; i += 1)
-    await page.mouse.move(a.x + a.width / 2 + ((b.x - a.x) * i) / 10, a.y + a.height / 2 + ((b.y - a.y) * i) / 10);
-  await page.mouse.up();
+  await dragWire(page, page.locator(`[data-port="${source}|out|out"]`), blur.locator('[data-port$="|in|in"]'));
 
   const glyph = page.getByLabel(/^Converter .*Rasteri[sz]e/);
   await expect(glyph).toBeVisible();
