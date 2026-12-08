@@ -819,7 +819,8 @@ async fn showcase_session(gpu: GpuMode, name: &str) {
 
     // Shader hot reload: editing the WGSL file next to the project (the node's `file` param
     // is relative to the project) replaces the node's source through an undoable system
-    // command; an invalid edit is rejected and the last good source stays.
+    // command; an invalid edit is rejected, reported at the node, and the last good source
+    // stays.
     let source_path = format!("/graphs/{G_SHADER}/nodes/{SHADER}/params/source");
     let original = doc_value(&mut c, &source_path).await;
     let edited = original
@@ -843,15 +844,41 @@ async fn showcase_session(gpu: GpuMode, name: &str) {
         "the node type follows the source hash"
     );
     std::fs::write(&shader_file, "//! @kind pixel\nfn pixel( {").unwrap();
-    // The bad file is read within a few polls and rejected; the good source stays.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The bad file is read within a few polls and rejected; the good source stays, and the node
+    // reports the rejected edit (02 §18 F3) next to the backend's own diagnostics.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let d = loop {
+        let d = graph_diagnostics(&mut c, G_SHADER).await;
+        if d.iter().any(|(s, code)| s == "Error" && code == "E0701") {
+            break d;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the rejected edit was never reported: {d:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(doc_value(&mut c, &source_path).await, json!(edited));
-    let d = graph_diagnostics(&mut c, G_SHADER).await;
     assert!(
-        d.iter()
-            .all(|(s, code)| s != "Error" || (gpu == GpuMode::Off && code == "E0501")),
-        "the rejected edit left errors: {d:?}"
+        d.iter().all(|(s, code)| s != "Error"
+            || code == "E0701"
+            || (gpu == GpuMode::Off && code == "E0501")),
+        "unexpected errors: {d:?}"
     );
+    // Restoring the running source clears the report.
+    std::fs::write(&shader_file, &edited).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while graph_diagnostics(&mut c, G_SHADER)
+        .await
+        .iter()
+        .any(|(_, code)| code == "E0701")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the report was never cleared"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     drop(c);
     let report = served.stop();

@@ -539,6 +539,53 @@ pub fn cached(ty: &str) -> Option<Arc<ShaderNodeType>> {
     lock(shader_cache()).get(ty).cloned()
 }
 
+/// Number of prepared shader node types held by the cache.
+#[must_use]
+pub fn cached_len() -> usize {
+    lock(shader_cache()).len()
+}
+
+/// The shader type refs (`user.shader:…`) used anywhere in `graphs`, inline subgraph content
+/// included.
+#[must_use]
+pub fn shader_type_refs<'a>(graphs: impl IntoIterator<Item = &'a Graph>) -> HashSet<String> {
+    fn walk(g: &Graph, out: &mut HashSet<String>) {
+        for n in g.nodes.values() {
+            if n.ty.0.starts_with(SHADER_TYPE_PREFIX) {
+                out.insert(n.ty.0.to_string());
+            }
+            if let Some(inner) = n.subgraph.as_ref().and_then(|s| s.inline()) {
+                walk(inner, out);
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for g in graphs {
+        walk(g, &mut out);
+    }
+    out
+}
+
+/// Drops the prepared shader types whose type ref `keep` rejects, and the templates no
+/// remaining type uses (M1c-B1 audit: every hot-reload save prepares a new type of ~40 KB,
+/// so a long live-coding session would otherwise grow without bound). Compiled programs keep
+/// their own `Arc`s, and a dropped type is simply prepared again from its source when a
+/// document uses it later (undo, reopen), so this only trades memory for a re-reflection.
+/// Compile / command thread only. Returns the number of types dropped.
+pub fn retain_types(keep: impl Fn(&str) -> bool) -> usize {
+    let (dropped, live): (usize, HashSet<[u8; 32]>) = {
+        let mut c = lock(shader_cache());
+        let before = c.len();
+        c.retain(|ty, _| keep(ty));
+        (
+            before - c.len(),
+            c.values().map(|t| t.semantic_hash).collect(),
+        )
+    };
+    lock(template_cache()).retain(|h, _| live.contains(h));
+    dropped
+}
+
 /// Result of [`reflect_source`] (`shader.reflect`).
 #[derive(Clone, Debug)]
 pub struct ReflectReport {

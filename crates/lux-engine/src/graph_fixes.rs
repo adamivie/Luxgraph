@@ -125,6 +125,8 @@ pub fn fix_commands(graph: &Graph, fix: &QuickFix, registry: &NodeRegistry) -> O
 /// `graph.diagnostics` of `doc` (02 §19) for an engine compiling on `backend`: the analysis
 /// diagnostics plus the backend-dependent ones (M1c-B1 §8: `E0501` at GPU-only nodes on the
 /// CPU backend, node types' static checks such as a shader's notes and `W0704`).
+/// `extra`: diagnostics the caller adds after the analysis ones (rejected shader file edits,
+/// 02 §18 F3).
 ///
 /// # Errors
 /// `invalid_params` for an unknown graph id.
@@ -132,6 +134,7 @@ pub fn graph_diagnostics(
     doc: &Document,
     p: &GraphDiagnosticsParams,
     backend: BackendKind,
+    extra: &[lux_core::Diagnostic],
 ) -> Result<Value, LuxError> {
     let gid: GraphId = p.graph.parse().map_err(LuxError::invalid_params)?;
     let graph = doc
@@ -163,6 +166,15 @@ pub fn graph_diagnostics(
                 .collect();
             Ok(GraphDiagnosticInfo { diagnostic, fixes })
         })
+        .chain(extra.iter().map(|d| {
+            let diagnostic = serde_json::to_value(d)
+                .and_then(serde_json::from_value)
+                .map_err(LuxError::internal)?;
+            Ok(GraphDiagnosticInfo {
+                diagnostic,
+                fixes: Vec::new(),
+            })
+        }))
         .collect::<Result<Vec<_>, LuxError>>()?;
     serde_json::to_value(GraphDiagnosticsResult { diagnostics }).map_err(LuxError::internal)
 }
@@ -256,7 +268,7 @@ mod tests {
         g.nodes.get_mut(&nid).unwrap().ty = NodeTypeRef("lux.gen.rainbo@1".into());
         let p = GraphDiagnosticsParams { graph: G1.into() };
         let r: GraphDiagnosticsResult =
-            serde_json::from_value(graph_diagnostics(&d, &p, BackendKind::Cpu).unwrap()).unwrap();
+            serde_json::from_value(graph_diagnostics(&d, &p, BackendKind::Cpu, &[]).unwrap()).unwrap();
         let e = r
             .diagnostics
             .iter()
@@ -294,7 +306,7 @@ mod tests {
         )
         .unwrap();
         let after: GraphDiagnosticsResult =
-            serde_json::from_value(graph_diagnostics(p2.doc(), &p, BackendKind::Cpu).unwrap())
+            serde_json::from_value(graph_diagnostics(p2.doc(), &p, BackendKind::Cpu, &[]).unwrap())
                 .unwrap();
         assert!(
             after
@@ -316,6 +328,6 @@ mod tests {
         let p = GraphDiagnosticsParams {
             graph: GraphId::from_u128(77).to_string(),
         };
-        assert!(graph_diagnostics(&doc(), &p, BackendKind::Cpu).is_err());
+        assert!(graph_diagnostics(&doc(), &p, BackendKind::Cpu, &[]).is_err());
     }
 }

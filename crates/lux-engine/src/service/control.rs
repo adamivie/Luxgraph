@@ -298,8 +298,56 @@ pub struct ControlService {
     /// Document rev the shader watch set was last synced at (`None` after a project request,
     /// which may move the project directory relative files resolve against).
     shaders_rev: Option<lux_core::DocRev>,
+    /// Shader file edits the command layer rejected, per node (02 §10.4, §18 F3): the node keeps
+    /// rendering its last good source, and `graph.diagnostics` reports the rejected edit's
+    /// errors with their spans until the file compiles again, is reverted, or the node's
+    /// source changes otherwise.
+    shader_rejects: HashMap<(lux_core::id::GraphId, lux_core::id::NodeId), RejectedReload>,
     /// Open `node_tap` streams and their preview slots (01-10).
     node_taps: NodeTapRegistry,
+}
+
+/// Prepared shader types kept beyond the document's own (recent edits stay warm for undo).
+const SHADER_CACHE_SLACK: usize = 64;
+
+/// A shader file edit the command layer rejected (see `ControlService::shader_rejects`).
+#[derive(Debug)]
+struct RejectedReload {
+    /// The node's source when the edit was rejected (the version that keeps running).
+    last_good: String,
+    /// The edit's errors, targeted at the node.
+    diagnostics: Vec<lux_core::Diagnostic>,
+}
+
+/// The diagnostics of a rejected shader file edit: the reflection errors of `source` (with
+/// their line / UTF-16 column spans), or the command error when reflection accepts it (a
+/// params conflict), each marked as "last good version running" (02 §18 F3).
+fn rejected_reload_diagnostics(
+    graph: lux_core::id::GraphId,
+    node: lux_core::id::NodeId,
+    source: &str,
+    command_error: &str,
+) -> Vec<lux_core::Diagnostic> {
+    let target = format!("/graphs/{graph}/nodes/{node}");
+    let report = lux_graph::shader_node::reflect_source(source);
+    let mut errors: Vec<lux_core::Diagnostic> = report
+        .diagnostics
+        .into_iter()
+        .filter(lux_core::Diagnostic::is_error)
+        .collect();
+    if errors.is_empty() {
+        errors.push(lux_core::Diagnostic::error("E0701", command_error.to_owned()));
+    }
+    errors
+        .into_iter()
+        .map(|mut d| {
+            d.message = format!(
+                "shader file edit rejected, last good version running: {}",
+                d.message
+            );
+            d.with_target(target.clone())
+        })
+        .collect()
 }
 
 impl std::fmt::Debug for ControlService {
@@ -345,6 +393,7 @@ impl ControlService {
                 .map_err(|e| tracing::warn!("shader hot reload unavailable: {e}"))
                 .ok(),
             shaders_rev: None,
+            shader_rejects: HashMap::new(),
             node_taps: NodeTapRegistry::default(),
         };
         // The hub replays the latest history state to every new subscriber; publish the boot
@@ -425,10 +474,15 @@ impl ControlService {
         }
         for r in watch.reloads() {
             let doc = self.processor.doc();
-            if crate::shader_watch::current_source(doc, r.graph, r.node) == Some(r.source.as_str())
-            {
+            let current = crate::shader_watch::current_source(doc, r.graph, r.node);
+            if current == Some(r.source.as_str()) {
+                // Reverted to the running source: nothing to apply, nothing rejected.
+                self.shader_rejects.remove(&(r.graph, r.node));
                 continue;
             }
+            let last_good = current.map(str::to_owned);
+            let (graph, node) = (r.graph, r.node);
+            let rejected_source = r.source.clone();
             let env = CommandEnvelope {
                 client: ClientId::SYSTEM,
                 seq: 0,
@@ -451,10 +505,50 @@ impl ControlService {
                 .processor
                 .apply(env, &Origin::system(), self.catalog.as_ref(), false, now)
             {
-                Ok(o) => self.publish_outcome(&o),
-                Err(e) => tracing::warn!("shader reload of node {} rejected: {e}", r.node),
+                Ok(o) => {
+                    self.shader_rejects.remove(&(graph, node));
+                    self.publish_outcome(&o);
+                }
+                Err(e) => {
+                    tracing::warn!("shader reload of node {node} rejected: {e}");
+                    if let Some(last_good) = last_good {
+                        let diagnostics = rejected_reload_diagnostics(
+                            graph,
+                            node,
+                            &rejected_source,
+                            &e.to_string(),
+                        );
+                        self.shader_rejects.insert(
+                            (graph, node),
+                            RejectedReload {
+                                last_good,
+                                diagnostics,
+                            },
+                        );
+                    }
+                }
             }
         }
+    }
+
+    /// The rejected shader file edits of `graph` that still apply (the node exists and still
+    /// runs the source that was live when the edit was rejected).
+    fn shader_reject_diagnostics(&self, graph: &str) -> Vec<lux_core::Diagnostic> {
+        let Ok(gid) = graph.parse::<lux_core::id::GraphId>() else {
+            return Vec::new();
+        };
+        let doc = self.processor.doc();
+        let mut out: Vec<lux_core::Diagnostic> = Vec::new();
+        let mut keys: Vec<_> = self.shader_rejects.keys().filter(|(g, _)| *g == gid).collect();
+        keys.sort();
+        for key in keys {
+            let r = &self.shader_rejects[key];
+            if crate::shader_watch::current_source(doc, key.0, key.1) == Some(r.last_good.as_str())
+            {
+                out.extend(r.diagnostics.iter().cloned());
+            }
+        }
+        out
     }
 
     fn send(&mut self, msg: Outbound) {
@@ -465,7 +559,23 @@ impl ControlService {
         }
     }
 
+    /// Bounds the prepared-shader caches (M1c-B1 audit): once they hold more than
+    /// [`SHADER_CACHE_SLACK`] types beyond those the document uses, the unused ones are
+    /// dropped (they are re-prepared from source if a later edit or undo brings them back).
+    fn trim_shader_cache(&self) {
+        use lux_graph::shader;
+        if shader::cached_len() <= SHADER_CACHE_SLACK {
+            return;
+        }
+        let used = shader::shader_type_refs(self.processor.doc().graphs.values().map(AsRef::as_ref));
+        if shader::cached_len() > used.len() + SHADER_CACHE_SLACK {
+            let dropped = shader::retain_types(|ty| used.contains(ty));
+            tracing::debug!(dropped, kept = used.len(), "trimmed the shader type cache");
+        }
+    }
+
     fn publish_outcome(&mut self, o: &BatchOutcome) {
+        self.trim_shader_cache();
         let doc_rev = self.processor.doc().rev;
         self.link.publish_rev(doc_rev);
         if let Some(p) = &o.patch {
@@ -757,7 +867,8 @@ impl ControlService {
                     }
                     _ => lux_graph::caps::BackendKind::Cpu,
                 };
-                crate::graph_fixes::graph_diagnostics(self.processor.doc(), p, backend)
+                let rejected = self.shader_reject_diagnostics(&p.graph);
+                crate::graph_fixes::graph_diagnostics(self.processor.doc(), p, backend, &rejected)
                     .map(ControlResponse::Json)
             }
             RequestBody::GraphNodeTypes(p) => {
@@ -1041,6 +1152,9 @@ impl ControlService {
     fn project_done(&mut self, done: ProjectDone) -> ControlResponse {
         // Open / save-as may move the project directory: resolve shader files again.
         self.shaders_rev = None;
+        if done.doc_replaced {
+            self.shader_rejects.clear();
+        }
         if done.doc_replaced {
             let rev = self.processor.doc().rev;
             self.link.publish_rev(rev);

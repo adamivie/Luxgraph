@@ -3,8 +3,10 @@
 //! A shader node may name a WGSL file in its `file` param
 //! ([`SHADER_FILE_PARAM`]; absolute, or relative to the project directory, so a project that
 //! keeps its shaders next to `project.json` stays portable). A
-//! [`ShaderWatch`] thread (`lux-shader-watch`, never a real-time thread) polls the watched
-//! files' modification time and length and reads a file again when either changed. The
+//! [`ShaderWatch`] thread (`lux-shader-watch`, never a real-time thread) reads the watched
+//! files every [`POLL_INTERVAL`] and reports a file whose *content* changed (a modification
+//! time / length stamp misses same-length edits within the file system's timestamp
+//! granularity, e.g. two quick saves on a 1 s or 2 s mtime file system). The
 //! Control service drains the reloads with [`ShaderWatch::reloads`] and applies each as a
 //! `SetShaderSource` command, so validation, undo and the compile follow the ordinary
 //! command path: an invalid edit is rejected and the node keeps rendering the last good
@@ -13,7 +15,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use lux_core::id::{GraphId, NodeId};
@@ -137,14 +139,6 @@ pub fn current_source(doc: &Document, graph: GraphId, node: NodeId) -> Option<&s
         .as_str()
 }
 
-/// File stamp (modification time, length).
-type Stamp = (Option<SystemTime>, u64);
-
-fn stamp(path: &Path) -> Option<Stamp> {
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.modified().ok(), m.len()))
-}
-
 /// The watcher thread handle. Dropping it stops the thread.
 #[derive(Debug)]
 pub struct ShaderWatch {
@@ -205,12 +199,12 @@ impl Drop for ShaderWatch {
 
 fn run(set: &Receiver<Vec<Watched>>, out: &Sender<Reload>) {
     let mut watched: Vec<Watched> = Vec::new();
-    let mut stamps: HashMap<PathBuf, Stamp> = HashMap::new();
+    // Last content read per file (shader sources are small; reading them every poll is
+    // cheaper than being wrong about a same-length edit).
+    let mut last: HashMap<PathBuf, String> = HashMap::new();
     loop {
         match set.recv_timeout(POLL_INTERVAL) {
             Ok(next) => {
-                // Keep stamps of files still watched; new ones are read on this pass.
-                stamps.retain(|p, _| next.iter().any(|w| &w.path == p));
                 watched = next;
                 // Coalesce queued updates.
                 loop {
@@ -220,26 +214,30 @@ fn run(set: &Receiver<Vec<Watched>>, out: &Sender<Reload>) {
                         Err(TryRecvError::Disconnected) => return,
                     }
                 }
+                // Forget files no longer watched; new ones are reported on this pass.
+                last.retain(|p, _| watched.iter().any(|w| &w.path == p));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        let mut changed: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut changed: HashMap<PathBuf, String> = HashMap::new();
         for w in &watched {
             if changed.contains_key(&w.path) {
                 continue;
             }
-            let Some(now) = stamp(&w.path) else {
+            // A file that cannot be read right now (missing mid atomic save, not UTF-8) keeps
+            // its last content: the node keeps its source until a readable version appears.
+            let Ok(text) = std::fs::read_to_string(&w.path) else {
                 continue;
             };
-            if stamps.get(&w.path) == Some(&now) {
+            if last.get(&w.path) == Some(&text) {
                 continue;
             }
-            stamps.insert(w.path.clone(), now);
-            changed.insert(w.path.clone(), std::fs::read_to_string(&w.path).ok());
+            last.insert(w.path.clone(), text.clone());
+            changed.insert(w.path.clone(), text);
         }
         for w in &watched {
-            if let Some(Some(source)) = changed.get(&w.path)
+            if let Some(source) = changed.get(&w.path)
                 && out
                     .send(Reload {
                         graph: w.graph,
@@ -296,13 +294,29 @@ mod tests {
         let first = wait_for(&w, Duration::from_secs(5));
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].source, "first");
-        // A different length always changes the stamp, whatever the mtime granularity.
         std::fs::write(&path, "second version").unwrap();
         let second = wait_for(&w, Duration::from_secs(5));
         assert_eq!(
             second.first().map(|r| r.source.as_str()),
             Some("second version")
         );
+        // A same-length edit with the modification time forced back to the previous one (a
+        // coarse-mtime file system, or two saves within one timestamp tick) is still seen.
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, "second VERSION").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let third = wait_for(&w, Duration::from_secs(5));
+        assert_eq!(
+            third.first().map(|r| r.source.as_str()),
+            Some("second VERSION")
+        );
+        // Unchanged content is not reported again.
+        assert!(wait_for(&w, Duration::from_millis(800)).is_empty());
         w.current.clear();
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);

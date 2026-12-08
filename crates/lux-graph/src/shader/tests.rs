@@ -505,7 +505,12 @@ fn mutated_sources_never_panic() {
         state ^= state << 17;
         (state % n as u64) as usize
     };
-    for round in 0..600 {
+    // `LUX_SHADER_FUZZ_ROUNDS` runs a longer campaign locally (the audit ran 50 000).
+    let rounds = std::env::var("LUX_SHADER_FUZZ_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600usize);
+    for round in 0..rounds {
         let mut chars: Vec<char> = seeds[round % seeds.len()].chars().collect();
         for _ in 0..1 + rnd(6) {
             let at = rnd(chars.len() + 1);
@@ -542,4 +547,52 @@ fn mutated_sources_never_panic() {
             );
         }
     }
+}
+
+/// The prepared-type cache can be trimmed to the types a document uses (hot-reload edit
+/// storms would otherwise grow it by every saved version); a trimmed type is prepared again,
+/// identically, from its source.
+#[test]
+fn trimmed_types_are_prepared_again() {
+    let a_src = FIELD.replace("acc * params.tint", "acc * 3.0 * params.tint");
+    let b_src = FIELD.replace("acc * params.tint", "acc * 5.0 * params.tint");
+    let a = prepare(&a_src).unwrap();
+    let b = prepare(&b_src).unwrap();
+    let (ta, tb) = (a.descriptor().ty.to_owned(), b.descriptor().ty.to_owned());
+    assert!(cached(&ta).is_some() && cached(&tb).is_some());
+    // Only this test's types are candidates (the caches are process-wide).
+    let dropped = retain_types(|ty| ty != ta);
+    assert_eq!(dropped, 1);
+    assert!(cached(&ta).is_none());
+    assert!(cached(&tb).is_some(), "kept types stay");
+    let again = prepare(&a_src).unwrap();
+    assert_eq!(again.descriptor().ty, ta);
+    assert_eq!(again.semantic_hash, a.semantic_hash);
+    let bind = emit::EmitBindings { group: 2, first: 0 };
+    assert_eq!(
+        emit::emit_template(again.template.as_ref().unwrap(), 0, bind).unwrap(),
+        emit::emit_template(a.template.as_ref().unwrap(), 0, bind).unwrap()
+    );
+    // Type refs are collected from inline subgraph content too.
+    let g: Graph = serde_json::from_value(serde_json::json!({
+        "schema": "luxgraph/graph@1.0.0",
+        "id": "01JSH0000000000000000GR001",
+        "nodes": {
+            "01JSH0000000000000000ND001": {"id": "01JSH0000000000000000ND001", "ty": ta, "params": {}},
+            "01JSH0000000000000000ND002": {
+                "id": "01JSH0000000000000000ND002", "ty": "lux.struct.subgraph@1", "params": {},
+                "subgraph": {"Inline": {
+                    "schema": "luxgraph/graph@1.0.0",
+                    "id": "01JSH0000000000000000GR002",
+                    "nodes": {"01JSH0000000000000000ND003": {"id": "01JSH0000000000000000ND003", "ty": tb, "params": {}}},
+                    "edges": {}
+                }}
+            }
+        },
+        "edges": {}
+    }))
+    .unwrap();
+    let refs = shader_type_refs([&g]);
+    assert_eq!(refs.len(), 2);
+    assert!(refs.contains(&ta) && refs.contains(&tb));
 }

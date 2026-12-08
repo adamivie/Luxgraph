@@ -8,7 +8,8 @@
 //!   that no track plays previews through its preview instance, also on the GPU.
 //! * Hot reload while playing: editing the file swaps the running program (the master and the
 //!   tap follow the new colour); a directive-only edit keeps the output; an invalid edit is
-//!   rejected and the last good program keeps running.
+//!   rejected, the last good program keeps running and `graph.diagnostics` reports the edit's
+//!   error with its span until the file is reverted; an edit storm settles on the last save.
 //!
 //! Needs an adapter: CI runs it on lavapipe with `LUX_REQUIRE_GPU=1`; elsewhere it skips loudly.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -261,20 +262,72 @@ async fn shaders_play_preview_and_hot_reload_on_the_gpu() {
     c.pixels_until(|p| all_pixels(p, [false, true, false]))
         .await;
 
-    // An invalid edit is rejected: the last good program keeps running, nothing errors.
+    // An invalid edit is rejected: the last good program keeps running, and the node reports
+    // the edit's error with its line / column (02 §10.4, §18 F3) until the file is fixed.
     std::fs::write(
         &file,
         "fn field(ctx: LuxCtx) -> vec4<f32> { return nope; }\n",
     )
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let errors = loop {
+        let e = errors_of(&mut c, G_PLAYED).await;
+        if !e.is_empty() {
+            break e;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "rejected edit never reported");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let d = &errors[0]["diagnostic"];
+    assert_eq!(d["code"], "E0701", "{d}");
+    assert_eq!(d["target"], format!("/graphs/{G_PLAYED}/nodes/{N_PLAYED}"), "{d}");
+    assert!(
+        d["message"]
+            .as_str()
+            .unwrap()
+            .contains("last good version running"),
+        "{d}"
+    );
+    assert_eq!(d["span"]["line"], 1, "{d}");
+    assert_eq!(d["span"]["col"], 45, "{d}");
     assert_eq!(
         doc_value(&mut c, &ty_path).await,
         json!(shader_type_ref(&relabelled))
     );
-    assert!(errors_of(&mut c, G_PLAYED).await.is_empty());
     c.pixels_until(|p| all_pixels(p, [false, true, false]))
         .await;
+    // Reverting the file to the running source clears the report.
+    std::fs::write(&file, &relabelled).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !errors_of(&mut c, G_PLAYED).await.is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "report never cleared");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Edit storm while playing: many saves in quick succession, valid and invalid mixed,
+    // faster than the watcher polls. The engine settles on the last version, reports nothing
+    // stale, and the RT threads never allocate (checked at the end).
+    let last = solid(0.0, 0.0, 0.5);
+    for k in 0..40 {
+        let text = match k % 4 {
+            0 => solid(0.5, 0.0, 0.0),
+            1 => "fn field(ctx: LuxCtx) -> vec4<f32> { return ; }\n".to_owned(),
+            2 => solid(0.0, 0.5, 0.0).replace("range(0, 4)", &format!("range(0, {})", k + 4)),
+            _ => solid(0.5, 0.5, 0.0),
+        };
+        std::fs::write(&file, text).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    std::fs::write(&file, &last).unwrap();
+    c.pixels_until(|p| all_pixels(p, [false, false, true]))
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while doc_value(&mut c, &ty_path).await != json!(shader_type_ref(&last)) {
+        assert!(tokio::time::Instant::now() < deadline, "storm never settled");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(errors_of(&mut c, G_PLAYED).await.is_empty());
 
     drop(c);
     let report = served.stop();
