@@ -1,0 +1,28 @@
+{
+  "schema": "luxgraph/props@1.0.0",
+  "props": [
+    {
+      "id": "01JFG000000000000000PR0001",
+      "name": "Roofline",
+      "model": { "type": "Line", "nodes": 300, "length_m": 9.0 },
+      "transform": { "translation": [0.0, 3.0, 0.0] },
+      "color_model": "Rgb",
+      "tags": ["roofline", "line"]
+    },
+    {
+      "id": "01JFG000000000000000PR0002",
+      "name": "Matrix",
+      "model": {
+        "type": "Matrix",
+        "layout": { "strings": 2, "nodes_per_string": 256, "strands_per_string": 8 },
+        "orientation": "Horizontal",
+        "start": "BottomLeft",
+        "zigzag": true,
+        "size_m": [3.2, 1.6]
+      },
+      "transform": { "translation": [0.0, 1.2, 0.0] },
+      "color_model": "Rgb",
+      "tags": ["matrix"]
+    }
+  ]
+}

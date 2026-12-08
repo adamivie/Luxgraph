@@ -1,12 +1,173 @@
 # M1d verification (render + mixer runtime)
 
-Independent check of M1 wave D (M1-plan §3.4) against the code on branch `claude/m1d-render`,
-run on 2026-12-07 on Linux with lavapipe (Mesa 25.2.8 llvmpipe, Vulkan) as the GPU adapter.
-The verifier did not write the M1d code. Every claim below comes from a command that was run or
-from code that was read; where only one of those applies, the row says so.
+Two independent audits. **§A (2026-12-08)** re-audits the M1d completion on branch
+`claude/m1d-complete` (after M1d PR #7), row by row. **§1–§7** are the original 2026-12-07 audit
+of branch `claude/m1d-render`, kept as history (its rows were later annotated by the completion
+agents; §A supersedes them). Neither verifier wrote the code it audits. Every claim comes from a
+command that was run or from code that was read; where only one of those applies, the row says
+so.
 
 Status key: **PASS** = done and tested; **PARTIAL** = the core is in place and tested, but part of
 the item is missing or not reachable from the running engine; **FAIL** = missing.
+
+## A. Re-audit of the M1d completion (2026-12-08)
+
+Linux, lavapipe (Mesa 25.2.8 llvmpipe, Vulkan) as the GPU adapter, toolchain 1.97 (CI pin) plus
+latest stable clippy. All cargo commands ran with `CARGO_TARGET_DIR=/home/user/luxgraph/target`.
+
+### A.1 Gates
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all --check` | clean (before and after the fixes in A.5) |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` (1.97) | clean |
+| `cargo +stable clippy -p lux-graph -p lux-render -p lux-engine -p lux-api --all-targets -- -D warnings` | clean (crates touched by this audit) |
+| `LUX_REQUIRE_GPU=1 cargo test --workspace --all-targets --locked --no-fail-fast` | 855 passed, 0 failed, 1 ignored (before the fixes) |
+| `LUX_REQUIRE_GPU=1 cargo test -p lux-graph -p lux-render -p lux-engine -p lux-api --locked` (after the fixes) | 398 passed, 0 failed (incl. `gpu_division_conformance` with the new quantize cases, `showcase` with the allocation guard, `catalogue` 12) |
+| `LUX_REQUIRE_GPU=1 cargo test --release -p lux-engine --test zero_alloc --test showcase` (after the fixes) | 8/8 and 3/3 pass |
+| `todo!` / `unimplemented!` / `FIXME` / `XXX` in `crates/`, `apps/studio/src` | none |
+| `.unwrap()` / `.expect(` / `panic!` / `unreachable!` outside test code | none (scripted scan skipping `#[cfg(test)]` modules and `tests/`; the only `panic!` hits are in the GPU test-support module `lux_render::gpu::testenv`) |
+| `std::thread::sleep` in RT crates | none on Render/Output: the six hits are in `lux-engine` non-RT threads (supervisor, workers' idle loop, signals, engine shutdown waits), as in the 12-07 audit |
+| Studio `pnpm typecheck` (after regenerating `proto.ts`) | clean |
+| `lux-api` generated-bindings staleness test | passes after `LUX_UPDATE_GEN=1` (doc-comment change, A.5 item 2) |
+
+### A.2 The real engine on `examples/neon-garden`
+
+Release `lux-engine studio --project <copy> --arm --play`, once with `--gpu require` and once
+with `--gpu off`, driven over `ws://…/ws` (`luxgraph.v1`, owner token from the runtime file) by
+a standalone Node 22 WebSocket client (not the repo's test client), with `tools/lux-recv
+--layout` (layout from `validate --export-layout`) receiving the Art-Net/sACN/DDP output.
+
+| Check | `--gpu require` | `--gpu off` |
+|---|---|---|
+| `sys.status.backend` | `{kind: gpu, adapter: llvmpipe …}`; log: plasma/strobe/inserts on GPU, `I01-GPU-FALLBACK` for the projector (texture) and fire (CPU node) graphs | `{kind: cpu, reason: "GPU disabled by configuration"}` |
+| `graph.types` GR0001–GR0004 | epoch 1; 18 / 20 / 2 / 5 ports; resolved `Field(Color)`, `Field(Vec3)`, `Field(Scalar)`, `Texture`, `Trigger`, `PixelSignal(Color)`, `Frame`, `Scalar` | identical |
+| `graph.diagnostics` on all 8 graphs (incl. the Library subgraph and the shader graph) | no diagnostics | identical |
+| `meters` topic | every track and the bus lit (e.g. TR0001 peak 0.684, TR0003 0.986, BS0001 0.284), `master_post` lit. **Found:** a bogus `/master` strip that always read 0 (fixed, A.5 item 2) | same values to ~1e-5 |
+| `node_tap` on the plasma node, 64×32 thumb | reply `{stream_id}`, then kind-3 frames: codec 1 (RGBA8), 8192 bytes, 352 texels with alpha and colour (= the stage's occupied texels), ~30 Hz; unknown node → `-32004 … not found`; after `stream.close` no further frames (242 → 242) | identical (40 frames in the first 1.5 s) |
+| Clip launch (`live.set /tracks/TR0002/session/slot` = 2, then 0) | projector peaks ~0.64 → strobe bars alternating 0.699 / 0 at ~4.3 Hz (3 on / 4 off meter samples at ~30 Hz) → 0 after stop | identical pattern |
+| Preset `Hot` recall + undo | `speed` 0.06 → 0.4, `color_2` → `[1, 0.15, 0, 0]`; `undo` restores both exactly | identical |
+| `transport.set_bpm 128` | `/project/settings/bpm` = 128 | identical |
+| Shader hot reload (edit `shaders/pulse.wgsl`) | node `source` follows within 250 ms polls, type ref becomes the new sha256; an invalid file is rejected (log `W… E0701 WGSL parse error at 2:11`), last good source kept | identical |
+| Engine report at shutdown | 382 frames, 0 late, 0 node faults, 2304 packets, 0 errors, **0 RT violations** (the release binary installs `RtGuardAlloc`) | 376 frames, 0 late, 0 faults, 2268 packets, 0 errors, 0 RT violations |
+| `lux-recv` | 383 frames, 2304 packets, 0 ignored, 0 malformed; PNGs show the plasma roofline and the ring matrix | 377 frames, 2268 packets, 0 malformed |
+
+One 84 ms `render stalled` at the first GPU frames (lavapipe JIT on first dispatch; same as the
+12-07 audit). None on the CPU backend.
+
+### A.3 Exit criteria (M1-plan §3.4)
+
+| # | Criterion | Status | Evidence (2026-12-08) |
+|---|---|---|---|
+| E1 | GPU/CPU parity suite | **PASS** | `gpu_e2e::catalogue_nodes_render_identically_on_cpu_and_gpu_fused_and_unfused` enumerates every registered node whose first output is per-pixel, Texture or lifted (83 types per the catalogue agent; not recounted here), fused and unfused; texture nodes, `gen.fire` and `comp.blend` use the reported CPU fallback. `showcase_renders_identically_on_cpu_and_gpu`; `feedback_runs_on_the_gpu_identically_to_the_cpu`; mixer inserts/meters (`lux-mixer gpu_parity`) |
+| E2 | fused == unfused | **PASS** | `lux-render/tests/fusion_equiv.rs` (proptest) + the catalogue test on the GPU |
+| E3 | install swap tests | **PASS** | `gpu_rt::install_swap_is_bounded_and_allocation_free`, `compile_swap` (8, incl. `forced_fresh_state_is_rebuilt_and_the_rest_carried`), `hot_swap::swaps_never_skip_device_frames` |
+| E4 | WGSL reflection tests | **PASS** | `gpu_backend` reflection tests; `lux-graph/tests/wgsl.rs` naga-validates every catalogue kernel; user-shader reflection/`E0701` in `lux-graph/tests/completion.rs` |
+| E5 | edit-storm test on GPU | **PASS** | `gpu_rt::edit_storm_never_misses_a_frame`, `zero_alloc::edit_storm_structural_and_value_edits_are_allocation_free`, `zero_alloc::edit_storm_with_node_taps_open_is_allocation_free` |
+| E6 | solo matrix | **PASS** | `lux-mixer/tests/solo_matrix.rs` |
+| E7 | mixer-vs-reference property | **PASS** | `lux-mixer/tests/reference.rs` |
+| E8 | GPU/CPU goldens, every blend mode | **PASS** | `lux-mixer gpu_parity::golden_blends_match_on_the_gpu` |
+| E9 | zero-alloc | **PASS** | engine `zero_alloc` (8), render/mixer `zero_alloc`, `gpu_alloc`; the live neon-garden runs (A.2) report 0 RT violations with inserts, clip launches, texture and fire graphs, node taps and meters active; `showcase.rs` now measures this too (A.5 item 3) |
+| E10 | no limiter stage | **PASS** | `MASTER_EPILOGUE`, `epilogue_has_no_limiter_stage`, `no_limiter_full_rig_strobe_passes_unchanged`; `fx.strobe` at 60 Hz alternates every frame (`catalogue.rs::strobe_runs_at_the_exact_rate_without_a_limiter`); the live 4 Hz strobe passes full on/full off |
+
+### A.4 Every M1d-mapped row (M1-plan §2)
+
+| Row | Item | Status | Evidence / gap |
+|---|---|---|---|
+| S9 / 02-9 | wgpu backend | **PASS** | `--gpu require/off` live (A.2), per-instance `I01-GPU-FALLBACK`, `EngineStatus.backend`, device-loss test |
+| 02-7 | Constant folding | **PASS** | `fold_constants` in `prepare_graph`, `GraphProgram.fold` (`completion.rs::fold_runs_in_the_compile_and_is_reported`). No LUT-producing node exists yet, so the LUT count is always 0 |
+| 02-8 | Remaining port types in use | **PASS** | `Int`, `Bool`, `Vec2–4`, `Texture`, `Trigger`, `Selection` in catalogue nodes; `Texture` and `Trigger` ports served live by `graph.types` (A.2) |
+| 02-10 | WGSL codegen | **PASS** | naga-validated for every kernel; runs on lavapipe |
+| 02-11 | Fusion (GPU and CPU) | **PASS** | E2; the fused `prop_index_fx` kernel stays within 16 storage buffers (line starts computed exactly from the index) |
+| 02-12 | Full type inference (Lifted/Spatial) | **PASS** | one inference shared by `graph.types` and codegen (`program_types_are_the_one_inference`); lifted `ctl.*` nodes run per pixel and at control rate (`catalogue.rs`) |
+| 02-13 | All auto-converters except Splat | **PASS** | 11 `AutoConverter`s (`ALL`), one `lux.conv.*` node each, inserted by `autoconv::insert_converters` from the inferred port types; `inserted_converters_fill_gray_and_selection`, implicit `field.tex_as_field` golden, live in the showcase projector graph |
+| 02-14 | `Texture` + `conv.project` (mip LOD) + `conv.field_to_tex` | **PASS** (GPU via the reported CPU fallback) | `Value::Texture`, `Step::TexelKernel`, `Op::SampleTex` with mips; `texture_round_trip_through_texels`, `texel_kernels_reject_pixel_bound_fields`; live projector clip on both backends (on GPU: `I01-GPU-FALLBACK`, as designed for M1d) |
+| 02-15 | Subgraphs (Inline + Linked), exposed params | **PASS** | doc fields + commands with exact inverses (`lux-commands` subgraph tests); exposed `size` reaches the expanded node through its curve (`showcase.rs`). Gap: an exposed-param edit is structural (recompiles); grouping does not carry state (fresh state) |
+| 02-16 | Feedback pairs | **PASS** | CPU `feedback.rs`; GPU `feedback_runs_on_the_gpu_identically_to_the_cpu`. Gap: GPU feedback history restarts black after a recompile |
+| 02-17 | Compile caches | **PASS** | pipeline cache test; per-graph reuse (`graph_reuse.rs`); shader types cached by source hash |
+| 02-18 | `migrate_into`, fresh-state panic recovery | **PASS** | `StatePlan.migrate` applied by `StateStore::install` (lux-render migrate tests); NodeFault → forced-fresh recompile (`compile_swap`). Gap: pixel state uses an identity remap |
+| 02-19 | Diagnostics with quick-fixes | **PASS** | `graph.diagnostics` live on all 8 graphs (A.2); quick-fixes as `cmd.apply` batches (`graph_fixes` tests). Gap: no quick-fixes inside subgraphs; build-time warnings such as `W0702` are not reported for graphs nothing plays (the check does not build nodes) |
+| 02-20 | Node descriptors exported to TS | **PASS** | `apps/studio/src/gen/nodes.ts`, staleness test in `lux-api/tests/generated.rs` |
+| 02-21 | WGSL shader nodes, directive reflection, hot reload | **PARTIAL** | Done and verified live: registered types `user.shader:<sha256>`, naga reflection, `E0701` with line/column, loop guard, `set_shader_source`, file hot reload with last-good fallback (A.2). **Missing:** user WGSL is never executed. Field/Pixel shaders are not lowered into GPU kernels, so a played shader node is transparent black with `W0702` on **both** backends; 02 §10.1 requires GPU execution (black-on-CPU is only allowed for CPU engines, 02 §24 Q4). The directive grammar (`//! @param`) and the `pixel(px: PixelCtx, ctx: Ctx)` signature also deviate from 02 §10.2–§10.3 (`//! lux.param`, `LuxCtx`) without an entry in M1d-interfaces. Not fixable inside this audit: it needs a GPU-only node kind in `BuiltNode`, emission of the renamed user function into fused kernels (`wgsl` emitter), a `Params`→slot rewrite through naga, a CPU-VM black fallback, a backend rule that keeps such instances on the GPU, and a parity exemption. |
+| 02-22 | NodePresets and graph Presets | **PASS** | commands with inverses; live recall + undo restore exact values (A.2) |
+| 02-23 | M1 catalogue (§15) | **PASS** (one documented gap) | 115 node types in `nodes.ts`, incl. every named addition; catalogue parity + division conformance over all pixel nodes. Gap: `gen.image` needs the M2 asset pipeline. **Found and fixed:** `ctl.quantize` broke the precision contract (A.5 item 1) |
+| 02-24 | Exit tests | **PASS** | E1–E5 |
+| 01-10 | `node_tap` streams | **PASS** | live on both backends (A.2): validation errors, RGBA8 thumbnails, close frees the stream; `node_tap_ws.rs` texel-exact vs the CPU reference; two `zero_alloc` tap tests. Gaps: texture outputs cannot be tapped (`W01-NODE-TAP`); a tapped insert's preview instance sees a black input |
+| 01-16 | `graph.types` | **PASS** | live on both backends (A.2) |
+| 05-4 | All blend modes | **PASS** | E8 |
+| 05-5 | Groups | **PASS** | `features.rs`, group commands with undo |
+| 05-6 | Inserts with bypass and dry/wet | **PASS** | inserts are Effect-graph instances on CPU (`eval_with_inputs`) and GPU (recorded in the chain); `inserts_and_meters_match_the_cpu_mixer`, `mixer_e2e`; live: both inserts on GPU kernels, bypass in `showcase.rs`. Gap: an insert needing the CPU moves the whole show to the CPU (`W01-GPU-BUILD`) |
+| 05-7 | Buses + sends | **PASS** | live: bus lit through the fire track's post-fader send (A.2) |
+| 05-8 | Solo-in-place, `solo_safe` | **PASS** | E6 |
+| 05-9 | Track scope (selection, feather, canvas) | **PASS** (canvas M1e) | `StageScopes` trait + `StageScopesProvider`, `DefaultScopes`; scoped+feathered tracks live (projector on `matrix`, fire on the roofline). Canvases plug in as an M1e provider through `ShowCompiler::set_scopes` |
+| 05-10 | GPU mixer kernels | **PASS** | E8; live GPU run |
+| 05-11 | Meters + `MeterBlock` in Readback | **PASS** (after fix) | GPU reduction + meter `ReadbackRing` (`try_consume`, never waits) / CPU reduction → `meters` topic; live on both backends with matching values. Fixed: phantom `/master` strip (A.5 item 2) |
+| 05-12 | Commands with undo | **PASS** | incl. `SetScope`, `AddClipSlot`, `RemoveClipSlot`, `SetSlotClip` (`scope_and_clip_slot_edits_undo_exactly`, `invalid_scope_and_slot_edits_are_rejected`) |
+| 05-13 | Tap tempo, BPM edit | **PASS** | `transport.set_bpm` writes `/project/settings/bpm` live (A.2); tap tempo in `mixer_ws`. Gap: each tap estimate is its own undo entry |
+| 05-14 | Simple clip slots | **PASS** | live launch/stop on both backends (A.2); `mixer_e2e` CPU == GPU |
+| 05-15 | Exit tests | **PASS** | E6–E8 |
+| 09-1 | No limiter, 20 Hz strobe test | **PASS** | E10 |
+
+**Tally: 34 PASS, 1 PARTIAL (02-21), 0 FAIL** over the 35 rows of this table; E1–E10 all PASS.
+
+### A.5 Fixes made by this audit
+
+1. **`ctl.quantize` broke the precision contract** (`lux-graph/src/nodes/math.rs`). The lifted
+   (per-pixel) node snapped with `floor/ceil/round(v · (1 / step))`: a quotient feeding a
+   discontinuity. Reproduced on lavapipe with the conformance hook: a solid colour of exact
+   `[1, 0.5, 0.25]` through `quantize ceil 0.25` gave `cpu 1, gpu 1.25` at a +2 ULP quotient.
+   The snap now comes from the exact `Mod` (canonical remainder, independent of the quotient):
+   floor `v − (v mod s)`, ceil `v + (−v mod s)`, round half away from zero
+   `sign(v) · floor_s(|v| + s/2)`; `s = 0` still passes through. New coverage:
+   `gpu_division_conformance` gains quantize presets plus a solid → quantize chain with values
+   exactly on multiples and on ties (floor/ceil 0.25, round 0.5, ceil 0.0625) at ±2 ULP;
+   `lux-render/tests/catalogue.rs::quantize_snaps_exactly_per_pixel_and_at_control_rate`
+   (per pixel and control rate, incl. a negative tie). Non-dyadic steps (0.1) have no exactly
+   representable multiples; a value within ½ ULP of one is ambiguous in f32 on any backend
+   (documented in the test).
+2. **Phantom `/master` meter strip** (`lux-engine/src/readback.rs`). The master's own strip
+   slot is never filled (the master is metered as `master_pre` / `master_post`), but it was
+   listed as a strip `/master` that always read 0, so a Studio meter bridge would show a dead
+   master. It now has no path and is not listed; `meters_are_copied_and_named` asserts it. The
+   `StripMeterMsg.path` doc comment says so; `apps/studio/src/gen/proto.ts` regenerated
+   (comment only, no type change).
+3. **`showcase.rs` asserted 0 RT violations without measuring them.** The test binary had no
+   `RtGuardAlloc` global allocator, so `render_rt_violations` was always 0. It now installs one;
+   the CPU and GPU API runs still report 0.
+
+### A.6 RT-safety and precision review of the new code
+
+* **Render steady state.** Read: `fill_node_taps` (bounded loop over ≤ 32 bindings, preview
+  instance evaluated at most once per tick, copy into the preallocated triple-buffer slot),
+  `PreviewInput::write` (no allocation, no lock), GPU meters (`ReadbackRing::try_consume`, never
+  waits), insert recording and `eval_with_inputs`, the texel kernel and `gen.fire`. Measured: the
+  live runs (release binary with `RtGuardAlloc`) with all of these active report 0 RT violations
+  on both backends; `zero_alloc` (8) and the now-measuring `showcase.rs` agree. Drops of
+  retired programs still go through the Graveyard.
+* **Non-RT threads.** `lux-shader-watch` polls with channel timeouts (no sleep), off the RT
+  threads; shader reflection and the type cache (a `Mutex`) are compile/command-side only.
+* **Precision contract.** Scanned every `Div`/`Floor`/`Round`/`Step`/`Lt` in the new node
+  modules. `topo.single_strand` group index (`floor(g · 1/p + ½)` on an exact multiple), the
+  bars/chase pulses (`aa_pulse`), `fx.posterize`/`fx.threshold` (continuous ramps), `fx.mirror`
+  and the default (mirrored) `fx.kaleidoscope` are conditioned. `ctl.quantize` was not (fixed,
+  A.5 item 1). Residual, by design: `fx.kaleidoscope` with `mirror: false` is a sawtooth in
+  angle fed by `atan2` (WGSL bounds `atan2` loosely); a pixel exactly on a segment boundary may
+  land in either segment. No preset puts a pixel there, and it is not the default.
+
+### A.7 Open items
+
+1. **02-21: execute user WGSL on the GPU** (the one PARTIAL row; plan in A.4). Until then a
+   played shader node is black on both backends with `W0702`. Also report `W0702` from
+   `graph.diagnostics` for graphs nothing plays, and either adopt 02 §10's directive grammar and
+   `LuxCtx` or record the deviation in M1d-interfaces.
+2. Texture graphs and CPU nodes (`gen.fire`) run through the per-instance CPU fallback when the
+   GPU backend is active (reported); a GPU texel path is not part of M1d.
+3. Hardware validation (Metal, WARP, discrete GPUs) is still not done here; confidence for those
+   rests on the division-conformance test (now covering quantize).
+
+---
+
+# 2026-12-07 audit (history)
 
 ## 1. Gates
 
@@ -38,7 +199,7 @@ Release binaries built from this tree. The receiver layout came from
 | same with `--gpu off` | log `CPU backend`; same counts; the PNGs match the GPU run (the same number of lit pixels within the sparkle randomness) |
 | serving (`--port 0 --sidecar`), WS client (`luxgraph.v1`), both backends | `session.hello` ok. `graph.types` on both graphs: epoch 1, 6 ports with resolved types (e.g. `{"node":"…ND0001","port":"out","dir":"out","resolved":{"Field":"Color"},"rate":"render"}`). `pixels` stream delivers LXB1 kind-1 frames (~165 in 12 s at 30 Hz) |
 | edit storm over WS (~50 edits/s for 5 s: `graph.set_bypass` (structural) alternating with `graph.set_param`) | ~100 edits acknowledged, epoch 1 → ~51, 483 frames, 0 late, 0 node faults, 0 RT violations, 0 render stalls. **Before the fixes in §5:** "retirement slots full; leaking one package" errors, and 1 frame per device lost at every swap (2561 instead of 2910 packets). **After:** 2910 packets on both backends, no leaks |
-| `stream.open {kind:"node_tap"}` | returns a `stream_id`, then a `client.error` notification: `MethodNotFound: NodeTap streams (not available in this engine build)`. No kind-3 frames. **FAIL**, see 01-10 below |
+| `stream.open {kind:"node_tap"}` | returns a `stream_id`, then a `client.error` notification: `MethodNotFound: NodeTap streams (not available in this engine build)`. No kind-3 frames. **FAIL** at verification; **fixed by the completion**, see 01-10 below |
 
 One cold-start run on the GPU logged a single 84 ms `render stalled` at the first frames
 (lavapipe JIT on first dispatch). The other four GPU runs had none.
@@ -63,36 +224,36 @@ One cold-start run on the GPU logged a single 84 ms `render stalled` at the firs
 | Row | Item | Status | Evidence / gap |
 |---|---|---|---|
 | S9 / 02-9 | wgpu backend | **PASS** | `lux_render::gpu` (device, pipeline cache, arena, encoder, executor, readback ring, device-loss), `lux_engine::gpu_show`, `--gpu off\|auto\|require`, CPU fallback per instance (`I01-GPU-FALLBACK`) and per show; device loss holds the last frame and recompiles for the CPU (`gpu_e2e::device_loss_…`) |
-| 02-7 | Constant folding | **PARTIAL** | Bypass folding and dead-node removal run in the compile. Selections are evaluated at compile rate. `fold::fold_constants` (report + LUT count) exists but is not called by the compiler. No LUT-producing nodes are in the catalogue yet |
-| 02-8 | Remaining port types in use | **PARTIAL** | `PortType` has Int, Bool, Vec2–4, Texture, Trigger, etc. and inference handles them. No catalogue node uses Texture or Vec* yet (catalogue gap, 02-23) |
+| 02-7 | Constant folding | **PASS** (completion) | `fold::fold_constants` runs in the compile (`prepare_graph`); `GraphProgram.fold: FoldReport { bypassed, selections, luts, dead }`. Test: `lux-graph/tests/completion.rs::fold_runs_in_the_compile_and_is_reported`. No LUT-producing node is in the catalogue yet (the report counts 0) |
+| 02-8 | Remaining port types in use | **PASS** (completion) | Catalogue nodes use `Int`, `Bool`, `Vec2–4` (`ctl.vec_compose/split`, field `pos: Field<Vec3>` inputs), `Texture` (`conv.field_to_tex`, `conv.project`, `field.tex_as_field`), `Trigger` (`fx.strobe`, `ctl.edge`) and `Selection`. `examples/neon-garden` plays a Texture graph; `showcase.rs` reads the `Texture` port types over `graph.types` |
 | 02-10 | WGSL codegen | **PASS** | `lux_graph::wgsl` (prelude, ABI, emitter); naga-validated for every catalogue kernel; runs on the GPU in E1 |
 | 02-11 | Fusion (GPU and CPU) | **PASS** | `FusionMode::On` by default. CPU: `fusion_equiv`. GPU: the catalogue test |
-| 02-12 | Full type inference (Lifted/Spatial) | **PARTIAL** | `infer::infer_types` fills `program.types` (served by `graph.types`). Codegen still uses the M0 analysis inference (graph-owner gap) |
-| 02-13 | All auto-converters except Splat | **PARTIAL** | `convert::plan_conversion` plans converter chains and inference reports them. The compiler does not insert converter steps, and there are no `lux.conv.*` nodes |
-| 02-14 | `Texture` + `conv.project` + `conv.field_to_tex` | **FAIL** | `lux_render::texture` (mip/trilinear, `downsample_into`) exists, but no Texture nodes or converters, and the compiler emits no TexelKernel/InputFrame steps. `SampleTex` returns 0 on the CPU VM |
-| 02-15 | Subgraphs (Inline + Linked), exposed params | **PARTIAL** | `expand_subgraphs` (depth limit, E0205/E0206, `child__param` exposure) is wired in the engine compile; `lux-render/tests/subgraph.rs`. The document model has no subgraph/exposed-param fields (lux-model says "no subgraphs, presets, exposed" in M0) and no Inline/Linked distinction |
-| 02-16 | Feedback pairs | **PASS** (CPU) / PARTIAL (GPU) | `feedback::split_feedback`, `lux-render/tests/feedback.rs`. On the GPU backend, feedback instances use the reported CPU fallback |
+| 02-12 | Full type inference (Lifted/Spatial) | **PASS** (completion) | One inference: `infer::infer_types` is the compiler's own Analysis (`compile::analyze_types`), so `graph.types` and codegen agree by construction (`completion.rs::program_types_are_the_one_inference`) |
+| 02-13 | All auto-converters except Splat | **PASS** (completion) | `autoconv::insert_converters` rewrites every edge whose `plan_conversion` chain needs a converter node; one `lux.conv.*` node per `AutoConverter` (`tests/compiler.rs`). Goldens: `lux-render/tests/catalogue.rs`; the showcase relies on an implicit `field.tex_as_field` and `Gray` |
+| 02-14 | `Texture` + `conv.project` + `conv.field_to_tex` | **PASS** (completion; GPU via CPU fallback) | `Value::Texture`, `Step::TexelKernel` over a texel `PixelTable`, `Op::SampleTex` (mip/trilinear) on the CPU VM. Goldens in `catalogue.rs` (round trip, implicit `tex_as_field`, `E0202`). On the GPU backend Texture graphs use the reported per-instance CPU fallback (`I01-GPU-FALLBACK`; `showcase.rs` asserts it) |
+| 02-15 | Subgraphs (Inline + Linked), exposed params | **PASS** (completion) | `NodeInstance.subgraph: SubgraphRef { Inline, Linked }`, `Graph.exposed` with `MapCurve`; commands with exact inverses (`lux-commands/src/tests/subgraphs.rs`). Expanded in the engine compile; `showcase.rs` checks the exposed `size` reaching the expanded inner node through its curve over the API (0.35 → 0.69, edit → 1.6). `graph.diagnostics` checks Library graphs (no `E0501`; `completion.rs::library_graphs_are_checked_but_not_played`) |
+| 02-16 | Feedback pairs | **PASS** (completion) | CPU: `lux-render/tests/feedback.rs`. GPU: feedback reads/writes lower to copies into a persistent buffer (`gpu_e2e::feedback_runs_on_the_gpu_identically_to_the_cpu`). Gap: GPU feedback history restarts black after a recompile |
 | 02-17 | Compile caches | **PASS** | Pipeline cache (`gpu_backend::pipeline_cache_hits_misses_and_trims`); per-graph compile reuse keyed by structure hash (`lux-engine/tests/graph_reuse.rs`) |
-| 02-18 | `migrate_into`, fresh-state panic recovery | **FAIL** (migrate) / PASS (panic isolation) | No `migrate_into` (`show.rs`: "always empty"). Node panics are isolated with `catch_unwind` → black + fault report (`lux-render/tests/fault.rs`) |
-| 02-19 | Diagnostics with quick-fixes | **PARTIAL** | `quickfix::quick_fixes` for E0101/E0104/E0401/E0301/E0201 with unit tests. Not exposed through the API |
-| 02-20 | Node descriptors exported to TS | **PARTIAL** | `registry::export_descriptors` (JSON). No TypeScript generation under `apps/studio/src/gen` |
-| 02-21 | WGSL shader nodes, directive reflection, hot reload | **PARTIAL** | `shader_node` parses directives, validates with naga, checks the signature, injects the loop guard (unit tests). Shader nodes are not registered as graph node types, and there is no hot reload |
-| 02-22 | NodePresets and graph Presets | **PARTIAL** | `preset::classify` exists. No preset fields in the document and no commands |
-| 02-23 | M1 catalogue (§15) | **FAIL** | 18 node types in total (the M0 set plus structure nodes). None of the M1 additions (`gen.plasma`, `fx.hue_shift`, `fx.fade`, `comp.over`, `ctl.math`, `ctl.map_range`, `debug.index_view`, converters, field/topo/fx families) |
+| 02-18 | `migrate_into`, fresh-state panic recovery | **PASS** (completion) | `NodeState::migrate_into`, `StatePlan.migrate` applied by `StateStore::install` (`lux-render` migrate tests); a `NodeFault` requests fresh state for that node and recompiles (`compile_swap::forced_fresh_state_is_rebuilt_and_the_rest_carried`). Gap: identity pixel remap |
+| 02-19 | Diagnostics with quick-fixes | **PASS** (completion) | API `graph.diagnostics` (`lux_engine::graph_fixes`): diagnostics from the document with quick-fixes as ready `cmd.apply` batches; used by `showcase.rs` for every graph |
+| 02-20 | Node descriptors exported to TS | **PASS** (completion) | `registry::descriptors_ts` → `apps/studio/src/gen/nodes.ts`; staleness-checked in `lux-api/tests/generated.rs` (`LUX_UPDATE_GEN=1` regenerates) |
+| 02-21 | WGSL shader nodes, directive reflection, hot reload | **PARTIAL** | Registered node types (`user.shader:<sha256>`), reflection and `E0701`, loop guard, `set_shader_source`, and file hot reload (`lux-shader-watch`; relative `file` paths resolve against the project). `showcase.rs` hot-reloads a shader file over the running engine and checks that an invalid edit is rejected. **Gap:** user WGSL is not lowered to GPU kernels yet; both backends output black with `W0702` (V4 covers the CPU only) |
+| 02-22 | NodePresets and graph Presets | **PASS** (completion) | `Graph.presets`; `save_preset`, `delete_preset`, `recall_preset` (one undoable edit, `W0209` for vanished targets), `apply_node_preset`. `showcase.rs` recalls a preset over the API and checks the live slot (`values` stream) and undo |
+| 02-23 | M1 catalogue (§15) | **PASS** (completion) | 115 node types (`apps/studio/src/gen/nodes.ts`), all M1 additions incl. `gen.plasma`, `fx.hue_shift`, `fx.fade`, `comp.over`, `ctl.math`, `ctl.map_range`, `debug.index_view`, converters, field/topo/fx families, `gen.fire`. Catalogue parity (`gpu_e2e`) and division conformance cover every pixel node. Gap: `gen.image` needs the M2 asset pipeline |
 | 02-24 | Exit tests | **PASS** | E1–E5 above |
-| 01-10 | `node_tap` streams (deferred from M1a "GPU taps follow in M1d") | **FAIL** | The compiler side exists (`ShowCompiler::set_taps`, taps in the cache key, `compile_with_taps`, `GraphRuntime::tap_frame`, `preview_bus::fill_node_tap`, `PreviewTap::Node`). Not wired: `service/control.rs::stream_open` rejects `NodeTap`; no slot allocation; `CompileJob` carries no taps; Render never calls `fill_node_tap`; the Preview thread has no node_tap (kind 3, `w,h,codec`) encoder; no `GraphOwner::Preview` instances. Verified live (§2) |
+| 01-10 | `node_tap` streams (deferred from M1a "GPU taps follow in M1d") | **PASS** (completion) | Control validates and allocates slots (`NodeTapRegistry`), the compile materializes tapped outputs (`TapPlan`, `GraphOwner::Preview`), Render fills the preview bus allocation-free, the Preview thread encodes kind-3 thumbnails. Tests: `node_tap_ws.rs` (texel-exact against the CPU reference, CPU and GPU), `zero_alloc.rs` (two tap tests), `showcase.rs` |
 | 01-16 | `graph.types` over the M1 type system | **PASS** | Served from the compiled show's inferred types; verified live over WS on both backends |
 | 05-4 | All blend modes (§5.3, Mask/HTP/LTP) | **PASS** | 17 modes at stable indices, aliases Lighten/Darken/Over; CPU and GPU goldens (E8). Hue/Sat/Color/Luminosity are M3 per §5.3 |
 | 05-5 | Groups | **PASS** | `features.rs` group tests; commands `GroupTracks`/`Ungroup` with undo |
-| 05-6 | Inserts with bypass and dry/wet | **PARTIAL** | Mixer runtime and tests (`features.rs` inserts dry/wet, bypass, bus and master inserts). Not reachable in the running engine: the engine compiles with `compile_mixer` (no insert instances), and a show with inserts stays on the CPU. `MixerGpu` passes inserts through (V17) |
+| 05-6 | Inserts with bypass and dry/wet | **PASS** (completion) | Every insert (track, bus, master) is an Effect-graph instance (`GraphOwner::Insert`, compiled by `ShowCompiler`, `compile_mixer_with`). CPU: `TrackSource::eval_insert` → `GraphRuntime::eval_with_inputs`. GPU: the insert's kernels are recorded by `MixerGpu::record_with` at the chain position (`InsertRecorder`), reading the strip frame via `InputFrame`, then a dry/wet lerp. Tests: `lux-mixer gpu_parity::inserts_and_meters_match_the_cpu_mixer`, `lux-engine mixer_e2e` (CPU bypass/wet, CPU == GPU) |
 | 05-7 | Buses + sends (pre/post) | **PASS** | `features.rs`, `gpu_parity.rs` routed show; `AddBus`/`RemoveBus`/`SetSend` commands with undo; invariants (buses only send forward) |
 | 05-8 | Solo-in-place, `solo_safe` | **PASS** | E6 |
-| 05-9 | Track scope (selection, feather, canvas) | **PARTIAL** | Runtime and tests (`features.rs` scope pre/post, feather; GPU routed show). The engine compile passes no `StageScopes` resolver, so scopes have no effect in the running engine. Canvas is M1e |
+| 05-9 | Track scope (selection, feather, canvas) | **PASS** (completion; canvas M1e) | `StageScopes` trait + `StageScopesProvider` (`DefaultScopes` = selections with spatial feather); the engine resolves scopes through `ShowCompiler::set_scopes` (default provider). Tested in `mixer_e2e` (scoped, feathered track on CPU and GPU). Canvases plug in as another provider (M1e) |
 | 05-10 | GPU mixer kernels | **PASS** | `MixerGpu` (composite, mask, epilogue; bind groups prebuilt); E8; runs in the engine (`gpu_show`) |
-| 05-11 | Meters + `MeterBlock` in Readback | **PARTIAL** | CPU meters for every strip and master pre/post (`features.rs`). Not copied into the Readback/API, and not computed on the GPU (V17) |
-| 05-12 | Commands for groups/inserts/buses/sends/scope with undo | **PARTIAL** | 7 new `MixerCommand`s with exact inverses (lux-commands tests). Scope and clip slots are edited only through generic `Set`/`ListOp` |
-| 05-13 | Tap tempo, BPM edit | **PASS** (after fix) | `lux_show::TapTempo` (median, outlier rejection, restart rules, proptest). **Fixed by the verifier:** `transport.set_bpm` / `transport.tap_tempo` reached Render but `TransportState::apply` returned `Unsupported`; now applied (§5). Taps are timestamped at the frame's presentation time (±½ frame of jitter) |
-| 05-14 | Simple clip slots | **PARTIAL** | Launch/stop/quantize in the mixer runtime (`features.rs`). The engine compile gives each track only its single clip instance, so other slots have no graph instance |
+| 05-11 | Meters + `MeterBlock` in Readback | **PASS** (completion) | CPU reduction or GPU reduction (`METER_MAIN`, meter `ReadbackRing`) → `Readback.meters` → `ReadbackSnapshot.meters` → latest-wins `meters` topic (`MetersMsg`, strips named by document path). Tests: GPU meter parity (`gpu_parity.rs`), `readback::meters_are_copied_and_named`, `mixer_ws` over WS |
+| 05-12 | Commands for groups/inserts/buses/sends/scope with undo | **PASS** (completion) | Plus `SetScope`, `AddClipSlot`, `RemoveClipSlot`, `SetSlotClip` (validated; exact inverses incl. `autoplay` bookkeeping): `scope_and_clip_slot_edits_undo_exactly`, `invalid_scope_and_slot_edits_are_rejected` |
+| 05-13 | Tap tempo, BPM edit | **PASS** (after fix) | `lux_show::TapTempo` (median, outlier rejection, restart rules, proptest). **Fixed by the verifier:** `transport.set_bpm` / `transport.tap_tempo` reached Render but `TransportState::apply` returned `Unsupported`; now applied (§5). Taps are timestamped at the frame's presentation time (±½ frame of jitter) | **Completion:** `transport.set_bpm` / `tap_tempo` now write `/project/settings/bpm` (one undoable command; taps estimated on Control), and every document tempo change drives the transport (`mixer_ws` over WS) |
+| 05-14 | Simple clip slots | **PASS** (completion) | Every playable clip of every slot is a graph instance (`GraphOwner::Clip`); launch/stop/quantize run in the engine's mixer (`/tracks/{t}/session/slot`). `mixer_e2e` launches a second slot and checks CPU == GPU |
 | 05-15 | Exit tests: solo matrix, reference property, GPU/CPU goldens | **PASS** | E6–E8 |
 | 09-1 | Part D: no limiter, 20 Hz strobe test | **PASS** | E10 |
 
@@ -233,6 +394,31 @@ assuming fast division stays within 2.5 ULP (the Metal Shading Language fast-mat
 FMA contraction is not perturbed. It can only move intended sawtooth wraps (`gradient` repeat)
 by ULPs at the pixel where the wrap lands.
 
+Deliberate step nodes (`ctl.quantize`, and `fx.posterize` / `fx.threshold` with zero
+smoothness) are exact in their own arithmetic. A value exactly on a multiple or a tie snaps the
+same way on every backend, because the snap uses the exact `Mod`, never a quotient. Their
+*input*, though, is whatever upstream produced, and the parity budget lets that differ between
+backends. Two things cause it: f16 intermediates between unfused kernels (about 1e-4 near
+0.4), and FMA contraction. An input within that budget of a step boundary can therefore snap to
+the neighbouring step on a conforming device. This is inherent to a hard step, not a node
+defect.
+
+The tests encode it as follows:
+* `gpu_parity::chain_project` feeds step nodes an exact solid source (`STEP_SOURCE_COLOR`:
+  f16- and f32-exact, off every dyadic boundary). The catalogue sweep therefore compares their
+  kernels exactly.
+* `gpu_parity::step_parity_case` covers computed inputs (gradient → quantize, floor / ceil /
+  round, ±2 ULP quotients). It renders the step's input on the CPU and requires every
+  mismatch to meet two conditions:
+  * it is exactly one step;
+  * the CPU's input lies within the parity tolerance of the boundary between the two
+    results.
+
+  The off-grid gradient cases hit that path on lavapipe (2–3 pixels per case).
+
+The rule was found by a WARP CI run on PR #9. There, a gradient → `quantize ceil 0.125` preset
+gave CPU 0.75 and GPU 0.625 at a pixel whose input sits on the boundary 0.625.
+
 ## 6. RT-safety and GPU resource lifetime review
 
 * **Render steady state.** `GpuShow::render` does no allocation in our code. Per-instance control
@@ -268,6 +454,7 @@ by ULPs at the pixel where the wrap lands.
   * A cold-start stall of 84 ms was seen once at the first GPU frames.
   * The engine API (`engine.status`) does not report which backend is active; only `doctor` and
     the log do.
+    **Completion:** fixed: `EngineStatus.backend` (`RenderBackendInfo { kind, adapter, reason }`).
 
 ## 7. Open items (not fixed here)
 

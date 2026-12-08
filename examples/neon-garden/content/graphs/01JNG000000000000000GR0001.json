@@ -1,0 +1,284 @@
+{
+  "schema": "luxgraph/graph@1.0.0",
+  "id": "01JNG000000000000000GR0001",
+  "name": "Plasma garden",
+  "nodes": {
+    "01JNG000000000000000ND0101": {
+      "id": "01JNG000000000000000ND0101",
+      "ty": "lux.gen.plasma@1",
+      "label": "Plasma",
+      "params": {
+        "scale": 1.2,
+        "speed": 0.06,
+        "stops": 3,
+        "color_1": [
+          0.9,
+          0.1,
+          0.6,
+          0.0
+        ],
+        "color_2": [
+          0.05,
+          0.6,
+          0.9,
+          0.0
+        ],
+        "color_3": [
+          1.0,
+          0.55,
+          0.05,
+          0.0
+        ],
+        "intensity": 0.8
+      },
+      "pos": [
+        0,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0102": {
+      "id": "01JNG000000000000000ND0102",
+      "ty": "lux.ctl.lfo@1",
+      "label": "Hue swing",
+      "params": {
+        "speed": 0.05,
+        "min": -0.15,
+        "max": 0.15
+      },
+      "pos": [
+        0,
+        200
+      ]
+    },
+    "01JNG000000000000000ND0103": {
+      "id": "01JNG000000000000000ND0103",
+      "ty": "lux.fx.hue_shift@1",
+      "label": "Hue",
+      "params": {
+        "mode": "oklch"
+      },
+      "pos": [
+        240,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0104": {
+      "id": "01JNG000000000000000ND0104",
+      "ty": "lux.struct.subgraph@1",
+      "label": "Rings",
+      "params": {
+        "size": 0.35
+      },
+      "pos": [
+        240,
+        200
+      ],
+      "subgraph": {
+        "Linked": {
+          "library": "01JNG000000000000000GR0006"
+        }
+      }
+    },
+    "01JNG000000000000000ND0105": {
+      "id": "01JNG000000000000000ND0105",
+      "ty": "lux.comp.over@1",
+      "label": "Rings over plasma",
+      "pos": [
+        480,
+        100
+      ]
+    },
+    "01JNG000000000000000ND0106": {
+      "id": "01JNG000000000000000ND0106",
+      "ty": "lux.fx.mirror@1",
+      "label": "Fold",
+      "params": {
+        "scope": "prop",
+        "mode": "fold"
+      },
+      "pos": [
+        720,
+        100
+      ]
+    },
+    "01JNG000000000000000ND0107": {
+      "id": "01JNG000000000000000ND0107",
+      "ty": "lux.struct.graph_output@1",
+      "label": "Out",
+      "pos": [
+        960,
+        100
+      ]
+    }
+  },
+  "edges": {
+    "01JNG000000000000000ED0101": {
+      "id": "01JNG000000000000000ED0101",
+      "from": {
+        "node": "01JNG000000000000000ND0101",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0103",
+        "port": {
+          "In": "in"
+        }
+      }
+    },
+    "01JNG000000000000000ED0102": {
+      "id": "01JNG000000000000000ED0102",
+      "from": {
+        "node": "01JNG000000000000000ND0102",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0103",
+        "port": {
+          "Param": "amount"
+        }
+      }
+    },
+    "01JNG000000000000000ED0103": {
+      "id": "01JNG000000000000000ED0103",
+      "from": {
+        "node": "01JNG000000000000000ND0104",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0105",
+        "port": {
+          "In": "fg"
+        }
+      }
+    },
+    "01JNG000000000000000ED0104": {
+      "id": "01JNG000000000000000ED0104",
+      "from": {
+        "node": "01JNG000000000000000ND0103",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0105",
+        "port": {
+          "In": "bg"
+        }
+      }
+    },
+    "01JNG000000000000000ED0105": {
+      "id": "01JNG000000000000000ED0105",
+      "from": {
+        "node": "01JNG000000000000000ND0105",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0106",
+        "port": {
+          "In": "in"
+        }
+      }
+    },
+    "01JNG000000000000000ED0106": {
+      "id": "01JNG000000000000000ED0106",
+      "from": {
+        "node": "01JNG000000000000000ND0106",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0107",
+        "port": {
+          "In": "in"
+        }
+      }
+    }
+  },
+  "settings": {
+    "seed": 1
+  },
+  "presets": {
+    "01JNG000000000000000PS0001": {
+      "id": "01JNG000000000000000PS0001",
+      "name": "Slow bloom",
+      "scope": {
+        "Nodes": [
+          "01JNG000000000000000ND0101"
+        ]
+      },
+      "values": [
+        {
+          "addr": {
+            "Node": {
+              "node": "01JNG000000000000000ND0101",
+              "param": "speed"
+            }
+          },
+          "value": 0.02
+        },
+        {
+          "addr": {
+            "Node": {
+              "node": "01JNG000000000000000ND0101",
+              "param": "intensity"
+            }
+          },
+          "value": 0.5
+        }
+      ],
+      "color": [
+        90,
+        140,
+        255
+      ]
+    },
+    "01JNG000000000000000PS0002": {
+      "id": "01JNG000000000000000PS0002",
+      "name": "Hot",
+      "scope": {
+        "Nodes": [
+          "01JNG000000000000000ND0101"
+        ]
+      },
+      "values": [
+        {
+          "addr": {
+            "Node": {
+              "node": "01JNG000000000000000ND0101",
+              "param": "speed"
+            }
+          },
+          "value": 0.4
+        },
+        {
+          "addr": {
+            "Node": {
+              "node": "01JNG000000000000000ND0101",
+              "param": "color_2"
+            }
+          },
+          "value": [
+            1.0,
+            0.15,
+            0.0,
+            0.0
+          ]
+        }
+      ],
+      "color": [
+        255,
+        80,
+        0
+      ]
+    }
+  }
+}

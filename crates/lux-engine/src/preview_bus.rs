@@ -8,6 +8,14 @@
 //! [`lux_api::StreamFrame`]s into each subscribing connection's sink at the stream's own rate.
 //! A full sink drops the frame and forces the next one to be a keyframe, so a slow client
 //! never stalls the thread or other clients.
+//!
+//! `node_tap` streams (01-10, 07 R14) use the [`PreviewTap::Node`] slots: Render copies each
+//! subscribed tap's materialized node output into its slot (see
+//! [`crate::node_tap::fill_node_taps`]), tagged with the slot binding's generation so frames
+//! of a reused slot never reach a new stream; the Preview thread rasterizes frame taps into
+//! front-view thumbnails ([`ThumbGeometry`], sent by Control per stage change through
+//! [`PreviewCmd::Geometry`]) or sends scalar taps as one `RgbaF32` texel, as kind-3 LXB1
+//! keyframes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,11 +31,15 @@ use lux_api::stream::pixels::{
 use lux_commands::ClientId;
 use lux_core::{Epoch, FrameIndex, MonoNs};
 
+use crate::node_tap::{
+    NodeTapView, ThumbGeometry, Thumbnailer, encode_node_frame, encode_node_payload, geometry_for,
+};
+
 /// Track taps with their own buffer (`Track(i)` for `i < TRACK_SLOTS`).
 pub const TRACK_SLOTS: u16 = 8;
 /// `node_tap` preview slots (`Node(i)` for `i < NODE_SLOTS`, 01-10). A slot is bound to one
-/// `(graph, node, port)` by Control; the compile materializes that output
-/// (`ShowCompiler::set_taps`) and Render copies it with [`fill_node_tap`].
+/// `(graph, node, port)` by Control ([`crate::node_tap::NodeTapRegistry`]); the compile
+/// materializes that output and Render copies it with [`crate::node_tap::fill_node_taps`].
 pub const NODE_SLOTS: u16 = 8;
 
 /// Tap selector (01 §10.8 pixels payload `tap`).
@@ -88,33 +100,6 @@ impl PreviewTap {
     }
 }
 
-/// Copies a node tap of a graph runtime into preview slot `slot` when it has subscribers
-/// (Render side, RT-safe: the frame buffers are preallocated). Returns whether a frame was
-/// published.
-pub fn fill_node_tap(
-    input: &mut PreviewInput,
-    slot: u16,
-    runtime: &lux_render::GraphRuntime,
-    node: lux_core::id::NodeId,
-    port: &str,
-) -> bool {
-    let tap = PreviewTap::Node(slot);
-    if !input.wants(tap) {
-        return false;
-    }
-    let Some(src) = runtime.tap_frame(node, port) else {
-        return false;
-    };
-    input.write(tap, |f| {
-        let n = src.r.len().min(f.rgba.len());
-        let at = |plane: &[f32], i: usize| plane.get(i).copied().unwrap_or(0.0);
-        for (i, px) in f.rgba.iter_mut().enumerate().take(n) {
-            *px = [at(src.r, i), at(src.g, i), at(src.b, i), at(src.w, i)];
-        }
-        f.len = u32::try_from(n).unwrap_or(u32::MAX);
-    })
-}
-
 /// Subscriber bitmask written by the Preview thread, read by Render each tick (Relaxed).
 #[derive(Debug, Default)]
 pub struct PreviewTaps(AtomicU64);
@@ -153,6 +138,11 @@ pub struct PreviewFrame {
     pub len: u32,
     /// Output frozen / blacked out (LXB1 flag bit4).
     pub frozen: bool,
+    /// `node_tap` slots: generation of the binding that wrote the frame (the Preview thread
+    /// drops frames of a previous owner of a reused slot); 0 for the other taps.
+    pub node_generation: u32,
+    /// `node_tap` slots: the frame holds one control value (`rgba[0]`) instead of pixels.
+    pub node_scalar: bool,
     /// Linear RGBW per pixel (PixelTable order).
     pub rgba: Box<[[f32; 4]]>,
 }
@@ -168,6 +158,8 @@ impl PreviewFrame {
             tap,
             len: 0,
             frozen: false,
+            node_generation: 0,
+            node_scalar: false,
             rgba: vec![[0.0; 4]; capacity].into_boxed_slice(),
         }
     }
@@ -298,6 +290,40 @@ pub enum PreviewCmd {
         /// Sink.
         sink: StreamSink,
     },
+    /// Open a `node_tap` stream reading preview slot `slot` (01-10).
+    OpenNodeTap {
+        /// Connection.
+        client: ClientId,
+        /// Stream id (per connection).
+        stream_id: u16,
+        /// Preview slot (`PreviewTap::Node(slot)`).
+        slot: u16,
+        /// Generation of the slot binding; frames of other generations are dropped.
+        generation: u32,
+        /// Thumbnail or scalar.
+        view: NodeTapView,
+        /// Rate.
+        rate_hz: f32,
+        /// Sink.
+        sink: StreamSink,
+    },
+    /// A `node_tap` stream got a new target or view (`stream.update {params}`): read
+    /// `slot` with `generation` from now on.
+    RetargetNodeTap {
+        /// Connection.
+        client: ClientId,
+        /// Stream.
+        stream_id: u16,
+        /// Preview slot.
+        slot: u16,
+        /// Generation of the new binding.
+        generation: u32,
+        /// Thumbnail or scalar.
+        view: NodeTapView,
+    },
+    /// Front-view pixel positions of a new stage (from the epoch they name on); the thread
+    /// keeps the newest few, so frames of the previous epoch still find theirs.
+    Geometry(Arc<ThumbGeometry>),
     /// `stream.update`.
     Update {
         /// Connection.
@@ -368,11 +394,103 @@ impl Stream {
     }
 }
 
+/// A `node_tap` stream (kind 3).
+struct NodeStream {
+    client: ClientId,
+    id: u16,
+    slot: u16,
+    generation: u32,
+    view: NodeTapView,
+    period: Duration,
+    due: Instant,
+    sink: StreamSink,
+    seq: u32,
+    last: Option<(Epoch, FrameIndex)>,
+    thumbs: Thumbnailer,
+}
+
+impl NodeStream {
+    const fn tap(&self) -> PreviewTap {
+        PreviewTap::Node(self.slot)
+    }
+}
+
+/// Stage geometries kept for thumbnails (the current and the previous stage, so frames
+/// rendered before a swap still rasterize).
+const GEOMETRIES: usize = 2;
+
 /// Reused conversion state.
 #[derive(Default)]
 struct Scratch {
     pixels: Vec<u8>,
     msgs: Vec<Arc<[u8]>>,
+}
+
+/// Everything the Preview thread serves.
+#[derive(Default)]
+struct Streams {
+    pixels: Vec<Stream>,
+    nodes: Vec<NodeStream>,
+    geometries: Vec<Arc<ThumbGeometry>>,
+}
+
+impl Streams {
+    fn mask(&self) -> u64 {
+        let px = self.pixels.iter().fold(0, |m, s| m | s.tap.bit());
+        self.nodes.iter().fold(px, |m, s| m | s.tap().bit())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pixels.is_empty() && self.nodes.is_empty()
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        let px = self.pixels.iter().map(|s| s.due);
+        px.chain(self.nodes.iter().map(|s| s.due)).min()
+    }
+}
+
+/// Encode the latest frame of a node tap and push it. Returns `false` if the sink is gone.
+fn serve_node(
+    stream: &mut NodeStream,
+    frame: &PreviewFrame,
+    geometries: &[Arc<ThumbGeometry>],
+    scratch: &mut Scratch,
+) -> bool {
+    let geom = geometry_for(geometries, frame.epoch, frame.pixels().len());
+    if !encode_node_payload(
+        stream.view,
+        frame,
+        geom,
+        &mut stream.thumbs,
+        &mut scratch.pixels,
+    ) {
+        return true;
+    }
+    scratch.msgs.clear();
+    if let Err(e) = encode_node_frame(
+        stream.id,
+        stream.seq,
+        frame,
+        &scratch.pixels,
+        &mut scratch.msgs,
+    ) {
+        tracing::warn!(stream = stream.id, error = %e, "node_tap frame not encoded");
+        return true;
+    }
+    stream.seq = stream.seq.wrapping_add(1);
+    for m in scratch.msgs.drain(..) {
+        match stream.sink.try_send(StreamFrame {
+            stream_id: stream.id,
+            bytes: m,
+        }) {
+            Ok(()) => {}
+            // Slow connection: drop the rest of this frame (every node frame is a keyframe).
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return true,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
+    true
 }
 
 /// Encode the latest frame for one stream and push it. Returns `false` if the sink is gone.
@@ -462,15 +580,13 @@ impl PreviewThread {
 }
 
 fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd>) {
-    let mut streams: Vec<Stream> = Vec::new();
+    let mut streams = Streams::default();
     let mut scratch = Scratch::default();
     loop {
         let now = Instant::now();
-        let wait = streams
-            .iter()
-            .map(|s| s.due.saturating_duration_since(now))
-            .min()
-            .unwrap_or(Duration::from_millis(250));
+        let wait = streams.next_due().map_or(Duration::from_millis(250), |d| {
+            d.saturating_duration_since(now)
+        });
         match rx.recv_timeout(wait) {
             Ok(cmd) => {
                 if !apply(cmd, &mut streams, &mut outputs) {
@@ -482,14 +598,14 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
                         return;
                     }
                 }
-                taps.store(streams.iter().fold(0, |m, s| m | s.tap.bit()));
+                taps.store(streams.mask());
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         let now = Instant::now();
         let mut gone = Vec::new();
-        for (i, s) in streams.iter_mut().enumerate() {
+        for (i, s) in streams.pixels.iter_mut().enumerate() {
             if s.due > now {
                 continue;
             }
@@ -506,9 +622,37 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
                 gone.push(i);
             }
         }
-        for i in gone.into_iter().rev() {
-            streams.swap_remove(i);
+        for i in gone.drain(..).rev() {
+            streams.pixels.swap_remove(i);
         }
+        let Streams {
+            nodes, geometries, ..
+        } = &mut streams;
+        for (i, s) in nodes.iter_mut().enumerate() {
+            if s.due > now {
+                continue;
+            }
+            s.due = (s.due + s.period).max(now);
+            let Some(frame) = outputs.latest(s.tap()) else {
+                continue;
+            };
+            // A reused slot: frames of the previous binding until the recompile lands.
+            if frame.node_generation != s.generation {
+                continue;
+            }
+            let key = (frame.epoch, frame.frame);
+            if s.last == Some(key) {
+                continue;
+            }
+            s.last = Some(key);
+            if !serve_node(s, frame, geometries, &mut scratch) {
+                gone.push(i);
+            }
+        }
+        for i in gone.into_iter().rev() {
+            streams.nodes.swap_remove(i);
+        }
+        taps.store(streams.mask());
         if streams.is_empty() {
             taps.store(0);
         }
@@ -517,7 +661,7 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
 }
 
 /// Apply a command; `false` to stop.
-fn apply(cmd: PreviewCmd, streams: &mut Vec<Stream>, outputs: &mut PreviewOutputs) -> bool {
+fn apply(cmd: PreviewCmd, streams: &mut Streams, outputs: &mut PreviewOutputs) -> bool {
     match cmd {
         PreviewCmd::Open {
             client,
@@ -526,8 +670,58 @@ fn apply(cmd: PreviewCmd, streams: &mut Vec<Stream>, outputs: &mut PreviewOutput
             rate_hz,
             sink,
         } => {
-            streams.retain(|s| !(s.client == client && s.id == stream_id));
-            streams.push(Stream::new(client, stream_id, params, rate_hz, sink));
+            close_stream(streams, client, stream_id);
+            streams
+                .pixels
+                .push(Stream::new(client, stream_id, params, rate_hz, sink));
+        }
+        PreviewCmd::OpenNodeTap {
+            client,
+            stream_id,
+            slot,
+            generation,
+            view,
+            rate_hz,
+            sink,
+        } => {
+            close_stream(streams, client, stream_id);
+            streams.nodes.push(NodeStream {
+                client,
+                id: stream_id,
+                slot,
+                generation,
+                view,
+                period: period(rate_hz),
+                due: Instant::now(),
+                sink,
+                seq: 0,
+                last: None,
+                thumbs: Thumbnailer::default(),
+            });
+        }
+        PreviewCmd::RetargetNodeTap {
+            client,
+            stream_id,
+            slot,
+            generation,
+            view,
+        } => {
+            if let Some(s) = streams
+                .nodes
+                .iter_mut()
+                .find(|s| s.client == client && s.id == stream_id)
+            {
+                s.slot = slot;
+                s.generation = generation;
+                s.view = view;
+                s.last = None;
+            }
+        }
+        PreviewCmd::Geometry(g) => {
+            streams.geometries.push(g);
+            streams.geometries.sort_by_key(|g| g.epoch);
+            let excess = streams.geometries.len().saturating_sub(GEOMETRIES);
+            streams.geometries.drain(..excess);
         }
         PreviewCmd::Update {
             client,
@@ -537,6 +731,7 @@ fn apply(cmd: PreviewCmd, streams: &mut Vec<Stream>, outputs: &mut PreviewOutput
             params,
         } => {
             if let Some(s) = streams
+                .pixels
                 .iter_mut()
                 .find(|s| s.client == client && s.id == stream_id)
             {
@@ -552,23 +747,47 @@ fn apply(cmd: PreviewCmd, streams: &mut Vec<Stream>, outputs: &mut PreviewOutput
                     s.encoder.force_keyframe();
                     s.last = None;
                 }
+            } else if let Some(s) = streams
+                .nodes
+                .iter_mut()
+                .find(|s| s.client == client && s.id == stream_id)
+            {
+                if let Some(r) = rate_hz {
+                    s.period = period(r);
+                }
+                if force_keyframe {
+                    s.last = None;
+                }
             }
         }
-        PreviewCmd::Close { client, stream_id } => {
-            streams.retain(|s| !(s.client == client && s.id == stream_id));
+        PreviewCmd::Close { client, stream_id } => close_stream(streams, client, stream_id),
+        PreviewCmd::CloseClient { client } => {
+            streams.pixels.retain(|s| s.client != client);
+            streams.nodes.retain(|s| s.client != client);
         }
-        PreviewCmd::CloseClient { client } => streams.retain(|s| s.client != client),
         PreviewCmd::ReplaceOutputs(new) => {
             // The old outputs are dropped here, on the Preview thread (non-RT).
             *outputs = new;
-            for s in streams.iter_mut() {
+            for s in &mut streams.pixels {
                 s.encoder.force_keyframe();
+                s.last = None;
+            }
+            for s in &mut streams.nodes {
                 s.last = None;
             }
         }
         PreviewCmd::Shutdown => return false,
     }
     true
+}
+
+fn close_stream(streams: &mut Streams, client: ClientId, stream_id: u16) {
+    streams
+        .pixels
+        .retain(|s| !(s.client == client && s.id == stream_id));
+    streams
+        .nodes
+        .retain(|s| !(s.client == client && s.id == stream_id));
 }
 
 #[cfg(test)]

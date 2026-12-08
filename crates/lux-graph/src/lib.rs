@@ -18,6 +18,7 @@
 //!
 //! **Owner:** graph agent (`caps`: gpu agent). Skeleton by Foundation.
 
+pub mod autoconv;
 pub mod caps;
 pub mod compile;
 pub mod context;

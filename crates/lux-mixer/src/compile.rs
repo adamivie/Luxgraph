@@ -11,7 +11,6 @@
 //! insert scratch frame. Content strips without scope and inserts alias their instance output.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use lux_core::Diagnostic;
 use lux_core::id::{BusId, ClipId, IdMap, InsertId, TrackId};
@@ -29,6 +28,7 @@ use crate::program::{
     StripKind, StripRt, StripValues,
 };
 use crate::routing::{InsertRt, RoutingTables, SendRt, SendTap};
+use crate::scope::{ScopeError, StageScopes};
 
 /// Default dezipper time of continuous strip params (opacity, intensity, grand master, send
 /// amounts, insert dry/wet), in ms (05 §7.1 uses the same 10 ms default for faders).
@@ -79,28 +79,23 @@ pub trait InstanceLookup {
     fn insert(&self, insert: InsertId) -> Option<u32>;
 }
 
-/// Resolves track scopes to per-pixel masks (05 §6.1); see [`crate::scope::StageScopes`].
-pub trait ScopeResolver {
-    /// One weight in `[0, 1]` per stage pixel.
-    ///
-    /// # Errors
-    /// A human-readable reason (becomes an [`codes::SCOPE_UNRESOLVED`] diagnostic).
-    fn mask(&self, scope: &TrackScope) -> Result<Arc<[f32]>, String>;
-}
-
 /// Inputs of [`compile_mixer_with`] besides the document.
 #[derive(Clone, Copy)]
 pub struct MixerCompileCx<'a> {
     /// Graph instances.
     pub instances: &'a dyn InstanceLookup,
     /// Scope resolution (`None`: scoped strips contribute nothing, with a diagnostic).
-    pub scopes: Option<&'a dyn ScopeResolver>,
+    pub scopes: Option<&'a dyn StageScopes>,
+    /// Stage pixel count, when known: scope masks of another length are rejected (the strip
+    /// is silent) instead of reaching the executor.
+    pub pixels: Option<usize>,
 }
 
 impl std::fmt::Debug for MixerCompileCx<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MixerCompileCx")
             .field("scopes", &self.scopes.is_some())
+            .field("pixels", &self.pixels)
             .finish_non_exhaustive()
     }
 }
@@ -151,6 +146,7 @@ pub fn compile_mixer(
         MixerCompileCx {
             instances: &lookup,
             scopes: None,
+            pixels: None,
         },
     )
 }
@@ -723,7 +719,11 @@ impl<'d, 'p, 'c> Compiler<'d, 'p, 'c> {
             );
             return Err(());
         };
-        match resolver.mask(&key) {
+        let mask = resolver.mask(&key).and_then(|w| match self.cx.pixels {
+            Some(want) if w.len() != want => Err(ScopeError::Length { got: w.len(), want }),
+            _ => Ok(w),
+        });
+        match mask {
             Ok(weights) => {
                 if weights.iter().all(|w| *w <= 0.0) {
                     self.diagnostics.push(

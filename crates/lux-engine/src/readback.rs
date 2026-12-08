@@ -9,8 +9,11 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwapOption;
 use lux_api::ReadbackSnapshot;
 use lux_api::control::TransportView;
+use lux_api::proto::{MeterLevels, MetersMsg, StripMeterMsg};
 use lux_core::rt::SlotState;
 use lux_core::{Epoch, FrameIndex, MonoNs};
+use lux_mixer::program::{MixerProgram, StripKind};
+use lux_mixer::{MeterBlock, StripMeter};
 use lux_show::transport::{PlayStateTag, TransportSnapshot};
 
 /// Maximum republish rate of the API view (01 §5.6: ≤ 30 Hz).
@@ -35,6 +38,13 @@ pub struct Readback {
     pub bta_needed: bool,
     /// Transport.
     pub transport: Option<TransportSnapshot>,
+    /// Strip and master meters of the frame (05-11; preallocated per strip).
+    pub meters: MeterBlock,
+    /// `meters` holds this frame's values (false: the backend had none yet).
+    pub have_meters: bool,
+    /// Document path of each meter strip (`/tracks/{id}`, `/buses/{id}`, `/master`), set by
+    /// Control when it sizes the buffer; Render never touches it.
+    pub strip_paths: Arc<[String]>,
 }
 
 impl Readback {
@@ -51,6 +61,37 @@ impl Readback {
             arr_mask: vec![0; words].into_boxed_slice(),
             bta_needed: false,
             transport: None,
+            meters: MeterBlock::default(),
+            have_meters: false,
+            strip_paths: Arc::from([]),
+        }
+    }
+
+    /// Preallocate for `slots` slots and the meter strips named by `strip_paths` (see
+    /// [`strip_paths`]).
+    #[must_use]
+    pub fn for_show(slots: usize, strip_paths: Arc<[String]>) -> Self {
+        Self {
+            meters: MeterBlock {
+                strips: vec![StripMeter::default(); strip_paths.len()].into_boxed_slice(),
+                ..MeterBlock::default()
+            },
+            strip_paths,
+            ..Self::with_capacity(slots)
+        }
+    }
+
+    /// Copies this frame's meters (Render, tick end). RT-safe: bounded copy, no allocation;
+    /// a block of another strip count (an epoch this buffer was not sized for) is ignored.
+    pub fn fill_meters(&mut self, meters: Option<&MeterBlock>) {
+        match meters {
+            Some(m) if m.strips.len() == self.meters.strips.len() => {
+                self.meters.strips.copy_from_slice(&m.strips);
+                self.meters.master_pre = m.master_pre;
+                self.meters.master_post = m.master_post;
+                self.have_meters = true;
+            }
+            _ => self.have_meters = false,
         }
     }
 
@@ -111,7 +152,33 @@ impl Readback {
                 at_ns: self.frame_time.0,
             },
         );
+        let levels = |m: &StripMeter| MeterLevels {
+            mean: m.mean,
+            peak: m.peak,
+            color: m.color_avg,
+        };
+        let meters =
+            (self.have_meters && self.strip_paths.len() == self.meters.strips.len()).then(|| {
+                Arc::new(MetersMsg {
+                    epoch: self.epoch.0,
+                    strips: self
+                        .strip_paths
+                        .iter()
+                        .zip(self.meters.strips.iter())
+                        // Unnamed strips (the master, metered as `master_pre` /
+                        // `master_post`) are not listed.
+                        .filter(|(path, _)| !path.is_empty())
+                        .map(|(path, m)| StripMeterMsg {
+                            path: path.clone(),
+                            levels: levels(m),
+                        })
+                        .collect(),
+                    master_pre: levels(&self.meters.master_pre),
+                    master_post: levels(&self.meters.master_post),
+                })
+            });
         ReadbackSnapshot {
+            meters,
             epoch: self.epoch,
             frame: self.frame,
             frame_time: self.frame_time,
@@ -132,6 +199,33 @@ pub type ReadbackOutput = triple_buffer::Output<Readback>;
 #[must_use]
 pub fn readback_buffer(slots: usize) -> (ReadbackInput, ReadbackOutput) {
     triple_buffer::triple_buffer(&Readback::with_capacity(slots))
+}
+
+/// [`readback_buffer`] with meters for the strips named by `strip_paths`.
+#[must_use]
+pub fn readback_buffer_for(
+    slots: usize,
+    strip_paths: Arc<[String]>,
+) -> (ReadbackInput, ReadbackOutput) {
+    triple_buffer::triple_buffer(&Readback::for_show(slots, strip_paths))
+}
+
+/// Document path of each strip of `program`, in meter order (empty for the master strip,
+/// which [`MetersMsg`] reports as `master_pre` / `master_post` instead of a strip).
+#[must_use]
+pub fn strip_paths(program: &MixerProgram) -> Arc<[String]> {
+    program
+        .strips
+        .iter()
+        .map(|s| match (s.kind, s.track, s.bus) {
+            (StripKind::Bus, _, Some(b)) => format!("/buses/{b}"),
+            // The master strip's own meter slot is never filled: the master is metered as
+            // `master_pre` / `master_post`, so it gets no path and is not listed.
+            (StripKind::Master, _, _) => String::new(),
+            (_, Some(t), _) => format!("/tracks/{t}"),
+            _ => String::new(),
+        })
+        .collect()
 }
 
 /// Control-side republisher of the C8 readback (01 §5.6): turns the newest Render readback
@@ -226,6 +320,36 @@ mod tests {
         assert_eq!(snap.live_mask[1], 0b10);
         assert!(!snap.transport.playing);
         assert_eq!(snap.transport.at_ns, 1234);
+        assert!(snap.meters.is_none());
+    }
+
+    #[test]
+    fn meters_are_copied_and_named() {
+        let mut rb = Readback::for_show(2, Arc::from(vec!["/tracks/a".to_owned(), String::new()]));
+        let m = |v: f32| StripMeter {
+            mean: v,
+            peak: 2.0 * v,
+            color_avg: [v; 3],
+        };
+        let block = MeterBlock {
+            strips: vec![m(0.25), m(0.0)].into_boxed_slice(),
+            master_pre: m(0.5),
+            master_post: m(0.75),
+        };
+        rb.fill_meters(Some(&block));
+        let snap = rb.to_snapshot();
+        let got = snap.meters.expect("meters");
+        assert_eq!(got.strips[0].path, "/tracks/a");
+        assert_eq!(got.strips[0].levels.peak, 0.5);
+        assert_eq!(
+            got.strips.len(),
+            1,
+            "the unnamed master strip is not listed"
+        );
+        assert_eq!(got.master_post.mean, 0.75);
+        // Another epoch's strip count is ignored, never partially copied.
+        rb.fill_meters(Some(&MeterBlock::default()));
+        assert!(rb.to_snapshot().meters.is_none());
     }
 
     #[test]

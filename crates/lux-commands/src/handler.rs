@@ -48,6 +48,20 @@ pub trait NodeCatalog: Send + Sync {
             live: None,
         })
     }
+
+    /// Validate a WGSL shader node source (02 §10: directives, naga parse and validation,
+    /// entry point) and make its node type known; returns the type id
+    /// (`user.shader:<sha256>`). An `Err` carries the human-readable error with its line and
+    /// column.
+    ///
+    /// The default implementation supports no shader nodes.
+    ///
+    /// # Errors
+    /// The shader's error text.
+    fn prepare_shader(&self, source: &str) -> Result<String, String> {
+        let _ = source;
+        Err("shader nodes are not supported by this node catalog".to_owned())
+    }
 }
 
 /// Outcome of [`NodeCatalog::check_param`].

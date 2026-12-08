@@ -16,6 +16,7 @@ pub mod set;
 pub mod stage;
 mod stage_m1e;
 mod stage_org;
+pub mod subgraph;
 pub(crate) mod util;
 
 use lux_model::Document;

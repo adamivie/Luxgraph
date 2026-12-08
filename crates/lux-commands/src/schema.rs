@@ -413,8 +413,9 @@ pub(crate) fn classify(doc: &Document, anchor: Anchor, rest: &[Seg]) -> Class {
                         class.coalesce = CoalesceKind::Rename;
                     }
                 }
-                GraphField::Meta | GraphField::Ui => {}
-                GraphField::Kind
+                GraphField::Meta | GraphField::Ui | GraphField::Presets => {}
+                GraphField::Exposed
+                | GraphField::Kind
                 | GraphField::Interface
                 | GraphField::Settings
                 | GraphField::Schema

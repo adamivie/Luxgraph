@@ -1,6 +1,6 @@
 //! Graph instance identity (02 §4.2, errata E9).
 
-use lux_core::id::{ClipId, InsertId, ModulatorId, TrackId};
+use lux_core::id::{ClipId, GraphId, InsertId, ModulatorId, TrackId};
 use serde::{Deserialize, Serialize};
 
 /// Owner of a graph instance; instances never share runtime state. 02 is the single owner of
@@ -33,6 +33,17 @@ pub enum GraphOwner {
         /// Modulator.
         id: ModulatorId,
     },
+    /// Editor preview of a graph that nothing else plays (`node_tap`, 01 §10.8, 07 R14):
+    /// created by the engine for an API session while it has preview taps open on `graph`,
+    /// never mixed, released when the session's last tap on the graph closes. The graph is
+    /// part of the identity so one session can preview several graphs without their state
+    /// keys colliding (M1d-interfaces, Completion: tap).
+    Preview {
+        /// API session (connection) that opened the taps.
+        session: u64,
+        /// Previewed graph.
+        graph: GraphId,
+    },
 }
 
 impl GraphOwner {
@@ -58,6 +69,11 @@ impl GraphOwner {
             Self::Modulator { id } => {
                 h.byte(4);
                 h.u128(id.to_u128());
+            }
+            Self::Preview { session, graph } => {
+                h.byte(5);
+                h.u128(u128::from(session));
+                h.u128(graph.to_u128());
             }
         }
         GraphInstanceId(h.0)
@@ -92,6 +108,40 @@ mod tests {
     use lux_core::id::Id;
 
     use super::*;
+
+    #[test]
+    fn preview_identity_depends_on_session_and_graph() {
+        let (g, h) = (Id::from_u128(7), Id::from_u128(8));
+        let a = GraphOwner::Preview {
+            session: 1,
+            graph: g,
+        };
+        assert_eq!(a.instance_id(), a.instance_id());
+        assert_ne!(
+            a.instance_id(),
+            GraphOwner::Preview {
+                session: 2,
+                graph: g
+            }
+            .instance_id()
+        );
+        assert_ne!(
+            a.instance_id(),
+            GraphOwner::Preview {
+                session: 1,
+                graph: h
+            }
+            .instance_id()
+        );
+        // Tag 5 never collides with the encodings of tags 1-4 of the same ids.
+        assert_ne!(
+            a.instance_id(),
+            GraphOwner::Modulator {
+                id: Id::from_u128(7)
+            }
+            .instance_id()
+        );
+    }
 
     #[test]
     fn voice_changes_identity() {

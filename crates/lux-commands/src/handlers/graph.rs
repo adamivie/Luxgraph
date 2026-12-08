@@ -19,7 +19,7 @@ use super::util::{
     CLAMPED, check_strings, coalesce_key, ensure_new, id_occurrences, idx, object, out_of_range,
     take_id, uidx,
 };
-use crate::command::{Command, GraphCommand, NodeMove};
+use crate::command::{Command, GraphCommand, GraphOrder, NodeMove};
 use crate::handler::{
     Applied, ApplyCx, Change, CmdError, CommandHandler, ParamCheckError, ValidationReason,
 };
@@ -46,39 +46,39 @@ impl CommandHandler for GraphHandler {
     }
 }
 
-fn graph_path(g: GraphId) -> DocPath {
+pub(super) fn graph_path(g: GraphId) -> DocPath {
     DocPath::root().key("graphs").key(g.to_string())
 }
-fn node_path(g: GraphId, n: NodeId) -> DocPath {
+pub(super) fn node_path(g: GraphId, n: NodeId) -> DocPath {
     graph_path(g).key("nodes").key(n.to_string())
 }
-fn edge_path(g: GraphId, e: EdgeId) -> DocPath {
+pub(super) fn edge_path(g: GraphId, e: EdgeId) -> DocPath {
     graph_path(g).key("edges").key(e.to_string())
 }
 
-fn dangling<T>(id: lux_core::Id<T>) -> ValidationReason {
+pub(super) fn dangling<T>(id: lux_core::Id<T>) -> ValidationReason {
     ValidationReason::DanglingId { id: id.cast() }
 }
 
-fn graph_ref(doc: &Document, g: GraphId) -> Result<&Graph, ValidationReason> {
+pub(super) fn graph_ref(doc: &Document, g: GraphId) -> Result<&Graph, ValidationReason> {
     doc.graphs
         .get(&g)
         .map(AsRef::as_ref)
         .ok_or_else(|| dangling(g))
 }
 
-fn graph_mut(doc: &mut Document, g: GraphId) -> Result<&mut Graph, ValidationReason> {
+pub(super) fn graph_mut(doc: &mut Document, g: GraphId) -> Result<&mut Graph, ValidationReason> {
     view::graph_mut(doc, g).ok_or_else(|| dangling(g))
 }
 
-fn structural(g: GraphId) -> DirtySet {
+pub(super) fn structural(g: GraphId) -> DirtySet {
     let mut d = schema::graph_dirt(g);
     d.classes |= DirtyClass::PARAM_TABLE;
     d
 }
 
 /// Decode an entity payload with the "requested ⊆ stored" check.
-fn decode_entity<T: serde::Serialize + serde::de::DeserializeOwned>(
+pub(super) fn decode_entity<T: serde::Serialize + serde::de::DeserializeOwned>(
     v: Value,
     path: &DocPath,
 ) -> Result<T, ValidationReason> {
@@ -93,7 +93,7 @@ fn decode_entity<T: serde::Serialize + serde::de::DeserializeOwned>(
     Ok(t)
 }
 
-fn valid_param_key(k: &str) -> bool {
+pub(super) fn valid_param_key(k: &str) -> bool {
     !k.is_empty()
         && k.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
@@ -108,6 +108,13 @@ fn check_node(
 ) -> Result<(), ValidationReason> {
     if cx.replay {
         return Ok(());
+    }
+    if node
+        .ty
+        .0
+        .starts_with(lux_model::doc::graph::SHADER_TYPE_PREFIX)
+    {
+        super::subgraph::prepare_shader_node(node, path, cx)?;
     }
     if !cx.catalog.has_type(&node.ty.0) {
         return Err(ValidationReason::UnknownNodeType {
@@ -124,7 +131,7 @@ fn check_node(
 }
 
 /// Catalog check with error mapping and the L3 policy. Returns `(stored, live)`.
-fn check_param_value(
+pub(super) fn check_param_value(
     cx: &mut ApplyCx<'_>,
     ty: &str,
     key: &str,
@@ -180,6 +187,11 @@ pub(crate) fn set_param(
         return Err(ValidationReason::NoSuchPath { path });
     }
     let ty = node.ty.0.clone();
+    // A subgraph node's params (other than its `graph` link) are the exposed params of its
+    // content (02 §4.3).
+    if ty == lux_model::doc::graph::SUBGRAPH_NODE && key != "graph" {
+        return super::subgraph::set_exposed(doc, g, n, key, value, expect, cx);
+    }
     let pkey = ParamKey(SmolStr::new(key));
     let old = node.params.get(&pkey).map(|v| v.0.clone());
     if let Some(expect) = expect {
@@ -278,7 +290,7 @@ pub(crate) fn set_param(
 
 /// D2 for the node and edge ids of a graph payload: new ids must not exist anywhere else.
 /// `allowed` are ids the replaced graph already held.
-fn check_graph_ids(
+pub(super) fn check_graph_ids(
     doc: &Document,
     g: &Graph,
     allowed: &BTreeSet<u128>,
@@ -371,7 +383,7 @@ fn check_edge_shape(e: &Edge, path: &DocPath) -> Result<(), ValidationReason> {
     Ok(())
 }
 
-fn ids_of(g: &Graph) -> impl Iterator<Item = crate::envelope::AnyId> + '_ {
+pub(super) fn ids_of(g: &Graph) -> impl Iterator<Item = crate::envelope::AnyId> + '_ {
     std::iter::once(any(g.id))
         .chain(g.nodes.keys().map(|k| any(*k)))
         .chain(g.edges.keys().map(|k| any(*k)))
@@ -465,6 +477,11 @@ fn apply_graph(
                     message: format!("graph {id} is played by track {}", t.id),
                 });
             }
+            if let Some(user) = super::subgraph::linked_by(doc, *id) {
+                return Err(ValidationReason::Invariant {
+                    message: format!("graph {id} is linked by subgraph node {user}"),
+                });
+            }
             let old = view::to_json(g, &graph_path(*id))?;
             a.touched.extend(ids_of(g));
             doc.graphs.remove(id);
@@ -474,7 +491,7 @@ fn apply_graph(
             }];
             a.dirty = structural(*id);
         }
-        GraphCommand::ReplaceGraph { graph } => {
+        GraphCommand::ReplaceGraph { graph, order } => {
             let base = DocPath::root().key("graphs");
             let mut v = graph.clone();
             let id: GraphId = match object(&mut v, &base)?.get("id").and_then(Value::as_str) {
@@ -493,10 +510,17 @@ fn apply_graph(
             let old = view::to_json(old_graph, &graph_path(id))?;
             let allowed: BTreeSet<u128> = ids_of(old_graph).map(lux_core::Id::to_u128).collect();
             a.touched.extend(ids_of(old_graph));
-            let (g, _) = decode_graph(doc, &mut v, cx, &allowed, Some(id))?;
+            let old_order = GraphOrder::of(old_graph);
+            let (mut g, _) = decode_graph(doc, &mut v, cx, &allowed, Some(id))?;
+            if let Some(order) = order {
+                order.apply(&mut g);
+            }
             a.touched.extend(ids_of(&g));
             doc.graphs.insert(id, std::sync::Arc::new(g));
-            a.inverse = smallvec![Command::Graph(GraphCommand::ReplaceGraph { graph: old })];
+            a.inverse = smallvec![Command::Graph(GraphCommand::ReplaceGraph {
+                graph: old,
+                order: Some(old_order),
+            })];
             a.changes = smallvec![Change::Upsert {
                 path: graph_path(id)
             }];
@@ -689,6 +713,18 @@ fn apply_graph(
             ids.dedup();
             ids.push(g.to_string());
             a.coalesce_key = Some(coalesce_key(cx, CoalesceKind::MoveNode, ids));
+        }
+        GraphCommand::SetSubgraph { .. }
+        | GraphCommand::ExposeParam { .. }
+        | GraphCommand::UnexposeParam { .. }
+        | GraphCommand::GroupIntoSubgraph { .. }
+        | GraphCommand::ExplodeSubgraph { .. }
+        | GraphCommand::SavePreset { .. }
+        | GraphCommand::DeletePreset { .. }
+        | GraphCommand::RecallPreset { .. }
+        | GraphCommand::ApplyNodePreset { .. }
+        | GraphCommand::SetShaderSource { .. } => {
+            return super::subgraph::apply(doc, cmd, cx);
         }
         GraphCommand::SetBypass {
             graph: g,

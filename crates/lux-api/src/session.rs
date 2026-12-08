@@ -1129,6 +1129,10 @@ impl Conn {
                 let p: GraphTypesParams = parse(params)?;
                 self.control_default(RequestBody::GraphTypes(p), want)
             }
+            "graph.diagnostics" => {
+                let p: crate::proto::GraphDiagnosticsParams = parse(params)?;
+                self.control_default(RequestBody::GraphDiagnostics(p), want)
+            }
             "stage.pixel_geometry" => {
                 let p: PixelGeometryParams = parse(params)?;
                 p.sections()?;
@@ -1182,14 +1186,15 @@ impl Conn {
             "stream.open" => {
                 let p: StreamOpenParams = parse(params)?;
                 let stream_id = self.alloc_stream_id()?;
-                self.open_stream_with_id(
-                    stream_id,
-                    StreamSpec {
-                        kind: p.kind,
-                        rate_hz: p.rate_hz,
-                        params: p.params,
-                    },
-                )?;
+                let spec = StreamSpec {
+                    kind: p.kind,
+                    rate_hz: p.rate_hz,
+                    params: p.params,
+                };
+                if spec.kind == StreamKind::NodeTap {
+                    return self.open_node_tap(stream_id, spec);
+                }
+                self.open_stream_with_id(stream_id, spec)?;
                 Reply::Now(Ok(to_json(&StreamOpenResult { stream_id })))
             }
             "stream.update" => {
@@ -1341,6 +1346,75 @@ impl Conn {
         }
         self.client.add_stream(OpenStream { stream_id, spec });
         Ok(())
+    }
+
+    /// `stream.open {kind: "node_tap"}` (01-10): unlike the other kinds the reply waits for
+    /// Control, which validates the target (graph, node, port, instance) and allocates a
+    /// preview slot, so a bad tap is an error response rather than a later `client.error`.
+    /// A refused (or timed-out) open forgets the stream again; a timed-out one is also
+    /// closed on the engine side in case Control accepts it late.
+    fn open_node_tap(&mut self, stream_id: u16, spec: StreamSpec) -> Result<Reply, LuxError> {
+        if !(spec.rate_hz.is_finite() && spec.rate_hz > 0.0 && spec.rate_hz <= 240.0) {
+            return Err(LuxError::invalid_params("rate_hz must be within (0, 240]"));
+        }
+        let _: NodeTapParams = parse(spec.params.clone())?;
+        self.client.add_stream(OpenStream {
+            stream_id,
+            spec: spec.clone(),
+        });
+        let sent = dispatch::send(
+            self.ctx.engine.as_ref(),
+            &self.caller,
+            RequestBody::StreamOpen {
+                stream_id,
+                spec,
+                sink: self.stream_tx.clone(),
+            },
+            true,
+        );
+        let rx = match sent {
+            Ok(Some(rx)) => rx,
+            Ok(None) => {
+                self.client.remove_stream(stream_id);
+                return Err(LuxError::internal(
+                    "stream.open sent without a reply channel",
+                ));
+            }
+            Err(e) => {
+                self.client.remove_stream(stream_id);
+                return Err(e);
+            }
+        };
+        let client = Arc::clone(&self.client);
+        let ctx = Arc::clone(&self.ctx);
+        let caller = self.caller.clone();
+        let timeout = Duration::from_millis(u64::from(self.ctx.config.request_timeout_ms));
+        Ok(Reply::Later(Box::pin(async move {
+            let r = match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(r)) => r.map(|_| ()),
+                Ok(Err(_)) => Err(LuxError::internal("the control thread dropped a request")),
+                Err(_) => {
+                    // Control may still open it: close it there too.
+                    let _ = dispatch::send(
+                        ctx.engine.as_ref(),
+                        &caller,
+                        RequestBody::StreamClose { stream_id },
+                        false,
+                    );
+                    Err(LuxError::Busy {
+                        retry_after_ms: 1000,
+                    })
+                }
+            };
+            match r {
+                Ok(()) => Ok(to_json(&StreamOpenResult { stream_id })),
+                Err(e) => {
+                    client.remove_stream(stream_id);
+                    client.outbox.drop_stream(stream_id);
+                    Err(e)
+                }
+            }
+        })))
     }
 
     fn update_stream(&mut self, p: StreamUpdateParams, want: bool) -> Result<Reply, LuxError> {

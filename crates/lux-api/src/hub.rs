@@ -236,6 +236,7 @@ struct Cache {
     diag: Option<String>,
     history: Option<String>,
     live_state: Option<LiveStateMsg>,
+    meters: Option<Arc<crate::proto::MetersMsg>>,
     devices: Option<String>,
 }
 
@@ -816,6 +817,9 @@ impl Hub {
 
     /// Publish `live.state` from a readback view if it changed (called at ≤ 30 Hz).
     pub fn publish_live_state(&self, rb: &ReadbackSnapshot) {
+        if let Some(m) = &rb.meters {
+            self.publish_meters(m);
+        }
         let live_slots: Vec<u32> = rb
             .live_mask
             .iter()
@@ -844,6 +848,18 @@ impl Hub {
             st.cache.live_state = Some(msg.clone());
         }
         self.broadcast(Topic::LiveState, &note(Topic::LiveState, &msg));
+    }
+
+    /// Publishes `meters` (latest-wins) unless it is the snapshot already published.
+    pub fn publish_meters(&self, m: &Arc<crate::proto::MetersMsg>) {
+        {
+            let mut st = lock(&self.state);
+            if st.cache.meters.as_ref().is_some_and(|c| Arc::ptr_eq(c, m)) {
+                return;
+            }
+            st.cache.meters = Some(Arc::clone(m));
+        }
+        self.broadcast(Topic::Meters, &note(Topic::Meters, m.as_ref()));
     }
 
     /// Drop expired detached sessions.

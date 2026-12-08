@@ -526,6 +526,24 @@ impl MixerProgram {
             .and_then(|i| u16::try_from(i).ok())
     }
 
+    /// The mixer frame the insert chain holding effect instance `instance` processes in place
+    /// (the effect's input; `None`: no insert runs that instance).
+    #[must_use]
+    pub fn insert_io(&self, instance: u32) -> Option<FrameSlot> {
+        self.ops.iter().find_map(|op| match *op {
+            MixOp::Inserts { strip, io, .. } => {
+                let span = self.strips.get(usize::from(strip))?.inserts.range();
+                self.routing
+                    .inserts
+                    .get(span)?
+                    .iter()
+                    .any(|i| i.instance == Some(instance))
+                    .then_some(io)
+            }
+            _ => None,
+        })
+    }
+
     /// Checks the structural invariants documented on this module.
     ///
     /// # Errors

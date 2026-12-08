@@ -1,0 +1,560 @@
+//! The M1d showcase project (`examples/neon-garden`) end to end.
+//!
+//! The running engine exercises every M1d completion on the same document:
+//!
+//! * M1 catalogue nodes (fields, generators, strand and line effects, Fire2012, converters and
+//!   the Texture path with `conv.field_to_tex` → `conv.project` plus an implicit
+//!   `field.tex_as_field`);
+//! * the mixer runtime: an insert effect on a track and on a return bus, clip slots launched
+//!   live, feathered track scopes, a post-fader send, and meters on the `meters` topic;
+//! * `node_tap` streams of nodes in the played graphs;
+//! * a linked subgraph with an exposed param (mapped through its curve into the expanded
+//!   inner node), graph presets recalled as one undoable edit, and a WGSL shader node whose
+//!   source is hot-reloaded from a file relative to the project.
+//!
+//! The WebSocket sessions run on the CPU backend and on the GPU backend (`GpuMode::Require`,
+//! lavapipe in CI; skipped with a banner without an adapter unless `LUX_REQUIRE_GPU=1`). The
+//! offline test checks that both backends render the project identically through the real
+//! Render tick, with each instance on the backend it is expected to use.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+mod gpu_parity;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::ws::{Client, NodeFrame, Served, backend_options};
+use common::{Capture, Ports, TempDir, copy_dir, retarget};
+use gpu_parity::{assert_parity, prepared, render};
+use lux_core::id::NodeId;
+use lux_core::rt::{ControlEvent, RtGuardAlloc, SourceTag};
+use lux_engine::gpu_show::GpuInstance;
+use lux_engine::{GpuMode, Offline};
+use lux_graph::GraphOwner;
+use lux_graph::caps::BackendKind;
+use lux_model::ParamPath;
+use lux_model::doc::graph::derived_node_id;
+use lux_render::gpu::testenv::gpu_or_skip;
+
+use serde_json::{Value, json};
+
+/// Counts allocations inside real-time sections, so the engine's `rt_violations` (asserted 0
+/// after the API run) are measured here and not vacuously zero.
+#[global_allocator]
+static GLOBAL: RtGuardAlloc = RtGuardAlloc::system();
+
+/// Ids of `examples/neon-garden`.
+mod ids {
+    pub(crate) const T_PLASMA: &str = "01JNG000000000000000TR0001";
+    pub(crate) const T_PROJECTOR: &str = "01JNG000000000000000TR0002";
+    pub(crate) const T_FIRE: &str = "01JNG000000000000000TR0003";
+    pub(crate) const BUS: &str = "01JNG000000000000000BS0001";
+    pub(crate) const G_PLASMA: &str = "01JNG000000000000000GR0001";
+    pub(crate) const G_PROJECTOR: &str = "01JNG000000000000000GR0002";
+    pub(crate) const G_FIRE: &str = "01JNG000000000000000GR0003";
+    pub(crate) const G_STROBE: &str = "01JNG000000000000000GR0004";
+    pub(crate) const G_TRAILS: &str = "01JNG000000000000000GR0005";
+    pub(crate) const G_RINGS: &str = "01JNG000000000000000GR0006";
+    pub(crate) const G_GLOW: &str = "01JNG000000000000000GR0007";
+    pub(crate) const G_SHADER: &str = "01JNG000000000000000GR0008";
+    /// `gen.plasma` of the plasma graph.
+    pub(crate) const PLASMA: &str = "01JNG000000000000000ND0101";
+    /// The linked "Rings" subgraph node (exposed param `size`).
+    pub(crate) const RINGS_HOST: &str = "01JNG000000000000000ND0104";
+    /// `comp.over` of the rings over the plasma.
+    pub(crate) const OVER: &str = "01JNG000000000000000ND0105";
+    /// `field.sphere` inside the Rings library graph (`size` drives its radius).
+    pub(crate) const SPHERE: &str = "01JNG000000000000000ND0601";
+    /// `fx.posterize` after `conv.project` in the projector graph.
+    pub(crate) const POSTERIZE: &str = "01JNG000000000000000ND0205";
+    /// The WGSL shader node.
+    pub(crate) const SHADER: &str = "01JNG000000000000000ND0801";
+    /// Preset "Hot" of the plasma graph (plasma speed 0.4).
+    pub(crate) const PRESET_HOT: &str = "01JNG000000000000000PS0002";
+}
+use ids::*;
+
+/// Pixels of the roofline (the first prop in stage order) and of the matrix.
+const ROOF_PX: usize = 300;
+const MATRIX_PX: usize = 512;
+
+/// `examples/neon-garden`.
+fn showcase_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/neon-garden")
+}
+
+/// A copy of the showcase in `dir`, sending to `ports` when given.
+fn showcase(dir: &Path, ports: Option<Ports>) -> PathBuf {
+    let p = dir.join("neon-garden");
+    copy_dir(&showcase_dir(), &p);
+    if let Some(ports) = ports {
+        retarget(&p, ports);
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------------------------
+// Offline: CPU == GPU through the Render tick
+
+/// Frames per offline run; track 2's second clip slot launches at [`LAUNCH_AT`].
+const FRAMES: usize = 48;
+const LAUNCH_AT: usize = 20;
+
+/// The graph an instance of the showcase plays (its clip or insert).
+fn graph_of(owner: &GraphOwner) -> &'static str {
+    let id = match owner {
+        GraphOwner::Clip { clip, .. } => clip.to_string(),
+        GraphOwner::Insert { insert } => insert.to_string(),
+        other => panic!("unexpected instance {other:?}"),
+    };
+    match &id[20..] {
+        "CP0001" => G_PLASMA,
+        "CP0002" => G_PROJECTOR,
+        "CP0003" => G_STROBE,
+        "CP0004" => G_FIRE,
+        "FX0001" => G_TRAILS,
+        "FX0002" => G_GLOW,
+        other => panic!("unknown owner {other}"),
+    }
+}
+
+fn launch_strobe(off: &mut Offline, i: usize) {
+    if i != LAUNCH_AT {
+        return;
+    }
+    let show = Arc::clone(off.show());
+    let path = ParamPath::new(&format!("/tracks/{T_PROJECTOR}/session/slot")).unwrap();
+    off.send(ControlEvent::SetSlot {
+        slot: show.params.slot(&path).unwrap(),
+        value: [2.0, 0.0, 0.0, 0.0],
+        smoothing_ms: 0.0,
+        source: SourceTag::Ui,
+        epoch: show.epoch,
+    })
+    .unwrap();
+}
+
+/// The showcase compiles without errors, has one instance per played graph (two fixed clips,
+/// two clip slots, two inserts), and renders identically on both backends: the plasma clip,
+/// the strobe clip and both insert effects run as GPU kernels; the texture and fire graphs
+/// use the reported CPU fallback.
+#[test]
+fn showcase_renders_identically_on_cpu_and_gpu() {
+    let dir = TempDir::new("showcase-offline");
+    let project = showcase(dir.path(), None);
+    let cpu = prepared(&project, None);
+    let owners: Vec<(GraphOwner, &str)> = cpu
+        .show()
+        .instances
+        .iter()
+        .map(|i| (i.owner, graph_of(&i.owner)))
+        .collect();
+    let count = |want: &str| owners.iter().filter(|(_, g)| *g == want).count();
+    for g in [G_PLASMA, G_PROJECTOR, G_STROBE, G_FIRE, G_TRAILS, G_GLOW] {
+        assert_eq!(count(g), 1, "{g}: {owners:?}");
+    }
+    assert_eq!(count(G_SHADER), 0, "the shader sketch is not on a track");
+    assert_eq!(
+        count(G_RINGS),
+        0,
+        "the library graph is expanded into its host"
+    );
+    let inserts = owners
+        .iter()
+        .filter(|(o, _)| matches!(o, GraphOwner::Insert { .. }))
+        .count();
+    assert_eq!(inserts, 2, "{owners:?}");
+    let cpu_frames = render(cpu, FRAMES, launch_strobe);
+
+    let Some(ctx) = gpu_or_skip("showcase_renders_identically_on_cpu_and_gpu") else {
+        return;
+    };
+    let gpu = prepared(&project, Some(&ctx));
+    let show = Arc::clone(gpu.show());
+    assert_eq!(show.backend, BackendKind::Gpu, "{:?}", show.diagnostics);
+    let half = gpu.swap.gpu.as_ref().expect("GPU half");
+    for (inst, run) in show.instances.iter().zip(half.instances()) {
+        let graph = graph_of(&inst.owner);
+        let on_gpu = matches!(run, GpuInstance::Kernels(_));
+        let want = !matches!(graph, G_PROJECTOR | G_FIRE);
+        assert_eq!(
+            on_gpu,
+            want,
+            "graph {graph} ({:?}) should run on the {}",
+            inst.owner,
+            if want { "GPU" } else { "CPU" }
+        );
+    }
+    for g in [G_PROJECTOR, G_FIRE] {
+        assert!(
+            show.diagnostics.iter().any(|d| d.code == "I01-GPU-FALLBACK"
+                && d.target.as_deref() == Some(&*format!("/graphs/{g}"))),
+            "the CPU fallback of {g} is reported: {:?}",
+            show.diagnostics
+        );
+    }
+    let gpu_frames = render(gpu, FRAMES, launch_strobe);
+    assert_parity("neon-garden", &cpu_frames, &gpu_frames);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Over the WebSocket API
+
+/// `cmd.apply` of one graph command.
+fn graph_cmd(seq: u64, args: Value) -> Value {
+    json!({"seq": seq, "commands": [{"kind": "graph", "args": args}]})
+}
+
+/// A clip param's live path in the plasma track.
+fn plasma_param(node: &str, key: &str) -> String {
+    format!("/tracks/{T_PLASMA}/clips/01JNG000000000000000CP0001/graph/nodes/{node}/params/{key}")
+}
+
+/// A param of the installed show (`params.list`): its compiled document value and its slot.
+async fn compiled_param(c: &mut Client, path: &str) -> (Value, u32) {
+    let r = c.ok("params.list", json!({"prefix": path})).await;
+    let item = r["params"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["path"] == path)
+        .unwrap_or_else(|| panic!("{path} not in {r}"))
+        .clone();
+    let slot = u32::try_from(item["slot"].as_u64().unwrap()).unwrap();
+    (item["value"].clone(), slot)
+}
+
+/// Polls `params.list` until `path` compiles to `want` (± 1e-4), within 30 s.
+async fn wait_compiled(c: &mut Client, path: &str, want: f64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let (v, _) = compiled_param(c, path).await;
+        let got = v.as_f64().or_else(|| v[0].as_f64()).unwrap_or(f64::NAN);
+        if (got - want).abs() < 1e-4 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{path} never compiled to {want}; last {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn doc_value(c: &mut Client, path: &str) -> Value {
+    c.ok("doc.get", json!({ "path": path })).await["value"].clone()
+}
+
+/// Diagnostics of `graph.diagnostics`, as `(severity, code)`.
+async fn graph_diagnostics(c: &mut Client, graph: &str) -> Vec<(String, String)> {
+    let r = c.ok("graph.diagnostics", json!({ "graph": graph })).await;
+    r["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["diagnostic"]["severity"].as_str().unwrap().to_owned(),
+                d["diagnostic"]["code"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Peaks of each strip (`path → peak`) in one `meters` message.
+fn peaks(m: &Value) -> Vec<(String, f64)> {
+    m["strips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["path"].as_str().unwrap().to_owned(),
+                s["levels"]["peak"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn peak_of(m: &Value, path: &str) -> Option<f64> {
+    peaks(m)
+        .into_iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, v)| v)
+}
+
+/// The strip peaks of `path` seen over `window`.
+async fn peaks_over(c: &mut Client, path: &str, window: Duration) -> Vec<f64> {
+    let deadline = tokio::time::Instant::now() + window;
+    let mut out = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        let m = c.note("meters").await;
+        if let Some(p) = peak_of(&m["params"], path) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn lit_texels(f: &NodeFrame) -> usize {
+    f.data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|t| t[3] == 255 && t[..3].iter().any(|v| *v > 8))
+        .count()
+}
+
+async fn open_tap(c: &mut Client, graph: &str, node: &str) -> u16 {
+    let r = c
+        .ok(
+            "stream.open",
+            json!({"kind": "node_tap", "rate_hz": 30, "params": {
+                "graph": graph, "node": node, "port": "out", "preview": {"thumb": [16, 8]}
+            }}),
+        )
+        .await;
+    u16::try_from(r["stream_id"].as_u64().unwrap()).unwrap()
+}
+
+/// One full session against the served showcase on `gpu`.
+async fn showcase_session(gpu: GpuMode, name: &str) {
+    let cap = Capture::start();
+    let home = TempDir::new(name);
+    let project = showcase(home.path(), Some(cap.ports));
+    let shader_file = project.join("shaders/pulse.wgsl");
+    let mut opts = backend_options(&project, home.path());
+    opts.engine.gpu = gpu;
+    opts.engine.play = true;
+    let served = Served::start(opts);
+    let mut c = Client::connect(served.addr, &served.token).await;
+
+    // The backend in use is reported.
+    let status = c.ok("sys.status", json!({})).await;
+    let kind = if gpu == GpuMode::Off { "cpu" } else { "gpu" };
+    assert_eq!(status["backend"]["kind"], kind, "{status}");
+
+    // Every graph of the project is free of errors; the shader node reflects (no E0701).
+    for g in [
+        G_PLASMA,
+        G_PROJECTOR,
+        G_FIRE,
+        G_STROBE,
+        G_TRAILS,
+        G_RINGS,
+        G_GLOW,
+        G_SHADER,
+    ] {
+        let d = graph_diagnostics(&mut c, g).await;
+        assert!(
+            d.iter().all(|(s, _)| s != "Error"),
+            "graph {g} has errors: {d:?}"
+        );
+    }
+
+    // The texture path is typed end to end (`graph.types` of the played instance).
+    let types = c.ok("graph.types", json!({"graph": G_PROJECTOR})).await;
+    assert!(
+        types.to_string().contains("\"Texture\""),
+        "no Texture port in {types}"
+    );
+
+    // Meters: every track, the bus (fed by the fire's post-fader send through its insert)
+    // and the master are lit.
+    c.ok("sub.add", json!({"topic": "meters"})).await;
+    let strips = [
+        format!("/tracks/{T_PLASMA}"),
+        format!("/tracks/{T_PROJECTOR}"),
+        format!("/tracks/{T_FIRE}"),
+        format!("/buses/{BUS}"),
+    ];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let m = c.note("meters").await["params"].clone();
+        let all_lit = strips
+            .iter()
+            .all(|s| peak_of(&m, s).is_some_and(|p| p > 0.01))
+            && m["master_post"]["peak"].as_f64().unwrap() > 0.01;
+        if all_lit {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "strips never all lit: {m}"
+        );
+    }
+
+    // The master output: the fire (scoped to the roofline) and the plasma light the roof,
+    // the matrix carries the plasma, the rings and the projector.
+    c.ok(
+        "stream.open",
+        json!({"kind": "pixels", "rate_hz": 30, "params": {"format": "rgb8"}}),
+    )
+    .await;
+    let px = c
+        .pixels_until(|p| {
+            let lit = |s: &[[u8; 3]]| s.iter().filter(|c| c.iter().any(|v| *v > 8)).count();
+            p.rgb.len() == ROOF_PX + MATRIX_PX
+                && lit(&p.rgb[..ROOF_PX]) > ROOF_PX * 9 / 10
+                && lit(&p.rgb[ROOF_PX..]) > MATRIX_PX * 9 / 10
+        })
+        .await;
+    assert_eq!(px.rgb.len(), ROOF_PX + MATRIX_PX);
+
+    // node_tap streams of a texture-projected node and of the subgraph composite.
+    let tap_proj = open_tap(&mut c, G_PROJECTOR, POSTERIZE).await;
+    let tap_over = open_tap(&mut c, G_PLASMA, OVER).await;
+    for tap in [tap_proj, tap_over] {
+        let f = c
+            .node_frame_until(|f| f.stream_id == tap && lit_texels(f) > 16)
+            .await;
+        assert_eq!((f.image.w, f.image.h), (16, 8));
+    }
+
+    // Clip slots: the projector track never goes dark; after launching slot 2 (the 4 Hz
+    // strobe, no limiter) its strip alternates between dark and lit.
+    let projector = format!("/tracks/{T_PROJECTOR}");
+    let before = peaks_over(&mut c, &projector, Duration::from_millis(1500)).await;
+    assert!(
+        !before.is_empty() && before.iter().all(|p| *p > 0.02),
+        "{before:?}"
+    );
+    c.ok(
+        "live.set",
+        json!({"path": format!("/tracks/{T_PROJECTOR}/session/slot"), "value": 2}),
+    )
+    .await;
+    let mut strobe = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !(strobe.iter().any(|p: &f64| *p < 0.005) && strobe.iter().any(|p| *p > 0.05)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the strobe clip never flashed: {strobe:?}"
+        );
+        strobe.extend(peaks_over(&mut c, &projector, Duration::from_millis(500)).await);
+    }
+    c.ok(
+        "live.set",
+        json!({"path": format!("/tracks/{T_PROJECTOR}/session/slot"), "value": 1}),
+    )
+    .await;
+
+    // Insert bypass and mix are live params of the running mixer.
+    let insert = format!("/tracks/{T_PLASMA}/inserts/01JNG000000000000000FX0001");
+    c.ok(
+        "live.set",
+        json!({"path": format!("{insert}/bypass"), "value": true}),
+    )
+    .await;
+    c.ok(
+        "live.set",
+        json!({"path": format!("{insert}/bypass"), "value": false}),
+    )
+    .await;
+
+    // Exposed param of the linked subgraph: `size` maps through Linear(0.2, 1.6) onto the
+    // expanded inner sphere's radius (0.35 → 0.69), and an edit recompiles it (1.0 → 1.6).
+    let inner = derived_node_id(
+        RINGS_HOST.parse().unwrap(),
+        SPHERE.parse::<NodeId>().unwrap(),
+    );
+    let radius = plasma_param(&inner.to_string(), "radius");
+    wait_compiled(&mut c, &radius, 0.69).await;
+    c.ok(
+        "cmd.apply",
+        graph_cmd(
+            1,
+            json!({"op": "set_param", "graph": G_PLASMA, "node": RINGS_HOST,
+                   "param": "size", "value": 1.0}),
+        ),
+    )
+    .await;
+    wait_compiled(&mut c, &radius, 1.6).await;
+
+    // Preset recall writes the preset's values as one undoable edit; the live param takes the
+    // value-only path into the running instance's slot (no recompile), and undo restores it.
+    let speed_doc = format!("/graphs/{G_PLASMA}/nodes/{PLASMA}/params/speed");
+    let (_, speed_slot) = compiled_param(&mut c, &plasma_param(PLASMA, "speed")).await;
+    c.ok(
+        "stream.open",
+        json!({"kind": "values", "rate_hz": 30, "params": {"slots": [speed_slot]}}),
+    )
+    .await;
+    let near = |want: f32| move |v: [f32; 4]| (v[0] - want).abs() < 1e-6;
+    c.value_until(speed_slot, near(0.06)).await;
+    c.ok(
+        "cmd.apply",
+        graph_cmd(
+            2,
+            json!({"op": "recall_preset", "graph": G_PLASMA, "preset": PRESET_HOT}),
+        ),
+    )
+    .await;
+    assert_eq!(doc_value(&mut c, &speed_doc).await, json!(0.4));
+    let color = doc_value(
+        &mut c,
+        &format!("/graphs/{G_PLASMA}/nodes/{PLASMA}/params/color_2"),
+    )
+    .await;
+    assert_eq!(color, json!([1.0, 0.15, 0.0, 0.0]));
+    c.value_until(speed_slot, near(0.4)).await;
+    c.ok("undo", json!({})).await;
+    assert_eq!(doc_value(&mut c, &speed_doc).await, json!(0.06));
+    c.value_until(speed_slot, near(0.06)).await;
+
+    // Shader hot reload: editing the WGSL file next to the project (the node's `file` param
+    // is relative to the project) replaces the node's source through an undoable system
+    // command; an invalid edit is rejected and the last good source stays.
+    let source_path = format!("/graphs/{G_SHADER}/nodes/{SHADER}/params/source");
+    let original = doc_value(&mut c, &source_path).await;
+    let edited = original
+        .as_str()
+        .unwrap()
+        .replace("w * 0.3, w * 0.1", "w * 0.5, w * 0.2");
+    assert_ne!(edited, original.as_str().unwrap());
+    std::fs::write(&shader_file, &edited).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while doc_value(&mut c, &source_path).await != json!(edited) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the shader edit was never reloaded"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let ty = doc_value(&mut c, &format!("/graphs/{G_SHADER}/nodes/{SHADER}/ty")).await;
+    assert_eq!(
+        ty,
+        json!(lux_graph::shader_node::shader_type_ref(&edited)),
+        "the node type follows the source hash"
+    );
+    std::fs::write(&shader_file, "//! @kind pixel\nfn pixel( {").unwrap();
+    // The bad file is read within a few polls and rejected; the good source stays.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(doc_value(&mut c, &source_path).await, json!(edited));
+    let d = graph_diagnostics(&mut c, G_SHADER).await;
+    assert!(d.iter().all(|(s, _)| s != "Error"), "{d:?}");
+
+    drop(c);
+    let report = served.stop();
+    drop(cap);
+    assert_eq!(
+        report.render_rt_violations + report.output_rt_violations,
+        0,
+        "RT threads allocated"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn showcase_runs_over_the_api_on_the_cpu() {
+    showcase_session(GpuMode::Off, "showcase-ws-cpu").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn showcase_runs_over_the_api_on_the_gpu() {
+    if gpu_or_skip("showcase_runs_over_the_api_on_the_gpu").is_none() {
+        return;
+    }
+    showcase_session(GpuMode::Require, "showcase-ws-gpu").await;
+}

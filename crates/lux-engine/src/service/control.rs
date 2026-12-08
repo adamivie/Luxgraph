@@ -14,10 +14,11 @@ use lux_api::stream::StreamKind;
 use lux_api::{ControlRequest, EngineHandle as _, Outbound};
 use lux_commands::{
     BatchOutcome, ClientId, CmdError, CommandEnvelope, CommandProcessor, DocPath, LiveOp,
-    NodeCatalog, Origin, OutputOp,
+    NodeCatalog, Origin, OutputOp, TransportOp,
 };
 use lux_model::Document;
 
+use crate::node_tap::{NodeTapRegistry, NodeTapRequest, ParsedTap};
 use crate::preview_bus::PreviewCmd;
 use serde_json::Value;
 
@@ -99,6 +100,26 @@ pub trait ControlHost: Send {
         Err(unavailable("graph.types"))
     }
 
+    /// Checks a `node_tap` target (01-10) before it gets a slot. The default checks the
+    /// graph and node against the document only; engines with a node registry also check
+    /// the output port ([`ParsedTap::validate`]).
+    ///
+    /// # Errors
+    /// `NotFound` for an unknown graph, node or port.
+    fn check_node_tap(&self, doc: &Document, tap: &ParsedTap) -> Result<(), LuxError> {
+        tap.validate(doc, None)
+    }
+
+    /// The open `node_tap` set changed (01-10): compile it (debounced, 02 §8.9) so the
+    /// tapped outputs are materialized and bound to their preview slots.
+    ///
+    /// # Errors
+    /// Not available (the default): `node_tap` streams are refused.
+    fn set_node_taps(&mut self, taps: Arc<[NodeTapRequest]>) -> Result<(), LuxError> {
+        let _ = taps;
+        Err(unavailable("node_tap streams"))
+    }
+
     /// `stage.pixel_geometry`: an LXPG blob (07 R2, [`lux_api::lxpg`]); `doc` supplies the
     /// emitters' design colours.
     ///
@@ -150,6 +171,12 @@ pub trait ControlHost: Send {
     ) -> Result<Value, LuxError> {
         let _ = (staged, name, sha256, mime);
         Err(unavailable("asset import"))
+    }
+
+    /// Directory of the open project (relative shader `file` params resolve against it,
+    /// 02 §10.4). `None` when no project is open or the host has no file system.
+    fn project_root(&self) -> Option<std::path::PathBuf> {
+        None
     }
 
     /// `output.test_pattern` (07 R10): start or stop a Render overlay.
@@ -288,6 +315,18 @@ pub struct ControlService {
     stop: bool,
     /// Replies of deferred `project.*` requests by host token.
     pending_projects: HashMap<u64, Option<ReplyTx>>,
+    /// Tap-tempo estimator of `transport.tap_tempo` (05 §8.4): the estimate becomes a
+    /// document tempo like `transport.set_bpm`.
+    tap: lux_show::tap_tempo::TapTempo,
+    /// Time base of the tap timestamps.
+    tap_base: Instant,
+    /// Shader file hot reload (02 §10.4); `None` if the watcher thread could not start.
+    shaders: Option<crate::shader_watch::ShaderWatch>,
+    /// Document rev the shader watch set was last synced at (`None` after a project request,
+    /// which may move the project directory relative files resolve against).
+    shaders_rev: Option<lux_core::DocRev>,
+    /// Open `node_tap` streams and their preview slots (01-10).
+    node_taps: NodeTapRegistry,
 }
 
 impl std::fmt::Debug for ControlService {
@@ -327,6 +366,13 @@ impl ControlService {
             last_status: None,
             stop: false,
             pending_projects: HashMap::new(),
+            tap: lux_show::tap_tempo::TapTempo::new(),
+            tap_base: Instant::now(),
+            shaders: crate::shader_watch::ShaderWatch::start()
+                .map_err(|e| tracing::warn!("shader hot reload unavailable: {e}"))
+                .ok(),
+            shaders_rev: None,
+            node_taps: NodeTapRegistry::default(),
         };
         // The hub replays the latest history state to every new subscriber; publish the boot
         // state (empty, or the recovered journal's) so a client never keeps a stale one from
@@ -369,6 +415,7 @@ impl ControlService {
             self.publish_outcome(&o);
         }
         self.host.tick(now);
+        self.reload_shaders(now);
         for (token, r) in self.host.project_poll(&mut self.processor) {
             let reply = self.pending_projects.remove(&token).flatten();
             let r = r.map(|done| self.project_done(done));
@@ -389,6 +436,51 @@ impl ControlService {
             }
         }
         !self.stop
+    }
+
+    /// Applies changed shader files as `SetShaderSource` commands (02 §10.4). A source that
+    /// does not validate is rejected by the command and the node keeps its last good one.
+    fn reload_shaders(&mut self, now: Instant) {
+        let Some(watch) = self.shaders.as_mut() else {
+            return;
+        };
+        let rev = self.processor.doc().rev;
+        if self.shaders_rev != Some(rev) {
+            let root = self.host.project_root();
+            watch.sync(self.processor.doc(), root.as_deref());
+            self.shaders_rev = Some(rev);
+        }
+        for r in watch.reloads() {
+            let doc = self.processor.doc();
+            if crate::shader_watch::current_source(doc, r.graph, r.node) == Some(r.source.as_str())
+            {
+                continue;
+            }
+            let env = CommandEnvelope {
+                client: ClientId::SYSTEM,
+                seq: 0,
+                commands: vec![lux_commands::Command::Graph(
+                    lux_commands::GraphCommand::SetShaderSource {
+                        graph: r.graph,
+                        node: r.node,
+                        source: r.source,
+                    },
+                )],
+                label: Some("Reload shader".into()),
+                undo: lux_commands::UndoPolicy::Record,
+                group: None,
+                base_rev: None,
+                dry_run: false,
+                force: false,
+            };
+            match self
+                .processor
+                .apply(env, &Origin::system(), self.catalog.as_ref(), false, now)
+            {
+                Ok(o) => self.publish_outcome(&o),
+                Err(e) => tracing::warn!("shader reload of node {} rejected: {e}", r.node),
+            }
+        }
     }
 
     fn send(&mut self, msg: Outbound) {
@@ -444,6 +536,7 @@ impl ControlService {
             render_stalled: o.render_stalled_since.is_some(),
             compiling: false,
             render_hz: 0.0,
+            backend: None,
             overlays: Vec::new(),
             show_lock: None,
         })
@@ -482,6 +575,11 @@ impl ControlService {
                 }
                 if let Some(p) = &self.preview {
                     let _ = p.try_send(PreviewCmd::CloseClient { client });
+                }
+                if self.node_taps.close_client(client) > 0
+                    && let Err(e) = self.host.set_node_taps(self.node_taps.requests())
+                {
+                    tracing::warn!("node_tap slots of a closed connection not released: {e}");
                 }
                 Ok(ControlResponse::Empty)
             }
@@ -670,6 +768,10 @@ impl ControlService {
                 .host
                 .graph_types(self.processor.doc(), p)
                 .map(ControlResponse::Json),
+            RequestBody::GraphDiagnostics(p) => {
+                crate::graph_fixes::graph_diagnostics(self.processor.doc(), p)
+                    .map(ControlResponse::Json)
+            }
             RequestBody::PixelGeometry(p) => self
                 .host
                 .pixel_geometry(self.processor.doc(), p)
@@ -742,12 +844,21 @@ impl ControlService {
                 rate_hz,
                 params,
             } => {
-                let params = params
-                    .clone()
-                    .map(serde_json::from_value::<PixelsStreamParams>)
-                    .transpose()
-                    .map_err(LuxError::invalid_params);
-                params.and_then(|params| {
+                let node_tap = self.node_taps.get(client, *stream_id).is_some();
+                let retarget = match params {
+                    Some(p) if node_tap => self.node_tap_retarget(client, *stream_id, p),
+                    _ => Ok(()),
+                };
+                let params = if node_tap {
+                    Ok(None)
+                } else {
+                    params
+                        .clone()
+                        .map(serde_json::from_value::<PixelsStreamParams>)
+                        .transpose()
+                        .map_err(LuxError::invalid_params)
+                };
+                retarget.and(params).and_then(|params| {
                     self.preview_cmd(PreviewCmd::Update {
                         client,
                         stream_id: *stream_id,
@@ -757,10 +868,17 @@ impl ControlService {
                     })
                 })
             }
-            RequestBody::StreamClose { stream_id } => self.preview_cmd(PreviewCmd::Close {
-                client,
-                stream_id: *stream_id,
-            }),
+            RequestBody::StreamClose { stream_id } => {
+                if self.node_taps.close(client, *stream_id).is_some()
+                    && let Err(e) = self.host.set_node_taps(self.node_taps.requests())
+                {
+                    tracing::warn!("node_tap slot not released: {e}");
+                }
+                self.preview_cmd(PreviewCmd::Close {
+                    client,
+                    stream_id: *stream_id,
+                })
+            }
             RequestBody::TestPattern(p) => {
                 let r = self.host.test_pattern(p).map(|()| ControlResponse::Empty);
                 self.publish_status();
@@ -853,6 +971,20 @@ impl ControlService {
                 self.publish_status();
                 return Ok(ControlResponse::Empty);
             }
+            // The tempo is document state (`/project/settings/bpm`, undoable and saved): the
+            // command's batch reaches Render through `ControlHost::on_batch`.
+            LiveOp::Transport(TransportOp::SetBpm { bpm }) => {
+                return self.set_doc_bpm(origin, *bpm);
+            }
+            LiveOp::Transport(TransportOp::TapTempo) => {
+                let t = lux_core::MonoNs(
+                    u64::try_from(self.tap_base.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+                return match self.tap.tap(t) {
+                    Some(bpm) => self.set_doc_bpm(origin, bpm),
+                    None => Ok(ControlResponse::Empty),
+                };
+            }
             LiveOp::Panic => {
                 // Panic: dark now, and every live override released (01 §16.2).
                 ov.set_blackout(true);
@@ -872,6 +1004,37 @@ impl ControlService {
             _ => {}
         }
         self.host.live(origin, op).map(|()| ControlResponse::Empty)
+    }
+
+    /// Writes `bpm` to `/project/settings/bpm` as one undoable command from `origin`.
+    fn set_doc_bpm(&mut self, origin: &Origin, bpm: f64) -> Result<ControlResponse, LuxError> {
+        if !bpm.is_finite() {
+            return Err(LuxError::invalid_params("bpm must be a finite number"));
+        }
+        let bpm = lux_show::transport::clamp_bpm(bpm);
+        if self.processor.doc().project.settings.bpm == bpm {
+            return Ok(ControlResponse::Empty);
+        }
+        let env = CommandEnvelope {
+            client: origin.client,
+            seq: 0,
+            commands: vec![lux_commands::Command::Project(
+                lux_commands::ProjectCommand::SetSettings {
+                    patch: serde_json::json!({ "bpm": bpm }),
+                },
+            )],
+            label: Some("Set tempo".to_owned()),
+            undo: lux_commands::UndoPolicy::default(),
+            group: None,
+            base_rev: None,
+            dry_run: false,
+            force: false,
+        };
+        let catalog = self.catalog.clone();
+        let r = self
+            .processor
+            .apply(env, origin, catalog.as_ref(), false, Instant::now());
+        self.applied(r).map(|_| ControlResponse::Empty)
     }
 
     fn history_jump(
@@ -918,6 +1081,8 @@ impl ControlService {
 
     /// Publishes the effects of a finished `project.*` request and returns its reply.
     fn project_done(&mut self, done: ProjectDone) -> ControlResponse {
+        // Open / save-as may move the project directory: resolve shader files again.
+        self.shaders_rev = None;
         if done.doc_replaced {
             let rev = self.processor.doc().rev;
             self.link.publish_rev(rev);
@@ -952,7 +1117,7 @@ impl ControlService {
     }
 
     fn stream_open(
-        &self,
+        &mut self,
         client: ClientId,
         stream_id: u16,
         spec: &lux_api::control::StreamSpec,
@@ -973,8 +1138,77 @@ impl ControlService {
                     sink,
                 })
             }
+            StreamKind::NodeTap => {
+                let tap = ParsedTap::parse(&spec.params)?;
+                let request = self.node_tap_bind(client, stream_id, &tap)?;
+                let opened = self.preview_cmd(PreviewCmd::OpenNodeTap {
+                    client,
+                    stream_id,
+                    slot: request.slot,
+                    generation: request.generation,
+                    view: tap.view,
+                    rate_hz: spec.rate_hz,
+                    sink,
+                });
+                match opened {
+                    Ok(_) => Ok(ControlResponse::StreamOpened { stream_id }),
+                    Err(e) => {
+                        self.node_tap_unbind(client, stream_id);
+                        Err(e)
+                    }
+                }
+            }
             _ => Err(unavailable(&format!("{:?} streams", spec.kind))),
         }
+    }
+
+    /// Validates `tap`, binds it to a preview slot for `(client, stream_id)` and hands the
+    /// open set to the host (01-10). On failure nothing stays bound for the stream.
+    fn node_tap_bind(
+        &mut self,
+        client: ClientId,
+        stream_id: u16,
+        tap: &ParsedTap,
+    ) -> Result<NodeTapRequest, LuxError> {
+        if self.preview.is_none() {
+            return Err(unavailable("node_tap streams (no preview thread)"));
+        }
+        self.host.check_node_tap(self.processor.doc(), tap)?;
+        let request = self.node_taps.open(client, stream_id, tap)?;
+        if let Err(e) = self.host.set_node_taps(self.node_taps.requests()) {
+            self.node_tap_unbind(client, stream_id);
+            return Err(e);
+        }
+        Ok(request)
+    }
+
+    /// Frees the slot of `(client, stream_id)` and tells the host.
+    fn node_tap_unbind(&mut self, client: ClientId, stream_id: u16) {
+        if self.node_taps.close(client, stream_id).is_some()
+            && let Err(e) = self.host.set_node_taps(self.node_taps.requests())
+        {
+            tracing::warn!("node_tap slot not released: {e}");
+        }
+    }
+
+    /// `stream.update {params}` of a `node_tap` stream: a new target (or view) keeps the
+    /// stream and its slot with a new generation.
+    fn node_tap_retarget(
+        &mut self,
+        client: ClientId,
+        stream_id: u16,
+        params: &Value,
+    ) -> Result<(), LuxError> {
+        let tap = ParsedTap::parse(params)?;
+        let request = self.node_tap_bind(client, stream_id, &tap)?;
+        self.preview_cmd(PreviewCmd::RetargetNodeTap {
+            client,
+            stream_id,
+            slot: request.slot,
+            generation: request.generation,
+            view: tap.view,
+        })
+        .map(|_| ())
     }
 }
 

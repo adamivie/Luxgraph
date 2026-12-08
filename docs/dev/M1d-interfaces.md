@@ -605,3 +605,441 @@ under the Precision contract), `lux-engine/tests/gpu_e2e.rs`
 (`geometry_edit_on_gpu_keeps_the_gpu_half_and_matches_cpu`,
 `emitter_reorder_on_gpu_remaps_per_pixel_state_like_cpu`), and the lux-graph unit tests that
 validate the canvas module and projection kernels with naga.
+
+## Completion (mixer: 05-6, 05-9, 05-11, 05-12, 05-14, tempo, backend status)
+
+Appended by the mixer agent. This section supersedes V17, and the "mixer inserts keep the
+whole show on the CPU" clause of V20.
+
+### `lux-mixer`
+
+* `scope::StageScopes` is now a trait: `fn mask(&self, &TrackScope) -> Result<Arc<[f32]>, ScopeError>`.
+  * `ScopeError` has two variants: `Unresolved(String)` and `Length { got, want }`.
+  * `StageScopesProvider: Send + Sync + Debug` has `fn scopes(&self, &Stage, &CompiledStage) -> Box<dyn StageScopes>`.
+  * `DefaultScopes` is the default provider. `SelectionScopes { stage, table }` is the default resolver (formerly the `StageScopes` struct).
+  * `ScopeResolver` is removed.
+* `MixerCompileCx { instances, scopes: Option<&dyn StageScopes>, pixels: Option<usize> }`.
+  * A mask whose length differs from `pixels` silences the strip, with an `E05-SCOPE` diagnostic.
+  * The executor also silences a strip whose mask has the wrong length; it never leaves the strip unmasked.
+* `MixerProgram::insert_io(instance) -> Option<FrameSlot>` returns the io frame of the chain that holds an insert instance.
+* `gpu`:
+  * `MixerFrames` holds the mixer's intermediate frames. Create it before the instances, because inserts read their strip frame from it. Then call `MixerGpu::with_frames(device, program, pixels, sources, frames)`. `MixerGpu::new` still works.
+  * `trait InsertRecorder { fn record_insert(&mut self, instance, &mut FrameEncoder) -> bool }`, with the no-op `NoInserts`.
+  * `MixerGpu::record_with(enc, &mut dyn InsertRecorder)` records each running insert at its chain position, followed by a dry/wet lerp (`t >= 1` copies). `GpuRecorder::record` equals `record_with(NoInserts)`.
+  * Supporting accessors: `running_inserts()`, `is_insert_instance(i)`, `frame(slot)`.
+  * Meters:
+    * `METER_MAIN` is a single 256-thread workgroup reduction per metered strip and per master pre/post.
+    * `meter_buffer()` / `meter_bytes()` hold `(strips + 2) × METER_FLOATS` f32.
+    * `decode_meters(bytes, &mut MeterBlock)` divides the sums by the pixel count in f64.
+  * `MixerGpuError` gains `Frames { got, want }` and `ScopeLength { scope, got, want }`.
+
+### `lux-graph` / `lux-render` (additive, for Effect graphs)
+
+* Effect graphs (`GraphKind::Effect`) compile. A `struct.graph_input` with key `in` lowers to
+  `Step::InputFrame { index, dst }`, and `GraphProgram.inputs` lists the interface keys.
+* `GraphRuntime::eval_with_inputs(fx, store, pool, inputs: &[FrameRef])`. `eval` is
+  `eval_with_inputs(.., &[])`. An input that is missing or the wrong length reads as transparent black.
+
+### `lux-engine`
+
+* `ProgramInstance.track: Option<TrackId>` is `None` for bus and master inserts.
+* Instances, in order:
+  * for each track: every playable clip (`Track::playable`: clip slots, or the M0 fixed clip), then its inserts;
+  * then the inserts of each bus (in bus order);
+  * then the master inserts.
+  * An owner listed twice gets one instance.
+* Param prefixes:
+  * clips: `/tracks/{t}/clips/{c}/graph`;
+  * inserts: `{/tracks/{t} | /buses/{b} | /master}/inserts/{i}/graph`.
+* The mixer compiles with `compile_mixer_with`, using an `InstanceLookup` over those owners and `ShowCompiler::set_scopes(Arc<dyn StageScopesProvider>)` (default `DefaultScopes`).
+* CPU: `TrackSource::eval_insert` runs the effect via `eval_with_inputs` and copies the result into the mixer scratch.
+* GPU (`gpu_show`):
+  * Insert instances get `GpuGraphDesc::inputs = [strip frame]`.
+  * The mixer records them through `InsertRecorder`; they are never recorded or cleared on their own.
+  * An insert whose graph needs the CPU makes the whole show build for the CPU, with a `W01-GPU-BUILD` warning that names the insert.
+  * `GpuShow::meters() -> Option<&MeterBlock>` returns the newest meter download, which lags like the master does.
+* Readback:
+  * `Readback { meters, have_meters, strip_paths }`, `Readback::for_show(slots, strip_paths)`, `fill_meters(Option<&MeterBlock>)` (RT-safe).
+  * `readback_buffer_for(slots, strip_paths)` and `readback::strip_paths(&MixerProgram)`.
+  * The buffer is replaced whenever the slot count or the strip paths change.
+* `backend::render_backend_info(&BackendState, Option<&CompiledShow>)` fills `EngineStatus.backend`.
+* Tempo:
+  * `transport.set_bpm` / `transport.tap_tempo` write `/project/settings/bpm` as one undoable `project.set_settings`. The tap estimate runs on Control (`ControlService::tap`).
+  * `Backend::on_batch` sends `SetBpm` to Render whenever the document tempo changes (set_bpm, taps, undo/redo, `cmd.apply`).
+
+### `lux-api` (protocol, TS regenerated)
+
+* `Topic::Meters` (`"meters"`) is latest-wins. Its payload is `MetersMsg { epoch, strips: [StripMeterMsg { path, levels }], master_pre, master_post }`, with `MeterLevels { mean, peak, color }`.
+* It is published from `ReadbackSnapshot.meters: Option<Arc<MetersMsg>>` on the live tick, and only when the snapshot changed (`Hub::publish_meters`).
+* `EngineStatus.backend: Option<RenderBackendInfo { kind: cpu|gpu, adapter, reason }>`.
+
+### `lux-commands`
+
+* New `MixerCommand`s, each with an exact inverse:
+  * `SetScope { track, scope }`;
+  * `AddClipSlot { track, slot, index }`, which shifts an `autoplay` at or after `index`;
+  * `RemoveClipSlot { track, slot }`, which clears or shifts `autoplay` (the inverse restores it);
+  * `SetSlotClip { track, slot, clip }`: the graph must exist, and a clip id appears in one slot per track.
+* `has_stop`, `autoplay` and `launch_quantize` remain generic `Set`s.
+
+## Completion (catalogue: 02-8, 02-13, 02-14, 02-23)
+
+### `lux-graph` nodes (`crates/lux-graph/src/nodes`)
+
+* **New modules.** All are registered by `NodeRegistry::builtin()`, in the order
+  `… ctl, math, conv, fields, strands, utility, texture, fire`.
+  * `math`: `lux.ctl.math` (24 ops), `map_range`, `clamp`, `mix`, `curve`, `compare`,
+    `select` and `quantize`. These are lifted: they run at control rate on control inputs and
+    become a pointwise kernel when any input is per-pixel. The module also has `logic`,
+    `color_compose` (hsv / oklch / rgbw / kelvin), `color_split`, `palette`, `vec_compose`
+    and `vec_split`, plus the stateful `slew`, `random`, `noise1d` and `edge` (Schmitt).
+    Public helpers: `kelvin_rgb`, `oklch_rgb`, `rgb_oklch`, `rgb_hsv`, `slew_step`, `schmitt`.
+  * `conv`: `lux.conv.fill`, `rasterize`, `gray`, `vec_to_color`, `edge` (Schmitt at 0.5 with
+    hysteresis 0.1), `pulse`, `selection_mask` and `selection_field`. There is one registered
+    node per `AutoConverter`, which `tests/compiler.rs` asserts.
+  * `fields`:
+    * generators `lux.gen.plasma`, `bars`, `strobe_gen` and `color_wash`;
+    * fields `lux.field.sphere`, `plane_wave`, `radial`, `noise3d`, `box`, `cylinder`, `cone`,
+      `sdf_op`, `sweep`, `distance`, `coords` and `transform`.
+
+    Every field takes an optional `pos: Field<Vec3>` input. That input is the coordinate form
+    of 02 `WithCtx`: a domain transform is a field feeding `pos`.
+  * `strands`:
+    * topology nodes `lux.topo.strand_gradient`, `per_prop`, `prop_index_fx`,
+      `single_strand`, `comet`, `twinkle` and `bars_buffer`;
+    * effects `lux.fx.strobe`, `trails`, `mirror`, `pixelate`, `blur`, `shift_strand`,
+      `vignette`, `rotate`, `zoom`, `translate` and `kaleidoscope`.
+
+    Line effects use build-time per-pixel line tables (`stride`, `len`, `k`) over strand or
+    prop scope; the line start `i − k·stride` is derived from `PixelIndex`. Neighbours are read
+    through exact-integer `FrameLoadAt`, and every line kernel fits 16 storage buffers even
+    when fused. Strobes run at exactly the
+    requested rate, with no limiter: `rate` is in Hz over [0, 60], or synced at 1/64..64 beats.
+  * `utility`: `lux.struct.reroute`, `lux.debug.probe_view`, `index_view` and `timer`.
+  * `texture`: `lux.conv.field_to_tex` (params `width` / `height`), `lux.conv.project`
+    (`filter`: bilinear | mip, `lod`) and `lux.field.tex_as_field`.
+  * `fire`: `lux.gen.fire`, a CPU node implementing Fire2012 per strand. It is preallocated at
+    build and runs at most 8 steps per frame. Wind couples neighbouring strands, and the
+    palette is `color_1..4` with stops.
+* **`registry::Category`** gains `Field`, `Conversion` and `Debug`.
+* **Ramp defaults.** `fx.posterize` `smoothness` and `fx.threshold` `softness` now default
+  to 0.2 instead of 0.05. The ramp slope is 1.5 / width, and it multiplies a one-ULP f16
+  input difference; at 0.2 that stays inside the parity budget.
+
+### `lux-graph` compiler (shared files, additive)
+
+* **`autoconv::insert_converters(&mut Graph, &NodeRegistry) -> bool`** runs as a pre-pass on
+  the compiler's private copy, inside `prepare_graph`.
+  * Every edge whose `plan_conversion(src, expected)` chain needs a converter node is
+    rewritten. The chain is recomputed from the inferred port types, not read from the
+    accepted-edge plans.
+  * `Rasterize` and control-rate `Gray` / `VecToColor` stay register bindings.
+  * Hidden node and edge ids are `derive(edge, (tag << 8) | k)`.
+  * A graph output takes its interface type (default `Frame`).
+* **`classify`** is driven by `plan_conversion`. An empty chain, or a control-source `Gray`
+  or `VecToColor`, is a binding; `[Rasterize]` rasterizes. Any other chain still present at
+  classification time is `E0201`.
+* **`infer::resolve_vars`** is now `pub(crate)`. A `Selection` source lifts a lifted input to
+  per-pixel `Scalar`, through `conv.selection_field`.
+* **Textures.**
+  * `Value::Texture(u16)` and the step `VStep::Texel`.
+  * A kernel whose first output is `Texture` (`conv.field_to_tex`) is re-lowered together
+    with its upstream field kernels into one `Step::TexelKernel`. That kernel runs over a
+    texel `PixelTable`: a planar inverse projection of the stage bounds, built by
+    `texel_table`.
+  * `GraphProgram.texel_tables: Box<[Arc<PixelTable>]>` holds those tables.
+  * A texel kernel that reads per-pixel-bound inputs (for example `gen.sparkle`) is `E0202`.
+
+### `lux-render`
+
+* **`vm::KernelEnv.textures: [Option<&CpuImage>; MAX_INPUTS]`.**
+  * `Op::SampleTex` samples `sample_level(u, v, lod)`.
+  * The channel `imm & 0xff` maps 0, 1, 2 to RGB, `A` to plane 3 and `W` to 0.
+* **`GraphRuntime`** owns `textures: Box<[CpuImage]>` (with mips when declared) and
+  `texel_frames`.
+  * `Step::TexelKernel` runs the texel program, then copies RGBA into the image and rebuilds
+    its mips.
+  * The steady state does not allocate (`zero_alloc` stays green).
+* **GPU.** Programs with texture steps report `I01-GPU-FALLBACK` and run on the CPU.
+
+### Tests
+
+* `lux-render/tests/catalogue.rs` holds analytic goldens: colour fx, `comp.over`, lifted
+  math, converter insertion, texture round trip, implicit `tex_as_field`, and `E0202`.
+* The catalogue parity harness (`lux-engine/tests/gpu_parity`) enumerates every node whose
+  first output is per-pixel or `Texture`. Each input is fed a source of its own type, found
+  in the registry.
+
+### Known gaps
+
+* **`gen.image`** is not registered: it needs the M2 asset pipeline.
+* **Texture programs on GPU** use the CPU fallback.
+* **`WithCtx`** is expressed as `pos` inputs and the coordinate-transform nodes.
+* **Frame `mirror` and `kaleidoscope`** are line-based or coordinate-based.
+* **List strands:** pixels on strands stored as index lists are unchanged by line effects.
+* **`fx.strobe` trigger input** flashes for the trigger frame only.
+* **Stateful nodes reset on recompile:** `gen.fire` state, and the `single_strand` step
+  counter (which wraps at 2²⁰).
+* **Control-rate only:** `ctl.color_compose`, `color_split` and `palette`.
+
+## Completion (graph: 02-7, 02-12, 02-15, 02-16, 02-18, 02-19, 02-20, 02-21, 02-22)
+
+### Inference and folding (02-12, 02-7)
+
+* **One inference.** `lux_graph::infer::infer_types` is now `compile::analyze_types`: the
+  compiler's own `Analysis` phases (resolve → validate edges → break cycles → schedule → infer).
+  The M0 pass is gone; `infer.rs` keeps only `ResolvedTypes`, the per-node rule
+  (`pub(crate) node_types`, `edge_plan`) and the variable/element joins. `GraphProgram.types` is
+  the result of the compile that produced the program, so `graph.types` and codegen agree by
+  construction. Duplicate edges into one input are resolved deterministically: the smallest
+  `EdgeId` wins, the others get the diagnostic.
+* **Fold in the compile.** `fold::fold_constants` runs in `prepare_graph` (bypass folding). Compile-
+  rate selection folding and DCE stay in the builder/analysis. `GraphProgram.fold: FoldReport
+  { bypassed, selections, luts, dead }` reports what the compile removed (`removed()`).
+  `fold::remove_dead` is a tool utility: dead nodes stay typed for `graph.types`.
+* `compile::check(graph, registry)`: stage-free analysis diagnostics (used by
+  `graph.diagnostics`).
+
+### Subgraphs, exposed params, presets (02-15, 02-22)
+
+* `lux-model` `doc::graph`: `NodeInstance.subgraph: Option<SubgraphRef { Inline(Box<Graph>),
+  Linked { library } }>` (a host without it falls back to its legacy `graph` param);
+  `Graph.exposed: IndexMap<ExposedKey, ExposedParam { key, label, targets: [ExposedTarget { node,
+  param, map: MapCurve }], default, group }>`; `MapCurve { Identity, Linear, Exp, Table }` with
+  `apply`; `Graph.presets: IndexMap<PresetId, GraphPreset { id, name, scope: PresetScope
+  { Exposed, AllParams, Nodes }, values: [PresetValue { addr: ParamAddr, value }], color }>`.
+  Empty maps are omitted, so existing files are unchanged. `derive_u128`, `derived_node_id`,
+  `derived_edge_id`, `SUBGRAPH_NODE` moved here so commands and compiler derive the same ids.
+* `lux-model` `doc::subgraph` (expansion moved from lux-graph, which re-exports it):
+  `expand` never fails as a whole (a broken host renders black: `E0205`/`E0206`, warnings
+  `W0207`/`W0208`); overrides are applied to the inner graph before recursive expansion; exposed
+  values go through their curves; a Linked instance can only override exposed params.
+  `inline_subgraph(graph, host, resolve)` inlines one level with the compiler's derived ids (so
+  exploded nodes keep their runtime state).
+* Commands (`GraphCommand`, every one with an exact inverse, P1 patch round-trip tested in
+  `lux-commands/src/tests/subgraphs.rs`): `SetSubgraph` (rejects links that recurse),
+  `ExposeParam` / `UnexposeParam`, `SetParam` on a host (validated against the inner targets),
+  `GroupIntoSubgraph` / `ExplodeSubgraph` (undo through `ReplaceGraph`), `SavePreset` (captures
+  the scope when `values` is empty; no compile dirt) / `DeletePreset`, `RecallPreset` /
+  `ApplyNodePreset` (one undo step of param writes; vanished targets skipped with `W0209`),
+  `SetShaderSource`. `RemoveGraph` refuses a graph still linked by a subgraph node.
+* `ReplaceGraph` gained `order: Option<GraphOrder { nodes, edges }>`: inverses carry it, so undo
+  restores node and edge order exactly (JSON objects keep none). New groups store their inner
+  graph in id order for the same reason.
+* `/graphs/{g}/exposed` and `/graphs/{g}/presets` resolve in the document view (read-only to
+  generic `set`).
+
+### Shader nodes and hot reload (02-21)
+
+* Type ref `user.shader:<sha256 hex of the source>` (`shader_node::shader_type_ref`); the source
+  is the node's `source` param, an optional `file` param names a WGSL file
+  (`SHADER_TYPE_PREFIX`, `SHADER_SOURCE_PARAM`, `SHADER_FILE_PARAM` in `lux-model`).
+* `ShaderNodeType` implements `NodeType` (ports and params from `reflect`, plus `source` and
+  `file` text params). `shader_node::prepare(src)` reflects and caches by type ref (bounded by the
+  distinct sources, like the interned strings); `cached(ty)`.
+  `NodeRegistry::with_shader_nodes(graph)` returns the registry plus the graph's shader types
+  (borrowed when there are none) and `E0701` for sources that do not reflect or do not match
+  their type. The compiler, `validate`, `check` and `infer_types` use it.
+* `NodeCatalog::prepare_shader` (default: unsupported); `RegistryCatalog` implements it and knows
+  prepared types in `has_type` / params. `AddNode` of a shader type and `SetShaderSource` validate
+  the source first, so an invalid edit is rejected and the last good source keeps rendering.
+* CPU behaviour (V4): build reports `W0702` and the node is disabled (transparent black). GPU
+  execution of user WGSL is not lowered yet, so this holds on both backends (see gaps).
+* Hot reload: `lux_engine::shader_watch::ShaderWatch`, a `lux-shader-watch` thread (no RT
+  thread) that polls the files named by shader nodes (mtime + length, 250 ms, blocking waits on
+  a channel, no sleep) and reports changed text. The Control service syncs the watch set when the
+  document rev changes and applies each change as a `SetShaderSource` command (`Origin::system`,
+  recorded in history).
+
+### Quick-fixes over the API (02-19)
+
+* `lux_graph::quickfix::diagnose(graph, registry, resolve) -> Vec<FixedDiagnostic { diagnostic,
+  fixes }>` and `QuickFix::label`.
+* API `graph.diagnostics { graph } -> GraphDiagnosticsResult { diagnostics: [GraphDiagnosticInfo
+  { diagnostic, fixes: [GraphQuickFix { label, commands }] }] }` (`lux-api` proto/schema/session,
+  `RequestBody::GraphDiagnostics`). Answered by the Control service from the document
+  (`lux_engine::graph_fixes`), so it works for graphs that are not playing. Each fix is a ready
+  `doc.apply` batch: `InsertNode` → `add_node` (id derived from edge and type) + two `connect`s;
+  `ReplaceNode` → `remove_node` + `add_node` (same id, params, position, index) + `connect` of its
+  edges with their ids; `SetParam` (interface key) → `set_param` to the first declared key.
+
+### Node descriptors in TypeScript (02-20)
+
+* `registry::descriptors_ts(registry)` writes `apps/studio/src/gen/nodes.ts`: `NodeCategory`,
+  `PortDescriptor`, `ParamSpec` (discriminated by `kind`), `ParamDescriptor`, `NodeDescriptor`,
+  `BuiltinNodeType` (union of type refs) and `NODE_DESCRIPTORS`. Staleness-checked in
+  `lux-api/tests/generated.rs` (`LUX_UPDATE_GEN=1 cargo test -p lux-api --test generated`
+  regenerates it together with `proto.ts`).
+
+### State migration and fresh-state recovery (02-18)
+
+* `NodeState::migrate_into(&mut self, fresh: &mut dyn NodeState) -> bool` (default `false`;
+  `PhaseState` keeps its phase). `state::migrate_state(old, fresh)`: per-pixel buffers copy the
+  overlapping prefix (identity remap), custom states call `migrate_into`. RT-safe.
+* `StatePlan.migrate: [(old, new)]` for same identity / new signature; `plan_states_with(prev,
+  new, forced)` skips carry and migration for forced keys. `StateStore::install` runs the
+  migrations after the carries; the old objects are retired as before. `ShowSwap.migrations`
+  mirrors the pairs.
+* Fresh-state panic recovery (02 §8.6): `ShowCompiler::force_fresh(instance, node)`;
+  `CompileJob.fresh`; `Engine` turns each `RtEvent::NodeFault` into a request (in-process
+  compiler: immediate recompile; external compiler: `Engine::take_fresh_requests`, which the
+  backend puts into the next job). The new epoch rebuilds that node's state and clears the
+  quarantine.
+
+### Feedback on the GPU (02-16)
+
+* `RenderPlan` lowers `FeedbackRead` / `FeedbackWrite` to `Copy` steps from / into the pair's
+  persistent buffer (resource `nf + textures + fb`, keyed `Lifetime::Persistent`; no
+  `FeedbackSwap`). `gpu_show::gpu_ineligible` no longer sends feedback programs to the CPU.
+  Parity: `gpu_e2e::feedback_runs_on_the_gpu_identically_to_the_cpu`.
+
+### Known gaps (graph)
+
+* User WGSL shader nodes have no GPU lowering yet (no prelude / `params` relocation into the
+  kernel ABI): they render black with `W0702` on both backends.
+* GPU feedback buffers are not carried across recompiles (`GpuGraphRuntime::take_persistent`
+  is not yet wired into `gpu_show`): after a recompile the GPU feedback history restarts black,
+  whereas the CPU carries it.
+* Migration of per-pixel buffers uses an identity pixel remap (no `PixelRemap` from stage
+  topology changes yet).
+* `GroupIntoSubgraph` emits no `StateRename` carries: grouped stateful nodes get derived runtime
+  ids and restart fresh. (`ExplodeSubgraph` gives the exploded nodes the derived ids they already
+  ran under, so exploding keeps their state.) Exposed params are structural (a value edit
+  recompiles) rather than live slots.
+* `graph.diagnostics` offers fixes only for nodes of the graph itself (not for nodes inside
+  subgraphs, whose ids are derived).
+
+## Completion (tap: 01-10)
+
+`node_tap` streams (07 R14, 01-10) are served end to end: Control validates the target and
+allocates a tap slot, the next compile materializes the tapped outputs (fusion rule M1), Render
+copies them into the preview bus without allocating, and the Preview thread encodes kind-3 LXB1
+thumbnails.
+
+### Protocol
+
+* `stream.open {kind: "node_tap"}` now replies **after** Control validated the target (unknown
+  graph / node / output port → `NotFound`, bad params → `InvalidParams`, all 8 slots in use →
+  `Busy`); the stream is removed again on failure or timeout (`request_timeout_ms`). Resume
+  re-opens are still fire-and-forget. No proto type changed (no TS regeneration).
+* Payload (kind 3): `lux_api::stream::image` — `ImageHeader { w: u16, h: u16, codec:
+  ImageCodec, quality: u8 }` (`IMAGE_HEADER_LEN = 6`, `encode`, `split`, `raw_len`), then the
+  image. `ImageCodec { Rgba8 = 1, Jpeg = 2, Webp = 3, H264 = 4, RgbaF32 = 16 }`; the engine
+  sends `Rgba8` thumbnails and, for `preview: "scalar"`, one `RgbaF32` texel (the control
+  value). Every frame is a keyframe; `FROZEN` mirrors the render state.
+* Thumbnail: front view (X right, Y up, 03 K1), stage bounds aspect-fitted and centred; each
+  texel is the mean of the pixels falling in it (white folded into RGB), sRGB8, alpha 255 where
+  a pixel falls else 0.
+
+### lux-engine `node_tap` (new module, owner key **tap**)
+
+* `NodeTapRequest { slot, generation, session, graph, node, port, instance: TapInstance }`,
+  `TapInstance { Auto, Owner(GraphOwner), Every }` (`Every`: legacy `ShowCompiler::set_taps`).
+* `ParsedTap::parse(&Value)` / `validate(&Document, Option<&NodeRegistry>)`; `NodeTapView {
+  Thumb { w, h }, Scalar }`; `MAX_THUMB_EDGE = 2048`; `codes::NODE_TAP = "W01-NODE-TAP"`
+  (compile warning for untappable values, e.g. textures, or ports unknown to the program).
+* `NodeTapRegistry` (Control): `open / close / close_client / get / len / requests`; slots
+  `< preview_bus::NODE_SLOTS`, a generation per binding (wraps, never 0).
+* `TapPlan` (compile): one `GraphOwner::Preview` instance per (session, graph) of `Auto` /
+  `Owner` requests, per-instance tap sets for `compile_with_taps` (part of `GraphCacheKey`), and
+  `bindings(..) -> (Arc<[NodeTapBinding]>, diagnostics)`.
+* `NodeTapBinding { slot, generation, node, port, value: TapValue, primary, preview }`,
+  `binding_bit`, `primary_marks`; `fill_node_taps(bindings, evaluated, TapTick)` (Render, RT
+  safe: copies a tap from its primary instance when that ran on the CPU this tick, else
+  evaluates the preview instance once per tick).
+* `ThumbGeometry::new(epoch, &PixelTable)` / `bins(w, h)`, `Thumbnailer::rasterize`,
+  `encode_node_payload`, `encode_node_frame`, `geometry_for`; `preview_prefix(session, graph)`
+  (`/previews/{session}/graphs/{g}`), `preview_param_path`; `TAP_DEBOUNCE = 150 ms` (02 §8.9).
+
+### Changed interfaces
+
+* `lux_graph::instance::GraphOwner::Preview { session: u64, graph: GraphId }` (identity hash
+  tag 5; never shared with a performance instance). The spec text names only `session`; the
+  graph is part of the owner so one session can preview several graphs.
+* `CompiledShow.node_taps: Arc<[NodeTapBinding]>`; `CompileJob.taps: Option<Arc<[NodeTapRequest]>>`
+  (`None` keeps the compiler's current set); `ShowCompiler::set_node_taps / node_taps`
+  (`set_taps` now maps to `TapInstance::Every`; `taps()` removed).
+* `ControlHost::check_node_tap(&Document, &ParsedTap)` and `set_node_taps(Arc<[NodeTapRequest]>)`
+  (default: validate without a registry / `Unavailable`); `ControlService` handles
+  `StreamOpen/Update/Close` of `node_tap` and frees a client's taps on disconnect.
+* `preview_bus`: `PreviewCmd::{OpenNodeTap, RetargetNodeTap, Geometry}`; `PreviewFrame.{
+  node_generation, node_scalar }`. `Engine` sends a `ThumbGeometry` per stage change
+  (`geom_version`, pixel count).
+* Backend: tap changes are debounced 150 ms, then compiled with `CompileReason::Edit`; value
+  edits of a graph's node params are mirrored to the preview instances' param paths.
+* GPU: a tapped non-insert instance falls back to the CPU (`I01-GPU-FALLBACK`, "a node_tap
+  preview of it is open"); `GpuShow::cpu_evaluated(i)`.
+
+### Tests
+
+* `tests/node_tap_ws.rs` (CPU and GPU-auto): open taps over the WS API, thumbnails equal the
+  CPU reference (`ThumbGeometry` + `Thumbnailer` of the analytic node output) texel for texel,
+  edits follow, close stops the stream, a reopened tap reuses the slot; bad node / port rejected.
+* `tests/zero_alloc.rs`: `serving_engine_with_node_taps_open_is_allocation_free`,
+  `edit_storm_with_node_taps_open_is_allocation_free`.
+* Unit / property tests in `node_tap.rs` (bins, rasterization, registry, parse, plan, LXB1
+  round trip) and `lux_api::stream::image`.
+
+### Known gaps (tap)
+
+* A tap whose primary instance is not evaluated on the CPU this tick (GPU insert, inactive
+  clip) is served by the session's preview instance, evaluated on Render ticks only when needed;
+  for a tapped insert the preview instance's input frame is transparent black.
+* Value-only edits reach preview instances only through the mirrored node-param paths; other
+  live slots of the graph keep their compiled value in the preview instance until a recompile.
+* Texture-valued outputs are not previewable (`W01-NODE-TAP`); no JPEG / WebP / H.264 encoder
+  (only `Rgba8` / `RgbaF32` are sent).
+
+## Completion (integration)
+
+Appended by the integration agent. It records how the four completions above meet in the running
+engine, and the seams fixed on the way.
+
+### Showcase project and end-to-end test
+
+* `examples/neon-garden` (RUNNING §11) is First Light's stage with these graphs:
+  * a field, texture, strand and fire catalogue graph;
+  * a linked Library subgraph with an exposed param;
+  * graph presets;
+  * two clip slots (Texture projector / exact-rate strobe);
+  * insert effects on a track and on a return bus;
+  * feathered track scopes and a post-fader send;
+  * a WGSL shader node hot-reloaded from `shaders/pulse.wgsl`.
+* `crates/lux-engine/tests/showcase.rs`:
+  * `showcase_renders_identically_on_cpu_and_gpu` (offline):
+    * one instance per played graph;
+    * plasma, strobe and both inserts run as GPU kernels;
+    * Texture and fire graphs fall back to the CPU, reported;
+    * CPU == GPU within the parity budget across a slot launch.
+  * `showcase_runs_over_the_api_on_the_{cpu,gpu}`: the whole feature set over a real WebSocket
+    (list in RUNNING §11). The test client gained `Client::value_until` (a `values` stream
+    reader).
+
+### Seams fixed
+
+* **Library graphs in `graph.diagnostics`.** `compile::check` reported `E0501` for every
+  Library graph, because it used the playability check of `compile`. It now analyses a Library
+  graph as the content a subgraph node expands it into (`Playable::OrLibrary`). Playing a
+  Library graph directly is still `E0501`.
+  * Test: `lux-graph/tests/completion.rs::library_graphs_are_checked_but_not_played`.
+* **Shader `file` paths** resolved against the engine's working directory, so a project's
+  shaders broke when it was opened from elsewhere. Relative paths now resolve against the
+  project directory:
+  * `ShaderWatch::sync(doc, base)` and `watched_of(doc, base)` take the base directory.
+  * `ControlHost::project_root()` is a new default method (`None`); `EngineHost` returns the
+    open project's root.
+  * The watch set is re-resolved after every `project.*` request (open / save-as move the
+    root).
+* **f32 param values in the document.** `RegistryCatalog` canonicalized float components by
+  widening them (`f64::from(f32)`). A typed `0.4` was stored, saved and served as
+  `0.4000000059604645`. Stored and live values now use the shortest decimal that round-trips the
+  `f32` (`service::f32_json`), so `0.4` stays `0.4` and an unchanged value compares equal to its
+  request.
+* `nodes::strands::prepare_translate`: newest-stable clippy (`needless_range_loop`) fixed.
+
+### Known gaps (integration)
+
+* User WGSL shader nodes still have no GPU lowering (02-21 stays PARTIAL): the showcase keeps
+  its shader node off the tracks. It exercises hot reload and validation only.
+* `examples/neon-garden/shaders/` is not a project directory the loader owns, so `validate`
+  prints the informational `I0802` for it.

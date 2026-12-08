@@ -1,0 +1,18 @@
+{
+  "schema": "luxgraph/project@1.0.0",
+  "id": "01JNG000000000000000PJ0001",
+  "name": "Neon Garden",
+  "description": "M1d showcase: field, texture, strand and fire nodes, a linked subgraph with an exposed param and presets, clip slots, insert effects, a return bus, track scopes and a hot-reloadable WGSL shader node, on First Light's stage",
+  "author": "LuxGraph",
+  "created": "2026-12-07T00:00:00Z",
+  "app": {
+    "name": "luxgraph",
+    "min_version": "0.1.0",
+    "saved_by": "0.1.0"
+  },
+  "settings": {
+    "render_hz": 40,
+    "bpm": 124.0
+  },
+  "extensions": {}
+}

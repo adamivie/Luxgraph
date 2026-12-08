@@ -85,43 +85,156 @@ fn errors(ci: &CompiledInstance) -> usize {
         .count()
 }
 
+/// Every node of the 02 §15 catalogue through M1 (catalogue parity, M1d 02-23).
+const CATALOGUE_M1: &[&str] = &[
+    // M0.
+    "lux.comp.blend@1",
+    "lux.comp.selection_mask@1",
+    "lux.ctl.lfo@1",
+    "lux.ctl.time@1",
+    "lux.fx.brightness@1",
+    "lux.gen.chase@1",
+    "lux.gen.gradient@1",
+    "lux.gen.noise@1",
+    "lux.gen.rainbow@1",
+    "lux.gen.solid@1",
+    "lux.gen.sparkle@1",
+    "lux.gen.test_pattern@1",
+    "lux.sel.by_tag@1",
+    "lux.struct.constant_color@1",
+    "lux.struct.constant_scalar@1",
+    "lux.struct.feedback@1",
+    "lux.struct.feedback_read@1",
+    "lux.struct.feedback_write@1",
+    "lux.struct.graph_input@1",
+    "lux.struct.graph_output@1",
+    "lux.struct.subgraph@1",
+    "lux.topo.chase_strand@1",
+    // 15.1 generators.
+    "lux.gen.plasma@1",
+    "lux.gen.bars@1",
+    "lux.gen.strobe_gen@1",
+    "lux.gen.color_wash@1",
+    "lux.gen.fire@1",
+    // `gen.image` needs the media/asset pipeline (not in M1d; reported as a gap).
+    // 15.2 fields.
+    "lux.field.sphere@1",
+    "lux.field.plane_wave@1",
+    "lux.field.radial@1",
+    "lux.field.noise3d@1",
+    "lux.field.box@1",
+    "lux.field.cylinder@1",
+    "lux.field.cone@1",
+    "lux.field.sdf_op@1",
+    "lux.field.sweep@1",
+    "lux.field.distance@1",
+    "lux.field.coords@1",
+    "lux.field.transform@1",
+    "lux.field.tex_as_field@1",
+    // 15.3 topology.
+    "lux.topo.strand_gradient@1",
+    "lux.topo.per_prop@1",
+    "lux.topo.prop_index_fx@1",
+    "lux.topo.single_strand@1",
+    "lux.topo.comet@1",
+    "lux.topo.twinkle@1",
+    "lux.topo.bars_buffer@1",
+    // 15.4 filters.
+    "lux.fx.hue_shift@1",
+    "lux.fx.saturation@1",
+    "lux.fx.contrast@1",
+    "lux.fx.levels@1",
+    "lux.fx.invert@1",
+    "lux.fx.posterize@1",
+    "lux.fx.colorize@1",
+    "lux.fx.gradient_map@1",
+    "lux.fx.tint@1",
+    "lux.fx.threshold@1",
+    "lux.fx.strobe@1",
+    "lux.fx.trails@1",
+    "lux.fx.blur@1",
+    "lux.fx.kaleidoscope@1",
+    "lux.fx.mirror@1",
+    "lux.fx.rotate@1",
+    "lux.fx.zoom@1",
+    "lux.fx.translate@1",
+    "lux.fx.pixelate@1",
+    "lux.fx.vignette@1",
+    "lux.fx.fade@1",
+    "lux.fx.shift_strand@1",
+    // 15.5 compositing and selections.
+    "lux.comp.layer_stack@1",
+    "lux.comp.crossfade@1",
+    "lux.comp.switch@1",
+    "lux.comp.mask@1",
+    "lux.comp.route@1",
+    "lux.comp.alpha@1",
+    "lux.comp.over@1",
+    "lux.sel.by_group@1",
+    "lux.sel.by_region@1",
+    "lux.sel.query@1",
+    "lux.sel.union@1",
+    "lux.sel.intersect@1",
+    "lux.sel.subtract@1",
+    "lux.sel.invert@1",
+    // 15.6 control.
+    "lux.ctl.math@1",
+    "lux.ctl.map_range@1",
+    "lux.ctl.clamp@1",
+    "lux.ctl.mix@1",
+    "lux.ctl.curve@1",
+    "lux.ctl.compare@1",
+    "lux.ctl.logic@1",
+    "lux.ctl.select@1",
+    "lux.ctl.slew@1",
+    "lux.ctl.random@1",
+    "lux.ctl.noise1d@1",
+    "lux.ctl.quantize@1",
+    "lux.ctl.edge@1",
+    "lux.ctl.color_compose@1",
+    "lux.ctl.color_split@1",
+    "lux.ctl.palette@1",
+    "lux.ctl.vec_compose@1",
+    "lux.ctl.vec_split@1",
+    // 15.8 conversion, structure, utility, debug.
+    "lux.conv.project@1",
+    "lux.conv.field_to_tex@1",
+    "lux.conv.fill@1",
+    "lux.conv.gray@1",
+    "lux.conv.vec_to_color@1",
+    "lux.conv.pulse@1",
+    "lux.conv.edge@1",
+    "lux.conv.selection_mask@1",
+    "lux.conv.selection_field@1",
+    "lux.struct.reroute@1",
+    "lux.debug.probe_view@1",
+    "lux.debug.index_view@1",
+    "lux.debug.timer@1",
+];
+
 #[test]
 fn builtin_catalogue_is_complete() {
     let reg = NodeRegistry::builtin();
-    let mut tys: Vec<&str> = reg.descriptors().map(|d| d.ty).collect();
-    tys.sort_unstable();
-    assert_eq!(
-        tys,
-        [
-            "lux.comp.blend@1",
-            "lux.comp.selection_mask@1",
-            "lux.ctl.lfo@1",
-            "lux.ctl.time@1",
-            "lux.fx.brightness@1",
-            "lux.gen.chase@1",
-            "lux.gen.gradient@1",
-            "lux.gen.noise@1",
-            "lux.gen.rainbow@1",
-            "lux.gen.solid@1",
-            "lux.gen.sparkle@1",
-            "lux.gen.test_pattern@1",
-            "lux.sel.by_tag@1",
-            "lux.struct.constant_color@1",
-            "lux.struct.constant_scalar@1",
-            "lux.struct.feedback@1",
-            "lux.struct.feedback_read@1",
-            "lux.struct.feedback_write@1",
-            "lux.struct.graph_input@1",
-            "lux.struct.graph_output@1",
-            "lux.struct.subgraph@1",
-            "lux.topo.chase_strand@1",
-        ]
+    let tys: Vec<&str> = reg.descriptors().map(|d| d.ty).collect();
+    let missing: Vec<&&str> = CATALOGUE_M1.iter().filter(|t| !tys.contains(t)).collect();
+    assert!(
+        missing.is_empty(),
+        "missing M1 catalogue nodes: {missing:?}"
     );
+    // Every converter of the matrix resolves to a registered node type (except the
+    // compiler-native rasterize, which is registered as an explicit node too).
+    for c in lux_graph::convert::AutoConverter::ALL {
+        assert!(tys.contains(&c.node_type()), "converter {c:?} has no node");
+    }
     for d in reg.descriptors() {
         let mut keys: Vec<&str> = d.params.iter().map(|p| p.key).collect();
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), d.params.len(), "duplicate param in {}", d.ty);
+        assert!(!d.doc.is_empty(), "{} has no doc", d.ty);
+        for p in d.params.iter() {
+            assert!(!p.doc.is_empty(), "{}.{} has no doc", d.ty, p.key);
+        }
     }
 }
 
@@ -184,10 +297,10 @@ fn diagnostics_for_invalid_graphs() {
     );
     let ci = compile(&g, &reg, &doc, &st);
     assert!(codes(&ci).contains(&"E0401".to_owned()), "{:?}", codes(&ci));
-    // Type mismatch: a Selection into a pointwise input.
+    // Type mismatch: a Trigger into a pointwise input (a Selection converts since M1).
     let g = graph(
         &[
-            (1, "lux.sel.by_tag@1", json!({"tag": "garage"})),
+            (1, "lux.ctl.edge@1", json!({})),
             (2, "lux.fx.brightness@1", json!({})),
         ],
         &[(1, json!({"Out": "out"}), 2, json!({"In": "in"}))],

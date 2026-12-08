@@ -9,6 +9,8 @@ use lux_graph::FrameRef;
 use lux_graph::ir::{Insn, MAX_VREGS, Op, PixelAttr, Src, VmProgram, math};
 use lux_stage::{PixelTable, norm_coord, unit_coord};
 
+use crate::texture::CpuImage;
+
 /// Pixels per varying block.
 pub const LANES: usize = 64;
 /// Minimum pixels per parallel task.
@@ -27,6 +29,8 @@ pub struct KernelEnv<'a> {
     pub uregs: &'a [f32],
     /// Frame inputs by port.
     pub inputs: [Option<FrameRef<'a>>; MAX_INPUTS],
+    /// Texture inputs by port (`SampleTex`).
+    pub textures: [Option<&'a CpuImage>; MAX_INPUTS],
     /// Pixel table.
     pub table: &'a PixelTable,
     /// Pixel count `N` of the frame.
@@ -261,6 +265,26 @@ fn run_block(
                         0
                     };
                     *x = plane.and_then(|p| p.get(idx)).copied().unwrap_or(0.0);
+                }
+            }
+            Op::SampleTex => {
+                // Texture `port` at UV (a, b), mip level c; channel W reads 0.
+                fetch(regs, env.uregs, insn.a, &mut a, len);
+                fetch(regs, env.uregs, insn.b, &mut b, len);
+                fetch(regs, env.uregs, insn.c, &mut c, len);
+                let tex = env.textures.get((imm >> 8) as usize).copied().flatten();
+                let plane = match imm & 0xff {
+                    0 => Some(0),
+                    1 => Some(1),
+                    2 => Some(2),
+                    4 => Some(3),
+                    _ => None,
+                };
+                for (l, x) in d.iter_mut().enumerate().take(len) {
+                    *x = match (tex, plane) {
+                        (Some(t), Some(k)) => t.sample_level(a[l], b[l], c[l])[k],
+                        _ => 0.0,
+                    };
                 }
             }
             Op::Mask => {

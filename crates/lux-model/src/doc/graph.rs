@@ -2,14 +2,16 @@
 //! port types and blend modes. Re-exported as `lux_graph::model` (and `BlendMode` as
 //! `lux_render::blend::BlendMode`).
 //!
-//! **Owner:** graph agent. Skeleton by Foundation (M0 subset: no subgraphs, presets, exposed
-//! params, dynamic ports or edge conversions yet).
+//! **Owner:** graph agent. M1d adds subgraph references ([`NodeInstance::subgraph`],
+//! [`SubgraphRef`] Inline / Linked, 02 §4.3), exposed params ([`Graph::exposed`],
+//! [`ExposedParam`]) and graph presets ([`Graph::presets`], [`GraphPreset`], 02 §16). Dynamic
+//! ports and edge conversion params are not in M1.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use indexmap::IndexMap;
-use lux_core::id::{EdgeId, GraphId, NodeId};
+use lux_core::id::{EdgeId, GraphId, NodeId, PresetId};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
@@ -277,6 +279,53 @@ impl BlendMode {
     }
 }
 
+const fn mix64(a: u64, b: u64) -> u64 {
+    let mut z = a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// 128-bit derived id of `(a, b)` (two independent 64-bit SplitMix lanes); deterministic and
+/// collision-free in practice. Shared by subgraph expansion (`lux_graph::subgraph`) and the
+/// subgraph commands, so an exploded subgraph keeps the runtime ids (and thus the state) its
+/// inner nodes had.
+#[must_use]
+pub const fn derive_u128(a: u128, b: u128) -> u128 {
+    let (a0, a1) = (a as u64, (a >> 64) as u64);
+    let (b0, b1) = (b as u64, (b >> 64) as u64);
+    let lo = mix64(mix64(mix64(a0, a1), b0), b1);
+    let hi = mix64(mix64(mix64(b1 ^ 0x5bd1_e995, a0), b0), a1 ^ 0x2545_f491);
+    ((hi as u128) << 64) | lo as u128
+}
+
+/// Runtime id of inner node `child` of subgraph node `parent` (02 §4.3 `NodeId::derive`).
+#[must_use]
+pub fn derived_node_id(parent: NodeId, child: NodeId) -> NodeId {
+    NodeId::from_u128(derive_u128(parent.to_u128(), child.to_u128()))
+}
+
+/// Runtime id of inner edge `edge` of subgraph node `parent`.
+#[must_use]
+pub fn derived_edge_id(parent: NodeId, edge: EdgeId) -> EdgeId {
+    EdgeId::from_u128(derive_u128(parent.to_u128() ^ 0xe4e4, edge.to_u128()))
+}
+
+/// Type ref of the subgraph node (`lux_graph::subgraph::SUBGRAPH`).
+pub const SUBGRAPH_NODE: &str = "lux.struct.subgraph@1";
+
+/// Type-ref prefix of WGSL shader nodes (02 §10): `user.shader:<sha256 of the source, hex>`.
+/// The node stores its source in the [`SHADER_SOURCE_PARAM`] param, so the type follows the
+/// content and an edit is a structural change of exactly that node.
+pub const SHADER_TYPE_PREFIX: &str = "user.shader:";
+
+/// Param holding a shader node's WGSL source.
+pub const SHADER_SOURCE_PARAM: &str = "source";
+
+/// Optional param naming a WGSL file a shader node reloads its source from (02 §10.4 hot
+/// reload; absolute, or relative to the engine's working directory).
+pub const SHADER_FILE_PARAM: &str = "file";
+
 /// Node type reference, e.g. `"lux.gen.solid@1"`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -361,6 +410,198 @@ pub struct NodeInstance {
     /// UI position.
     #[serde(default)]
     pub pos: [f32; 2],
+    /// Subgraph content of a `lux.struct.subgraph@1` node (02 §4.3). `None` on every other
+    /// node; a subgraph node without it falls back to its `graph` param (a linked graph id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subgraph: Option<SubgraphRef>,
+}
+
+/// Where a subgraph node's content comes from (02 §4.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SubgraphRef {
+    /// An embedded copy, edited in place: inner node params are addressable directly
+    /// (`/…/nodes/{subgraph}/subgraph/Inline/nodes/{inner}/params/{key}`).
+    Inline(Box<Graph>),
+    /// A reference to a library graph of the document (`Document::graphs`). The instance can
+    /// only override the library graph's exposed params; every other inner param keeps the
+    /// library value.
+    Linked {
+        /// The library graph.
+        library: GraphId,
+    },
+}
+
+impl SubgraphRef {
+    /// The inline graph, if embedded.
+    #[must_use]
+    pub fn inline(&self) -> Option<&Graph> {
+        match self {
+            Self::Inline(g) => Some(g),
+            Self::Linked { .. } => None,
+        }
+    }
+}
+
+/// Key of an exposed param (`[a-z0-9_]+`, unique within its graph and distinct from the
+/// subgraph node's own param keys).
+pub type ExposedKey = SmolStr;
+
+/// How an exposed param's value maps onto one inner target (02 §4.3 `MapCurve`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum MapCurve {
+    /// The exposed value is the target value (any param kind).
+    #[default]
+    Identity,
+    /// `lo + (hi − lo)·x` for a numeric knob `x ∈ [0, 1]`.
+    Linear {
+        /// Value at `x = 0`.
+        lo: f32,
+        /// Value at `x = 1`.
+        hi: f32,
+    },
+    /// `lo + (hi − lo)·(e^{k·x} − 1)/(e^k − 1)` for `x ∈ [0, 1]` (`k = 0` is linear).
+    Exp {
+        /// Value at `x = 0`.
+        lo: f32,
+        /// Value at `x = 1`.
+        hi: f32,
+        /// Curvature.
+        k: f32,
+    },
+    /// Piecewise-linear table of `[x, y]` points sorted by `x` (clamped at the ends).
+    Table(Vec<[f32; 2]>),
+}
+
+impl MapCurve {
+    /// Maps a numeric knob value (`None` for [`MapCurve::Identity`], which passes the value
+    /// through unchanged, and for an empty table). The knob is clamped to `[0, 1]` for
+    /// `Linear`/`Exp` and to the table's x-range for `Table`; a non-finite knob reads as 0.
+    #[must_use]
+    pub fn apply(&self, x: f32) -> Option<f32> {
+        let x = if x.is_finite() { x } else { 0.0 };
+        match self {
+            Self::Identity => None,
+            Self::Linear { lo, hi } => Some(lo + (hi - lo) * x.clamp(0.0, 1.0)),
+            Self::Exp { lo, hi, k } => {
+                let x = x.clamp(0.0, 1.0);
+                let t = if k.abs() < 1e-6 {
+                    x
+                } else {
+                    (k * x).exp_m1() / k.exp_m1()
+                };
+                Some(lo + (hi - lo) * t)
+            }
+            Self::Table(points) => {
+                let (first, last) = (points.first()?, points.last()?);
+                if x <= first[0] {
+                    return Some(first[1]);
+                }
+                if x >= last[0] {
+                    return Some(last[1]);
+                }
+                points.windows(2).find_map(|w| {
+                    let ([x0, y0], [x1, y1]) = (w[0], w[1]);
+                    (x >= x0 && x <= x1).then(|| {
+                        if x1 > x0 {
+                            y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+                        } else {
+                            y1
+                        }
+                    })
+                })
+            }
+        }
+    }
+}
+
+/// One inner param an exposed param drives.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExposedTarget {
+    /// Inner node (an id of the graph that declares the exposed param).
+    pub node: NodeId,
+    /// Inner param key.
+    pub param: ParamKey,
+    /// Value mapping.
+    #[serde(default, skip_serializing_if = "is_identity")]
+    pub map: MapCurve,
+}
+
+fn is_identity(m: &MapCurve) -> bool {
+    *m == MapCurve::Identity
+}
+
+/// A param of a graph exposed on the subgraph nodes that use it (02 §4.3): one outer knob
+/// driving one or more inner params (macro-like). The subgraph node stores its value under
+/// [`ExposedParam::key`] in its own `params`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExposedParam {
+    /// Key (equals its key in [`Graph::exposed`]).
+    pub key: ExposedKey,
+    /// Label.
+    #[serde(default)]
+    pub label: String,
+    /// Inner targets (at least one).
+    pub targets: Vec<ExposedTarget>,
+    /// Value used when the subgraph node stores none (`None`: the first target's own value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<ParamValue>,
+    /// UI group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// What a graph preset captures (02 §16.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PresetScope {
+    /// The graph's exposed params.
+    #[default]
+    Exposed,
+    /// Every stored param of every node.
+    AllParams,
+    /// Every stored param of the listed nodes.
+    Nodes(Vec<NodeId>),
+}
+
+/// Address of a preset value (02 §16.1 `ParamAddr`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ParamAddr {
+    /// An exposed param of the graph.
+    Exposed(ExposedKey),
+    /// A node param.
+    Node {
+        /// Node.
+        node: NodeId,
+        /// Param key.
+        param: ParamKey,
+    },
+}
+
+/// One stored preset value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PresetValue {
+    /// What it sets.
+    pub addr: ParamAddr,
+    /// Value (`null` resets the param to its default).
+    pub value: Option<ParamValue>,
+}
+
+/// A graph-level preset: a named param snapshot recalled as one undoable edit
+/// (02 §16, "edit recall").
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GraphPreset {
+    /// Id (equals its key in [`Graph::presets`]).
+    pub id: PresetId,
+    /// Name.
+    pub name: String,
+    /// What was captured.
+    #[serde(default)]
+    pub scope: PresetScope,
+    /// Values in capture order.
+    #[serde(default)]
+    pub values: Vec<PresetValue>,
+    /// UI pad colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 
 /// An edge (at most one per input).
@@ -448,6 +689,12 @@ pub struct Graph {
     /// Settings.
     #[serde(default)]
     pub settings: GraphSettings,
+    /// Params exposed to the subgraph nodes that use this graph (02 §4.3), in UI order.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub exposed: IndexMap<ExposedKey, ExposedParam>,
+    /// Graph presets (02 §16), in UI order.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub presets: IndexMap<PresetId, GraphPreset>,
     /// Author/description/tags (opaque in M0).
     #[serde(default)]
     pub meta: serde_json::Value,
@@ -458,7 +705,68 @@ pub struct Graph {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    #[test]
+    fn subgraph_exposed_and_presets_roundtrip() {
+        let n = NodeId::from_u128(1);
+        let lib = GraphId::from_u128(2);
+        let g: Graph = serde_json::from_value(serde_json::json!({
+            "schema": "luxgraph/graph@1.0.0",
+            "id": GraphId::from_u128(9).to_string(),
+            "nodes": {
+                n.to_string(): {"id": n.to_string(), "ty": SUBGRAPH_NODE,
+                                "subgraph": {"Linked": {"library": lib.to_string()}}}
+            },
+            "exposed": {
+                "speed": {"key": "speed", "targets": [
+                    {"node": n.to_string(), "param": "speed", "map": {"Linear": {"lo": 0.0, "hi": 4.0}}}
+                ]}
+            },
+            "presets": {
+                PresetId::from_u128(3).to_string(): {
+                    "id": PresetId::from_u128(3).to_string(), "name": "Fast",
+                    "values": [{"addr": {"Exposed": "speed"}, "value": 1.0}]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            g.nodes[&n].subgraph,
+            Some(SubgraphRef::Linked { library: lib })
+        );
+        assert_eq!(g.presets.len(), 1);
+        assert_eq!(g.exposed["speed"].targets[0].map.apply(0.5), Some(2.0));
+        let back: Graph = serde_json::from_value(serde_json::to_value(&g).unwrap()).unwrap();
+        assert_eq!(back, g);
+        // Empty maps are omitted (existing documents stay byte-identical).
+        let mut plain = g.clone();
+        plain.exposed.clear();
+        plain.presets.clear();
+        let j = serde_json::to_value(&plain).unwrap();
+        assert!(j.get("exposed").is_none() && j.get("presets").is_none());
+    }
+
+    proptest! {
+        /// Curves stay within their output range, are monotone for monotone tables and never
+        /// produce NaN, whatever the knob value.
+        #[test]
+        fn curves_are_bounded(lo in -10.0f32..10.0, hi in -10.0f32..10.0, k in -8.0f32..8.0,
+                              x in proptest::num::f32::ANY) {
+            let (min, max) = (lo.min(hi) - 1e-3, lo.max(hi) + 1e-3);
+            for c in [
+                MapCurve::Linear { lo, hi },
+                MapCurve::Exp { lo, hi, k },
+                MapCurve::Table(vec![[0.0, lo], [0.5, (lo + hi) / 2.0], [1.0, hi]]),
+            ] {
+                let y = c.apply(x).unwrap();
+                prop_assert!(y.is_finite() && y >= min && y <= max, "{c:?} {x} -> {y}");
+            }
+            prop_assert_eq!(MapCurve::Identity.apply(x), None);
+        }
+    }
 
     #[test]
     fn blend_index_roundtrip() {

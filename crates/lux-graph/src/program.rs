@@ -301,14 +301,19 @@ pub struct GraphProgram {
     pub output: Option<u16>,
     /// Texture registers.
     pub textures: Box<[TextureDesc]>,
+    /// Texel-domain pixel tables, one per texture register (texel centres through the inverse
+    /// canvas projection; [`Step::TexelKernel`] runs its VM program over them).
+    pub texel_tables: Box<[Arc<lux_stage::PixelTable>]>,
     /// External inputs of an Effect graph, by interface key ([`Step::InputFrame`]).
     pub inputs: Box<[smol_str::SmolStr]>,
     /// Compiled preview taps.
     pub taps: Box<[ProgramTap]>,
     /// Backend-neutral schedule + resources (CPU and GPU executors, 02 §6.12–6.13).
     pub plan: Arc<RenderPlan>,
-    /// Inferred port types (retained for `graph.types`).
+    /// Inferred port types (the compiler's one inference; retained for `graph.types`).
     pub types: Arc<ResolvedTypes>,
+    /// What the fold phase did (02 §6.6, `graph.explain`).
+    pub fold: crate::fold::FoldReport,
     /// Diagnostics.
     pub diagnostics: Arc<[Diagnostic]>,
 }

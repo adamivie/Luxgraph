@@ -20,6 +20,7 @@
 //! | Submodule | Contents |
 //! |---|---|
 //! | [`frame`] | splitting an encoded frame into LXB1 messages, and the [`frame::Reassembler`] |
+//! | [`image`] | the `surface` / `node_tap` payload: image sub-header and codecs |
 //! | [`pixels`] | the `pixels` payload: sub-header, pixel formats, raw / lz4 / delta_lz4 encoder and decoder |
 //! | [`values`] | the `values` payload: changed-slot encoder with periodic keyframes, decoder |
 //!
@@ -32,6 +33,7 @@
 //! one also carries `LAST_CHUNK`.
 
 pub mod frame;
+pub mod image;
 pub mod pixels;
 pub mod values;
 

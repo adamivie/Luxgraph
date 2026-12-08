@@ -10,3 +10,4 @@ pub mod patch;
 pub mod stage;
 pub mod stage_models;
 pub mod stage_org;
+pub mod subgraph;

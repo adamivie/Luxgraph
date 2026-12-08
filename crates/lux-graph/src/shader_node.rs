@@ -4,9 +4,11 @@
 //! Compile path: [`parse_directives`] → [`reflect`] (naga `wgsl-in` front end + validator, so a
 //! bad shader is an `E0701` diagnostic at compile time, never a GPU validation error at run
 //! time) → a [`ShaderNodeType`] registered as an ordinary `NodeType` whose ports and params come
-//! from the reflection. `Field`/`Pixel` shaders are kernel nodes (inlined by fusion on the GPU).
-//! There is no CPU interpreter for user WGSL in M1: on the CPU backend a shader node outputs
-//! transparent black and raises `W0702` (deliberate deviation, M1d-interfaces §10).
+//! from the reflection ([`ShaderNodeType`], type ref [`shader_type_ref`]). The compiler
+//! registers the shader types of each graph it compiles from their `source` params
+//! (`NodeRegistry::with_shader_nodes`), so a source edit is a new type picked up by the next
+//! compile. There is no CPU interpreter for user WGSL in M1: a shader node outputs transparent
+//! black and raises `W0702` (deliberate deviation, M1d-interfaces V4).
 //! `Image`/`Compute` shaders are `GpuPass` nodes.
 //!
 //! Deviation: 02 §2 places the naga glue in `lux-render`; it lives here because reflection is
@@ -25,14 +27,23 @@
 //! Descriptor strings are `&'static str` (the registry's descriptor type); keys parsed from
 //! shaders are interned once per distinct text, so re-parsing a shader does not grow memory.
 
-use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use lux_model::doc::graph::{Elem, PortType, PortTypeSpec};
+use std::borrow::Cow;
+
+use lux_core::Diagnostic;
+use lux_model::doc::graph::{
+    Elem, ErrorPolicy, Graph, ParamKey, PortType, PortTypeSpec, SHADER_FILE_PARAM,
+    SHADER_SOURCE_PARAM, SHADER_TYPE_PREFIX,
+};
 use smol_str::SmolStr;
 use thiserror::Error;
 
-use crate::registry::{ParamDescriptor, ParamKind, PortDescriptor, Unit};
+use crate::registry::{
+    BuildRequest, BuiltNode, Category, NodeDescriptor, NodeType, ParamDescriptor, ParamKind,
+    PortDescriptor, Unit,
+};
 
 /// Loop-guard iteration limit when the shader declares none.
 pub const DEFAULT_LOOP_GUARD: u32 = 1024;
@@ -481,13 +492,186 @@ pub fn reflect(src: &str) -> Result<ShaderReflection, ShaderError> {
     })
 }
 
-/// A registered shader node type (one per distinct shader source hash).
+/// Node type ref of a shader source: `user.shader:` + the lowercase hex sha256 of the text
+/// (`lux_model::doc::graph::SHADER_TYPE_PREFIX`). Editing the source changes the type, so a
+/// recompile picks up the new reflection (hot reload, 02 §10.4).
+#[must_use]
+pub fn shader_type_ref(src: &str) -> String {
+    use std::fmt::Write as _;
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(src.as_bytes());
+    let mut out = String::with_capacity(SHADER_TYPE_PREFIX.len() + 64);
+    out.push_str(SHADER_TYPE_PREFIX);
+    for b in &digest {
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// A registered shader node type (one per distinct shader source hash): an ordinary
+/// [`NodeType`] whose ports and params come from [`reflect`]. The node's WGSL text is its
+/// `source` param ([`SHADER_SOURCE_PARAM`], a `Text` param, never live).
+///
+/// Build (02 §10, M1d-interfaces V4): there is no CPU interpreter for user WGSL, so building
+/// reports `W0702` and the compiler disables the node — its outputs are transparent black on
+/// every backend in M1.
 #[derive(Clone, Debug)]
 pub struct ShaderNodeType {
-    /// Source hash (blake3 of the original text), part of the node type ref.
+    /// sha256 of the original text (the hex form is part of the node type ref).
     pub hash: [u8; 32],
     /// Reflection.
     pub reflection: ShaderReflection,
+    descriptor: NodeDescriptor,
+}
+
+impl ShaderNodeType {
+    /// Reflects `src` and builds the node type (`ty` = [`shader_type_ref`]).
+    ///
+    /// # Errors
+    /// [`ShaderError`] (reported as `E0701`).
+    pub fn from_source(src: &str) -> Result<Self, ShaderError> {
+        let reflection = reflect(src)?;
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&<sha2::Sha256 as sha2::Digest>::digest(src.as_bytes()));
+        let category = match reflection.kind {
+            ShaderKind::Field => Category::Field,
+            ShaderKind::Pixel => Category::Generator,
+            ShaderKind::Image | ShaderKind::Compute => Category::Filter,
+        };
+        let source = ParamDescriptor {
+            key: SHADER_SOURCE_PARAM,
+            label: "Source",
+            kind: ParamKind::Text { default: "" },
+            modulatable: false,
+            doc: "WGSL source of the shader (02 §10).",
+        };
+        let file = ParamDescriptor {
+            key: SHADER_FILE_PARAM,
+            label: "File",
+            kind: ParamKind::Text { default: "" },
+            modulatable: false,
+            doc: "WGSL file the source is reloaded from when it changes (02 §10.4).",
+        };
+        let params: Vec<ParamDescriptor> = [source, file]
+            .into_iter()
+            .chain(
+                reflection
+                    .params
+                    .iter()
+                    .filter(|p| p.key != SHADER_SOURCE_PARAM && p.key != SHADER_FILE_PARAM)
+                    .cloned(),
+            )
+            .collect();
+        let descriptor = NodeDescriptor {
+            ty: intern(&shader_type_ref(src)),
+            category,
+            label: "Shader",
+            doc: "User WGSL shader node (02 §10).",
+            inputs: Cow::Owned(reflection.inputs.to_vec()),
+            outputs: Cow::Owned(reflection.outputs.to_vec()),
+            params: Cow::Owned(params),
+            default_on_error: ErrorPolicy::default(),
+            deterministic: true,
+        };
+        Ok(Self {
+            hash,
+            reflection,
+            descriptor,
+        })
+    }
+}
+
+impl NodeType for ShaderNodeType {
+    fn descriptor(&self) -> &NodeDescriptor {
+        &self.descriptor
+    }
+
+    fn build(&self, _req: &BuildRequest<'_>) -> Result<BuiltNode, Diagnostic> {
+        Err(Diagnostic::warning(
+            "W0702",
+            "shader nodes have no CPU implementation in M1; the node outputs transparent black",
+        ))
+    }
+}
+
+/// Process-wide shader type cache by type ref: one entry per distinct shader text, like the
+/// interned descriptor strings (M1d-interfaces §5: bounded by the distinct sources seen).
+fn shader_cache() -> &'static Mutex<HashMap<&'static str, Arc<ShaderNodeType>>> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, Arc<ShaderNodeType>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Reflects `src` (cached by its type ref) and makes its node type known to [`cached`]: the
+/// command layer calls this to validate a shader edit before it enters the document, so an
+/// invalid edit is rejected and the last good source keeps rendering (02 §10.4). Compile
+/// thread / command thread only, never Render.
+///
+/// # Errors
+/// [`ShaderError`] (reported as `E0701`).
+pub fn prepare(src: &str) -> Result<Arc<ShaderNodeType>, ShaderError> {
+    let ty = shader_type_ref(src);
+    if let Some(t) = cached(&ty) {
+        return Ok(t);
+    }
+    let t = Arc::new(ShaderNodeType::from_source(src)?);
+    let mut cache = match shader_cache().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    cache.insert(t.descriptor.ty, Arc::clone(&t));
+    Ok(t)
+}
+
+/// The shader node type registered by [`prepare`] under type ref `ty`.
+#[must_use]
+pub fn cached(ty: &str) -> Option<Arc<ShaderNodeType>> {
+    let cache = match shader_cache().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    cache.get(ty).cloned()
+}
+
+/// The node types of the shader nodes of `graph` (`user.shader:` types whose `source`
+/// reflects to that type), plus `E0701` for sources that do not reflect and for types that do
+/// not match their source. Used by [`crate::NodeRegistry::with_shader_nodes`].
+#[must_use]
+pub fn shader_types_of(graph: &Graph) -> (Vec<Arc<ShaderNodeType>>, Vec<Diagnostic>) {
+    let mut types: Vec<Arc<ShaderNodeType>> = Vec::new();
+    let mut diags = Vec::new();
+    for n in graph.nodes.values() {
+        if !n.ty.0.starts_with(SHADER_TYPE_PREFIX)
+            || types.iter().any(|t| t.descriptor.ty == n.ty.0.as_str())
+        {
+            continue;
+        }
+        let target = format!("/graphs/{}/nodes/{}", graph.id, n.id);
+        let Some(src) = n
+            .params
+            .get(&ParamKey(SHADER_SOURCE_PARAM.into()))
+            .and_then(|v| v.0.as_str())
+        else {
+            diags.push(
+                Diagnostic::error("E0701", "shader node has no `source` param").with_target(target),
+            );
+            continue;
+        };
+        match prepare(src) {
+            Ok(t) if t.descriptor.ty == n.ty.0.as_str() => types.push(t),
+            Ok(t) => diags.push(
+                Diagnostic::error(
+                    "E0701",
+                    format!(
+                        "shader type {} does not match its source ({})",
+                        n.ty.0, t.descriptor.ty
+                    ),
+                )
+                .with_target(target),
+            ),
+            Err(e) => diags.push(Diagnostic::error("E0701", e.to_string()).with_target(target)),
+        }
+    }
+    (types, diags)
 }
 
 #[cfg(test)]

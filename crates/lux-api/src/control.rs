@@ -227,6 +227,8 @@ pub enum RequestBody {
     Status,
     /// `graph.types` (07 R8).
     GraphTypes(GraphTypesParams),
+    /// `graph.diagnostics` (02 §19): diagnostics with quick-fixes.
+    GraphDiagnostics(crate::proto::GraphDiagnosticsParams),
     /// `stage.pixel_geometry` / `GET /api/v1/stage/pixel-geometry` (07 R2): an LXPG blob.
     PixelGeometry(PixelGeometryParams),
     /// `asset.upload.end` / `POST /api/v1/assets`: import a fully received, hash-verified file
@@ -457,6 +459,8 @@ pub struct ReadbackSnapshot {
     pub arr_mask: Arc<[u64]>,
     /// Transport.
     pub transport: TransportView,
+    /// Strip and master meters of the readback frame (05-11), when the engine meters.
+    pub meters: Option<Arc<crate::proto::MetersMsg>>,
 }
 
 /// What the server needs from the engine. Implemented by `lux-engine::service`.
