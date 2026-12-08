@@ -1,0 +1,165 @@
+# M1c C1 verification (new-user walkthrough against the real engine)
+
+This is an independent check of C1 on branch `claude/m1c-c1`, done the way a new user would
+meet it:
+
+- follow `RUNNING.md` from scratch;
+- run the real engine (`lux-engine studio`) with the built Studio in headless Chromium, on the
+  GPU backend (lavapipe, `LUX_REQUIRE_GPU=1`) and the CPU backend (`--gpu off`);
+- check pixels on the wire with `tools/lux-recv`.
+
+Every C1 item was exercised. Screenshots are in `docs/dev/screens/m1c-c1/`. Defects found
+during the walkthrough were fixed at the root; what could not be fixed is listed in §6.
+
+## 1. Gates
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --workspace --all-targets --locked -D warnings` (before the fixes); `-p lux-engine -p lux-commands` (after) | clean |
+| `cargo test --workspace --all-targets` (before the fixes) | 97 binaries, 1224 passed, 0 failed, 1 ignored (GPU tests on lavapipe) |
+| `LUX_REQUIRE_GPU=1 cargo test -p lux-commands -p lux-engine --all-targets` (after the fixes, includes `zero_alloc`, `gpu_e2e`) | 345 passed, 0 failed |
+| Studio `pnpm lint && pnpm typecheck && pnpm test && pnpm build` | clean; 118 files, 1775 tests |
+| `pnpm e2e:docker` (mock e2e and visual, pinned container) | 107 passed |
+| `pnpm e2e:real` (real engine, lavapipe GPU) | 45 passed |
+
+The goldens were regenerated in the pinned container (`e2e:docker:update`):
+`perform-mixer-overflow-start`, `perform-mixer-overflow-middle`, `perform-mixer-equal-faders`
+and `shader-editor-docked`.
+
+## 2. Walkthrough (real engine, GPU and CPU)
+
+The project is First Light (RUNNING.md §2). The steps below were run on each backend; the
+screenshots are `gpu-NN-*` and `cpu-NN-*`.
+
+| Step | GPU | CPU |
+|---|---|---|
+| Arm, then `lux-recv` on the roofline: frames lit | 722 px lit | 722 px lit |
+| Group Chase (Ctrl+G), enter the subgraph, thumbnails live inside (X1) | `gpu-03`, `gpu-04` | `cpu-03`, `cpu-04` |
+| Palette inside the subgraph: Hue shift added **and wired** (after fix F2), one history entry | yes | yes |
+| Diagnostics inside the subgraph name nodes, never ULIDs (§3.7) | `gpu-05` | `cpu-05` |
+| `P` perf overlay: per-node badges from `telemetry_frames` (X5) | Rainbow 73 µs (CPU 2 µs + GPU 71 µs); a group sums its inner nodes | CPU time only, no GPU part |
+| Converter glyph, then **Materialize converter**: one history entry, the derived id, the wire stays lit (X2) | `gpu-07`, `gpu-08` (placed clear of its ends after fix F3) | `cpu-07`, `cpu-08` |
+| Save a node preset; it lands in `/project/node_presets` (X4) | `gpu-09` | `cpu-09` |
+| A second Studio sees the preset and gets live thumbnails of its own (X4, X7) | `gpu-10`, `gpu-11` | `cpu-10`, `cpu-11` |
+
+Neon Garden, Perform (`ng-*`):
+
+| Step | Result |
+|---|---|
+| Faders: every strip, the bus and the master have the same fader height | 7 faders, all equal (303 px travel, 193 px track) |
+| Tap tempo: 6 taps on `T` | one history entry "Tap tempo"; BPM 124 → about 141 |
+| Engine chip popover; the low-FX toast does not cover it | `ng-03` |
+| Clip grid with scoped tracks | `ng-02` (see §6, item 1) |
+| Remove the track Projector while its clip tile is tapped (dev 12) | `stream.closed` `target_removed` "Track "Projector" was removed"; the tile goes and is not reopened (`ng-04`) |
+| Mixer overflow at 1440, 1024 and 900 px | `ng-05a`, `ng-05b`, `ng-05` (after fixes F5 and F6) |
+
+First Light, other screens (`fl-*`):
+
+| Step | Result |
+|---|---|
+| Shader node: the inspector opens 420 px wide, params above a one-line problems summary | `fl-01` |
+| **Dock**: the editor moves under the canvas | `fl-02`: two columns, about 16 code lines (after fix F4; before it showed about 5) |
+| Add controller: a bad host is refused; an IPv4 address with a port is accepted; the controller appears as "No report" | `fl-03`, `fl-04`, `fl-05` |
+| Adopt ("Add like this…") pre-fills the sheet | covered by `patching.spec.ts` (real) |
+| Connection dialog: "Name this Studio", pre-filled with the browser and OS | `fl-06`, "Chrome on Windows" (Playwright's Desktop Chrome UA says Windows) |
+
+There were no page errors and no console errors in any run.
+
+## 3. Audit
+
+| Item | Status | Evidence |
+|---|---|---|
+| X1 graph commands inside inline subgraphs (at-path, exact inverses, thumbnails with `at`) | PASS (after F2) | walkthrough; `c1-graph.spec.ts` "X1" (palette add plus wire in one entry, pointer wire, undo/redo); `node_tap_ws::inline_subgraph_node_tap_streams_and_closes_with_its_host`; lux-commands props |
+| X2 `materialize_converter` | PASS (after F3) | walkthrough on both backends, wire stays lit; `c1-graph.spec.ts` "X2"; `materialize.rs`; `graph::tests::materialized_converters_do_not_overlap_their_ends` |
+| X4 project node presets with migration | PASS | walkthrough with a second Studio; `c1-graph.spec.ts` "X4" (reopen and recall) |
+| X5 `telemetry_frames` and the perf overlay | PASS | badges on GPU (CPU+GPU split) and CPU; `telemetry_frames.rs`; `zero_alloc.rs`; `c1-graph.spec.ts` "X5" on both backends. Converter-edge costs are not drawn (§6) |
+| X7 per-session preview-slot budget (16 slots, 8 per session per instance) | PASS | two Studios both live (`gpu-11`, `cpu-11`); `node_tap::each_session_has_its_own_budget_per_instance`; `graph.spec.ts` test 8 |
+| Dev 11 `Busy.message` | PASS | engine refusals carry a message; Studio `busyMessage` unit tests; thumbnail chip text |
+| Dev 12 `stream.closed` on track removal | PASS | walkthrough log; `c1-graph.spec.ts` "dev 12" |
+| Dev 14 live values during recompiles | PARTIAL | engine test `live_a2::set_during_recompile_lands` passes. Not provoked by hand in the browser: a recompile window is too short to hit by pointer |
+| §3.7 diagnostics use names | PASS | `diag_names.rs`; walkthrough diagnostics show names. The E0103 text names the input, not the node (§6) |
+| §3.8 GPU feedback history survives recompiles | PASS (fixed here, F1) | new `gpu_e2e::feedback_history_survives_a_param_recompile`; it fails with carry-over disabled and passes with it |
+| §3.9 tap tempo: one undo entry per run | PASS | walkthrough (6 taps, one entry); `mixer_ws::meters_backend_and_tempo_over_the_api` (8 + 4 taps, 2 entries) |
+| §3.10 controller add/adopt | PASS | `fl-03`…`fl-05`; `patching.spec.ts`; output component tests |
+| Polish: StatusBanner layout | PASS | `/design` banner golden; widget tests |
+| Polish: low-FX toast vs the engine chip popover | PASS | `ng-03`; `desktop-chip-popover-toast` golden |
+| Polish: faint/small clip thumbnails of scoped tracks | PARTIAL | raster tests pass. Under lavapipe the walkthrough's playing tile showed the text-only "Playing" state, not a thumbnail (`ng-02-tile-*`) |
+| Polish: mixer overflow is obvious | PASS (after F5, F6) | edge fades and "N more" chips (`ng-05a`); 1024 and 900 px no longer collapse or overlap (`ng-05b`, `ng-05`) |
+| Polish: uneven fader heights | PASS | 7 equal faders; `c1-graph.spec.ts` "polish"; `perform-mixer-equal-faders` golden |
+| Polish: cryptic default client names | PASS (after F7) | history and presence now show "Chrome on Windows", not "Studio b2f1"; `deviceName.test.ts`, `prefs.test.ts` |
+| Polish: Tauri GTK menu contrast | PARTIAL | code (`theme: Dark`, `set_theme`, `GTK_THEME` fallback) and unit tests. A GTK window cannot be run headless here |
+| Polish: `stream.closed` routing and `busyMessage` | PASS | `net` unit tests; dev 12 flow |
+| Shader editor layout (420 px, dock, params above problems) | PASS (after F4) | `fl-01`, `fl-02`; `shader-inspector-420` and `shader-editor-docked` goldens |
+| 07 §7.9 on changed screens (tokens only, elevation, AA, reduced motion, low FX) | PASS | the new styles use tokens and recipes only; the design e2e checks pass in docker |
+| M1c exit: 07 §27.6 tests 1–9 and 12 | PASS | e2e and real suites green (a2, graph, perform, clips, restart specs) |
+| M1c exit: §23.2 Stage and Content scenarios | PASS | `stage.spec.ts`, `graph*.spec.ts` (mock and real) |
+| M1c exit: §7.9 and VD-1…VD-10 on Chromium | PASS | the visual project (50) is green in the pinned container |
+| M1c exit: resolved types and converter glyphs from `graph.types` | PASS | `gpu-06b`, `gpu-07`; `c1-graph.spec.ts` "X2" |
+| M1c exit: 3D preview holds 60 fps with a 1 M-pixel stream on the reference laptop | PARTIAL | the perf specs pass on this 4-core VM with software GL; the reference laptop was not available |
+| M1c exit: patch UI round trips (lookup, find, walk pixels) | PASS | `patching.spec.ts` (real) and `output` e2e |
+
+## 4. Fixes made in this verification
+
+| | Defect | Fix |
+|---|---|---|
+| F1 | §3.8: a GPU feedback loop lost its history on every recompile | `lux-engine/src/gpu_show.rs`: `GpuStatePool` keeps persistent feedback frames by `StateKey` and hands them to the new program unless the pixel count changes or a remap is pending. New test `gpu_e2e::feedback_history_survives_a_param_recompile` |
+| F2 | The palette inside an inline subgraph added the node unwired (E0103), unlike on the top level | `NodePalette.tsx` `paletteWireFrom`: inside a subgraph it wires from the selection using the declared port types. Unit test; `c1-graph.spec.ts` "X1" updated (auto-wire, then a pointer wire, undo/redo) |
+| F3 | Materialized converters landed on top of their end nodes | Engine `materialized_positions` (spaced on the wire, or in a row under the midpoint when cramped), mirrored by the Studio fallback (`materializedPositions`) and the mock engine. Tests on both sides |
+| F4 | The docked shader editor showed only about 5 code lines | `NodeInspector` plus `graphPanels.css.ts`: at ≥ 880 px of container width the inspector splits into a side column (summary, docs, preview) and a main column (params, editor) |
+| F5 | The "N more →" chip sat over the fader travel and took the drag | The chip sits at the strips' name row |
+| F6 | Perform at 1024 and 900 px: strips collapsed to zero width, then (once stacked) drew their rows over each other, and the preview covered them | Perform is a size container. Below 720 px the preview stacks under the mixer; the strips keep a minimum usable height (`STRIP_MIN_HEIGHT`), the body scrolls, and the preview row keeps its own height. The mixer viewport is never narrower than one strip |
+| F7 | A web Studio went by "Studio b2f1" in history and presence until named | `knownBrowserDeviceName(ua)`; `defaultDisplayName` uses "<Browser> on <OS>" on the web (desktop: the hostname) |
+| F8 | The `shader-editor-docked` golden was flaky once the live preview showed beside the editor | The visual spec masks canvases in the bottom dock too |
+
+## 5. Shared files touched (minimal, additive)
+
+- `crates/lux-engine/src/gpu_show.rs`
+- `crates/lux-engine/tests/gpu_e2e.rs`
+- `crates/lux-commands/src/handlers/graph.rs`
+- `apps/studio/src/views/graph/panels/NodePalette.tsx`
+- `apps/studio/src/views/graph/panels/panels.test.ts`
+- `apps/studio/src/views/graph/panels/graphPanels.css.ts`
+- `apps/studio/src/views/graph/inspector/NodeInspector.tsx`
+- `apps/studio/src/views/graph/inspector/materialize.ts`
+- `apps/studio/src/views/perform/perform.css.ts`
+- `apps/studio/src/shell/prefs/prefs.ts` (+ test)
+- `apps/studio/src/shell/StudioShell.tsx`
+- `apps/studio/src/shell/connection/ConnectionPanel.tsx`
+- `apps/studio/src/state/connection.ts`
+- `apps/studio/src/state/index.ts`
+- `apps/studio/src/state/deviceName.test.ts` (new)
+- `apps/studio/tests/mock-engine/mockNodeEditor.ts`
+- `apps/studio/tests/unit/mockNodeEditor.test.ts`
+- `apps/studio/tests/real/c1-graph.spec.ts`
+- `apps/studio/tests/visual/shader-inspector.spec.ts`
+- four goldens
+- `docs/dev/M1c-C1.md` §10 (the X1 row, and §10.3: §3.8 closed)
+
+## 6. Remaining issues
+
+1. **Clip tile thumbnails.** In the walkthrough (lavapipe, low FX) the playing clip tile
+   showed the text-only "Playing" state rather than a live thumbnail. The scoped-thumbnail fit
+   is covered by raster unit tests only.
+2. **Palette placement after redo.** After undo and redo of a node inside a subgraph, the next
+   palette add was placed on top of the restored card. Without the undo/redo it is placed
+   clear of it. Not root-caused; the X1 spec avoids the sequence.
+3. **Minimap over cards.** The minimap overlaps cards and their ports in a short canvas. The
+   real spec hides it ("Map") before dragging a wire.
+4. **Narrow top bar.** At 900 px the top bar overflows: "Render 40" loses its "Hz" once the
+   presence chip appears. This was there before C1.
+5. **Low-FX toast under lavapipe.** The automatic low-FX toast fires under the software
+   rasteriser. This is expected; the goldens pin full effects.
+6. **Shader templates in subgraphs.** Templates are not offered inside subgraphs
+   (`templatesOffered` needs the top level).
+7. **E0103 text.** The message names the input, not the node it belongs to.
+8. **Perf overlay.** Converter-edge costs are not drawn (a known gap).
+9. **Selection after reopen.** The canvas keeps its old selection after a project reopen (a
+   known gap).
+10. **Dev 14.** Covered by the engine test only.
+11. **Tauri GTK menu.** Not checked on a real desktop.
+12. **3D preview at 60 fps.** The reference-laptop measurement has not been taken.
+13. **GPU feedback on stage topology change.** The loop still starts black after a stage
+    topology change (pixel remap). This is documented; CPU state is remapped.
+14. **Session listing.** There is no `session.list` method, so the two-session slot budget
+    was checked through two Studios plus the probe, not by listing sessions.
