@@ -23,6 +23,8 @@ import {
   type SelectionResolveResult,
   selectionJson,
   tagIndex,
+  namesOf,
+  uniqueName,
 } from '@/model';
 import { LuxRpcError } from '@/net';
 import { useServices } from '@/shell';
@@ -127,7 +129,8 @@ export function SelectionBuilder({ initial = '', onApply, label = 'Selection que
 
   const save = async (kind: 'selection' | 'group'): Promise<void> => {
     if (expr === null) return;
-    const name = canonical.length > 40 ? `${canonical.slice(0, 39)}…` : canonical;
+    const base = canonical.length > 40 ? `${canonical.slice(0, 39)}…` : canonical;
+    const name = uniqueName(base, namesOf(kind === 'selection' ? doc.selections : doc.groups));
     if (kind === 'selection') {
       await applyStage(
         services,

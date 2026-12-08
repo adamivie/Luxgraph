@@ -23,8 +23,12 @@ export const root = style({
 export const header = style({
   gridColumn: '1 / -1',
   display: 'flex',
+  // A narrow viewport column (both docks open at 1440 px) wraps the tool groups onto a second
+  // row instead of squeezing the model picker to nothing and clipping the last groups.
+  flexWrap: 'wrap',
   alignItems: 'center',
   gap: '12px',
+  rowGap: '6px',
   minWidth: 0,
 });
 
@@ -47,6 +51,19 @@ export const spacer = style({ flex: '1 1 auto' });
 export const side = style({ display: 'flex', flexDirection: 'column', minHeight: 0, gap: '10px' });
 
 export const sideScroll = style({ overflowY: 'auto', minHeight: 0, flex: '1 1 auto' });
+
+/**
+ * The Stage lists dock (props, canvases, selection query): when the open selection query and a
+ * long canvas list need more height than the dock has, the dock scrolls rather than squeezing
+ * the props tree to nothing.
+ */
+export const listsPanel = style([side, { overflowY: 'auto' }]);
+
+/** The props section of the lists dock: the tree keeps at least a few rows and scrolls inside. */
+export const propsSection = style([side, { flex: '1 1 260px', minHeight: '240px' }]);
+
+// Only the tree scrolls; the head, the filter and the tag chips keep their height.
+globalStyle(`${listsPanel} > *:not(${propsSection}), ${propsSection} > *:not(${sideScroll})`, { flexShrink: 0 });
 
 export const stageArea = style({
   position: 'relative',
@@ -128,6 +145,39 @@ export const gizmo = style({
   pointerEvents: 'none',
 });
 
+/** Wiring visualizer path (07 §9.5): an accent line over the bulbs, on a dark halo for contrast. */
+export const wirePath = style({
+  fill: 'none',
+  stroke: vars.color.accent.ui,
+  strokeWidth: 1.5,
+  strokeLinejoin: 'round',
+  strokeLinecap: 'round',
+});
+
+export const wireHalo = style([wirePath, { stroke: vars.color.base[0], strokeWidth: 4, strokeOpacity: 0.7 }]);
+
+export const wireArrow = style({ fill: vars.color.accent.ui });
+
+export const wireMarker = style({
+  fontFamily: vars.type.mono.family,
+  fontSize: vars.type.mono.size.xs,
+  fontWeight: vars.type.ui.weight.strong,
+  paintOrder: 'stroke',
+  stroke: vars.color.base[0],
+  strokeWidth: 3,
+});
+
+/** Prop-name labels in the 3D view (07 §10.6, toggled with N). */
+export const propLabel = style({
+  fontFamily: vars.type.ui.family,
+  fontSize: vars.type.ui.size.xs,
+  fill: vars.color.text.primary,
+  paintOrder: 'stroke',
+  stroke: vars.color.base[0],
+  strokeWidth: 3,
+  strokeLinejoin: 'round',
+});
+
 export const gizmoHandle = style({
   pointerEvents: 'auto',
   cursor: 'grab',
@@ -157,6 +207,7 @@ export const empty = style({
 
 export const toolbar = style({
   display: 'flex',
+  flex: '0 0 auto',
   alignItems: 'center',
   gap: '2px',
   padding: '3px',
@@ -310,6 +361,9 @@ export const input = style([
 export const textarea = style([input, { height: 'auto', minHeight: '56px', padding: '6px 8px', resize: 'vertical' }]);
 
 export const select = style([input, { appearance: 'none', cursor: 'pointer' }]);
+
+/** The place tool's model picker in the Stage toolbar: never squeezed below its longest label. */
+export const placeSelect = style([select, { flex: '0 0 auto', width: 'auto', minWidth: '12ch' }]);
 
 export const checkbox = style({ accentColor: vars.color.accent.ui, width: '16px', height: '16px', margin: 0 });
 

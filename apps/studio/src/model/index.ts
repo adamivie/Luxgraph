@@ -25,6 +25,7 @@ export {
   type TaggableId,
   type TransformTarget,
 } from './stage/commands';
+export { namesOf, uniqueName } from './stage/names';
 export { classifyStagePath, type StageEditClass, stagePaths } from './stage/paths';
 export {
   effectiveEmitterOrder,

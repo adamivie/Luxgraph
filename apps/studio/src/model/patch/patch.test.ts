@@ -453,7 +453,7 @@ describe('patch commands', () => {
           controller: 'f16',
           port: 1,
           index: 0,
-          run: { String: { emitter: { Prop: 'mat' }, string: 0, nodes: null, mirror: false, start: { kind: 'auto' } } },
+          run: { String: { emitter: { Prop: 'mat' }, string: 0, nodes: null, mirror: false } },
         },
       },
       {
@@ -463,7 +463,7 @@ describe('patch commands', () => {
           controller: 'f16',
           port: 1,
           index: 1,
-          run: { String: { emitter: { Prop: 'mat' }, string: 1, nodes: null, mirror: false, start: { kind: 'auto' } } },
+          run: { String: { emitter: { Prop: 'mat' }, string: 1, nodes: null, mirror: false } },
         },
       },
     ]);

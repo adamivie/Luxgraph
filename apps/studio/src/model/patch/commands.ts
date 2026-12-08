@@ -81,8 +81,13 @@ function insertRuns(draft: unknown, to: DropTarget, runs: readonly PortRun[]): v
 
 // ------------------------------------------------------------------ builders
 
+/**
+ * A whole string in the engine's canonical form: an Auto start is left out (the engine stores
+ * `PortRun::String.start` only when pinned and refuses a payload with members its stored form
+ * does not have).
+ */
 function stringRun(prop: EntityId, string: number): PortRun {
-  return { String: { emitter: { Prop: prop }, string, nodes: null, mirror: false, start: { kind: 'auto' } } };
+  return { String: { emitter: { Prop: prop }, string, nodes: null, mirror: false } };
 }
 
 /** A prop's strings, or one string, dropped onto a port strip (`PatchRun` per string). */

@@ -245,3 +245,27 @@ test('a port edit raises a guardrail from the engine’s patch check; undo clear
   await expect(cards).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test('unpatching a string and dragging it back onto its port round trips with the engine', async ({
+  page,
+  engine,
+  probe,
+}) => {
+  const errors = trackErrors(page);
+  await openStudio(page, engine, 'output');
+  const port = page.getByRole('group', { name: 'Port 1 runs' }).first();
+  const run = port.getByRole('button', { name: /^Roofline · string 1: run 1/ });
+  await run.press('Delete');
+  await expect.poll(async () => ((await probe.docGet(`${ROOF_PORT}/runs`)) as unknown[]).length).toBe(0);
+
+  // The engine takes the dropped string in its stored form (an Auto start is omitted).
+  const string = page
+    .getByRole('list', { name: 'Unpatched strings' })
+    .getByRole('button', { name: /^Roofline · string 1/ });
+  await string.dragTo(port);
+  await expect
+    .poll(() => probe.docGet(`${ROOF_PORT}/runs`), { message: 'the engine patches the dropped string' })
+    .toEqual([{ String: { emitter: { Prop: '01JFG000000000000000PR0001' }, string: 0, nodes: null, mirror: false } }]);
+  await expect(run).toBeVisible();
+  expect(errors).toEqual([]);
+});

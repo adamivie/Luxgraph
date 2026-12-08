@@ -217,15 +217,62 @@ function sum(v: readonly number[]): number {
   return s;
 }
 
-function polylineLength(m: Extract<PropModel, { type: 'Polyline' }>): number {
-  let len = 0;
+/** `lux_stage::models::BEZIER_TOLERANCE_M`: flatness at which a cubic segment counts as straight. */
+const BEZIER_TOLERANCE_M = 0.0005;
+/** `lux_stage::geometry::MAX_NODES_PER_PROP`. */
+const MAX_NODES_PER_PROP = 1_048_576;
+
+function lerp3(a: Vec3, b: Vec3, t: number): Vec3 {
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+}
+
+function dist3(a: Vec3, b: Vec3): number {
+  return Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+}
+
+function lineDist(p: Vec3, a: Vec3, b: Vec3): number {
+  const ab: Vec3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+  if (len2 <= 0) return dist3(p, a);
+  const t = ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1] + (p[2] - a[2]) * ab[2]) / len2;
+  return dist3(p, lerp3(a, b, t));
+}
+
+/** Arc length of a cubic, flattened exactly like `lux_stage::models::flatten_cubic`. */
+function cubicLength(c: readonly [Vec3, Vec3, Vec3, Vec3], depth: number): number {
+  const flat = Math.max(lineDist(c[1], c[0], c[3]), lineDist(c[2], c[0], c[3]));
+  if (depth >= 16 || flat < BEZIER_TOLERANCE_M) return dist3(c[0], c[3]);
+  const ab = lerp3(c[0], c[1], 0.5);
+  const bc = lerp3(c[1], c[2], 0.5);
+  const cd = lerp3(c[2], c[3], 0.5);
+  const abc = lerp3(ab, bc, 0.5);
+  const bcd = lerp3(bc, cd, 0.5);
+  const mid = lerp3(abc, bcd, 0.5);
+  return cubicLength([c[0], ab, abc, mid], depth + 1) + cubicLength([mid, bcd, cd, c[3]], depth + 1);
+}
+
+/** Lengths of the lit segments (a vertex with `break_after` starts no segment), as the engine measures them. */
+function polylineSegmentLengths(m: Extract<PropModel, { type: 'Polyline' }>): number[] {
+  const out: number[] = [];
   for (let i = 1; i < m.vertices.length; i++) {
     const a = m.vertices[i - 1];
     const b = m.vertices[i];
     if (a === undefined || b === undefined || a.break_after) continue;
-    len += Math.hypot(b.p[0] - a.p[0], b.p[1] - a.p[1], b.p[2] - a.p[2]);
+    out.push(
+      a.handle_out !== null || b.handle_in !== null
+        ? cubicLength([a.p, a.handle_out ?? a.p, b.handle_in ?? b.p, b.p], 0)
+        : dist3(a.p, b.p),
+    );
   }
-  return len;
+  return out;
+}
+
+/** Pitch assignment: each lit segment gets `round(length / pitch)` nodes, at least one (03 §5.12). */
+function polylinePitchNodes(m: Extract<PropModel, { type: 'Polyline' }>, pitch: number): number {
+  if (!(pitch > 0)) return 0;
+  return sum(
+    polylineSegmentLengths(m).map((len) => Math.min(MAX_NODES_PER_PROP, Math.max(1, Math.round(len / pitch)))),
+  );
 }
 
 /**
@@ -260,7 +307,7 @@ export function modelNodeCount(m: PropModel): number | null {
       const a = m.node_assignment;
       if ('Total' in a) return a.Total.nodes;
       if ('PerSegment' in a) return sum(a.PerSegment.nodes);
-      return a.Pitch.pitch_m > 0 ? Math.floor(polylineLength(m) / a.Pitch.pitch_m) + 1 : 0;
+      return polylinePitchNodes(m, a.Pitch.pitch_m);
     }
     case 'CustomGrid': {
       if (m.node_count !== null) return m.node_count;

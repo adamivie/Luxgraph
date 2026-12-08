@@ -88,6 +88,35 @@ describe('models', () => {
     expect(modelNodeCount(defaultModel('Cube'))).toBe(512);
     expect(modelNodeCount(defaultModel('Mesh'))).toBeNull();
   });
+
+  it('counts pitch-assigned polyline nodes per lit segment like lux-stage (round, at least 1)', () => {
+    const v = (p: [number, number, number], break_after = false) => ({
+      p,
+      handle_in: null,
+      handle_out: null,
+      break_after,
+    });
+    const poly = (vertices: ReturnType<typeof v>[], pitch_m: number) => ({
+      ...(defaultModel('Polyline') as Extract<ReturnType<typeof defaultModel>, { type: 'Polyline' }>),
+      vertices,
+      node_assignment: { Pitch: { pitch_m } },
+    });
+    // Two segments of 2.9 m and 2.92 m at 3.3 cm: 88 + 88 nodes, not floor(5.82 / 0.033) + 1 = 177.
+    expect(modelNodeCount(poly([v([0, 0, 0]), v([2.9, 0, 0]), v([2.9, 2.92, 0])], 0.033))).toBe(176);
+    // A broken segment carries no nodes; a segment shorter than the pitch still gets one.
+    expect(modelNodeCount(poly([v([0, 0, 0]), v([1, 0, 0], true), v([5, 0, 0]), v([5.01, 0, 0])], 0.1))).toBe(11);
+    // A curved segment is measured along the curve (quarter circle of radius 1 ≈ 1.5708 m).
+    const k = 0.5523;
+    const curve = poly([v([1, 0, 0]), v([0, 1, 0])], 0.01);
+    const curved = {
+      ...curve,
+      vertices: [
+        { ...v([1, 0, 0]), handle_out: [1, k, 0] as [number, number, number] },
+        { ...v([0, 1, 0]), handle_in: [k, 1, 0] as [number, number, number] },
+      ],
+    };
+    expect(modelNodeCount(curved)).toBe(157);
+  });
 });
 
 describe('readStage', () => {

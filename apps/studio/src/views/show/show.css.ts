@@ -71,7 +71,11 @@ export const cardName = style({
 
 export const cardButtons = style({ display: 'flex', flexWrap: 'wrap', gap: '8px' });
 
-export const master = style([raisedCard, { display: 'grid', justifyItems: 'center', gap: '10px', padding: '14px' }]);
+// The master fader has a fixed travel: the card hugs it instead of stretching an empty well down the column.
+export const master = style([
+  raisedCard,
+  { display: 'grid', justifyItems: 'center', alignSelf: 'start', gap: '10px', padding: '14px' },
+]);
 
 export const safety = style({ display: 'flex', gap: '14px', justifyContent: 'center', flexWrap: 'wrap' });
 

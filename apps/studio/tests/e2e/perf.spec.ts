@@ -7,9 +7,10 @@
  * image has no GPU) drawing 1 M bulbs at 1440 × 900 takes the CPU rasteriser
  * well over a second, so there the floor (`LUX_PERF_MIN_FPS`, default 60 on
  * hardware and 0.01 in software) only proves the stream is drawn, and the
- * test additionally guards what software can measure: the stream keeps
- * flowing at 60 Hz on the main thread (frames are coalesced in the
- * worker instead of queueing), and colour uploads stay cheap.
+ * test additionally guards what software can measure: the main thread stays
+ * free (timer lag p95 ≤ 12 ms, 07 §23.2), the stream keeps flowing at 60 Hz on the
+ * main thread (frames are coalesced in the worker instead of queueing), and
+ * colour uploads stay cheap.
  *
  * Owner: stage agent.
  */
@@ -54,7 +55,29 @@ test('holds the frame rate at 1 M decimated pixels', async ({ page }) => {
     .toBeGreaterThan(software ? 0 : 4);
   const sentBefore = await page.evaluate(() => (window as PerfWindow).__luxgraphFramesSent ?? 0);
   const t0 = Date.now();
-  await page.waitForTimeout(5_000);
+  // Main thread (07 §23.2 "main-thread p95 ≤ 12 ms" with the 1 M stream): how late a 16 ms timer
+  // fires over the same 5 s. Event-loop lag measures main-thread work directly; rAF would
+  // measure the compositor, which software WebGL starves in the headless container.
+  const ui = await page.evaluate(
+    () =>
+      new Promise<{ readonly samples: number; readonly p95: number }>((resolve) => {
+        const lags: number[] = [];
+        const start = performance.now();
+        let due = start + 16;
+        const probe = (): void => {
+          const now = performance.now();
+          lags.push(Math.max(0, now - due));
+          if (now - start < 5_000) {
+            due = now + 16;
+            setTimeout(probe, 16);
+          } else {
+            lags.sort((x, y) => x - y);
+            resolve({ samples: lags.length, p95: lags[Math.floor(lags.length * 0.95)] ?? Infinity });
+          }
+        };
+        setTimeout(probe, 16);
+      }),
+  );
   const sentAfter = await page.evaluate(() => (window as PerfWindow).__luxgraphFramesSent ?? 0);
   const elapsed = Date.now() - t0;
   const report = await page.evaluate(() => (window as PerfWindow).__luxgraphPerf ?? null);
@@ -69,7 +92,14 @@ test('holds the frame rate at 1 M decimated pixels', async ({ page }) => {
     type: 'perf',
     description: `median ${median.toFixed(2)} fps over ${String(samples.length)} windows, ${String(report.stats?.points ?? 0)} points, ${renderer || 'unknown renderer'}`,
   });
+  test.info().annotations.push({
+    type: 'perf',
+    description: `main thread: ${String(ui.samples)} timer samples in 5 s, lag p95 ${ui.p95.toFixed(2)} ms`,
+  });
   expect(median).toBeGreaterThanOrEqual(minFps(software));
+  // The worker draws; the main thread stays free (07 §23.2: p95 ≤ 12 ms).
+  expect(ui.samples).toBeGreaterThan(100);
+  expect(ui.p95).toBeLessThanOrEqual(12);
   // The feed (one 3 MB frame every 16.7 ms) never stalls the main thread.
   const sentRate = ((sentAfter - sentBefore) * 1000) / Math.max(1, elapsed);
   expect(sentRate).toBeGreaterThan(30);

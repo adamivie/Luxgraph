@@ -9,7 +9,7 @@
 import { useRef, useState } from 'react';
 
 import { Button, GlassPopover } from '@/design';
-import { type CameraSpec, type View } from '@/model';
+import { type CameraSpec, namesOf, uniqueName, type View } from '@/model';
 import { useServices } from '@/shell';
 import { type CameraState } from '@/viewport';
 
@@ -166,7 +166,7 @@ export function BookmarksMenu({ onRecall, current }: BookmarksMenuProps) {
                     op: 'add_view',
                     view: {
                       id: newEntityId(),
-                      name: `View ${String(views.length + 1)}`,
+                      name: uniqueName('View', namesOf(doc.views), true),
                       camera: specFromCamera(current()),
                     },
                   },

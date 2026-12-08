@@ -73,9 +73,26 @@ export function fullProp(p: Rec, id: string): Json {
   };
 }
 
-function entity(key: string, v: unknown, defaults: Rec): StageSet[] {
+/**
+ * Like the engine (`ValidationReason::DuplicateName`, 03 §6): props, groups, canvases and saved
+ * selections need a name no other entity of the same kind uses, compared case-insensitively.
+ */
+const UNIQUE_NAMES: ReadonlySet<string> = new Set(['props', 'groups', 'canvases', 'selections']);
+
+function checkName(doc: unknown, key: string, id: string, name: unknown): void {
+  if (!UNIQUE_NAMES.has(key) || typeof name !== 'string') return;
+  const lower = name.toLowerCase();
+  for (const [other, e] of Object.entries(table(doc, key))) {
+    if (other !== id && isRec(e) && typeof e['name'] === 'string' && e['name'].toLowerCase() === lower) {
+      throw new Error(`name at /stage/${key}/${id}/name is already used by ${other}`);
+    }
+  }
+}
+
+function entity(doc: unknown, key: string, v: unknown, defaults: Rec): StageSet[] {
   const e = isRec(v) ? v : {};
   const id = clientId(e['id'], `/stage/${key}`);
+  checkName(doc, key, id, e['name']);
   return [{ path: `/stage/${key}/${esc(id)}`, value: { ...defaults, ...e, id } }];
 }
 
@@ -93,6 +110,7 @@ export function expandStageCommand(doc: unknown, cmd: unknown): StageSet[] {
     case 'add_prop': {
       const p = isRec(cmd['prop']) ? cmd['prop'] : {};
       const id = clientId(p['id'], '/stage/props');
+      checkName(doc, 'props', id, p['name'] ?? 'Prop');
       return [
         { path: `/stage/props/${esc(id)}`, value: fullProp(p, id) },
         { path: '/stage/emitter_order', value: [...order(doc), { Prop: id }] },
@@ -149,7 +167,7 @@ export function expandStageCommand(doc: unknown, cmd: unknown): StageSet[] {
       return out;
     }
     case 'add_assembly':
-      return entity('assemblies', cmd['assembly'], { parent: null, transform: IDENTITY, locked: false });
+      return entity(doc, 'assemblies', cmd['assembly'], { parent: null, transform: IDENTITY, locked: false });
     case 'remove_assembly':
       return [{ path: `/stage/assemblies/${esc(String(cmd['assembly']))}`, value: undefined }];
     case 'set_parent': {
@@ -158,21 +176,21 @@ export function expandStageCommand(doc: unknown, cmd: unknown): StageSet[] {
       return [{ path: `/stage/${key}/${esc(String(t['id']))}/parent`, value: (cmd['parent'] ?? null) as Json }];
     }
     case 'add_group':
-      return entity('groups', cmd['group'], { members: [], buffer: { kind: 'default' }, tags: [] });
+      return entity(doc, 'groups', cmd['group'], { members: [], buffer: { kind: 'default' }, tags: [] });
     case 'remove_group':
       return [{ path: `/stage/groups/${esc(String(cmd['group']))}`, value: undefined }];
     case 'set_group_members':
       return [{ path: `/stage/groups/${esc(String(cmd['group']))}/members`, value: cmd['members'] as Json }];
     case 'add_sub_prop':
-      return entity('subprops', cmd['subprop'], { buffer: { kind: 'parent_crop' } });
+      return entity(doc, 'subprops', cmd['subprop'], { buffer: { kind: 'parent_crop' } });
     case 'remove_sub_prop':
       return [{ path: `/stage/subprops/${esc(String(cmd['subprop']))}`, value: undefined }];
     case 'save_selection':
-      return entity('selections', cmd['selection'], {});
+      return entity(doc, 'selections', cmd['selection'], {});
     case 'remove_selection':
       return [{ path: `/stage/selections/${esc(String(cmd['selection']))}`, value: undefined }];
     case 'add_canvas': {
-      const sets = entity('canvases', cmd['canvas'], {
+      const sets = entity(doc, 'canvases', cmd['canvas'], {
         projection: { kind: 'planar', basis: { origin: [0, 0, 0], u: [1, 0, 0], v: [0, 1, 0] } },
         bounds: { kind: 'fit', margin: 0 },
         resolution: { kind: 'auto', max: 512 },
@@ -205,11 +223,11 @@ export function expandStageCommand(doc: unknown, cmd: unknown): StageSet[] {
       return [{ path: `/stage/canvases/${esc(id)}/bounds`, value: { kind: 'fixed', min, max } }];
     }
     case 'add_scenery':
-      return entity('scenery', cmd['scenery'], { transform: IDENTITY, parent: null, opacity: 1, locked: false });
+      return entity(doc, 'scenery', cmd['scenery'], { transform: IDENTITY, parent: null, opacity: 1, locked: false });
     case 'remove_scenery':
       return [{ path: `/stage/scenery/${esc(String(cmd['scenery']))}`, value: undefined }];
     case 'add_view':
-      return entity('views', cmd['view'], { hidden: [] });
+      return entity(doc, 'views', cmd['view'], { hidden: [] });
     case 'remove_view':
       return [{ path: `/stage/views/${esc(String(cmd['view']))}`, value: undefined }];
     case 'import': {

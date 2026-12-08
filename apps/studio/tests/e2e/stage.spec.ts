@@ -96,6 +96,47 @@ test('places a prop with the place tool and deletes it from the keyboard', async
   expect(errors).toEqual([]);
 });
 
+test('placing the same model twice gives the second prop a free name', async ({ page, engine }) => {
+  const errors = trackErrors(page);
+  await openStage(page, engine);
+  const before = propCount(engine);
+  const vp = page.getByRole('application', { name: 'Stage viewport' });
+  const box = await vp.boundingBox();
+  if (box === null) throw new Error('viewport has no box');
+  for (const fx of [0.4, 0.6]) {
+    await page.getByRole('button', { name: 'Place prop' }).click();
+    await page.getByRole('combobox', { name: 'Model to place' }).selectOption({ label: 'Star' });
+    await page.mouse.click(box.x + box.width * fx, box.y + box.height * 0.7);
+  }
+  // The engine refuses a second prop named "Star" (names are unique, ignoring case).
+  await expect.poll(() => propCount(engine)).toBe(before + 2);
+  const names = Object.values(engine.m1a.engine.getAt('/stage/props') as Record<string, { name: string }>).map(
+    (p) => p.name,
+  );
+  expect(names.filter((n) => n === 'Star' || n === 'Star 2').sort()).toEqual(['Star', 'Star 2']);
+  expect(errors).toEqual([]);
+});
+
+test('the wiring and label overlays draw over the 3D view', async ({ page, engine }) => {
+  const errors = trackErrors(page);
+  await openStage(page, engine);
+  const vp = page.getByRole('application', { name: 'Stage viewport' });
+  // The engine's pixel geometry is loaded (the pixel-count chip).
+  await expect(vp.getByText('50 px', { exact: true })).toBeVisible({ timeout: 20_000 });
+  await props(page).getByRole('treeitem', { name: /Truss/ }).click();
+  await expect(vp.locator('[data-wiring]')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Show wiring' }).click();
+  // The selected prop's wire path, with its IN and END markers.
+  const wire = vp.locator('[data-wiring]');
+  await expect(wire).toHaveCount(1);
+  await expect(wire.locator('text')).toHaveText(['IN', 'END']);
+  await page.getByRole('button', { name: 'Show labels' }).click();
+  await expect(vp.locator('svg text', { hasText: 'Truss' })).toHaveCount(1);
+  await page.getByRole('button', { name: 'Show wiring' }).click();
+  await expect(wire).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test('draws a polyline by clicking points and finishing with Enter', async ({ page, engine }) => {
   await openStage(page, engine);
   const before = propCount(engine);

@@ -505,26 +505,27 @@ function ModelFieldRow({
       );
     case 'vec2': {
       const v = Array.isArray(value) ? (value as number[]) : null;
+      // The W and H fields are rows of their own under the set/derived switch: nested inside
+      // one row they overflow the inspector column.
       return (
-        <Row label={label}>
+        <>
           {k.nullable && (
-            <input
-              type="checkbox"
-              className={css.checkbox}
-              aria-label={`${label} set`}
-              checked={v !== null}
-              disabled={disabled}
-              onChange={(e) => {
-                void setStage(services, path, e.currentTarget.checked ? [1, 1] : null, label);
-              }}
-            />
+            <Row label={label}>
+              <input
+                type="checkbox"
+                className={css.checkbox}
+                aria-label={`${label} set`}
+                checked={v !== null}
+                disabled={disabled}
+                onChange={(e) => {
+                  void setStage(services, path, e.currentTarget.checked ? [1, 1] : null, label);
+                }}
+              />
+              <span className={css.muted}>{v === null ? 'Derived' : 'Set'}</span>
+            </Row>
           )}
-          {v === null ? (
-            <span className={css.muted}>Derived</span>
-          ) : (
-            <Vec2Fields label={label} value={[v[0] ?? 0, v[1] ?? 0]} path={path} disabled={disabled} />
-          )}
-        </Row>
+          {v !== null && <Vec2Fields label={label} value={[v[0] ?? 0, v[1] ?? 0]} path={path} disabled={disabled} />}
+        </>
       );
     }
     case 'vec3': {

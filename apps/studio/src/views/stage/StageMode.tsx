@@ -175,7 +175,7 @@ export function StageMode() {
         </span>
         <span className={css.spacer} />
       </div>
-      <GlassPanel className={css.side} aria-label="Stage lists" style={{ padding: 10 }}>
+      <GlassPanel className={css.listsPanel} aria-label="Stage lists" style={{ padding: 10 }}>
         <PropsList />
         <CanvasesPanel />
         <Button

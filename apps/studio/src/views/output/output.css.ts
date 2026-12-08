@@ -390,7 +390,14 @@ export const uniScaleTicks = style({ display: 'flex', justifyContent: 'space-bet
 
 // ------------------------------------------------------------------ guardrails
 
-export const cards = style({ display: 'flex', flexDirection: 'column', gap: '8px' });
+export const cards = style({
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '8px',
+  listStyle: 'none',
+  margin: 0,
+  padding: 0,
+});
 
 export const card = style([
   raisedCard,
@@ -402,6 +409,12 @@ export const cardHead = style({ display: 'flex', alignItems: 'center', gap: '8px
 export const cardMessage = style({ margin: 0, color: vars.color.text.primary, fontSize: vars.type.ui.size.sm });
 
 export const fixRow = style({ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' });
+
+/** A guardrail's fixes: spaced wide enough that one fix's commands never read as the next's. */
+export const fixList = style({ display: 'flex', gap: '10px 24px', flexWrap: 'wrap', alignItems: 'flex-start' });
+
+/** One fix: its button over the commands it runs, so captions never run into the next fix. */
+export const fixItem = style({ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' });
 
 export const preview = style({
   ...mono,

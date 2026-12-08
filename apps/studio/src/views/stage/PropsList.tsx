@@ -19,6 +19,8 @@ import {
   type PropsTreeNode,
   stageSet,
   tagIndex,
+  namesOf,
+  uniqueName,
 } from '@/model';
 import { type MenuItem, useContextMenu, useServices } from '@/shell';
 
@@ -196,7 +198,7 @@ export function PropsList() {
                 op: 'add_group',
                 group: {
                   id,
-                  name: `Group ${String(Object.keys(doc.groups).length + 1)}`,
+                  name: uniqueName('Group', namesOf(doc.groups), true),
                   members: ids.map((p) => ({ kind: 'emitter' as const, id: { Prop: p } })),
                 },
               },
@@ -266,7 +268,7 @@ export function PropsList() {
 
   const total = Object.keys(doc.props).length;
   return (
-    <div className={css.side} aria-label="Props">
+    <div className={css.propsSection} aria-label="Props">
       <div className={css.sectionHead}>
         <span style={{ flex: '1 1 auto' }}>Props</span>
         <span className={css.rowMeta}>{total}</span>
@@ -430,7 +432,7 @@ export function PropsList() {
               [
                 {
                   op: 'add_assembly',
-                  assembly: { id, name: `Assembly ${String(Object.keys(doc.assemblies).length + 1)}` },
+                  assembly: { id, name: uniqueName('Assembly', namesOf(doc.assemblies), true) },
                 },
               ],
               'Add assembly',

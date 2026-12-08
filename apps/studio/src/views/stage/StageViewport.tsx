@@ -12,7 +12,15 @@
 import { type KeyboardEvent, type PointerEvent, useEffect, useMemo, useRef, useState, type WheelEvent } from 'react';
 
 import { StatusChip, tokens } from '@/design';
-import { defaultModel, MODEL_LABELS, type PropModelType, type Transform3, type Vec3 } from '@/model';
+import {
+  defaultModel,
+  MODEL_LABELS,
+  namesOf,
+  type PropModelType,
+  type Transform3,
+  uniqueName,
+  type Vec3,
+} from '@/model';
 import { useServices } from '@/shell';
 import {
   type CameraState,
@@ -37,6 +45,7 @@ import { selectedProps, type StageSelItem } from './stageStore';
 import { type DrawState, initialDraw, stepDraw } from './tools';
 import { usePixelPreview } from './usePixelPreview';
 import { useViewportHost } from './useViewportHost';
+import { arrowheads, rangeCentroid, wirePath } from './stageOverlays';
 import { centroid } from './xform';
 
 export interface StageViewportProps {
@@ -108,6 +117,8 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
   const angle = useStageUi((s) => s.angleSnapDeg);
   const walk = useStageUi((s) => s.walk);
   const bookmarks = useStageUi((s) => s.bookmarks);
+  const showWiring = useStageUi((s) => s.showWiring);
+  const showLabels = useStageUi((s) => s.showLabels);
 
   const container = useRef<HTMLDivElement | null>(null);
   const [camera, setCamera] = useState<CameraState>(() =>
@@ -290,8 +301,8 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
     setDraw(res.state);
     if (res.create !== null) {
       const id = newEntityId();
-      const prop = { ...res.create, id };
-      void applyStage(services, [{ op: 'add_prop', prop }], `Add ${res.create.name}`).then((ok) => {
+      const prop = { ...res.create, id, name: uniqueName(res.create.name, namesOf(doc.props)) };
+      void applyStage(services, [{ op: 'add_prop', prop }], `Add ${prop.name}`).then((ok) => {
         if (ok) store.getState().select([{ k: 'prop', id }], { k: 'prop', id }, 'replace');
       });
     }
@@ -523,6 +534,33 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
           ? [draw.a, draw.b ?? draw.a]
           : [];
   const draftPx = draft.map(toScreen).filter((q): q is readonly [number, number] => q !== null);
+  // Wiring visualizer (07 §9.5, Shift+W): the wire path of each selected prop, IN and END markers.
+  const geom = busState.geometry;
+  const wires =
+    showWiring && geom !== null
+      ? selProps.flatMap((p) => {
+          const e = busState.emitterOfProp.get(p);
+          const r = e === undefined ? undefined : busState.ranges[e];
+          if (r === undefined) return [];
+          const px = wirePath(geom, r)
+            .map(toScreen)
+            .filter((q): q is readonly [number, number] => q !== null);
+          return px.length === 0
+            ? []
+            : [{ prop: p, px, points: px.map((q) => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(' ') }];
+        })
+      : [];
+  // Prop-name labels (07 §10.6, N): anchored at the centroid of each prop's pixels.
+  const labels =
+    showLabels && geom !== null
+      ? Object.values(doc.props).flatMap((prop) => {
+          const e = busState.emitterOfProp.get(prop.id);
+          const r = e === undefined ? undefined : busState.ranges[e];
+          const c = r === undefined ? null : rangeCentroid(geom, r);
+          const q = c === null ? null : toScreen(c);
+          return q === null ? [] : [{ id: prop.id, name: prop.name, q }];
+        })
+      : [];
   const measure =
     draw.t === 'measure' && draw.a !== null && draw.b !== null
       ? Math.hypot(draw.b[0] - draw.a[0], draw.b[1] - draw.a[1], draw.b[2] - draw.a[2])
@@ -577,6 +615,40 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
           />
         )}
         <svg className={css.gizmo} width={size.w} height={size.h} onPointerMove={moveGizmo} onPointerUp={endGizmo}>
+          {wires.map((w) => {
+            const first = w.px[0];
+            const last = w.px[w.px.length - 1];
+            return (
+              <g key={w.prop} data-wiring={w.prop} aria-hidden>
+                <polyline className={css.wireHalo} points={w.points} />
+                <polyline className={css.wirePath} points={w.points} />
+                {arrowheads(w.px).map((pts, i) => (
+                  <polygon key={i} className={css.wireArrow} points={pts} />
+                ))}
+                {first !== undefined && (
+                  <g transform={`translate(${first[0].toFixed(1)} ${first[1].toFixed(1)})`}>
+                    <circle r={5} fill={tokens.color.state.ok} />
+                    <text className={css.wireMarker} x={8} y={4} fill={tokens.color.state.ok}>
+                      IN
+                    </text>
+                  </g>
+                )}
+                {last !== undefined && w.px.length > 1 && (
+                  <g transform={`translate(${last[0].toFixed(1)} ${last[1].toFixed(1)})`}>
+                    <circle r={5} fill={tokens.color.state.error} />
+                    <text className={css.wireMarker} x={8} y={4} fill={tokens.color.state.error}>
+                      END
+                    </text>
+                  </g>
+                )}
+              </g>
+            );
+          })}
+          {labels.map((l) => (
+            <text key={l.id} className={css.propLabel} x={l.q[0]} y={l.q[1] - 10} textAnchor="middle" aria-hidden>
+              {l.name}
+            </text>
+          ))}
           {draftPx.length > 1 && (
             <polyline
               points={draftPx.map((q) => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(' ')}

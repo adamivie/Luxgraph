@@ -100,8 +100,7 @@ export function StageToolbar({ placeModel = 'Line', onPlaceModel }: StageToolbar
       </div>
       {tool === 'place' && onPlaceModel !== undefined && (
         <select
-          className={css.select}
-          style={{ width: 'auto' }}
+          className={css.placeSelect}
           aria-label="Model to place"
           value={placeModel}
           onChange={(e) => {

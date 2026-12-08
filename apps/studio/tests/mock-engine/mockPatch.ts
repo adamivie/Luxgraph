@@ -119,6 +119,13 @@ export function expandPatchCommand(doc: unknown, cmd: unknown): StageSet[] | nul
       const index = Number(cmd['index']);
       if (!Number.isInteger(index) || index < 0 || index > runs.length)
         throw new Error(`run index ${String(index)} is out of range (0..=${String(runs.length)})`);
+      // Like the engine (`decode_entity`): the run must be in its stored form, where an Auto
+      // start is omitted (`skip_serializing_if = "StartAddress::is_auto"`).
+      const str = isRec(cmd['run']) ? cmd['run']['String'] : undefined;
+      if (isRec(str) && isRec(str['start']) && str['start']['kind'] === 'auto')
+        throw new Error(
+          `type mismatch at ${runsPath(c, pos)}/${String(index)}: the payload has members or a shape the schema does not have`,
+        );
       runs.splice(index, 0, cmd['run']);
       return [{ path: runsPath(c, pos), value: runs as Json }];
     }

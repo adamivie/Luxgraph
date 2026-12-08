@@ -79,7 +79,7 @@ function FixButton({
     if (r !== null) patchDataFor(services).refresh();
   };
   return (
-    <div>
+    <div className={css.fixItem}>
       <Button
         size="compact"
         disabled={busy}
@@ -124,7 +124,7 @@ export function GuardrailsPanel(): ReactNode {
             </div>
             <p className={css.cardMessage}>{g.diagnostic.message}</p>
             {g.fixes.length > 0 && (
-              <div className={css.fixRow}>
+              <div className={css.fixList}>
                 {g.fixes.map((f, k) => (
                   <FixButton key={f.label} g={g} fix={f} index={k} />
                 ))}

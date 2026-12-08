@@ -147,7 +147,7 @@ export function ShowMode(): ReactNode {
       <div className={css.header}>
         <h2 className={css.title}>Show</h2>
         <span className={css.headerEnd}>
-          <StatusChip state={armed ? 'armed' : 'ok'} label={armed ? '◉ Armed' : 'Outputs safe'} lit={armed} />
+          <StatusChip state={armed ? 'armed' : 'ok'} label={armed ? 'Armed' : 'Outputs safe'} lit={armed} />
           {lock !== null && <StatusChip state="warn" label="Locked" lit />}
           {canToggle ? (
             <Button size="touch" aria-pressed={lock !== null} onClick={() => void setLocked(lock === null)}>

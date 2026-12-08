@@ -21,6 +21,8 @@ import {
   parseSelectionExpr,
   renderSelection,
   type StageCanvasesResult,
+  namesOf,
+  uniqueName,
 } from '@/model';
 import { type SelRef, useServices } from '@/shell';
 
@@ -340,7 +342,12 @@ export function CanvasesPanel() {
             const id = newEntityId();
             void applyStage(
               services,
-              [{ op: 'add_canvas', canvas: { id, name: `Canvas ${String(canvases.length + 1)}`, members: 'All' } }],
+              [
+                {
+                  op: 'add_canvas',
+                  canvas: { id, name: uniqueName('Canvas', namesOf(doc.canvases), true), members: 'All' },
+                },
+              ],
               'Add canvas',
             ).then((ok) => {
               if (ok) services.ui.getState().select({ k: 'canvas', id });
