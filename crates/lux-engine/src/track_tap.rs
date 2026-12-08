@@ -390,7 +390,8 @@ mod tests {
         let b = r.open(ClientId(2), 1, id(1)).unwrap();
         assert_eq!(a, b, "two streams of one track share a slot");
         for n in 2..=8 {
-            r.open(ClientId(1), u16::try_from(n).unwrap(), id(n)).unwrap();
+            r.open(ClientId(1), u16::try_from(n).unwrap(), id(n))
+                .unwrap();
         }
         assert_eq!(r.bound(), 8);
         let err = r.open(ClientId(3), 1, id(9)).unwrap_err();
@@ -413,7 +414,8 @@ mod tests {
     fn retargeting_a_sole_reader_reuses_its_slot_when_full() {
         let mut r = TrackTapRegistry::default();
         for n in 1..=8 {
-            r.open(ClientId(1), u16::try_from(n).unwrap(), id(n)).unwrap();
+            r.open(ClientId(1), u16::try_from(n).unwrap(), id(n))
+                .unwrap();
         }
         let before = r.get(ClientId(1), 3).unwrap();
         let g = r.open(ClientId(1), 3, id(42)).unwrap();

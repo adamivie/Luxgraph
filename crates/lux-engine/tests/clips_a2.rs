@@ -72,7 +72,9 @@ async fn session_until(c: &mut Client, mut want: impl FnMut(&Value) -> bool) -> 
             Instant::now() < deadline,
             "the session grid never matched; last {last:?}"
         );
-        if let Some(n) = c.note_within("live.state", Duration::from_millis(500)).await
+        if let Some(n) = c
+            .note_within("live.state", Duration::from_millis(500))
+            .await
             && let Some(p) = projector(&n)
         {
             if want(&p) {
@@ -95,7 +97,10 @@ async fn clip_launch_and_stop_report_session_state() {
     let (mut c, hello) = Client::connect_with(served.addr, h).await;
     let features = hello["result"]["features"].as_array().unwrap();
     for f in ["meters.v1", "clips.v1"] {
-        assert!(features.iter().any(|x| x == f), "{f} not negotiated: {hello}");
+        assert!(
+            features.iter().any(|x| x == f),
+            "{f} not negotiated: {hello}"
+        );
     }
     c.ok("sub.add", json!({"topic": "live.state"})).await;
     c.ok("sub.add", json!({"topic": "meters"})).await;
@@ -123,7 +128,10 @@ async fn clip_launch_and_stop_report_session_state() {
     let path = format!("/tracks/{T_PROJECTOR}");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        assert!(Instant::now() < deadline, "the projector strip never metered");
+        assert!(
+            Instant::now() < deadline,
+            "the projector strip never metered"
+        );
         let m = c.note("meters").await;
         let lit = m["params"]["strips"]
             .as_array()
@@ -217,19 +225,30 @@ async fn quantized_launch_is_queued_until_its_grid_line() {
     let r = c
         .ok("clip.launch", json!({"track": T_PROJECTOR, "slot": 1}))
         .await;
-    let at = r["scheduled_at_beats"].as_f64().unwrap_or_else(|| panic!("{r}"));
-    assert!(at >= 0.0 && (at / 4.0).fract().abs() < 1e-6, "on a bar line: {r}");
+    let at = r["scheduled_at_beats"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("{r}"));
+    assert!(
+        at >= 0.0 && (at / 4.0).fract().abs() < 1e-6,
+        "on a bar line: {r}"
+    );
     let q = session_until(&mut c, |p| p["queued"] == 1).await;
     let beat = q["queued_at_beat"].as_f64().unwrap();
     assert!((beat / 4.0).fract().abs() < 1e-6, "{q}");
-    assert_eq!(q["playing"], 0, "the old clip plays until the grid line: {q}");
+    assert_eq!(
+        q["playing"], 0,
+        "the old clip plays until the grid line: {q}"
+    );
     let p = session_until(&mut c, |p| p["playing"] == 1).await;
     assert!(p.get("queued").is_none(), "{p}");
     // A quantized stop is reported as stopping first.
     c.ok("clip.stop", json!({"track": T_PROJECTOR})).await;
     let s = session_until(&mut c, |p| p["stopping"] == true).await;
     assert!(s["queued_at_beat"].is_number(), "{s}");
-    session_until(&mut c, |p| p.get("playing").is_none() && p["stopping"] == false).await;
+    session_until(&mut c, |p| {
+        p.get("playing").is_none() && p["stopping"] == false
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -249,10 +268,10 @@ async fn clip_launch_permissions_and_show_lock() {
     );
     operator.ok("clip.launch", launch.clone()).await;
     // Launching is a live operation: allowed for an operator under the show lock.
-    admin
-        .ok("sys.config.set", json!({"show_lock": true}))
+    admin.ok("sys.config.set", json!({"show_lock": true})).await;
+    operator
+        .ok("clip.stop", json!({"track": T_PROJECTOR}))
         .await;
-    operator.ok("clip.stop", json!({"track": T_PROJECTOR})).await;
     operator.ok("clip.launch", launch).await;
     admin.ok("sub.add", json!({"topic": "live.state"})).await;
     session_until(&mut admin, |p| p["playing"] == 1).await;

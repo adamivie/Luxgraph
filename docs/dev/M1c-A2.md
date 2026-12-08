@@ -497,6 +497,9 @@ frame reported (07 §27.8), no keyframe-request loop. `--workers=1` as before.
 | `apps/studio/src/shell/commands/builtins.ts` | studio | snapshot download, export points, PiP toggle |
 | `crates/lux-api/src/{proto,schema,dispatch,session,hub,server}.rs` | engine | E1–E7 |
 | `docs/dev/RUNNING.md` | engine | `--session-keep-s` (test flag) |
+| `crates/lux-commands/src/{gesture,processor,lib}.rs` | engine | dedupe kept across disconnect, `forget_client`, `gesture_abandon`, preempted triples |
+| `crates/lux-mixer/src/{exec,lib}.rs` | engine | `StripTap` / `run_tapped` (strip outputs for track taps; `run_with` unchanged) |
+| `crates/lux-output/src/{plan,guardrails}.rs` | engine | 1-based port/run numbers in messages (E8) |
 
 ---
 
@@ -519,3 +522,89 @@ frame reported (07 §27.8), no keyframe-request loop. `--workers=1` as before.
 8. **Test 1 through a user-visible snapshot download** rather than a window debug hook.
 9. If Playwright cannot route the net worker's WebSocket, the real drop tests use a Node
    proxy fixture in front of the engine (07 §27.6 test 4 says "Kill the WS (proxy)").
+
+---
+
+## 6. Engine status (owner **engine**, for the studio owner)
+
+All of E1–E9 are implemented and tested; `src/gen/proto.ts` is regenerated and unchanged by
+E5–E9 (the wire types were added in §1). `SERVER_FEATURES` now advertises `"meters.v1"` and
+`"clips.v1"`: gate on the negotiated list as planned.
+
+| Item | Status | Tests |
+|---|---|---|
+| E1 sessions | done: `--session-keep-s` / `LUX_SESSION_KEEP_S`; dedupe survives disconnect until the session expires (`SessionExpired` → `forget_client`); `session.set` mode/strict survive resume | `lux-commands` scenarios, `lux-api` hub units, `lux-engine/tests/session_a2.rs` (retransmit after resume is idempotent, resync after the window, settings survive resume) |
+| E2 display names | done (chain below) | hub unit, `lux-api/tests/m1c_api.rs` |
+| E3 preemption | done: one `gesture.preempted` per path actually taken, real gesture id, `by_name` filled at delivery | scenarios + `session_a2.rs::preemption_names_the_holder_and_ignores_the_loser` |
+| E4 show lock | done: `gesture.end {commit: true}` under the lock abandons the gesture (live value kept, no document change, no undo entry) and answers `ShowLocked` | scenarios + `session_a2.rs` |
+| E5 clips | done (`clip.launch`, `clip.stop`, `live.state.session`) | `lux-engine/tests/clips_a2.rs`, `zero_alloc.rs` |
+| E6 meters | done (`meters.v1`; strip meters keyed by `/tracks/{id}`) | `clips_a2.rs` |
+| E7 track taps | done on the CPU backend (see below) | `track_tap.rs` units, `lux-engine/tests/track_tap_a2.rs`, `zero_alloc.rs` |
+| E8 1-based numbers | done | `lux-output/tests/patching.rs` |
+| E9 char columns | asserted | `lux-engine/tests/m1c_api.rs::stage_queries` |
+
+### Display names (E2)
+
+Presence, the show lock holder, `gesture.preempted.by_name` and `sys.config.set` attribution
+use, in order: `session.set {name}` (trimmed, 1–64 chars, no control characters, else
+`InvalidParams` path `name`; a rename re-broadcasts presence and renames a held show lock) →
+the token or pairing name the grant was issued under → `session.hello` `client.name` →
+`"client N"`. The Studio should send `session.set {name: prefs.displayName}` after hello.
+
+### Clips (E5)
+
+- `clip.launch {track, slot}` (0-based slot) → `{scheduled_at_beats?}`: absent = next frame;
+  present = the quantize grid line (track override, else session quantize) in beats.
+  Launching the playing slot does not retrigger. Permission `live.launch` (operator and up),
+  allowed in show mode and under the show lock (it is a live action).
+- `clip.stop {track?}` → same result; without `track` every content track with clip slots
+  stops.
+- Errors (exact strings the Studio may show):
+  - unknown track: `NotFound` (`what: "track"`);
+  - `track "{name}" is a group track; only content tracks launch clips` (path `track`);
+  - `track "{name}" has no clip slots` (path `track`);
+  - out of range: `InvalidParams` path `slot`, message names the slot 1-based (`slot 6 …`);
+  - `slot {N} of track "{name}" is empty and has no stop button` (N 1-based, path `slot`).
+- `live.state.session`: one `TrackSessionMsg` per track **that has clip slots** (tracks with a
+  fixed clip are not listed), in mixer evaluation order. Key by `track` id, not by position
+  (deviation 10). `queued` + `queued_at_beat` while a quantized launch waits; `stopping:
+  true` while a quantized stop waits.
+
+### Track preview taps (E7)
+
+`stream.open {kind: "pixels", params: {tap: "track", track_id, format, decimate, range?}}`.
+The reply now **waits for Control** (like `node_tap`), so refusals are error responses:
+- unknown `track_id` → `NotFound`; malformed → `InvalidParams` path `track_id`; a group
+  track → `InvalidParams` path `track_id`;
+- legacy `track: N` (no `track_id`) = the N-th content track in document order (layer tree,
+  groups expanded); past the end → `InvalidParams` path `track`,
+  `track {N+1} does not exist; the show has {K} content track(s)`;
+- a 9th distinct track while 8 are tapped → `Busy` (`retry_after_ms: 1000`). Streams of an
+  already tapped track share its buffer and never count twice.
+
+Frames show the track's output after inserts and scope, scaled by its live opacity ×
+intensity (exactly what it adds to the master), black while the track is stopped or muted.
+The stream follows its track across recompiles, reorders and renames. Use `decimate` and
+`rgb565` at 15 Hz for thumbnails (07 §12.3).
+
+### Diagnostics numbering (E8)
+
+Port and run numbers in every message are 1-based (targets and `ports/{index}` paths stay
+0-based):
+- `controller "{name}" port {P}: …` (all plan messages);
+- `controller "{name}" port {P} run {R} overlaps controller "{name}" port {P} run {R}[ in
+  universe {U} channel {C}]; the later run is not output` (or `both are sent to the same
+  receiver`);
+- `… port {P} run {R} is pinned at U{u}.{c}, leaving {gap} unused universe(s) after U{prev}`;
+- `… port {P} run {R} reaches node {end} of the port limit {limit} (warning at 90%)`.
+
+### Further deviations (engine)
+
+10. **Session grid order:** `live.state.session` lists tracks with clip slots in mixer
+    evaluation order, not document order; entries carry the track id.
+11. **Track tap `Busy` carries no message** (`LuxError::Busy` has only `retry_after_ms`).
+12. **A removed track's tap goes silent** (the protocol has no stream-ended notification);
+    its buffer stays bound until the stream is closed.
+13. **Track taps on the GPU backend are not filled yet** (known gap): the GPU mixer keeps
+    strip frames on the device and the decimating copy + `ReadbackRing` of the plan is not
+    built. On a GPU show the stream opens and sends nothing; the Studio shows posters.

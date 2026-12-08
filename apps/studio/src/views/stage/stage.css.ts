@@ -501,3 +501,14 @@ export const fieldLabel = style({ fontSize: vars.type.ui.size.sm, color: vars.co
 export const bufferMap = style({ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' });
 
 export const bufferCanvas = style([well, { width: '240px', height: '120px', display: 'block' }]);
+
+/** Another client's initial over the prop it has selected (07 §6.3 presence). */
+export const presenceInitial = style({
+  fontFamily: vars.type.ui.family,
+  fontSize: vars.type.ui.size.sm,
+  fontWeight: vars.type.ui.weight.strong,
+  paintOrder: 'stroke',
+  stroke: vars.color.base[0],
+  strokeWidth: 3,
+  strokeLinejoin: 'round',
+});

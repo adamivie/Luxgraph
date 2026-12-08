@@ -270,6 +270,11 @@ Environment variables:
 * `LUX_GPU=0`: never open a GPU adapter (same as `--gpu off`).
 * `LUX_GPU_BACKENDS`: restrict wgpu backends, e.g. `vulkan`, `metal`, `dx12`, `gl`.
 * `LUX_REQUIRE_GPU=1` (tests only): a GPU test without an adapter fails instead of skipping.
+* `LUX_SESSION_KEEP_S=N` / hidden flag `--session-keep-s N` on `studio` and `serve` (tests
+  only, 1–3600, default 60 = 01 §10.9): how long a dropped session stays resumable. After it,
+  `session.hello {resume}` answers `resumed: false` (resync) and the session's `seq` dedupe
+  window and `session.set` settings are forgotten. Real e2e tests use a few seconds to prove
+  the expiry path (M1c A2 test 5) without sleeping a minute.
 
 ## 6. Threads (M0)
 

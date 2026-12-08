@@ -19,8 +19,8 @@ use lux_commands::{
 use lux_model::Document;
 
 use crate::node_tap::{NodeTapRegistry, NodeTapRequest, ParsedTap};
-use crate::track_tap::{TrackTapRegistry, is_track_tap, resolve_track};
 use crate::preview_bus::PreviewCmd;
+use crate::track_tap::{TrackTapRegistry, is_track_tap, resolve_track};
 use serde_json::Value;
 
 use super::EngineLink;
@@ -1040,17 +1040,18 @@ impl ControlService {
         match req {
             ClipRequest::Launch { track, slot } => {
                 let t = launchable_track(doc, *track)?;
-                let s = t.clip_slots.get(*slot as usize).ok_or_else(|| {
-                    LuxError::InvalidParams {
-                        message: format!(
-                            "track {:?} has {} clip slots; slot {} does not exist",
-                            t.name.as_str(),
-                            t.clip_slots.len(),
-                            u64::from(*slot) + 1
-                        ),
-                        path: Some("slot".to_owned()),
-                    }
-                })?;
+                let s =
+                    t.clip_slots
+                        .get(*slot as usize)
+                        .ok_or_else(|| LuxError::InvalidParams {
+                            message: format!(
+                                "track {:?} has {} clip slots; slot {} does not exist",
+                                t.name.as_str(),
+                                t.clip_slots.len(),
+                                u64::from(*slot) + 1
+                            ),
+                            path: Some("slot".to_owned()),
+                        })?;
                 if s.clip.is_none() && !s.has_stop {
                     return Err(LuxError::InvalidParams {
                         message: format!(
@@ -1076,7 +1077,7 @@ impl ControlService {
                 sets.push((*track, 0));
             }
             ClipRequest::Stop { track: None } => {
-                for (id, t) in doc.mixer.tracks.iter() {
+                for (id, t) in &doc.mixer.tracks {
                     if matches!(t.kind, lux_model::doc::mixer::TrackKind::Content)
                         && !t.clip_slots.is_empty()
                     {
@@ -1113,10 +1114,10 @@ impl ControlService {
             let beat = self.link.readback().map_or(0.0, |rb| rb.transport.beat);
             Some(((beat / grid) - 1.0e-9).ceil() * grid)
         });
-        Ok(ControlResponse::Json(serde_json::to_value(
-            lux_api::proto::ClipLaunchResult { scheduled_at_beats },
-        )
-        .map_err(LuxError::internal)?))
+        Ok(ControlResponse::Json(
+            serde_json::to_value(lux_api::proto::ClipLaunchResult { scheduled_at_beats })
+                .map_err(LuxError::internal)?,
+        ))
     }
 
     /// Writes `bpm` to `/project/settings/bpm` as one undoable command from `origin`.
@@ -1364,10 +1365,14 @@ fn launchable_track(
     doc: &Document,
     id: lux_core::id::TrackId,
 ) -> Result<&lux_model::doc::mixer::Track, LuxError> {
-    let t = doc.mixer.tracks.get(&id).ok_or_else(|| LuxError::NotFound {
-        what: "track".to_owned(),
-        id: id.to_string(),
-    })?;
+    let t = doc
+        .mixer
+        .tracks
+        .get(&id)
+        .ok_or_else(|| LuxError::NotFound {
+            what: "track".to_owned(),
+            id: id.to_string(),
+        })?;
     if !matches!(t.kind, lux_model::doc::mixer::TrackKind::Content) {
         return Err(LuxError::InvalidParams {
             message: format!(

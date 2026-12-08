@@ -42,10 +42,10 @@ use lux_show::TransportState;
 
 use crate::gpu_show::{GpuShow, GpuTick};
 use crate::node_tap::{NodeTapBinding, TapTick, binding_bit, fill_node_taps, primary_marks};
-use crate::track_tap::TrackTapWriter;
 use crate::preview_bus::{PreviewInput, PreviewTap};
 use crate::readback::ReadbackInput;
 use crate::show::{CompiledShow, ShowSwap};
+use crate::track_tap::TrackTapWriter;
 
 /// Most control events drained per tick (01 §8.1); the remainder waits for the next tick.
 pub const MAX_EVENTS_PER_TICK: usize = 4096;

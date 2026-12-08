@@ -85,7 +85,10 @@ fn has_live(state: &Value, slot: u32) -> bool {
 async fn wait_live(c: &mut Client, slot: u32, live: bool) -> Instant {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        assert!(Instant::now() < deadline, "slot {slot} never became live={live}");
+        assert!(
+            Instant::now() < deadline,
+            "slot {slot} never became live={live}"
+        );
         if let Some(s) = live_state(c, Duration::from_millis(500)).await
             && has_live(&s, slot) == live
         {
@@ -135,7 +138,10 @@ async fn retransmit_after_resume_is_idempotent() {
     let (mut b, h) =
         Client::connect_with(served.addr, resume_params(&served.token, &session, &rev0)).await;
     assert_eq!(h["result"]["resume"], "ok", "{h}");
-    assert_eq!(h["result"]["client_id"], id, "a resumed session keeps its client id");
+    assert_eq!(
+        h["result"]["client_id"], id,
+        "a resumed session keeps its client id"
+    );
     // The missed patch is replayed with the originator's seq.
     let patch = b.note("doc.patch").await;
     assert_eq!(patch["params"]["origin"]["seq"], 5, "{patch}");
@@ -165,7 +171,10 @@ async fn resume_after_keep_window_requires_resync() {
     let (mut b, h) =
         Client::connect_with(served.addr, resume_params(&served.token, &session, &rev0)).await;
     assert_eq!(h["result"]["resume"], "resync_required", "{h}");
-    assert_ne!(h["result"]["client_id"], id, "an expired session gets a new client id");
+    assert_ne!(
+        h["result"]["client_id"], id,
+        "an expired session gets a new client id"
+    );
     // A full snapshot resynchronizes.
     let snap = b.ok("doc.snapshot", json!({})).await;
     assert_eq!(snap["doc"]["project"]["name"], "Before");
@@ -176,7 +185,10 @@ async fn resume_after_keep_window_requires_resync() {
 async fn resume_within_the_window_succeeds_with_a_short_window() {
     let (_home, _cap, served) = boot("a2-window", Some(3));
     let (a, h) = Client::connect_with(served.addr, hello_params(&served.token)).await;
-    let (session, rev0) = (h["result"]["session"].clone(), h["result"]["doc_rev"].clone());
+    let (session, rev0) = (
+        h["result"]["session"].clone(),
+        h["result"]["doc_rev"].clone(),
+    );
     a.drop_connection().await;
     tokio::time::sleep(Duration::from_millis(1000)).await;
     let (_b, h) =
@@ -188,7 +200,10 @@ async fn resume_within_the_window_succeeds_with_a_short_window() {
 async fn session_mode_and_strict_survive_resume() {
     let (_home, _cap, served) = boot("a2-strict", None);
     let (mut a, h) = Client::connect_with(served.addr, hello_params(&served.token)).await;
-    let (session, rev0) = (h["result"]["session"].clone(), h["result"]["doc_rev"].clone());
+    let (session, rev0) = (
+        h["result"]["session"].clone(),
+        h["result"]["doc_rev"].clone(),
+    );
     a.ok("session.set", json!({"mode": "show", "strict": true}))
         .await;
     a.drop_connection().await;
@@ -219,7 +234,8 @@ async fn edit_gesture_reverts_two_seconds_after_drop() {
     let mut a = Client::connect(served.addr, &served.token).await;
     a.ok("gesture.begin", json!({"gesture": 1, "paths": [MASTER]}))
         .await;
-    a.ok("live.set", json!({"path": MASTER, "value": 0.2})).await;
+    a.ok("live.set", json!({"path": MASTER, "value": 0.2}))
+        .await;
     wait_live(&mut probe, slot, true).await;
     let dropped = Instant::now();
     a.drop_connection().await;
@@ -230,7 +246,10 @@ async fn edit_gesture_reverts_two_seconds_after_drop() {
         held >= Duration::from_millis(1900),
         "released after {held:?}, before the 2 s grace"
     );
-    assert!(held < Duration::from_secs(6), "released only after {held:?}");
+    assert!(
+        held < Duration::from_secs(6),
+        "released only after {held:?}"
+    );
     assert!((master_doc(&mut probe).await - before).abs() < 1e-9);
     assert_eq!(history_len(&mut probe).await, 0);
 }
@@ -244,7 +263,8 @@ async fn show_live_value_survives_drop_and_expiry() {
     let before = master_doc(&mut probe).await;
     let mut a = Client::connect(served.addr, &served.token).await;
     a.ok("session.set", json!({"mode": "show"})).await;
-    a.ok("live.set", json!({"path": MASTER, "value": 0.3})).await;
+    a.ok("live.set", json!({"path": MASTER, "value": 0.3}))
+        .await;
     wait_live(&mut probe, slot, true).await;
     a.drop_connection().await;
     // Past the 2 s gesture grace and the 1 s keep window: the live value stays.
@@ -264,7 +284,8 @@ async fn preemption_names_the_holder_and_ignores_the_loser() {
     b.ok("session.set", json!({"name": "Operator B"})).await;
     a.ok("gesture.begin", json!({"gesture": 7, "paths": [MASTER]}))
         .await;
-    a.ok("live.set", json!({"path": MASTER, "value": 0.9})).await;
+    a.ok("live.set", json!({"path": MASTER, "value": 0.9}))
+        .await;
     let r = b
         .ok("gesture.begin", json!({"gesture": 9, "paths": [MASTER]}))
         .await;
@@ -281,8 +302,10 @@ async fn preemption_names_the_holder_and_ignores_the_loser() {
             .is_none()
     );
     // B drives the value; A's later values are ignored.
-    b.ok("live.set", json!({"path": MASTER, "value": 0.1})).await;
-    a.ok("live.set", json!({"path": MASTER, "value": 0.95})).await;
+    b.ok("live.set", json!({"path": MASTER, "value": 0.1}))
+        .await;
+    a.ok("live.set", json!({"path": MASTER, "value": 0.95}))
+        .await;
     a.ok(
         "stream.open",
         json!({"kind": "values", "rate_hz": 30, "params": {"slots": [slot]}}),
@@ -291,7 +314,10 @@ async fn preemption_names_the_holder_and_ignores_the_loser() {
     a.value_until(slot, |v| (v[0] - 0.1).abs() < 1e-3).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let v = a.value_until(slot, |_| true).await;
-    assert!((v[0] - 0.1).abs() < 1e-3, "the preempted client moved it: {v:?}");
+    assert!(
+        (v[0] - 0.1).abs() < 1e-3,
+        "the preempted client moved it: {v:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -302,9 +328,7 @@ async fn gesture_commit_under_show_lock_is_refused_and_keeps_the_live_value() {
     admin.ok("sub.add", json!({"topic": "live.state"})).await;
     let before = master_doc(&mut admin).await;
     let mut editor = paired(&served, &mut admin, "editor", "FOH editor").await;
-    admin
-        .ok("sys.config.set", json!({"show_lock": true}))
-        .await;
+    admin.ok("sys.config.set", json!({"show_lock": true})).await;
     let status = editor.ok("engine.status", Value::Null).await;
     assert_eq!(status["show_lock"]["name"], "local owner", "{status}");
     editor

@@ -910,7 +910,10 @@ fn abandoned_gesture_keeps_live_values_and_changes_nothing() {
     assert!(p.live_owned_by_other(&path, ClientId(2)));
     let o = p.gesture_abandon(ClientId(1), GestureId(5)).unwrap();
     assert!(o.patch.is_none() && o.release.is_empty(), "{o:?}");
-    assert!(!p.live_owned_by_other(&path, ClientId(2)), "ownership released");
+    assert!(
+        !p.live_owned_by_other(&path, ClientId(2)),
+        "ownership released"
+    );
     assert_same(p.doc(), &before);
     assert_eq!(p.history().len(), 0);
     // Nothing left to expire or end.

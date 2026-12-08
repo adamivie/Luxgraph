@@ -3,12 +3,14 @@ import { type Browser, expect, type Page, test as base } from '@playwright/test'
 import { type MockEngineServer, startMockEngineServer } from './fixtures/mockEngineServer';
 
 /**
- * Perform / Show exit tests (07 §27.6; docs/dev/M1c-frontend.md §9) against
- * the mock engine: 3 fader gesture = one undo entry, 4 socket killed
- * mid-gesture, 6 two clients edit the same mixer, 7 show lock across
- * clients, 12 blackout never sent while disconnected.
+ * Perform / Show exit tests (07 §27.6; docs/dev/M1c-frontend.md §9,
+ * docs/dev/M1c-A2.md §3) against the mock engine: 1 the mirror equals the
+ * engine's document, 3 fader gesture = one undo entry and Show = zero undo
+ * entries, 4 socket killed mid-gesture (edit reverts after the grace, Show
+ * holds), 5 resume vs resync, 6 preemption names the holder, 7 show lock
+ * across clients, 12 blackout never sent while disconnected.
  *
- * Owner: design agent.
+ * Owner: design agent (A2: studio owner).
  */
 
 const test = base.extend<{ engine: MockEngineServer }>({
@@ -30,7 +32,7 @@ function trackErrors(page: Page): string[] {
   return errors;
 }
 
-async function connect(page: Page, engine: MockEngineServer, path = '/perform'): Promise<void> {
+async function connect(page: Page, engine: { readonly url: string }, path = '/perform'): Promise<void> {
   await page.goto('/');
   await page.getByRole('textbox', { name: 'Engine address' }).fill(engine.url);
   await page.getByRole('button', { name: 'Connect' }).click();
@@ -40,11 +42,40 @@ async function connect(page: Page, engine: MockEngineServer, path = '/perform'):
   await page.goto(path);
 }
 
-async function secondClient(browser: Browser, engine: MockEngineServer, path = '/perform'): Promise<Page> {
+async function secondClient(browser: Browser, engine: { readonly url: string }, path = '/perform'): Promise<Page> {
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
   await connect(page, engine, path);
   return page;
+}
+
+/** Opens the engine connection dialog from the palette. */
+async function openConnection(page: Page): Promise<void> {
+  await page.keyboard.press('Control+k');
+  await page.getByRole('combobox').fill('Engine connection');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('dialog', { name: 'Engine connection' })).toBeVisible();
+}
+
+async function closeDialog(page: Page): Promise<void> {
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog', { name: 'Engine connection' })).toBeHidden();
+}
+
+/** Sets "Your name" (07 §14.5) in the connection dialog. */
+async function setDisplayName(page: Page, name: string): Promise<void> {
+  await openConnection(page);
+  const field = page.getByRole('textbox', { name: 'Your name' });
+  await field.fill(name);
+  await field.press('Enter');
+  await closeDialog(page);
+}
+
+async function lastReconnect(page: Page): Promise<string> {
+  await openConnection(page);
+  const text = (await page.getByTestId('last-reconnect').textContent()) ?? '';
+  await closeDialog(page);
+  return text;
 }
 
 async function drag(page: Page, name: string, dy: number, release = true): Promise<void> {
@@ -58,6 +89,23 @@ async function drag(page: Page, name: string, dy: number, release = true): Promi
   for (let i = 1; i <= 8; i += 1) await page.mouse.move(x, y + (dy * i) / 8);
   if (release) await page.mouse.up();
 }
+
+test('exit 1: the downloaded snapshot equals the engine document', async ({ page, engine }) => {
+  await connect(page, engine);
+  await drag(page, 'Beams opacity', 40);
+  await expect.poll(() => Number(engine.m1a.engine.getAt('/mixer/tracks/t2/mixer/opacity'))).toBeLessThan(1);
+  await page.keyboard.press('Control+k');
+  await page.getByRole('combobox').fill('Download document snapshot');
+  const download = page.waitForEvent('download');
+  await page.keyboard.press('Enter');
+  const file = await download;
+  expect(file.suggestedFilename()).toBe(`luxgraph-doc-rev${String(engine.m1a.engine.rev)}.json`);
+  const path = await file.path();
+  const { readFile } = await import('node:fs/promises');
+  const snap = JSON.parse(await readFile(path, 'utf8')) as { rev: number; doc: unknown };
+  expect(snap.rev).toBe(engine.m1a.engine.rev);
+  expect(snap.doc).toEqual(engine.m1a.engine.getAt(''));
+});
 
 test('exit 3: a fader drag is one undo entry and undo restores the value', async ({ page, engine }) => {
   const errors = trackErrors(page);
@@ -76,52 +124,217 @@ test('exit 3: a fader drag is one undo entry and undo restores the value', async
   expect(errors).toEqual([]);
 });
 
-test('exit 4: killing the socket mid-gesture leaves no stuck override and resyncs', async ({ page, engine }) => {
-  await connect(page, engine);
-  await expect(page.getByTestId('perform-mode')).toBeVisible();
-  await drag(page, 'Wash opacity', 60, false);
-  await expect.poll(() => engine.m1a.engine.allReceived('live.set').length).toBeGreaterThan(0);
-  engine.m1a.engine.dropAll();
-  await page.mouse.up();
-  const banner = page.getByRole('status').filter({ hasText: 'Reconnecting to the engine' });
-  await expect(banner).toBeHidden({ timeout: 15_000 });
-  // After the resync the fader shows the engine's value, whatever it is.
-  const doc = Number(engine.m1a.engine.getAt('/mixer/tracks/t1/mixer/opacity'));
-  await expect(page.getByRole('slider', { name: 'Wash opacity' })).toHaveAttribute('aria-valuenow', String(doc));
+test('exit 3 (show): Show controls make zero undo entries and carry the live badge', async ({ page, engine }) => {
+  const errors = trackErrors(page);
+  await connect(page, engine, '/show');
+  await expect(page.getByTestId('show-mode')).toBeVisible();
+  const before = engine.m1a.undoLabels().length;
+  const docBefore = engine.m1a.engine.getAt('/mixer/master/intensity');
+  await drag(page, 'Master intensity', 80);
+  await page.getByRole('button', { name: 'Mute Wash' }).click();
+  await expect.poll(() => engine.m1a.engine.isLive('/master/intensity')).toBe(true);
+  await expect.poll(() => engine.m1a.engine.liveValueOf('/tracks/t1/mixer/mute')).toBe(1);
+  expect(engine.m1a.undoLabels().length).toBe(before);
+  expect(engine.m1a.engine.getAt('/mixer/master/intensity')).toEqual(docBefore);
+  expect(engine.m1a.engine.allReceived('cmd.apply')).toHaveLength(0);
+  const badge = page.getByRole('button', { name: 'Live override on Master intensity, press to release' });
+  await expect(badge).toBeVisible();
+  await badge.click();
+  await expect.poll(() => engine.m1a.engine.isLive('/master/intensity')).toBe(false);
+  await expect(badge).toBeHidden();
+  expect(errors).toEqual([]);
 });
 
-test('exit 6: two clients mix together and see each other immediately', async ({ page, engine, browser }) => {
+test('exit 4: killing the socket mid-gesture reverts after the grace and resyncs', async ({ page }) => {
+  const engine = await startMockEngineServer({ gestureGraceMs: 2000 });
+  try {
+    await connect(page, engine);
+    await expect(page.getByTestId('perform-mode')).toBeVisible();
+    const doc = engine.m1a.engine.getAt('/mixer/tracks/t1/mixer/opacity');
+    await drag(page, 'Wash opacity', 60, false);
+    await expect.poll(() => engine.m1a.engine.isLive('/tracks/t1/mixer/opacity')).toBe(true);
+    engine.m1a.engine.refuseConnections = true;
+    engine.m1a.engine.dropAll();
+    await page.mouse.up();
+    // The engine holds the override for the 2 s grace, then drops it without a commit.
+    expect(engine.m1a.engine.isLive('/tracks/t1/mixer/opacity')).toBe(true);
+    await expect.poll(() => engine.m1a.engine.isLive('/tracks/t1/mixer/opacity'), { timeout: 5000 }).toBe(false);
+    expect(engine.m1a.engine.getAt('/mixer/tracks/t1/mixer/opacity')).toEqual(doc);
+    engine.m1a.engine.refuseConnections = false;
+    const banner = page.getByRole('status').filter({ hasText: 'Reconnecting to the engine' });
+    await expect(banner).toBeHidden({ timeout: 15_000 });
+    await expect(page.getByRole('slider', { name: 'Wash opacity' })).toHaveAttribute('aria-valuenow', String(doc));
+  } finally {
+    await engine.close();
+  }
+});
+
+test('exit 4 (show): a Show drag survives the drop and keeps its badge', async ({ page }) => {
+  const engine = await startMockEngineServer({ gestureGraceMs: 2000 });
+  try {
+    await connect(page, engine, '/show');
+    await expect(page.getByTestId('show-mode')).toBeVisible();
+    await drag(page, 'Master intensity', 80, false);
+    await expect.poll(() => engine.m1a.engine.isLive('/master/intensity')).toBe(true);
+    const live = engine.m1a.engine.liveValueOf('/master/intensity');
+    engine.m1a.engine.refuseConnections = true;
+    engine.m1a.engine.dropAll();
+    await page.mouse.up();
+    await page.waitForTimeout(3000);
+    expect(engine.m1a.engine.isLive('/master/intensity')).toBe(true);
+    expect(engine.m1a.engine.liveValueOf('/master/intensity')).toBe(live);
+    engine.m1a.engine.refuseConnections = false;
+    const banner = page.getByRole('status').filter({ hasText: 'Reconnecting to the engine' });
+    await expect(banner).toBeHidden({ timeout: 15_000 });
+    await expect(page.getByRole('button', { name: 'Live override on Master intensity, press to release' })).toBeVisible();
+    await expect(page.getByRole('slider', { name: 'Master intensity' })).toHaveAttribute('aria-valuenow', String(live));
+  } finally {
+    await engine.close();
+  }
+});
+
+test('exit 5: a short drop resumes; a drop past the keep window re-synchronizes', async ({ page }) => {
+  const engine = await startMockEngineServer({ sessionRetentionMs: 4000 });
+  try {
+    await connect(page, engine);
+    await expect(page.getByTestId('perform-mode')).toBeVisible();
+    const banner = page.getByRole('status').filter({ hasText: 'Reconnecting to the engine' });
+
+    engine.m1a.engine.dropAll();
+    await expect(banner).toBeHidden({ timeout: 15_000 });
+    await expect.poll(() => lastReconnect(page), { timeout: 10_000 }).toMatch(/^Session resumed at /);
+
+    engine.m1a.engine.refuseConnections = true;
+    engine.m1a.engine.dropAll();
+    await page.waitForTimeout(6000);
+    engine.m1a.engine.refuseConnections = false;
+    await expect(banner).toBeHidden({ timeout: 20_000 });
+    await expect
+      .poll(() => lastReconnect(page), { timeout: 10_000 })
+      .toMatch(/^Document reloaded at .*the engine no longer kept the session.*no edits were lost/);
+  } finally {
+    await engine.close();
+  }
+});
+
+test('exit 6: two clients mix together; a taken fader names its holder', async ({ page, engine, browser }) => {
   await connect(page, engine);
   const other = await secondClient(browser, engine);
+  await setDisplayName(other, 'FOH editor');
   await other.getByRole('button', { name: 'Mute Strobe' }).click();
   await expect(page.getByRole('button', { name: 'Mute Strobe' })).toHaveAttribute('aria-pressed', 'true');
-  await drag(page, 'Strobe opacity', 80);
-  await expect
-    .poll(async () => Number(await other.getByRole('slider', { name: 'Strobe opacity' }).getAttribute('aria-valuenow')))
-    .toBeLessThan(1);
-  // The later edit wins on both clients.
   await page.getByRole('button', { name: 'Mute Strobe' }).click();
   await expect(other.getByRole('button', { name: 'Mute Strobe' })).toHaveAttribute('aria-pressed', 'false');
+
+  // Preemption (07 §4.7): the later gesture takes the fader; the first client sees who holds it.
+  await drag(page, 'Strobe opacity', 30, false);
+  await expect.poll(() => engine.m1a.engine.isLive('/tracks/t3/mixer/opacity')).toBe(true);
+  await drag(other, 'Strobe opacity', 90, false);
+  await expect(page.getByText('Held by FOH editor')).toBeVisible();
+  const held = engine.m1a.engine.liveValueOf('/tracks/t3/mixer/opacity');
+  // The first client's further moves no longer reach the engine.
+  const box = await page.getByRole('slider', { name: 'Strobe opacity' }).boundingBox();
+  if (box === null) throw new Error('Strobe opacity has no box');
+  await page.mouse.move(box.x + box.width / 2, box.y + 4);
+  await page.mouse.up();
+  await other.mouse.up();
+  await expect.poll(() => Number(engine.m1a.engine.getAt('/mixer/tracks/t3/mixer/opacity'))).toBe(Number(held));
   await other.context().close();
 });
 
-test('exit 7: the show lock refuses edits on every client until it is released', async ({ page, engine, browser }) => {
+test('exit 7: the show lock moves other clients to Show and refuses edits until it is released', async ({
+  page,
+  engine,
+  browser,
+}) => {
   await connect(page, engine, '/show');
   const operator = await secondClient(browser, engine, '/perform');
-  await page.getByRole('button', { name: 'Lock show' }).click();
-  await expect(page.getByText(/Show locked by/)).toBeVisible();
+  // An edit before the lock gives the operator something to undo.
+  await drag(operator, 'Beams opacity', 60);
+  await expect.poll(() => Number(engine.m1a.engine.getAt('/mixer/tracks/t2/mixer/opacity'))).toBeLessThan(1);
+  const value = engine.m1a.engine.getAt('/mixer/tracks/t2/mixer/opacity');
 
-  await operator.keyboard.press('Control+6');
-  await expect(operator.getByText(/Edits are refused until an admin unlocks the show/)).toBeVisible();
+  await page.getByRole('button', { name: 'Lock show' }).click();
+  await expect(page.getByText(/Show locked by/).first()).toBeVisible();
+
+  // The operator lands in Show; edit modes are disabled with the reason.
+  await expect(operator.getByTestId('show-mode')).toBeVisible();
+  await expect(operator).toHaveURL(/\/show$/);
+  const tabs = operator.getByRole('tablist', { name: 'Workspace modes' });
+  const stageTab = tabs.getByRole('tab', { name: 'Stage' });
+  await expect(stageTab).toHaveAttribute('aria-disabled', 'true');
+  await expect(stageTab).toHaveAttribute('title', /^Show locked by /);
+  await operator.keyboard.press('Control+1');
+  await expect(operator.getByText(/Stage is not available: show locked by /)).toBeVisible();
+  await expect(operator.getByTestId('show-mode')).toBeVisible();
+
+  // Live control still works; a keyboard undo is sent and refused inline.
   await operator.getByRole('button', { name: 'Mute Wash' }).click();
-  await expect(operator.getByText('Mute Wash: the show is locked.').first()).toBeVisible();
-  expect(engine.m1a.engine.getAt('/mixer/tracks/t1/mixer/mute')).toBe(false);
+  await expect.poll(() => engine.m1a.engine.liveValueOf('/tracks/t1/mixer/mute')).toBe(1);
+  await operator.keyboard.press('Control+z');
+  await expect(operator.getByText(/Undo refused: show locked by /)).toBeVisible();
+  expect(engine.m1a.engine.getAt('/mixer/tracks/t2/mixer/opacity')).toEqual(value);
 
   await page.getByRole('button', { name: 'Unlock show' }).click();
-  await expect(operator.getByText(/Show locked by/)).toBeHidden();
-  await operator.getByRole('button', { name: 'Mute Wash' }).click();
-  await expect.poll(() => engine.m1a.engine.getAt('/mixer/tracks/t1/mixer/mute')).toBe(true);
+  await expect(operator.getByText(/Show unlocked by /)).toBeVisible();
+  await expect(operator.getByTestId('show-mode')).toBeVisible();
+  await operator.getByRole('button', { name: 'Back to Perform' }).click();
+  await expect(operator.getByTestId('perform-mode')).toBeVisible();
+  await operator.keyboard.press('Control+z');
+  await expect.poll(() => engine.m1a.engine.getAt('/mixer/tracks/t2/mixer/opacity')).toBe(1);
   await operator.context().close();
+});
+
+test('clips launch on press, open a live thumbnail and stop from the grid', async ({ page }) => {
+  const engine = await startMockEngineServer({ clipSlots: true });
+  const errors = trackErrors(page);
+  await connect(page, engine);
+  await page.getByRole('radio', { name: 'Clips' }).click();
+  const grid = page.getByRole('table', { name: 'Clip grid' });
+  await expect(grid).toBeVisible();
+  await grid.getByRole('button', { name: /Drop/ }).click();
+  await expect(grid.getByRole('button', { name: 'Stop Wash' })).toBeEnabled();
+  await expect(grid.locator('button[data-state="playing"]')).toHaveCount(1);
+  await expect(page.getByTestId('clip-thumb-t1')).toBeAttached();
+  await expect
+    .poll(() =>
+      engine.m1a.engine
+        .allReceived('stream.open')
+        .map((m) => JSON.stringify(m.params))
+        .some((p) => p.includes('"tap":"track"') && p.includes('"track_id":"t1"')),
+    )
+    .toBe(true);
+  expect(engine.m1a.engine.allReceived('clip.launch').map((m) => m.params)).toContainEqual({ track: 't1', slot: 1 });
+  await page.keyboard.press('Shift+Escape');
+  await expect(grid.locator('button[data-state="playing"]')).toHaveCount(0);
+  expect(engine.m1a.engine.allReceived('clip.stop').at(-1)?.params).toEqual({});
+  expect(errors).toEqual([]);
+  await engine.close();
+});
+
+test('the floating stage preview collapses with Alt+P per mode', async ({ page, engine }) => {
+  await connect(page, engine);
+  const pip = page.getByRole('region', { name: 'Stage preview' });
+  await expect(pip).toBeVisible();
+  await expect(pip.getByRole('button', { name: 'Hide preview' })).toHaveAttribute('aria-expanded', 'true');
+  await page.keyboard.press('Alt+p');
+  await expect(pip.getByRole('button', { name: 'Show preview' })).toHaveAttribute('aria-expanded', 'false');
+  await page.keyboard.press('Control+6');
+  await expect(page.getByTestId('show-mode')).toBeVisible();
+  await expect(
+    page.getByRole('region', { name: 'Stage preview' }).getByRole('button', { name: 'Hide preview' }),
+  ).toBeVisible();
+  // Never over the safety row.
+  const pipBox = await page.getByRole('region', { name: 'Stage preview' }).boundingBox();
+  const safety = await page.getByRole('group', { name: 'Show safety' }).boundingBox();
+  if (pipBox === null || safety === null) throw new Error('no boxes');
+  expect(pipBox.y + pipBox.height).toBeLessThanOrEqual(safety.y);
+  // Back in Perform the preview is still collapsed (remembered per mode).
+  await page.keyboard.press('Control+3');
+  await expect(page.getByTestId('perform-mode')).toBeVisible();
+  await expect(
+    page.getByRole('region', { name: 'Stage preview' }).getByRole('button', { name: 'Show preview' }),
+  ).toBeVisible();
 });
 
 test('exit 12: blackout is never sent while disconnected', async ({ page, engine }) => {

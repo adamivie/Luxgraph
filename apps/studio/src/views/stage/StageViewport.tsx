@@ -679,7 +679,13 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
           {others.map((o) => (
             <g key={o.key} data-testid="presence-outline" aria-hidden>
               <circle cx={o.q[0]} cy={o.q[1]} r={14} fill="none" stroke={clientColor(o.client)} strokeWidth={2} />
-              <text className={css.presenceInitial} x={o.q[0]} y={o.q[1] - 18} textAnchor="middle" fill={clientColor(o.client)}>
+              <text
+                className={css.presenceInitial}
+                x={o.q[0]}
+                y={o.q[1] - 18}
+                textAnchor="middle"
+                fill={clientColor(o.client)}
+              >
                 {nameInitial(o.name)}
               </text>
             </g>

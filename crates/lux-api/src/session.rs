@@ -1221,7 +1221,9 @@ impl Conn {
                     rate_hz: p.rate_hz,
                     params: p.params,
                 };
-                if spec.kind == StreamKind::NodeTap {
+                // `node_tap` and track-tap `pixels` streams bind engine resources that can be
+                // refused (Busy, unknown track): wait for Control's answer.
+                if spec.kind == StreamKind::NodeTap || is_track_tap(&spec) {
                     return self.open_node_tap(stream_id, spec);
                 }
                 self.open_stream_with_id(stream_id, spec)?;
@@ -1378,16 +1380,21 @@ impl Conn {
         Ok(())
     }
 
-    /// `stream.open {kind: "node_tap"}` (01-10): unlike the other kinds the reply waits for
-    /// Control, which validates the target (graph, node, port, instance) and allocates a
-    /// preview slot, so a bad tap is an error response rather than a later `client.error`.
+    /// `stream.open {kind: "node_tap"}` (01-10) and `{kind: "pixels", params: {tap:
+    /// "track"}}` (E7): unlike the other kinds the reply waits for Control, which validates
+    /// the target (graph, node, port, instance; or the track) and allocates a preview slot,
+    /// so a bad tap is an error response rather than a later `client.error`.
     /// A refused (or timed-out) open forgets the stream again; a timed-out one is also
     /// closed on the engine side in case Control accepts it late.
     fn open_node_tap(&mut self, stream_id: u16, spec: StreamSpec) -> Result<Reply, LuxError> {
         if !(spec.rate_hz.is_finite() && spec.rate_hz > 0.0 && spec.rate_hz <= 240.0) {
             return Err(LuxError::invalid_params("rate_hz must be within (0, 240]"));
         }
-        let _: NodeTapParams = parse(spec.params.clone())?;
+        if spec.kind == StreamKind::NodeTap {
+            let _: NodeTapParams = parse(spec.params.clone())?;
+        } else {
+            let _: PixelsStreamParams = parse(spec.params.clone())?;
+        }
         self.client.add_stream(OpenStream {
             stream_id,
             spec: spec.clone(),
@@ -1645,6 +1652,12 @@ impl Conn {
 }
 
 /// A track id parameter (`InvalidParams` with `path: "track"` if malformed).
+/// `true` for a `pixels` stream on the track tap (E7).
+fn is_track_tap(spec: &StreamSpec) -> bool {
+    spec.kind == StreamKind::Pixels
+        && spec.params.get("tap").and_then(Value::as_str) == Some("track")
+}
+
 fn parse_track(s: &str) -> Result<lux_core::id::TrackId, LuxError> {
     s.parse().map_err(|e| LuxError::InvalidParams {
         message: format!("{s:?} is not a track id: {e}"),

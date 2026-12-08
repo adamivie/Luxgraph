@@ -1197,7 +1197,8 @@ impl UnitBuilder<'_, '_> {
                 "E0410",
                 format!(
                     "controller {:?} port {}: no IC set; the port is not output",
-                    c.name, one_based(pp.index)
+                    c.name,
+                    one_based(pp.index)
                 ),
                 target,
             );
@@ -1208,7 +1209,8 @@ impl UnitBuilder<'_, '_> {
                 "E0410",
                 format!(
                     "controller {:?} port {}: unknown IC {ic_name:?}; the port is not output",
-                    c.name, one_based(pp.index)
+                    c.name,
+                    one_based(pp.index)
                 ),
                 target,
             );
@@ -1228,7 +1230,8 @@ impl UnitBuilder<'_, '_> {
                 "E0410",
                 format!(
                     "controller {:?} port {}: invalid IC override: {e}; the port is not output",
-                    c.name, one_based(pp.index)
+                    c.name,
+                    one_based(pp.index)
                 ),
                 target,
             );
@@ -1241,7 +1244,8 @@ impl UnitBuilder<'_, '_> {
                 "W0425",
                 format!(
                     "controller {:?} port {}: 16-bit output is not supported yet; 8-bit is sent",
-                    c.name, one_based(pp.index)
+                    c.name,
+                    one_based(pp.index)
                 ),
                 target.clone(),
             );
@@ -1295,7 +1299,8 @@ impl UnitBuilder<'_, '_> {
                             "W0425",
                             format!(
                                 "controller {:?} port {}: {e}; the default colour profile is used",
-                                c.name, one_based(pp.index)
+                                c.name,
+                                one_based(pp.index)
                             ),
                             target.clone(),
                         );
@@ -1842,7 +1847,8 @@ impl UnitBuilder<'_, '_> {
                                 "E0400",
                                 format!(
                                     "controller {:?} port {}: {why}; the port is not output",
-                                    c.name, one_based(pp.index)
+                                    c.name,
+                                    one_based(pp.index)
                                 ),
                                 ptarget,
                             );

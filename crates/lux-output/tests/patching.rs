@@ -1031,9 +1031,6 @@ fn guardrail_messages_number_ports_and_runs_from_one() {
         .iter()
         .map(|d| d.message.as_str())
         .collect();
-    assert!(
-        texts.iter().any(|t| t.contains("port 2:")),
-        "{texts:?}"
-    );
+    assert!(texts.iter().any(|t| t.contains("port 2:")), "{texts:?}");
     assert!(!texts.iter().any(|t| t.contains("port 0")), "{texts:?}");
 }

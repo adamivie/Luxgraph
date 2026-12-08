@@ -114,7 +114,9 @@ pub fn validate_display_name(name: &str) -> Result<String, LuxError> {
         )));
     }
     if t.chars().any(char::is_control) {
-        return Err(bad("the name must not contain control characters".to_owned()));
+        return Err(bad(
+            "the name must not contain control characters".to_owned()
+        ));
     }
     Ok(t.to_owned())
 }
@@ -1307,7 +1309,11 @@ mod tests {
             )
             .client;
         b.set_user(Some("lux-studio".to_owned()));
-        assert_eq!(b.display_name(), "FOH editor", "the token name wins over the app name");
+        assert_eq!(
+            b.display_name(),
+            "FOH editor",
+            "the token name wins over the app name"
+        );
         hub.set_name(&b, "  Operator B  ").unwrap();
         assert_eq!(hub.display_name(b.id), "Operator B");
         for bad in ["", "   ", "tab\there", &"x".repeat(65)] {
@@ -1317,7 +1323,10 @@ mod tests {
                 "{bad:?}: {e:?}"
             );
         }
-        assert!(hub.set_name(&b, &"é".repeat(64)).is_ok(), "64 characters (128 bytes)");
+        assert!(
+            hub.set_name(&b, &"é".repeat(64)).is_ok(),
+            "64 characters (128 bytes)"
+        );
         hub.set_name(&b, "Operator B").unwrap();
         // The name survives a resume.
         let (id, session) = (b.id, b.session);

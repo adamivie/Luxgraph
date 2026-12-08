@@ -33,6 +33,14 @@ export interface EngineControls {
   setDevices(payload: unknown): void;
   /** Patches `engine.status` (Perform/Show goldens: show lock, armed, blackout). */
   setStatus(patch: Record<string, unknown>): void;
+  /** The engine's live override on a doc path (Show mode controls), else undefined. */
+  liveValueOf(path: string): unknown;
+  /** The document revision. */
+  readonly rev: number;
+  /** The slot holds a live override. */
+  isLive(path: string): boolean;
+  /** `engine.status` as the mock publishes it (show lock holder). */
+  readonly status: { readonly show_lock?: unknown };
 }
 
 export interface M1aControls {
@@ -41,7 +49,7 @@ export interface M1aControls {
 }
 
 interface M1aModule {
-  readonly createM1aEngine: (opts?: { readonly doc?: Record<string, unknown> }) => M1aControls;
+  readonly createM1aEngine: (opts?: Record<string, unknown>) => M1aControls;
   readonly demoDocument: () => Record<string, unknown>;
 }
 
@@ -80,6 +88,27 @@ export interface MockEngineServer {
 export interface MockEngineServerOptions {
   /** Replaces the demo document's `stage` (Output goldens: conflicts, overflow). */
   readonly stage?: Record<string, unknown>;
+  /** Adds clip slots (t1: Intro, Drop, empty; t2: Sweep) for the clip grid scenarios. */
+  readonly clipSlots?: boolean;
+  /** Gesture grace after a drop (01 §10.7; the engine's 2 s). Default 0 = finish at once. */
+  readonly gestureGraceMs?: number;
+  /** Session keep window for resume (01 §10.9; the engine's `--session-keep-s`). */
+  readonly sessionRetentionMs?: number;
+}
+
+function rec(v: unknown): Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+/** The demo project's tracks get clip slots (the demo has none; Content editors are M1c-B). */
+function withClipSlots(doc: Record<string, unknown>): void {
+  const tracks = rec(rec(doc['mixer'])['tracks']);
+  const slot = (name: string | null) => ({
+    clip: name === null ? null : { clip: `c-${name}`, graph: 'g1', name },
+    has_stop: true,
+  });
+  tracks['t1'] = { ...rec(tracks['t1']), clip_slots: [slot('Intro'), slot('Drop'), slot(null)] };
+  tracks['t2'] = { ...rec(tracks['t2']), clip_slots: [slot('Sweep')] };
 }
 
 export async function startMockEngineServer(opts: MockEngineServerOptions = {}): Promise<MockEngineServer> {
@@ -88,10 +117,14 @@ export async function startMockEngineServer(opts: MockEngineServerOptions = {}):
   const modulePath = new URL('../../unit/support/m1aEngine.ts', import.meta.url).href;
   const mod: unknown = await import(modulePath);
   if (!isM1aModule(mod)) throw new Error('m1aEngine module has no createM1aEngine');
-  const m1a =
-    opts.stage === undefined
-      ? mod.createM1aEngine()
-      : mod.createM1aEngine({ doc: { ...mod.demoDocument(), stage: opts.stage } });
+  const doc = mod.demoDocument();
+  if (opts.stage !== undefined) doc['stage'] = opts.stage;
+  if (opts.clipSlots === true) withClipSlots(doc);
+  const m1a = mod.createM1aEngine({
+    ...(opts.stage === undefined && opts.clipSlots !== true ? {} : { doc }),
+    ...(opts.gestureGraceMs === undefined ? {} : { gestureGraceMs: opts.gestureGraceMs }),
+    ...(opts.sessionRetentionMs === undefined ? {} : { sessionRetentionMs: opts.sessionRetentionMs }),
+  });
   m1a.engine.setDevices({
     devices: [
       { device: 'c1', state: 'Online', reasons: [], fps: 44, rtt_ms: 2 },

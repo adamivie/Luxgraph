@@ -690,6 +690,11 @@ export class MockEngine {
       case 'stream.open': {
         const id = this.nextStream++;
         this.sessionOf(c).streams.set(id, { kind: String(p['kind']), params: p['params'], forceKeyframes: 0 });
+        // After the reply: the client knows the stream id before the first frame.
+        if (p['kind'] === 'values')
+          setTimeout(() => {
+            this.emitAllValues();
+          }, 0);
         const r: StreamOpenResult = { stream_id: id };
         return r;
       }
@@ -1428,6 +1433,11 @@ export class MockEngine {
     this.publishLive(touched);
   }
 
+  /** The slot holds a live override (its `live_slots` mask bit, 01 §10.6). */
+  isLive(path: string): boolean {
+    return this.live.has(path);
+  }
+
   /** The value a live slot shows: its override, else the document value (01 §10.6). */
   liveValueOf(path: string): number | null {
     const v = this.live.has(path)
@@ -1597,7 +1607,35 @@ export class MockEngine {
       const { seq: _seq, ...rest } = patch.origin;
       this.sendPatchTo(s.conn, s, own ? patch : { ...patch, origin: rest });
     }
+    this.emitDocValues(ops);
     return patch;
+  }
+
+  /**
+   * The engine's `values` stream reports every slot each Control tick; the mock
+   * reports the slots a document change touched (without a live override they
+   * now show the new document value).
+   */
+  private emitDocValues(ops: readonly PatchOp[]): void {
+    const entries: ValuesEntry[] = [];
+    liveSlotsOf(this.doc).forEach((x, slot) => {
+      const b = docBindingOf(this.doc, x.path);
+      if (b === null || this.live.has(x.path)) return;
+      if (!ops.some((op) => b.doc === op.path || b.doc.startsWith(`${op.path}/`))) return;
+      const value = this.liveValueOf(x.path);
+      if (value !== null) entries.push({ slot, value });
+    });
+    if (entries.length > 0) this.emitValues(entries);
+  }
+
+  /** Every slot's current value: what a freshly opened `values` stream reports first. */
+  private emitAllValues(): void {
+    const entries: ValuesEntry[] = [];
+    liveSlotsOf(this.doc).forEach((x, slot) => {
+      const value = this.liveValueOf(x.path);
+      if (value !== null) entries.push({ slot, value });
+    });
+    if (entries.length > 0) this.emitValues(entries);
   }
 
   private sendPatchTo(c: Conn, s: Session, p: MockPatch): void {

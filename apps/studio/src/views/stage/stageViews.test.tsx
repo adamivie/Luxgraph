@@ -144,7 +144,9 @@ describe('Stage mode', () => {
     expect(await screen.findByLabelText('Prop name')).toHaveValue('Truss');
     // The B5 buffer preview of the selected prop (a 50-node line: one row).
     expect(await screen.findByTestId('buffer-size')).toHaveTextContent('50 × 1 · 50 px');
-    expect(h.m1a.engine.allReceived('stage.buffer_map').map((m) => m.params)).toContainEqual({ target: { prop: 'p1' } });
+    expect(h.m1a.engine.allReceived('stage.buffer_map').map((m) => m.params)).toContainEqual({
+      target: { prop: 'p1' },
+    });
   });
 
   it('switches tools from the toolbar and the keyboard', async () => {
