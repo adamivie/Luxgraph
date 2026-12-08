@@ -6,7 +6,9 @@
 use std::collections::BTreeSet;
 
 use lux_core::id::{EdgeId, GraphId, NodeId};
-use lux_model::doc::graph::{Edge, Graph, NodeInstance, ParamKey, ParamValue, PortKey};
+use lux_model::doc::graph::{
+    Edge, Graph, NodeInstance, ParamKey, ParamValue, PortKey, SubgraphRef,
+};
 use lux_model::schema::SchemaTag;
 use lux_model::{DirtyClass, DirtySet, Document};
 use serde_json::Value;
@@ -25,7 +27,7 @@ use crate::handler::{
     Applied, ApplyCx, Change, CmdError, CommandHandler, ParamCheckError, ValidationReason,
 };
 use crate::json;
-use crate::path::DocPath;
+use crate::path::{DocPath, Seg};
 use crate::schema::{self, any};
 use crate::undo::CoalesceKind;
 use crate::view;
@@ -50,23 +52,308 @@ impl CommandHandler for GraphHandler {
     }
 }
 
-/// A graph command inside an inline subgraph (M1c-C1 X1, [`GraphEdit::at`]): resolve the
-/// host chain, apply the command to the inline graph, re-address the forward command and every
-/// inverse to the same `at`, and report the outermost graph's dirt limited to that subgraph.
-#[expect(
-    clippy::unimplemented,
-    reason = "M1c-C1 skeleton, implemented by the engine agent (docs/dev/M1c-C1.md)"
-)]
+/// The document graph a [`GraphCommand`] names (`None` for `add_graph` / `replace_graph`,
+/// whose graph travels in the payload).
+pub(crate) const fn command_graph(cmd: &GraphCommand) -> Option<GraphId> {
+    match cmd {
+        GraphCommand::AddGraph { .. } | GraphCommand::ReplaceGraph { .. } => None,
+        GraphCommand::RemoveGraph { graph }
+        | GraphCommand::AddNode { graph, .. }
+        | GraphCommand::RemoveNode { graph, .. }
+        | GraphCommand::RemoveNodes { graph, .. }
+        | GraphCommand::Connect { graph, .. }
+        | GraphCommand::Disconnect { graph, .. }
+        | GraphCommand::SetParam { graph, .. }
+        | GraphCommand::MoveNodes { graph, .. }
+        | GraphCommand::SetBypass { graph, .. }
+        | GraphCommand::SetSubgraph { graph, .. }
+        | GraphCommand::ExposeParam { graph, .. }
+        | GraphCommand::UnexposeParam { graph, .. }
+        | GraphCommand::GroupIntoSubgraph { graph, .. }
+        | GraphCommand::ExplodeSubgraph { graph, .. }
+        | GraphCommand::SavePreset { graph, .. }
+        | GraphCommand::DeletePreset { graph, .. }
+        | GraphCommand::RecallPreset { graph, .. }
+        | GraphCommand::ApplyNodePreset { graph, .. }
+        | GraphCommand::SetShaderSource { graph, .. }
+        | GraphCommand::AddShaderNode { graph, .. }
+        | GraphCommand::MaterializeConverter { graph, .. } => Some(*graph),
+    }
+}
+
+/// The id member of a `replace_graph` payload.
+fn payload_graph_id(v: &Value) -> Result<GraphId, ValidationReason> {
+    let base = DocPath::root().key("graphs").key("id");
+    v.get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| type_mismatch(base.clone(), "ReplaceGraph needs the id of the graph"))?
+        .parse()
+        .map_err(|_| type_mismatch(base, "expected a ULID string"))
+}
+
+/// Ids (nodes and edges) of `graph` and every inline graph inside it, except the subtree at
+/// `skip` (a host chain relative to `graph`, or `None` to keep everything).
+fn collect_ids(graph: &Graph, skip: Option<&[NodeId]>, out: &mut BTreeSet<u128>) {
+    out.extend(graph.nodes.keys().map(|k| k.to_u128()));
+    out.extend(graph.edges.keys().map(|k| k.to_u128()));
+    for (id, n) in &graph.nodes {
+        let Some(SubgraphRef::Inline(inner)) = &n.subgraph else {
+            continue;
+        };
+        match skip {
+            Some([first]) if first == id => {}
+            Some([first, rest @ ..]) if first == id => collect_ids(inner, Some(rest), out),
+            _ => collect_ids(inner, None, out),
+        }
+    }
+}
+
+/// Re-addressing of a scoped apply (M1c-C1 X1): the inline graph at `at` inside document graph
+/// `graph` was applied as if it were document graph `graph` itself.
+struct Scope<'a> {
+    graph: GraphId,
+    at: &'a [NodeId],
+    inner_id: GraphId,
+}
+
+impl Scope<'_> {
+    /// `/graphs/{graph}/…` → the same member under the inline graph.
+    fn path(&self, p: &DocPath) -> DocPath {
+        match p.segs() {
+            [Seg::Key(k), Seg::Key(g), rest @ ..] if k == "graphs" && *g == self.graph.to_string() => {
+                let mut segs = view::graph_path_at(self.graph, self.at).segs().to_vec();
+                segs.extend_from_slice(rest);
+                DocPath::from_segs(segs)
+            }
+            _ => p.clone(),
+        }
+    }
+
+    fn change(&self, c: Change) -> Change {
+        match c {
+            Change::Upsert { path } => Change::Upsert {
+                path: self.path(&path),
+            },
+            Change::Add { path } => Change::Add {
+                path: self.path(&path),
+            },
+            Change::Remove { path } => Change::Remove {
+                path: self.path(&path),
+            },
+            Change::ListInsert { list, index } => Change::ListInsert {
+                list: self.path(&list),
+                index,
+            },
+            Change::ListRemove { list, index } => Change::ListRemove {
+                list: self.path(&list),
+                index,
+            },
+            Change::ListMove { list, from, to } => Change::ListMove {
+                list: self.path(&list),
+                from,
+                to,
+            },
+        }
+    }
+
+    /// A command produced by the scoped apply, addressed back to the inline graph.
+    fn command(&self, c: Command) -> Command {
+        match c {
+            Command::Graph(GraphEdit { at, cmd }) if at.is_empty() => {
+                let cmd = match cmd {
+                    GraphCommand::ReplaceGraph { mut graph, order } => {
+                        if let Some(obj) = graph.as_object_mut() {
+                            obj.insert("id".into(), Value::String(self.inner_id.to_string()));
+                        }
+                        GraphCommand::ReplaceGraph { graph, order }
+                    }
+                    other => other,
+                };
+                Command::Graph(GraphEdit::at(self.at.to_vec(), cmd))
+            }
+            Command::Set(mut s) => {
+                s.path = self.path(&s.path);
+                Command::Set(s)
+            }
+            other => other,
+        }
+    }
+
+    fn reason(&self, r: ValidationReason) -> ValidationReason {
+        match r {
+            ValidationReason::NoSuchPath { path } => ValidationReason::NoSuchPath {
+                path: self.path(&path),
+            },
+            ValidationReason::DuplicateName { path, other } => ValidationReason::DuplicateName {
+                path: self.path(&path),
+                other,
+            },
+            ValidationReason::TypeMismatch { path, message } => ValidationReason::TypeMismatch {
+                path: self.path(&path),
+                message,
+            },
+            ValidationReason::OutOfRange { path } => ValidationReason::OutOfRange {
+                path: self.path(&path),
+            },
+            ValidationReason::ExpectFailed { path } => ValidationReason::ExpectFailed {
+                path: self.path(&path),
+            },
+            ValidationReason::ReadOnly { path } => ValidationReason::ReadOnly {
+                path: self.path(&path),
+            },
+            other => other,
+        }
+    }
+
+    /// A slot path of the scoped apply (`…/nodes/{n}/params/{key}` with `n` as if the inline
+    /// graph were the document graph) → the runtime path of the expanded inner node.
+    fn slot(&self, p: &lux_model::ParamPath) -> Option<lux_model::ParamPath> {
+        let s = p.as_str();
+        let i = s.rfind("/nodes/")? + "/nodes/".len();
+        let j = i + s[i..].find('/')?;
+        let node: NodeId = s[i..j].parse().ok()?;
+        let id = lux_model::doc::subgraph::runtime_node_id(self.at, node);
+        lux_model::ParamPath::new(&format!("{}{id}{}", &s[..i], &s[j..])).ok()
+    }
+}
+
+/// A graph command inside an inline subgraph (M1c-C1 X1, [`GraphEdit::at`]).
+///
+/// The inline graph is applied *as if it were* the document graph (the same handlers, the same
+/// validation, the same inverses), then everything the apply produced is re-addressed to the
+/// inline graph: changes and error paths move under
+/// `/graphs/{g}/nodes/{h1}/subgraph/Inline/…`, the forward command and every inverse carry the
+/// same `at`, live slot paths name the expanded node (`runtime_node_id`) and coalescing keys
+/// include the chain. The outermost graph's dirt is reported (the inline graph's instances are
+/// those of the document graph; unchanged inner nodes keep their derived ids, so their state and
+/// cached kernels carry over). On failure the document is unchanged.
 fn apply_graph_at(
     doc: &mut Document,
     cmd: &GraphEdit,
     cx: &mut ApplyCx<'_>,
 ) -> Result<Applied, ValidationReason> {
-    let _ = (doc, cx);
-    unimplemented!(
-        "owner: engine agent (M1c-C1 X1: graph command at {} inline hosts)",
-        cmd.at.len()
-    )
+    let at = cmd.at.as_slice();
+    let mut scoped = cmd.cmd.clone();
+    let g = match &mut scoped {
+        GraphCommand::AddGraph { .. } | GraphCommand::RemoveGraph { .. } => {
+            return Err(type_mismatch(
+                DocPath::root().key("graphs"),
+                "add_graph and remove_graph address document graphs (`at` must be empty)",
+            ));
+        }
+        GraphCommand::ReplaceGraph { graph, .. } => {
+            // `graph` names the inline graph: find the document graph holding it at `at`.
+            let inner = payload_graph_id(graph)?;
+            let g = doc
+                .graphs
+                .keys()
+                .copied()
+                .find(|g| view::graph_at(doc, *g, at).is_ok_and(|x| x.id == inner))
+                .ok_or(ValidationReason::DanglingId { id: inner.cast() })?;
+            if let Some(obj) = graph.as_object_mut() {
+                obj.insert("id".into(), Value::String(g.to_string()));
+            }
+            g
+        }
+        other => command_graph(other).ok_or_else(|| {
+            type_mismatch(DocPath::root().key("graphs"), "the command names no graph")
+        })?,
+    };
+    let inner = view::graph_at(doc, g, at)?;
+    let scope = Scope {
+        graph: g,
+        at,
+        inner_id: inner.id,
+    };
+    let mut scratch = inner.clone();
+    scratch.id = g;
+    let mut outside = BTreeSet::new();
+    collect_ids(graph_ref(doc, g)?, Some(at), &mut outside);
+    let mut before = BTreeSet::new();
+    collect_ids(inner, None, &mut before);
+    let warnings_from = cx.warnings.len();
+
+    // Swap the inline graph in as document graph `g` (same position in the graph order), apply,
+    // and swap the outer graph back whatever the outcome.
+    let slot = doc
+        .graphs
+        .get_mut(&g)
+        .ok_or(ValidationReason::DanglingId { id: g.cast() })?;
+    let outer = std::mem::replace(slot, std::sync::Arc::new(scratch));
+    let result = apply_graph(doc, &scoped, cx);
+    let applied_graph = match doc.graphs.get_mut(&g) {
+        Some(slot) => std::mem::replace(slot, outer),
+        None => {
+            // A scoped command never removes its graph (remove_graph is rejected above).
+            doc.graphs.insert(g, outer);
+            return Err(ValidationReason::Invariant {
+                message: "the inline graph vanished while it was edited".into(),
+            });
+        }
+    };
+    for w in &mut cx.warnings[warnings_from..] {
+        if let Some(t) = &w.target
+            && let Ok(p) = t.parse::<DocPath>()
+        {
+            w.target = Some(scope.path(&p).to_string());
+        }
+    }
+    let mut a = result.map_err(|r| scope.reason(r))?;
+
+    let mut new_inner = std::sync::Arc::unwrap_or_clone(applied_graph);
+    new_inner.id = scope.inner_id;
+    // D2 inside the document graph: ids new to the inline graph must not name a node or edge
+    // elsewhere in it (the rest of the document was checked by the scoped apply).
+    let mut after = BTreeSet::new();
+    collect_ids(&new_inner, None, &mut after);
+    if let Some(dup) = after
+        .difference(&before)
+        .find(|u| outside.contains(*u))
+    {
+        return Err(ValidationReason::DuplicateId {
+            id: lux_core::Id::from_u128(*dup),
+        });
+    }
+    let exposed_targets: BTreeSet<(NodeId, String)> = new_inner
+        .exposed
+        .values()
+        .flat_map(|ep| ep.targets.iter())
+        .map(|t| (t.node, t.param.0.to_string()))
+        .collect();
+    *view::graph_at_mut(doc, g, at)? = new_inner;
+
+    a.forward = a.forward.map(|f| scope.command(f));
+    a.inverse = a.inverse.into_iter().map(|c| scope.command(c)).collect();
+    a.changes = a.changes.into_iter().map(|c| scope.change(c)).collect();
+    if let Some(k) = &mut a.coalesce_key {
+        let mut h = k.target.to_le_bytes().to_vec();
+        for host in at {
+            h.extend_from_slice(&host.to_u128().to_le_bytes());
+        }
+        k.target = json::fnv1a64(&h);
+    }
+    // Live values: the slot of an inner node is its expanded path. A param an exposed param of
+    // the inline graph writes is overridden by the host at expansion, so its stored value has no
+    // slot of its own: that edit recompiles (a structural no-op) instead.
+    if !a.dirty.value_updates.is_empty() {
+        let overridden = match &cmd.cmd {
+            GraphCommand::SetParam { node, param, .. } => {
+                exposed_targets.contains(&(*node, param.clone()))
+            }
+            _ => false,
+        };
+        let mapped: Option<Vec<_>> = a
+            .dirty
+            .value_updates
+            .iter()
+            .map(|(p, v)| scope.slot(p).map(|p| (p, v.clone())))
+            .collect();
+        match mapped {
+            Some(m) if !overridden => a.dirty.value_updates = m,
+            _ => a.dirty = structural(g),
+        }
+    }
+    Ok(a)
 }
 
 pub(super) fn graph_path(g: GraphId) -> DocPath {

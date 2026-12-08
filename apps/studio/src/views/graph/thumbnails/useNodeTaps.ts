@@ -13,13 +13,20 @@
  * open set and the busy set, so the node cards inside the canvas and the
  * inspector the shell renders outside it show the same bitmaps.
  *
- * Taps address document graph nodes (`NodeTapParams.node`), so nodes inside
- * an inline subgraph have no live tap: they keep their last bitmap or their
- * type glyph. Removed taps are released immediately (not after the stream
- * close grace), so the engine never holds more than 8 of this editor's taps
- * (07 §27.6 test 8: the engine-side stream count is what is checked).
+ * Taps address the node of the edited graph; inside an inline subgraph the
+ * tap carries the host chain (`NodeTapParams.at`, M1c-C1 X1) when the engine
+ * negotiated `graph.at.v1`. Against an older engine inner nodes have no live
+ * tap: they keep their last bitmap or their type glyph. Removed taps are
+ * released immediately (not after the stream close grace), so the engine
+ * never holds more than 8 of this editor's taps (07 §27.6 test 8; M1c-C1 X7:
+ * 8 per session per graph instance).
  *
- * Owner: panels agent.
+ * A refused open (`Busy`) records the engine's message (A2 deviation 11) for
+ * the busy chip's tooltip. A stream the engine ends on its own
+ * (`stream.closed`, deviation 12: the node was removed) closes the tap and
+ * clears its thumbnail.
+ *
+ * Owner: nodeeditor agent (M1c-C1; panels agent in B2).
  */
 
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
@@ -41,6 +48,7 @@ import { type ShellServices, useEngine, useServices } from '@/shell';
 import { getFxMode } from '@/design';
 
 import { type GraphEditor } from '../graphEditorStore';
+import { GRAPH_FEATURES, useGraphFeature } from '../graphFeatures';
 import { graphStoreFor, useCatalogue, useGraphRead, useResolvedTypes } from '../graphContext';
 import { instanceJson } from '../panels/graphNavigation';
 import {
@@ -64,9 +72,14 @@ export const SNAPSHOT_EVERY_MS = 10_000;
 export const REROUTE_TYPE = 'lux.struct.reroute@1';
 export const GRAPH_OUTPUT_TYPE = 'lux.struct.graph_output@1';
 
+/** The busy chip's text when the engine sent no message. */
+export const BUSY_FALLBACK = 'All engine preview slots are busy; retrying';
+
 export interface NodeTapsState {
   readonly open: ReadonlySet<EntityId>;
   readonly busy: ReadonlySet<EntityId>;
+  /** Why each busy node was refused (the engine's `Busy.message`, else {@link BUSY_FALLBACK}). */
+  readonly busyReason: ReadonlyMap<EntityId, string>;
   readonly cache: ThumbnailCache;
   /**
    * Bumped when a key gets its first cache entry. The cache notifies per key, but a view that
@@ -160,6 +173,28 @@ export function gestureActive(e: Pick<GraphEditor, 'interaction'>): boolean {
 export interface TapTransport {
   readonly openStream: (spec: StreamSpec, onPayload: (payload: Uint8Array) => void) => StreamLease;
   readonly onStreamError: (fn: (spec: StreamSpec, err: unknown) => void) => () => void;
+  /** `stream.closed` notifications (engine-side end of a stream, A2 deviation 12). */
+  readonly onStreamClosed: (fn: (closed: StreamClosedNotice) => void) => () => void;
+}
+
+/** The `stream.closed` params the tap hub reads (`StreamClosedMsg`). */
+export interface StreamClosedNotice {
+  readonly streamId: number;
+  readonly reason: string;
+  readonly message: string;
+}
+
+/** Parses `stream.closed` params (null when malformed). */
+export function parseStreamClosed(params: unknown): StreamClosedNotice | null {
+  if (typeof params !== 'object' || params === null) return null;
+  const r = params as Readonly<Record<string, unknown>>;
+  const id = r['stream_id'];
+  if (typeof id !== 'number' || !Number.isInteger(id)) return null;
+  return {
+    streamId: id,
+    reason: typeof r['reason'] === 'string' ? r['reason'] : 'failed',
+    message: typeof r['message'] === 'string' ? r['message'] : '',
+  };
 }
 
 interface OpenTap {
@@ -175,26 +210,48 @@ export interface TapContext {
   readonly graph: EntityId;
   /** `GraphOwner` JSON, null = the engine's choice (first playing, else a preview instance). */
   readonly instance: unknown;
+  /** Inline subgraph host chain inside `graph` (empty: the document graph itself). */
+  readonly at: readonly EntityId[];
 }
 
 function isBusy(err: unknown): boolean {
   return err instanceof LuxRpcError && (err.kind === 'Busy' || err.code === -32011);
 }
 
+/** The engine's reason for a `Busy` refusal (`LuxError::Busy.message`, M1c-C1), or the fallback. */
+export function busyReasonOf(err: unknown): string {
+  if (err instanceof LuxRpcError) {
+    const m = err.data?.['message'];
+    if (typeof m === 'string' && m.trim() !== '') return m;
+  }
+  return BUSY_FALLBACK;
+}
+
+function sameChain(a: readonly EntityId[], b: readonly EntityId[]): boolean {
+  return a.length === b.length && a.every((x, i) => b[i] === x);
+}
+
 /** Per-window owner of the node taps, the thumbnail cache and the bloom compositor. */
 export class TapHub {
   readonly cache = new ThumbnailCache();
   private readonly open = new Map<EntityId, OpenTap>();
-  private readonly busyAt = new Map<EntityId, number>();
+  private readonly busyAt = new Map<EntityId, { readonly at: number; readonly reason: string }>();
   private readonly listeners = new Set<() => void>();
   /** Blooms waiting for the main-thread budget (live frames and restored snapshots). */
   private readonly blooms: BloomQueue;
   private readonly lastSnapshot = new Map<EntityId, number>();
   /** Preview port per node (candidates and restored snapshots), for `nodeKey`. */
   private readonly ports = new Map<EntityId, string>();
-  private snapshot: NodeTapsState = { open: new Set(), busy: new Set(), cache: this.cache, filled: 0 };
+  private snapshot: NodeTapsState = {
+    open: new Set(),
+    busy: new Set(),
+    busyReason: new Map(),
+    cache: this.cache,
+    filled: 0,
+  };
   private transport: TapTransport | null = null;
   private unsubError: (() => void) | null = null;
+  private unsubClosed: (() => void) | null = null;
   private context: TapContext | null = null;
   private compositor: BloomCompositor | null = null;
   private readonly now: () => number;
@@ -227,8 +284,9 @@ export class TapHub {
     return this.snapshot.open;
   }
 
+  /** When each busy node was refused (the scheduler retries after `BUSY_RETRY_MS`). */
   busyMap(): ReadonlyMap<EntityId, number> {
-    return this.busyAt;
+    return new Map([...this.busyAt].map(([n, b]) => [n, b.at] as const));
   }
 
   /** The cache key of a node in the current context. */
@@ -244,7 +302,15 @@ export class TapHub {
 
   private instanceKey(): string {
     const i = this.context?.instance ?? null;
-    return i === null ? `auto:${this.context?.graph ?? ''}` : JSON.stringify(i);
+    const base = i === null ? `auto:${this.context?.graph ?? ''}` : JSON.stringify(i);
+    const at = this.context?.at ?? [];
+    return at.length === 0 ? base : `${base}@${at.join('>')}`;
+  }
+
+  /** The snapshot store's node key (inner nodes are keyed under their host chain). */
+  private snapshotNode(node: EntityId): string {
+    const at = this.context?.at ?? [];
+    return at.length === 0 ? node : `${at.join('>')}>${node}`;
   }
 
   /** Connects to a transport (a new connection closes every tap first). */
@@ -253,8 +319,13 @@ export class TapHub {
     this.closeAll();
     this.unsubError?.();
     this.unsubError = null;
+    this.unsubClosed?.();
+    this.unsubClosed = null;
     this.transport = transport;
     if (transport !== null) {
+      this.unsubClosed = transport.onStreamClosed((closed) => {
+        this.onClosed(closed);
+      });
       this.unsubError = transport.onStreamError((spec, err) => {
         if (spec.kind !== 'node_tap') return;
         const node = (spec.params as { readonly node?: unknown } | undefined)?.node;
@@ -263,7 +334,7 @@ export class TapHub {
         if (t?.spec !== spec) return;
         // Refused (all slots busy, or the node vanished): drop it; a busy node is retried later.
         this.closeTap(node);
-        if (isBusy(err)) this.busyAt.set(node, this.now());
+        if (isBusy(err)) this.busyAt.set(node, { at: this.now(), reason: busyReasonOf(err) });
         this.publish();
       });
     }
@@ -275,6 +346,7 @@ export class TapHub {
       ctx !== null &&
       this.context !== null &&
       ctx.graph === this.context.graph &&
+      sameChain(ctx.at, this.context.at) &&
       JSON.stringify(ctx.instance) === JSON.stringify(this.context.instance);
     if (same || (ctx === null && this.context === null)) return;
     this.closeAll();
@@ -304,6 +376,7 @@ export class TapHub {
         params: {
           graph: ctx.graph,
           ...(ctx.instance === null ? {} : { instance: ctx.instance }),
+          ...(ctx.at.length === 0 ? {} : { at: [...ctx.at] }),
           node: c.node,
           port: c.port,
           preview: c.preview === 'thumb' ? { thumb: [THUMB_SIZE[0], THUMB_SIZE[1]] } : 'scalar',
@@ -328,7 +401,7 @@ export class TapHub {
       if (this.cache.get(key) !== undefined) continue;
       // A live frame (or a restore) already waiting for this node wins.
       if (this.blooms.has(node)) continue;
-      const img = this.snapshots.load(ctx.graph, node);
+      const img = this.snapshots.load(ctx.graph, this.snapshotNode(node));
       if (img === null) continue;
       this.blooms.submit(node, () =>
         this.bloomer()
@@ -387,12 +460,30 @@ export class TapHub {
             const last = this.lastSnapshot.get(node);
             if (this.snapshots !== null && ctx !== null && (last === undefined || at - last >= SNAPSHOT_EVERY_MS)) {
               this.lastSnapshot.set(node, at);
-              this.snapshots.save(ctx.graph, node, img);
+              this.snapshots.save(ctx.graph, this.snapshotNode(node), img);
             }
           },
           () => undefined,
         ),
     );
+  }
+
+  /**
+   * The engine ended a stream (`stream.closed`): a tap of ours whose node was removed closes and
+   * its thumbnail clears (no paused bitmap of a node that no longer exists). Other reasons
+   * (`failed`, `project_closed`) keep the paused bitmap.
+   */
+  private onClosed(closed: StreamClosedNotice): void {
+    for (const [node, t] of this.open) {
+      if (t.lease.streamId() !== closed.streamId) continue;
+      this.closeTap(node);
+      if (closed.reason === 'target_removed') {
+        this.cache.drop(t.key);
+        this.ports.delete(node);
+      }
+      this.publish();
+      return;
+    }
   }
 
   /** Releases a tap at once; its bitmap stays, greyed as paused (07 §8.6: never blank). */
@@ -422,10 +513,15 @@ export class TapHub {
     const open = new Set(this.open.keys());
     const now = this.now();
     const busy = new Set<EntityId>();
-    for (const [n, at] of this.busyAt) if (now - at < 60_000) busy.add(n);
+    const busyReason = new Map<EntityId, string>();
+    for (const [n, b] of this.busyAt)
+      if (now - b.at < 60_000) {
+        busy.add(n);
+        busyReason.set(n, b.reason);
+      }
     const prev = this.snapshot;
-    if (sameSet(prev.open, open) && sameSet(prev.busy, busy)) return;
-    this.snapshot = { open, busy, cache: this.cache, filled: prev.filled };
+    if (sameSet(prev.open, open) && sameSet(prev.busy, busy) && sameReasons(prev.busyReason, busyReason)) return;
+    this.snapshot = { open, busy, busyReason, cache: this.cache, filled: prev.filled };
     for (const l of [...this.listeners]) l();
   }
 
@@ -437,6 +533,12 @@ export class TapHub {
     this.compositor = null;
     this.cache.dispose();
   }
+}
+
+function sameReasons(a: ReadonlyMap<EntityId, string>, b: ReadonlyMap<EntityId, string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) if (b.get(k) !== v) return false;
+  return true;
 }
 
 function sameSet<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
@@ -466,6 +568,7 @@ export function connectionTapTransport(connection: {
   readonly client: {
     openStream: (spec: StreamSpec, listener?: (f: StreamFrameMsg) => void) => StreamLease;
     onStreamError: (fn: (spec: StreamSpec, err: unknown) => void) => () => void;
+    onNotification: (fn: (method: string, params: unknown) => void) => () => void;
   };
   readonly decoder: { subscribe: (fn: (msg: DecoderOutMsg) => void) => () => void } | null;
 }): TapTransport {
@@ -490,8 +593,16 @@ export function connectionTapTransport(connection: {
       };
     },
     onStreamError: (fn) => connection.client.onStreamError(fn),
+    onStreamClosed: (fn) =>
+      connection.client.onNotification((method, params) => {
+        if (method !== 'stream.closed') return;
+        const closed = parseStreamClosed(params);
+        if (closed !== null) fn(closed);
+      }),
   };
 }
+
+const NO_CHAIN: readonly EntityId[] = [];
 
 /** Nominal card area at zoom 1 (px²) for the 07 §8.6 area term: header + thumbnail + ports. */
 const CARD_AREA = 216 * 200;
@@ -509,7 +620,11 @@ export function useNodeTaps(target: GraphTarget | null, visible: readonly Entity
   const catalogue = useCatalogue(root);
   const types = useResolvedTypes(root);
   const store = graphStoreFor(services);
-  const inline = target !== null && target.chain.length > 0;
+  // Inner nodes tap through `at` only when the engine negotiated `graph.at.v1` (M1c-C1 X1).
+  const nativeAt = useGraphFeature(GRAPH_FEATURES.at);
+  const chain = target?.chain ?? NO_CHAIN;
+  const chainKey = chain.join('>');
+  const inline = chain.length > 0 && !nativeAt;
 
   const transport = useMemo(() => (connection === null ? null : connectionTapTransport(connection)), [connection]);
   useEffect(() => {
@@ -526,14 +641,15 @@ export function useNodeTaps(target: GraphTarget | null, visible: readonly Entity
       hub.setContext(null);
       return;
     }
+    const at = chainKey === '' ? NO_CHAIN : chainKey.split('>');
     const sync = (): void => {
-      hub.setContext({ graph: root, instance: instanceJson(store.getState().focusedInstance) });
+      hub.setContext({ graph: root, instance: instanceJson(store.getState().focusedInstance), at });
     };
     sync();
     return store.subscribe((s, prev) => {
       if (s.focusedInstance !== prev.focusedInstance) sync();
     });
-  }, [hub, root, store]);
+  }, [hub, root, store, chainKey]);
 
   useEffect(() => {
     if (root === null) return;

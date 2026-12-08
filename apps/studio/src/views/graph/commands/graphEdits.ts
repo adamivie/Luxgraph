@@ -4,8 +4,9 @@
  * (`GhostSpec` create/remove at the node/edge pointer) for structural ops,
  * and gestures (`gesture.begin` → `cmd.apply {group}`… → `gesture.end`) for
  * multi-envelope interactions so each is still one undo entry. Edits on an
- * inline subgraph target go through `editAt` (one `set_subgraph`) and show a
- * spinner ghost on the host until confirmed.
+ * inline subgraph target are the same native ops addressed with `at` when the
+ * engine negotiated `graph.at.v1` (M1c-C1 X1), else one `set_subgraph`
+ * rewrite of the host (older engines).
  *
  * Every function resolves `true` when the engine applied the edit; failures
  * are reported (toast + inline error), and the prediction is dropped so the
@@ -18,7 +19,7 @@ import { type Draft } from 'immer';
 
 import {
   editAt,
-  graphCommand,
+  graphCommandAt,
   type GraphOp,
   type EntityId,
   type GraphDoc,
@@ -32,6 +33,8 @@ import {
 import { type GroupRef } from '@/net';
 import { reportFailure, type ShellServices } from '@/shell';
 import { type CanonicalDoc, newGestureId } from '@/state';
+
+import { GRAPH_FEATURES, hasGraphFeature } from '../graphFeatures';
 
 export interface GraphEditOptions {
   /** Swallow the failure toast (callers that report themselves). */
@@ -199,7 +202,7 @@ export async function applyGraphEdits(
   }
   let commands;
   try {
-    commands = editAt(target, outer, edits);
+    commands = editAt(target, outer, edits, { nativeAt: hasGraphFeature(services, GRAPH_FEATURES.at) });
   } catch (err) {
     // A local rewrite that cannot apply (a node vanished under the gesture): nothing was sent.
     if (opts?.quiet !== true) reportFailure(services.toasts, err, label);
@@ -269,14 +272,16 @@ export async function beginGraphGesture(
 }
 
 /**
- * Sends server-derived graph ops (group into subgraph, explode) as one
- * envelope with a spinner ghost on `spinnerPath` until confirmed (07 §4.5).
+ * Sends server-derived graph ops (group into subgraph, explode, materialize)
+ * as one envelope with a spinner ghost on `spinnerPath` until confirmed
+ * (07 §4.5). `at` addresses an inline subgraph (feature `graph.at.v1`).
  */
 export async function sendGraphOps(
   services: ShellServices,
   ops: readonly GraphOp[],
   label: string,
   spinnerPath: string,
+  at: readonly EntityId[] = [],
 ): Promise<boolean> {
   const sync = services.host.connection?.sync;
   if (sync === undefined) {
@@ -284,7 +289,11 @@ export async function sendGraphOps(
     return false;
   }
   try {
-    await sync.submit({ commands: ops.map(graphCommand), label, ghost: { kind: 'spinner', path: spinnerPath } });
+    await sync.submit({
+      commands: ops.map((op) => graphCommandAt(op, at)),
+      label,
+      ghost: { kind: 'spinner', path: spinnerPath },
+    });
     return true;
   } catch (err) {
     reportFailure(services.toasts, err, label);

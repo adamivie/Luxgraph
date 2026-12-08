@@ -10,7 +10,7 @@ import {
   addShaderNodeOp,
   editAt,
   type EntityId,
-  graphCommand,
+  graphCommandAt,
   type GraphTarget,
   type LocalEdit,
   readGraphAt,
@@ -18,6 +18,7 @@ import {
 } from '@/model';
 import { reportFailure, type ShellServices } from '@/shell';
 
+import { GRAPH_FEATURES, hasGraphFeature } from '../graphFeatures';
 import { OFFLINE_REASON } from '../panels/editAccess';
 import { templateFlavour } from './templateHits';
 
@@ -34,7 +35,8 @@ export function isTemplateType(ty: string): boolean {
 
 /**
  * Sends `edits` (from the palette's `creationEdits`, first edit = the
- * template's `add_node` of `node`) on a document graph `target`.
+ * template's `add_node` of `node`) on a document graph `target`, or inside an
+ * inline subgraph when the engine negotiated `graph.at.v1`.
  */
 export async function sendTemplateCreation(
   services: ShellServices,
@@ -45,7 +47,9 @@ export async function sendTemplateCreation(
 ): Promise<boolean> {
   const flavour = templateFlavour(ty);
   const first = edits[0];
-  if (flavour === null || first?.kind !== 'add_node' || target.chain.length > 0) return false;
+  // Inside an inline subgraph the shader node needs `at` (M1c-C1 X1); older engines keep the generic add.
+  const nativeAt = hasGraphFeature(services, GRAPH_FEATURES.at);
+  if (flavour === null || first?.kind !== 'add_node' || (target.chain.length > 0 && !nativeAt)) return false;
   const template = shaderTemplate(flavour);
   const label = `Add ${template.label}`;
   const outer = readGraphAt(services.store.getState().doc.view, { root: target.root, chain: [] })?.graph ?? null;
@@ -59,8 +63,8 @@ export async function sendTemplateCreation(
     return false;
   }
   const commands = [
-    graphCommand(addShaderNodeOp(target.root, node, template.source, posOf(first.node), null)),
-    ...editAt(target, outer, edits.slice(1)),
+    graphCommandAt(addShaderNodeOp(target.root, node, template.source, posOf(first.node), null), target.chain),
+    ...editAt(target, outer, edits.slice(1), { nativeAt }),
   ];
   try {
     await sync.submit({ commands, label });

@@ -1270,7 +1270,7 @@ export function GraphCanvas({
         drops={drops}
         tabStop={tabStopId}
         pinned={pinned}
-        busy={taps.busy}
+        busy={taps.busyReason}
         onToggleBypass={onToggleBypass}
       >
         {paletteGhost !== null && <GhostNode {...paletteGhost} />}

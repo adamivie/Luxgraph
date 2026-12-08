@@ -1,11 +1,18 @@
 //! Project commands (06 §5.1): settings and descriptive metadata.
 
+use lux_core::id::PresetId;
+use lux_model::doc::graph::{
+    Graph, ParamKey, SHADER_SOURCE_PARAM, SHADER_TYPE_PREFIX, SubgraphRef,
+};
+use lux_model::doc::preset::{NODE_PRESET_NAME_MAX, NodePreset};
 use lux_model::{DirtyClass, DirtySet, Document, ProjectSettings};
 use serde_json::{Map, Value};
 use smallvec::{SmallVec, smallvec};
 
 use super::fail;
-use super::util::{check_strings, coalesce_key};
+use super::util::{
+    check_strings, coalesce_key, ensure_new, idx, object, out_of_range, take_id, uidx,
+};
 use crate::command::{Command, ProjectCommand};
 use crate::handler::{Applied, ApplyCx, Change, CmdError, CommandHandler, ValidationReason};
 use crate::json;
@@ -178,23 +185,169 @@ fn apply_project(
             })];
             applied.changes = changes;
         }
-        #[expect(
-            clippy::unimplemented,
-            reason = "M1c-C1 skeleton, implemented by the engine agent (docs/dev/M1c-C1.md)"
-        )]
         ProjectCommand::SaveNodePreset { preset, index } => {
-            let _ = (preset, index);
-            unimplemented!("owner: engine agent (M1c-C1 X4: save_node_preset)")
+            return save_node_preset(doc, preset, *index, cx);
         }
-        #[expect(
-            clippy::unimplemented,
-            reason = "M1c-C1 skeleton, implemented by the engine agent (docs/dev/M1c-C1.md)"
-        )]
         ProjectCommand::DeleteNodePreset { preset } => {
-            let _ = preset;
-            unimplemented!("owner: engine agent (M1c-C1 X4: delete_node_preset)")
+            let path = presets_path().key(preset.to_string());
+            let lib = &doc.project.node_presets;
+            let (i, _, p) = lib.get_full(preset).ok_or(ValidationReason::DanglingId {
+                id: preset.cast(),
+            })?;
+            let old = view::to_json(p, &path)?;
+            let before = lib.len();
+            doc.project.node_presets.shift_remove(preset);
+            applied.inverse = smallvec![Command::Project(ProjectCommand::SaveNodePreset {
+                preset: old,
+                index: Some(idx(i)),
+            })];
+            applied.changes = smallvec![library_change(&preset.to_string(), before, before - 1)];
+            applied.touched.push(schema::any(*preset));
         }
     }
+    Ok(applied)
+}
+
+fn presets_path() -> DocPath {
+    project_path().key("node_presets")
+}
+
+/// Patch change for one member of the node preset library, which is omitted from
+/// `project.json` while empty: creating or emptying the library changes the member itself.
+fn library_change(key: &str, before: usize, after: usize) -> Change {
+    let base = presets_path();
+    match (before, after) {
+        (0, _) => Change::Add { path: base },
+        (_, 0) => Change::Remove { path: base },
+        (b, a) if a > b => Change::Add {
+            path: base.key(key),
+        },
+        _ => Change::Upsert {
+            path: base.key(key),
+        },
+    }
+}
+
+/// The WGSL source of a shader node of type `ty` anywhere in the document (inline subgraphs
+/// included), so a preset of a `user.shader:` type can be validated against its params.
+fn shader_source_of<'d>(doc: &'d Document, ty: &str) -> Option<&'d str> {
+    fn find<'g>(g: &'g Graph, ty: &str) -> Option<&'g str> {
+        g.nodes.values().find_map(|n| {
+            if n.ty.0 == ty {
+                return n
+                    .params
+                    .get(&ParamKey(SHADER_SOURCE_PARAM.into()))
+                    .and_then(|v| v.0.as_str());
+            }
+            match &n.subgraph {
+                Some(SubgraphRef::Inline(inner)) => find(inner, ty),
+                _ => None,
+            }
+        })
+    }
+    doc.graphs.values().find_map(|g| find(g, ty))
+}
+
+/// `save_node_preset` (M1c-C1 X4): validate the preset against its node type (L2/L3 through
+/// the catalog, never clamped beyond the param's own range policy) and store it.
+fn save_node_preset(
+    doc: &mut Document,
+    preset: &Value,
+    index: Option<u32>,
+    cx: &mut ApplyCx<'_>,
+) -> Result<Applied, ValidationReason> {
+    let base = presets_path();
+    check_strings(preset, cx)?;
+    let mut v = preset.clone();
+    let obj = object(&mut v, &base)?;
+    let (id, generated): (PresetId, bool) = take_id(obj, cx, &base)?;
+    let path = base.clone().key(id.to_string());
+    let mut p: NodePreset = super::graph::decode_entity(v.clone(), &path)?;
+    if !cx.replay {
+        if p.name.is_empty() || p.name.len() > NODE_PRESET_NAME_MAX {
+            return Err(ValidationReason::TypeMismatch {
+                path: path.key("name"),
+                message: format!("a preset name has 1 to {NODE_PRESET_NAME_MAX} bytes"),
+            });
+        }
+        if p.ty.starts_with(SHADER_TYPE_PREFIX) && !cx.catalog.has_type(&p.ty) {
+            // A shader type is known once its source was prepared (02 §10).
+            let source = shader_source_of(doc, &p.ty).ok_or_else(|| {
+                ValidationReason::UnknownNodeType {
+                    type_id: p.ty.clone(),
+                }
+            })?;
+            cx.catalog
+                .prepare_shader(source)
+                .map_err(|message| ValidationReason::TypeMismatch {
+                    path: path.clone().key("ty"),
+                    message,
+                })?;
+        }
+        if !cx.catalog.has_type(&p.ty) {
+            return Err(ValidationReason::UnknownNodeType {
+                type_id: p.ty.clone(),
+            });
+        }
+        let ty = p.ty.clone();
+        for (key, value) in &mut p.values {
+            let vpath = path.clone().key("values").key(key.as_str());
+            match value {
+                Some(x) => {
+                    let (stored, _) =
+                        super::graph::check_param_value(cx, &ty, key, x, &vpath)?;
+                    *x = stored;
+                }
+                None => {
+                    if cx.catalog.param_default(&ty, key).is_none() {
+                        return Err(ValidationReason::NoSuchPath { path: vpath });
+                    }
+                }
+            }
+        }
+    }
+    let stored = view::to_json(&p, &path)?;
+    let lib = &doc.project.node_presets;
+    let old = lib
+        .get_full(&id)
+        .map(|(i, _, o)| view::to_json(o, &path).map(|j| (i, j)))
+        .transpose()?;
+    // A generated id is new by construction; a given new one must not name another entity.
+    if old.is_none() && !generated {
+        ensure_new(doc, id)?;
+    }
+    let before = lib.len();
+    let len = before - usize::from(old.is_some());
+    let at = match index {
+        Some(i) if uidx(i) > len => return Err(out_of_range(i, len)),
+        Some(i) => uidx(i),
+        None => old.as_ref().map_or(len, |(i, _)| *i),
+    };
+    let lib = &mut doc.project.node_presets;
+    lib.shift_remove(&id);
+    lib.shift_insert(at, id, p);
+    let mut applied = Applied {
+        touched: smallvec![schema::any(id)],
+        ..Applied::default()
+    };
+    if generated || stored != v {
+        applied.forward = Some(Command::Project(ProjectCommand::SaveNodePreset {
+            preset: stored,
+            index,
+        }));
+    }
+    if generated {
+        applied.created.push(schema::any(id));
+    }
+    applied.inverse = match old {
+        Some((i, j)) => smallvec![Command::Project(ProjectCommand::SaveNodePreset {
+            preset: j,
+            index: Some(idx(i)),
+        })],
+        None => smallvec![Command::Project(ProjectCommand::DeleteNodePreset { preset: id })],
+    };
+    applied.changes = smallvec![library_change(&id.to_string(), before, lib.len())];
+    // Presets are UI data: no compile (02 §4.7); the document is still dirty for save.
     Ok(applied)
 }
 

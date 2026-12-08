@@ -183,6 +183,7 @@ function fakeTransport(): TapTransport & { readonly streams: FakeStream[] } {
       };
     },
     onStreamError: () => () => undefined,
+    onStreamClosed: () => () => undefined,
   };
 }
 
@@ -224,7 +225,7 @@ describe('TapHub bloom budget', () => {
     const hub = new TapHub({ now: clock.now, timers: clock, compositor, snapshots: null });
     const transport = fakeTransport();
     hub.attach(transport);
-    hub.setContext({ graph: 'G', instance: null });
+    hub.setContext({ graph: 'G', instance: null, at: [] });
     return { clock, hub, transport, bloomed };
   }
 

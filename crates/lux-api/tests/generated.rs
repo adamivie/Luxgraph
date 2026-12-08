@@ -455,7 +455,9 @@ fn telemetry_fixture() -> (Vec<u8>, String) {
         ),
     ];
     let mut bin = Vec::new();
-    let mut json = String::from("{\n  \"description\": \"telemetry_frames: 2 messages (GPU measured, then unsupported: GPU values 4294967295 = not measured)\",\n  \"messages\": [\n");
+    let mut json = String::from(
+        "{\n  \"description\": \"telemetry_frames: 2 messages (GPU measured, then unsupported: GPU values 4294967295 = not measured)\",\n  \"messages\": [\n",
+    );
     let mut payload = Vec::new();
     let mut out = Vec::new();
     for (seq, (h, frames)) in messages.iter().enumerate() {
@@ -530,7 +532,11 @@ fn telemetry_fixture_is_up_to_date() {
     let (bin, json) = telemetry_fixture();
     let mut stale = Vec::new();
     check(&dir.join("telemetry_frames.bin"), &bin, &mut stale);
-    check(&dir.join("telemetry_frames.json"), json.as_bytes(), &mut stale);
+    check(
+        &dir.join("telemetry_frames.json"),
+        json.as_bytes(),
+        &mut stale,
+    );
     finish(&stale);
 }
 

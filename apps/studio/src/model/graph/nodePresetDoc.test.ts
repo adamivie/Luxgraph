@@ -19,7 +19,13 @@ describe('node presets in the document (M1c-C1 X4)', () => {
   it('reads the library in order, skipping malformed entries', () => {
     const all = readNodePresets(VIEW);
     expect(all.map((p) => p.id)).toEqual(['P2', 'P1', 'P3']);
-    expect(all[1]).toEqual({ id: 'P1', ty: 'gen.plasma', name: 'Reset scale', tags: ['calm'], values: { scale: null } });
+    expect(all[1]).toEqual({
+      id: 'P1',
+      ty: 'gen.plasma',
+      name: 'Reset scale',
+      tags: ['calm'],
+      values: { scale: null },
+    });
     expect(readNodePresets(VIEW, 'gen.plasma').map((p) => p.name)).toEqual(['Fast', 'Reset scale']);
   });
 
@@ -42,6 +48,9 @@ describe('node presets in the document (M1c-C1 X4)', () => {
         index: 0,
       },
     });
-    expect(deleteNodePresetCommand('P9')).toEqual({ kind: 'project', args: { op: 'delete_node_preset', preset: 'P9' } });
+    expect(deleteNodePresetCommand('P9')).toEqual({
+      kind: 'project',
+      args: { op: 'delete_node_preset', preset: 'P9' },
+    });
   });
 });

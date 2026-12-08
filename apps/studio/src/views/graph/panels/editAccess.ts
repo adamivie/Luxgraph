@@ -11,6 +11,7 @@ import { useStore } from 'zustand';
 
 import {
   graphCommand,
+  graphCommandAt,
   type GraphDoc,
   type GraphOp,
   type GraphTarget,
@@ -22,6 +23,7 @@ import { type Command } from '@/net';
 import { hasPermission, reportFailure, type ShellServices, useMode, useServices } from '@/shell';
 
 import { applyGraphEdits } from '../commands/graphEdits';
+import { GRAPH_FEATURES, hasGraphFeature } from '../graphFeatures';
 
 export const SHOW_MODE_REASON = 'Show mode: graph structure and stored params are edited in Edit mode.';
 export const SHOW_LOCK_REASON = 'The show is locked: edits are refused until an admin unlocks it.';
@@ -104,15 +106,18 @@ function withInline(graph: RawGraph, host: string, inner: RawGraph): RawGraph {
 
 /**
  * The command that applies `op` to the graph `target` points at: the native
- * graph op for a document graph; for an inline subgraph (engine gap X1) one
- * `set_subgraph` on the outermost host carrying the inner graph rewritten by
- * `rewrite` (every level rebuilt). Null when the inline chain no longer exists.
+ * graph op for a document graph, and for an inline subgraph with `nativeAt`
+ * (feature `graph.at.v1`, M1c-C1 X1) the same op addressed with `at`. Without
+ * it (older engines), one `set_subgraph` on the outermost host carrying the
+ * inner graph rewritten by `rewrite` (every level rebuilt). Null when the
+ * inline chain no longer exists.
  */
 export function graphOpAt(
   target: GraphTarget,
   outer: GraphDoc,
   op: GraphOp,
   rewrite: (inner: RawGraph) => RawGraph,
+  nativeAt = false,
 ): Command | null {
   if (target.chain.length === 0) return graphCommand(op);
   const levels: RawGraph[] = [outer.raw];
@@ -122,6 +127,7 @@ export function graphOpAt(
     if (inner === null) return null;
     levels.push(inner);
   }
+  if (nativeAt) return graphCommandAt(op, target.chain);
   let rebuilt = rewrite(levels[levels.length - 1] ?? outer.raw);
   for (let depth = target.chain.length - 1; depth >= 1; depth -= 1) {
     const parent = levels[depth];
@@ -134,7 +140,7 @@ export function graphOpAt(
   return graphCommand({ op: 'set_subgraph', graph: target.root, node: first, subgraph: { Inline: rebuilt } });
 }
 
-/** Sends `op` on `target` (inline targets rewritten, see {@link graphOpAt}) as one undo entry. */
+/** Sends `op` on `target` (inline targets addressed or rewritten, see {@link graphOpAt}) as one undo entry. */
 export async function sendGraphOp(
   services: ShellServices,
   target: GraphTarget,
@@ -143,7 +149,8 @@ export async function sendGraphOp(
   label: string,
 ): Promise<boolean> {
   const outer = outerGraph(services, target);
-  const command = outer === null ? null : graphOpAt(target, outer, op, rewrite);
+  const nativeAt = hasGraphFeature(services, GRAPH_FEATURES.at);
+  const command = outer === null ? null : graphOpAt(target, outer, op, rewrite, nativeAt);
   if (command === null) {
     services.toasts.push({ severity: 'warn', message: `${label}: the graph no longer exists.`, key: 'graph:gone' });
     return false;

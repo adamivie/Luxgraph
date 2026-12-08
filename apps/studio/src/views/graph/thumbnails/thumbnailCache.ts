@@ -92,6 +92,17 @@ export class ThumbnailCache<B extends BitmapLike = ImageBitmap> {
     this.emit(key);
   }
 
+  /** Drops a key's bitmap and samples (the engine ended its stream: the target is gone). */
+  drop(key: string): void {
+    const e = this.entries.get(key);
+    this.scalars.delete(key);
+    if (e === undefined) return;
+    this.entries.delete(key);
+    this.held -= sizeOf(e.bitmap);
+    e.bitmap?.close();
+    this.emit(key);
+  }
+
   subscribe(key: string, fn: () => void): () => void {
     let set = this.listeners.get(key);
     if (set === undefined) {

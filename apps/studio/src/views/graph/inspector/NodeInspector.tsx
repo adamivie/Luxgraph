@@ -31,7 +31,8 @@ import {
 } from '@/model';
 import { EmptyState, type InspectorProps, useServices } from '@/shell';
 
-import { useCatalogue, useGraphDiagnostics, useGraphEditor, useGraphRead, useResolvedTypes } from '../graphContext';
+import { useCatalogue, useGraphEditor, useGraphRead, useResolvedTypes, useTargetDiagnostics } from '../graphContext';
+import { GRAPH_FEATURES, useGraphFeature } from '../graphFeatures';
 import { accentStyle, categoryLook, UNKNOWN_LOOK } from '../panels/categoryLook';
 import { sendEdits, useEditBlock } from '../panels/editAccess';
 import * as css from '../panels/graphPanels.css';
@@ -122,15 +123,17 @@ interface BodyProps {
 function NodeInspectorBody({ target, graph, node, descriptor, alsoNodes, blocked }: BodyProps): ReactElement {
   const services = useServices();
   const types = useResolvedTypes(target.root);
-  const diagnostics = useGraphDiagnostics(target.root);
+  const diagnostics = useTargetDiagnostics(target);
+  // Inner nodes have live taps with `graph.at.v1` (M1c-C1 X1); older engines tap document nodes only.
+  const nativeAt = useGraphFeature(GRAPH_FEATURES.at);
   const [docsOpen, setDocsOpen] = useState(false);
   const readOnly = blocked !== null;
   const look = descriptor === undefined ? UNKNOWN_LOOK : categoryLook(descriptor.category);
   const title = node.label ?? descriptor?.label ?? node.ty;
   const panels = panelsFor(node.ty);
   const hidden = hiddenParams(panels);
-  const preview = target.chain.length === 0 ? previewPort(node.id, descriptor, types) : null;
-  const nodeDiags = target.chain.length === 0 ? (diagnostics.byNode.get(node.id) ?? []) : [];
+  const preview = target.chain.length === 0 || nativeAt ? previewPort(node.id, descriptor, types) : null;
+  const nodeDiags = diagnostics.byNode.get(node.id) ?? [];
   const params = (descriptor?.params ?? []).filter((p) => !hidden.has(p.key));
   const live = params.filter((p) => p.modulatable);
   const structural = params.filter((p) => !p.modulatable);

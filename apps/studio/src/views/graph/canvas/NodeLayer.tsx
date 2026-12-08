@@ -49,8 +49,8 @@ export interface NodeLayerProps {
   readonly drops: ReadonlyMap<EntityId, ReadonlyMap<string, DropClass>> | null;
   readonly tabStop: EntityId | null;
   readonly pinned: ReadonlySet<EntityId>;
-  /** Nodes whose thumbnail tap is refused (engine preview slots busy). */
-  readonly busy: ReadonlySet<EntityId>;
+  /** Nodes whose thumbnail tap is refused (engine preview slots busy), with the engine's reason. */
+  readonly busy: ReadonlyMap<EntityId, string>;
   readonly onToggleBypass: (node: EntityId, bypass: boolean) => void;
   /** World rect the cards occupy (graph bounds plus a margin), see the extent box above; null when empty. */
   readonly extent: Rect | null;
@@ -96,7 +96,7 @@ function NodeLayerImpl({ ref, ...props }: NodeLayerProps): ReactElement {
             offsetY={moving ? drag.dy : 0}
             tabStop={props.tabStop === id}
             pinned={props.pinned.has(id)}
-            busy={props.busy.has(id)}
+            busy={props.busy.get(id) ?? null}
             onToggleBypass={props.onToggleBypass}
           />
         );

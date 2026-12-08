@@ -83,7 +83,8 @@ export function saveNodePresetCommand(preset: NodePresetDoc, index?: number): Co
   if (preset.tags.length > 0) json['tags'] = [...preset.tags];
   return {
     kind: 'project',
-    args: index === undefined ? { op: 'save_node_preset', preset: json } : { op: 'save_node_preset', preset: json, index },
+    args:
+      index === undefined ? { op: 'save_node_preset', preset: json } : { op: 'save_node_preset', preset: json, index },
   };
 }
 

@@ -47,6 +47,7 @@ import {
 import { hasPermission, type ShellServices, type UiAction } from '@/shell';
 
 import { graphApiFor } from '../graphApi';
+import { GRAPH_FEATURES, hasGraphFeature } from '../graphFeatures';
 import { type GraphEditorStore } from '../graphEditorStore';
 import { instanceJson } from '../panels/graphNavigation';
 import { createFragmentClipboard, type FragmentClipboard } from './clipboard';
@@ -180,6 +181,9 @@ export function registerGraphActions(
   const hasGraph = (): boolean => currentGraph(services, store) !== null;
   const canEdit = (): boolean => hasGraph() && editBlock(services, store) === null;
   const hasSelection = (): boolean => sel().nodes.size > 0;
+  /** Server-derived structural ops (group, explode) inside an inline subgraph need `graph.at.v1` (M1c-C1 X1). */
+  const editableHere = (t: GraphTarget | null): boolean =>
+    t !== null && (t.chain.length === 0 || hasGraphFeature(services, GRAPH_FEATURES.at));
   const refuse = (): boolean => {
     const reason = editBlock(services, store);
     if (reason === null) return false;
@@ -434,7 +438,7 @@ export function registerGraphActions(
       scope,
       keywords: ['subgraph', 'collapse', 'nest'],
       defaultKeys: ['Mod+G'],
-      when: () => canEdit() && hasSelection() && store.getState().target?.chain.length === 0,
+      when: () => canEdit() && hasSelection() && editableHere(store.getState().target),
       run: async () => {
         const ctx = currentGraph(services, store);
         if (ctx === null || refuse()) return;
@@ -445,6 +449,7 @@ export function registerGraphActions(
           [{ op: 'group_into_subgraph', graph: ctx.target.root, nodes, host, name: 'Group' }],
           `Group ${plural(nodes.length, 'node')}`,
           graphPointer(ctx.target),
+          ctx.target.chain,
         );
         if (ok) store.getState().select({ nodes: [host] }, 'replace', host);
       },
@@ -458,7 +463,7 @@ export function registerGraphActions(
       defaultKeys: ['Mod+Shift+G'],
       when: () => {
         const h = primaryHost();
-        return h !== null && h.ctx.target.chain.length === 0 && editBlock(services, store) === null;
+        return h !== null && editableHere(h.ctx.target) && editBlock(services, store) === null;
       },
       run: async () => {
         const h = primaryHost();
@@ -468,6 +473,7 @@ export function registerGraphActions(
           [{ op: 'explode_subgraph', graph: h.ctx.target.root, node: h.node }],
           'Explode subgraph',
           graphPointer(h.ctx.target),
+          h.ctx.target.chain,
         );
         if (ok) store.getState().clearSelection();
       },

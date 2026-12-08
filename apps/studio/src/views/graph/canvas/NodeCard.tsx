@@ -64,7 +64,8 @@ export interface NodeCardProps {
   readonly tabStop: boolean;
   readonly pinned: boolean;
   /** The thumbnail tap was refused because the engine's preview slots are all in use (X7). */
-  readonly busy: boolean;
+  /** The engine's reason the node's preview tap is refused (null: not busy). */
+  readonly busy: string | null;
   readonly onToggleBypass: (node: string, bypass: boolean) => void;
 }
 
@@ -184,12 +185,12 @@ function NodeCardImpl(props: NodeCardProps): ReactElement {
             ⚲
           </span>
         )}
-        {props.busy && (
+        {props.busy !== null && (
           <span
             className={css.headerGlyph.busy}
             role="img"
-            aria-label="Preview busy"
-            title="Preview busy: all engine preview slots are in use"
+            aria-label={`Preview busy: ${props.busy}`}
+            title={`Preview busy: ${props.busy}`}
           >
             ◌
           </span>

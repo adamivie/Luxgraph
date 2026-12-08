@@ -39,7 +39,7 @@ import { editBlock, registerGraphActions } from './commands/graphActions';
 import {
   graphStoreFor,
   useCatalogue,
-  useGraphDiagnostics,
+  useTargetDiagnostics,
   useGraphEditor,
   useGraphRead,
   useResolvedTypes,
@@ -101,7 +101,7 @@ export function GraphMode(): ReactElement {
   const root = target?.root ?? null;
   const catalogue = useCatalogue(root);
   const types = useResolvedTypes(root);
-  const diagnostics = useGraphDiagnostics(root);
+  const diagnostics = useTargetDiagnostics(target);
   const block = useEditBlock(storeReadOnly);
   const [picker, setPicker] = useState(false);
   const [playing, setPlaying] = useState(false);

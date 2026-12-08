@@ -1373,4 +1373,41 @@ mod tests {
         assert_eq!(t[0]["params"]["by_name"], "Operator B");
         assert!(texts(&b).is_empty());
     }
+
+    #[test]
+    fn stream_closed_forgets_the_stream_and_notifies_its_owner_once() {
+        let hub = hub();
+        let a = attach(&hub);
+        let b = attach(&hub);
+        a.add_stream(OpenStream {
+            stream_id: 4,
+            spec: StreamSpec {
+                kind: crate::stream::StreamKind::Pixels,
+                rate_hz: 30.0,
+                params: serde_json::json!({"tap": "track"}),
+            },
+        });
+        let msg = crate::proto::StreamClosedMsg {
+            stream_id: 4,
+            kind: crate::stream::StreamKind::Pixels,
+            reason: crate::proto::StreamClosedReason::TargetRemoved,
+            message: "Track \"Glow\" was removed".to_owned(),
+        };
+        hub.publish(Outbound::StreamClosed {
+            client: a.id,
+            msg: msg.clone(),
+        });
+        assert!(a.streams().is_empty());
+        let t = texts(&a);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0]["method"], "stream.closed");
+        assert_eq!(t[0]["params"]["stream_id"], 4);
+        assert_eq!(t[0]["params"]["kind"], "pixels");
+        assert_eq!(t[0]["params"]["reason"], "target_removed");
+        assert_eq!(t[0]["params"]["message"], "Track \"Glow\" was removed");
+        assert!(texts(&b).is_empty());
+        // A second notice for a stream the connection no longer has is not delivered.
+        hub.publish(Outbound::StreamClosed { client: a.id, msg });
+        assert!(texts(&a).is_empty());
+    }
 }

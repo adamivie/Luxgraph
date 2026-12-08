@@ -114,6 +114,64 @@ describe('editAt', () => {
   });
 });
 
+describe('editAt with graph.at.v1 (M1c-C1 X1)', () => {
+  it('emits the native ops addressed with the host chain, never a set_subgraph rewrite', () => {
+    const chain = ['H', 'H2'];
+    const cmds = editAt(
+      { root: 'G', chain },
+      outer(),
+      [
+        ...EDITS,
+        { kind: 'set_param', node: 'X', param: 'amount', value: 0.25 },
+        { kind: 'disconnect', edge: 'E1' },
+        { kind: 'remove_nodes', nodes: ['N'] },
+        { kind: 'set_label', node: 'X', label: 'Inner' },
+      ],
+      { nativeAt: true },
+    );
+    expect(cmds).toEqual([
+      {
+        kind: 'graph',
+        args: { op: 'add_node', graph: 'G', node: EDITS[0]?.kind === 'add_node' ? EDITS[0].node : null, at: chain },
+      },
+      {
+        kind: 'graph',
+        args: {
+          op: 'connect',
+          graph: 'G',
+          edge: edgeJson({ id: 'E1', from: { node: 'X', port: out('out') }, to: { node: 'N', port: inp('in') } }),
+          at: chain,
+        },
+      },
+      { kind: 'graph', args: { op: 'move_nodes', graph: 'G', moves: [{ node: 'X', pos: [7, 8] }], at: chain } },
+      { kind: 'graph', args: { op: 'set_bypass', graph: 'G', node: 'Y', bypass: true, at: chain } },
+      { kind: 'graph', args: { op: 'set_param', graph: 'G', node: 'X', param: 'amount', value: 0.25, at: chain } },
+      { kind: 'graph', args: { op: 'disconnect', graph: 'G', edge: 'E1', at: chain } },
+      { kind: 'graph', args: { op: 'remove_nodes', graph: 'G', nodes: ['N'], at: chain } },
+      {
+        kind: 'set',
+        args: { path: '/graphs/G/nodes/H/subgraph/Inline/nodes/H2/subgraph/Inline/nodes/X/label', value: 'Inner' },
+      },
+    ]);
+    expect(JSON.stringify(cmds)).not.toContain('set_subgraph');
+  });
+
+  it('is identical to the older path at the root', () => {
+    const edits: LocalEdit[] = [{ kind: 'move_nodes', moves: [{ node: 'A', pos: [1, 2] }] }];
+    expect(editAt({ root: 'G', chain: [] }, outer(), edits, { nativeAt: true })).toEqual(
+      editAt({ root: 'G', chain: [] }, outer(), edits),
+    );
+  });
+
+  it('keeps the set_subgraph rewrite without the feature', () => {
+    const cmds = editAt({ root: 'G', chain: ['H'] }, outer(), [{ kind: 'set_bypass', node: 'Z', bypass: true }], {
+      nativeAt: false,
+    });
+    expect(cmds).toHaveLength(1);
+    expect((cmds[0]?.args as { op: string }).op).toBe('set_subgraph');
+  });
+});
+
 describe('applyLocalEdits', () => {
   it('replaces the edge already feeding an input (one edge per input)', () => {
     const g = applyLocalEdits(INNER2, [

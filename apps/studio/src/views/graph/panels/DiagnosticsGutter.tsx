@@ -4,7 +4,9 @@
  * code and message; click = select + frame the target node/edge; each
  * quick-fix is a button that applies its command batch as one envelope.
  * Collapsible: open by itself while there are errors or warnings, collapsed
- * to its counts otherwise (a click pins either state).
+ * to its counts otherwise (a click pins either state). Inside an inline
+ * subgraph it lists the diagnostics under that subgraph (M1c-C1 X1), and
+ * their quick-fixes apply when the engine negotiated `graph.at.v1`.
  *
  * Owner: panels agent.
  */
@@ -18,6 +20,7 @@ import { useServices } from '@/shell';
 
 import { emitGraphEvent } from '../commands/graphActions';
 import { graphStoreFor, type NodeDiagnostics } from '../graphContext';
+import { GRAPH_FEATURES, useGraphFeature } from '../graphFeatures';
 import { entityNames, nameEntities, SEVERITY_GLYPH, SEVERITY_LABEL } from './diagnosticLook';
 import * as css from './graphPanels.css';
 import { applyQuickFix } from './QuickFixMenu';
@@ -50,7 +53,9 @@ export function DiagnosticsGutter({ target, diagnostics }: DiagnosticsGutterProp
   const warnings = diagnostics.all.filter((d) => d.diagnostic.severity === 'Warning').length;
   const infos = diagnostics.all.length - errors - warnings;
   const open = pinned ?? errors + warnings > 0;
-  const editable = target.chain.length === 0;
+  // Fixes inside an inline subgraph are `at`-addressed commands, which need `graph.at.v1` (M1c-C1 X1).
+  const nativeAt = useGraphFeature(GRAPH_FEATURES.at);
+  const editable = target.chain.length === 0 || nativeAt;
 
   const reveal = (d: GraphDiagnosticInfo): void => {
     const at = pointsAt(d, diagnostics);
@@ -128,7 +133,7 @@ export function DiagnosticsGutter({ target, diagnostics }: DiagnosticsGutterProp
                         key={fix.label}
                         size="compact"
                         disabled={!editable}
-                        title={editable ? undefined : 'Quick fixes apply to document graphs: exit the subgraph first.'}
+                        title={editable ? undefined : 'This engine applies quick fixes to document graphs only: exit the subgraph first.'}
                         onClick={() => void applyQuickFix(services, fix)}
                       >
                         {fix.label}

@@ -50,6 +50,13 @@
       "type": "string",
       "default": ""
     },
+    "node_presets": {
+      "description": "Project node preset library (02 §16.1, M1c-C1 X4), in UI order; document path\n`/project/node_presets/{id}`. Not written while empty.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/NodePreset"
+      }
+    },
     "schema": {
       "description": "Schema tag, `luxgraph/project@1.<minor>.<patch>`; must be the first key",
       "type": "string",
@@ -89,6 +96,42 @@
           "default": ""
         }
       }
+    },
+    "NodePreset": {
+      "description": "One node preset (02 §16.1).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Id (equals its key in [`crate::ProjectMeta::node_presets`]).",
+          "$ref": "#/$defs/Ulid"
+        },
+        "name": {
+          "description": "Display name.",
+          "type": "string"
+        },
+        "tags": {
+          "description": "Free tags for the preset browser.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ty": {
+          "description": "Node type id the preset belongs to (e.g. `\"gen.plasma\"`, or `\"user.shader:<sha256>\"`).",
+          "type": "string"
+        },
+        "values": {
+          "description": "Values by param key, in the canonical JSON of each param kind. `null` resets the param\nto its default when the preset is applied (same meaning as `apply_node_preset`).",
+          "type": "object",
+          "additionalProperties": true,
+          "default": {}
+        }
+      },
+      "required": [
+        "id",
+        "ty",
+        "name"
+      ]
     },
     "ProjectSettings": {
       "description": "Project settings (06 §16.3). Unknown keys are preserved in `other`.",

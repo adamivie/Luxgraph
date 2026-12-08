@@ -521,17 +521,14 @@ fn entry_bytes(e: &UndoEntry) -> u32 {
 fn overwrite_targets(cmd: &Command) -> Option<SmallVec<[DocPath; 2]>> {
     match cmd {
         Command::Set(s) => Some(smallvec::smallvec![s.path.clone()]),
-        // Commands inside inline subgraphs (`at` non-empty) are treated as structural here: no
-        // reordering across them (conservative and always correct).
+        // Inside inline subgraphs the targets are the nested paths (M1c-C1 X1).
         Command::Graph(GraphEdit {
             at,
             cmd: GraphCommand::SetParam {
                 graph, node, param, ..
             },
-        }) if at.is_empty() => Some(smallvec::smallvec![
-            DocPath::root()
-                .key("graphs")
-                .key(graph.to_string())
+        }) => Some(smallvec::smallvec![
+            crate::view::graph_path_at(*graph, at)
                 .key("nodes")
                 .key(node.to_string())
                 .key("params")
@@ -540,13 +537,11 @@ fn overwrite_targets(cmd: &Command) -> Option<SmallVec<[DocPath; 2]>> {
         Command::Graph(GraphEdit {
             at,
             cmd: GraphCommand::MoveNodes { graph, moves },
-        }) if at.is_empty() => Some(
+        }) => Some(
             moves
                 .iter()
                 .map(|m| {
-                    DocPath::root()
-                        .key("graphs")
-                        .key(graph.to_string())
+                    crate::view::graph_path_at(*graph, at)
                         .key("nodes")
                         .key(m.node.to_string())
                         .key("pos")
