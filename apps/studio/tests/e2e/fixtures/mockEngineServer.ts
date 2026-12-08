@@ -14,6 +14,8 @@ interface BridgedSocket {
   onopen: ((ev: unknown) => unknown) | null;
   onmessage: ((ev: { readonly data: unknown }) => unknown) | null;
   onclose: ((ev: { readonly code: number; readonly reason: string }) => unknown) | null;
+  /** WebSocket ready state (0 connecting, 1 open, 2 closing, 3 closed). */
+  readonly readyState: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
 }
@@ -162,8 +164,9 @@ export async function startMockEngineServer(opts: MockEngineServerOptions = {}):
     ws.on('message', (data: Buffer, isBinary: boolean) => {
       if (isBinary) return;
       const text = data.toString('utf8');
-      if (open) sock.send(text);
-      else early.push(text);
+      // A frame still in flight when the engine dropped the socket is lost, as on a real network.
+      if (sock.readyState === 1) sock.send(text);
+      else if (!open) early.push(text);
     });
     ws.on('close', () => {
       sock.close();
