@@ -73,6 +73,26 @@ The views plug into the shell through `WORKBENCH` (`src/views/index.ts`, docs/de
 3D/2D preview renderer lives in `src/viewport/` (WebGL2 reference backend, WebGPU when available,
 OffscreenCanvas worker); `/__perf/stage` is its 1 M-pixel perf harness (`tests/e2e/perf.spec.ts`).
 
+### WGSL shader editor (M1c-B3)
+
+Selecting a `user.shader:` node in Content opens its source in the inspector
+(`src/views/graph/shader/`, registered in `inspector/paramPanels.ts`; read models and command
+builders in `src/model/shader/`).
+
+| Piece                  | Where                                         | Engine API                                                                      |
+| ---------------------- | --------------------------------------------- | ------------------------------------------------------------------------------- |
+| Editor (CodeMirror 6)  | `ShaderCodeEditor.tsx` (lazy chunk)           | `shader.reflect` as you type (150 ms debounce, one in flight, memoised)         |
+| Apply                  | `ShaderEditorPanel.tsx`                       | `set_shader_source` (one envelope per apply; auto 600 ms after a clean reflect) |
+| Build banner, problems | `ShaderBuildBanner.tsx`, `ShaderProblems.tsx` | `shader.status`, `shader.enable`, `engine.gpu_retry`; `graph.diagnostics` spans |
+| New shader node        | palette templates (`templateHits.ts`)         | `add_shader_node` (Field, Pixel, Image templates)                               |
+| Draft and view memo    | prefs `shaderEditor:<project>:<graph>:<node>` | —                                                                               |
+
+Keys in the editor: Ctrl/Cmd+Enter or Ctrl/Cmd+S apply, F8 / Shift+F8 walk the problems,
+Escape twice gives the keyboard back to the inspector, Ctrl/Cmd+Shift+E focuses the editor of the
+selected shader node. Tests: `src/views/graph/shader/*.test.ts(x)`, `tests/unit/mockShader.test.ts`,
+`tests/e2e/shader-editor.spec.ts`, `tests/real/shader-editor.spec.ts` and
+`tests/visual/shader-editor.spec.ts` (the `/design` "WGSL editor" section).
+
 Playwright uses the Chromium build matching the pinned `@playwright/test`
 (`pnpm exec playwright install chromium`). To use a preinstalled browser instead, set
 `PW_CHROMIUM_PATH=/path/to/chrome`.

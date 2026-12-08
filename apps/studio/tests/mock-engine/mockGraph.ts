@@ -235,7 +235,8 @@ export function expandGraphCommand(doc: Readonly<Record<string, unknown>>, cmd: 
       if (!isRec(n['params'])) sets.push({ path: `${nodePath(node)}/params`, value: {} });
       sets.push({ path: `${nodePath(node)}/ty`, value: shaderType(source) });
       for (const k of Object.keys(old))
-        if (k !== 'source' && k !== 'file' && !keep.has(k)) sets.push({ path: `${nodePath(node)}/params/${esc(k)}`, value: undefined });
+        if (k !== 'source' && k !== 'file' && !keep.has(k))
+          sets.push({ path: `${nodePath(node)}/params/${esc(k)}`, value: undefined });
       sets.push({ path: `${nodePath(node)}/params/source`, value: source });
       if (isRec(a['params']))
         for (const [k, v] of Object.entries(a['params']))

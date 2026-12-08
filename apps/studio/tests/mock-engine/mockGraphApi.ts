@@ -183,7 +183,12 @@ function shaderTypes(graph: Rec, out: Map<string, Json>, depth = 0): void {
     if (!isRec(n)) continue;
     const ty = n['ty'];
     const params = isRec(n['params']) ? n['params'] : {};
-    if (typeof ty === 'string' && ty.startsWith(SHADER_PREFIX) && !out.has(ty) && typeof params['source'] === 'string') {
+    if (
+      typeof ty === 'string' &&
+      ty.startsWith(SHADER_PREFIX) &&
+      !out.has(ty) &&
+      typeof params['source'] === 'string'
+    ) {
       const d = descriptorOf(params['source']);
       if (d !== null) out.set(ty, d);
     }

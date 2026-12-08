@@ -264,10 +264,15 @@ export function wgslToken(stream: StringStream, state: WgslState): string | null
   return 'operator';
 }
 
-/** The WGSL stream language (exported for tokenizer tests). */
+/** The tokenizer state at the start of a document. */
+export function wgslStartState(): WgslState {
+  return { depth: 0, directive: null, next: 0, defines: false, member: false, brace: 0 };
+}
+
+/** The WGSL stream language. */
 export const wgslLanguage = StreamLanguage.define<WgslState>({
   name: 'wgsl',
-  startState: () => ({ depth: 0, directive: null, next: 0, defines: false, member: false, brace: 0 }),
+  startState: wgslStartState,
   copyState: (s) => ({ ...s }),
   token: wgslToken,
   blankLine: (s) => {

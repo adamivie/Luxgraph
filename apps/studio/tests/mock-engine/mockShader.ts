@@ -66,7 +66,16 @@ export function sha256Hex(text: string): string {
       const s1 = rotr(b, 17) ^ rotr(b, 19) ^ (b >>> 10);
       w[i] = ((w[i - 16] ?? 0) + s0 + (w[i - 7] ?? 0) + s1) >>> 0;
     }
-    let [a, b, c, d, e, f, g, hh] = [h[0] ?? 0, h[1] ?? 0, h[2] ?? 0, h[3] ?? 0, h[4] ?? 0, h[5] ?? 0, h[6] ?? 0, h[7] ?? 0];
+    let [a, b, c, d, e, f, g, hh] = [
+      h[0] ?? 0,
+      h[1] ?? 0,
+      h[2] ?? 0,
+      h[3] ?? 0,
+      h[4] ?? 0,
+      h[5] ?? 0,
+      h[6] ?? 0,
+      h[7] ?? 0,
+    ];
     for (let i = 0; i < 64; i++) {
       const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
       const ch = (e & f) ^ (~e & g);
@@ -236,7 +245,8 @@ export function reflectShader(source: string): Json {
     diagnostics.push({
       severity: 'Error',
       code: 'E0701',
-      message: 'no shader entry point: define `fn field(ctx: LuxCtx)`, `fn pixel(ctx: LuxCtx)` or `fn image(ctx: LuxCtx)`',
+      message:
+        'no shader entry point: define `fn field(ctx: LuxCtx)`, `fn pixel(ctx: LuxCtx)` or `fn image(ctx: LuxCtx)`',
       span: { line: 1, col: 1, len: 0 },
     });
 
@@ -404,7 +414,7 @@ export function reflectErrors(source: string): Diag[] {
 /** The descriptor of a source, or null when it does not reflect. */
 export function descriptorOf(source: string): Json | null {
   const r = reflectShader(source);
-  return isRec(r) && isRec(r['descriptor']) ? (r['descriptor'] as Json) : null;
+  return isRec(r) && isRec(r['descriptor']) ? r['descriptor'] : null;
 }
 
 // ------------------------------------------------------------------ build states
@@ -497,7 +507,11 @@ export class MockShaders {
       for (const d of diags) {
         if (!isRec(d)) continue;
         out.push({
-          diagnostic: { ...(d as Record<string, Json>), target: `/graphs/${graphId}/nodes/${String(raw['node'])}`, epoch },
+          diagnostic: {
+            ...(d as Record<string, Json>),
+            target: `/graphs/${graphId}/nodes/${String(raw['node'])}`,
+            epoch,
+          },
           fixes: [],
         });
       }
@@ -527,7 +541,9 @@ function defaultDiagnostics(state: MockShaderState): Json[] {
         },
       ];
     case 'cpu_backend':
-      return [{ severity: 'Error', code: 'E0501', message: 'shader nodes need a GPU backend; the engine runs on the CPU' }];
+      return [
+        { severity: 'Error', code: 'E0501', message: 'shader nodes need a GPU backend; the engine runs on the CPU' },
+      ];
     case 'ok':
     case 'invalid':
       return [];

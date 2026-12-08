@@ -140,13 +140,13 @@ export default function DesignSystemPage() {
           <TreePerfSection />
         </div>
         <GraphWidgetsSection />
-        <ShaderEditorSection />
         <ChipsSection engine={engine} intensity={running ? tokens.glow.level.active : level} />
         <FeedbackSection />
         <div className={css.grid2}>
           <MotionSection />
           <ViewportGlassSection />
         </div>
+        <ShaderEditorSection />
       </main>
     </div>
   );

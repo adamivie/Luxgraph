@@ -194,7 +194,7 @@ export function ShaderEditorSection() {
       actions={<span className={css.note}>worst contrast over well and nested glass · AA ≥ 4.5:1</span>}
     >
       <div className={css.stack}>
-        <pre className={sh.code} data-testid="shader-sample" aria-label="WGSL syntax sample">
+        <pre className={sh.code} data-testid="shader-sample">
           {SAMPLE.map((line, i) => (
             <span key={i}>
               {line.map(renderPiece)}

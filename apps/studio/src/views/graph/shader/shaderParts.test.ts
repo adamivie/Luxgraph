@@ -13,10 +13,10 @@ import { shaderCompletionSource } from './shaderCompletions';
 import { toCmDiagnostics } from './shaderLint';
 import { problemCount } from './ShaderProblems';
 import { searchShaderTemplates, templateDescriptorJson, templateFlavour, templateType } from './templateHits';
-import { type WgslState, wgslLanguage, wgslToken } from './wgslLanguage';
+import { type WgslState, wgslStartState, wgslToken } from './wgslLanguage';
 
 function tokens(lines: readonly string[]): [string, string | null][][] {
-  const state: WgslState = wgslLanguage.streamParser.startState?.(4) as WgslState;
+  const state: WgslState = wgslStartState();
   return lines.map((line) => {
     const out: [string, string | null][] = [];
     const s = new StringStream(line, 4, 4);

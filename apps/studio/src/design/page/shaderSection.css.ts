@@ -46,7 +46,7 @@ export const ink = styleVariants({
 
 export const roles = style({
   display: 'grid',
-  gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))',
+  gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))',
   gap: '8px',
   margin: 0,
   padding: 0,
@@ -67,6 +67,7 @@ export const role = style([
 ]);
 
 export const ratio = style({
+  whiteSpace: 'nowrap',
   fontFamily: vars.type.mono.family,
   fontSize: vars.type.mono.size.xs,
   color: vars.color.text.secondary,

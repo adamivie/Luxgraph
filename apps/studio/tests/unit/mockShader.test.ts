@@ -65,8 +65,10 @@ describe('mock shader commands', () => {
     const d = docWithShader();
     const next = FIELD.replace(/\/\/! lux\.param gain[^\n]*\n/, '').replace(/\s*gain: f32,/, '');
     const sets =
-      expandGraphCommand(d, { kind: 'graph', args: { op: 'set_shader_source', graph: 'g2', node: 'sh', source: next } }) ??
-      [];
+      expandGraphCommand(d, {
+        kind: 'graph',
+        args: { op: 'set_shader_source', graph: 'g2', node: 'sh', source: next },
+      }) ?? [];
     expect(sets).toContainEqual({ path: '/graphs/g2/nodes/sh/ty', value: shaderType(next) });
     expect(sets).toContainEqual({ path: '/graphs/g2/nodes/sh/params/gone', value: undefined });
     expect(sets).toContainEqual({ path: '/graphs/g2/nodes/sh/params/source', value: next });

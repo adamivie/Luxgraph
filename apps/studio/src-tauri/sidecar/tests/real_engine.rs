@@ -472,7 +472,10 @@ fn stale_runtime_files_are_ignored() {
     assert_ne!(pid, 2_147_483_632);
     let (ep, _) = m.endpoint().unwrap();
     assert_ne!(ep.port, 7799);
-    m.stop();
+    // Wait for the stop: `shutdown` alone ends the supervisor and leaves a spawned engine
+    // running (the detached sidecar outlives the shell by design), which would leak it.
+    assert!(m.stop_and_wait(Duration::ZERO));
+    assert!(!lux_sidecar::process::pid_alive(pid));
     m.shutdown();
 }
 

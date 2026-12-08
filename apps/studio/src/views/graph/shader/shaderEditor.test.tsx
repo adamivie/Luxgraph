@@ -20,7 +20,7 @@ beforeAll(() => {
   const rect = (): DOMRect => new DOMRect(0, 0, 0, 0);
   const list = (): DOMRectList => {
     const l: DOMRect[] = [];
-    return Object.assign(l, { item: (i: number) => l[i] ?? null }) as unknown as DOMRectList;
+    return Object.assign(l, { item: (i: number) => l[i] ?? null });
   };
   Range.prototype.getBoundingClientRect = rect;
   Range.prototype.getClientRects = list;
@@ -71,7 +71,8 @@ function replaceAll(view: EditorView, text: string): void {
   });
 }
 
-const source = (h: ReturnType<typeof shaderShell>): unknown => h.m1a.engine.getAt(`/graphs/g2/nodes/${NODE}/params/source`);
+const source = (h: ReturnType<typeof shaderShell>): unknown =>
+  h.m1a.engine.getAt(`/graphs/g2/nodes/${NODE}/params/source`);
 
 describe('WGSL shader editor panel', () => {
   it('shows the source with its accessible name, flavour and running state; the raw source row is gone', async () => {
