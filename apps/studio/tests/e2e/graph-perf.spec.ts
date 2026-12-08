@@ -5,11 +5,12 @@
  * warm-up, and a 2 000-node graph at fit-all draws blocks with at most 150
  * cards mounted.
  *
- * Main-thread budget: how late a 16 ms timer fires during the loop (event
- * loop lag measures main-thread work directly; rAF would measure the
- * compositor). The gate is 07 §23.2's CI value, 16.7 ms p95
- * (`LUX_PERF_GRAPH_P95_MS` overrides it, e.g. for slow shared runners).
- * rAF deltas and long tasks are recorded in a JSON artifact for the
+ * Main-thread budget: how late a 16 ms timer fires while the loop runs
+ * in-page (event loop lag measures main-thread work directly; rAF would
+ * measure the compositor). On hardware the gate is 07 §23.2's CI value,
+ * 16.7 ms p95; under a software rasteriser (the pinned CI image has no GPU)
+ * it is 50 ms, as in the stage perf spec. `LUX_PERF_GRAPH_P95_MS` overrides
+ * both. rAF deltas and long tasks go into a JSON artifact for the
  * verification report.
  *
  * Owner: canvas agent.
@@ -42,10 +43,21 @@ interface LoopResult {
 // Trace snapshots run on the page's main thread for every action: they would be measured too.
 test.use({ trace: 'off' });
 
-function p95Budget(): number {
+function p95Budget(software: boolean): number {
   const raw = process.env['LUX_PERF_GRAPH_P95_MS'];
   const n = raw === undefined ? Number.NaN : Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : 16.7;
+  if (Number.isFinite(n) && n > 0) return n;
+  return software ? 50 : 16.7;
+}
+
+/** True under a software rasteriser (the pinned CI image has no GPU: compositing is CPU-bound there). */
+async function softwareRenderer(page: Page): Promise<boolean> {
+  const renderer = await page.evaluate(() => {
+    const gl: WebGL2RenderingContext | null = document.createElement('canvas').getContext('webgl2');
+    const ext: WEBGL_debug_renderer_info | null = gl === null ? null : gl.getExtension('WEBGL_debug_renderer_info');
+    return gl === null || ext === null ? '' : String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL));
+  });
+  return renderer === '' || /swiftshader|llvmpipe|software/i.test(renderer);
 }
 
 async function report(page: Page): Promise<GraphPerfWindow['__luxgraphGraphPerf']> {
@@ -161,9 +173,10 @@ test('a 500-node graph stays interactive through a pan/zoom loop', async ({ page
   for (let i = 0; i < 12; i += 1) await page.mouse.wheel(0, -240);
   await expect.poll(async () => (await report(page))?.lod, { timeout: 10_000 }).toBe('full');
 
+  const software = await softwareRenderer(page);
   const result = await panZoomLoop(page, 10_000);
   const final = await report(page);
-  const artifact = { scenario: 'graph-500-pan-zoom', ...result, hud: final };
+  const artifact = { scenario: 'graph-500-pan-zoom', software, budgetMs: p95Budget(software), ...result, hud: final };
   const body = JSON.stringify(artifact, null, 2);
   writeFileSync(testInfo.outputPath('graph-perf-500.json'), body);
   await testInfo.attach('graph-perf-500.json', { body, contentType: 'application/json' });
@@ -172,11 +185,12 @@ test('a 500-node graph stays interactive through a pan/zoom loop', async ({ page
   expect(final?.edges).toBeGreaterThan(550);
   expect(result.lagSamples).toBeGreaterThan(100);
   expect(result.steps).toBeGreaterThan(100);
-  expect(result.rafFrames).toBeGreaterThan(60);
+  // Frames keep coming (in software the compositor, not the main thread, limits the rate).
+  expect(result.rafFrames).toBeGreaterThan(software ? 10 : 60);
   // Virtualised: never all 500 cards at once.
   expect(final?.mounted ?? 0).toBeLessThan(500);
-  expect(result.lagP95, `main-thread timer lag p95 (budget ${String(p95Budget())} ms)`).toBeLessThanOrEqual(
-    p95Budget(),
+  expect(result.lagP95, `main-thread timer lag p95 (budget ${String(p95Budget(software))} ms)`).toBeLessThanOrEqual(
+    p95Budget(software),
   );
 });
 
@@ -197,5 +211,7 @@ test('a 2 000-node graph at fit-all draws blocks with at most 150 cards mounted'
   await page.mouse.move(b.x + 80, b.y + 80);
   for (let i = 0; i < 16; i += 1) await page.mouse.wheel(0, -240);
   await expect.poll(async () => (await report(page))?.lod, { timeout: 10_000 }).toBe('full');
-  await expect.poll(async () => (await report(page))?.mounted ?? Infinity, { timeout: 10_000 }).toBeLessThanOrEqual(150);
+  await expect
+    .poll(async () => (await report(page))?.mounted ?? Infinity, { timeout: 10_000 })
+    .toBeLessThanOrEqual(150);
 });

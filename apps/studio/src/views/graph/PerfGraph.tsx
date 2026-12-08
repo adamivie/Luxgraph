@@ -124,12 +124,12 @@ export default function PerfGraph(): ReactElement {
         {read !== null && (
           <div className={css.canvasMain}>
             <GraphCanvas
-            target={target}
-            read={read}
-            catalogue={builtinCatalogue()}
-            types={null}
-            diagnostics={EMPTY_DIAGNOSTICS}
-            readOnlyReason={null}
+              target={target}
+              read={read}
+              catalogue={builtinCatalogue()}
+              types={null}
+              diagnostics={EMPTY_DIAGNOSTICS}
+              readOnlyReason={null}
             />
           </div>
         )}

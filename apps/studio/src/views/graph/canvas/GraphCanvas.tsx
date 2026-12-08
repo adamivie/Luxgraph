@@ -99,6 +99,22 @@ export interface GraphCanvasProps {
 /** Cards stay mounted this fraction of a screen beyond the viewport (pans reveal no gaps, 07 §8.1). */
 const VISIBLE_MARGIN = 0.25;
 
+/** Mounted cards stay mounted until they are this many screens away (no churn on back-and-forth pans). */
+const KEEP_MARGIN = 1;
+
+/** The mounted-card set with hysteresis: mount inside the near rect, unmount outside the far one. */
+class MountHysteresis {
+  #ids = new Set<EntityId>();
+
+  retain(near: Iterable<EntityId>, far: Iterable<EntityId>): ReadonlySet<EntityId> {
+    const keep = new Set(far);
+    const next = new Set(near);
+    for (const id of this.#ids) if (keep.has(id)) next.add(id);
+    this.#ids = next;
+    return next;
+  }
+}
+
 /** Screen radius of a port hit (px). */
 const PORT_HIT_PX = 9;
 /** Screen distance of a wire hit (px, 07 §8 "≤ 6 px"). */
@@ -259,22 +275,28 @@ export function GraphCanvas({
   // eslint-disable-next-line react-hooks/exhaustive-deps -- `dragKey` captures the drag by value.
   const dragMemo = useMemo(() => drag, [dragKey]);
 
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- a fresh mounted set per graph level.
+  const mounted = useMemo(() => new MountHysteresis(), [key]);
   const hasSize = size.w > 0 && size.h > 0;
   const visible = useMemo(() => {
     if (lod === 'blocks') return [];
     // Until the canvas is measured nothing is mounted (a 2 000-node first render would mount every
     // card); only without layout (no ResizeObserver, e.g. jsdom) is every node "visible".
     if (!hasSize && typeof ResizeObserver !== 'undefined') return [];
+    const span = Math.max(size.w, size.h);
     const ids = new Set<EntityId>(
       hasSize
-        ? indexed.index.query(visibleWorld(viewport, size.w, size.h, VISIBLE_MARGIN * Math.max(size.w, size.h)))
+        ? mounted.retain(
+            indexed.index.query(visibleWorld(viewport, size.w, size.h, VISIBLE_MARGIN * span)),
+            indexed.index.query(visibleWorld(viewport, size.w, size.h, KEEP_MARGIN * span)),
+          )
         : indexed.scene.nodes.keys(),
     );
     for (const id of selection.nodes) if (indexed.scene.nodes.has(id)) ids.add(id);
     if (dragMemo !== null) for (const id of dragMemo.ids) ids.add(id);
     // Document order keeps DOM order (and focus order) stable while panning.
     return [...indexed.scene.nodes.keys()].filter((id) => ids.has(id));
-  }, [indexed, lod, viewport, size, hasSize, selection.nodes, dragMemo]);
+  }, [indexed, mounted, lod, viewport, size, hasSize, selection.nodes, dragMemo]);
 
   const libraries = useMemo(
     () =>
@@ -803,25 +825,42 @@ export function GraphCanvas({
   useEffect(() => {
     const el = rootRef.current;
     if (el === null) return;
+    // Wheels arrive faster than frames: deltas accumulate and apply once per animation frame.
+    let panX = 0;
+    let panY = 0;
+    let factor = 1;
+    let atX = 0;
+    let atY = 0;
+    let frame = 0;
+    const flush = (): void => {
+      frame = 0;
+      const st = store.getState();
+      let v = st.viewport;
+      if (panX !== 0 || panY !== 0) v = { x: v.x + panX / v.zoom, y: v.y + panY / v.zoom, zoom: v.zoom };
+      if (factor !== 1) v = zoomAt(v, factor, atX, atY);
+      panX = 0;
+      panY = 0;
+      factor = 1;
+      st.setViewport(v, performance.now());
+    };
     const onWheel = (e: WheelEvent): void => {
       e.preventDefault();
       const r = el.getBoundingClientRect();
-      const sx = e.clientX - r.left;
-      const sy = e.clientY - r.top;
-      const st = store.getState();
-      const v = st.viewport;
       const pan = !e.ctrlKey && e.deltaMode === 0 && (Math.abs(e.deltaX) > 0 || e.shiftKey);
       if (pan) {
-        const dx = (e.shiftKey && e.deltaX === 0 ? e.deltaY : e.deltaX) / v.zoom;
-        const dy = (e.shiftKey && e.deltaX === 0 ? 0 : e.deltaY) / v.zoom;
-        st.setViewport({ x: v.x + dx, y: v.y + dy, zoom: v.zoom }, performance.now());
+        panX += e.shiftKey && e.deltaX === 0 ? e.deltaY : e.deltaX;
+        panY += e.shiftKey && e.deltaX === 0 ? 0 : e.deltaY;
       } else {
-        st.setViewport(zoomAt(v, wheelZoomFactor(e.deltaY, e.deltaMode, e.ctrlKey), sx, sy), performance.now());
+        factor *= wheelZoomFactor(e.deltaY, e.deltaMode, e.ctrlKey);
+        atX = e.clientX - r.left;
+        atY = e.clientY - r.top;
       }
+      if (frame === 0) frame = requestAnimationFrame(flush);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => {
       el.removeEventListener('wheel', onWheel);
+      if (frame !== 0) cancelAnimationFrame(frame);
     };
   }, [store]);
 

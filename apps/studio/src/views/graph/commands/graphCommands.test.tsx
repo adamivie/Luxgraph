@@ -15,7 +15,6 @@ import { createFragmentClipboard } from './clipboard';
 import { DUPLICATE_OFFSET } from './graphActions';
 import { applyGraphEdits, beginGraphGesture, ghostOf, parseGraphGhost, predictEdits } from './graphEdits';
 
-
 const g2Target = { root: 'g2', chain: [] as string[] };
 
 function readG2(doc: unknown): GraphDoc {
@@ -45,7 +44,11 @@ describe('graph edit helpers', () => {
       { kind: 'add_node', node },
       {
         kind: 'connect',
-        edge: { id: 'e9', from: { node: 'x', port: { dir: 'out', key: 'out' } }, to: { node: 'n3', port: { dir: 'in', key: 'in' } } },
+        edge: {
+          id: 'e9',
+          from: { node: 'x', port: { dir: 'out', key: 'out' } },
+          to: { node: 'n3', port: { dir: 'in', key: 'in' } },
+        },
       },
       { kind: 'remove_nodes', nodes: ['n4'] },
     ]);
@@ -120,14 +123,22 @@ describe('graph edits against the mock engine', () => {
       [
         {
           kind: 'connect',
-          edge: { id: 'e7', from: { node: 'n4', port: { dir: 'out', key: 'out' } }, to: { node: 'n2', port: { dir: 'in', key: 'in' } } },
+          edge: {
+            id: 'e7',
+            from: { node: 'n4', port: { dir: 'out', key: 'out' } },
+            to: { node: 'n2', port: { dir: 'in', key: 'in' } },
+          },
         },
       ],
       'Connect',
     );
     expect(ok).toBe(true);
     expect(h.m1a.engine.getAt('/graphs/g2/edges/e7')).toEqual(
-      edgeJson({ id: 'e7', from: { node: 'n4', port: { dir: 'out', key: 'out' } }, to: { node: 'n2', port: { dir: 'in', key: 'in' } } }),
+      edgeJson({
+        id: 'e7',
+        from: { node: 'n4', port: { dir: 'out', key: 'out' } },
+        to: { node: 'n2', port: { dir: 'in', key: 'in' } },
+      }),
     );
     expect(h.m1a.engine.getAt('/graphs/g2/edges/e1')).toBeUndefined();
     expect(h.m1a.undoLabels().at(-1)).toBe('Connect');
@@ -159,7 +170,12 @@ describe('graph edits against the mock engine', () => {
   it('coalesces a gesture into one undo entry', async () => {
     const h = await wiredShell();
     const before = h.m1a.undoLabels().length;
-    const gesture = await beginGraphGesture(h.services, g2Target, () => readG2(h.services.store.getState().doc.view), 'Move nodes');
+    const gesture = await beginGraphGesture(
+      h.services,
+      g2Target,
+      () => readG2(h.services.store.getState().doc.view),
+      'Move nodes',
+    );
     expect(gesture).not.toBeNull();
     for (const x of [10, 20, 30]) await gesture?.send([{ kind: 'move_nodes', moves: [{ node: 'n4', pos: [x, 260] }] }]);
     await gesture?.end(true);
@@ -196,7 +212,10 @@ describe('graph edits against the mock engine', () => {
       expect(Object.keys(nodesOf(h))).toHaveLength(7);
     });
     // The wire between the copied nodes is pasted too, between the new ids.
-    const edges = h.m1a.engine.getAt('/graphs/g2/edges') as Record<string, { from: { node: string }; to: { node: string } }>;
+    const edges = h.m1a.engine.getAt('/graphs/g2/edges') as Record<
+      string,
+      { from: { node: string }; to: { node: string } }
+    >;
     const pastedEdges = Object.values(edges).filter((e) => !['n1', 'n2', 'n3', 'n4'].includes(e.from.node));
     expect(pastedEdges).toHaveLength(1);
   });

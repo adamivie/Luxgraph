@@ -26,7 +26,10 @@ describe('mock graph commands', () => {
     expect(sets?.map((s) => s.path)).toEqual(['/graphs/g2/edges/e1', '/graphs/g2/edges/e9']);
     expect(sets?.[0]?.value).toBeUndefined();
     expect(() =>
-      expandGraphCommand(doc(), graph({ op: 'connect', edge: { ...edge, from: { node: 'zz', port: { Out: 'out' } } } })),
+      expandGraphCommand(
+        doc(),
+        graph({ op: 'connect', edge: { ...edge, from: { node: 'zz', port: { Out: 'out' } } } }),
+      ),
     ).toThrow(/unknown node/);
     expect(() =>
       expandGraphCommand(doc(), graph({ op: 'connect', edge: { ...edge, to: { node: 'n2', port: { Out: 'out' } } } })),
@@ -53,14 +56,15 @@ describe('mock graph commands', () => {
       { path: '/graphs/g2/nodes/n1/bypass', value: true },
     ]);
     expect(() => expandGraphCommand(doc(), graph({ op: 'add_node', node: { id: 'n1', ty: 'x' } }))).toThrow(/exists/);
-    expect(() => expandGraphCommand(doc(), { kind: 'graph', args: { op: 'set_bypass', graph: 'nope', node: 'n1' } })).toThrow(
-      /unknown graph/,
-    );
+    expect(() =>
+      expandGraphCommand(doc(), { kind: 'graph', args: { op: 'set_bypass', graph: 'nope', node: 'n1' } }),
+    ).toThrow(/unknown graph/);
   });
 
   it('groups nodes into an inline subgraph and explodes it back', () => {
     const d = doc();
-    const sets = expandGraphCommand(d, graph({ op: 'group_into_subgraph', nodes: ['n2'], host: 'h1', name: 'G' })) ?? [];
+    const sets =
+      expandGraphCommand(d, graph({ op: 'group_into_subgraph', nodes: ['n2'], host: 'h1', name: 'G' })) ?? [];
     const host = sets.find((s) => s.path === '/graphs/g2/nodes/h1')?.value as {
       subgraph: { Inline: { nodes: Record<string, unknown>; interface: { inputs: unknown[]; outputs: unknown[] } } };
     };

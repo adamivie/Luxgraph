@@ -37,10 +37,10 @@ const STATES: Rec = {
   kind: 'Content',
   nodes: {
     v1: node('v1', 'lux.gen.plasma@1', 0, 0),
-    v2: node('v2', 'lux.fx.hue_shift@1', 320, 0),
-    v3: node('v3', 'lux.fx.brightness@1', 640, 0, { bypass: true }),
-    v4: node('v4', 'lux.gen.solid@1', 0, 280),
-    v5: node('v5', 'lux.comp.blend@1', 640, 280),
+    v2: node('v2', 'lux.fx.hue_shift@1', 360, 0),
+    v3: node('v3', 'lux.fx.brightness@1', 720, 0, { bypass: true }),
+    v4: node('v4', 'lux.gen.solid@1', 0, 540),
+    v5: node('v5', 'lux.comp.blend@1', 720, 540),
   },
   edges: {
     ve1: edge('ve1', 'v1', 'v2'),
@@ -72,7 +72,10 @@ async function openStates(page: Page, engine: MockEngineServer): Promise<Locator
   await page.getByRole('button', { name: 'Graphs…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Open graph' });
   await dialog.getByRole('combobox', { name: 'Search graphs' }).fill('Canvas states');
-  await dialog.getByRole('option', { name: /Canvas states/ }).first().click();
+  await dialog
+    .getByRole('option', { name: /Canvas states/ })
+    .first()
+    .click();
   const canvas = page.getByRole('application', { name: 'Graph Canvas states' });
   await expect(canvas).toBeVisible();
   await expect(page.locator('[aria-roledescription="node"]')).toHaveCount(5);

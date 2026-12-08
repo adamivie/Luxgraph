@@ -305,7 +305,11 @@ interface LinkedHost {
 }
 
 /** Finds a document graph with a node linking the library `target` shows (the first, in id order). */
-function linkedHostOf(graphsView: unknown, target: GraphTarget | null, readOnlyReason: string | null): LinkedHost | null {
+function linkedHostOf(
+  graphsView: unknown,
+  target: GraphTarget | null,
+  readOnlyReason: string | null,
+): LinkedHost | null {
   if (target === null || target.chain.length > 0 || readOnlyReason === null) return null;
   if (typeof graphsView !== 'object' || graphsView === null) return null;
   const view = { graphs: graphsView };

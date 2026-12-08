@@ -9,7 +9,6 @@ import { renderShell } from '../../../tests/unit/support/shellHarness';
 import { graphStoreFor } from './graphContext';
 import { initialGraph, LAST_GRAPH_PREF } from './GraphMode';
 
-
 function wiredShell() {
   const prefs = new Prefs(memoryPrefsBackend());
   prefs.set(LAST_GRAPH_PREF, 'g2');

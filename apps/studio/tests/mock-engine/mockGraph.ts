@@ -143,7 +143,8 @@ export function expandGraphCommand(doc: Readonly<Record<string, unknown>>, cmd: 
       ensureObject(sets, g, base, 'edges');
       // At most one edge per input: the new edge replaces the old one.
       for (const [eid, e] of Object.entries(edgesOf(g)))
-        if (eid !== id && isRec(e) && portId(e['to']) === toId) sets.push({ path: `${base}/edges/${esc(eid)}`, value: undefined });
+        if (eid !== id && isRec(e) && portId(e['to']) === toId)
+          sets.push({ path: `${base}/edges/${esc(eid)}`, value: undefined });
       sets.push({ path: `${base}/edges/${esc(id)}`, value: json(edge) });
       return sets;
     }
@@ -366,7 +367,8 @@ function explodeSubgraph(g: Rec, graph: string, base: string, host: string): Gra
     return null;
   };
   const sets: GraphSet[] = [];
-  for (const [id, inner] of Object.entries(nodesOf(sg))) sets.push({ path: `${base}/nodes/${esc(id)}`, value: json(inner) });
+  for (const [id, inner] of Object.entries(nodesOf(sg)))
+    sets.push({ path: `${base}/nodes/${esc(id)}`, value: json(inner) });
   for (const [id, e] of Object.entries(edgesOf(sg))) sets.push({ path: `${base}/edges/${esc(id)}`, value: json(e) });
   for (const [eid, e] of Object.entries(edgesOf(g))) {
     if (!isRec(e) || !isRec(e['from']) || !isRec(e['to'])) continue;

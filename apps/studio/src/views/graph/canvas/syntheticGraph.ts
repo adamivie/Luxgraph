@@ -10,8 +10,8 @@
 import { type Json } from '@/model';
 
 /** Columns are this far apart (world units); rows `ROW_GAP`. */
-const COL_GAP = 320;
-const ROW_GAP = 220;
+const COL_GAP = 400;
+const ROW_GAP = 340;
 const GENERATORS = ['lux.gen.plasma@1', 'lux.gen.rainbow@1', 'lux.gen.noise@1', 'lux.gen.solid@1'] as const;
 const EFFECTS = [
   'lux.fx.hue_shift@1',
@@ -33,7 +33,11 @@ export function syntheticGraph(id: string, nodes: number): Record<string, Json> 
   const connect = (from: number, to: number, port: string): void => {
     const eid = `e${String(edges).padStart(5, '0')}`;
     edges += 1;
-    edgeOut[eid] = { id: eid, from: { node: nid(from), port: { Out: 'out' } }, to: { node: nid(to), port: { In: port } } };
+    edgeOut[eid] = {
+      id: eid,
+      from: { node: nid(from), port: { Out: 'out' } },
+      to: { node: nid(to), port: { In: port } },
+    };
   };
   for (let i = 0; i < n; i += 1) {
     const col = Math.floor(i / rows);

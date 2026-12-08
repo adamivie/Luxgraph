@@ -41,7 +41,7 @@ const CHAIN: Rec = {
     c1: node('c1', 'lux.gen.plasma@1', 0, 0),
     c2: node('c2', 'lux.fx.hue_shift@1', 320, 0),
     c3: node('c3', 'lux.fx.brightness@1', 640, 0),
-    c4: node('c4', 'lux.gen.solid@1', 0, 300),
+    c4: node('c4', 'lux.gen.solid@1', 0, 540),
   },
   edges: { ce1: edge('ce1', 'c1', 'c2'), ce2: edge('ce2', 'c2', 'c3') },
 };
@@ -81,7 +81,10 @@ async function openGraph(page: Page, name: string): Promise<Locator> {
   await page.getByRole('button', { name: 'Graphs…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Open graph' });
   await dialog.getByRole('combobox', { name: 'Search graphs' }).fill(name);
-  await dialog.getByRole('option', { name: new RegExp(name) }).first().click();
+  await dialog
+    .getByRole('option', { name: new RegExp(name) })
+    .first()
+    .click();
   const canvas = page.getByRole('application', { name: `Graph ${name}` });
   await expect(canvas).toBeVisible();
   return canvas;
@@ -139,8 +142,11 @@ test('box-selects and multi-drags as one undo entry; undo restores the positions
   expect(moved['c2']?.['pos']).not.toEqual([320, 0]);
   expect(moved['c3']?.['pos']).toEqual([640, 0]);
 
-  await page.keyboard.press('Control+z');
-  await expect.poll(() => nodesOf(engine, 'gc')['c1']?.['pos']).toEqual([0, 0]);
+  // Undo is offered once the move is confirmed (its only history entry: retrying is harmless).
+  await expect(async () => {
+    await page.keyboard.press('Control+z');
+    expect(nodesOf(engine, 'gc')['c1']?.['pos']).toEqual([0, 0]);
+  }).toPass({ timeout: 10_000 });
   expect(nodesOf(engine, 'gc')['c2']?.['pos']).toEqual([320, 0]);
   expect(errors).toEqual([]);
 });
@@ -168,7 +174,9 @@ test('copies nodes into another graph and deletes with reconnect', async ({ page
   await page.keyboard.press('Control+Backspace');
   await expect.poll(() => nodesOf(engine, 'gc')['c2']).toBeUndefined();
   await expect
-    .poll(() => edgesOf(engine, 'gc').map((e) => `${String((e['from'] as Rec)['node'])}>${String((e['to'] as Rec)['node'])}`))
+    .poll(() =>
+      edgesOf(engine, 'gc').map((e) => `${String((e['from'] as Rec)['node'])}>${String((e['to'] as Rec)['node'])}`),
+    )
     .toEqual(['c1>c3']);
   expect(errors).toEqual([]);
 });
@@ -196,8 +204,7 @@ test('groups into an inline subgraph, edits inside it and exits through the brea
     .poll(() => {
       const h = Object.values(nodesOf(engine, 'gc')).find((n) => n['ty'] === 'lux.struct.subgraph@1');
       const inner = ((h?.['subgraph'] as Rec | undefined)?.['Inline'] as Rec | undefined)?.['nodes'] as
-        | Record<string, Rec>
-        | undefined;
+        Record<string, Rec> | undefined;
       return inner?.['c2']?.['bypass'];
     })
     .toBe(true);
@@ -208,7 +215,10 @@ test('groups into an inline subgraph, edits inside it and exits through the brea
   expect(errors).toEqual([]);
 });
 
-test('keyboard only: palette from the canvas adds a node, Escape clears, Delete removes it', async ({ page, engine }) => {
+test('keyboard only: palette from the canvas adds a node, Escape clears, Delete removes it', async ({
+  page,
+  engine,
+}) => {
   const errors = trackErrors(page);
   await connect(page, engine);
   const canvas = await openGraph(page, 'Empty target');
@@ -221,6 +231,8 @@ test('keyboard only: palette from the canvas adds a node, Escape clears, Delete 
   await expect(palette).toHaveCount(0);
   await expect.poll(() => Object.keys(nodesOf(engine, 'ge')).length).toBe(1);
   await expect(card(page, 'Solid')).toBeVisible();
+  // Select all acts on committed nodes: wait for the engine to confirm the ghost.
+  await expect(card(page, 'Solid')).not.toHaveAttribute('data-ghost', 'create');
 
   await canvas.focus();
   await page.keyboard.press('Control+a');

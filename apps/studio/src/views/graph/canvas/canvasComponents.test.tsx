@@ -79,7 +79,9 @@ describe('NodeCard', () => {
     expect(onToggle).toHaveBeenCalledWith('n1', true);
     rerender(
       withServices(
-        <NodeCard {...cardProps(docNode('n1', 'lux.fx.brightness@1', { bypass: true }), { onToggleBypass: onToggle })} />,
+        <NodeCard
+          {...cardProps(docNode('n1', 'lux.fx.brightness@1', { bypass: true }), { onToggleBypass: onToggle })}
+        />,
       ),
     );
     expect(card().getAttribute('aria-label')).toMatch(/bypassed/);
