@@ -1244,8 +1244,12 @@ mod tests {
     fn materialized_converters_do_not_overlap_their_ends() {
         // Far apart: evenly spaced on the line.
         let p = materialized_positions([0.0, 0.0], [900.0, 90.0], 2);
-        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
-        assert!(near(p[0], [300.0, 30.0]) && near(p[1], [600.0, 60.0]), "{p:?}");
+        let near =
+            |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
+        assert!(
+            near(p[0], [300.0, 30.0]) && near(p[1], [600.0, 60.0]),
+            "{p:?}"
+        );
         // Adjacent cards (240 apart): one row below the lower end, between them.
         let p = materialized_positions([320.0, 520.0], [560.0, 500.0], 1);
         assert_eq!(p, vec![[440.0, 520.0 + MATERIALIZE_DROP]]);
@@ -1253,7 +1257,7 @@ mod tests {
         let p = materialized_positions([560.0, 0.0], [320.0, 0.0], 2);
         assert_eq!(p.len(), 2);
         assert!((p[1][0] - p[0][0]).abs() >= MATERIALIZE_SPACING - 0.01);
-        assert!(p.iter().all(|q| q[1] == MATERIALIZE_DROP));
+        assert!(p.iter().all(|q| (q[1] - MATERIALIZE_DROP).abs() < 0.01));
         assert!(materialized_positions([0.0, 0.0], [1.0, 1.0], 0).is_empty());
     }
 }

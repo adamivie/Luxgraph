@@ -421,9 +421,7 @@ impl GpuStatePool {
                 }
                 e.into_mut()
             }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(GpuFrame::new(device, pixels))
-            }
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(GpuFrame::new(device, pixels)),
         };
         GpuFrame {
             rgbw: frame.rgbw.clone(),
@@ -1451,9 +1449,7 @@ fn instance_kernels(
         if let (Lifetime::Persistent(key), ResourceDesc::FrameBuf { .. }) = (pr.lifetime, pr.desc)
             && !carried.iter().any(|(k, _)| *k == key)
         {
-            let frame = cx
-                .states
-                .feedback(device, key, pixels, cx.remap.is_some());
+            let frame = cx.states.feedback(device, key, pixels, cx.remap.is_some());
             carried.push((key, GpuResource::Frame(frame)));
         }
     }
@@ -1866,8 +1862,7 @@ pub fn build(
             .as_ref()
             .map_or((0, 0), |p| (p.params.defaults.len(), p.control_regs));
         masks.extend(k.buffers.iter().cloned());
-        let input: Vec<&GpuFrame> =
-            insert_io.get(i).copied().flatten().into_iter().collect();
+        let input: Vec<&GpuFrame> = insert_io.get(i).copied().flatten().into_iter().collect();
         let rt = GpuGraphRuntime::build(
             cx.ctx,
             GpuGraphDesc {

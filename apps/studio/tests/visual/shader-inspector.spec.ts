@@ -100,6 +100,8 @@ async function openWithShader(page: Page, engine: MockEngineServer): Promise<Loc
 const masks = (page: Page): Locator[] => [
   page.locator('[aria-roledescription="node"] canvas'),
   page.getByRole('region', { name: 'Right panels' }).locator('canvas'),
+  // Docked, the inspector's live preview sits beside the editor (two columns): it animates.
+  page.getByRole('region', { name: 'Bottom panels' }).locator('canvas'),
   page.locator('.cm-cursorLayer'),
 ];
 

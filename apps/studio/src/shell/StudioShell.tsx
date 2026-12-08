@@ -102,7 +102,9 @@ function useModeSync(services: ShellServices, mode: WorkspaceMode | null): void 
     if (connection === null) return;
     // On the web, an unnamed Studio goes by its browser ("Chrome on Linux"), never a cryptic id.
     const device =
-      services.desktop === null && typeof navigator !== 'undefined' ? knownBrowserDeviceName(navigator.userAgent) : null;
+      services.desktop === null && typeof navigator !== 'undefined'
+        ? knownBrowserDeviceName(navigator.userAgent)
+        : null;
     const push = (): void => {
       connection.sync.setName(displayNameOf(services.prefs, device)).catch(() => undefined);
     };
