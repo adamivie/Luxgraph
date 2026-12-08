@@ -459,6 +459,11 @@ pub fn reflect(src: &str) -> Result<Reflection, Vec<Diagnostic>> {
     if let Some((h, _)) = &params_global {
         let ty = m.global_variables[*h].ty;
         params_type = m.types[ty].name.clone();
+        // naga keeps no member spans: errors about a member point at its struct.
+        let struct_span = match map.locate_span(m.types.get_span(ty)) {
+            Some(super::source_map::Located::User(s)) => Some(s),
+            _ => None,
+        };
         if let TypeInner::Struct { members: ms, .. } = &m.types[ty].inner {
             for mem in ms {
                 let name = SmolStr::new(mem.name.as_deref().unwrap_or(""));
@@ -469,7 +474,7 @@ pub fn reflect(src: &str) -> Result<Reflection, Vec<Diagnostic>> {
                              vecN<f32>)",
                             type_name(&m, mem.ty)
                         ),
-                        None,
+                        struct_span,
                     ));
                     continue;
                 };

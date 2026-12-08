@@ -392,3 +392,154 @@ fn corpus_round_trip() {
     }
     assert!(n >= 5, "corpus too small: {n}");
 }
+
+// ---- adversarial (M1c-B1 audit, 2026-12-08) ----
+
+/// Malformed directives are `E0701` (or `W0703`) at the directive's line, never a panic.
+#[test]
+fn malformed_directives_are_errors_with_spans() {
+    let body = "struct Params { x: f32 }\n@group(0) @binding(0) var<uniform> params: Params;\n\
+                fn field(c: LuxCtx) -> f32 { return params.x; }\n";
+    let cases = [
+        "//! lux.param",
+        "//! lux.param x",
+        "//! lux.param x :",
+        "//! lux.param x : f32 =",
+        "//! lux.param x : f32 = (1,",
+        "//! lux.param x : f32 = 1 range(1)",
+        "//! lux.param x : f32 = 1 range(1,",
+        "//! lux.param x : f32 = 1 range(2, 1)",
+        "//! lux.param x : f32 = 1 label(\"unterminated",
+        "//! lux.param x : f32 = 1 curve(cubic)",
+        "//! lux.param x : f32 = 1 unit(furlong)",
+        "//! lux.param x : f32 = 1e400",
+        "//! lux.param x : f32 = #12345",
+        "//! lux.param x : f32 = true",
+        "//! lux.param x : i32 = 1",
+        "//! lux.param x : f32 = 1 range(0, 1) range(0, 2) ) (",
+        "//! lux.param 名 : f32",
+        "//! lux.param x : f32 = 1 ; drop",
+        "//! lux.node name=\"unterminated",
+        "//! lux.node loop_limit=0",
+        "//! lux.node loop_limit=-5",
+        "//! lux.node loop_budget=1e30",
+        "//! lux.node name",
+        "//! lux.input t : texture canvas(",
+        "//! lux.input t : sampler",
+        "//! lux.input t : frame",
+        "//! lux.output o : texture size(0, 5)",
+        "//! lux.output o : texture size(4)",
+        "//! lux.output o : buffer",
+        "//! @param x: f32 = 1 [0, 1]",
+    ];
+    for (k, d) in cases.iter().enumerate() {
+        let src = format!("// header\n{d}\n{body}");
+        let e = prepare(&src).expect_err(d);
+        let first = e.0.iter().find(|x| x.is_error()).unwrap_or_else(|| panic!("{d}: {e:?}"));
+        assert_eq!(first.code, "E0701", "case {k} {d}: {e:?}");
+        // The directive itself, or the member it fails to declare, is at line 2.
+        let span = first.span.as_deref().copied();
+        assert!(span.is_some_and(|s| s.line == 2), "case {k} {d}: {first:?}");
+    }
+}
+
+/// Enum options are matched case-insensitively by the param decoder, so two options that
+/// differ only in case (or repeat) would make the later one unreachable: `E0701`.
+#[test]
+fn duplicate_enum_options_are_rejected() {
+    for opts in ["a, a", "soft, Soft", "x, y, X"] {
+        let src = format!(
+            "//! lux.param m : enum({opts})\nstruct P {{ m: u32 }}\n\
+             @group(0) @binding(0) var<uniform> p: P;\nfn field(c: LuxCtx) -> f32 {{ return f32(p.m); }}\n"
+        );
+        let e = prepare(&src).expect_err(opts);
+        assert!(
+            e.0.iter().any(|d| d.code == "E0701" && d.message.contains("duplicate enum option")),
+            "{opts}: {e:?}"
+        );
+        assert_eq!(e.0[0].span.as_deref().copied().unwrap().line, 1);
+    }
+}
+
+/// Params type mismatches, missing members and unsupported member types point at a line.
+#[test]
+fn params_mismatches_point_at_lines() {
+    // Directive without member.
+    let e = prepare(
+        "//! lux.param ghost : f32\nstruct P { x: f32 }\n@group(0) @binding(0) var<uniform> p: P;\n\
+         fn field(c: LuxCtx) -> f32 { return p.x; }\n",
+    )
+    .unwrap_err();
+    assert!(e.0[0].message.contains("names no member"), "{e:?}");
+    assert_eq!(e.0[0].span.as_deref().copied().unwrap().line, 1);
+    // Unsupported member type: located at the params struct.
+    let e = prepare(
+        "struct P {\n  x: f32,\n  m: mat2x2<f32>,\n}\n@group(0) @binding(0) var<uniform> p: P;\n\
+         fn field(c: LuxCtx) -> f32 { return p.x; }\n",
+    )
+    .unwrap_err();
+    assert!(e.0[0].message.contains("unsupported type"), "{e:?}");
+    assert!(e.0[0].span.is_some(), "unsupported member type without a span: {e:?}");
+    // Extra member without a directive: default descriptor (unbounded), still prepares.
+    let t = prepare(
+        "struct P { x: f32, extra: vec3<f32> }\n@group(0) @binding(0) var<uniform> p: P;\n\
+         fn field(c: LuxCtx) -> f32 { return p.x + p.extra.y; }\n",
+    )
+    .unwrap();
+    assert!(t.descriptor().params.iter().any(|p| p.key == "extra"));
+}
+
+/// Random mutations of valid shaders (ASCII and multi-byte insertions, deletions, line
+/// splices) never panic the reflection / rewrite / emission pipeline.
+#[test]
+fn mutated_sources_never_panic() {
+    let seeds = [FIELD, "//! lux.input src : frame\nfn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {\n    return lux_load(src, i + 1u) * ctx.strand_u;\n}\n",
+        "//! lux.output out : texture size(16, 8)\n//! lux.input t : texture\n@group(0) @binding(0) var t: texture_2d<f32>;\nfn image(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {\n    return lux_sample_level(t, uv, px.x);\n}\n"];
+    let alphabet: Vec<char> = "abc(){}<>;:,.=+-*/!#\"'\n 0123456789_éλ😀\t//!lux.paramf32"
+        .chars()
+        .collect();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    for round in 0..600 {
+        let mut chars: Vec<char> = seeds[round % seeds.len()].chars().collect();
+        for _ in 0..1 + rnd(6) {
+            let at = rnd(chars.len() + 1);
+            match rnd(3) {
+                0 => chars.insert(at, alphabet[rnd(alphabet.len())]),
+                1 if at < chars.len() => {
+                    chars.remove(at);
+                }
+                _ => {
+                    let line = [
+                        "//! lux.param x : f32 = 1 range(0, 1)\n",
+                        "//! lux.node loop_limit=7\n",
+                        "//! lux.input q : frame\n",
+                        "//! lux.output o : texture size(3, 3)\n",
+                        "loop { }\n",
+                    ][rnd(5)];
+                    for (k, c) in line.chars().enumerate() {
+                        chars.insert((at + k).min(chars.len()), c);
+                    }
+                }
+            }
+        }
+        let src: String = chars.into_iter().collect();
+        let report = reflect_source(&src);
+        if let Some(t) = report.node_type
+            && let Some(tpl) = &t.template
+        {
+            emit::emit_template(tpl, 3, emit::EmitBindings { group: 2, first: 0 })
+                .unwrap_or_else(|e| panic!("emission failed for a prepared shader: {e}\n{src}"));
+        } else {
+            assert!(
+                report.diagnostics.iter().any(Diagnostic::is_error),
+                "rejected without an error: {src}"
+            );
+        }
+    }
+}

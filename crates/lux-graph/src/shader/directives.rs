@@ -613,7 +613,14 @@ fn parse_ptype(cur: &mut Cur<'_>) -> Result<PType, PErr> {
             cur.punct('(')?;
             let mut opts = vec![cur.ident()?];
             while cur.eat_punct(',') {
-                opts.push(cur.ident()?);
+                let (os, oe) = cur.here();
+                let o = cur.ident()?;
+                // The param decoder matches option names case-insensitively
+                // (`ParamKind::decode`): a repeat would be unreachable.
+                if opts.iter().any(|p: &SmolStr| p.eq_ignore_ascii_case(&o)) {
+                    return Err((os, oe, format!("duplicate enum option '{o}'")));
+                }
+                opts.push(o);
             }
             cur.punct(')')?;
             PType::Enum(opts)

@@ -527,3 +527,72 @@ fn image_shader_matches_its_uv_twin() {
         }
     }
 }
+
+/// Field shader sampling the uv Image at a per-pixel LOD and at UVs outside [0, 1]
+/// (M1c-B1 audit): LODs vary across the lanes of one invocation group (`textureDimensions(t,
+/// k)` with a non-uniform `k` is where lavapipe returned wrong level sizes for the built-in
+/// texture prelude), and out-of-range UVs must clamp to the edge texels exactly as the CPU
+/// sampler does.
+const FIELD_SAMPLE_LOD: &str = "//! lux.input src : texture
+@group(0) @binding(0) var src: texture_2d<f32>;
+fn field(ctx: LuxCtx) -> vec4<f32> {
+    let uv = ctx.uv * 3.0 - vec2<f32>(1.0);
+    let lod = ctx.pos_norm.x * 7.0;
+    let s = lux_sample_level(src, uv, lod);
+    return vec4<f32>(s.r, s.g, s.b, 0.0);
+}
+";
+
+#[test]
+fn field_shader_samples_at_varying_lod_and_out_of_range_uv() {
+    let Some(devs) = devices("field_shader_samples_at_varying_lod_and_out_of_range_uv") else {
+        return;
+    };
+    let dir = TempDir::new("shader-tex-lod");
+    let img = shader_type_ref(IMAGE_UV);
+    let fld = shader_type_ref(FIELD_SAMPLE_LOD);
+    let blue = 0.375f32;
+    let mut twin = CpuImage::new(TEX_W, TEX_H);
+    twin.build_mips();
+    field_to_tex(&mut twin, &mut |u, v| [u, v, blue, 1.0]);
+    let p = project(
+        dir.path(),
+        "lod",
+        &[
+            (1, &img, sp(IMAGE_UV, json!({ "blue": blue }))),
+            (2, &fld, sp(FIELD_SAMPLE_LOD, json!({}))),
+            (3, "lux.struct.graph_output@1", json!({})),
+        ],
+        &[(1, "out", 2, "src"), (2, "out", 3, "in")],
+    );
+    // The deepest level of a 64×32 texture is 6; LODs above it clamp (7 = beyond).
+    let lod_max = 7.0;
+    let tol = |v: f32| tex_tolerance(v, TEX_MAX, TEX_W, lod_max);
+    for (target, ctx) in &devs {
+        for fusion in [FusionMode::Off, FusionMode::On] {
+            let name = format!("varying LOD / out-of-range UV, {target} ({fusion:?})");
+            let (pr, _) = gpu_case(&name, &p, fusion, ctx);
+            let table = pr.show().stage.table().clone();
+            let (sx, sy) = (table.norm_span(0), table.norm_span(1));
+            let mut lods = Vec::new();
+            let want: Vec<[f32; 5]> = (0..table.len as usize)
+                .map(|i| {
+                    let pos = table.pos[i];
+                    let (nx, ny) = (norm_coord(pos[0], sx), norm_coord(pos[1], sy));
+                    let (u, v) = (nx * 3.0 - 1.0, ny * 3.0 - 1.0);
+                    let lod = nx * 7.0;
+                    lods.push(lod);
+                    let s = twin.sample_level(u, v, lod);
+                    [s[0], s[1], s[2], 0.0, 1.0]
+                })
+                .collect();
+            // Not vacuous: several distinct levels and clamped UVs are exercised.
+            let distinct: std::collections::BTreeSet<u32> =
+                lods.iter().map(|l| l.floor() as u32).collect();
+            assert!(distinct.len() >= 4, "{name}: LODs {distinct:?}");
+            let gpu = render(pr, 2, |_, _| {});
+            let want = vec![want; gpu.len()];
+            assert_parity_with(&name, &want, &gpu, &tol);
+        }
+    }
+}

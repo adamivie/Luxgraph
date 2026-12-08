@@ -855,3 +855,114 @@ fn image(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {{
         "the rejected shader renders black"
     );
 }
+
+/// A shader that reads every `LuxCtx` field (M1c-B1 audit): `sel` picks which four fields reach
+/// the output, but every variant reads all of them, so the ctx mask is complete. Values are
+/// exact on both sides (attributes, CPU-computed tables, products by powers of two), so the
+/// bound is the f16 materialization. Large integers are scaled by 1/64 to stay inside the
+/// frame range [0, 64].
+const ALL_CTX: &str = "//! lux.param sel : u32 = 0
+struct Params { sel: u32 }
+@group(0) @binding(0) var<uniform> params: Params;
+fn field(ctx: LuxCtx) -> vec4<f32> {
+    let k = 0.015625;
+    let all = array<vec4<f32>, 6>(
+        vec4<f32>(ctx.pos, ctx.pixel_rand),
+        vec4<f32>(ctx.pos_norm, ctx.strand_u),
+        vec4<f32>(ctx.uv, f32(ctx.strand_index) * k, f32(ctx.strand_len) * k),
+        vec4<f32>(ctx.grid * k, ctx.grid_size * k),
+        vec4<f32>(f32(ctx.prop_index) * k, ctx.prop_rand,
+                  ctx.normal.x + ctx.normal.y + ctx.normal.z, 0.5),
+        vec4<f32>(ctx.time, ctx.beat, ctx.dt, 0.25),
+    );
+    return all[min(params.sel, 5u)];
+}
+";
+
+fn all_ctx_twin(t: &PixelTable, sel: u32) -> Vec<[f32; 5]> {
+    use lux_graph::shader::prelude_ref::hash11;
+    let k = 0.015625f32;
+    let (sx, sy, sz) = (t.norm_span(0), t.norm_span(1), t.norm_span(2));
+    let clamp = |v: f32| v.clamp(0.0, 64.0);
+    (0..t.len as usize)
+        .map(|i| {
+            let p = t.pos[i];
+            let topo = t.topo[i];
+            let lens = t.lens(i);
+            let n = [
+                lux_stage::pixel_table::norm_coord(p[0], sx),
+                lux_stage::pixel_table::norm_coord(p[1], sy),
+                lux_stage::pixel_table::norm_coord(p[2], sz),
+            ];
+            let e = &t.emitters[t.identity[i].emitter as usize];
+            let xy = t.native_xy[i];
+            let v = match sel {
+                0 => [p[0], p[1], p[2], p[3]],
+                1 => [n[0], n[1], n[2], lens[3]],
+                2 => [n[0], n[1], topo[3] as f32 * k, lens[2] * k],
+                3 => [
+                    xy[0] as f32 * k,
+                    xy[1] as f32 * k,
+                    e.native_w as f32 * k,
+                    e.native_h as f32 * k,
+                ],
+                _ => [topo[0] as f32 * k, hash11(topo[0] ^ 0x9E37_79B9), 0.0, 0.5],
+            };
+            [clamp(v[0]), clamp(v[1]), clamp(v[2]), clamp(v[3]), 1.0]
+        })
+        .collect()
+}
+
+#[test]
+fn every_ctx_field_matches_its_twin() {
+    let Some(ctx) = gpu_or_skip("every_ctx_field_matches_its_twin") else {
+        return;
+    };
+    let dir = TempDir::new("shader-all-ctx");
+    let ty = shader_type_ref(ALL_CTX);
+    let t = lux_graph::shader_node::reflect_source(ALL_CTX);
+    let nt = t.node_type.expect("reflects");
+    let tpl = nt.template.as_ref().unwrap();
+    assert_eq!(tpl.ctx_mask, lux_graph::shader::CtxMask::ALL, "every field read");
+    assert!(t.diagnostics.iter().any(|d| d.code == "I0705"));
+    for sel in 0..5u32 {
+        let p = project(
+            dir.path(),
+            &format!("sel{sel}"),
+            &[
+                (1, &ty, sp(ALL_CTX, json!({ "sel": sel }))),
+                (2, "lux.struct.graph_output@1", json!({})),
+            ],
+            &[(1, "out", 2, "in")],
+        );
+        for fusion in [FusionMode::On, FusionMode::Off] {
+            let pr = prepared(&format!("ctx sel {sel}"), &p, fusion, Some(&ctx));
+            let want = all_ctx_twin(&table(&pr), sel);
+            let got = render(pr, 1, |_, _| {});
+            assert_close(&format!("ctx sel {sel} ({fusion:?})"), &want, &got[0], |_, _, v| {
+                f16_bound(v)
+            });
+        }
+    }
+    // The clock: time advances by dt, beat stays in [0, 1024), dt is the tick period.
+    let p = project(
+        dir.path(),
+        "clock",
+        &[
+            (1, &ty, sp(ALL_CTX, json!({ "sel": 5 }))),
+            (2, "lux.struct.graph_output@1", json!({})),
+        ],
+        &[(1, "out", 2, "in")],
+    );
+    let pr = prepared("ctx clock", &p, FusionMode::On, Some(&ctx));
+    let frames = render(pr, 4, |_, _| {});
+    for w in frames.windows(2) {
+        let (a, b) = (w[0][0], w[1][0]);
+        assert!(b[2] > 0.0, "dt > 0: {b:?}");
+        assert!(
+            (b[0] - a[0] - b[2]).abs() <= f16_bound(b[0]) + f16_bound(a[0]) + f16_bound(b[2]),
+            "time advances by dt: {a:?} → {b:?}"
+        );
+        assert!(w[1].iter().all(|px| px[..4] == b[..4]), "uniform clock");
+    }
+}
