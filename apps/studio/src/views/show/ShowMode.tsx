@@ -192,7 +192,7 @@ export function ShowMode(): ReactNode {
   const showLock = useShowLock();
   const blackout = useStore(services.store, (s) => s.status.engine?.blackout ?? false);
   const armed = useStore(services.store, (s) => s.status.engine?.armed ?? false);
-  const { lock, canToggle, exempt, setLocked } = showLock;
+  const { lock, canToggle, admin, exempt, setLocked } = showLock;
 
   if (!hasDoc) {
     return (
@@ -216,8 +216,14 @@ export function ShowMode(): ReactNode {
         <span className={css.headerEnd}>
           <StatusChip state={armed ? 'armed' : 'ok'} label={armed ? 'Armed' : 'Outputs safe'} lit={armed} />
           {lock !== null && <StatusChip state="warn" label="Locked" lit />}
-          {canToggle ? (
-            <Button size="touch" aria-pressed={lock !== null} onClick={() => void setLocked(lock === null)}>
+          {admin ? (
+            <Button
+              size="touch"
+              aria-pressed={lock !== null}
+              disabled={!canToggle}
+              title={canToggle ? undefined : 'Not connected to the engine: the lock is unchanged until it reconnects.'}
+              onClick={() => void setLocked(lock === null)}
+            >
               {lock === null ? 'Lock show' : 'Unlock show'}
             </Button>
           ) : (

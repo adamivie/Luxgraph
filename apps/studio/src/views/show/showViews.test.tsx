@@ -137,6 +137,20 @@ describe('Show mode', () => {
     expect(h.m1a.engine.allReceived('output.blackout')).toHaveLength(0);
   });
 
+  it('keeps the admin lock toggle, disabled with the reason, while disconnected', async () => {
+    const h = renderShell({ path: '/show' });
+    await h.connect();
+    const toggle = await screen.findByRole('button', { name: 'Lock show' });
+    h.m1a.engine.dropAll();
+    await waitFor(() => {
+      expect(toggle).toHaveAttribute('aria-disabled', 'true');
+    });
+    expect(toggle).toHaveAttribute('title', expect.stringMatching(/Not connected to the engine/));
+    expect(screen.queryByText('Only an admin can lock the show.')).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(h.m1a.engine.allReceived('sys.config.set')).toHaveLength(0);
+  });
+
   it('stops every test pattern on entry, with a toast (07 §19.6 item 7)', async () => {
     const h = renderShell({ path: '/perform' });
     await h.connect();

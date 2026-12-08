@@ -382,7 +382,7 @@ impl Conn {
         let origin = Origin {
             client: client.id,
             kind: client.kind,
-            user: Some(client.display_name()),
+            user: Some(client.display_name().into()),
             session: info.instance,
         };
         let caller = Caller {
@@ -721,7 +721,7 @@ impl Conn {
                 let p: SessionSetParams = parse(params)?;
                 if let Some(name) = &p.name {
                     self.ctx.hub.set_name(&self.client, name)?;
-                    self.caller.origin.user = Some(self.client.display_name());
+                    self.caller.origin.user = Some(self.client.display_name().into());
                 }
                 if let Some(s) = p.strict {
                     self.strict = s;

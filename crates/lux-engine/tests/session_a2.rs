@@ -384,7 +384,7 @@ async fn history_origins_name_the_client() {
     let list = admin.ok("history.list", json!({"limit": 10})).await;
     let users: Vec<&str> = list
         .as_array()
-        .map_or_else(|| panic!("history.list is not an array"), |a| a.as_slice())
+        .map_or_else(|| panic!("history.list is not an array"), Vec::as_slice)
         .iter()
         .map(|e| e["origin"]["user"].as_str().unwrap_or(""))
         .collect();
