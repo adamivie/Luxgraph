@@ -1,0 +1,154 @@
+{
+  "schema": "luxgraph/graph@1.0.0",
+  "id": "01JNG000000000000000GR0006",
+  "name": "Rings",
+  "kind": "Library",
+  "nodes": {
+    "01JNG000000000000000ND0601": {
+      "id": "01JNG000000000000000ND0601",
+      "ty": "lux.field.sphere@1",
+      "label": "Shell",
+      "params": {
+        "center_y": 1.2,
+        "radius": 0.6,
+        "softness": 0.25,
+        "shell": 0.15
+      },
+      "pos": [
+        0,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0602": {
+      "id": "01JNG000000000000000ND0602",
+      "ty": "lux.conv.gray@1",
+      "label": "Gray",
+      "pos": [
+        240,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0603": {
+      "id": "01JNG000000000000000ND0603",
+      "ty": "lux.fx.colorize@1",
+      "label": "Teal",
+      "params": {
+        "color": [
+          0.1,
+          1.0,
+          0.75,
+          0.0
+        ]
+      },
+      "pos": [
+        480,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0605": {
+      "id": "01JNG000000000000000ND0605",
+      "ty": "lux.comp.alpha@1",
+      "label": "Coverage",
+      "params": {
+        "op": "luma_to_alpha"
+      },
+      "pos": [
+        720,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0604": {
+      "id": "01JNG000000000000000ND0604",
+      "ty": "lux.struct.graph_output@1",
+      "label": "Out",
+      "pos": [
+        960,
+        0
+      ]
+    }
+  },
+  "edges": {
+    "01JNG000000000000000ED0601": {
+      "id": "01JNG000000000000000ED0601",
+      "from": {
+        "node": "01JNG000000000000000ND0601",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0602",
+        "port": {
+          "In": "in"
+        }
+      }
+    },
+    "01JNG000000000000000ED0602": {
+      "id": "01JNG000000000000000ED0602",
+      "from": {
+        "node": "01JNG000000000000000ND0602",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0603",
+        "port": {
+          "In": "in"
+        }
+      }
+    },
+    "01JNG000000000000000ED0603": {
+      "id": "01JNG000000000000000ED0603",
+      "from": {
+        "node": "01JNG000000000000000ND0603",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0605",
+        "port": {
+          "In": "in"
+        }
+      }
+    },
+    "01JNG000000000000000ED0604": {
+      "id": "01JNG000000000000000ED0604",
+      "from": {
+        "node": "01JNG000000000000000ND0605",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0604",
+        "port": {
+          "In": "in"
+        }
+      }
+    }
+  },
+  "settings": {
+    "seed": 6
+  },
+  "exposed": {
+    "size": {
+      "key": "size",
+      "label": "Size",
+      "targets": [
+        {
+          "node": "01JNG000000000000000ND0601",
+          "param": "radius",
+          "map": {
+            "Linear": {
+              "lo": 0.2,
+              "hi": 1.6
+            }
+          }
+        }
+      ],
+      "default": 0.3
+    }
+  }
+}

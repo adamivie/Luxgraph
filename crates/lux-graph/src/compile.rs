@@ -14,7 +14,7 @@ use lux_core::Diagnostic;
 use lux_core::id::NodeId;
 use lux_core::rt::SlotId;
 use lux_model::doc::graph::{
-    Graph, GraphKind, NodeInstance, ParamKey, PortKey, PortType, PortTypeSpec, TypeClass,
+    Elem, Graph, GraphKind, NodeInstance, ParamKey, PortKey, PortType, PortTypeSpec,
 };
 use lux_model::schema::kinds;
 use lux_model::{ParamPath, ParamTableBuilder};
@@ -22,9 +22,10 @@ use lux_stage::doc::Stage;
 use lux_stage::{CompiledStage, PixelSet};
 use smallvec::SmallVec;
 
+use crate::fold::FoldReport;
 use crate::fusion::{FusionConfig, FusionMode, FusionVertex, MaterializeReason, plan_fusion};
 use crate::instance::GraphOwner;
-use crate::ir::{InputBinding, IrBuilder, VmProgram};
+use crate::ir::{InputBinding, IrBuilder, Op, VmProgram};
 use crate::node::{ControlNode, CpuNode, KernelNode};
 use crate::nodes::structure::{GRAPH_INPUT, GRAPH_OUTPUT};
 use crate::params::{ParamRefs, ParamVal};
@@ -33,10 +34,7 @@ use crate::program::{
 };
 use crate::registry::{BuildRequest, BuiltNode, BuiltinOp, NodeDescriptor, NodeRegistry, NodeType};
 use crate::state::{SLOT_CUSTOM, SLOT_PIXELS, StateDecl, StateInit};
-use crate::types::{
-    Conversion, Rate, class_contains, class_default, conversion, domain_join, is_control,
-    is_pointwise, rate_of,
-};
+use crate::types::{Rate, class_default, is_control, is_pointwise, rate_of};
 
 /// Maximum frame or control registers of one program.
 const MAX_REGS: usize = u16::MAX as usize;
@@ -250,28 +248,29 @@ impl GraphCompiler {
         cx: &CompileCx<'_>,
         taps: &[(NodeId, smol_str::SmolStr)],
     ) -> CompiledInstance {
-        let split;
-        let has_fb = graph
-            .nodes
-            .values()
-            .any(|n| n.ty.0 == crate::feedback::FEEDBACK);
-        let has_bypass = graph.nodes.values().any(|n| n.bypass);
-        let graph = if has_fb || has_bypass {
-            let mut g = graph.clone();
-            if has_bypass {
-                crate::fold::fold_bypass(&mut g, cx.registry);
-            }
-            crate::feedback::split_feedback(&mut g);
-            split = g;
-            &split
+        // Shader nodes are typed by their source (02 §10): register this graph's shader types.
+        let (registry, shader_diags) = cx.registry.with_shader_nodes(graph);
+        let local;
+        let cx = if let std::borrow::Cow::Owned(r) = &registry {
+            local = CompileCx { registry: r, ..*cx };
+            &local
         } else {
-            graph
+            cx
         };
-        let mut a = Analysis::run(graph, cx);
+        let (prepared, mut fold) = prepare_graph(graph, cx.registry);
+        let graph = prepared.as_ref().unwrap_or(graph);
+        let mut a = Analysis::run(graph, cx.registry);
+        a.diags.extend(shader_diags);
         let pixels = cx.stage.table().len;
         if a.fatal {
-            return black_instance(graph, owner, pixels, a.diags);
+            // Still typed for `graph.types` (a schema or kind error does not hide the ports).
+            let types = Arc::new(analyze_types(graph, cx.registry));
+            let mut ci = black_instance(graph, owner, pixels, a.diags);
+            ci.program.types = types;
+            ci.program.fold = fold;
+            return ci;
         }
+        let types = Arc::new(a.resolved_types());
         let mut b = Builder::new(&a, owner, param_prefix, pixels, cx);
         b.build(&mut a, params);
         for (node, port) in taps {
@@ -288,16 +287,82 @@ impl GraphCompiler {
             };
             b.taps.push((*node, port.clone(), r));
         }
+        fold.selections = b.folded_selections;
+        fold.dead = a.dead_count();
         let mut ci = b.finish(a.diags);
-        ci.program.types = Arc::new(crate::infer::infer_types(graph, cx.registry));
+        ci.program.types = types;
+        ci.program.fold = fold;
         ci
     }
 
     /// Validation only (no build, no param allocation), for diagnostics.
     #[must_use]
     pub fn validate(&self, graph: &Graph, cx: &CompileCx<'_>) -> Vec<Diagnostic> {
-        Analysis::run(graph, cx).diags
+        let (registry, mut diags) = cx.registry.with_shader_nodes(graph);
+        let (prepared, _) = prepare_graph(graph, &registry);
+        diags.extend(Analysis::run(prepared.as_ref().unwrap_or(graph), &registry).diags);
+        diags
     }
+}
+
+/// The compiler's analysis diagnostics of `graph` without a stage (02 §19 `graph.diagnostics`):
+/// shader reflection, schema and kind checks, node resolution, edge validation, cycles and
+/// typing. Build-time diagnostics (selections, params needing the stage) are not included.
+///
+/// A `Library` graph is checked as the content it becomes once a subgraph node expands it
+/// (02 §4.3): it is never played on its own, so the "not playable" kind error (`E0501`) of
+/// [`GraphCompiler::compile`] does not apply to it here.
+#[must_use]
+pub fn check(graph: &Graph, registry: &NodeRegistry) -> Vec<Diagnostic> {
+    let (registry, mut diags) = registry.with_shader_nodes(graph);
+    let (prepared, _) = prepare_graph(graph, &registry);
+    let g = prepared.as_ref().unwrap_or(graph);
+    diags.extend(Analysis::run_kinds(g, &registry, Playable::OrLibrary).diags);
+    diags
+}
+
+/// Graph kinds an analysis accepts.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Playable {
+    /// Graphs the compiler plays (Content, Effect).
+    Only,
+    /// Those plus `Library` graphs (checked as the content they expand into).
+    OrLibrary,
+}
+
+impl Playable {
+    fn accepts(self, kind: GraphKind) -> bool {
+        match kind {
+            GraphKind::Content | GraphKind::Effect => true,
+            GraphKind::Library => self == Self::OrLibrary,
+            GraphKind::Control => false,
+        }
+    }
+}
+
+/// The compiler's typing phases on `graph` (no schema or graph-kind check, no build): the
+/// implementation of [`crate::infer::infer_types`].
+pub(crate) fn analyze_types(graph: &Graph, registry: &NodeRegistry) -> crate::infer::ResolvedTypes {
+    let (registry, _) = registry.with_shader_nodes(graph);
+    Analysis::typed(graph, &registry).resolved_types()
+}
+
+/// The compiler's private rewrite of `graph` (the fold phase [`crate::fold::fold_constants`],
+/// feedback splitting, inserted converters `crate::autoconv`), or `None` when the graph needs
+/// none, plus the fold phase's report.
+fn prepare_graph(graph: &Graph, registry: &NodeRegistry) -> (Option<Graph>, FoldReport) {
+    let has_fb = graph
+        .nodes
+        .values()
+        .any(|n| n.ty.0 == crate::feedback::FEEDBACK);
+    let mut g = graph.clone();
+    let fold = crate::fold::fold_constants(&mut g, registry);
+    if has_fb {
+        crate::feedback::split_feedback(&mut g);
+    }
+    let converted = crate::autoconv::insert_converters(&mut g, registry);
+    let changed = has_fb || converted || fold != FoldReport::default();
+    (changed.then_some(g), fold)
 }
 
 fn black_instance(
@@ -316,10 +381,12 @@ fn black_instance(
             nodes: Box::new([]),
             kernels: Arc::from(Vec::new()),
             textures: Box::new([]),
+            texel_tables: Box::new([]),
             inputs: Box::new([]),
             taps: Box::new([]),
             plan: Arc::default(),
             types: Arc::default(),
+            fold: FoldReport::default(),
             params: ParamLayout::default(),
             derived_len: 0,
             frame_regs: 0,
@@ -343,6 +410,8 @@ fn black_instance(
 struct InEdge {
     src: usize,
     port: usize,
+    /// Document edge (conflicts on one input resolve to the smallest id).
+    id: lux_core::id::EdgeId,
 }
 
 /// How a connected input receives its value.
@@ -367,6 +436,8 @@ struct FNode<'g> {
     inputs: Vec<Option<InEdge>>,
     params: Vec<Option<InEdge>>,
     in_types: Vec<Option<PortType>>,
+    /// Inferred type of every input, connected or not (`graph.types`).
+    in_expect: Vec<PortType>,
     in_conv: Vec<Conv>,
     param_conv: Vec<Conv>,
     out_types: Vec<PortType>,
@@ -382,7 +453,7 @@ impl FNode<'_> {
 
 struct Analysis<'g, 'c> {
     graph: &'g Graph,
-    cx: &'c CompileCx<'c>,
+    registry: &'c NodeRegistry,
     nodes: Vec<FNode<'g>>,
     order: Vec<usize>,
     output: Option<usize>,
@@ -391,16 +462,36 @@ struct Analysis<'g, 'c> {
 }
 
 impl<'g, 'c> Analysis<'g, 'c> {
-    fn run(graph: &'g Graph, cx: &'c CompileCx<'c>) -> Self {
-        let mut a = Self {
+    /// The typed analysis only (resolve, validate, cycles, schedule, infer): what
+    /// [`crate::infer::infer_types`] reports, for any graph kind.
+    fn typed(graph: &'g Graph, registry: &'c NodeRegistry) -> Self {
+        let mut a = Self::empty(graph, registry);
+        a.resolve();
+        a.validate_edges();
+        a.break_cycles();
+        a.schedule_order();
+        a.infer();
+        a
+    }
+
+    fn empty(graph: &'g Graph, registry: &'c NodeRegistry) -> Self {
+        Self {
             graph,
-            cx,
+            registry,
             nodes: Vec::with_capacity(graph.nodes.len()),
             order: Vec::new(),
             output: None,
             diags: Vec::new(),
             fatal: false,
-        };
+        }
+    }
+
+    fn run(graph: &'g Graph, registry: &'c NodeRegistry) -> Self {
+        Self::run_kinds(graph, registry, Playable::Only)
+    }
+
+    fn run_kinds(graph: &'g Graph, registry: &'c NodeRegistry, kinds: Playable) -> Self {
+        let mut a = Self::empty(graph, registry);
         let (kind, major) = kinds::GRAPH;
         if let Err(e) = graph.schema.check(kind, major) {
             a.diags
@@ -408,22 +499,18 @@ impl<'g, 'c> Analysis<'g, 'c> {
             a.fatal = true;
             return a;
         }
-        if graph.kind != GraphKind::Content {
+        if !kinds.accepts(graph.kind) {
             a.diags.push(a.graph_diag(Diagnostic::error(
                 "E0501",
                 format!(
-                    "{:?} graphs are not supported in M0 (Content only)",
+                    "{:?} graphs are not supported in M1 (Content and Effect only)",
                     graph.kind
                 ),
             )));
             a.fatal = true;
             return a;
         }
-        a.resolve();
-        a.validate_edges();
-        a.break_cycles();
-        a.schedule_order();
-        a.infer();
+        let mut a = Self::typed(graph, registry);
         a.find_output();
         a.dce();
         a
@@ -462,7 +549,7 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 );
                 self.diags.push(d);
             }
-            let ty = self.cx.registry.get(&inst.ty).cloned();
+            let ty = self.registry.get(&inst.ty).cloned();
             let mut vals = Vec::new();
             if let Some(t) = &ty {
                 let desc = t.descriptor();
@@ -540,6 +627,7 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 inputs: vec![None; n_in],
                 params: vec![None; n_p],
                 in_types: vec![None; n_in],
+                in_expect: Vec::new(),
                 in_conv: vec![Conv::Direct; n_in],
                 param_conv: vec![Conv::Direct; n_p],
                 out_types: outs,
@@ -627,18 +715,35 @@ impl<'g, 'c> Analysis<'g, 'c> {
             } else {
                 &mut self.nodes[t].inputs[slot]
             };
-            if target.is_some() {
-                let d = self.edge_diag(
-                    *key,
-                    Diagnostic::error(
-                        "E0104",
-                        "port already has an incoming edge (one edge per input); edge ignored",
-                    ),
-                );
-                self.diags.push(d);
-                continue;
-            }
-            *target = Some(InEdge { src: s, port });
+            // Invariant I1 (one edge per input): the smallest edge id wins, so the result
+            // never depends on the document's edge order.
+            let ignored = match *target {
+                Some(prev) if prev.id < *key => *key,
+                Some(prev) => {
+                    *target = Some(InEdge {
+                        src: s,
+                        port,
+                        id: *key,
+                    });
+                    prev.id
+                }
+                None => {
+                    *target = Some(InEdge {
+                        src: s,
+                        port,
+                        id: *key,
+                    });
+                    continue;
+                }
+            };
+            let d = self.edge_diag(
+                ignored,
+                Diagnostic::error(
+                    "E0104",
+                    "port already has an incoming edge (one edge per input); edge ignored",
+                ),
+            );
+            self.diags.push(d);
         }
     }
 
@@ -753,6 +858,14 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 PortTypeSpec::Lifted { elem_class, .. } => class_default(elem_class),
             }),
             None if outputs && key == "out" && ports.is_empty() => Some(PortType::Frame),
+            // Effect graphs default to `in: Frame → out: Frame` (02 §4.1).
+            None if !outputs
+                && key == "in"
+                && ports.is_empty()
+                && self.graph.kind == GraphKind::Effect =>
+            {
+                Some(PortType::Frame)
+            }
             None => None,
         }
     }
@@ -767,8 +880,9 @@ impl<'g, 'c> Analysis<'g, 'c> {
             .unwrap_or_else(|| "out".to_owned())
     }
 
-    /// Phases 3–5: type inference (var binding by domain join), conversion selection (only
-    /// Rasterize is inserted), rate check (E0301), required inputs (E0103).
+    /// Phases 3–5: type inference ([`crate::infer::node_types`]), conversion selection
+    /// (converter nodes were inserted by `crate::autoconv`; the rest are register bindings),
+    /// rate check (E0301), required inputs (E0103).
     fn infer(&mut self) {
         for oi in 0..self.order.len() {
             let v = self.order[oi];
@@ -804,70 +918,18 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 .iter()
                 .map(|e| e.and_then(|e| self.nodes[e.src].out_types.get(e.port).copied()))
                 .collect();
-            // Var bindings.
-            let mut bindings: SmallVec<[(u8, PortType); 2]> = SmallVec::new();
-            let mut var_ids: SmallVec<[(u8, TypeClass); 2]> = SmallVec::new();
-            for p in desc.inputs.iter().chain(desc.outputs.iter()) {
-                if let PortTypeSpec::Var { id, class }
-                | PortTypeSpec::Lifted {
-                    id,
-                    elem_class: class,
-                } = p.ty
-                    && !var_ids.iter().any(|(i, _)| *i == id.0)
-                {
-                    var_ids.push((id.0, class));
-                }
-            }
-            for &(var, class) in &var_ids {
-                let pointwise_class = matches!(class, TypeClass::Pointwise | TypeClass::Spatial);
-                let mut bound: Option<PortType> = None;
-                for (i, p) in desc.inputs.iter().enumerate() {
-                    let pv = match p.ty {
-                        PortTypeSpec::Var { id, .. } | PortTypeSpec::Lifted { id, .. } => id.0,
-                        PortTypeSpec::Exact(_) => continue,
-                    };
-                    if pv != var {
-                        continue;
-                    }
-                    let Some(t) = src_types.get(i).copied().flatten() else {
-                        continue;
-                    };
-                    if pointwise_class && !is_pointwise(t) {
-                        continue; // control sources promote later
-                    }
-                    bound = match bound {
-                        None => Some(t),
-                        Some(b) => match domain_join(b, t) {
-                            Some(j) => Some(j),
-                            None => Some(b), // reported as a mismatch on that edge below
-                        },
-                    };
-                }
-                let t = match bound {
-                    Some(t) if class_contains(class, t) => t,
-                    _ => class_default(class),
-                };
-                bindings.push((var, t));
-            }
-            let resolve = |spec: PortTypeSpec| -> PortType {
-                match spec {
-                    PortTypeSpec::Exact(t) => t,
-                    PortTypeSpec::Var { id, class }
-                    | PortTypeSpec::Lifted {
-                        id,
-                        elem_class: class,
-                    } => bindings
-                        .iter()
-                        .find(|(i, _)| *i == id.0)
-                        .map_or(class_default(class), |(_, t)| *t),
-                }
+            // Full inference (02 §6.3): the one typing of this node.
+            let iface = match iface_type {
+                Some(t) if is_in => crate::infer::Interface::Input(t),
+                Some(t) if is_out => crate::infer::Interface::Output(t),
+                _ => crate::infer::Interface::None,
             };
+            let typed =
+                crate::infer::node_types(desc, |i| src_types.get(i).copied().flatten(), iface);
+            self.nodes[v].in_expect.clone_from(&typed.inputs);
             // Input conversions.
             for (i, p) in desc.inputs.iter().enumerate() {
-                let mut expect = resolve(p.ty);
-                if is_out && i == 0 {
-                    expect = iface_type.unwrap_or(expect);
-                }
+                let expect = typed.inputs[i];
                 let Some(src) = src_types.get(i).copied().flatten() else {
                     self.nodes[v].inputs[i] = None;
                     if p.required && !self.nodes[v].disabled {
@@ -931,19 +993,7 @@ impl<'g, 'c> Analysis<'g, 'c> {
                     }
                 }
             }
-            // Output types.
-            let outs: Vec<PortType> = desc
-                .outputs
-                .iter()
-                .map(|p| {
-                    if is_in {
-                        iface_type.unwrap_or_else(|| resolve(p.ty))
-                    } else {
-                        resolve(p.ty)
-                    }
-                })
-                .collect();
-            self.nodes[v].out_types = outs;
+            self.nodes[v].out_types = typed.outputs;
         }
     }
 
@@ -957,30 +1007,103 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 ),
             ));
         }
-        match conversion(src, dst) {
-            Conversion::Same => Ok(Conv::Direct),
-            Conversion::Rasterize => Ok(Conv::Rasterize),
-            Conversion::Promote => {
-                let gray = src == PortType::Scalar
-                    && matches!(
-                        dst,
-                        PortType::Color | PortType::Field(_) | PortType::PixelSignal(_)
-                    );
-                Ok(if gray {
-                    Conv::Gray
-                } else if is_control(src) && is_pointwise(dst) {
-                    Conv::ControlToPixels
-                } else {
-                    Conv::Direct
-                })
-            }
-            Conversion::Incompatible => Err(Diagnostic::error(
+        // Driven by the full conversion matrix (02 §3.6): converters that need a node were
+        // inserted by `crate::autoconv` before analysis; the rest are binding details.
+        use crate::convert::{AutoConverter as A, plan_conversion};
+        let plan =
+            plan_conversion(src, dst).map_err(|e| Diagnostic::error(e.code(), e.to_string()))?;
+        let broadcast_gray = src == PortType::Scalar
+            && matches!(
+                dst,
+                PortType::Color
+                    | PortType::Vec2
+                    | PortType::Vec3
+                    | PortType::Vec4
+                    | PortType::Field(Elem::Color | Elem::Vec2 | Elem::Vec3)
+                    | PortType::PixelSignal(Elem::Color | Elem::Vec2 | Elem::Vec3)
+            );
+        match plan.chain.as_slice() {
+            [] | [A::Gray | A::VecToColor] if is_control(src) => Ok(if broadcast_gray {
+                Conv::Gray
+            } else if is_pointwise(dst) {
+                Conv::ControlToPixels
+            } else {
+                Conv::Direct
+            }),
+            [] => Ok(Conv::Direct),
+            [A::Rasterize] => Ok(Conv::Rasterize),
+            chain => Err(Diagnostic::error(
                 "E0201",
-                format!(
-                    "type mismatch: {src} cannot connect to {dst} (no implicit conversion in M0)"
-                ),
+                format!("{src} cannot connect to {dst} without converters {chain:?}"),
             )),
         }
+    }
+
+    /// The inference result in its published form ([`crate::infer::ResolvedTypes`]): every
+    /// input and output port of every typed node (in schedule order), the converter chain of
+    /// every edge (in document order) and the typing diagnostics.
+    fn resolved_types(&self) -> crate::infer::ResolvedTypes {
+        use crate::infer::{ResolvedPort, edge_plan};
+        let mut ports = Vec::new();
+        for &v in &self.order {
+            let n = &self.nodes[v];
+            let Some(desc) = n.desc() else { continue };
+            for (p, t) in desc.inputs.iter().zip(&n.in_expect) {
+                ports.push(ResolvedPort {
+                    node: n.id,
+                    port: PortKey::In(p.key.into()),
+                    ty: *t,
+                });
+            }
+            for (p, t) in desc.outputs.iter().zip(&n.out_types) {
+                ports.push(ResolvedPort {
+                    node: n.id,
+                    port: PortKey::Out(p.key.into()),
+                    ty: *t,
+                });
+            }
+        }
+        let index: HashMap<NodeId, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i))
+            .collect();
+        let edges = self
+            .graph
+            .edges
+            .iter()
+            .map(|(id, e)| {
+                let accepted = index.get(&e.to.node).and_then(|&t| {
+                    let n = &self.nodes[t];
+                    let PortKey::In(k) = &e.to.port else {
+                        return None;
+                    };
+                    let i = n.desc()?.input(k)?;
+                    let edge = n.inputs.get(i).copied().flatten()?;
+                    (edge.id == *id).then(|| {
+                        let src = self.nodes[edge.src].out_types.get(edge.port).copied()?;
+                        Some(edge_plan(src, *n.in_expect.get(i)?))
+                    })?
+                });
+                accepted.unwrap_or_else(crate::convert::ConversionPlan::same)
+            })
+            .collect();
+        crate::infer::ResolvedTypes {
+            ports: ports.into_boxed_slice(),
+            edges,
+            diagnostics: self.diags.clone(),
+        }
+    }
+
+    /// Typed nodes that DCE dropped from the schedule.
+    fn dead_count(&self) -> u32 {
+        let n = self
+            .nodes
+            .iter()
+            .filter(|n| n.ty.is_some() && !n.live)
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 
     fn find_output(&mut self) {
@@ -1174,6 +1297,8 @@ enum Value {
     Control(u16),
     /// Compile-time selection (index into `Builder::selections`).
     Selection(u32),
+    /// Texture register.
+    Texture(u16),
 }
 
 /// A step over virtual frame values (rewritten to registers after allocation).
@@ -1217,6 +1342,11 @@ enum VStep {
         state: u32,
         dst: u32,
     },
+    /// Effect-graph input `index` (`Step::InputFrame`).
+    Input {
+        index: u16,
+        frame: u32,
+    },
     FbWrite {
         state: u32,
         src: Option<u32>,
@@ -1228,6 +1358,14 @@ enum VStep {
         inputs: SmallVec<[Option<VRef>; 4]>,
         output: u32,
         state_node: Option<u16>,
+    },
+    /// Texels-domain kernel writing texture register `texture` (`Step::TexelKernel`).
+    Texel {
+        kernel: u16,
+        members: SmallVec<[u16; 8]>,
+        prepare: SmallVec<[u16; 8]>,
+        inputs: SmallVec<[Option<ValueRef>; 4]>,
+        texture: u16,
     },
 }
 
@@ -1270,6 +1408,8 @@ struct Builder<'a> {
     seed: u64,
     values: HashMap<(usize, usize), Value>,
     selections: Vec<PixelSet>,
+    /// Selection values evaluated at compile rate (fold report).
+    folded_selections: u32,
     raster_cache: HashMap<u32, u32>,
     fill_cache: HashMap<ValueRef, u32>,
     n_frames: u32,
@@ -1293,6 +1433,11 @@ struct Builder<'a> {
     derived_len: u32,
     state: Vec<StateDecl>,
     output: Option<u32>,
+    /// Interface keys of the Effect-graph frame inputs, by `Step::InputFrame` index.
+    inputs: Vec<smol_str::SmolStr>,
+    /// Texture registers and their texel-domain tables (`Step::TexelKernel`).
+    textures: Vec<crate::program::TextureDesc>,
+    texel_tables: Vec<Arc<lux_stage::PixelTable>>,
     diags: Vec<Diagnostic>,
 }
 
@@ -1313,6 +1458,7 @@ impl<'a> Builder<'a> {
             seed: a.graph.settings.seed,
             values: HashMap::new(),
             selections: Vec::new(),
+            folded_selections: 0,
             raster_cache: HashMap::new(),
             fill_cache: HashMap::new(),
             n_frames: 0,
@@ -1336,6 +1482,9 @@ impl<'a> Builder<'a> {
             derived_len: 0,
             state: Vec::new(),
             output: None,
+            inputs: Vec::new(),
+            textures: Vec::new(),
+            texel_tables: Vec::new(),
             diags: Vec::new(),
         }
     }
@@ -1359,6 +1508,19 @@ impl<'a> Builder<'a> {
         });
         self.feedback.insert(of, i);
         Some(i)
+    }
+
+    /// `Step::InputFrame` index of the Effect-graph interface input `key` (allocated on
+    /// first use; at most `u16::MAX` inputs).
+    fn effect_input(&mut self, key: &str) -> Option<u16> {
+        let i = match self.inputs.iter().position(|k| k == key) {
+            Some(i) => i,
+            None => {
+                self.inputs.push(key.into());
+                self.inputs.len() - 1
+            }
+        };
+        u16::try_from(i).ok()
     }
 
     fn new_frame(&mut self) -> Option<u32> {
@@ -1428,7 +1590,7 @@ impl<'a> Builder<'a> {
                 self.fill_cache.insert(src, dst);
                 Some(dst)
             }
-            Value::Control(_) | Value::Selection(_) => None,
+            Value::Control(_) | Value::Selection(_) | Value::Texture(_) => None,
         }
     }
 
@@ -1614,6 +1776,7 @@ impl<'a> Builder<'a> {
                 }
                 Value::Control(_) => this.control_ref(e, conv).map(VRef::Ctl),
                 Value::Selection(_) => None,
+                Value::Texture(t) => Some(VRef::Ctl(ValueRef::Texture(t))),
             }
         };
 
@@ -1640,6 +1803,7 @@ impl<'a> Builder<'a> {
                 }
             }
             Some(BuiltNode::Selection(set)) => {
+                self.folded_selections += 1;
                 self.selections.push(set);
                 let idx = self.selections.len() as u32 - 1;
                 for port in 0..out_types.len() {
@@ -1672,11 +1836,21 @@ impl<'a> Builder<'a> {
             }
             Some(BuiltNode::Structural) => {
                 if desc.ty == GRAPH_INPUT {
-                    // M0 content graphs have nothing feeding interface inputs: black / zero.
+                    // Effect graphs (insert FX, 05 §6.2) read their interface frame inputs
+                    // from the caller (`Step::InputFrame`); content graphs have nothing
+                    // feeding interface inputs: black / zero.
+                    let effect_input = (a.graph.kind == GraphKind::Effect)
+                        .then(|| self.effect_input(&Analysis::key_param(&a.nodes[v])))
+                        .flatten();
                     for (port, t) in out_types.iter().enumerate() {
                         if is_pointwise(*t) {
                             if let Some(f) = self.new_frame() {
-                                self.render_steps.push(VStep::Clear { frame: f });
+                                match effect_input {
+                                    Some(index) if port == 0 => {
+                                        self.render_steps.push(VStep::Input { index, frame: f });
+                                    }
+                                    _ => self.render_steps.push(VStep::Clear { frame: f }),
+                                }
                                 self.values.insert((v, port), Value::Frame(f));
                             }
                         } else if let Some(c) = self.new_control() {
@@ -1706,6 +1880,65 @@ impl<'a> Builder<'a> {
                     inputs,
                     outputs,
                 });
+            }
+            Some(BuiltNode::Kernel(k)) if out_types.first() == Some(&PortType::Texture) => {
+                // Texels-domain kernel (`conv.field_to_tex`, 02 §7.1): the node and its
+                // upstream field kernels are re-lowered over the texel grid of a texture
+                // register.
+                let derived = k.derived_len();
+                let d_start = self.derived_len;
+                let inputs: SmallVec<[Option<VRef>; 4]> = (0..desc.inputs.len())
+                    .map(|i| input_vref(self, i, false))
+                    .collect();
+                self.recipes.insert(
+                    slot,
+                    KernelRecipe {
+                        inputs,
+                        params: (block_start, block_end - block_start),
+                        derived: (d_start, derived),
+                        refs: refs.clone(),
+                        cost: 0,
+                        neighbour: 0,
+                        stateful: false,
+                    },
+                );
+                self.derived_len += derived;
+                spec.derived = (d_start, d_start + derived);
+                spec.kind = NodeKind::Kernel;
+                let w = refs.index("width").clamp(1, 4096);
+                let h = refs.index("height").clamp(1, 4096);
+                match self.lower_texel(slot, &*k) {
+                    Ok((prog, ext)) => match (
+                        u16::try_from(self.kernels.len()),
+                        u16::try_from(self.textures.len()),
+                    ) {
+                        (Ok(kernel), Ok(texture)) => {
+                            self.kernels.push(prog);
+                            self.textures
+                                .push(crate::program::TextureDesc { w, h, mips: true });
+                            self.texel_tables.push(Arc::new(texel_table(
+                                self.cx.stage.table(),
+                                w,
+                                h,
+                            )));
+                            self.render_steps.push(VStep::Texel {
+                                kernel,
+                                members: smallvec::smallvec![slot],
+                                prepare: smallvec::smallvec![slot],
+                                inputs: ext,
+                                texture,
+                            });
+                            self.values.insert((v, 0), Value::Texture(texture));
+                        }
+                        _ => disabled = true,
+                    },
+                    Err(d) => {
+                        let d = self.node_diag(node_id, d);
+                        self.diags.push(d);
+                        disabled = true;
+                    }
+                }
+                imp = NodeImpl::Kernel(k);
             }
             Some(BuiltNode::Kernel(k)) => {
                 let derived = k.derived_len();
@@ -2043,6 +2276,128 @@ impl<'a> Builder<'a> {
 
     /// Lowers the members of one fusion group (topological, root last) into one program.
     /// Returns the program and the kernel input ports (external values).
+    /// Lowers the texel kernel rooted at kernel node `root` (a `Texture`-output kernel): the
+    /// root and, recursively, every upstream kernel feeding it through frames are re-lowered
+    /// into one program evaluated over a texel table. Upstream values must be pure fields:
+    /// no materialized non-kernel frames, masks, per-pixel state or neighbour reads.
+    fn lower_texel(
+        &self,
+        root: u16,
+        root_impl: &dyn KernelNode,
+    ) -> Result<(VmProgram, SmallVec<[Option<ValueRef>; 4]>), Diagnostic> {
+        let not_texel = |why: &str| {
+            Diagnostic::error(
+                "E0202",
+                format!("field is not texel-evaluable ({why}); it cannot become a texture"),
+            )
+        };
+        let producer: HashMap<u32, u16> = self
+            .render_steps
+            .iter()
+            .filter_map(|s| match s {
+                VStep::Kernel { node, output, .. } => Some((*output, *node)),
+                _ => None,
+            })
+            .collect();
+        // Post-order DFS: members in dependency order.
+        let mut order: Vec<u16> = Vec::new();
+        let mut stack: Vec<(u16, bool)> = vec![(root, false)];
+        while let Some((n, done)) = stack.pop() {
+            if done {
+                if !order.contains(&n) {
+                    order.push(n);
+                }
+                continue;
+            }
+            if order.contains(&n) {
+                continue;
+            }
+            let recipe = self
+                .recipes
+                .get(&n)
+                .ok_or_else(|| not_texel("an upstream node is not a kernel"))?;
+            stack.push((n, true));
+            for r in recipe.inputs.iter().flatten() {
+                if let VRef::Frame(f) = r {
+                    let p = producer
+                        .get(f)
+                        .copied()
+                        .ok_or_else(|| not_texel("a materialized frame feeds it"))?;
+                    stack.push((p, false));
+                }
+            }
+            if order.len() + stack.len() > 256 {
+                return Err(not_texel("the upstream field is too large"));
+            }
+        }
+        let mut b = IrBuilder::fused();
+        let mut ext: SmallVec<[Option<ValueRef>; 4]> = SmallVec::new();
+        let mut vals: HashMap<u16, [crate::ir::Val; 5]> = HashMap::new();
+        let mut last = None;
+        for &n in &order {
+            let recipe = self
+                .recipes
+                .get(&n)
+                .ok_or_else(|| not_texel("an upstream node is not a kernel"))?;
+            let k: &dyn KernelNode = if n == root {
+                root_impl
+            } else {
+                match self.impls.get(usize::from(n)) {
+                    Some(NodeImpl::Kernel(k)) => &**k,
+                    _ => return Err(not_texel("an upstream node is not a kernel")),
+                }
+            };
+            let mut bindings: SmallVec<[InputBinding; 4]> = SmallVec::new();
+            for r in &recipe.inputs {
+                bindings.push(match r {
+                    None => InputBinding::None,
+                    Some(VRef::Frame(f)) => {
+                        let p = producer.get(f).copied().unwrap_or(u16::MAX);
+                        let x = vals
+                            .get(&p)
+                            .copied()
+                            .ok_or_else(|| not_texel("a materialized frame feeds it"))?;
+                        InputBinding::Inline(x)
+                    }
+                    Some(VRef::Ctl(c)) => {
+                        let port = match ext.iter().position(|e| *e == Some(*c)) {
+                            Some(p) => p,
+                            None => {
+                                ext.push(Some(*c));
+                                ext.len() - 1
+                            }
+                        };
+                        let port = u16::try_from(port)
+                            .map_err(|_| Diagnostic::error("E0403", "too many kernel inputs"))?;
+                        binding_of(Some(VRef::Ctl(*c)), port)
+                    }
+                });
+            }
+            b.begin_node(&bindings, recipe.params, recipe.derived);
+            k.lower(&mut b, &recipe.refs)?;
+            let out = b
+                .take_output()
+                .ok_or_else(|| Diagnostic::error("E0403", "texel member set no output"))?;
+            vals.insert(n, out);
+            last = Some(out);
+        }
+        let out = last.ok_or_else(|| Diagnostic::error("E0403", "empty texel kernel"))?;
+        b.output(out);
+        let prog = b.finish()?;
+        let pixel_bound = prog.varying.iter().any(|i| {
+            matches!(
+                i.op,
+                Op::Mask | Op::StLoad | Op::StStore | Op::FrameIn | Op::FrameLoadAt
+            )
+        });
+        if pixel_bound {
+            return Err(not_texel(
+                "it reads per-pixel tables, state or materialized frames",
+            ));
+        }
+        Ok((prog, ext))
+    }
+
     fn lower_group(
         &self,
         nodes: &[u32],
@@ -2133,7 +2488,7 @@ impl<'a> Builder<'a> {
             };
         for (s, st) in vsteps.iter().enumerate() {
             match st {
-                VStep::Control { .. } => {}
+                VStep::Control { .. } | VStep::Texel { .. } => {}
                 VStep::Kernel { inputs, output, .. }
                 | VStep::Fused { inputs, output, .. }
                 | VStep::Cpu {
@@ -2172,6 +2527,7 @@ impl<'a> Builder<'a> {
                 VStep::Fill { dst, .. } => touch(*dst, s, true, &mut def, &mut last),
                 VStep::Clear { frame } => touch(*frame, s, true, &mut def, &mut last),
                 VStep::FbRead { dst, .. } => touch(*dst, s, true, &mut def, &mut last),
+                VStep::Input { frame, .. } => touch(*frame, s, true, &mut def, &mut last),
                 VStep::FbWrite { src, .. } => {
                     if let Some(f) = src {
                         touch(*f, s, false, &mut def, &mut last);
@@ -2314,6 +2670,23 @@ impl<'a> Builder<'a> {
                         state,
                         src: src.map(fr),
                     },
+                    VStep::Input { index, frame } => Step::InputFrame {
+                        index,
+                        dst: fr(frame),
+                    },
+                    VStep::Texel {
+                        kernel,
+                        members,
+                        prepare,
+                        inputs,
+                        texture,
+                    } => Step::TexelKernel {
+                        kernel,
+                        members,
+                        prepare,
+                        inputs,
+                        texture,
+                    },
                 });
             }
         }
@@ -2351,7 +2724,7 @@ impl<'a> Builder<'a> {
             &crate::plan::PlanInput {
                 steps: &steps,
                 frame_regs,
-                textures: &[],
+                textures: &self.textures,
                 output,
                 pinned: &pinned,
                 state_keys: &state_keys,
@@ -2367,11 +2740,13 @@ impl<'a> Builder<'a> {
             steps: steps.into_boxed_slice(),
             nodes: self.nodes.into_boxed_slice(),
             kernels: kernels.into(),
-            textures: Box::new([]),
-            inputs: Box::new([]),
+            textures: std::mem::take(&mut self.textures).into_boxed_slice(),
+            texel_tables: std::mem::take(&mut self.texel_tables).into_boxed_slice(),
+            inputs: std::mem::take(&mut self.inputs).into_boxed_slice(),
             taps,
             plan: Arc::new(plan),
             types: Arc::new(crate::infer::ResolvedTypes::default()),
+            fold: FoldReport::default(),
             params: ParamLayout {
                 block_len: self.defaults.len() as u32,
                 slots: self.param_slots.into_boxed_slice(),
@@ -2396,6 +2771,38 @@ impl<'a> Builder<'a> {
 
 /// Drops kernels no step references (single-node programs replaced by fused ones) and
 /// renumbers the steps' kernel indices.
+/// Texel-domain pixel table of a `w × h` texture: texel centres mapped through the inverse of
+/// the default planar canvas projection (texture u → stage X, v → stage Y over the stage
+/// bounds; z at the bounds' centre). Topology attributes are zero.
+fn texel_table(stage: &lux_stage::PixelTable, w: u32, h: u32) -> lux_stage::PixelTable {
+    let mut t = lux_stage::PixelTable::empty();
+    let n = (w as usize) * (h as usize);
+    let b = stage.bounds;
+    let mut pos = lux_core::AlignedBuf::filled(n, [0.0f32; 4]);
+    let zc = 0.5 * (b.min[2] + b.max[2]);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            let i = y * w as usize + x;
+            let r = crate::ir::math::unit(crate::ir::math::pcg(i as u32 ^ 0x7e57_7e57));
+            pos[i] = [
+                b.min[0] + u * (b.max[0] - b.min[0]),
+                b.min[1] + v * (b.max[1] - b.min[1]),
+                zc,
+                r,
+            ];
+        }
+    }
+    t.len = n as u32;
+    t.padded_len = n as u32;
+    t.pos = pos;
+    t.topo = lux_core::AlignedBuf::filled(n, [0u32; 4]);
+    t.flags = lux_core::AlignedBuf::filled(n, 0u8);
+    t.bounds = b;
+    t
+}
+
 fn compact_kernels(steps: &mut [Step], kernels: Vec<VmProgram>) -> Vec<VmProgram> {
     let mut map = vec![u16::MAX; kernels.len()];
     let mut used = vec![false; kernels.len()];

@@ -25,18 +25,21 @@ use lux_render::GraphRuntime;
 use lux_stage::{CompiledStage, LayoutJson};
 
 use crate::gpu_show::GpuShow;
+use crate::node_tap::NodeTapBinding;
 use crate::preview_bus::PreviewInput;
 use crate::readback::ReadbackInput;
 
-/// A live graph instance of the show (M0: one fixed clip per content track).
+/// A live graph instance of the show: a clip of a track (clip slots or the M0 fixed clip) or
+/// an insert effect (05-6, 05-14).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgramInstance {
-    /// Owner (`Clip { track, clip, voice: 0 }` in M0).
+    /// Owner (`Clip { track, clip, voice: 0 }`, `Insert { insert }`, or the never-mixed
+    /// `Preview { session, graph }` of an open `node_tap`).
     pub owner: GraphOwner,
     /// `hash(owner)`.
     pub id: GraphInstanceId,
-    /// Track the instance plays on.
-    pub track: TrackId,
+    /// Track the instance plays on (`None`: bus and master inserts).
+    pub track: Option<TrackId>,
     /// Index into `CompiledShow.graphs`.
     pub program: u32,
     /// First index of this instance's state in the `StateStore`.
@@ -70,6 +73,10 @@ pub struct CompiledShow {
     /// Backend this epoch renders on (owner: gpu). `Gpu` only when the swap carries a
     /// [`GpuShow`]; any fallback is in `diagnostics`.
     pub backend: BackendKind,
+    /// `node_tap` preview bindings (owner: tap, 01-10): slot → tapped value of a primary
+    /// and/or preview instance. Render fills the subscribed ones each tick
+    /// ([`crate::node_tap::fill_node_taps`]).
+    pub node_taps: Arc<[NodeTapBinding]>,
 }
 
 impl CompiledShow {
@@ -101,7 +108,7 @@ pub struct ShowSwap {
     /// Fresh state objects (len = keys.len(); `None` for carried). After the swap: the
     /// previous store's leftovers.
     pub new_states: Box<[Option<StateObj>]>,
-    /// `(old, new)` state migrations (always empty in M0: no `migrate_into`).
+    /// `(old, new)` state migrations (02 §8.5; the same pairs as `state_plan.migrate`).
     pub migrations: Box<[(u32, u32)]>,
     /// Per-pixel state remap of a topology change (M1e, `crate::remap`); `None` otherwise.
     pub pixel_remap: Option<crate::remap::PixelRemapSwap>,

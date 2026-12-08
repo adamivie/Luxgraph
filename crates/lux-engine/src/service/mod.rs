@@ -107,22 +107,33 @@ impl EngineHandle for EngineLink {
 pub struct RegistryCatalog(pub Arc<NodeRegistry>);
 
 impl RegistryCatalog {
-    fn param(&self, type_id: &str, param: &str) -> Result<&ParamDescriptor, ParamCheckError> {
-        let ty = self
-            .0
-            .get(&NodeTypeRef(type_id.into()))
-            .ok_or(ParamCheckError::UnknownType)?;
-        ty.descriptor()
-            .params
-            .iter()
-            .find(|p| p.key == param)
-            .ok_or(ParamCheckError::UnknownParam)
+    fn param(&self, type_id: &str, param: &str) -> Result<ParamDescriptor, ParamCheckError> {
+        let find = |d: &lux_graph::NodeDescriptor| {
+            d.params
+                .iter()
+                .find(|p| p.key == param)
+                .cloned()
+                .ok_or(ParamCheckError::UnknownParam)
+        };
+        if let Some(ty) = self.0.get(&NodeTypeRef(type_id.into())) {
+            return find(ty.descriptor());
+        }
+        // Shader node types are prepared by `prepare_shader` (02 §10).
+        let ty = lux_graph::shader_node::cached(type_id).ok_or(ParamCheckError::UnknownType)?;
+        find(lux_graph::NodeType::descriptor(ty.as_ref()))
     }
 }
 
 impl NodeCatalog for RegistryCatalog {
     fn has_type(&self, type_id: &str) -> bool {
         self.0.get(&NodeTypeRef(type_id.into())).is_some()
+            || lux_graph::shader_node::cached(type_id).is_some()
+    }
+
+    fn prepare_shader(&self, source: &str) -> Result<String, String> {
+        lux_graph::shader_node::prepare(source)
+            .map(|t| lux_graph::NodeType::descriptor(t.as_ref()).ty.to_owned())
+            .map_err(|e| format!("E0701: {e}"))
     }
 
     fn param_default(&self, type_id: &str, param: &str) -> Option<Value> {
@@ -165,10 +176,22 @@ fn components(kind: &ParamKind) -> usize {
 fn slot_json(kind: &ParamKind, v: [f32; 4]) -> Value {
     let n = components(kind);
     if n == 1 {
-        Value::from(f64::from(v[0]))
+        f32_json(v[0])
     } else {
-        Value::Array(v[..n].iter().map(|x| Value::from(f64::from(*x))).collect())
+        Value::Array(v[..n].iter().map(|x| f32_json(*x)).collect())
     }
+}
+
+/// JSON number of an `f32` param component: the shortest decimal that round-trips the `f32`
+/// (`0.4`, not the widened `0.4000000059604645`), so documents and saved files keep the
+/// values users typed and an unchanged value compares equal to its request.
+fn f32_json(x: f32) -> Value {
+    // `f32`'s `Display` is the shortest round-trip form; it always parses as an `f64`.
+    let shortest = x
+        .to_string()
+        .parse::<f64>()
+        .unwrap_or_else(|_| f64::from(x));
+    Value::from(shortest)
 }
 
 /// Canonical document JSON (02 §4.1 `ParamValue`) of a decoded value. `request` keeps the
@@ -178,7 +201,7 @@ fn canonical_param_json(kind: &ParamKind, v: &ParamVal, request: Option<&Value>)
         ParamVal::Text(t) => return Value::from(t.as_str()),
         ParamVal::Num(v) => *v,
     };
-    let num = |x: f32| Value::from(f64::from(x));
+    let num = f32_json;
     #[allow(clippy::cast_possible_truncation)] // clamped to the kind's i32 / u32 range
     let int = |x: f32| Value::from(x.round() as i64);
     match kind {
@@ -194,7 +217,7 @@ fn canonical_param_json(kind: &ParamKind, v: &ParamVal, request: Option<&Value>)
         }
         ParamKind::Color { .. } => match request {
             Some(Value::Object(_)) => serde_json::json!({
-                "r": f64::from(v[0]), "g": f64::from(v[1]), "b": f64::from(v[2]), "w": f64::from(v[3])
+                "r": f32_json(v[0]), "g": f32_json(v[1]), "b": f32_json(v[2]), "w": f32_json(v[3])
             }),
             Some(Value::Array(a)) if a.len() == 3 => {
                 Value::Array(v[..3].iter().map(|x| num(*x)).collect())
@@ -269,6 +292,14 @@ mod registry_catalog_tests {
             .check_param("lux.gen.solid@1", "intensity", &json!(0.1))
             .unwrap();
         assert!(!r.clamped, "f32 widening is not a clamp");
+        // Stored and live values keep the typed decimal, not the widened f32.
+        assert_eq!(r.stored, json!(0.1));
+        assert_eq!(r.live, Some(json!(0.1)));
+        let r = c
+            .check_param("lux.gen.solid@1", "color", &json!([0.4, 0.3, 0.7, 0.0]))
+            .unwrap();
+        assert_eq!(r.stored, json!([0.4, 0.3, 0.7, 0.0]));
+        assert!(!r.clamped);
 
         // Non-modulatable enum: canonical key, compile-rate (no live value).
         let r = c

@@ -10,21 +10,81 @@ use std::sync::Arc;
 
 use lux_model::doc::mixer::TrackScope;
 use lux_model::doc::stage::Stage;
-use lux_stage::PixelTable;
+use lux_stage::{CompiledStage, PixelTable};
 
-use crate::compile::ScopeResolver;
+/// Why a track scope could not be turned into a mask (becomes an `E05-SCOPE` diagnostic; the
+/// strip is then silent, a scope never leaks).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ScopeError {
+    /// The resolver cannot evaluate this scope (unknown selection target, canvas not
+    /// available, ...).
+    #[error("{0}")]
+    Unresolved(String),
+    /// The mask does not have one weight per stage pixel.
+    #[error("the mask has {got} weights for {want} stage pixels")]
+    Length {
+        /// Weights returned.
+        got: usize,
+        /// Stage pixels.
+        want: usize,
+    },
+}
 
-/// [`ScopeResolver`] over a document stage and its compiled pixel table.
+/// Narrow interface through which the mixer compile turns a [`TrackScope`] into a per-pixel
+/// weight mask (05 §6.1). [`SelectionScopes`] is the working default (stage selections plus
+/// spatial feather); stage canvases (M1e) plug in another implementation through a
+/// [`StageScopesProvider`] without touching the mixer.
+pub trait StageScopes {
+    /// One weight in `[0, 1]` per stage pixel (`scope.canvas` and `scope.stage` are already
+    /// normalised away by the caller: masks depend on the selection, `invert` and the
+    /// feather only).
+    ///
+    /// # Errors
+    /// [`ScopeError`] if the scope cannot be resolved.
+    fn mask(&self, scope: &TrackScope) -> Result<Arc<[f32]>, ScopeError>;
+}
+
+/// Builds the [`StageScopes`] of one show compile from the compiled stage (Compiler thread).
+/// The engine holds one provider for its lifetime ([`DefaultScopes`] unless replaced).
+pub trait StageScopesProvider: Send + Sync + std::fmt::Debug {
+    /// The resolver for this compile's stage.
+    fn scopes<'a>(
+        &'a self,
+        stage: &'a Stage,
+        compiled: &'a CompiledStage,
+    ) -> Box<dyn StageScopes + 'a>;
+}
+
+/// The default provider: [`SelectionScopes`] over the compiled pixel table.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct DefaultScopes;
+
+impl StageScopesProvider for DefaultScopes {
+    fn scopes<'a>(
+        &'a self,
+        stage: &'a Stage,
+        compiled: &'a CompiledStage,
+    ) -> Box<dyn StageScopes + 'a> {
+        Box::new(SelectionScopes {
+            stage,
+            table: compiled.table(),
+        })
+    }
+}
+
+/// [`StageScopes`] over a document stage and its compiled pixel table: the selection
+/// (03 §7.4), optionally inverted, with a spatial feather (see the module docs).
 #[derive(Clone, Copy, Debug)]
-pub struct StageScopes<'a> {
+pub struct SelectionScopes<'a> {
     /// Stage document (selection names, tags).
     pub stage: &'a Stage,
     /// Compiled pixel table (resolution and positions).
     pub table: &'a PixelTable,
 }
 
-impl ScopeResolver for StageScopes<'_> {
-    fn mask(&self, scope: &TrackScope) -> Result<Arc<[f32]>, String> {
+impl StageScopes for SelectionScopes<'_> {
+    fn mask(&self, scope: &TrackScope) -> Result<Arc<[f32]>, ScopeError> {
         let n = self.table.len as usize;
         let set = lux_stage::resolve(&scope.selection, self.stage, self.table);
         let mut inside = vec![false; n];
@@ -41,7 +101,7 @@ impl ScopeResolver for StageScopes<'_> {
         }
         let pos: Vec<[f32; 3]> = (0..n)
             .map(|i| {
-                let p = self.table.pos[i];
+                let p = self.table.pos.get(i).copied().unwrap_or([0.0; 4]);
                 [p[0], p[1], p[2]]
             })
             .collect();

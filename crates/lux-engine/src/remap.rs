@@ -84,7 +84,18 @@ pub fn plan_pixel_remap(
         return None;
     }
     let carried_old: HashMap<u32, u32> = planned.plan.carry.iter().map(|&(o, n)| (n, o)).collect();
-    let mut used_old: HashSet<u32> = planned.plan.carry.iter().map(|&(o, _)| o).collect();
+    // A per-pixel state whose signature changed (02 §8.5) also has a migration entry, which
+    // would copy the overlapping prefix (identity pixel remap). The remap job replaces it: rows
+    // follow their pixels and rows without a source keep the initial value.
+    let migrated_old: HashMap<u32, u32> =
+        planned.plan.migrate.iter().map(|&(o, n)| (n, o)).collect();
+    let mut used_old: HashSet<u32> = planned
+        .plan
+        .carry
+        .iter()
+        .chain(planned.plan.migrate.iter())
+        .map(|&(o, _)| o)
+        .collect();
     let mut by_slot: HashMap<(u64, u128, u16), u32> = HashMap::new();
     for (i, k) in prev_keys.iter().enumerate() {
         if k.slot == SLOT_PIXELS
@@ -110,9 +121,12 @@ pub fn plan_pixel_remap(
                 uncarry.insert(ni);
                 o
             }
-            None => match by_slot.get(&(key.instance.0, key.node.to_u128(), key.slot)) {
-                Some(&o) if used_old.insert(o) => o,
-                _ => continue,
+            None => match migrated_old.get(&ni) {
+                Some(&o) => o,
+                None => match by_slot.get(&(key.instance.0, key.node.to_u128(), key.slot)) {
+                    Some(&o) if used_old.insert(o) => o,
+                    _ => continue,
+                },
             },
         };
         jobs.push(PixelRemapJob {
@@ -149,6 +163,21 @@ pub fn plan_pixel_remap(
     }
     if jobs.is_empty() {
         return None;
+    }
+    let remapped: HashSet<u32> = jobs.iter().map(|j| j.new).collect();
+    if planned
+        .plan
+        .migrate
+        .iter()
+        .any(|(_, n)| remapped.contains(n))
+    {
+        planned.plan.migrate = planned
+            .plan
+            .migrate
+            .iter()
+            .copied()
+            .filter(|(_, n)| !remapped.contains(n))
+            .collect();
     }
     Some(PixelRemapSwap {
         remap,
@@ -218,6 +247,7 @@ mod tests {
             keys: vec![key(1, 1)].into_boxed_slice(),
             carry: Box::default(),
             reset: vec![0].into_boxed_slice(),
+            migrate: Box::default(),
         };
         let _ = live.install(
             &plan,

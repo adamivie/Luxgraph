@@ -1,9 +1,10 @@
 # Running LuxGraph (M0 + M1)
 
 This page covers how to run the app (engine + Studio in the browser), build the workspace, run
-the `examples/first-light` demo, watch it with the `lux-recv` virtual receiver, and what every
-`lux-engine` flag does. For the crate map and
-cross-crate contracts, see [`M0-interfaces.md`](M0-interfaces.md).
+the `examples/first-light` demo and the `examples/neon-garden` M1d showcase, watch them with the
+`lux-recv` virtual receiver, and what every `lux-engine` flag does. For the crate map and
+cross-crate contracts, see [`M0-interfaces.md`](M0-interfaces.md) and
+[`M1d-interfaces.md`](M1d-interfaces.md).
 
 ## 0. Run the app
 
@@ -87,7 +88,7 @@ time (fixed UDP ports). `LUX_ENGINE_BIN` / `LUX_RECV_BIN` select other binaries 
 
 ## 1. Build
 
-You need a stable Rust toolchain (MSRV 1.88; `rust-toolchain.toml` selects `stable`).
+`rust-toolchain.toml` pins Rust 1.97.0 (MSRV `rust-version = "1.88"` in `Cargo.toml`).
 
 ```sh
 cargo build --release -p lux-engine -p lux-recv
@@ -98,10 +99,18 @@ To run the checks CI runs:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo test -p lux-engine --test zero_alloc   # the blocking steady-state zero-allocation gate
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo +stable clippy --workspace --all-targets -- -D warnings   # newest stable (non-blocking in CI)
+LUX_REQUIRE_GPU=1 cargo test --workspace --all-targets --locked  # Linux with lavapipe, see §9
+cargo test --workspace --doc --locked
+cargo test --release -p lux-engine --test zero_alloc   # the blocking steady-state zero-allocation gate
+pnpm -C apps/studio lint && pnpm -C apps/studio typecheck && pnpm -C apps/studio test
 ```
+
+The protocol and node-descriptor TypeScript bindings (`apps/studio/src/gen/proto.ts`,
+`nodes.ts`) are generated from the Rust types. `cargo test -p lux-api --test generated` fails
+when they are stale; regenerate them with `LUX_UPDATE_GEN=1 cargo test -p lux-api --test
+generated`.
 
 ## 2. The demo project: `examples/first-light`
 
@@ -234,12 +243,21 @@ Global flag: `--log FILTER` (or `LUX_LOG`), a `tracing` filter such as
 | `run` | `--web-ui` | Serve the discovered Studio build at `/` (§0) |
 | `pair` | `--role R`, `--name N`, `--ttl S` | Print a single-use pairing code for a new device (§8); `--port`, `--url`, `--token` select the engine as for `ctl` |
 
-Live parameter paths (M0) are listed below; `validate --list-params` prints the exact ones.
+Live parameter paths are listed below; `validate --list-params` prints the exact ones.
 
-* `/master/intensity`
-* `/tracks/{track}/mixer/{opacity|intensity|blend|mute}`. `blend` takes `Normal`, `Add`,
-  `Multiply`, `Screen` or `Max`.
-* `/tracks/{track}/clips/{clip}/graph/nodes/{node}/params/{key}`
+* `/master/intensity`, `/master/flash`, `/master/ftb` (fade to black)
+* `/tracks/{track}/mixer/{opacity|intensity|blend|mute|solo}` and `/tracks/{track}/flash`.
+  `blend` takes the 05 §5.3 modes (`Normal`, `Add`, `Multiply`, `Screen`, `Max`, `Min`,
+  `Subtract`, `Difference`, `Overlay`, `SoftLight`, `HardLight`, `Exclusion`, `Mask`,
+  `InverseMask`, `AlphaMask`, `Htp`, `Ltp`).
+* `/tracks/{track}/mixer/send/{bus}`: send amount; `/buses/{bus}/mixer/…` as for tracks.
+* `/tracks/{track}/session/slot`: the clip-slot launcher of a track with clip slots
+  (`0` = stop, `n` = launch slot `n − 1`, quantized by `launch_quantize`).
+* `/tracks/{track}/inserts/{insert}/{bypass|mix}`, `/buses/{bus}/inserts/{insert}/…`,
+  `/master/inserts/{insert}/…`: insert effects (05 §3.4).
+* `/tracks/{track}/clips/{clip}/graph/nodes/{node}/params/{key}`: clip graphs. Inserts use
+  `{/tracks/{t} | /buses/{b} | /master}/inserts/{i}/graph/nodes/…`. Nodes inside a subgraph
+  have derived ids (`hash(host, inner)`, `lux_model::doc::graph::derived_node_id`).
 * `/outputs/{controller}/brightness` and `/outputs/{controller}/ports/{index}/brightness`
 
 Environment variables:
@@ -418,13 +436,25 @@ The CPU backend is the reference and is always available. With `--gpu auto` (the
 `--gpu off` (the default for `render-frames`, whose output must be bit-reproducible against
 the M0 goldens) never touches the GPU.
 
-On the GPU backend each clip instance is compiled to WGSL kernels; the control part of a graph
-(LFOs, envelopes, parameter math) still runs on the CPU every tick and is uploaded with the
-frame. Instances the GPU path cannot run (texture nodes, unsupported steps) fall back to the CPU
-per instance and are uploaded as frames (`W01-GPU-BUILD` info diagnostic). Mixer inserts force
-the whole show onto the CPU in M1d. Live output uses pipelined readback: the LED frame is one
-render tick behind the GPU submit, and Render never waits on the GPU. Offline rendering uses a
-synchronous readback.
+On the GPU backend each clip and insert instance is compiled to WGSL kernels; the control part
+of a graph (LFOs, envelopes, parameter math) still runs on the CPU every tick and is uploaded
+with the frame. Feedback pairs run on the GPU too (their history restarts black after a
+recompile; the CPU carries it). Instances the GPU path cannot run fall back to the CPU per
+instance and are uploaded as frames, reported as `I01-GPU-FALLBACK`:
+
+* graphs with Texture steps (`conv.field_to_tex`, `conv.project`, `field.tex_as_field`);
+* graphs with CPU nodes (`gen.fire`);
+* a graph with a `node_tap` preview open (§10).
+
+Insert effects are recorded by the GPU mixer at their position in the chain, followed by the
+dry/wet blend. An insert whose graph needs the CPU makes the whole show build for the CPU
+(`W01-GPU-BUILD` names it). Meters are reduced on the GPU and downloaded with the frame.
+`engine.status.backend` reports `cpu` or `gpu`, the adapter, and why the CPU is used. Live
+output uses pipelined readback: the LED frame is one render tick behind the GPU submit, and
+Render never waits on the GPU. Offline rendering uses a synchronous readback.
+
+User WGSL shader nodes have no GPU lowering yet: on both backends they output transparent black
+and report `W0702` (M1d-interfaces V4).
 
 Device loss is one-way: Render holds the last good frame, Control recompiles the show for the
 CPU and the engine stays on the CPU until restart.
@@ -452,7 +482,78 @@ split into encoder/record/submit. `LUX_EDIT_STORM_SECS` shortens it. On lavapipe
 are expected and only reported, because lavapipe runs the GPU work inside the submit.
 `MESA_VK_ENABLE_SUBMIT_THREAD=1` gives it a hardware-like asynchronous queue.
 
-## 10. Stage edits, patching, identify and test patterns (M1e)
+## 10. M1d over the API
+
+Everything below goes through the same WebSocket session as §7 (and through `lux-engine ctl`).
+
+| What | How |
+|---|---|
+| Meters | `sub.add {"topic": "meters"}`: latest-wins `MetersMsg { epoch, strips: [{ path, levels: { mean, peak, color } }], master_pre, master_post }`, one strip per track and bus, named by document path (`/tracks/{t}`, `/buses/{b}`). `master.meters: false` in `mixer.json` turns them off |
+| Clip slots | `live.set {"path": "/tracks/{t}/session/slot", "value": n}` launches slot `n − 1` (`0` stops); every playable clip of every slot is its own graph instance. Slot grid edits: `cmd.apply` with the mixer commands `add_clip_slot`, `remove_clip_slot`, `set_slot_clip` |
+| Inserts, scope | `live.set` on `…/inserts/{i}/bypass` and `…/mix`; `set_scope` (selection, feather) is a mixer command |
+| Tempo | `transport.set_bpm {"bpm": 128}` and `transport.tap_tempo {}` write `/project/settings/bpm` (undoable) and drive the transport |
+| Backend | `sys.status` → `backend: { kind, adapter, reason }` |
+| Node previews | `stream.open {"kind": "node_tap", "rate_hz": 30, "params": {"graph", "node", "port", "preview": {"thumb": [w, h]}}}` (or `"preview": "scalar"`). The reply comes after Control has validated the target (`NotFound` for an unknown graph, node or port; `Busy` past 8 taps). Frames are LXB1 kind 3: a 6-byte image header (`lux_api::stream::image`) and an RGBA8 front-view thumbnail of that node's output (a scalar tap sends one `RgbaF32` texel). `stream.close` frees the slot |
+| Live values | `stream.open {"kind": "values", "params": {"slots": [s]}}` streams the current slot values (LXB1 kind 4; slots from `params.list`) |
+| Diagnostics | `graph.diagnostics {"graph": id}` checks a graph from the document (also graphs nothing plays, Library graphs included) and returns each diagnostic with quick-fixes as ready `cmd.apply` batches |
+| Types | `graph.types {"graph": id}` resolved port types of the played instance (Texture, Field, PixelSignal, …) |
+| Subgraphs | `cmd.apply` graph ops `set_subgraph` (`{"Linked": {"library": id}}` or `{"Inline": graph}`), `expose_param`, `unexpose_param`, `group_into_subgraph`, `explode_subgraph`; `set_param` on a subgraph node sets an exposed param (structural: recompiles) |
+| Presets | `save_preset`, `delete_preset`, `recall_preset` (one undoable edit; live params take the value-only path), `apply_node_preset` |
+| Shader nodes | A node of type `user.shader:<sha256 hex of its source>` with params `source` (WGSL with `//! @kind`, `//! @param` directives) and optionally `file`. `set_shader_source` replaces the source (and type); an invalid source is rejected (`E0701`) and the last good one keeps running |
+
+**Shader hot reload.** When a shader node names a `file` (relative paths resolve against the
+project directory), the `lux-shader-watch` thread polls it every 250 ms. Each change becomes a
+`set_shader_source` command from the system client: it is recorded in undo history and
+recompiles only that node. A file that does not validate is rejected and the node keeps its
+last good source.
+
+Node descriptors for the Studio are generated into `apps/studio/src/gen/nodes.ts` (see §1).
+
+## 11. The M1d showcase: `examples/neon-garden`
+
+A project that runs the M1d features together, on First Light's stage (the same props and
+loopback controllers, so §2's notes on `127.0.0.2` and `lux-recv` apply unchanged). It renders at
+40 Hz, 124 BPM.
+
+| Part | What it is |
+|---|---|
+| Track 1 `Plasma garden` | `gen.plasma` whose hue an LFO swings (control output → `amount` param port) in OKLCH, with a **linked subgraph** `Rings` (a Library graph: `field.sphere` → `conv.gray` → `fx.colorize` → `comp.alpha`) composited over it with `comp.over`, folded per prop by `fx.mirror`. The subgraph's exposed `size` drives the sphere radius through `Linear(0.2, 1.6)`. Two graph presets: `Slow bloom` and `Hot`. **Insert** `Trails` (`fx.trails` → `fx.hue_shift`, 50 % wet) |
+| Track 2 `Projector` | **Clip slots**: slot 1 `Projector` (`field.radial` → `fx.gradient_map` → `conv.field_to_tex` 64×32 → `conv.project` with mip filtering → `fx.posterize`, screened with a hue-shifted copy of the texture wired straight into a pixel input, which inserts `field.tex_as_field`); slot 2 `Strobe bars` (`gen.bars` → `fx.strobe` at exactly 4 Hz, no limiter). Screen at 85 %, **scoped** to the `matrix` tag with a 0.25 m feather |
+| Track 3 `Fire` | `gen.fire` (Fire2012 per strand, a CPU node), scoped to the roofline, Add; **post-fader send** (60 %) to the bus |
+| Bus `Glow` | **Insert** `Soft glow` (`fx.blur` → `fx.brightness`), Screen at 50 % into the master |
+| Graph `Shader sketch` | A WGSL pixel shader node hot-reloaded from `shaders/pulse.wgsl`. It is on no track (user WGSL renders black, `W0702`) |
+
+```sh
+target/release/lux-engine validate --project examples/neon-garden   # 0 errors, 0 warnings
+target/release/lux-engine render-frames --project examples/neon-garden --frames 80 --play \
+    --out /tmp/neon-garden            # add --gpu require for the GPU backend
+target/release/lux-engine run --project examples/neon-garden --port 7700 --arm --play
+```
+
+`validate` prints `I0802` for `shaders/`: the loader leaves files it does not own untouched.
+On the GPU backend, the plasma and strobe clips and both inserts run as GPU kernels, and the
+projector (Texture) and fire (CPU node) graphs use the reported CPU fallback.
+
+Things to try against the running engine (ids are `01JNG000000000000000…`; `TR0002` is the
+projector track, `GR0001` the plasma graph):
+
+```sh
+ID=01JNG000000000000000
+lux-engine ctl live.set "{\"path\":\"/tracks/${ID}TR0002/session/slot\",\"value\":2}"   # strobe bars
+lux-engine ctl cmd.apply "{\"seq\":1,\"commands\":[{\"kind\":\"graph\",\"args\":{\"op\":\"recall_preset\",\"graph\":\"${ID}GR0001\",\"preset\":\"${ID}PS0002\"}}]}"
+lux-engine ctl cmd.apply "{\"seq\":2,\"commands\":[{\"kind\":\"graph\",\"args\":{\"op\":\"set_param\",\"graph\":\"${ID}GR0001\",\"node\":\"${ID}ND0104\",\"param\":\"size\",\"value\":1.0}}]}"
+lux-engine ctl undo
+# edit examples/neon-garden/shaders/pulse.wgsl: the shader node's source follows (doc.get)
+```
+
+`crates/lux-engine/tests/showcase.rs` drives this project over the WebSocket API on the CPU
+and on the GPU backend: backend status, diagnostics of every graph, Texture types, meters of
+every strip and the bus, the pixels stream, `node_tap` thumbnails, a clip-slot launch seen in
+the meters, insert bypass, the exposed param in the compiled show, preset recall and undo in
+the live slot (`values` stream), and shader hot reload. It also checks offline that both
+backends render the project identically, with each instance on the expected backend.
+
+## 12. Stage edits, patching, identify and test patterns (M1e)
 
 Stage edits go through `cmd.apply` like every other command (`{"kind":"stage","args":{"op":…}}`).
 How each one reaches the running show:

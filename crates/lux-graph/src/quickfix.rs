@@ -45,6 +45,49 @@ pub enum QuickFix {
     },
 }
 
+impl QuickFix {
+    /// Short UI label ("Replace with lux.gen.solid@1").
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::InsertNode { ty, .. } => format!("Insert {}", ty.0),
+            Self::ReplaceNode { ty, .. } => format!("Replace with {}", ty.0),
+            Self::SetParam { key, .. } => format!("Set {key}"),
+        }
+    }
+}
+
+/// A diagnostic with its quick-fixes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixedDiagnostic {
+    /// The diagnostic.
+    pub diagnostic: Diagnostic,
+    /// Applicable fixes (may be empty).
+    pub fixes: Vec<QuickFix>,
+}
+
+/// Every diagnostic of `graph` the compiler reports without a stage, with its quick-fixes
+/// (02 §19, `graph.diagnostics`): subgraph expansion (`resolve` maps a linked graph id to its
+/// graph) and [`crate::compile::check`] on the expanded graph. Fixes are computed against
+/// `graph` itself, so fixes on nodes inside subgraphs (derived ids) are not offered.
+#[must_use]
+pub fn diagnose(
+    graph: &Graph,
+    registry: &NodeRegistry,
+    resolve: &dyn Fn(&str) -> Option<Graph>,
+) -> Vec<FixedDiagnostic> {
+    let expansion = crate::subgraph::expand(graph, resolve);
+    let mut diags = expansion.diagnostics;
+    diags.extend(crate::compile::check(&expansion.graph, registry));
+    diags
+        .into_iter()
+        .map(|d| FixedDiagnostic {
+            fixes: quick_fixes(&d, graph, registry),
+            diagnostic: d,
+        })
+        .collect()
+}
+
 /// Last `/nodes/{id}` segment of a doc path.
 fn node_of(path: &str) -> Option<NodeId> {
     let (_, rest) = path.rsplit_once("/nodes/")?;

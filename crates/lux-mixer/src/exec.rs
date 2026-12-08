@@ -513,14 +513,19 @@ impl MixerRt {
         };
         let w = &*mask.weights;
         if w.len() != f.len() {
+            // A scope never leaks (05 §6.1): an unusable mask silences the strip. The compile
+            // rejects such masks (`MixerCompileCx::pixels`), so this is defensive only.
             rt_log!(
                 Warn,
-                "mixer: scope {} has {} weights for {} px; strip {} unmasked",
+                "mixer: scope {} has {} weights for {} px; strip {} silenced",
                 scope,
                 w.len(),
                 f.len(),
                 strip
             );
+            if let Some(e) = self.empty.get_mut(io.index()) {
+                *e = true;
+            }
             return;
         }
         let v = f.view_mut();

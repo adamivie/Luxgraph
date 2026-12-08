@@ -7,7 +7,9 @@
 //! rewrite (track order, a group's children, send maps) and restore them with a `Set`.
 
 use lux_core::id::{BusId, InsertId, TrackId};
-use lux_model::doc::mixer::{Bus, Insert, InsertOwner, Send, SendOwner, Track, TrackKind};
+use lux_model::doc::mixer::{
+    Bus, ClipSlot, Insert, InsertOwner, Send, SendOwner, SlotClip, Track, TrackKind, TrackScope,
+};
 use lux_model::{DirtyClass, Document};
 use serde_json::Value;
 use smallvec::{SmallVec, smallvec};
@@ -252,6 +254,24 @@ fn apply_mixer(
         } => add_insert(doc, *owner, insert, *index, cx, &mut a)?,
         MixerCommand::RemoveInsert { owner, insert } => {
             remove_insert(doc, *owner, *insert, &mut a)?;
+        }
+        MixerCommand::SetScope { track, scope } => {
+            set_scope(doc, *track, scope.as_ref(), &mut a)?;
+        }
+        MixerCommand::AddClipSlot { track, slot, index } => {
+            add_clip_slot(
+                doc,
+                *track,
+                slot.clone().unwrap_or_default(),
+                *index,
+                &mut a,
+            )?;
+        }
+        MixerCommand::RemoveClipSlot { track, slot } => {
+            remove_clip_slot(doc, *track, *slot, &mut a)?;
+        }
+        MixerCommand::SetSlotClip { track, slot, clip } => {
+            set_slot_clip(doc, *track, *slot, clip.as_ref(), &mut a)?;
         }
     }
     Ok(a)
@@ -860,6 +880,197 @@ fn remove_insert(
     Ok(())
 }
 
+fn track_mut(doc: &mut Document, id: TrackId) -> Result<&mut Track, ValidationReason> {
+    doc.mixer
+        .tracks
+        .get_mut(&id)
+        .ok_or(ValidationReason::DanglingId { id: id.cast() })
+}
+
+fn set_scope(
+    doc: &mut Document,
+    id: TrackId,
+    scope: Option<&TrackScope>,
+    a: &mut Applied,
+) -> Result<(), ValidationReason> {
+    let path = track_path(id).key("scope");
+    if let Some(s) = scope
+        && !(s.feather_m.is_finite() && s.feather_m >= 0.0)
+    {
+        return Err(ValidationReason::TypeMismatch {
+            path: path.key("feather_m"),
+            message: format!("feather {} must be a finite distance ≥ 0", s.feather_m),
+        });
+    }
+    let t = track_mut(doc, id)?;
+    let old = std::mem::replace(&mut t.scope, scope.cloned());
+    a.inverse = smallvec![Command::Mixer(MixerCommand::SetScope {
+        track: id,
+        scope: old,
+    })];
+    a.changes = smallvec![Change::Upsert { path }];
+    a.dirty = topology();
+    a.touched.push(any(id));
+    Ok(())
+}
+
+/// Validates a clip for slot `at` of `track` (graph exists, clip id unique on the track).
+fn check_slot_clip(
+    doc: &Document,
+    track: &Track,
+    at: Option<usize>,
+    clip: &SlotClip,
+) -> Result<(), ValidationReason> {
+    if !doc.graphs.contains_key(&clip.graph) {
+        return Err(ValidationReason::DanglingId {
+            id: clip.graph.cast(),
+        });
+    }
+    let taken = track
+        .clip_slots
+        .iter()
+        .enumerate()
+        .any(|(i, s)| Some(i) != at && s.clip.as_ref().is_some_and(|c| c.clip == clip.clip));
+    if taken {
+        return Err(invariant(format!(
+            "clip {} is already in another slot of track {}",
+            clip.clip, track.id
+        )));
+    }
+    Ok(())
+}
+
+fn add_clip_slot(
+    doc: &mut Document,
+    id: TrackId,
+    slot: ClipSlot,
+    index: Option<u32>,
+    a: &mut Applied,
+) -> Result<(), ValidationReason> {
+    let list = track_path(id).key("clip_slots");
+    let t = doc
+        .mixer
+        .tracks
+        .get(&id)
+        .ok_or(ValidationReason::DanglingId { id: id.cast() })?;
+    if let Some(c) = &slot.clip {
+        check_slot_clip(doc, t, None, c)?;
+    }
+    let t = track_mut(doc, id)?;
+    let len = t.clip_slots.len();
+    let at = match index {
+        Some(i) if uidx(i) > len => return Err(out_of_range(i, len)),
+        Some(i) => uidx(i),
+        None => len,
+    };
+    t.clip_slots.insert(at, slot);
+    let mut changes: SmallVec<[Change; 2]> = smallvec![Change::ListInsert {
+        list,
+        index: idx(at),
+    }];
+    if let Some(p) = t.autoplay.as_mut()
+        && uidx(*p) >= at
+    {
+        *p += 1;
+        changes.push(Change::Upsert {
+            path: track_path(id).key("autoplay"),
+        });
+    }
+    a.inverse = smallvec![Command::Mixer(MixerCommand::RemoveClipSlot {
+        track: id,
+        slot: idx(at),
+    })];
+    a.changes = changes.into_iter().collect();
+    a.dirty = topology();
+    a.touched.push(any(id));
+    Ok(())
+}
+
+fn remove_clip_slot(
+    doc: &mut Document,
+    id: TrackId,
+    slot: u32,
+    a: &mut Applied,
+) -> Result<(), ValidationReason> {
+    let list = track_path(id).key("clip_slots");
+    let autoplay_path = track_path(id).key("autoplay");
+    let t = track_mut(doc, id)?;
+    let len = t.clip_slots.len();
+    if uidx(slot) >= len {
+        return Err(out_of_range(slot, len));
+    }
+    let old = t.clip_slots.remove(uidx(slot));
+    let old_autoplay = t.autoplay;
+    t.autoplay = match t.autoplay {
+        Some(p) if p == slot => None,
+        Some(p) if p > slot => Some(p - 1),
+        other => other,
+    };
+    let mut changes: SmallVec<[Change; 2]> = smallvec![Change::ListRemove { list, index: slot }];
+    let mut inverse: SmallVec<[Command; 2]> =
+        smallvec![Command::Mixer(MixerCommand::AddClipSlot {
+            track: id,
+            slot: Some(old),
+            index: Some(slot),
+        })];
+    if t.autoplay != old_autoplay {
+        changes.push(Change::Upsert {
+            path: autoplay_path.clone(),
+        });
+        // Re-adding shifts a later autoplay back up by itself; only a cleared one needs an
+        // explicit restore (after the re-add, so the slot exists again).
+        if old_autoplay == Some(slot) {
+            inverse.push(set(
+                autoplay_path.clone(),
+                view::to_json(&old_autoplay, &autoplay_path)?,
+            ));
+        }
+    }
+    a.inverse = inverse.into_iter().collect();
+    a.changes = changes.into_iter().collect();
+    a.dirty = topology();
+    a.touched.push(any(id));
+    Ok(())
+}
+
+fn set_slot_clip(
+    doc: &mut Document,
+    id: TrackId,
+    slot: u32,
+    clip: Option<&SlotClip>,
+    a: &mut Applied,
+) -> Result<(), ValidationReason> {
+    let t = doc
+        .mixer
+        .tracks
+        .get(&id)
+        .ok_or(ValidationReason::DanglingId { id: id.cast() })?;
+    let len = t.clip_slots.len();
+    if uidx(slot) >= len {
+        return Err(out_of_range(slot, len));
+    }
+    if let Some(c) = clip {
+        check_slot_clip(doc, t, Some(uidx(slot)), c)?;
+    }
+    let t = track_mut(doc, id)?;
+    let s = t
+        .clip_slots
+        .get_mut(uidx(slot))
+        .ok_or_else(|| out_of_range(slot, len))?;
+    let old = std::mem::replace(&mut s.clip, clip.cloned());
+    a.inverse = smallvec![Command::Mixer(MixerCommand::SetSlotClip {
+        track: id,
+        slot,
+        clip: old,
+    })];
+    a.changes = smallvec![Change::Upsert {
+        path: track_path(id).key("clip_slots").index(slot).key("clip"),
+    }];
+    a.dirty = topology();
+    a.touched.push(any(id));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1078,6 +1289,103 @@ mod tests {
         rejects(
             &[bus(BS1)],
             json!({"kind": "set", "args": {"path": "/mixer/master/bus_order", "value": [BS1, BS1]}}),
+        );
+    }
+
+    const CP1: &str = "01JFG000000000000000CP0011";
+    const CP2: &str = "01JFG000000000000000CP0012";
+
+    /// Scope and clip-slot edits (05-12): each applies, patches the mirror and undoes / redoes
+    /// exactly, including the `autoplay` bookkeeping of slot inserts and removals.
+    #[test]
+    fn scope_and_clip_slot_edits_undo_exactly() {
+        let clip = |id: &str| json!({"clip": id, "graph": G1, "name": "c"});
+        let steps = vec![
+            mixer(
+                json!({"op": "set_scope", "track": TR1, "scope": {"selection": {"Tag": "roof"}, "feather_m": 0.5}}),
+            ),
+            mixer(json!({"op": "add_clip_slot", "track": TR1})),
+            mixer(json!({"op": "add_clip_slot", "track": TR1, "slot": {"clip": clip(CP1)}})),
+            json!({"kind": "set", "args": {"path": format!("/mixer/tracks/{TR1}/autoplay"), "value": 1}}),
+            // Inserting before the autoplay slot shifts it (1 → 2).
+            mixer(
+                json!({"op": "add_clip_slot", "track": TR1, "slot": {"clip": clip(CP2), "has_stop": false}, "index": 0}),
+            ),
+            // CP2 moves from slot 0 to slot 1 (an id lives in one slot at a time).
+            mixer(json!({"op": "set_slot_clip", "track": TR1, "slot": 0, "clip": null})),
+            mixer(json!({"op": "set_slot_clip", "track": TR1, "slot": 1, "clip": clip(CP2)})),
+            // Removing the autoplay slot clears it; undo restores both.
+            mixer(json!({"op": "remove_clip_slot", "track": TR1, "slot": 2})),
+            mixer(json!({"op": "remove_clip_slot", "track": TR1, "slot": 0})),
+            mixer(json!({"op": "set_scope", "track": TR1, "scope": null})),
+        ];
+        let mut p = processor();
+        let mut mirror = view::snapshot(p.doc());
+        let mut states = vec![p.doc().clone()];
+        let mut now = Instant::now();
+        for (i, c) in steps.into_iter().enumerate() {
+            now += Duration::from_secs(2);
+            let out = apply_at(&mut p, 1, i as u64 + 1, vec![cmd(c.clone())], now)
+                .unwrap_or_else(|e| panic!("step {i} {c}: {e}"));
+            out.patch.expect("patch").apply(&mut mirror).unwrap();
+            assert_eq!(mirror, view::snapshot(p.doc()), "P1 after step {i} {c}");
+            states.push(p.doc().clone());
+        }
+        let t = &p.doc().mixer.tracks[&TR1.parse::<lux_core::id::TrackId>().unwrap()];
+        assert_eq!(t.clip_slots.len(), 1);
+        assert_eq!(t.autoplay, None, "the autoplay slot was removed");
+        assert!(t.scope.is_none());
+        let after_shift = &states[5].mixer.tracks[&TR1.parse::<lux_core::id::TrackId>().unwrap()];
+        assert_eq!(after_shift.autoplay, Some(2));
+        for i in (0..states.len() - 1).rev() {
+            let out = p
+                .undo(UndoScope::Global, &origin(1), &AnyCatalog, now)
+                .unwrap_or_else(|e| panic!("undo of {i}: {e}"));
+            out.patch.unwrap().apply(&mut mirror).unwrap();
+            assert_same(p.doc(), &states[i]);
+            assert_eq!(mirror, view::snapshot(p.doc()));
+        }
+        for (i, state) in states.iter().enumerate().skip(1) {
+            p.redo(&origin(1), &AnyCatalog, now)
+                .unwrap_or_else(|e| panic!("redo {i}: {e}"));
+            assert_same(p.doc(), state);
+        }
+    }
+
+    #[test]
+    fn invalid_scope_and_slot_edits_are_rejected() {
+        let clip = |id: &str, g: &str| json!({"clip": id, "graph": g});
+        let slot =
+            mixer(json!({"op": "add_clip_slot", "track": TR1, "slot": {"clip": clip(CP1, G1)}}));
+        rejects(
+            &[],
+            mixer(
+                json!({"op": "set_scope", "track": TR1, "scope": {"selection": "All", "feather_m": -1.0}}),
+            ),
+        );
+        rejects(
+            &[],
+            mixer(json!({"op": "set_scope", "track": GP, "scope": null})),
+        );
+        rejects(
+            &[],
+            mixer(
+                json!({"op": "add_clip_slot", "track": TR1, "slot": {"clip": clip(CP1, "01JFG000000000000000GR0099")}}),
+            ),
+        );
+        // A clip id appears once per track; slot indices must exist.
+        rejects(std::slice::from_ref(&slot), slot.clone());
+        rejects(
+            std::slice::from_ref(&slot),
+            mixer(json!({"op": "remove_clip_slot", "track": TR1, "slot": 1})),
+        );
+        rejects(
+            std::slice::from_ref(&slot),
+            mixer(json!({"op": "add_clip_slot", "track": TR1, "index": 3})),
+        );
+        rejects(
+            &[],
+            mixer(json!({"op": "set_slot_clip", "track": TR1, "slot": 0, "clip": clip(CP1, G1)})),
         );
     }
 

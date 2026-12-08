@@ -1,0 +1,103 @@
+{
+  "schema": "luxgraph/graph@1.0.0",
+  "id": "01JNG000000000000000GR0007",
+  "name": "Soft glow",
+  "kind": "Effect",
+  "nodes": {
+    "01JNG000000000000000ND0701": {
+      "id": "01JNG000000000000000ND0701",
+      "ty": "lux.struct.graph_input@1",
+      "label": "In",
+      "params": {
+        "key": "in"
+      },
+      "pos": [
+        0,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0702": {
+      "id": "01JNG000000000000000ND0702",
+      "ty": "lux.fx.blur@1",
+      "label": "Blur",
+      "params": {
+        "radius": 3
+      },
+      "pos": [
+        240,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0703": {
+      "id": "01JNG000000000000000ND0703",
+      "ty": "lux.fx.brightness@1",
+      "label": "Lift",
+      "params": {
+        "amount": 1.5
+      },
+      "pos": [
+        480,
+        0
+      ]
+    },
+    "01JNG000000000000000ND0704": {
+      "id": "01JNG000000000000000ND0704",
+      "ty": "lux.struct.graph_output@1",
+      "label": "Out",
+      "pos": [
+        720,
+        0
+      ]
+    }
+  },
+  "edges": {
+    "01JNG000000000000000ED0701": {
+      "id": "01JNG000000000000000ED0701",
+      "from": {
+        "node": "01JNG000000000000000ND0701",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0702",
+        "port": {
+          "In": "in"
+        }
+      }
+    },
+    "01JNG000000000000000ED0702": {
+      "id": "01JNG000000000000000ED0702",
+      "from": {
+        "node": "01JNG000000000000000ND0702",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0703",
+        "port": {
+          "In": "in"
+        }
+      }
+    },
+    "01JNG000000000000000ED0703": {
+      "id": "01JNG000000000000000ED0703",
+      "from": {
+        "node": "01JNG000000000000000ND0703",
+        "port": {
+          "Out": "out"
+        }
+      },
+      "to": {
+        "node": "01JNG000000000000000ND0704",
+        "port": {
+          "In": "in"
+        }
+      }
+    }
+  },
+  "settings": {
+    "seed": 7
+  }
+}

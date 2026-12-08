@@ -34,4 +34,17 @@ impl NodeCatalog for AnyCatalog {
     fn param_default(&self, _type_id: &str, _param: &str) -> Option<Value> {
         Some(Value::from(0.0))
     }
+
+    /// Accepts any source containing `fn `; the type is `user.shader:` + its FNV-1a hash.
+    fn prepare_shader(&self, source: &str) -> Result<String, String> {
+        if source.contains("fn ") {
+            Ok(format!(
+                "{}{:016x}",
+                lux_model::doc::graph::SHADER_TYPE_PREFIX,
+                crate::json::fnv1a64(source.as_bytes())
+            ))
+        } else {
+            Err("no entry point".into())
+        }
+    }
 }

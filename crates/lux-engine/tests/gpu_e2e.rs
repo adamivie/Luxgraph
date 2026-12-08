@@ -65,6 +65,80 @@ fn kernel_project(dir: &Path) -> PathBuf {
     p
 }
 
+/// Graph 1 of the demo copy as a kernel feedback loop (02 §6.7): `rainbow → crossfade(a)`,
+/// `feedback → crossfade(b)`, `crossfade → feedback`, `crossfade → output` (trails).
+fn feedback_project(dir: &Path) -> PathBuf {
+    let p = dir.join("feedback");
+    copy_dir(&example_dir(), &p);
+    let g = |n: &str| format!("01JFG000000000000000ND000{n}");
+    let e = |n: &str| format!("01JFG000000000000000ED000{n}");
+    let edge = |id: &str, from: &str, fp: &str, to: &str, tp: &str| {
+        (
+            e(id),
+            json!({"id": e(id), "from": {"node": g(from), "port": {"Out": fp}},
+                   "to": {"node": g(to), "port": {"In": tp}}}),
+        )
+    };
+    let edges: serde_json::Map<String, serde_json::Value> = [
+        edge("1", "1", "out", "2", "a"),
+        edge("2", "3", "out", "2", "b"),
+        edge("3", "2", "out", "3", "in"),
+        edge("4", "2", "out", "4", "in"),
+    ]
+    .into_iter()
+    .collect();
+    let graph = json!({
+        "schema": "luxgraph/graph@1.0.0",
+        "id": "01JFG000000000000000GR0001",
+        "name": "GPU feedback",
+        "nodes": {
+            g("1"): { "id": g("1"), "ty": "lux.gen.rainbow@1",
+                      "params": { "mode": "x", "spread": 1.0, "speed": 0.5, "intensity": 0.9 },
+                      "pos": [0, 0] },
+            g("2"): { "id": g("2"), "ty": "lux.comp.crossfade@1",
+                      "params": { "mix": 0.75 }, "pos": [200, 0] },
+            g("3"): { "id": g("3"), "ty": "lux.struct.feedback@1", "pos": [200, 100] },
+            g("4"): { "id": g("4"), "ty": "lux.struct.graph_output@1", "pos": [400, 0] }
+        },
+        "edges": edges,
+        "settings": { "seed": 1 }
+    });
+    std::fs::write(
+        p.join("content/graphs/01JFG000000000000000GR0001.json"),
+        serde_json::to_string_pretty(&graph).unwrap(),
+    )
+    .unwrap();
+    p
+}
+
+/// Feedback instances run on the GPU (02-16), not through the CPU fallback, and match the CPU
+/// frame by frame (the loop accumulates over many ticks, so a one-tick slip would show).
+#[test]
+fn feedback_runs_on_the_gpu_identically_to_the_cpu() {
+    let Some(ctx) = gpu_or_skip("feedback_runs_on_the_gpu_identically_to_the_cpu") else {
+        return;
+    };
+    let dir = TempDir::new("gpu-feedback");
+    let project = feedback_project(dir.path());
+    let gpu = prepared(&project, Some(&ctx));
+    assert_eq!(
+        gpu.show().backend,
+        BackendKind::Gpu,
+        "{:?}",
+        gpu.show().diagnostics
+    );
+    let g = gpu.swap.gpu.as_ref().expect("GPU half");
+    assert_eq!(
+        g.gpu_instances(),
+        g.instances().len(),
+        "the feedback instance must run on the GPU: {:?}",
+        gpu.show().diagnostics
+    );
+    let cpu = render(prepared(&project, None), FRAMES, |_, _| {});
+    let gpu = render(gpu, FRAMES, |_, _| {});
+    assert_parity("feedback project", &cpu, &gpu);
+}
+
 /// A project whose graphs are all kernels renders identically on both backends, frame by
 /// frame, through the engine's Render tick (graphs → mixer → epilogue on the GPU, one submit).
 #[test]
@@ -227,9 +301,9 @@ fn live_values_match_on_cpu_and_gpu() {
             epoch: show.epoch,
         })
         .unwrap();
-        for inst in show.instances.iter() {
+        for track in show.instances.iter().filter_map(|i| i.track) {
             off.send(ControlEvent::SetSlot {
-                slot: slot(&format!("/tracks/{}/mixer/opacity", inst.track)),
+                slot: slot(&format!("/tracks/{track}/mixer/opacity")),
                 value: [1.0 - 0.5 * v, 0.0, 0.0, 0.0],
                 smoothing_ms: 0.0,
                 source: SourceTag::Ui,

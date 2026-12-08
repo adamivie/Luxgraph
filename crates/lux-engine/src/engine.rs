@@ -65,12 +65,13 @@ use crate::compile::{CompileError, ShowCompiler};
 use crate::compiler::{Graveyard, Tomb};
 use crate::gpu_backend::BackendState;
 use crate::gpu_show::Latency;
+use crate::node_tap::ThumbGeometry;
 use crate::output_thread::{OutputIo, output_main};
 use crate::params::{SetError, resolve_set, set_event};
 use crate::preview_bus::{
     PreviewCmd, PreviewInput, PreviewOutputs, PreviewTaps, preview_bus, preview_bus_with_taps,
 };
-use crate::readback::{Readback, ReadbackInput, ReadbackOutput, readback_buffer};
+use crate::readback::{Readback, ReadbackInput, ReadbackOutput, readback_buffer_for, strip_paths};
 use crate::render::{RenderIo, RenderThreadCfg, Renderer, Retired, RtState, render_main};
 use crate::show::{CompiledShow, ShowSwap};
 use crate::supervisor::{OUTPUT_STALL_NS, SupervisorHandle, render_stall_ns};
@@ -600,6 +601,10 @@ struct PreviewState {
     outputs: Option<PreviewOutputs>,
     /// The Preview thread, once running ([`Engine::set_preview_sender`]).
     cmds: Option<crossbeam_channel::Sender<PreviewCmd>>,
+    /// `(geometry hash, pixels)` of the stage whose thumbnail geometry was last produced.
+    stage_key: Option<(u64, u32)>,
+    /// Thumbnail geometry waiting for the Preview thread to connect.
+    pending_geometry: Option<Arc<ThumbGeometry>>,
 }
 
 impl PreviewState {
@@ -617,6 +622,28 @@ impl PreviewState {
             None => self.outputs = Some(outputs),
         }
         input
+    }
+}
+
+impl PreviewState {
+    /// Sends the front-view geometry of `show`'s stage to the Preview thread when the stage
+    /// geometry changed (`node_tap` thumbnails, 01-10). Control thread; allocates.
+    fn note_stage(&mut self, show: &CompiledShow) {
+        let table = show.stage.table();
+        let key = (table.geom_version, table.len);
+        if self.stage_key == Some(key) {
+            return;
+        }
+        self.stage_key = Some(key);
+        let geometry = Arc::new(ThumbGeometry::new(show.epoch, table));
+        match &self.cmds {
+            Some(tx) => {
+                if tx.send(PreviewCmd::Geometry(geometry)).is_err() {
+                    tracing::debug!("preview thread gone; thumbnail geometry dropped");
+                }
+            }
+            None => self.pending_geometry = Some(geometry),
+        }
     }
 }
 
@@ -682,6 +709,8 @@ pub struct Engine {
     preview: Option<PreviewState>,
     readback_out: ReadbackOutput,
     readback_slots: usize,
+    /// Meter strip paths the readback buffer was sized for (05-11).
+    readback_strips: Arc<[String]>,
     /// External-compiler mode: a Render restart needs a [`CompileReason::Reset`] compile
     /// (taken with [`Engine::take_reset_request`]).
     ///
@@ -701,6 +730,9 @@ pub struct Engine {
     /// A device loss was observed: the owner of the compiler must recompile for the CPU
     /// ([`Engine::take_device_lost`]).
     device_lost: bool,
+    /// Node states to rebuild fresh after a panic (02 §8.6), for the owner of the compiler
+    /// ([`Engine::take_fresh_requests`]).
+    fresh_requests: Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -811,17 +843,25 @@ impl Engine {
 
         // Observation buffers: readback always (cheap), the preview bus on request.
         let readback_slots = show.params.len();
-        let (rb_in, readback_out) = readback_buffer(readback_slots);
+        let readback_strips = strip_paths(&show.mixer);
+        let (rb_in, readback_out) =
+            readback_buffer_for(readback_slots, Arc::clone(&readback_strips));
         let (preview_in, preview) = if opts.preview {
             let capacity = preview_capacity(show.pixel_count());
             let (input, outputs, taps) = preview_bus(capacity);
             (
                 Some(input),
-                Some(PreviewState {
-                    taps,
-                    capacity,
-                    outputs: Some(outputs),
-                    cmds: None,
+                Some({
+                    let mut state = PreviewState {
+                        taps,
+                        capacity,
+                        outputs: Some(outputs),
+                        cmds: None,
+                        stage_key: None,
+                        pending_geometry: None,
+                    };
+                    state.note_stage(&show);
+                    state
                 }),
             )
         } else {
@@ -935,6 +975,7 @@ impl Engine {
             preview,
             readback_out,
             readback_slots,
+            readback_strips,
             reset_pending: false,
             blackout_seen: false,
             offset_est: OffsetEstimator::new(),
@@ -943,6 +984,7 @@ impl Engine {
             describe: show,
             backend,
             device_lost: false,
+            fresh_requests: Vec::new(),
         })
     }
 
@@ -1182,6 +1224,11 @@ impl Engine {
             {
                 tracing::debug!("preview thread gone");
             }
+            if let Some(g) = p.pending_geometry.take()
+                && tx.send(PreviewCmd::Geometry(g)).is_err()
+            {
+                tracing::debug!("preview thread gone");
+            }
             p.cmds = Some(tx);
         }
     }
@@ -1237,11 +1284,16 @@ impl Engine {
             swap.taps.preview = Some(p.replace(preview_capacity(show.pixel_count())));
         }
         let slots = show.params.len();
-        if slots != self.readback_slots && swap.taps.readback.is_none() {
-            let (input, output): (ReadbackInput, ReadbackOutput) = readback_buffer(slots);
+        let strips = strip_paths(&show.mixer);
+        if (slots != self.readback_slots || strips != self.readback_strips)
+            && swap.taps.readback.is_none()
+        {
+            let (input, output): (ReadbackInput, ReadbackOutput) =
+                readback_buffer_for(slots, Arc::clone(&strips));
             swap.taps.readback = Some(input);
             self.readback_out = output;
             self.readback_slots = slots;
+            self.readback_strips = strips;
         }
         if let Some(enc) = swap.encoded.as_ref()
             && let Some(first) = enc.first()
@@ -1262,6 +1314,9 @@ impl Engine {
     /// Ships `swap`: the output package to Output first, then the swap to Render.
     fn install(&mut self, swap: Box<ShowSwap>) -> Result<Arc<CompiledShow>, EngineError> {
         let show = Arc::clone(&swap.show);
+        if let Some(p) = self.preview.as_mut() {
+            p.note_stage(&show);
+        }
         log_diagnostics(show.diagnostics.iter());
         if swap.geometry_only && Arc::ptr_eq(&show.output_plan, &self.output_health.0) {
             // Geometry fast path: same epoch and output plan, Output keeps its package.
@@ -1374,9 +1429,18 @@ impl Engine {
             self.adaptive_offset.set(ns);
         }
         let show = self.show().unwrap_or_else(|| Arc::clone(&self.describe));
+        let mut fresh = Vec::new();
         while let Ok(ev) = self.rt_events.pop() {
             self.telemetry
                 .on_rt_event(&ev, |instance, node| describe_node(&show, instance, node));
+            if let RtEvent::NodeFault { instance, node } = ev
+                && let Some(key) = fault_state_key(&show, instance, node)
+            {
+                fresh.push(key);
+            }
+        }
+        if !fresh.is_empty() {
+            self.recover_fresh(fresh);
         }
         self.sweep_graveyard();
         let blackout = self.overrides.blackout();
@@ -1406,6 +1470,36 @@ impl Engine {
     /// the lost device itself (01 §8.4). Render holds the last good frame meanwhile.
     pub fn take_device_lost(&mut self) -> bool {
         std::mem::take(&mut self.device_lost)
+    }
+
+    /// Takes the node states to rebuild fresh (external-compiler mode, 02 §8.6): the owner of
+    /// the Compiler thread schedules a compile with them in [`CompileJob::fresh`]
+    /// (`crate::compiler::CompileJob`).
+    pub fn take_fresh_requests(
+        &mut self,
+    ) -> Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)> {
+        std::mem::take(&mut self.fresh_requests)
+    }
+
+    /// Fresh-state panic recovery (02 §8.6): a panicked node's state may be corrupt, so the
+    /// next compile rebuilds it fresh (directly when this engine owns the compiler, else
+    /// through [`Engine::take_fresh_requests`]). The new epoch also clears the quarantine.
+    fn recover_fresh(&mut self, keys: Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>) {
+        let Some(compiler) = self.compiler.as_mut() else {
+            self.fresh_requests.extend(keys);
+            return;
+        };
+        for (instance, node) in keys {
+            compiler.force_fresh(instance, node);
+        }
+        match compiler.compile(&self.document, self.render_hz) {
+            Ok(swap) => {
+                if let Err(e) = self.install(Box::new(swap)) {
+                    tracing::error!(error = %e, "fresh-state recompile not installed");
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "fresh-state recompile failed"),
+        }
     }
 
     /// Observes a GPU device loss (01 §8.4): switches the backend to the CPU and recompiles
@@ -1641,7 +1735,8 @@ impl Engine {
         self.bus_capacity = (arena, devices);
         // New observation buffers too: the abandoned thread keeps writing the old ones.
         let preview = self.preview.as_mut().map(|p| p.replace(p.capacity));
-        let (rb_in, rb_out) = readback_buffer(self.readback_slots);
+        let (rb_in, rb_out) =
+            readback_buffer_for(self.readback_slots, Arc::clone(&self.readback_strips));
         self.readback_out = rb_out;
         self.out_cmds
             .push(OutputCmd::ReplaceBus(Box::new(bus_r)))
@@ -1826,6 +1921,18 @@ impl Drop for Engine {
 }
 
 /// Human-readable name of node `node` of instance `instance`.
+/// The state identity of node slot `node` of runtime `instance` (the `RtEvent::NodeFault`
+/// indices: runtime index = instance index).
+fn fault_state_key(
+    show: &CompiledShow,
+    instance: u32,
+    node: u32,
+) -> Option<(lux_graph::GraphInstanceId, lux_core::id::NodeId)> {
+    let inst = show.instances.get(instance as usize)?;
+    let program = show.graphs.get(inst.program as usize)?;
+    Some((inst.id, program.nodes.get(node as usize)?.id))
+}
+
 fn describe_node(show: &CompiledShow, instance: u32, node: u32) -> String {
     show.graphs
         .get(instance as usize)

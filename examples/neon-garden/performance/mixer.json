@@ -1,0 +1,133 @@
+{
+  "schema": "luxgraph/mixer@1.0.0",
+  "tracks": {
+    "01JNG000000000000000TR0001": {
+      "id": "01JNG000000000000000TR0001",
+      "name": "Plasma garden",
+      "color": [
+        255,
+        60,
+        180
+      ],
+      "mixer": {
+        "opacity": 1.0,
+        "intensity": 1.0,
+        "blend": "Normal"
+      },
+      "fixed_clip": {
+        "clip": "01JNG000000000000000CP0001",
+        "graph": "01JNG000000000000000GR0001"
+      },
+      "inserts": [
+        {
+          "id": "01JNG000000000000000FX0001",
+          "name": "Trails",
+          "graph": "01JNG000000000000000GR0005",
+          "mix": 0.5
+        }
+      ]
+    },
+    "01JNG000000000000000TR0002": {
+      "id": "01JNG000000000000000TR0002",
+      "name": "Projector",
+      "color": [
+        120,
+        80,
+        255
+      ],
+      "mixer": {
+        "opacity": 0.85,
+        "intensity": 1.0,
+        "blend": "Screen"
+      },
+      "scope": {
+        "selection": {
+          "Tag": "matrix"
+        },
+        "feather_m": 0.25
+      },
+      "clip_slots": [
+        {
+          "clip": {
+            "clip": "01JNG000000000000000CP0002",
+            "graph": "01JNG000000000000000GR0002",
+            "name": "Projector"
+          }
+        },
+        {
+          "clip": {
+            "clip": "01JNG000000000000000CP0003",
+            "graph": "01JNG000000000000000GR0004",
+            "name": "Strobe bars"
+          }
+        }
+      ],
+      "autoplay": 0
+    },
+    "01JNG000000000000000TR0003": {
+      "id": "01JNG000000000000000TR0003",
+      "name": "Fire",
+      "color": [
+        255,
+        120,
+        0
+      ],
+      "mixer": {
+        "opacity": 1.0,
+        "intensity": 1.0,
+        "blend": "Add"
+      },
+      "scope": {
+        "selection": {
+          "Tag": "roofline"
+        }
+      },
+      "fixed_clip": {
+        "clip": "01JNG000000000000000CP0004",
+        "graph": "01JNG000000000000000GR0003"
+      },
+      "sends": {
+        "01JNG000000000000000BS0001": {
+          "amount": 0.6,
+          "tap": "Post"
+        }
+      }
+    }
+  },
+  "track_order": [
+    "01JNG000000000000000TR0001",
+    "01JNG000000000000000TR0002",
+    "01JNG000000000000000TR0003"
+  ],
+  "buses": {
+    "01JNG000000000000000BS0001": {
+      "id": "01JNG000000000000000BS0001",
+      "name": "Glow",
+      "color": [
+        255,
+        200,
+        120
+      ],
+      "input": "Add",
+      "inserts": [
+        {
+          "id": "01JNG000000000000000FX0002",
+          "name": "Soft glow",
+          "graph": "01JNG000000000000000GR0007",
+          "mix": 1.0
+        }
+      ],
+      "mixer": {
+        "opacity": 0.5,
+        "intensity": 1.0,
+        "blend": "Screen"
+      }
+    }
+  },
+  "master": {
+    "intensity": 1.0,
+    "bus_order": [
+      "01JNG000000000000000BS0001"
+    ]
+  }
+}

@@ -412,6 +412,9 @@ impl RenderPlan {
             .map(|t| nf as u32 + t)
             .collect();
         let fres = |f: u16| frame_res.get(usize::from(f)).copied();
+        // Feedback buffers follow the frames and textures, one per pair in pair order.
+        let fb_base = (nf + input.textures.len()) as u32;
+        let fb_res = |fb: FeedbackId| fb_base + u32::from(fb);
         let tres = |t: u16| texture_res.get(usize::from(t)).copied();
         let arg = |r: &Option<ValueRef>| match r {
             None => KernelArg::None,
@@ -586,11 +589,16 @@ impl RenderPlan {
                         steps.push(PlanStep::Sanitize { res: r });
                     }
                 }
+                // Feedback pairs (02 §6.7) lower to copies from / into the pair's persistent
+                // buffer (resource `fb_res(fb)`, never aliased): the read sees last tick's write.
                 Step::FeedbackRead { state, dst } => {
                     touch(*dst, at, &mut first, &mut last);
                     let fb = fb_id(*state, &mut feedback);
                     if let Some(d) = fres(*dst) {
-                        steps.push(PlanStep::FeedbackRead { fb, dst: d });
+                        steps.push(PlanStep::Copy {
+                            src: fb_res(fb),
+                            dst: d,
+                        });
                     }
                 }
                 Step::FeedbackWrite { state, src } => {
@@ -598,9 +606,15 @@ impl RenderPlan {
                         touch(*s, at, &mut first, &mut last);
                     }
                     let fb = fb_id(*state, &mut feedback);
-                    steps.push(PlanStep::FeedbackWrite {
-                        fb,
-                        src: src.and_then(fres),
+                    steps.push(match src.and_then(fres) {
+                        Some(s) => PlanStep::Copy {
+                            src: s,
+                            dst: fb_res(fb),
+                        },
+                        None => PlanStep::Clear {
+                            res: fb_res(fb),
+                            domain_complement: false,
+                        },
                     });
                 }
                 Step::InputFrame { index, dst } => {
@@ -616,11 +630,6 @@ impl RenderPlan {
         }
         if !composed {
             steps.push(PlanStep::ComposeParams);
-        }
-        for fb in 0..feedback.len() {
-            steps.push(PlanStep::FeedbackSwap {
-                fb: FeedbackId::try_from(fb).unwrap_or(FeedbackId::MAX),
-            });
         }
         // Resources: frame registers, then textures, then feedback buffers.
         for f in 0..nf {
@@ -656,13 +665,17 @@ impl RenderPlan {
             });
         }
         for &state in &feedback {
-            if let Some(key) = input.state_keys.get(state as usize) {
-                resources.push(PlannedResource {
-                    desc: ResourceDesc::FrameBuf { alpha: true },
-                    lifetime: Lifetime::Persistent(*key),
-                    slot: 0,
-                });
-            }
+            // Keyed so a backend can carry the buffer across recompiles; a program without the
+            // state declaration (never produced by the compiler) still gets a private buffer.
+            let lifetime = input
+                .state_keys
+                .get(state as usize)
+                .map_or(Lifetime::Pinned, |key| Lifetime::Persistent(*key));
+            resources.push(PlannedResource {
+                desc: ResourceDesc::FrameBuf { alpha: true },
+                lifetime,
+                slot: 0,
+            });
         }
         let transient = allocate(&mut resources);
         // Kernel io in kernel-index order.

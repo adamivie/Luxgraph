@@ -1,274 +1,14 @@
-//! Subgraph expansion and exposed params (02 §6.1 phases 2–3, §9). Subgraph nodes are inlined
-//! with derived node ids (`hash(parent, child)`), so state keys of inner nodes survive edits of
-//! the outer graph; exposed params become params of the outer node.
-//!
-//! **Model.** A subgraph node has type [`SUBGRAPH`] and a text param `graph` naming the inner
-//! graph (resolved by the caller, usually against `Document::graphs`). Its ports are the inner
-//! graph's interface: an edge into the host's input `k` feeds every consumer of the inner
-//! `struct.graph_input` whose `key` is `k`; an edge out of the host's output `k` is driven by
-//! whatever feeds the inner `struct.graph_output` with `key` `k`. Every other host param whose
-//! key has the form `{child}__{param}` (child = inner node id in simple form) overrides that
-//! inner node's param: these are the subgraph's *exposed params*, and keep their host-node
-//! param path so automation and modulation bindings survive a re-expansion (deviation V11).
+//! Subgraph expansion and exposed params (02 §4.3, §6.1 phases 1–2). The transformation is a
+//! pure document operation and lives in [`lux_model::doc::subgraph`] (the subgraph commands
+//! use it too); this module re-exports it for the compiler. See that module for the model:
+//! Inline / Linked content, interface ports, exposed params and their maps, derived ids.
 
-use std::collections::BTreeMap;
-
-use lux_core::Diagnostic;
-use lux_core::id::{EdgeId, NodeId};
-use lux_model::doc::graph::{Edge, Graph, NodeInstance, ParamKey, ParamValue, PortKey, PortRef};
-
-use crate::nodes::structure::{GRAPH_INPUT, GRAPH_OUTPUT};
-
-/// Type ref of the subgraph node.
-pub const SUBGRAPH: &str = "lux.struct.subgraph@1";
-/// Maximum nesting depth (`E0205` beyond).
-pub const MAX_DEPTH: usize = 8;
-/// Separator between the inner node id and the inner param key in exposed-param keys.
-pub const EXPOSED_SEP: &str = "__";
-
-const fn mix64(a: u64, b: u64) -> u64 {
-    let mut z = a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
-/// 128-bit derived id of `(a, b)` (two independent 64-bit SplitMix lanes).
-#[must_use]
-pub(crate) fn derive_u128(a: u128, b: u128) -> u128 {
-    let (a0, a1) = (a as u64, (a >> 64) as u64);
-    let (b0, b1) = (b as u64, (b >> 64) as u64);
-    let lo = mix64(mix64(mix64(a0, a1), b0), b1);
-    let hi = mix64(mix64(mix64(b1 ^ 0x5bd1_e995, a0), b0), a1 ^ 0x2545_f491);
-    (u128::from(hi) << 64) | u128::from(lo)
-}
-
-/// Derived id of `child` inside subgraph node `parent` (stable, collision-free in practice).
-#[must_use]
-pub fn derived_node_id(parent: NodeId, child: NodeId) -> NodeId {
-    NodeId::from_u128(derive_u128(parent.to_u128(), child.to_u128()))
-}
-
-fn derived_edge_id(parent: NodeId, edge: u128) -> EdgeId {
-    EdgeId::from_u128(derive_u128(parent.to_u128() ^ 0xe4e4, edge))
-}
-
-fn text_param<'a>(n: &'a NodeInstance, key: &str) -> Option<&'a str> {
-    n.params
-        .get(&ParamKey(key.into()))
-        .and_then(|v| v.0.as_str())
-}
-
-/// Interface key of a graph input/output node (`in` / `out` by default).
-fn iface_key(n: &NodeInstance, default: &str) -> String {
-    text_param(n, "key").unwrap_or(default).to_owned()
-}
-
-/// Flatten all subgraph nodes of `graph` (recursively, depth ≤ [`MAX_DEPTH`], `E0205`
-/// beyond; `E0206` for an unresolvable or recursive subgraph). `resolve` maps the host's
-/// `graph` param to the inner graph. A graph without subgraph nodes is returned unchanged.
-///
-/// # Errors
-/// Diagnostics for missing/recursive/too-deep subgraphs.
-pub fn expand_subgraphs(
-    graph: &Graph,
-    resolve: &dyn Fn(&str) -> Option<Graph>,
-) -> Result<Graph, Vec<Diagnostic>> {
-    let mut diags = Vec::new();
-    let mut stack = vec![graph.id.to_string()];
-    let g = expand_rec(graph, resolve, &mut stack, &mut diags);
-    if diags.is_empty() { Ok(g) } else { Err(diags) }
-}
-
-fn expand_rec(
-    graph: &Graph,
-    resolve: &dyn Fn(&str) -> Option<Graph>,
-    stack: &mut Vec<String>,
-    diags: &mut Vec<Diagnostic>,
-) -> Graph {
-    if !graph.nodes.values().any(|n| n.ty.0 == SUBGRAPH) {
-        return graph.clone();
-    }
-    let mut out = graph.clone();
-    let hosts: Vec<NodeId> = graph
-        .nodes
-        .values()
-        .filter(|n| n.ty.0 == SUBGRAPH)
-        .map(|n| n.id)
-        .collect();
-    for host_id in hosts {
-        let Some(host) = graph.nodes.get(&host_id) else {
-            continue;
-        };
-        let target = format!("/graphs/{}/nodes/{host_id}", graph.id);
-        let Some(name) = text_param(host, "graph") else {
-            diags.push(
-                Diagnostic::error("E0206", "subgraph node has no `graph` param")
-                    .with_target(target),
-            );
-            continue;
-        };
-        if stack.len() > MAX_DEPTH {
-            diags.push(
-                Diagnostic::error(
-                    "E0205",
-                    format!("subgraphs nest deeper than {MAX_DEPTH} levels"),
-                )
-                .with_target(target),
-            );
-            continue;
-        }
-        if stack.iter().any(|s| s == name) {
-            diags.push(
-                Diagnostic::error("E0206", format!("subgraph {name} includes itself"))
-                    .with_target(target),
-            );
-            continue;
-        }
-        let Some(inner) = resolve(name) else {
-            diags.push(
-                Diagnostic::error("E0206", format!("subgraph {name} not found"))
-                    .with_target(target),
-            );
-            continue;
-        };
-        stack.push(name.to_owned());
-        let inner = expand_rec(&inner, resolve, stack, diags);
-        stack.pop();
-        inline_one(&mut out, host, &inner);
-    }
-    out
-}
-
-/// Replaces `host` in `out` by the nodes of `inner`.
-fn inline_one(out: &mut Graph, host: &NodeInstance, inner: &Graph) {
-    let hid = host.id;
-    out.nodes.shift_remove(&hid);
-    // Exposed params: `{child}__{param}` on the host.
-    let mut overrides: BTreeMap<NodeId, Vec<(ParamKey, ParamValue)>> = BTreeMap::new();
-    for (k, v) in &host.params {
-        if let Some((child, p)) = k.0.split_once(EXPOSED_SEP)
-            && let Ok(child) = child.parse::<NodeId>()
-        {
-            overrides
-                .entry(child)
-                .or_default()
-                .push((ParamKey(p.into()), v.clone()));
-        }
-    }
-    let mut inputs: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
-    let mut outputs: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
-    for n in inner.nodes.values() {
-        if n.ty.0 == GRAPH_INPUT {
-            inputs.entry(iface_key(n, "in")).or_default().push(n.id);
-            continue;
-        }
-        if n.ty.0 == GRAPH_OUTPUT {
-            outputs.entry(iface_key(n, "out")).or_default().push(n.id);
-            continue;
-        }
-        let mut c = n.clone();
-        c.id = derived_node_id(hid, n.id);
-        if host.bypass {
-            c.bypass = true;
-        }
-        for (k, v) in overrides.get(&n.id).into_iter().flatten() {
-            c.params.insert(k.clone(), v.clone());
-        }
-        out.nodes.insert(c.id, c);
-    }
-    let in_node = |id: NodeId| inputs.values().any(|v| v.contains(&id));
-    let out_node = |id: NodeId| outputs.values().any(|v| v.contains(&id));
-    // Inner edges between ordinary nodes.
-    for e in inner.edges.values() {
-        if in_node(e.from.node) || out_node(e.to.node) {
-            continue;
-        }
-        let ne = Edge {
-            id: derived_edge_id(hid, e.id.to_u128()),
-            from: PortRef {
-                node: derived_node_id(hid, e.from.node),
-                port: e.from.port.clone(),
-            },
-            to: PortRef {
-                node: derived_node_id(hid, e.to.node),
-                port: e.to.port.clone(),
-            },
-        };
-        out.edges.insert(ne.id, ne);
-    }
-    // Outer edges touching the host.
-    let outer: Vec<Edge> = out
-        .edges
-        .values()
-        .filter(|e| e.from.node == hid || e.to.node == hid)
-        .cloned()
-        .collect();
-    for e in &outer {
-        out.edges.shift_remove(&e.id);
-    }
-    let mut k = 0u128;
-    let mut add = |out: &mut Graph, from: PortRef, to: PortRef, base: EdgeId| {
-        k += 1;
-        let id = EdgeId::from_u128(derive_u128(base.to_u128(), k));
-        out.edges.insert(id, Edge { id, from, to });
-    };
-    for e in &outer {
-        if e.to.node == hid {
-            // Into the host input `key`: fan out to the inner consumers of that input.
-            let key = match &e.to.port {
-                PortKey::In(k) => k.to_string(),
-                _ => continue,
-            };
-            for ie in inner.edges.values() {
-                if inputs.get(&key).is_some_and(|v| v.contains(&ie.from.node)) {
-                    if out_node(ie.to.node) {
-                        continue;
-                    }
-                    let to = PortRef {
-                        node: derived_node_id(hid, ie.to.node),
-                        port: ie.to.port.clone(),
-                    };
-                    add(out, e.from.clone(), to, e.id);
-                }
-            }
-        }
-        if e.from.node == hid {
-            let key = match &e.from.port {
-                PortKey::Out(k) => k.to_string(),
-                _ => continue,
-            };
-            for ie in inner.edges.values() {
-                if outputs.get(&key).is_some_and(|v| v.contains(&ie.to.node)) {
-                    let from = if in_node(ie.from.node) {
-                        // Pass-through: the subgraph's input drives its output directly.
-                        let Some(src) = outer.iter().find(|x| {
-                            x.to.node == hid
-                                && inputs.iter().any(|(ik, v)| {
-                                    v.contains(&ie.from.node)
-                                        && matches!(&x.to.port, PortKey::In(k) if k.as_str() == ik)
-                                })
-                        }) else {
-                            continue;
-                        };
-                        src.from.clone()
-                    } else {
-                        PortRef {
-                            node: derived_node_id(hid, ie.from.node),
-                            port: ie.from.port.clone(),
-                        }
-                    };
-                    let to = if e.to.node == hid {
-                        continue;
-                    } else {
-                        e.to.clone()
-                    };
-                    add(out, from, to, e.id);
-                }
-            }
-        }
-    }
-}
+pub(crate) use lux_model::doc::graph::derive_u128;
+pub use lux_model::doc::graph::derived_node_id;
+pub use lux_model::doc::subgraph::{
+    EXPOSED_SEP, Expansion, MAX_DEPTH, SUBGRAPH, expand, expand_subgraphs, inline_subgraph,
+    valid_exposed_key,
+};
 
 #[cfg(test)]
 mod tests {
@@ -277,7 +17,11 @@ mod tests {
     use proptest::prelude::*;
     use serde_json::json;
 
+    use lux_core::id::{EdgeId, NodeId};
+    use lux_model::doc::graph::{Graph, ParamKey};
+
     use super::*;
+    use crate::nodes::structure::{GRAPH_INPUT, GRAPH_OUTPUT};
 
     fn nid(n: u128) -> String {
         NodeId::from_u128(n).to_string()
@@ -401,6 +145,111 @@ mod tests {
         let e =
             expand_subgraphs(&lvl(0), &|n: &str| n[1..].parse::<u32>().ok().map(lvl)).unwrap_err();
         assert!(e.iter().any(|d| d.code == "E0205"));
+    }
+
+    #[test]
+    fn structure_type_refs_match_the_model() {
+        assert_eq!(GRAPH_INPUT, lux_model::doc::subgraph::GRAPH_INPUT);
+        assert_eq!(GRAPH_OUTPUT, lux_model::doc::subgraph::GRAPH_OUTPUT);
+    }
+
+    /// `inner()` with an exposed `level` param driving the brightness through a curve.
+    fn inner_exposed() -> Graph {
+        let mut g = inner();
+        g.exposed = serde_json::from_value(json!({
+            "level": {"key": "level", "label": "Level",
+                      "targets": [{"node": nid(2), "param": "amount",
+                                   "map": {"Linear": {"lo": 0.0, "hi": 2.0}}}]},
+            "raw": {"key": "raw", "targets": [{"node": nid(2), "param": "amount"}],
+                    "default": 0.75}
+        }))
+        .unwrap();
+        g
+    }
+
+    fn host_graph(sub: serde_json::Value, params: serde_json::Value) -> Graph {
+        let mut g = outer(None);
+        let host = NodeId::from_u128(11);
+        let n = g.nodes.get_mut(&host).unwrap();
+        n.params = serde_json::from_value(params).unwrap();
+        n.subgraph = serde_json::from_value(sub).unwrap();
+        g
+    }
+
+    #[test]
+    fn inline_content_and_exposed_curves() {
+        let host = NodeId::from_u128(11);
+        let b = derived_node_id(host, NodeId::from_u128(2));
+        let amount = |g: &Graph| g.nodes[&b].params[&ParamKey("amount".into())].0.clone();
+        // Inline content needs no resolver; the `default` of `raw` applies (declared last).
+        let inline = json!({"Inline": serde_json::to_value(inner_exposed()).unwrap()});
+        let e = expand(&host_graph(inline.clone(), json!({})), &|_| None);
+        assert!(e.diagnostics.is_empty(), "{:?}", e.diagnostics);
+        assert_eq!(amount(&e.graph), json!(0.75));
+        // A stored knob value maps through the curve (and `raw` keeps its default after it).
+        let e = expand(
+            &host_graph(inline, json!({"level": 0.25, "raw": 0.5})),
+            &|_| None,
+        );
+        assert_eq!(amount(&e.graph), json!(0.5));
+        let mut g = inner_exposed();
+        g.exposed.shift_remove("raw");
+        let inline = json!({"Inline": serde_json::to_value(&g).unwrap()});
+        let e = expand(&host_graph(inline, json!({"level": 0.25})), &|_| None);
+        assert_eq!(amount(&e.graph), json!(0.5));
+    }
+
+    #[test]
+    fn linked_content_freezes_unexposed_params() {
+        let lib = inner_exposed();
+        let lib_id = lib.id;
+        let resolve = move |n: &str| (n == lib_id.to_string()).then(|| lib.clone());
+        let linked = json!({"Linked": {"library": lib_id.to_string()}});
+        let override_key = format!("{}__amount", nid(2));
+        let g = host_graph(linked, json!({"raw": 0.1, override_key: 0.9}));
+        let e = expand(&g, &resolve);
+        let b = derived_node_id(NodeId::from_u128(11), NodeId::from_u128(2));
+        assert_eq!(
+            e.graph.nodes[&b].params[&ParamKey("amount".into())].0,
+            json!(0.1)
+        );
+        assert!(e.diagnostics.iter().any(|d| d.code == "W0208"));
+        assert!(!lux_core::diag::has_errors(&e.diagnostics));
+    }
+
+    #[test]
+    fn one_level_inline_keeps_runtime_ids() {
+        let inline = json!({"Inline": serde_json::to_value(inner_exposed()).unwrap()});
+        let g = host_graph(inline, json!({"level": 1.0}));
+        let full = expand(&g, &|_| None).graph;
+        let (one, diags) = inline_subgraph(&g, NodeId::from_u128(11), &|_| None).unwrap();
+        assert!(diags.is_empty());
+        let mut a: Vec<_> = full.nodes.keys().collect();
+        let mut b: Vec<_> = one.nodes.keys().collect();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+        assert_eq!(full.edges.len(), one.edges.len());
+        assert!(inline_subgraph(&g, NodeId::from_u128(10), &|_| None).is_err());
+    }
+
+    #[test]
+    fn a_broken_host_does_not_block_its_siblings() {
+        let mut g = outer(None);
+        let inline = json!({"Inline": serde_json::to_value(inner()).unwrap()});
+        g.nodes.get_mut(&NodeId::from_u128(11)).unwrap().subgraph =
+            serde_json::from_value(inline).unwrap();
+        g.nodes.insert(
+            NodeId::from_u128(13),
+            serde_json::from_value(
+                json!({"id": nid(13), "ty": SUBGRAPH, "params": {"graph": "nope"}}),
+            )
+            .unwrap(),
+        );
+        let e = expand(&g, &|_| None);
+        assert!(e.diagnostics.iter().any(|d| d.code == "E0206"));
+        assert!(e.graph.nodes.contains_key(&NodeId::from_u128(13)));
+        assert!(!e.graph.nodes.contains_key(&NodeId::from_u128(11)));
     }
 
     proptest! {

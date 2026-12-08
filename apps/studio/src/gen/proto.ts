@@ -365,6 +365,8 @@ export type EngineStatus = {
 	compiling: boolean,
 	/**  Render rate, Hz. */
 	render_hz: number | null,
+	/**  Backend the current epoch renders on (absent from engines that do not report it). */
+	backend?: RenderBackendInfo | null,
 	/**  Active test-pattern / identify overlays (04 §10.8.1; absent when none). */
 	overlays?: ActiveOverlay[],
 };
@@ -409,6 +411,34 @@ export type GesturePreemptedMsg = {
 	path: string,
 	/**  New owner. */
 	by: number,
+};
+
+/**  A diagnostic with its quick-fixes. */
+export type GraphDiagnosticInfo = {
+	/**  The diagnostic. */
+	diagnostic: Diagnostic,
+	/**  Fixes (may be empty). */
+	fixes: GraphQuickFix[],
+};
+
+/**  `graph.diagnostics` params (02 §19): the analysis diagnostics of a document graph. */
+export type GraphDiagnosticsParams = {
+	/**  Graph id. */
+	graph: string,
+};
+
+/**  `graph.diagnostics` result. */
+export type GraphDiagnosticsResult = {
+	/**  Diagnostics in compiler order. */
+	diagnostics: GraphDiagnosticInfo[],
+};
+
+/**  One machine-applicable quick-fix (02 §19): apply `commands` as one `doc.apply` batch. */
+export type GraphQuickFix = {
+	/**  Short label ("Replace with lux.gen.solid@1"). */
+	label: string,
+	/**  `Command` JSON (01 §6), ready to apply in order. */
+	commands: unknown[],
 };
 
 /**  `graph.types` params (07 R8). */
@@ -732,6 +762,31 @@ retry_after_ms: number };
 
 /**  A `LuxError` as data (01 §21), typed loosely for TS (`{code, …}`). */
 export type LuxErrorData = unknown;
+
+/**  One meter reading (05 §6.4): luminance of premultiplied linear colour (W included). */
+export type MeterLevels = {
+	/**  Mean luminance. */
+	mean: number | null,
+	/**  Peak luminance. */
+	peak: number | null,
+	/**  Average linear RGB. */
+	color: [(number | null), (number | null), (number | null)],
+};
+
+/**
+ *  `meters` notification (latest-wins, ≤ 30/s; 05-11). Computed on the backend that renders
+ *  (CPU reduction or GPU reduction + readback).
+ */
+export type MetersMsg = {
+	/**  Epoch of the readback. */
+	epoch: number,
+	/**  Per strip, in mixer evaluation order. */
+	strips: StripMeterMsg[],
+	/**  Master before the epilogue. */
+	master_pre: MeterLevels,
+	/**  Master after the epilogue (what the outputs receive; no limiter). */
+	master_post: MeterLevels,
+};
 
 /**  `node_tap` stream params (07 R14). */
 export type NodeTapParams = {
@@ -1262,6 +1317,26 @@ export type RecoveryChoice =
 /**  Recover into a copy next to the project. */
 "keep_both";
 
+/**  The active render backend, in `engine.status`. */
+export type RenderBackendInfo = {
+	/**  Backend of the installed epoch. */
+	kind: RenderBackendKind,
+	/**  GPU adapter name (GPU only). */
+	adapter?: string | null,
+	/**
+	 *  Why the epoch renders on the CPU although a GPU was requested (lost device, build
+	 *  failure), when known.
+	 */
+	reason?: string | null,
+};
+
+/**  Render backend kind (01 §8.4). */
+export type RenderBackendKind = 
+/**  Pixel work on the CPU. */
+"cpu" | 
+/**  Pixel work on the GPU (with per-instance CPU fallbacks listed in the diagnostics). */
+"gpu";
+
 /**  Resume outcome. */
 export type ResumeOutcome = 
 /**  Patches replayed, subscriptions re-established. */
@@ -1490,6 +1565,17 @@ export type StreamUpdateParams = {
 	params?: unknown | null,
 };
 
+/**  One strip's meter in `meters`. */
+export type StripMeterMsg = {
+	/**
+	 *  Strip document path: `/tracks/{id}` or `/buses/{id}` (the master is reported as
+	 *  `master_pre` / `master_post` of [`MetersMsg`], not as a strip).
+	 */
+	path: string,
+	/**  Post-gain levels (silent or skipped strips meter zero). */
+	levels: MeterLevels,
+};
+
 /**  `sub.add` params. */
 export type SubAddParams = {
 	/**  Topic. */
@@ -1615,7 +1701,9 @@ export type Topic =
 /**  `devices` (reliable, 04). */
 "devices" | 
 /**  `presence` (latest-wins). */
-"presence";
+"presence" | 
+/**  `meters` (latest-wins, ≤ 30/s): strip and master meters (05-11). */
+"meters";
 
 /**  Transport position / tempo (06 §7.2 subset, 07 R5). */
 export type TransportSnap = {

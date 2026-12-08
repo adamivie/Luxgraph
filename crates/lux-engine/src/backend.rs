@@ -57,6 +57,7 @@ use crate::devices::DeviceMonitor;
 use crate::engine::{
     Engine, EngineError, EngineOptions, RunReport, log_diagnostics, prepare_document,
 };
+use crate::node_tap::{NodeTapRequest, ParsedTap, TAP_DEBOUNCE};
 use crate::params::resolve_value;
 use crate::patch_service::PatchService;
 use crate::preview_bus::PreviewThread;
@@ -134,6 +135,8 @@ struct Core {
     scheduler: CompileScheduler,
     /// Reason of the in-flight compile job.
     in_flight: Option<CompileReason>,
+    /// Node states the next compile job rebuilds fresh (02 §8.6).
+    pending_fresh: Vec<(lux_graph::GraphInstanceId, lux_core::id::NodeId)>,
     /// A compiled epoch waiting for ring room: `(swap, compiled rev, reason)`.
     pending_install: Option<(Box<ShowSwap>, DocRev, CompileReason)>,
     /// Rev the installed show was compiled from.
@@ -165,6 +168,12 @@ struct Core {
     devices: DeviceMonitor,
     /// Recent projects (`project.list_recent`).
     recent: Recent,
+    /// Open `node_tap` previews, attached to every compile job (01-10).
+    node_taps: Arc<[NodeTapRequest]>,
+    /// Last tap change not compiled yet (debounced by [`TAP_DEBOUNCE`]).
+    taps_changed_at: Option<Instant>,
+    /// Node registry (`node_tap` port validation).
+    registry: Arc<NodeRegistry>,
     /// Patch mode: address maps, guardrail fixes, test-pattern / identify overlays (M1e).
     patch: PatchService,
 }
@@ -277,12 +286,28 @@ impl Core {
             // The compiler sees the lost device and targets the CPU (01 §8.4).
             self.scheduler.request(CompileReason::Full, now);
         }
+        // Fresh-state panic recovery (02 §8.6): recompile with the panicked nodes' state
+        // rebuilt.
+        let fresh = self.engine.take_fresh_requests();
+        if !fresh.is_empty() {
+            self.pending_fresh.extend(fresh);
+            self.scheduler.request(CompileReason::Full, now);
+        }
         while let Ok(outcome) = self.compiler.outcomes().try_recv() {
             self.on_compiled(outcome);
         }
         self.install_pending();
+        if let Some(at) = self.taps_changed_at
+            && now.saturating_duration_since(at) >= TAP_DEBOUNCE
+        {
+            // Only the instances whose tap set changed miss the per-graph cache (02 §6.15).
+            self.taps_changed_at = None;
+            self.scheduler.request(CompileReason::Edit, now);
+        }
         self.compiling = self.scheduler.tick(now);
-        if let Some(job) = self.scheduler.poll(&self.doc, self.engine.render_hz(), now) {
+        if let Some(mut job) = self.scheduler.poll(&self.doc, self.engine.render_hz(), now) {
+            job.fresh = std::mem::take(&mut self.pending_fresh);
+            job.taps = Some(Arc::clone(&self.node_taps));
             let reason = job.reason;
             let id = job.id;
             let rev = job.rev;
@@ -386,9 +411,56 @@ impl Core {
         {
             tracing::warn!(path = %path, error = %e, "document value not sent");
         }
+        // `node_tap` preview instances (01-10) follow value-only edits of their graph's
+        // params: `{instance prefix}/graph/nodes/{n}/params/{k}` → the preview's own path
+        // (node ids are unique, so other graphs' previews do not resolve it).
+        let Some(rest) = path
+            .as_str()
+            .find("/graph/nodes/")
+            .map(|i| &path.as_str()[i + "/graph/".len()..])
+        else {
+            return;
+        };
+        for inst in show.instances.iter() {
+            let Some(mirror) = crate::node_tap::preview_param_path(inst.owner, rest)
+                .and_then(|p| ParamPath::new(&p).ok())
+            else {
+                continue;
+            };
+            if let Ok((slot, v)) = resolve_value(show, &mirror, value)
+                && let Err(e) = self.engine.send(ControlEvent::SetDocValue {
+                    slot,
+                    value: v,
+                    epoch: show.epoch,
+                })
+            {
+                tracing::warn!(path = %mirror, error = %e, "preview value not sent");
+            }
+        }
+    }
+
+    /// The open `node_tap` set changed: compiled after [`TAP_DEBOUNCE`] of quiet.
+    fn set_node_taps(&mut self, taps: Arc<[NodeTapRequest]>, now: Instant) {
+        if *taps != *self.node_taps {
+            self.node_taps = taps;
+            self.taps_changed_at = Some(now);
+        }
     }
 
     fn on_batch(&mut self, outcome: &BatchOutcome, doc: &Document) {
+        let bpm = doc.project.settings.bpm;
+        if bpm != self.doc.project.settings.bpm && bpm.is_finite() {
+            // The document tempo drives the transport (set_bpm, tap tempo, undo, cmd.apply).
+            let ev = ControlEvent::Transport(TransportEvent {
+                op: TransportOpTag::SetBpm,
+                value: bpm,
+                arg: 0,
+                source: SourceTag::Ui,
+            });
+            if self.engine.send(ev).is_err() {
+                tracing::warn!(bpm, "transport tempo not sent: the control ring is full");
+            }
+        }
         self.doc = doc.clone();
         let now = Instant::now();
         if outcome.deduped {
@@ -511,6 +583,10 @@ impl Core {
         base.compiling = self.compiling;
         base.render_hz = self.engine.render_hz();
         base.epoch = self.engine.acked_epoch();
+        base.backend = Some(render_backend_info(
+            self.engine.backend(),
+            self.engine.show().as_deref(),
+        ));
         base.overlays = self.patch.active();
         base
     }
@@ -852,6 +928,39 @@ const fn slot_len(kind: ParamValueKind) -> u8 {
     }
 }
 
+/// The `engine.status` backend report: the installed epoch's backend, the adapter when it is
+/// the GPU, or why it is the CPU (no or lost adapter, or this epoch's GPU build warning).
+#[must_use]
+pub fn render_backend_info(
+    state: &crate::gpu_backend::BackendState,
+    show: Option<&CompiledShow>,
+) -> lux_api::proto::RenderBackendInfo {
+    use crate::gpu_backend::BackendState;
+    use lux_api::proto::{RenderBackendInfo, RenderBackendKind};
+    match (state, show.map(|s| s.backend)) {
+        (BackendState::Gpu(ctx), Some(lux_graph::caps::BackendKind::Gpu)) => RenderBackendInfo {
+            kind: RenderBackendKind::Gpu,
+            adapter: Some(ctx.describe()),
+            reason: None,
+        },
+        (BackendState::Cpu { reason }, _) => RenderBackendInfo {
+            kind: RenderBackendKind::Cpu,
+            adapter: None,
+            reason: Some(reason.clone()),
+        },
+        (BackendState::Gpu(ctx), _) => RenderBackendInfo {
+            kind: RenderBackendKind::Cpu,
+            adapter: Some(ctx.describe()),
+            reason: show.and_then(|s| {
+                s.diagnostics
+                    .iter()
+                    .find(|d| d.code == crate::gpu_show::codes::GPU_BUILD)
+                    .map(|d| d.message.to_string())
+            }),
+        },
+    }
+}
+
 /// API facts of an installed show (`ctl.slots`, `stage.layout`, `telemetry.layout`).
 #[must_use]
 pub fn show_info(show: &CompiledShow, rev: DocRev) -> ShowInfo {
@@ -1146,6 +1255,23 @@ impl ControlHost for EngineHost {
         serde_json::to_value(asset).map_err(LuxError::internal)
     }
 
+    fn project_root(&self) -> Option<PathBuf> {
+        self.core()
+            .location
+            .as_ref()
+            .map(|l| l.root().to_path_buf())
+    }
+
+    fn check_node_tap(&self, doc: &Document, tap: &ParsedTap) -> Result<(), LuxError> {
+        let registry = Arc::clone(&self.core().registry);
+        tap.validate(doc, Some(&registry))
+    }
+
+    fn set_node_taps(&mut self, taps: Arc<[NodeTapRequest]>) -> Result<(), LuxError> {
+        self.core().set_node_taps(taps, Instant::now());
+        Ok(())
+    }
+
     fn test_pattern(&mut self, p: &lux_api::patch::TestPatternParams) -> Result<(), LuxError> {
         let core = &mut *self.core();
         core.patch.test_pattern(&mut core.engine, p)
@@ -1416,6 +1542,7 @@ impl Backend {
             compiler,
             scheduler,
             in_flight: None,
+            pending_fresh: Vec::new(),
             pending_install: None,
             installed_rev: rev,
             values_since_compile: Vec::new(),
@@ -1443,6 +1570,9 @@ impl Backend {
                 Some(p) => Recent::File(RecentProjects::new(p.clone())),
                 None => Recent::Memory(Vec::new()),
             },
+            node_taps: Arc::from([]),
+            taps_changed_at: None,
+            registry: Arc::clone(&catalog.0),
             patch: PatchService::new(),
         };
         if let Some(loc) = &core.location {

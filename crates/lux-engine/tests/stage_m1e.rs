@@ -240,3 +240,74 @@ fn per_pixel_state_rows_follow_their_identity_through_install_and_gather() {
     }
     drop(leftovers);
 }
+
+/// A count-changing topology edit changes the per-pixel signature, so the state plan pairs the
+/// old and new buffers both as a migration (02 §8.5, identity prefix copy) and as a remap job.
+/// The remap job wins: showing hidden nodes again gathers the surviving rows into place and
+/// leaves the rows of the re-shown pixels (no source) at the initial value, rather than a
+/// prefix copy of misplaced rows.
+#[test]
+fn growing_topology_remaps_instead_of_migrating_per_pixel_state() {
+    use std::mem;
+
+    use lux_graph::state::StateObj;
+    use lux_render::StateStore;
+
+    let (mut compiler, mut doc, _cap, _dir) = setup("m1e-grow");
+    let first = *doc.stage.props.keys().next().unwrap();
+    doc.stage.props.get_mut(&first).unwrap().hidden_nodes =
+        lux_model::doc::stage::NodeRangeSet(std::iter::once(0..4).collect());
+    compiler.reset();
+    let mut before = compiler.compile(&doc, 60.0).unwrap();
+    let n0 = before.show.stage.table().len as usize;
+    let mut store = StateStore::new();
+    let fresh = mem::take(&mut before.new_states);
+    let _ = store.install(&before.state_plan, fresh);
+    before.applied = true;
+    for i in 0..before.state_plan.keys.len() as u32 {
+        if before.state_plan.keys[i as usize].slot != SLOT_PIXELS {
+            continue;
+        }
+        let Some(StateObj::CpuBuf(b)) = store.get_mut(i) else {
+            panic!("per-pixel state {i} is not a CPU buffer");
+        };
+        b.fill(7.0);
+    }
+
+    doc.stage.props.get_mut(&first).unwrap().hidden_nodes = Default::default();
+    let mut after = compiler.compile(&doc, 60.0).unwrap();
+    let n1 = after.show.stage.table().len as usize;
+    assert_eq!(n1, n0 + 4);
+    let remap = after.pixel_remap.clone().expect("a topology change remaps");
+    assert!(!remap.jobs.is_empty());
+    for job in &remap.jobs {
+        assert!(
+            !after.state_plan.migrate.iter().any(|&(_, n)| n == job.new),
+            "remapped state {} is not also migrated",
+            job.new
+        );
+        assert!(!after.migrations.iter().any(|&(_, n)| n == job.new));
+    }
+
+    let fresh = mem::take(&mut after.new_states);
+    let leftovers = store.install(&after.state_plan, fresh);
+    lux_engine::remap::run_jobs(&remap, &leftovers, &mut store);
+    after.applied = true;
+    for job in &remap.jobs {
+        let elems = job.elems as usize;
+        let Some(StateObj::CpuBuf(b)) = store.get_mut(job.new) else {
+            panic!("job target {} is not a CPU buffer", job.new);
+        };
+        for (q, &src) in remap.remap.new_to_old.iter().enumerate() {
+            let want = if src == lux_stage::NO_SOURCE {
+                0.0
+            } else {
+                7.0
+            };
+            for e in 0..elems {
+                assert_eq!(b[q * elems + e], want, "pixel {q} element {e}");
+            }
+        }
+    }
+    drop(leftovers);
+}

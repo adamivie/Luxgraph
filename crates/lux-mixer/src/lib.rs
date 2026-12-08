@@ -37,8 +37,7 @@ pub mod model {
 }
 
 pub use compile::{
-    InstanceLookup, MixerCompileCx, MixerCompileOutput, ScopeResolver, compile_mixer,
-    compile_mixer_with,
+    InstanceLookup, MixerCompileCx, MixerCompileOutput, compile_mixer, compile_mixer_with,
 };
 pub use exec::{MixCx, MixerRt, PlayState, TrackSource, TransportCx};
 pub use meters::{MeterBlock, StripMeter};
@@ -46,4 +45,4 @@ pub use program::{
     FrameSlot, MASTER_EPILOGUE, MixOp, MixerProgram, ProgramError, Src, StripKind, StripRt,
     StripValues,
 };
-pub use scope::StageScopes;
+pub use scope::{DefaultScopes, ScopeError, SelectionScopes, StageScopes, StageScopesProvider};

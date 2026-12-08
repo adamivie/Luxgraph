@@ -6,7 +6,7 @@ reviewer did not write the code under review. The fixes listed below were made d
 No git write commands were run.
 
 Checked against: specs 01, 03, 04, 09 Part C and ERRATA-review-1; `docs/dev/M1e-interfaces.md`;
-`docs/dev/RUNNING.md` §10.
+`docs/dev/RUNNING.md` §12.
 
 ## Verdict
 
