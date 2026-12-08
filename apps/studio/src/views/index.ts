@@ -10,18 +10,22 @@ import { type ComponentType } from 'react';
 
 import { type ShellContributions } from '@/shell';
 
+import { OutputMode } from './output/OutputMode';
+import { PortInspector } from './output/PortInspector';
 import { CanvasInspector } from './stage/CanvasInspector';
 import { OrgInspector } from './stage/OrgInspector';
 import { PropInspector } from './stage/PropInspector';
 import { StageMode } from './stage/StageMode';
 
 export const WORKBENCH: ShellContributions = {
-  modes: { stage: StageMode },
+  modes: { stage: StageMode, output: OutputMode },
   inspectors: [
     // Stage (stage agent).
     { kinds: ['prop'], component: PropInspector },
     { kinds: ['assembly', 'group', 'subprop', 'scenery', 'view', 'selection'], component: OrgInspector },
     { kinds: ['canvas'], component: CanvasInspector },
+    // Output (patch agent).
+    { kinds: ['port'], component: PortInspector },
   ],
 };
 
@@ -82,7 +86,10 @@ export {
   type OutputUiStore,
   type TestTarget,
 } from './output/outputStore';
-export { type PatchData, usePatchData } from './output/usePatchData';
+export { type PatchData, patchDataFor, usePatchData } from './output/usePatchData';
+export { outputStoreFor, useOutputUi } from './output/outputContext';
+export { RUN_MIME, STRING_MIME } from './output/PortStrips';
+export { stopAllTests } from './output/tests';
 
 // Perform (design agent).
 export { BusStrip, type BusStripProps } from './perform/BusStrip';

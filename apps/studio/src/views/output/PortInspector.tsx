@@ -133,7 +133,15 @@ function portOutput(port: Port): Record<string, unknown> {
 }
 
 /** Start-address editor of one run: Auto, or pinned to universe.channel (universe protocols only). */
-function StartEditor({ controller, run, start }: { readonly controller: Controller; readonly run: RunRef; readonly start: StartAddress }) {
+function StartEditor({
+  controller,
+  run,
+  start,
+}: {
+  readonly controller: Controller;
+  readonly run: RunRef;
+  readonly start: StartAddress;
+}) {
   const services = useServices();
   const id = useId();
   const set = (s: StartAddress): void => {
@@ -212,8 +220,7 @@ export function PortInspector({ selection }: PortInspectorProps): ReactNode {
   const override = colorOrderText(port.color_order);
   const ic = icInfo(port.ic);
   const out = portOutput(port);
-  const selectedRun =
-    selRun !== null && selRun.controller === c.id && selRun.port === port.index ? selRun.index : null;
+  const selectedRun = selRun !== null && selRun.controller === c.id && selRun.port === port.index ? selRun.index : null;
   const runSeg = runs.find((r) => r.run === selectedRun) ?? runs.find((r) => r.kind === 'run');
   const walkProp = runSeg?.kind === 'run' ? runSeg.prop : null;
   const used =
@@ -264,7 +271,7 @@ export function PortInspector({ selection }: PortInspectorProps): ReactNode {
           <select
             id={`${id}-ic`}
             className={css.select}
-            value={ic?.id ?? (port.ic === null ? '' : port.ic)}
+            value={ic?.id ?? port.ic ?? ''}
             onChange={(e) => {
               edit('ic', e.target.value === '' ? null : e.target.value);
             }}
@@ -390,7 +397,7 @@ export function PortInspector({ selection }: PortInspectorProps): ReactNode {
                       {grouped(r.nodes)} px{r.kind === 'run' ? ` · ${segmentRange(r)}` : ''}
                     </span>
                   </span>
-                  <span className={css.fieldControls}>
+                  <span className={css.runControls}>
                     {r.kind === 'run' && <StartEditor controller={c} run={ref} start={r.start} />}
                     <Button
                       size="compact"

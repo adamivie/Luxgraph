@@ -90,7 +90,11 @@ export async function engineRequest<T>(
   const connection = services.host.getSnapshot().connection;
   if (connection === null) {
     if (opts.quiet !== true)
-      services.toasts.push({ severity: 'warn', message: `${label}: not connected to the engine.`, key: 'output:offline' });
+      services.toasts.push({
+        severity: 'warn',
+        message: `${label}: not connected to the engine.`,
+        key: 'output:offline',
+      });
     return null;
   }
   try {

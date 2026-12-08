@@ -767,7 +767,9 @@ export class MockEngine {
       }
     } catch (err) {
       if (err instanceof PatchError)
-        throw err.kind === 'NotFound' ? RpcFailure.notFound(err.what, err.message) : RpcFailure.invalidParams(err.message);
+        throw err.kind === 'NotFound'
+          ? RpcFailure.notFound(err.what, err.message)
+          : RpcFailure.invalidParams(err.message);
       throw err;
     }
     this.syncOverlays();

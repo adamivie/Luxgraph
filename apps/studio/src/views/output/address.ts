@@ -7,11 +7,7 @@
  * Owner: patch agent.
  */
 
-import {
-  type PatchFindResult,
-  type PatchLookupResult,
-  type PixelAddrInfo,
-} from '@/gen/proto';
+import { type PatchFindResult, type PatchLookupResult, type PixelAddrInfo } from '@/gen/proto';
 import { addressReadout, type FindQuery, findReadout, modelNodeCount, type StageDoc } from '@/model';
 import { type ShellServices } from '@/shell';
 
@@ -77,9 +73,7 @@ export type FindOutcome =
 export async function findAddress(services: ShellServices, doc: StageDoc, q: FindQuery): Promise<FindOutcome> {
   const current = take(services, 'find');
   const params =
-    q.kind === 'universe'
-      ? { universe: q.universe, channel: q.channel }
-      : { controller: q.controller, byte: q.byte };
+    q.kind === 'universe' ? { universe: q.universe, channel: q.channel } : { controller: q.controller, byte: q.byte };
   const r = await engineRequest<PatchFindResult>(services, 'patch.find', params, 'Find address');
   if (!current()) return { kind: 'stale' };
   if (r === null) return { kind: 'failed' };

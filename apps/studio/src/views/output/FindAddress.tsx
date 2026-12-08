@@ -32,7 +32,9 @@ export function FindAddress({ onFound }: FindAddressProps): ReactNode {
   const [error, setError] = useState<string | null>(null);
   const errId = useId();
   const byteController =
-    selected !== null && doc.controllers[selected] !== undefined && controllerProtocol(doc.controllers[selected]) === 'ddp'
+    selected !== null &&
+    doc.controllers[selected] !== undefined &&
+    controllerProtocol(doc.controllers[selected]) === 'ddp'
       ? selected
       : null;
   const submit = (): void => {

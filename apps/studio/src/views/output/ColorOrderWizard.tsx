@@ -107,8 +107,8 @@ export function ColorOrderWizard({ controller, port, onClose }: ColorOrderWizard
       body = (
         <>
           <p className={css.hint}>
-            The wizard lights one colour channel of the first pixels on {portLabel(port)} at a time, at full level.
-            Tell it what you see; it works out the wire order. The port currently sends{' '}
+            The wizard lights one colour channel of the first pixels on {portLabel(port)} at a time, at full level. Tell
+            it what you see; it works out the wire order. The port currently sends{' '}
             <span className={css.monoText}>{spacedOrder(current)}</span>.
           </p>
           <p className={css.muted}>

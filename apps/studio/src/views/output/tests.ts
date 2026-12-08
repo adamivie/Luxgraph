@@ -44,22 +44,13 @@ export function targetParams(t: TestTarget): Record<string, unknown> {
 }
 
 export function patternOf(kind: PatternKind, speedHz: number | null): TestPattern {
-  switch (kind) {
-    case 'chase':
-      return { kind, speed_hz: speedHz };
-    case 'single_node':
-      return { kind, k: 0 };
-    default:
-      return { kind };
-  }
+  if (kind === 'chase') return { kind, speed_hz: speedHz };
+  if (kind === 'single_node') return { kind, k: 0 };
+  return { kind };
 }
 
 /** The full `output.test_pattern` params to start a pattern. */
-export function testPatternParams(
-  target: TestTarget,
-  pattern: TestPattern,
-  level: number,
-): Record<string, unknown> {
+export function testPatternParams(target: TestTarget, pattern: TestPattern, level: number): Record<string, unknown> {
   return {
     ...targetParams(target),
     pattern,
@@ -98,7 +89,11 @@ export async function stopOverlay(services: ShellServices, o: ActiveOverlay): Pr
     await engineRequest(
       services,
       'output.identify',
-      { controller: o.controller ?? null, ...(o.port === null || o.port === undefined ? {} : { port: o.port }), on: false },
+      {
+        controller: o.controller ?? null,
+        ...(o.port === null || o.port === undefined ? {} : { port: o.port }),
+        on: false,
+      },
       'Stop identify',
     );
   else if (o.kind === 'identify_prop' && o.prop !== null && o.prop !== undefined)

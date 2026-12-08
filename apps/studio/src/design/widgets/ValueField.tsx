@@ -22,6 +22,11 @@ export interface ValueFieldProps {
   readonly onGestureStart?: () => void;
   readonly onGestureEnd?: (committed: boolean) => void;
   readonly disabled?: boolean;
+  /**
+   * Mixed value of a multi-selection (07 §6.3): shows "—", announces "mixed";
+   * scrub and steps are off (there is no common start value), typing sets all.
+   */
+  readonly mixed?: boolean;
   readonly demoState?: DemoState;
   readonly className?: string;
 }
@@ -47,12 +52,13 @@ export function ValueField({
   onGestureStart,
   onGestureEnd,
   disabled = false,
+  mixed = false,
   demoState,
   className,
 }: ValueFieldProps) {
   const range: ValueRange = useMemo(() => ({ min, max, step }), [min, max, step]);
   const places = displayDecimals(range, decimals);
-  const text = formatValue(value, places);
+  const text = mixed ? '—' : formatValue(value, places);
   const [editing, setEditing] = useState<string | null>(null);
   const [invalid, setInvalid] = useState(false);
   const invalidTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -67,7 +73,7 @@ export function ValueField({
     onGestureEnd,
     axis: 'horizontal',
     pxPerRange: finite ? ((max - min) / baseIncrement(range)) * tokens.interaction.scrubPxPerStep : 1,
-    disabled: disabled || editing !== null || !finite,
+    disabled: disabled || mixed || editing !== null || !finite,
   });
 
   const flagInvalid = (): void => {
@@ -116,7 +122,7 @@ export function ValueField({
       flagInvalid();
       return;
     }
-    if (parsed !== value) {
+    if (parsed !== value || mixed) {
       onGestureStart?.();
       onChange(parsed);
       onGestureEnd?.(true);
@@ -129,10 +135,10 @@ export function ValueField({
   };
 
   const startEditing = (): void => {
-    if (!disabled) setEditing(text);
+    if (!disabled) setEditing(mixed ? '' : text);
   };
 
-  const valueText = unit === undefined ? text : `${text} ${unit}`;
+  const valueText = mixed ? 'mixed' : unit === undefined ? text : `${text} ${unit}`;
 
   return (
     <span
@@ -140,7 +146,7 @@ export function ValueField({
       role="spinbutton"
       tabIndex={disabled || editing !== null ? -1 : 0}
       aria-label={label}
-      aria-valuenow={value}
+      aria-valuenow={mixed ? undefined : value}
       aria-valuetext={valueText}
       {...(Number.isFinite(min) && min > Number.MIN_SAFE_INTEGER ? { 'aria-valuemin': min } : {})}
       {...(Number.isFinite(max) && max < Number.MAX_SAFE_INTEGER ? { 'aria-valuemax': max } : {})}
@@ -151,6 +157,7 @@ export function ValueField({
       data-editing={flag(editing !== null)}
       data-invalid={flag(invalid)}
       data-disabled={flag(disabled)}
+      data-mixed={flag(mixed)}
       data-demo-state={demoState}
       {...handlers}
       onKeyDown={(e) => {
@@ -167,7 +174,7 @@ export function ValueField({
       {editing === null ? (
         <>
           <span className={css.number}>{text}</span>
-          {unit !== undefined && <span className={css.unit}>{unit}</span>}
+          {unit !== undefined && !mixed && <span className={css.unit}>{unit}</span>}
         </>
       ) : (
         <input

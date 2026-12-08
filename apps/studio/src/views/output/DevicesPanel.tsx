@@ -11,10 +11,7 @@ import { type ReactNode } from 'react';
 
 import { Button, type StateColor, StatusChip, Toggle } from '@/design';
 import { type DeviceHealthInfo, type DeviceHealthState } from '@/gen/proto';
-import {
-  type Controller,
-  controllerEndpoint,
-  escSeg, controllerProtocol, PROTOCOL_LABELS, stageSet } from '@/model';
+import { type Controller, controllerEndpoint, escSeg, controllerProtocol, PROTOCOL_LABELS, stageSet } from '@/model';
 import { useContextMenu, useServices, useShellUi } from '@/shell';
 
 import { applyPatch, engineRequest, useOutputStoreApi, useOutputUi } from './outputContext';
@@ -95,8 +92,19 @@ function ControllerRow({
     setControllerEnabled(services, c, on);
   };
   const menu = useContextMenu(`${c.name} controller`, () => [
-    { label: c.enabled ? 'Disable output' : 'Enable output', onSelect: () => toggle(!c.enabled) },
-    { label: 'Identify', onSelect: () => identifyController(services, c), disabled: !c.enabled },
+    {
+      label: c.enabled ? 'Disable output' : 'Enable output',
+      onSelect: () => {
+        toggle(!c.enabled);
+      },
+    },
+    {
+      label: 'Identify',
+      onSelect: () => {
+        identifyController(services, c);
+      },
+      disabled: !c.enabled,
+    },
     { label: 'Show in inspector', onSelect: select },
   ]);
   const detail = (health?.reasons ?? []).map(reasonText).join(', ');
@@ -140,7 +148,7 @@ function ControllerRow({
           aria-label={`Output enabled: ${c.name}`}
           indicator="led"
         >
-          {c.enabled ? 'On' : 'Off'}
+          {/* LED only: the state is aria-pressed, and a visible word would not match the name. */}
         </Toggle>
       </td>
       <td className={css.td}>

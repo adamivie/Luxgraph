@@ -73,9 +73,7 @@ function rawPorts(doc: unknown, controller: string): Rec[] {
 }
 
 function portPos(doc: unknown, controller: string, port: number): number {
-  const pos = rawPorts(doc, controller).findIndex(
-    (p, i) => (typeof p['index'] === 'number' ? p['index'] : i) === port,
-  );
+  const pos = rawPorts(doc, controller).findIndex((p, i) => (typeof p['index'] === 'number' ? p['index'] : i) === port);
   if (pos < 0) throw new Error(`no port ${String(port)} on controller ${controller}`);
   return pos;
 }
@@ -96,7 +94,12 @@ interface RunRefJson {
 }
 
 function runRef(v: unknown): RunRefJson {
-  if (!isRec(v) || typeof v['controller'] !== 'string' || typeof v['port'] !== 'number' || typeof v['index'] !== 'number')
+  if (
+    !isRec(v) ||
+    typeof v['controller'] !== 'string' ||
+    typeof v['port'] !== 'number' ||
+    typeof v['index'] !== 'number'
+  )
     throw new Error('malformed run reference');
   return { controller: v['controller'], port: v['port'], index: v['index'] };
 }
@@ -237,7 +240,7 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
   for (const e of effectiveEmitterOrder(doc)) {
     if (!('Prop' in e)) continue;
     const p = doc.props[e.Prop];
-    if (p === undefined || !p.enabled) continue;
+    if (!p?.enabled) continue;
     const len = modelNodeCount(p.model) ?? 0;
     propRanges.set(p.id, { first: cursorPx, len });
     cursorPx += len;
@@ -273,7 +276,7 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
       const order = portOrder(port);
       const perU = bpp === 4 ? (layout?.rgbwPixelsPerUniverse ?? 128) : (layout?.rgbPixelsPerUniverse ?? 170);
       const split = layout?.splitPixels === true;
-      const cap = split ? (layout?.channelsPerUniverse ?? 512) : perU * bpp;
+      const cap = layout?.splitPixels === true ? layout.channelsPerUniverse : perU * bpp;
       // Port start (09 C.2).
       if (universes) {
         if (typeof port.addressing === 'object' && 'Absolute' in port.addressing) {
@@ -449,7 +452,9 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
               label: 'Set all to Auto',
               commands: c.ports.flatMap((pp) =>
                 pp.runs.flatMap((rr, idx) =>
-                  'String' in rr && rr.String.start?.kind === 'pin' ? [setStart(c.id, pp.index, idx, { kind: 'auto' })] : [],
+                  'String' in rr && rr.String.start?.kind === 'pin'
+                    ? [setStart(c.id, pp.index, idx, { kind: 'auto' })]
+                    : [],
                 ),
               ),
             },
@@ -634,7 +639,9 @@ export class MockPatchService {
     let hit: { a: Addr; component: number } | null = null;
     if (controller !== null && typeof p['byte'] === 'number') {
       const b = p['byte'];
-      const a = map.all.find((x) => x.controller === controller && x.byte !== null && b >= x.byte && b < x.byte + x.bpp);
+      const a = map.all.find(
+        (x) => x.controller === controller && x.byte !== null && b >= x.byte && b < x.byte + x.bpp,
+      );
       if (a !== undefined) hit = { a, component: b - (a.byte ?? 0) };
     } else if (typeof p['universe'] === 'number' && typeof p['channel'] === 'number') {
       const uu = p['universe'];
@@ -702,7 +709,8 @@ export class MockPatchService {
       return;
     }
     const pattern = p['pattern'];
-    if (!isRec(pattern) || typeof pattern['kind'] !== 'string') throw new PatchError('InvalidParams', 'missing `pattern`');
+    if (!isRec(pattern) || typeof pattern['kind'] !== 'string')
+      throw new PatchError('InvalidParams', 'missing `pattern`');
     if (pattern['kind'] === 'full_white' && (typeof p['confirm'] !== 'string' || p['confirm'] === ''))
       throw new PatchError('InvalidParams', 'the full_white power test needs a `confirm` token');
     const target = isRec(p['target']) ? p['target'] : null;
@@ -760,7 +768,10 @@ export class MockPatchService {
     if (port === undefined) throw new PatchError('NotFound', 'port', 'port');
     const order = portOrder(port);
     if (!Number.isInteger(byte) || byte < 0 || byte >= order.length)
-      throw new PatchError('InvalidParams', `the port's pixels have ${String(order.length)} bytes; there is no byte ${String(byte)}`);
+      throw new PatchError(
+        'InvalidParams',
+        `the port's pixels have ${String(order.length)} bytes; there is no byte ${String(byte)}`,
+      );
     const letter = order[byte] ?? 'R';
     const kind = letter === 'G' ? 'solid_g' : letter === 'B' ? 'solid_b' : letter === 'W' ? 'solid_w' : 'solid_r';
     this.render = { kind: 'wire_byte', controller: c.id, port: port.index, prop: null, pattern: { kind } };

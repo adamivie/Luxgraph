@@ -87,7 +87,10 @@ function Sheet({ name, rows }: { readonly name: string; readonly rows: readonly 
             {rows.map((r) => (
               <tr key={`${String(r.port)}-${String(r.run)}`} className={css.tr}>
                 {INSTALLER_COLUMNS.map((c) => (
-                  <td key={c.key} className={c.key === 'prop' || c.key === 'notes' ? css.td : `${css.td} ${css.monoCell}`}>
+                  <td
+                    key={c.key}
+                    className={c.key === 'prop' || c.key === 'notes' ? css.td : `${css.td} ${css.monoCell}`}
+                  >
                     {r[c.key] ?? '—'}
                   </td>
                 ))}

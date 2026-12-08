@@ -124,7 +124,9 @@ export function UniverseMap({ controller }: UniverseMapProps): ReactNode {
                             style={{
                               left: `${String(((s.first_channel - 1) / width) * 100)}%`,
                               width: `${String((s.len / width) * 100)}%`,
-                              ...(s.conflict ? {} : { background: swatchColor(s.prop === null ? 0 : (swatchOf.get(s.prop) ?? 0)) }),
+                              ...(s.conflict
+                                ? {}
+                                : { background: swatchColor(s.prop === null ? 0 : (swatchOf.get(s.prop) ?? 0)) }),
                             }}
                             aria-label={label}
                             title={label}

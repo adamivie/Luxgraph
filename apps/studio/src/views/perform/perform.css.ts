@@ -1,0 +1,229 @@
+/**
+ * Perform mode styles (07 §13): black-glass raised strips on the mode
+ * background, glowing track chips, inset meter wells. Colours and shadows come
+ * from the design tokens and recipes only.
+ *
+ * Owner: design agent.
+ */
+
+import { style, styleVariants } from '@vanilla-extract/css';
+
+import { glassPanel, raisedCard, vars, well } from '@/design';
+
+export const root = style({
+  display: 'grid',
+  gridTemplateRows: 'auto minmax(0, 1fr)',
+  gap: '12px',
+  minHeight: 0,
+  height: '100%',
+  padding: '12px 14px',
+  boxSizing: 'border-box',
+});
+
+export const header = style({ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flexWrap: 'wrap' });
+
+export const title = style({
+  margin: 0,
+  fontSize: vars.type.ui.size.lg,
+  fontWeight: vars.type.ui.weight.strong,
+  color: vars.color.text.primary,
+});
+
+export const subtitle = style({ fontSize: vars.type.ui.size.sm, color: vars.color.text.muted });
+
+export const headerEnd = style({ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '8px' });
+
+// ------------------------------------------------------------------ mixer
+
+export const mixer = style({
+  display: 'flex',
+  alignItems: 'stretch',
+  gap: '10px',
+  minHeight: 0,
+  overflowX: 'auto',
+  overflowY: 'hidden',
+  paddingBottom: '6px',
+});
+
+export const section = style({ display: 'flex', alignItems: 'stretch', gap: '10px', flex: '0 0 auto' });
+
+export const sectionLabel = style({
+  writingMode: 'vertical-rl',
+  transform: 'rotate(180deg)',
+  alignSelf: 'center',
+  fontSize: vars.type.ui.size.xs,
+  fontWeight: vars.type.ui.weight.strong,
+  letterSpacing: '0.08em',
+  textTransform: 'uppercase',
+  color: vars.color.text.muted,
+});
+
+export const strip = style([
+  raisedCard,
+  {
+    position: 'relative',
+    display: 'grid',
+    gridTemplateRows: 'auto auto minmax(0, 1fr) auto auto auto',
+    gridTemplateColumns: 'minmax(0, 1fr)',
+    justifyItems: 'center',
+    gap: '8px',
+    flex: '0 0 auto',
+    width: '128px',
+    padding: '10px 8px 10px 14px',
+    boxSizing: 'border-box',
+    selectors: {
+      '&[data-selected="true"]': { borderColor: vars.color.accent.ui },
+      '&[data-muted="true"]': { opacity: 0.72 },
+    },
+  },
+]);
+
+/** Group children sit one step in, under their group's strip. */
+export const depth = styleVariants({
+  0: {},
+  1: { marginLeft: '8px' },
+  2: { marginLeft: '16px' },
+  3: { marginLeft: '24px' },
+});
+
+export const busStrip = style([strip, { width: '120px' }]);
+
+export const masterStrip = style([strip, { width: '150px', paddingLeft: '8px' }]);
+
+export const stripChip = style({ position: 'absolute', left: '4px', top: '10px', bottom: '10px' });
+
+export const stripHead = style({
+  display: 'flex',
+  alignItems: 'center',
+  gap: '6px',
+  width: '100%',
+  minWidth: 0,
+});
+
+export const stripName = style({
+  flex: '1 1 auto',
+  minWidth: 0,
+  padding: 0,
+  border: 'none',
+  background: 'none',
+  color: vars.color.text.primary,
+  font: 'inherit',
+  fontSize: vars.type.ui.size.sm,
+  fontWeight: vars.type.ui.weight.medium,
+  textAlign: 'left',
+  cursor: 'pointer',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+});
+
+export const foldButton = style({
+  flex: '0 0 auto',
+  width: '18px',
+  height: '18px',
+  padding: 0,
+  border: 'none',
+  borderRadius: vars.radius.sm,
+  background: 'none',
+  color: vars.color.text.secondary,
+  cursor: 'pointer',
+  font: 'inherit',
+  fontSize: vars.type.ui.size.xs,
+});
+
+export const faderRow = style({
+  display: 'flex',
+  alignItems: 'flex-end',
+  justifyContent: 'center',
+  gap: '6px',
+  minHeight: 0,
+  alignSelf: 'stretch',
+});
+
+export const faderSlot = style({ display: 'grid', placeItems: 'center', minHeight: 0, height: '100%' });
+
+export const meterWell = style([well, { display: 'flex', gap: '2px', padding: '3px', alignSelf: 'center' }]);
+
+export const buttons = style({ display: 'flex', gap: '4px', justifyContent: 'center', width: '100%' });
+
+export const full = style({ width: '100%' });
+
+// ------------------------------------------------------------------ inserts / sends
+
+export const rack = style({ display: 'grid', gap: '4px', width: '100%', margin: 0, padding: 0, listStyle: 'none' });
+
+export const rackTitle = style({
+  fontSize: vars.type.ui.size.xs,
+  fontWeight: vars.type.ui.weight.strong,
+  letterSpacing: '0.06em',
+  textTransform: 'uppercase',
+  color: vars.color.text.muted,
+});
+
+export const insert = style([
+  well,
+  {
+    display: 'grid',
+    gridTemplateColumns: 'auto minmax(0, 1fr) auto',
+    alignItems: 'center',
+    gap: '4px',
+    padding: '2px 4px',
+    fontSize: vars.type.ui.size.xs,
+    color: vars.color.text.primary,
+    selectors: { '&[data-bypassed="true"]': { color: vars.color.text.muted } },
+  },
+]);
+
+export const insertName = style({ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
+
+export const empty = style({ fontSize: vars.type.ui.size.xs, color: vars.color.text.muted });
+
+export const sends = style({ display: 'flex', flexWrap: 'wrap', gap: '4px', justifyContent: 'center', width: '100%' });
+
+export const send = style({ display: 'grid', justifyItems: 'center', gap: '2px' });
+
+export const tap = style({
+  padding: '0 4px',
+  border: `1px solid ${vars.color.border.faint}`,
+  borderRadius: vars.radius.sm,
+  background: 'none',
+  color: vars.color.text.secondary,
+  font: 'inherit',
+  fontSize: vars.type.ui.size.xs,
+  cursor: 'pointer',
+});
+
+// ------------------------------------------------------------------ master
+
+export const masterMeters = style({ display: 'flex', gap: '6px', alignItems: 'flex-end' });
+
+export const meterCaption = style({ fontSize: vars.type.ui.size.xs, color: vars.color.text.muted, textAlign: 'center' });
+
+export const meterCol = style({ display: 'grid', justifyItems: 'center', gap: '4px' });
+
+export const chips = style({ display: 'flex', flexWrap: 'wrap', gap: '4px', justifyContent: 'center' });
+
+// ------------------------------------------------------------------ clip grid
+
+export const gridWrap = style([glassPanel, { minHeight: 0, overflow: 'auto', padding: '10px' }]);
+
+export const grid = style({ borderCollapse: 'separate', borderSpacing: '6px' });
+
+export const gridHead = style({
+  padding: '2px 4px',
+  fontSize: vars.type.ui.size.sm,
+  fontWeight: vars.type.ui.weight.medium,
+  color: vars.color.text.primary,
+  textAlign: 'left',
+  whiteSpace: 'nowrap',
+});
+
+export const sceneHead = style({
+  padding: '2px 6px',
+  fontSize: vars.type.ui.size.xs,
+  color: vars.color.text.muted,
+  textAlign: 'right',
+  whiteSpace: 'nowrap',
+});
+
+export const gridNote = style({ marginTop: '8px', fontSize: vars.type.ui.size.sm, color: vars.color.text.muted });

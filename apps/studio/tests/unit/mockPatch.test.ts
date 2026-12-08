@@ -13,7 +13,15 @@ function line(id: string, nodes: number) {
 }
 
 function run(prop: string, start?: unknown) {
-  return { String: { emitter: { Prop: prop }, string: 0, nodes: null, mirror: false, ...(start === undefined ? {} : { start }) } };
+  return {
+    String: {
+      emitter: { Prop: prop },
+      string: 0,
+      nodes: null,
+      mirror: false,
+      ...(start === undefined ? {} : { start }),
+    },
+  };
 }
 
 function docWith(opts: {
@@ -103,7 +111,11 @@ describe('mock address model (09 C.2)', () => {
     expect(map.byPixel.get(3)?.byte).toBe(9);
     expect(map.byPixel.get(3)?.parts).toEqual([]);
     const svc = new MockPatchService();
-    expect(svc.find(doc, 1, { controller: 'c', byte: 10 })).toMatchObject({ pixel: 3, component: 'R', wire_order: 'GRB' });
+    expect(svc.find(doc, 1, { controller: 'c', byte: 10 })).toMatchObject({
+      pixel: 3,
+      component: 'R',
+      wire_order: 'GRB',
+    });
   });
 
   it('never overlaps with auto starts and round-trips find(lookup(p))', () => {

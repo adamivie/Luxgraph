@@ -134,16 +134,31 @@ export {
 
 // Mixer (05, Perform basic).
 export {
+  BLEND_MODE_NAMES,
+  type BlendModeName,
   type BusDoc,
   type ChannelStripDoc,
   type ClipSlotDoc,
+  type FaderTarget,
+  groupOf,
   type InsertDoc,
+  insertOwnerJson,
+  type InsertOwnerRef,
+  type LiveStripField,
   type MasterDoc,
   type MixerCommand,
+  mixerColor,
   mixerCommand,
+  mixerPaths,
+  type MixerRow,
   type MixerView,
+  readBlend,
   readMixer,
+  readStrip,
   type SendDoc,
+  type SendOwnerRef,
+  type SlotClipDoc,
+  type StripField,
   type TrackDoc,
 } from './mixer/doc';
 

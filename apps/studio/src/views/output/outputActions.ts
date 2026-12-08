@@ -8,7 +8,7 @@
  * Owner: patch agent.
  */
 
-import { readStage } from '@/model';
+import { modelNodeCount, readStage } from '@/model';
 import { type ShellServices, type UiAction } from '@/shell';
 
 import { engineRequest } from './outputContext';
@@ -30,8 +30,9 @@ export function createOutputActions(services: ShellServices, store: OutputUiStor
     const w = store.getState().walk;
     if (w === null) return;
     const prop = readStage(services.store.getState().doc.view['stage']).doc.props[w.prop];
-    if (prop === undefined) return;
-    store.getState().setWalk({ prop: w.prop, node: Math.max(0, w.node + d) });
+    const count = prop === undefined ? 0 : (modelNodeCount(prop.model) ?? 0);
+    if (count === 0) return;
+    store.getState().setWalk({ prop: w.prop, node: (((w.node + d) % count) + count) % count });
   };
   return [
     {

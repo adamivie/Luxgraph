@@ -26,8 +26,9 @@ const mono = {
 
 export const root = style({
   display: 'grid',
-  gridTemplateRows: 'auto minmax(0, 1fr) auto',
-  gridTemplateColumns: 'minmax(300px, 380px) minmax(0, 1fr)',
+  // Toolbar, devices (capped so the patch keeps the room), patch, readout bar.
+  gridTemplateRows: 'auto minmax(96px, max-content) minmax(0, 1fr) auto',
+  gridTemplateColumns: 'minmax(0, 1fr)',
   gap: '10px',
   height: '100%',
   minHeight: 0,
@@ -209,8 +210,12 @@ export const stripTrack = style([
   },
 ]);
 
+// Drag sources are spans with explicit resets: `all: unset` stops Chromium from starting an HTML5 drag.
 export const segment = style({
-  all: 'unset',
+  margin: 0,
+  border: 'none',
+  outline: 'none',
+  fontFamily: 'inherit',
   boxSizing: 'border-box',
   position: 'relative',
   height: '100%',
@@ -296,12 +301,24 @@ export const stripMeta = style({
   gap: '2px',
 });
 
-export const unpatched = style({ display: 'flex', flexWrap: 'wrap', gap: '6px' });
+export const unpatched = style({
+  display: 'flex',
+  flexWrap: 'wrap',
+  gap: '6px',
+  listStyle: 'none',
+  margin: 0,
+  padding: 0,
+});
+
+/** The devices panel never takes more than a third of the mode. */
+export const devicesPanel = style({ maxHeight: '34vh' });
 
 export const chipButton = style([
   raisedCard,
   {
-    all: 'unset',
+    margin: 0,
+    outline: 'none',
+    fontFamily: 'inherit',
     boxSizing: 'border-box',
     display: 'inline-flex',
     alignItems: 'center',
@@ -353,7 +370,12 @@ export const uniSpan = style({
   },
 });
 
-export const uniUse = style({ ...mono, fontSize: vars.type.mono.size.sm, color: vars.color.text.muted, textAlign: 'right' });
+export const uniUse = style({
+  ...mono,
+  fontSize: vars.type.mono.size.sm,
+  color: vars.color.text.muted,
+  textAlign: 'right',
+});
 
 export const uniScale = style({
   display: 'grid',
@@ -435,7 +457,10 @@ export const input = style({
 
 export const findInput = style([input, { width: '150px' }]);
 
-export const select = style([input, { fontFamily: vars.type.ui.family, fontSize: vars.type.ui.size.sm }]);
+export const select = style([
+  input,
+  { fontFamily: vars.type.ui.family, fontSize: vars.type.ui.size.sm, flex: '1 1 96px', maxWidth: '100%' },
+]);
 
 export const error = style({ color: vars.color.state.error, fontSize: vars.type.ui.size.sm });
 
@@ -454,22 +479,38 @@ export const sectionTitle = style({
 
 export const field = style({
   display: 'grid',
-  gridTemplateColumns: '112px minmax(0, 1fr)',
+  gridTemplateColumns: '96px minmax(0, 1fr)',
   alignItems: 'center',
   gap: '8px',
   fontSize: vars.type.ui.size.sm,
   color: vars.color.text.secondary,
 });
 
-export const fieldControls = style({ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 });
+export const fieldControls = style({
+  display: 'flex',
+  alignItems: 'center',
+  flexWrap: 'wrap',
+  gap: '6px',
+  minWidth: 0,
+});
 
-export const runList = style({ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '4px' });
+/** The controls row of a run in the port inspector (below its name). */
+export const runControls = style([fieldControls, { gridColumn: '1 / -1', justifyContent: 'flex-end' }]);
+
+export const runList = style({
+  listStyle: 'none',
+  margin: 0,
+  padding: 0,
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '4px',
+});
 
 export const runItem = style([
   raisedCard,
   {
     display: 'grid',
-    gridTemplateColumns: 'auto minmax(0, 1fr) auto',
+    gridTemplateColumns: 'auto minmax(0, 1fr)',
     alignItems: 'center',
     gap: '6px',
     padding: '6px 8px',
@@ -479,7 +520,12 @@ export const runItem = style([
   },
 ]);
 
-export const runName = style({ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: vars.color.text.primary });
+export const runName = style({
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+  color: vars.color.text.primary,
+});
 
 export const runAddr = style({ ...mono, fontSize: vars.type.mono.size.sm, color: vars.color.text.muted });
 
@@ -534,7 +580,14 @@ export const levelRow = style({ display: 'flex', alignItems: 'center', gap: '8px
 
 export const range = style({ flex: '1 1 auto', accentColor: vars.color.accent.ui });
 
-export const testsList = style({ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '4px' });
+export const testsList = style({
+  listStyle: 'none',
+  margin: 0,
+  padding: 0,
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '4px',
+});
 
 // ------------------------------------------------------------------ wiring picture
 
@@ -556,6 +609,11 @@ export const sheetTitle = style({ margin: 0, fontSize: vars.type.ui.size.md, col
 /** While printing the installer sheet only the sheet is shown, black on white for paper. */
 export const printSheet = style({});
 
+/* Paper: the page itself turns white so dark ink reads on it. */
+globalStyle(`html:has(body[data-lux-print="installer"]), body[data-lux-print="installer"]`, {
+  '@media': { print: { background: vars.color.lift, backgroundImage: 'none' } },
+});
+
 globalStyle(`body[data-lux-print="installer"] *`, {
   '@media': { print: { visibility: 'hidden' } },
 });
@@ -573,8 +631,24 @@ globalStyle(`body[data-lux-print="installer"] ${printSheet}, body[data-lux-print
   },
 });
 
+/* Ancestors of the sheet stop clipping and stop being containing blocks, so the
+   sheet lays out from the top of the page and flows across as many pages as it needs. */
+globalStyle(`body[data-lux-print="installer"] *:has(${printSheet})`, {
+  '@media': {
+    print: {
+      position: 'static',
+      overflow: 'visible',
+      height: 'auto',
+      maxHeight: 'none',
+      transform: 'none',
+      contain: 'none',
+      backdropFilter: 'none',
+    },
+  },
+});
+
 globalStyle(`body[data-lux-print="installer"] ${printSheet}`, {
-  '@media': { print: { position: 'absolute', inset: 0, padding: '12mm' } },
+  '@media': { print: { position: 'absolute', top: 0, left: 0, right: 0, padding: '12mm', overflow: 'visible' } },
 });
 
 globalStyle(`body[data-lux-print="installer"] ${printSheet} th, body[data-lux-print="installer"] ${printSheet} td`, {

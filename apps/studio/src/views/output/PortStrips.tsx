@@ -60,12 +60,13 @@ export function unpatchedStrings(doc: StageDoc): readonly UnpatchedString[] {
   for (const c of Object.values(doc.controllers))
     for (const p of c.ports)
       for (const r of p.runs)
-        if ('String' in r && 'Prop' in r.String.emitter) patched.add(`${r.String.emitter.Prop}#${String(r.String.string)}`);
+        if ('String' in r && 'Prop' in r.String.emitter)
+          patched.add(`${r.String.emitter.Prop}#${String(r.String.string)}`);
   const out: UnpatchedString[] = [];
   effectiveEmitterOrder(doc).forEach((e, i) => {
     if (!('Prop' in e)) return;
     const prop = doc.props[e.Prop];
-    if (prop === undefined || prop.enabled === false) return;
+    if (!prop?.enabled) return;
     const n = modelStrings(prop.model);
     for (let s = 0; s < n; s += 1) {
       if (patched.has(`${prop.id}#${String(s)}`)) continue;
@@ -85,16 +86,23 @@ export function unpatchedStrings(doc: StageDoc): readonly UnpatchedString[] {
 export function segmentRange(s: Extract<StripSegment, { kind: 'run' }>): string {
   const r = s.range;
   if (r?.first !== null && r?.first !== undefined && r.last !== null) {
-    return `${formatUniverseAddress(r.first.universe, r.first.channel)}–${formatUniverseAddress(r.last.universe, r.last.channel)}`;
+    // The last node's last channel (its address part spans `len` channels).
+    const end = r.last.channel + Math.max(1, r.last.len) - 1;
+    return `${formatUniverseAddress(r.first.universe, r.first.channel)}–${formatUniverseAddress(r.last.universe, end)}`;
   }
   if (r?.byte_first !== null && r?.byte_first !== undefined && r.byte_last !== null)
     return `${formatByte(r.byte_first)}–${formatByte(r.byte_last)}`;
   return s.start.kind === 'auto' ? 'auto' : 'pinned';
 }
 
+/** The visible text of a run segment ("Roofline · string 1"); the accessible name starts with it. */
+export function segmentText(s: Extract<StripSegment, { kind: 'run' }>): string {
+  return `${s.propName} · string ${String(s.string + 1)}`;
+}
+
 export function segmentLabel(s: Extract<StripSegment, { kind: 'run' }>): string {
   const status = s.status === 'ok' ? '' : `, ${s.status}`;
-  return `Run ${String(s.run + 1)}: ${s.propName} string ${String(s.string + 1)}, ${grouped(s.nodes)} pixels, ${segmentRange(s)}${status}`;
+  return `${segmentText(s)}: run ${String(s.run + 1)}, ${grouped(s.nodes)} pixels, ${segmentRange(s)}${status}`;
 }
 
 interface DragPayload {
@@ -144,7 +152,7 @@ function RunSegment({
   const output = useOutputStoreApi();
   const ref: RunRef = { controller: model.controller, port: model.port, index: s.run };
   const runs = model.segments.filter((x) => x.kind !== 'null').length;
-  const label = s.kind === 'run' ? segmentLabel(s) : `Run ${String(s.run + 1)}: gap, ${grouped(s.nodes)} dark pixels`;
+  const label = s.kind === 'run' ? segmentLabel(s) : `gap: run ${String(s.run + 1)}, ${grouped(s.nodes)} dark pixels`;
   const select = (): void => {
     output.getState().selectRun(ref);
     services.ui.getState().select({ k: 'port', id: model.controller, port: model.port });
@@ -160,14 +168,54 @@ function RunSegment({
     const prev = portStep(-1);
     const next = portStep(1);
     return [
-      { label: 'Move earlier', disabled: s.run === 0, onSelect: () => move({ ...ref, index: s.run - 1 }) },
-      { label: 'Move later', disabled: s.run >= runs - 1, onSelect: () => move({ ...ref, index: s.run + 1 }) },
-      ...(prev === null ? [] : [{ label: `Move to port ${String(prev + 1)}`, onSelect: () => move({ ...ref, port: prev, index: 0 }) }]),
-      ...(next === null ? [] : [{ label: `Move to port ${String(next + 1)}`, onSelect: () => move({ ...ref, port: next, index: 0 }) }]),
-      { label: 'Unpatch', danger: true, separatorBefore: true, onSelect: () => void applyPatch(services, unpatchRun(ref)) },
+      {
+        label: 'Move earlier',
+        disabled: s.run === 0,
+        onSelect: () => {
+          move({ ...ref, index: s.run - 1 });
+        },
+      },
+      {
+        label: 'Move later',
+        disabled: s.run >= runs - 1,
+        onSelect: () => {
+          move({ ...ref, index: s.run + 1 });
+        },
+      },
+      ...(prev === null
+        ? []
+        : [
+            {
+              label: `Move to port ${String(prev + 1)}`,
+              onSelect: () => {
+                move({ ...ref, port: prev, index: 0 });
+              },
+            },
+          ]),
+      ...(next === null
+        ? []
+        : [
+            {
+              label: `Move to port ${String(next + 1)}`,
+              onSelect: () => {
+                move({ ...ref, port: next, index: 0 });
+              },
+            },
+          ]),
+      {
+        label: 'Unpatch',
+        danger: true,
+        separatorBefore: true,
+        onSelect: () => void applyPatch(services, unpatchRun(ref)),
+      },
     ];
   });
-  const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>): void => {
+  const onKeyDown = (e: KeyboardEvent<HTMLSpanElement>): void => {
+    if (!e.altKey && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      select();
+      return;
+    }
     if (e.key === 'Delete' || e.key === 'Backspace') {
       e.preventDefault();
       void applyPatch(services, unpatchRun(ref));
@@ -185,15 +233,21 @@ function RunSegment({
     } else return;
     e.preventDefault();
   };
+  // A focusable span, not a <button>: Chromium never starts an HTML5 drag from a button.
   return (
-    <button
-      type="button"
+    <span
+      role="button"
+      tabIndex={0}
       data-run={s.run}
       data-selected={selected || undefined}
       className={
         s.kind === 'run' ? `${css.segment} ${css.segmentStatus[s.status]}` : `${css.segment} ${css.gapSegment}`
       }
-      style={{ flexGrow: Math.max(1, s.nodes), flexBasis: 0, ...(s.kind === 'run' ? { background: swatchColor(s.swatch) } : {}) }}
+      style={{
+        flexGrow: Math.max(1, s.nodes),
+        flexBasis: 0,
+        ...(s.kind === 'run' ? { background: swatchColor(s.swatch) } : {}),
+      }}
       aria-label={label}
       title={label}
       draggable
@@ -205,8 +259,8 @@ function RunSegment({
       onContextMenu={menu.onContextMenu}
       onKeyDown={onKeyDown}
     >
-      {s.kind === 'run' ? `${s.propName} · ${String(s.string + 1)}` : 'gap'}
-    </button>
+      {s.kind === 'run' ? segmentText(s) : 'gap'}
+    </span>
   );
 }
 
@@ -239,18 +293,15 @@ function Strip({ model, ports }: { readonly model: PortStripModel; readonly port
       void applyPatch(services, moveRun(from, { ...to, index: target }));
     }
   };
-  const used = model.capacity === null ? grouped(model.totalNodes) : `${grouped(model.totalNodes)} / ${grouped(model.capacity)}`;
+  const used =
+    model.capacity === null ? grouped(model.totalNodes) : `${grouped(model.totalNodes)} / ${grouped(model.capacity)}`;
   return (
     <div className={css.strip} data-selected={sel !== null || undefined} data-drop={over || undefined}>
-      <button
-        type="button"
-        className={css.stripLabel}
-        onClick={selectPort}
-        aria-label={`${model.label}, ${String(runCount)} runs, ${used} pixels`}
-        aria-pressed={sel !== null}
-      >
-        <span>{model.label}</span>
-        <span className={css.muted}>{runCount === 0 ? 'empty' : `${String(runCount)} run${runCount === 1 ? '' : 's'}`}</span>
+      <button type="button" className={css.stripLabel} onClick={selectPort} aria-pressed={sel !== null}>
+        <span>{model.label}</span>{' '}
+        <span className={css.muted}>
+          {runCount === 0 ? 'empty' : `${String(runCount)} run${runCount === 1 ? '' : 's'}`}
+        </span>
       </button>
       <div
         className={css.stripTrack}
@@ -328,16 +379,24 @@ function UnpatchedList({ controller }: { readonly controller: string }) {
     <ul className={css.unpatched} aria-label="Unpatched strings">
       {list.map((u) => (
         <li key={`${u.prop}#${String(u.string)}`}>
-          <button
-            type="button"
+          <span
+            role="button"
+            tabIndex={0}
             className={css.chipButton}
             draggable
-            aria-label={`${u.propName} string ${String(u.string + 1)}, ${grouped(u.nodes)} pixels${
-              target === null ? '' : `: Enter patches to port ${String(target.index + 1)}`
-            }`}
+            title={
+              target === null
+                ? 'Drag onto a port, or select a port first and press Enter'
+                : `Enter patches to port ${String(target.index + 1)}`
+            }
             onDragStart={(e) => {
               e.dataTransfer.setData(STRING_MIME, JSON.stringify({ prop: u.prop, string: u.string }));
               e.dataTransfer.effectAllowed = 'copy';
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' && e.key !== ' ') return;
+              e.preventDefault();
+              e.currentTarget.click();
             }}
             onClick={() => {
               if (target === null) {
@@ -355,9 +414,8 @@ function UnpatchedList({ controller }: { readonly controller: string }) {
             }}
           >
             <span className={css.swatchDot} style={{ background: swatchColor(u.swatch) }} aria-hidden />
-            {u.propName} · {u.string + 1}
-            <span className={css.muted}>{grouped(u.nodes)}</span>
-          </button>
+            {u.propName} · string {u.string + 1} <span className={css.muted}>{grouped(u.nodes)} px</span>
+          </span>
         </li>
       ))}
     </ul>

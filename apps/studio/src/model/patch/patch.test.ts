@@ -278,9 +278,9 @@ describe('readouts', () => {
   });
 
   it('reads byte streams and split pixels', () => {
-    expect(
-      addressReadout({ ...addr, parts: [], byte: 1230 }, { propPixels: 0, nativeXy: null }),
-    ).toBe('Garage matrix · pixel 137 → Falcon F16 · port 3 · byte 1,231 · wire order G R B');
+    expect(addressReadout({ ...addr, parts: [], byte: 1230 }, { propPixels: 0, nativeXy: null })).toBe(
+      'Garage matrix · pixel 137 → Falcon F16 · port 3 · byte 1,231 · wire order G R B',
+    );
     expect(
       addressReadout(
         {
@@ -345,7 +345,7 @@ describe('installer sheet', () => {
       string: 1,
       pixels: 300,
       startAddress: 'U1.4',
-      endAddress: 'U2.393',
+      endAddress: 'U2.395',
       ic: 'WS2811',
       colorOrder: 'R G B',
       nullPixels: '1 / 0',
@@ -400,7 +400,8 @@ describe('colour-order wizard', () => {
   it('derives every RGB and RGBW order (6 + 24 truth table)', () => {
     const all = [...perms(['R', 'G', 'B']), ...perms(['R', 'G', 'B', 'W'])];
     expect(all).toHaveLength(30);
-    for (const order of all) expect(run(order)).toEqual({ step: 'ready', answers: order.map((l) => SEEN[l]), order: order.join('') });
+    for (const order of all)
+      expect(run(order)).toEqual({ step: 'ready', answers: order.map((l) => SEEN[l]), order: order.join('') });
   });
 
   it('never yields an order for non-permutations', () => {
@@ -428,7 +429,9 @@ describe('colour-order wizard', () => {
 
 describe('patch commands', () => {
   const draftOf = () => structuredClone({ stage: raw }) as unknown as Record<string, unknown>;
-  type DraftShape = { stage: { controllers: Record<string, { ports: { runs?: unknown[] }[] }> } };
+  interface DraftShape {
+    stage: { controllers: Record<string, { ports: { runs?: unknown[] }[] }> };
+  }
   const runsOf = (d: unknown, c: string, pos: number): unknown[] => {
     const ctl = (d as DraftShape).stage.controllers[c];
     return ctl?.ports[pos]?.runs ?? [];

@@ -140,7 +140,9 @@ export function portChannels(port: Port): 3 | 4 {
 }
 
 /** The colour orders the port inspector offers for a 3- or 4-channel IC. */
-export function colorOrderChoices(channels: 3 | 4): readonly { readonly value: string; readonly json: ColorOrderJson }[] {
+export function colorOrderChoices(
+  channels: 3 | 4,
+): readonly { readonly value: string; readonly json: ColorOrderJson }[] {
   const rgb = ['Rgb', 'Rbg', 'Grb', 'Gbr', 'Brg', 'Bgr'];
   if (channels === 3) return rgb.map((o) => ({ value: o.toUpperCase(), json: o }));
   const out: { value: string; json: ColorOrderJson }[] = [];
@@ -161,24 +163,18 @@ function permutations<T>(xs: readonly T[]): T[][] {
 
 export type ControllerProtocol = 'artnet' | 'sacn' | 'ddp' | 'virtual' | 'unknown';
 
-function rec(v: Json | undefined): { readonly [k: string]: Json } | null {
-  return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as { readonly [k: string]: Json }) : null;
+function rec(v: Json | undefined): Readonly<Record<string, Json>> | null {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Readonly<Record<string, Json>>) : null;
 }
 
 /** The protocol of a controller's `output.protocol.type`. */
 export function controllerProtocol(c: Controller): ControllerProtocol {
   if (c.transport === 'Virtual') return 'virtual';
-  switch (rec(rec(c.output)?.['protocol'] ?? null)?.['type']) {
-    case 'ArtNet':
-      return 'artnet';
-    case 'Sacn':
-      return 'sacn';
-    case 'Ddp':
-      return 'ddp';
-    default:
-      return 'unknown';
-  }
+  const type = rec(rec(c.output)?.['protocol'] ?? null)?.['type'];
+  return typeof type === 'string' ? (PROTOCOL_TYPES[type] ?? 'unknown') : 'unknown';
 }
+
+const PROTOCOL_TYPES: Readonly<Record<string, ControllerProtocol>> = { ArtNet: 'artnet', Sacn: 'sacn', Ddp: 'ddp' };
 
 export const PROTOCOL_LABELS: Readonly<Record<ControllerProtocol, string>> = {
   artnet: 'Art-Net',
@@ -536,8 +532,10 @@ export interface InstallerRow {
   readonly notes: string;
 }
 
-function rangeAddress(part: AddrPartInfo | null, byte: number | null): string {
-  if (part !== null) return formatUniverseAddress(part.universe, part.channel);
+/** Start address of a range, or with `end` the last channel of its last node (`channel + len − 1`). */
+function rangeAddress(part: AddrPartInfo | null, byte: number | null, end = false): string {
+  if (part !== null)
+    return formatUniverseAddress(part.universe, end ? part.channel + Math.max(1, part.len) - 1 : part.channel);
   if (byte !== null) return formatByte(byte);
   return '—';
 }
@@ -583,7 +581,7 @@ export function installerRows(
         string: seg.kind === 'run' ? seg.string + 1 : null,
         pixels: seg.nodes,
         startAddress: range === null ? '—' : rangeAddress(range.first, range.byte_first),
-        endAddress: range === null ? '—' : rangeAddress(range.last, range.byte_last),
+        endAddress: range === null ? '—' : rangeAddress(range.last, range.byte_last, true),
         ic,
         colorOrder: order,
         nullPixels: nulls,

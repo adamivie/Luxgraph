@@ -12,13 +12,7 @@ import { type ReactNode, useEffect, useState } from 'react';
 import { useStore } from 'zustand';
 
 import { Button, StatusChip, Tabs } from '@/design';
-import {
-  type Controller,
-  hasUniverses,
-  setPortAlignment,
-  setSplitPixels,
-  universeLayout,
-} from '@/model';
+import { type Controller, hasUniverses, setPortAlignment, setSplitPixels, universeLayout } from '@/model';
 import { EmptyState, type ShellServices, useServices, useShellUi } from '@/shell';
 
 import { useStageDoc } from '../stage/stageContext';
@@ -62,11 +56,9 @@ function BlackoutButton() {
     state: 'idle',
     on: false,
   });
-  // A confirmation from the engine (or a later change) supersedes the local echo.
-  useEffect(() => {
-    setFeedback((f) => (f.state === 'sent' && f.on === confirmed ? { state: 'idle', on: confirmed } : f));
-  }, [confirmed]);
-  const pressed = live && (feedback.state === 'sent' ? feedback.on : confirmed);
+  // Local echo until `engine.status` confirms the requested state (07 U9).
+  const awaiting = feedback.state === 'sent' && feedback.on !== confirmed;
+  const pressed = live && (awaiting ? feedback.on : confirmed);
   const fire = (): void => {
     const on = !pressed;
     setFeedback({ state: 'sent', on });
@@ -75,13 +67,7 @@ function BlackoutButton() {
     });
   };
   const status =
-    feedback.state === 'failed'
-      ? 'NOT SENT — engine unreachable'
-      : feedback.state === 'sent'
-        ? 'Sent'
-        : pressed
-          ? 'Confirmed'
-          : '';
+    feedback.state === 'failed' ? 'NOT SENT — engine unreachable' : awaiting ? 'Sent' : pressed ? 'Confirmed' : '';
   return (
     <span className={css.toolGroup}>
       <Button
@@ -171,7 +157,12 @@ function ReadoutBar() {
       <span className={css.spacer} />
       {walk !== null && (
         <>
-          <StatusChip state="live" lit label="Walking" value={`${doc.props[walk.prop]?.name ?? walk.prop} · pixel ${String(walk.node + 1)}`} />
+          <StatusChip
+            state="live"
+            lit
+            label="Walking"
+            value={`${doc.props[walk.prop]?.name ?? walk.prop} · pixel ${String(walk.node + 1)}`}
+          />
           <Button
             size="compact"
             onClick={() => {
@@ -209,8 +200,8 @@ export function OutputMode(): ReactNode {
   if (!hasDoc)
     return (
       <EmptyState title="Output" next="Connect to an engine to see its controllers and their health.">
-        Output lists the stage's controllers (Art-Net, sACN, DDP…) with live health, their ports and universes, and
-        lets you patch, test and identify them.
+        Output lists the stage's controllers (Art-Net, sACN, DDP…) with live health, their ports and universes, and lets
+        you patch, test and identify them.
       </EmptyState>
     );
   const sending = data.controllers.filter((m) => isSending(m.controller, m.health)).length;
@@ -226,7 +217,7 @@ export function OutputMode(): ReactNode {
   const shown = tabs.some((t) => t.id === panel) ? panel : 'strips';
   return (
     <div className={css.root}>
-      <header className={css.header}>
+      <div className={css.header} role="group" aria-label="Output toolbar">
         <h2 className={css.title}>Output</h2>
         <span className={css.subtitle}>
           {String(data.controllers.length)} configured · {String(sending)} sending
@@ -236,9 +227,9 @@ export function OutputMode(): ReactNode {
         <ActiveTestsChip />
         <TestPatternMenu />
         <BlackoutButton />
-      </header>
+      </div>
 
-      <section className={css.panel} aria-label="Devices">
+      <section className={`${css.panel} ${css.devicesPanel}`} aria-label="Devices">
         <div className={css.panelHeader}>
           <h3 className={css.panelTitle}>Controllers</h3>
         </div>

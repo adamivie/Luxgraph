@@ -39,12 +39,16 @@ export interface M1aControls {
 }
 
 interface M1aModule {
-  readonly createM1aEngine: () => M1aControls;
+  readonly createM1aEngine: (opts?: { readonly doc?: Record<string, unknown> }) => M1aControls;
+  readonly demoDocument: () => Record<string, unknown>;
 }
 
 function isM1aModule(v: unknown): v is M1aModule {
   return (
-    typeof v === 'object' && v !== null && typeof (v as { createM1aEngine?: unknown }).createM1aEngine === 'function'
+    typeof v === 'object' &&
+    v !== null &&
+    typeof (v as { createM1aEngine?: unknown }).createM1aEngine === 'function' &&
+    typeof (v as { demoDocument?: unknown }).demoDocument === 'function'
   );
 }
 
@@ -71,13 +75,21 @@ export interface MockEngineServer {
   readonly close: () => Promise<void>;
 }
 
-export async function startMockEngineServer(): Promise<MockEngineServer> {
+export interface MockEngineServerOptions {
+  /** Replaces the demo document's `stage` (Output goldens: conflicts, overflow). */
+  readonly stage?: Record<string, unknown>;
+}
+
+export async function startMockEngineServer(opts: MockEngineServerOptions = {}): Promise<MockEngineServer> {
   ensureCloseEvent();
   // Loaded at run time so the e2e TypeScript project does not compile the app's sources.
   const modulePath = new URL('../../unit/support/m1aEngine.ts', import.meta.url).href;
   const mod: unknown = await import(modulePath);
   if (!isM1aModule(mod)) throw new Error('m1aEngine module has no createM1aEngine');
-  const m1a = mod.createM1aEngine();
+  const m1a =
+    opts.stage === undefined
+      ? mod.createM1aEngine()
+      : mod.createM1aEngine({ doc: { ...mod.demoDocument(), stage: opts.stage } });
   m1a.engine.setDevices({
     devices: [
       { device: 'c1', state: 'Online', reasons: [], fps: 44, rtt_ms: 2 },

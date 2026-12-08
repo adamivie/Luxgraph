@@ -156,13 +156,15 @@ export {
   type InspectorSectionProps,
   PropertyRow,
   type PropertyRowProps,
+  PropertyWide,
 } from './widgets/InspectorSection';
+export { createPerfMonitor, type PerfMonitor, type PerfMonitorOptions } from './perfMonitor';
 export { PerfHud, type PerfHudProps, type PerfSample } from './widgets/PerfHud';
 export { SegmentedControl, type SegmentedControlProps, type SegmentedOption } from './widgets/SegmentedControl';
 export { Select, type SelectOption, type SelectProps } from './widgets/Select';
 export { Slider, type SliderProps } from './widgets/Slider';
 export { SwatchPicker, type SwatchPickerProps } from './widgets/SwatchPicker';
-export { TagInput, type TagInputProps } from './widgets/TagInput';
-export { Toolbar, type ToolbarProps, ToolButton, type ToolButtonProps } from './widgets/ToolButton';
+export { TAG_PATTERN, tagError, TagInput, type TagInputProps } from './widgets/TagInput';
+export { Toolbar, type ToolbarProps, ToolButton, type ToolButtonProps, ToolSeparator } from './widgets/ToolButton';
 export { type TreeItem, TreeList, type TreeListProps } from './widgets/TreeList';
 export { Vec3Field, type Vec3FieldProps } from './widgets/Vec3Field';

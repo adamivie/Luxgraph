@@ -55,7 +55,13 @@ export function WalkPixels({ prop }: WalkPixelsProps): ReactNode {
   if (p === undefined || count === 0) return <p className={css.muted}>This prop has no pixels to walk.</p>;
   return (
     <div className={css.fieldControls} role="group" aria-label={`Walk pixels of ${p.name}`}>
-      <Button size="compact" aria-label="Previous pixel" onClick={() => go(walkStep(node, -1, count))}>
+      <Button
+        size="compact"
+        aria-label="Previous pixel"
+        onClick={() => {
+          go(walkStep(node, -1, count));
+        }}
+      >
         ‹
       </Button>
       <label className={css.srOnly} htmlFor={id}>
@@ -76,7 +82,13 @@ export function WalkPixels({ prop }: WalkPixelsProps): ReactNode {
         }}
       />
       <span className={css.muted}>of {grouped(count)}</span>
-      <Button size="compact" aria-label="Next pixel" onClick={() => go(walk === null ? 0 : walkStep(node, 1, count))}>
+      <Button
+        size="compact"
+        aria-label="Next pixel"
+        onClick={() => {
+          go(walk === null ? 0 : walkStep(node, 1, count));
+        }}
+      >
         ›
       </Button>
       <Toggle

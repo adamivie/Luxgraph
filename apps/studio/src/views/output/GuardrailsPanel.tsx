@@ -52,11 +52,19 @@ export function describeFixCommand(cmd: unknown): string {
       ? ''
       : start['kind'] === 'auto'
         ? ' → auto'
-        : ` → U${String(start['universe'])}.${String(start['channel'] ?? 1)}`;
+        : ` → U${String(Number(start['universe']))}.${String(Number(start['channel'] ?? 1))}`;
   return `${op}${where}${s}`;
 }
 
-function FixButton({ g, fix, index }: { readonly g: GuardrailInfo; readonly fix: PatchFixInfo; readonly index: number }) {
+function FixButton({
+  g,
+  fix,
+  index,
+}: {
+  readonly g: GuardrailInfo;
+  readonly fix: PatchFixInfo;
+  readonly index: number;
+}) {
   const services = useServices();
   const [busy, setBusy] = useState(false);
   const apply = async (): Promise<void> => {
