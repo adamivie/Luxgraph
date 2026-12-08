@@ -376,17 +376,19 @@ impl Conn {
         resumed: Option<bool>,
         resume_streams: Vec<OpenStream>,
     ) -> Self {
+        client.set_user(Some(info.name.clone()));
+        // History and lock origins carry the display name (07 §21.7 "by iPad FOH"): the
+        // `session.set {name}` kept across a resume, else the pairing's name, else the hello's.
         let origin = Origin {
             client: client.id,
             kind: client.kind,
-            user: Some(info.name.as_str().into()),
+            user: Some(client.display_name()),
             session: info.instance,
         };
         let caller = Caller {
             origin,
             grant: client.grant.clone(),
         };
-        client.set_user(Some(info.name.clone()));
         let (stream_tx, mut stream_rx) = mpsc::channel::<StreamFrame>(64);
         let outbox = client.outbox.clone();
         let forwarder = tokio::spawn(async move {
@@ -719,6 +721,7 @@ impl Conn {
                 let p: SessionSetParams = parse(params)?;
                 if let Some(name) = &p.name {
                     self.ctx.hub.set_name(&self.client, name)?;
+                    self.caller.origin.user = Some(self.client.display_name());
                 }
                 if let Some(s) = p.strict {
                     self.strict = s;

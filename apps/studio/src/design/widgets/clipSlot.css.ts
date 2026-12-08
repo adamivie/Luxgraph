@@ -128,7 +128,12 @@ export const chip = style({
   bottom: '8px',
 });
 
+/**
+ * Label rows. Positioned so they paint above the absolutely positioned thumbnail
+ * (an in-flow box paints under positioned siblings, which dimmed the playing label).
+ */
 export const head = style({
+  position: 'relative',
   display: 'flex',
   alignItems: 'baseline',
   justifyContent: 'space-between',
@@ -154,6 +159,7 @@ export const meta = style({
 });
 
 export const status = style({
+  position: 'relative',
   display: 'block',
   marginTop: '4px',
   fontFamily: vars.type.mono.family,

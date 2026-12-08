@@ -409,6 +409,9 @@ export const card = style([
 
 export const cardHead = style({ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' });
 
+/** Where a guardrail points ("Roofline sACN · Port 1 · Run 1"), beside its severity chip. */
+export const cardTarget = style({ fontSize: vars.type.ui.size.sm, color: vars.color.text.secondary });
+
 export const cardMessage = style({ margin: 0, color: vars.color.text.primary, fontSize: vars.type.ui.size.sm });
 
 export const fixRow = style({ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' });

@@ -441,8 +441,19 @@ export const pipBar = style({
   pointerEvents: 'auto',
 });
 
+/** The preview in a column its mode reserves (Perform): in flow, the same size as the floating one. */
+export const pipColumn = style({
+  position: 'relative',
+  flex: '0 0 auto',
+  width: '280px',
+  height: '150px',
+});
+
 // Collapsed, the bar is the whole preview: it lays out in flow so the section keeps its height.
-globalStyle(`${pip}[data-collapsed] > ${pipBar}`, { position: 'static', padding: '8px' });
+globalStyle(`${pip}[data-collapsed] > ${pipBar}, ${pipColumn}[data-collapsed] > ${pipBar}`, {
+  position: 'static',
+  padding: '8px',
+});
 
 export const pipActions = style({ display: 'flex', gap: '6px', flexShrink: 0 });
 
@@ -502,15 +513,28 @@ export const autoTag = style({
   border: `1px solid ${vars.color.accent.ui}`,
 });
 
-/** Fixed layer for the floating preview: bottom right of the window, above panels, below the safety layer. */
+/**
+ * Layer for the floating preview: the bottom right corner of the main area, above the mode's
+ * content, below the safety layer. Absolute, not fixed: the main panel's glass `backdrop-filter`
+ * made it the containing block of a fixed layer only with full effects; in low-FX (no
+ * backdrop-filter) a fixed layer escaped to the window corner, under the right panel (VD-6).
+ */
 export const pipLayer = style({
-  position: 'fixed',
+  position: 'absolute',
   right: 0,
   bottom: 0,
   width: 0,
   height: 0,
   zIndex: vars.z.floating,
   pointerEvents: 'none',
+});
+
+/** The column a mode reserves for the docked preview: the preview sits at its bottom. */
+export const pipDock = style({
+  display: 'flex',
+  flexDirection: 'column',
+  justifyContent: 'flex-end',
+  minHeight: 0,
 });
 
 /** A plain field label inside an inspector section (the canvas "Query", W12). */

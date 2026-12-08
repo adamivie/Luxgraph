@@ -56,6 +56,25 @@ export function describeFixCommand(cmd: unknown): string {
   return `${op}${where}${s}`;
 }
 
+/**
+ * Where a guardrail points, as the UI names it (M1c A2 W9): "Roofline sACN · Port 1 · Run 1"
+ * for `/stage/controllers/<id>/ports/<p>/runs/<r>`, ports and runs counted from 1 like the
+ * port strips and the engine's message. Other targets keep their path without the `/stage/`.
+ */
+export function guardrailTargetLabel(
+  target: string,
+  controllers: readonly { readonly controller: { readonly id: string; readonly name: string } }[],
+): string {
+  const m = /^\/?(?:stage\/)?controllers\/([^/]+)(?:\/ports\/(\d+)(?:\/runs\/(\d+))?)?/.exec(target);
+  if (m === null) return target.replace(/^\/?stage\//, '');
+  const [, id = '', port, run] = m;
+  const name = controllers.find((c) => c.controller.id === id)?.controller.name ?? id;
+  const parts = [name];
+  if (port !== undefined) parts.push(`Port ${String(Number(port) + 1)}`);
+  if (run !== undefined) parts.push(`Run ${String(Number(run) + 1)}`);
+  return parts.join(' · ');
+}
+
 function FixButton({
   g,
   fix,
@@ -119,7 +138,9 @@ export function GuardrailsPanel(): ReactNode {
             <div className={css.cardHead}>
               <StatusChip state={sev.state} label={sev.label} value={g.diagnostic.code} />
               {g.diagnostic.target !== null && g.diagnostic.target !== undefined && (
-                <span className={css.monoCell}>{g.diagnostic.target.replace(/^\/stage\//, '')}</span>
+                <span className={css.cardTarget} title={g.diagnostic.target}>
+                  {guardrailTargetLabel(g.diagnostic.target, data.controllers)}
+                </span>
               )}
             </div>
             <p className={css.cardMessage}>{g.diagnostic.message}</p>

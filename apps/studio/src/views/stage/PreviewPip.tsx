@@ -18,7 +18,11 @@ import { usePixelPreview } from './usePixelPreview';
 import { useViewportHost } from './useViewportHost';
 
 export interface PreviewPipProps {
-  readonly placement: 'dock' | 'floating';
+  /**
+   * `dock`: fills its container; `floating`: absolute in the main area's corner; `column`: in
+   * flow at a fixed size, for a mode that reserves a column for it (Perform).
+   */
+  readonly placement: 'dock' | 'floating' | 'column';
   /** Controlled collapse (the floating PiP keeps it per mode in prefs). */
   readonly collapsed?: boolean;
   readonly onCollapsedChange?: (collapsed: boolean) => void;
@@ -45,7 +49,7 @@ export function PreviewPip({ placement, collapsed: controlled, onCollapsedChange
   const status = error !== null ? 'unavailable' : preview.status;
   return (
     <section
-      className={placement === 'floating' ? css.pip : css.canvas2d}
+      className={placement === 'floating' ? css.pip : placement === 'column' ? css.pipColumn : css.canvas2d}
       aria-label="Stage preview"
       data-collapsed={collapsed || undefined}
       style={
@@ -105,16 +109,21 @@ export type PipMode = Exclude<WorkspaceMode, 'stage'>;
 /**
  * The floating preview of a mode (M1c-A2 W10): bottom right, below the safety
  * layer, its collapsed state remembered per mode, `Alt+P` toggles it.
+ * `docked` puts it at the bottom of a column the mode reserves beside its
+ * content (07 §6.1: the PiP sits beside the dock), so it never covers it.
  */
 export function FloatingPreview({
   mode,
   bottom,
   defaultCollapsed = false,
+  docked = false,
 }: {
   readonly mode: PipMode;
   readonly bottom?: number;
   /** Before the user chose: start collapsed (modes whose content fills the corner, e.g. Output's port table). */
   readonly defaultCollapsed?: boolean;
+  /** In flow, at the bottom of its own column, instead of over the mode's content. */
+  readonly docked?: boolean;
 }) {
   const services = useServices();
   const key = PREF_KEYS.pipCollapsed(mode);
@@ -139,9 +148,9 @@ export function FloatingPreview({
     [services, mode, key],
   );
   return (
-    <div className={css.pipLayer}>
+    <div className={docked ? css.pipDock : css.pipLayer}>
       <PreviewPip
-        placement="floating"
+        placement={docked ? 'column' : 'floating'}
         collapsed={collapsed}
         {...(bottom === undefined ? {} : { bottom })}
         onCollapsedChange={(next) => {

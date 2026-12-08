@@ -41,21 +41,24 @@ function Mixer() {
   }
   return (
     <div className={css.mixer} role="group" aria-label="Mixer">
-      <div className={css.section} role="group" aria-label="Tracks">
-        {mixer.rows.map((r) => (
-          <ChannelStrip key={r.id} track={r.id} depth={r.depth} />
-        ))}
-      </div>
-      {mixer.buses.length > 0 && (
-        <div className={css.section} role="group" aria-label="Buses">
-          <span className={css.sectionLabel} aria-hidden>
-            Buses
-          </span>
-          {mixer.buses.map((b) => (
-            <BusStrip key={b.id} bus={b.id} />
+      {/* Tracks and buses scroll; the master stays in view beside them. */}
+      <div className={css.mixerScroll}>
+        <div className={css.section} role="group" aria-label="Tracks">
+          {mixer.rows.map((r) => (
+            <ChannelStrip key={r.id} track={r.id} depth={r.depth} />
           ))}
         </div>
-      )}
+        {mixer.buses.length > 0 && (
+          <div className={css.section} role="group" aria-label="Buses">
+            <span className={css.sectionLabel} aria-hidden>
+              Buses
+            </span>
+            {mixer.buses.map((b) => (
+              <BusStrip key={b.id} bus={b.id} />
+            ))}
+          </div>
+        )}
+      </div>
       <MasterStrip />
     </div>
   );
@@ -93,7 +96,6 @@ export function PerformMode(): ReactNode {
   const count = mixer.rows.length;
   return (
     <div className={css.root} data-testid="perform-mode">
-      <FloatingPreview mode="perform" />
       <div className={css.header}>
         <h2 className={css.title}>Perform</h2>
         <SegmentedControl<PerformView> label="Perform view" options={VIEW_OPTIONS} value={view} onChange={setView} />
@@ -116,7 +118,11 @@ export function PerformMode(): ReactNode {
           />
         </span>
       </div>
-      {view === 'mixer' ? <Mixer /> : <ClipGrid clips={clips} />}
+      <div className={css.body}>
+        {view === 'mixer' ? <Mixer /> : <ClipGrid clips={clips} />}
+        {/* 07 §6.1: the preview sits beside the mixer or grid, never over the master strip. */}
+        <FloatingPreview mode="perform" docked />
+      </div>
     </div>
   );
 }
