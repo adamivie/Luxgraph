@@ -75,7 +75,7 @@ use lux_graph::wgsl::{
     CanvasEmitter, EmitCx, EmitDomain, TexelTarget, abi::IoBinding, emit_program,
 };
 use lux_graph::{FrameCtx, FrameRef, GraphOwner, GraphProgram};
-use lux_mixer::gpu::{InsertRecorder, MixerFrames, MixerGpu, SourcePlanes};
+use lux_mixer::gpu::{GpuStripTap, InsertRecorder, MixerFrames, MixerGpu, SourcePlanes};
 use lux_mixer::{MeterBlock, MixCx, MixerRt};
 use lux_model::doc::graph::SHADER_TYPE_PREFIX;
 use lux_render::blend::Frame;
@@ -85,6 +85,7 @@ use lux_render::gpu::executor::{
     FrameUniform, GpuGraphDesc, GpuGraphRuntime, IoRef, KernelBinding, PixelColumns,
 };
 use lux_render::gpu::frame::unpack_frame;
+use lux_render::gpu::readback::READBACK_DEPTH;
 use lux_render::gpu::remap::{StateGather, upload_remap_table};
 use lux_render::gpu::rt::driver;
 use lux_render::gpu::texture::TexelSet;
@@ -96,7 +97,9 @@ use lux_render::{GraphRuntime, StateStore};
 use lux_stage::PixelRemap;
 
 use crate::node_tap::NodeTapBinding;
+use crate::preview_bus::TRACK_SLOTS;
 use crate::show::CompiledShow;
+use crate::track_tap::TrackTapWriter;
 
 /// Diagnostic codes of the GPU backend.
 pub mod codes {
@@ -120,6 +123,14 @@ pub mod codes {
 
 /// Bound on the extra polls of a [`Latency::Synchronous`] tick waiting for its own download.
 const SYNC_CONSUME_TRIES: u32 = 10_000;
+
+/// Staging memory the track preview taps of one epoch may use (all lanes, all ring entries).
+/// A show of up to ~230 k pixels gets one lane per track slot; larger shows get fewer lanes,
+/// which take turns (at least one).
+const TAP_LANE_BUDGET_BYTES: u64 = 64 << 20;
+/// Shortest interval between two track tap downloads of one lane (30 Hz; thumbnails stream
+/// at 15 Hz, 07 §12.3).
+const TAP_INTERVAL_S: f32 = 1.0 / 30.0;
 
 /// When the CPU sees the GPU master frame.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -454,6 +465,8 @@ pub struct GpuShow {
     meter_scratch: Box<[u8]>,
     meters: MeterBlock,
     have_meters: bool,
+    /// Track preview taps (M1c A2 E7): strip outputs downloaded for `tap: "track"` streams.
+    taps: TrackTaps,
     stats: GpuTickStats,
     /// Per-pixel state gathers of a topology change, recorded once at the start of the
     /// first tick (see the module docs).
@@ -480,6 +493,8 @@ pub struct GpuTick<'a, 'f> {
     pub mix: &'a MixCx,
     /// Render pool (CPU-evaluated instances).
     pub pool: &'a rayon::ThreadPool,
+    /// Track preview taps wanted this tick (`None`: no `tap: "track"` stream is open).
+    pub track_taps: Option<&'a mut TrackTapWriter<'a>>,
     /// The show's `node_tap` bindings (01-10).
     pub taps: &'a [NodeTapBinding],
     /// Bits ([`crate::node_tap::binding_bit`]) of the bindings with subscribers: a binding
@@ -620,6 +635,7 @@ impl GpuShow {
             fx,
             mix,
             pool,
+            track_taps,
             taps,
             taps_wanted,
         } = t;
@@ -733,12 +749,16 @@ impl GpuShow {
                 }
             }
         }
-        self.mixer.record_with(
+        if let Some(w) = track_taps.as_deref() {
+            self.taps.assign(w, fx.time.dt);
+        }
+        self.mixer.record_tapped(
             &mut enc,
             &mut InsertKernels {
                 instances: &mut self.instances,
                 needed: &self.needed,
             },
+            &mut self.taps.recorder(),
         );
         if let Some(out) = self.mixer.output() {
             self.ring.issue_frame(&mut enc.encoder, out, self.epoch);
@@ -790,7 +810,343 @@ impl GpuShow {
                 .decode_meters(&self.meter_scratch, &mut self.meters);
             self.have_meters = true;
         }
+        if let Some(w) = track_taps {
+            self.taps.publish(w, mixer);
+        }
         self.master.view()
+    }
+
+    /// Number of track tap readback lanes of this epoch (diagnostics and tests).
+    #[must_use]
+    pub fn track_tap_lanes(&self) -> usize {
+        self.taps.rings.len()
+    }
+}
+
+/// A wanted track slot this tick: `(slot, strip, binding generation)`.
+type Wanted = (u16, u16, u32);
+
+/// Bookkeeping of one track tap readback lane (the ring itself is in [`TrackTaps::rings`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+struct Lane {
+    /// Track slot served (`None`: idle).
+    slot: Option<u16>,
+    /// Binding generation of that slot when the lane took it.
+    generation: u32,
+    /// Strip of the slot's track in this epoch's program.
+    strip: u16,
+    /// Readback tag: a private value passed to the ring as its epoch, renewed whenever the
+    /// lane starts serving another binding or its track stops producing, so copies still in
+    /// flight from before are discarded instead of published under the wrong track.
+    tag: u64,
+    /// Seconds since the last copy (downloads are paced at [`TAP_INTERVAL_S`]).
+    since: f32,
+    /// A copy is due this tick.
+    due: bool,
+    /// This tick: the mixer offered the strip (`Some(true)`: with output, `Some(false)`: it
+    /// produced nothing).
+    offered: Option<bool>,
+    /// The track produced nothing on an earlier tick (black published since).
+    black: bool,
+}
+
+/// The lane assignment of the track taps: which lane serves which wanted slot, turn-taking
+/// when slots outnumber lanes, and the readback tags. Pure bookkeeping (no GPU), real-time
+/// safe.
+#[derive(Debug)]
+struct LaneTable {
+    lanes: Box<[Lane]>,
+    next_tag: u64,
+    /// Where the next turn-taking search starts.
+    cursor: u16,
+}
+
+impl LaneTable {
+    fn new(lanes: usize) -> Self {
+        Self {
+            lanes: vec![Lane::default(); lanes].into_boxed_slice(),
+            next_tag: 1,
+            cursor: 0,
+        }
+    }
+
+    fn tag(&mut self) -> u64 {
+        let t = self.next_tag;
+        self.next_tag = self.next_tag.wrapping_add(1).max(1);
+        t
+    }
+
+    /// The next wanted slot (from the cursor, wrapping around) that no lane serves.
+    fn unserved(&self, wanted: &[Option<Wanted>]) -> Option<Wanted> {
+        let served = |slot: u16| self.lanes.iter().any(|l| l.slot == Some(slot));
+        let mut first: Option<Wanted> = None;
+        for w in wanted.iter().flatten() {
+            if served(w.0) {
+                continue;
+            }
+            if w.0 >= self.cursor {
+                return Some(*w);
+            }
+            first = first.or(Some(*w));
+        }
+        first
+    }
+
+    /// Points `lane` at `want` with a fresh tag; its first copy is due at once.
+    fn take(&mut self, lane: usize, (slot, strip, generation): Wanted) {
+        let tag = self.tag();
+        if let Some(l) = self.lanes.get_mut(lane) {
+            *l = Lane {
+                slot: Some(slot),
+                generation,
+                strip,
+                tag,
+                since: TAP_INTERVAL_S,
+                due: false,
+                offered: None,
+                black: false,
+            };
+        }
+        self.cursor = slot.wrapping_add(1) % TRACK_SLOTS;
+    }
+
+    /// Matches the lanes to this tick's wanted slots and decides which copies are due.
+    fn assign(&mut self, wanted: &[Option<Wanted>], dt: f32) {
+        for l in &mut *self.lanes {
+            l.offered = None;
+            l.due = false;
+            if let Some(slot) = l.slot {
+                match wanted.iter().flatten().find(|w| w.0 == slot) {
+                    Some(&(_, strip, generation)) if generation == l.generation => l.strip = strip,
+                    // Unwanted now, or rebound to another track: idle.
+                    _ => l.slot = None,
+                }
+            }
+        }
+        for lane in 0..self.lanes.len() {
+            if self.lanes.get(lane).is_some_and(|l| l.slot.is_none())
+                && let Some(next) = self.unserved(wanted)
+            {
+                self.take(lane, next);
+            }
+        }
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        for l in self.lanes.iter_mut().filter(|l| l.slot.is_some()) {
+            l.since += dt;
+            l.due = l.since >= TAP_INTERVAL_S;
+        }
+    }
+
+    /// The mixer offered `strip` (`output`: it produced a frame). Returns the lanes whose copy
+    /// should be recorded now, as a bit mask.
+    fn offer(&mut self, strip: u16, output: bool) -> u16 {
+        let mut record = 0u16;
+        for (i, l) in self.lanes.iter_mut().enumerate() {
+            if l.slot.is_none() || l.strip != strip {
+                continue;
+            }
+            l.offered = Some(output);
+            if output && l.due {
+                record |= 1 << i;
+            }
+        }
+        record
+    }
+
+    /// A copy of `lane` was recorded: the next one is due after [`TAP_INTERVAL_S`].
+    fn recorded(&mut self, lane: usize) {
+        if let Some(l) = self.lanes.get_mut(lane) {
+            l.since = 0.0;
+        }
+    }
+
+    /// What `lane` publishes after the submit.
+    fn outcome(&mut self, lane: usize) -> LaneOutcome {
+        let renew = self.next_tag;
+        let Some(l) = self.lanes.get_mut(lane) else {
+            return LaneOutcome::Idle;
+        };
+        let Some(slot) = l.slot else {
+            return LaneOutcome::Idle;
+        };
+        if l.offered == Some(true) {
+            l.black = false;
+            return LaneOutcome::Download {
+                slot,
+                strip: l.strip,
+                tag: l.tag,
+            };
+        }
+        // Stopped, muted or not mixed this tick: black, and copies of the picture before
+        // are dropped (new tag on the transition).
+        if !l.black {
+            l.black = true;
+            l.tag = renew;
+            self.next_tag = self.next_tag.wrapping_add(1).max(1);
+        }
+        LaneOutcome::Black { slot }
+    }
+
+    /// `lane` delivered a frame (or black): it moves on to the next unserved slot, if any.
+    fn delivered(&mut self, lane: usize, wanted: &[Option<Wanted>]) {
+        if let Some(next) = self.unserved(wanted) {
+            self.take(lane, next);
+        }
+    }
+}
+
+/// What a lane does after the submit ([`LaneTable::outcome`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LaneOutcome {
+    Idle,
+    /// Publish the newest download of `tag`, if one is ready.
+    Download {
+        slot: u16,
+        strip: u16,
+        tag: u64,
+    },
+    /// Publish black.
+    Black {
+        slot: u16,
+    },
+}
+
+/// Track preview taps on the GPU backend (M1c A2 E7). Each wanted track slot is served by a
+/// lane: the mixer offers the strip's output right before its blend
+/// ([`MixerGpu::record_tapped`]), the lane records a copy into its readback ring, and the
+/// newest completed download is scaled by the strip's `opacity × intensity` and published to
+/// the preview bus, exactly what the CPU backend publishes (one or two frames later, like the
+/// master). Slots beyond the lane count take turns: a lane moves on to the next unserved slot
+/// after each delivered frame. Everything is preallocated at build; no allocation per tick.
+#[derive(Debug)]
+struct TrackTaps {
+    table: LaneTable,
+    rings: Box<[ReadbackRing]>,
+    pixels: u32,
+    /// Download scratch (one frame, `FRAME_BYTES_PER_PIXEL` per pixel).
+    scratch: Box<[u8]>,
+    /// The unpacked download.
+    frame: Frame,
+    /// This tick's wanted slots.
+    wanted: [Option<Wanted>; TRACK_SLOTS as usize],
+}
+
+/// Lanes for a show of `pixels` pixels and `content` content strips (see
+/// [`TAP_LANE_BUDGET_BYTES`]).
+fn tap_lanes(pixels: u32, content: usize) -> usize {
+    let frame_bytes = u64::from(pixels) * lux_graph::wgsl::abi::FRAME_BYTES_PER_PIXEL;
+    let per_lane = frame_bytes.saturating_mul(READBACK_DEPTH as u64).max(1);
+    let budget = usize::try_from(TAP_LANE_BUDGET_BYTES / per_lane).unwrap_or(usize::MAX);
+    budget.clamp(1, usize::from(TRACK_SLOTS)).min(content)
+}
+
+impl TrackTaps {
+    fn new(device: &wgpu::Device, pixels: u32, content: usize) -> Self {
+        let lanes = tap_lanes(pixels, content);
+        let frame_bytes = u64::from(pixels) * lux_graph::wgsl::abi::FRAME_BYTES_PER_PIXEL;
+        let rings: Box<[ReadbackRing]> = (0..lanes)
+            .map(|_| ReadbackRing::new(device, frame_bytes))
+            .collect();
+        let (scratch, px) = if lanes > 0 {
+            (usize::try_from(frame_bytes).unwrap_or(0), pixels as usize)
+        } else {
+            (0, 0)
+        };
+        Self {
+            table: LaneTable::new(lanes),
+            rings,
+            pixels,
+            scratch: vec![0u8; scratch].into_boxed_slice(),
+            frame: Frame::new(px),
+            wanted: [None; TRACK_SLOTS as usize],
+        }
+    }
+
+    /// Before recording: this tick's wanted slots and due copies.
+    fn assign(&mut self, w: &TrackTapWriter<'_>, dt: f32) {
+        self.wanted = [None; TRACK_SLOTS as usize];
+        for (dst, want) in self.wanted.iter_mut().zip(w.resolved()) {
+            *dst = Some(want);
+        }
+        self.table.assign(&self.wanted, dt);
+    }
+
+    fn recorder(&mut self) -> TapRecorder<'_> {
+        TapRecorder {
+            table: &mut self.table,
+            rings: &mut self.rings,
+        }
+    }
+
+    /// After the submit: publishes the newest download of each lane (or black when its track
+    /// produced nothing) and lets lanes take turns.
+    fn publish(&mut self, w: &mut TrackTapWriter<'_>, mixer: &MixerRt) {
+        let pixels = self.pixels as usize;
+        for lane in 0..self.rings.len() {
+            let delivered = match self.table.outcome(lane) {
+                LaneOutcome::Idle => false,
+                LaneOutcome::Black { slot } => {
+                    w.publish_black(slot, pixels);
+                    true
+                }
+                LaneOutcome::Download { slot, strip, tag } => {
+                    let ready = self
+                        .rings
+                        .get_mut(lane)
+                        .is_some_and(|r| r.try_consume(Epoch(tag), &mut self.scratch));
+                    if ready {
+                        unpack_frame(&self.scratch, pixels, &mut self.frame.view_mut());
+                        let gain = mixer.values().get(usize::from(strip)).map_or(0.0, |v| {
+                            if v.flash {
+                                1.0
+                            } else {
+                                v.opacity * v.intensity
+                            }
+                        });
+                        w.publish(slot, self.frame.view(), gain);
+                    }
+                    ready
+                }
+            };
+            if delivered {
+                self.table.delivered(lane, &self.wanted);
+            }
+        }
+    }
+}
+
+/// The [`GpuStripTap`] of one tick: records a readback copy for each due lane.
+struct TapRecorder<'a> {
+    table: &'a mut LaneTable,
+    rings: &'a mut [ReadbackRing],
+}
+
+impl GpuStripTap for TapRecorder<'_> {
+    fn wants(&self, strip: u16) -> bool {
+        self.table
+            .lanes
+            .iter()
+            .any(|l| l.slot.is_some() && l.strip == strip)
+    }
+
+    fn record_strip(
+        &mut self,
+        strip: u16,
+        planes: Option<(&wgpu::Buffer, &wgpu::Buffer)>,
+        len: u32,
+        enc: &mut FrameEncoder<'_>,
+    ) {
+        let record = self.table.offer(strip, planes.is_some());
+        let Some((rgbw, alpha)) = planes else { return };
+        for (lane, ring) in self.rings.iter_mut().enumerate() {
+            if record & (1 << lane) == 0 {
+                continue;
+            }
+            let tag = self.table.lanes.get(lane).map_or(0, |l| l.tag);
+            if ring.issue_planes(&mut enc.encoder, rgbw, alpha, len, Epoch(tag)) {
+                self.table.recorded(lane);
+            }
+        }
     }
 }
 
@@ -1456,6 +1812,13 @@ pub fn build(
     let meters = MeterBlock::new(show.mixer.strips.len());
     let bytes = u64::from(pixels) * lux_graph::wgsl::abi::FRAME_BYTES_PER_PIXEL;
     let ring = ReadbackRing::new(&cx.ctx.device, bytes);
+    let content = show
+        .mixer
+        .strips
+        .iter()
+        .filter(|s| s.track.is_some() && s.play.is_some())
+        .count();
+    let taps = TrackTaps::new(&cx.ctx.device, pixels, content);
     let n = instances.len();
     Ok((
         GpuShow {
@@ -1478,6 +1841,7 @@ pub fn build(
             meter_scratch: vec![0u8; usize::try_from(meter_bytes).unwrap_or(0)].into_boxed_slice(),
             meters,
             have_meters: false,
+            taps,
             stats: GpuTickStats::default(),
             gathers_pending: !gathers.is_empty(),
             gathers: gathers.into_boxed_slice(),
@@ -1486,4 +1850,149 @@ pub fn build(
         },
         diags,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DT: f32 = TAP_INTERVAL_S;
+
+    fn wanted(slots: &[(u16, u16, u32)]) -> [Option<Wanted>; TRACK_SLOTS as usize] {
+        let mut w = [None; TRACK_SLOTS as usize];
+        for (dst, s) in w.iter_mut().zip(slots) {
+            *dst = Some(*s);
+        }
+        w
+    }
+
+    /// One tick of one lane: the mixer offers every strip with output; returns the slot the
+    /// lane delivered (its download is ready at once here).
+    fn tick(t: &mut LaneTable, w: &[Option<Wanted>]) -> Option<u16> {
+        t.assign(w, DT);
+        for (_, strip, _) in w.iter().flatten() {
+            let rec = t.offer(*strip, true);
+            for lane in 0..t.lanes.len() {
+                if rec & (1 << lane) != 0 {
+                    t.recorded(lane);
+                }
+            }
+        }
+        match t.outcome(0) {
+            LaneOutcome::Download { slot, .. } => {
+                t.delivered(0, w);
+                Some(slot)
+            }
+            LaneOutcome::Black { slot } => {
+                t.delivered(0, w);
+                Some(slot)
+            }
+            LaneOutcome::Idle => None,
+        }
+    }
+
+    #[test]
+    fn lane_budget_scales_with_the_show() {
+        assert_eq!(
+            tap_lanes(812, 3),
+            3,
+            "small show: one lane per content track"
+        );
+        assert_eq!(tap_lanes(812, 20), usize::from(TRACK_SLOTS));
+        assert_eq!(tap_lanes(812, 0), 0, "no content tracks, no lanes");
+        assert_eq!(tap_lanes(1_000_000, 8), 1, "a million pixels: one lane");
+        assert!(tap_lanes(300_000, 8) >= 1);
+    }
+
+    #[test]
+    fn one_lane_serves_every_wanted_slot_in_turn() {
+        let mut t = LaneTable::new(1);
+        let w = wanted(&[(0, 4, 1), (3, 6, 1), (5, 2, 1)]);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            seen.push(tick(&mut t, &w));
+        }
+        assert_eq!(
+            seen,
+            [Some(0), Some(3), Some(5), Some(0), Some(3), Some(5)],
+            "the lane takes turns over the wanted slots"
+        );
+    }
+
+    #[test]
+    fn enough_lanes_pin_one_slot_each() {
+        let mut t = LaneTable::new(3);
+        let w = wanted(&[(0, 4, 1), (1, 6, 1)]);
+        t.assign(&w, DT);
+        let slots: Vec<Option<u16>> = t.lanes.iter().map(|l| l.slot).collect();
+        assert_eq!(slots, [Some(0), Some(1), None]);
+        let tags: Vec<u64> = t.lanes.iter().map(|l| l.tag).collect();
+        for _ in 0..4 {
+            t.assign(&w, DT);
+            let _ = t.offer(4, true);
+            let _ = t.offer(6, true);
+            for lane in 0..2 {
+                assert!(matches!(t.outcome(lane), LaneOutcome::Download { .. }));
+                t.delivered(lane, &w);
+            }
+        }
+        assert_eq!(
+            t.lanes.iter().map(|l| l.tag).collect::<Vec<_>>(),
+            tags,
+            "a pinned lane keeps its tag (no copies discarded)"
+        );
+    }
+
+    #[test]
+    fn copies_are_paced_and_rebinding_renews_the_tag() {
+        let mut t = LaneTable::new(1);
+        let w = wanted(&[(2, 7, 1)]);
+        t.assign(&w, 0.0);
+        assert_eq!(t.offer(7, true), 1, "the first copy is due at once");
+        t.recorded(0);
+        t.assign(&w, DT / 4.0);
+        assert_eq!(t.offer(7, true), 0, "paced at TAP_INTERVAL_S");
+        let before = t.lanes[0].tag;
+        // The slot is rebound to another track (new generation): the lane starts over.
+        let w2 = wanted(&[(2, 3, 2)]);
+        t.assign(&w2, DT / 4.0);
+        assert_eq!(t.lanes[0].slot, Some(2));
+        assert_eq!(t.lanes[0].strip, 3);
+        assert_ne!(
+            t.lanes[0].tag, before,
+            "copies of the old track are discarded"
+        );
+        // Unwanted: idle.
+        t.assign(&wanted(&[]), DT);
+        assert_eq!(t.lanes[0].slot, None);
+        assert_eq!(t.outcome(0), LaneOutcome::Idle);
+    }
+
+    #[test]
+    fn a_track_that_stops_publishes_black_and_drops_older_copies() {
+        let mut t = LaneTable::new(1);
+        let w = wanted(&[(1, 5, 1)]);
+        t.assign(&w, DT);
+        let _ = t.offer(5, true);
+        let LaneOutcome::Download { tag: playing, .. } = t.outcome(0) else {
+            panic!("a playing strip downloads");
+        };
+        // Stopped: the mixer offers it without output (or not at all).
+        t.assign(&w, DT);
+        assert_eq!(t.offer(5, false), 0, "nothing to copy");
+        assert_eq!(t.outcome(0), LaneOutcome::Black { slot: 1 });
+        t.assign(&w, DT);
+        assert_eq!(
+            t.outcome(0),
+            LaneOutcome::Black { slot: 1 },
+            "not offered: black"
+        );
+        // Playing again: a new tag, so a copy from before the stop is never shown.
+        t.assign(&w, DT);
+        let _ = t.offer(5, true);
+        let LaneOutcome::Download { tag, .. } = t.outcome(0) else {
+            panic!("downloads again");
+        };
+        assert_ne!(tag, playing);
+    }
 }

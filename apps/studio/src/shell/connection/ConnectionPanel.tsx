@@ -20,7 +20,8 @@ import { Button, StatusChip, type StateColor } from '@/design';
 import { type ConnState, PairingError } from '@/net';
 
 import { validateEngineUrl } from '../engine/EngineHost';
-import { PREF_KEYS } from '../prefs/prefs';
+import { defaultDisplayName, instanceIdOf, parseString, PREF_KEYS, validateDisplayName } from '../prefs/prefs';
+import { describeReconnect } from '../status/banners';
 import { useEngine, useServices } from '../services';
 import * as ui from '../ui.css';
 import * as css from './connection.css';
@@ -72,11 +73,70 @@ function deviceName(): string {
   return `Studio (${browser})`;
 }
 
+const clockTime = (ms: number): string =>
+  new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+/**
+ * "Your name" (07 §14.5): shown to other clients (presence, show lock,
+ * preemption). Saved on Enter or blur when valid; empty restores the default.
+ */
+function DisplayNameField() {
+  const { prefs } = useServices();
+  const fallback = defaultDisplayName(instanceIdOf(prefs));
+  const [value, setValue] = useState(() => prefs.get(PREF_KEYS.displayName, parseString, ''));
+  const [error, setError] = useState<string | null>(null);
+  const ids = { input: useId(), hint: useId() };
+  const save = (): void => {
+    if (value.trim() === '') {
+      setError(null);
+      setValue('');
+      prefs.delete(PREF_KEYS.displayName);
+      return;
+    }
+    const v = validateDisplayName(value);
+    if ('error' in v) {
+      setError(v.error);
+      return;
+    }
+    setError(null);
+    setValue(v.name);
+    if (prefs.get(PREF_KEYS.displayName, parseString, '') !== v.name) prefs.set(PREF_KEYS.displayName, v.name);
+  };
+  return (
+    <form className={css.form} onSubmit={submitWith(save)} aria-label="Your name">
+      <div className={ui.field}>
+        <label htmlFor={ids.input} className={ui.fieldLabel}>
+          Your name
+        </label>
+        <input
+          id={ids.input}
+          className={ui.textField}
+          value={value}
+          placeholder={fallback}
+          maxLength={80}
+          autoComplete="nickname"
+          spellCheck={false}
+          aria-invalid={error !== null || undefined}
+          aria-describedby={ids.hint}
+          onChange={(e) => {
+            setValue(e.target.value);
+          }}
+          onBlur={save}
+        />
+        <span id={ids.hint} className={error === null ? ui.fieldHint : ui.fieldError}>
+          {error ?? 'Other Studios see this name next to your edits and when you take a control.'}
+        </span>
+      </div>
+    </form>
+  );
+}
+
 export function ConnectionPanel({ onConnected }: { onConnected?: () => void }) {
   const services = useServices();
   const { host, prefs } = services;
   const snapshot = useEngine();
   const conn = useStore(services.store, (s) => s.conn.state);
+  const lastReconnect = useStore(services.store, (s) => s.conn.lastReconnect);
   const state = snapshot.connection === null ? null : conn;
   const [url, setUrl] = useState(
     () =>
@@ -174,6 +234,15 @@ export function ConnectionPanel({ onConnected }: { onConnected?: () => void }) {
         />
         <span>{status.text}</span>
       </div>
+      {lastReconnect !== null && (
+        <div className={css.statusLine}>
+          <span className={css.rowLabel}>Last reconnect</span>
+          <span data-testid="last-reconnect">{describeReconnect(lastReconnect, clockTime)}</span>
+        </div>
+      )}
+
+      <div className={css.divider} />
+      <DisplayNameField />
 
       {needsAuth && (
         <>

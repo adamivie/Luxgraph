@@ -802,3 +802,128 @@ fn white_amount_of_an_inline_default_profile_is_a_live_value() {
     .unwrap();
     assert!(out.dirty.needs_compile());
 }
+
+#[test]
+fn dedupe_survives_disconnect_until_the_client_is_forgotten() {
+    let mut p = processor();
+    let c = vec![cmd(
+        json!({"kind": "set", "args": {"path": "/project/name", "value": "Kept"}}),
+    )];
+    let t = Instant::now();
+    let first = apply_at(&mut p, 4, 7, c.clone(), t).unwrap();
+    let rev = p.doc().rev;
+    // A dropped connection keeps the window: the resumed session's retransmission (same
+    // client id, same seq) is answered from the cache and applies nothing.
+    assert!(p.on_disconnect(ClientId(4), t).is_empty());
+    assert_eq!(p.dedupe_len(ClientId(4)), 1);
+    let again = apply_at(&mut p, 4, 7, c.clone(), t).unwrap();
+    assert!(again.deduped);
+    assert_eq!(again.result, first.result);
+    assert_eq!(p.doc().rev, rev);
+    assert_eq!(p.history().len(), 1);
+    // Once the session expired, the window is gone.
+    p.forget_client(ClientId(4));
+    assert_eq!(p.dedupe_len(ClientId(4)), 0);
+    let fresh = apply_at(&mut p, 4, 7, c, t).unwrap();
+    assert!(!fresh.deduped);
+}
+
+#[test]
+fn preemption_reports_exactly_the_paths_taken_over() {
+    let mut p = processor();
+    let master = lux_model::ParamPath::new("/master/intensity").unwrap();
+    let op1 = lux_model::ParamPath::new(&format!("/tracks/{TR1}/mixer/opacity")).unwrap();
+    let op2 = lux_model::ParamPath::new(&format!("/tracks/{TR2}/mixer/opacity")).unwrap();
+    // Client 1 holds master + op1 (gesture 11); client 2 holds op2 (gesture 22).
+    p.gesture_begin(
+        ClientId(1),
+        GestureBegin {
+            gesture: GestureId(11),
+            paths: vec![master.clone(), op1.clone()],
+        },
+    )
+    .unwrap();
+    p.gesture_begin(
+        ClientId(2),
+        GestureBegin {
+            gesture: GestureId(22),
+            paths: vec![op2.clone()],
+        },
+    )
+    .unwrap();
+    // Client 3 takes op1 and op2 (not master).
+    let r = p
+        .gesture_begin(
+            ClientId(3),
+            GestureBegin {
+                gesture: GestureId(33),
+                paths: vec![op1.clone(), op2.clone()],
+            },
+        )
+        .unwrap();
+    assert_eq!(r.preempted, vec![ClientId(1), ClientId(2)]);
+    assert_eq!(
+        r.taken,
+        vec![
+            crate::Preempted {
+                client: ClientId(1),
+                gesture: GestureId(11),
+                path: op1.clone(),
+            },
+            crate::Preempted {
+                client: ClientId(2),
+                gesture: GestureId(22),
+                path: op2.clone(),
+            },
+        ]
+    );
+    // Client 1 still holds master; the wire shape does not carry `taken`.
+    assert!(!p.live_owned_by_other(&master, ClientId(1)));
+    let wire = serde_json::to_value(&r).unwrap();
+    assert!(wire.get("taken").is_none(), "{wire}");
+    // Re-beginning one's own gesture takes nothing over.
+    let again = p
+        .gesture_begin(
+            ClientId(3),
+            GestureBegin {
+                gesture: GestureId(34),
+                paths: vec![op1],
+            },
+        )
+        .unwrap();
+    assert!(again.taken.is_empty() && again.preempted.is_empty());
+}
+
+#[test]
+fn abandoned_gesture_keeps_live_values_and_changes_nothing() {
+    let mut p = processor();
+    let path = lux_model::ParamPath::new("/master/intensity").unwrap();
+    let before = p.doc().clone();
+    p.gesture_begin(
+        ClientId(1),
+        GestureBegin {
+            gesture: GestureId(5),
+            paths: vec![path.clone()],
+        },
+    )
+    .unwrap();
+    assert!(p.live_owned_by_other(&path, ClientId(2)));
+    let o = p.gesture_abandon(ClientId(1), GestureId(5)).unwrap();
+    assert!(o.patch.is_none() && o.release.is_empty(), "{o:?}");
+    assert!(
+        !p.live_owned_by_other(&path, ClientId(2)),
+        "ownership released"
+    );
+    assert_same(p.doc(), &before);
+    assert_eq!(p.history().len(), 0);
+    // Nothing left to expire or end.
+    assert!(
+        p.tick(Instant::now() + Duration::from_secs(5))
+            .iter()
+            .all(|o| o.release.is_empty())
+    );
+    assert!(matches!(
+        p.gesture_abandon(ClientId(1), GestureId(5)),
+        Err(CmdError::UnknownGroup)
+    ));
+}

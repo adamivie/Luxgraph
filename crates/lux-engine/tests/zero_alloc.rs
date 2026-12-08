@@ -775,3 +775,61 @@ fn serving_engine_stage_edit_storm_is_allocation_free() {
     assert_eq!(report.render_rt_violations, 0, "render thread allocated");
     assert_eq!(report.output_rt_violations, 0, "output thread allocated");
 }
+
+/// M1c A2 (E5, E7): `examples/neon-garden` playing, a track preview tap open on the projector
+/// track (Render copies its strip output into the preview bus every frame) and clip launches,
+/// quantized relaunches and stops issued while the tap streams. Render and Output must still
+/// not allocate.
+#[test]
+fn clip_launches_with_a_track_tap_open_are_allocation_free() {
+    use common::ws::{Client, Served, backend_options};
+    use serde_json::json;
+    const PROJECTOR: &str = "01JNG000000000000000TR0002";
+    let cap = Capture::start();
+    let home = TempDir::new("za-clips");
+    let project = home.path().join("neon-garden");
+    common::copy_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/neon-garden"),
+        &project,
+    );
+    common::retarget(&project, cap.ports);
+    let mut opts = backend_options(&project, home.path());
+    opts.engine.arm = true;
+    opts.engine.play = true;
+    opts.engine.threads = 2;
+    let served = Served::start(opts);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut c = Client::connect(served.addr, &served.token).await;
+        c.ok(
+            "stream.open",
+            json!({"kind": "pixels", "rate_hz": 60, "params": {
+                "tap": "track", "track_id": PROJECTOR, "format": "rgb8"}}),
+        )
+        .await;
+        let first = c.pixels().await;
+        assert!(!first.rgb.is_empty());
+        for i in 0..40u32 {
+            let r = match i % 4 {
+                3 => c.call("clip.stop", json!({"track": PROJECTOR})).await,
+                n => {
+                    c.call("clip.launch", json!({"track": PROJECTOR, "slot": n % 2}))
+                        .await
+                }
+            };
+            assert!(r["error"].is_null(), "{r}");
+            let p = c.pixels().await;
+            assert_eq!(p.epoch, first.epoch, "launches never recompile");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let report = served.stop();
+    drop(cap);
+    assert!(report.totals.frames > 20, "{report:?}");
+    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
+    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+}

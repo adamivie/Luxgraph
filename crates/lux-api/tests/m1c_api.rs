@@ -142,8 +142,11 @@ async fn permission_matrix_of_the_new_methods() {
 #[tokio::test(flavor = "multi_thread")]
 async fn show_lock_refuses_edits_except_from_admins() {
     let (srv, _engine) = start();
-    let mut admin = client(&srv, TOKEN, "FOH").await;
-    let mut editor = client(&srv, EDITOR, "editor").await;
+    let mut admin = client(&srv, TOKEN, "lux-studio").await;
+    let mut editor = client(&srv, EDITOR, "lux-studio").await;
+    // Without a `session.set {name}` the lock names the token ("local owner").
+    let r = admin.call("session.set", json!({"name": "FOH"})).await;
+    assert!(r.get("result").is_some(), "{r}");
     assert!(
         editor
             .call("cmd.apply", set_name(1, "a"))
@@ -206,8 +209,15 @@ async fn show_lock_refuses_edits_except_from_admins() {
 #[tokio::test(flavor = "multi_thread")]
 async fn presence_is_fanned_out_as_a_snapshot() {
     let (srv, _engine) = start();
-    let mut a = client(&srv, EDITOR, "Ana").await;
-    let mut b = client(&srv, VIEWER, "Ben").await;
+    let mut a = client(&srv, EDITOR, "lux-studio").await;
+    let mut b = client(&srv, VIEWER, "lux-studio").await;
+    // The display name comes from `session.set {name}` (else the token's name, "editor").
+    let r = a.call("session.set", json!({"name": "Ana"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    assert_eq!(
+        error_code(&a.call("session.set", json!({"name": " \u{7} "})).await),
+        Some(-32602)
+    );
     b.call("sub.add", json!({"topic": "presence"})).await;
     let r = a
         .call(
@@ -226,6 +236,13 @@ async fn presence_is_fanned_out_as_a_snapshot() {
     assert_eq!(clients[0]["name"], "Ana");
     assert_eq!(clients[0]["mode"], "stage");
     assert_eq!(clients[0]["camera"]["fov"], 40);
+    // Renaming re-broadcasts the snapshot with the new name.
+    let r = a.call("session.set", json!({"name": "Ana (FOH)"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let mut n = b.wait_note("presence").await;
+    while n["params"]["clients"][0]["name"] != "Ana (FOH)" {
+        n = b.wait_note("presence").await;
+    }
     // A malformed presence is refused.
     assert_eq!(
         error_code(&a.call("presence.set", json!({"selection": 3})).await),

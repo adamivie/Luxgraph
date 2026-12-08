@@ -35,7 +35,14 @@ pub const SUBPROTOCOL: &str = "luxgraph.v1";
 /// Majors this server speaks (`VersionMismatch.supported`).
 pub const SUPPORTED_MAJORS: &[u32] = &[PROTOCOL_MAJOR];
 /// Features this server can negotiate (01 §10.2; the result is the intersection).
-pub const SERVER_FEATURES: &[&str] = &["patches.v1", "binary.v1", "presence", "resume.v1"];
+pub const SERVER_FEATURES: &[&str] = &[
+    "patches.v1",
+    "binary.v1",
+    "presence",
+    "resume.v1",
+    "meters.v1",
+    "clips.v1",
+];
 
 /// `{major, minor}`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
@@ -883,6 +890,11 @@ pub struct GesturePreemptedMsg {
     pub path: String,
     /// New owner.
     pub by: u32,
+    /// The new owner's display name (`session.set {name}`, else the token's user, else
+    /// `client {by}`), so the preempted client can show who holds the control (07 §4.7).
+    /// Filled by the hub at delivery.
+    #[serde(default)]
+    pub by_name: String,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -990,6 +1002,66 @@ pub struct LiveStateMsg {
     pub transport: TransportSnap,
     /// Slots with an active live override.
     pub live_slots: Vec<u32>,
+    /// Session grid: clip playback per content track (01 §10.6 `live.state` session grid,
+    /// 05-14 simple clip slots), in document track order. Empty when the show has no
+    /// launchable tracks.
+    #[serde(default)]
+    pub session: Vec<TrackSessionMsg>,
+}
+
+/// One track's clip playback in [`LiveStateMsg::session`]. Slot indices are 0-based
+/// positions in the track's `slots` list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct TrackSessionMsg {
+    /// Track id.
+    pub track: String,
+    /// Playing slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playing: Option<u32>,
+    /// Slot waiting for its quantize grid line (pending launch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<u32>,
+    /// A stop is waiting for its quantize grid line.
+    #[serde(default)]
+    pub stopping: bool,
+    /// Transport beat of the pending launch or stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at_beat: Option<f64>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clips (01 §10.3 `clip.launch` / `clip.stop`, 05-14)
+
+/// `clip.launch` params: launch slot `slot` (0-based) of `track`. Launching an empty slot
+/// stops the track when the slot has a stop button and is refused otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct ClipLaunchParams {
+    /// Track id.
+    pub track: String,
+    /// Slot index (0-based).
+    pub slot: u32,
+}
+
+/// `clip.stop` params.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct ClipStopParams {
+    /// Track id; absent = every track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
+}
+
+/// `clip.launch` / `clip.stop` result.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+pub struct ClipLaunchResult {
+    /// Predicted transport beat of the launch (best effort from the readback transport and
+    /// the quantize grid; Render's schedule is authoritative, `live.state` confirms it).
+    /// Absent = the next frame (no quantize).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_at_beats: Option<f64>,
 }
 
 /// One meter reading (05 §6.4): luminance of premultiplied linear colour (W included).
@@ -1368,6 +1440,10 @@ pub struct PixelsStreamParams {
     /// Mixer track index for `tap = "track"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track: Option<u16>,
+    /// Track id for `tap = "track"` (wins over `track`; resolved by the engine per epoch,
+    /// so the stream follows the track across recompiles and reorders).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
     /// Format.
     pub format: PixelFormat,
     /// `[first, end)` PixelTable range.
@@ -1386,6 +1462,7 @@ impl Default for PixelsStreamParams {
         Self {
             tap: PixelTap::Master,
             track: None,
+            track_id: None,
             format: PixelFormat::Rgb8,
             range: None,
             decimate: 1,

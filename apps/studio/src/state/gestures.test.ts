@@ -134,14 +134,43 @@ describe('GestureController', () => {
   it('preemption stops sending that path and drops the override', () => {
     const { gestures, bus, frame, liveSets, advance } = setup();
     gestures.begin('p', ['/a', '/b'], [0, 0]);
-    gestures.onPreempted(1, '/a', 42);
-    expect(gestures.state('p')).toEqual({ kind: 'preempted', id: 1, by: 42, path: '/a' });
+    gestures.onPreempted(1, '/a', 42, 'FOH editor');
+    expect(gestures.state('p')).toEqual({ kind: 'preempted', id: 1, by: 42, byName: 'FOH editor', path: '/a' });
     expect(bus.local.has('/a')).toBe(false);
     gestures.update('p', [0.9, 0.3]);
     frame();
     expect(liveSets()).toEqual([[{ path: '/b', value: 0.3 }]]);
     advance(2000);
     expect(gestures.state('p').kind).toBe('active');
+  });
+
+  it('matches the preempted gesture by id, still accepting 0 from older engines', () => {
+    const { gestures } = setup();
+    gestures.begin('p', ['/a'], [0]);
+    gestures.begin('q', ['/b'], [0]);
+    // Another gesture's id on the same path: not ours.
+    gestures.onPreempted(99, '/a', 7, 'X');
+    expect(gestures.state('p').kind).toBe('active');
+    gestures.onPreempted(2, '/b', 7, 'Operator B');
+    expect(gestures.state('q')).toMatchObject({ kind: 'preempted', byName: 'Operator B' });
+    gestures.onPreempted(0, '/a', 8, 'Legacy');
+    expect(gestures.state('p')).toMatchObject({ kind: 'preempted', by: 8, byName: 'Legacy' });
+  });
+
+  it('a fully taken drag stays dead until its pointer is released', () => {
+    const { gestures, frame, liveSets, advance } = setup();
+    gestures.begin('p', ['/a'], [0]);
+    gestures.onPreempted(1, '/a', 42, 'FOH editor');
+    expect(gestures.wasTaken('p')).toBe(true);
+    advance(2000);
+    // The holder display is over, but the same drag must not start a new gesture.
+    expect(gestures.state('p').kind).toBe('idle');
+    expect(gestures.wasTaken('p')).toBe(true);
+    gestures.update('p', [0.8]);
+    frame();
+    expect(liveSets()).toEqual([]);
+    gestures.end('p', true);
+    expect(gestures.wasTaken('p')).toBe(false);
   });
 
   it('a begin reply that does not own a path preempts it', async () => {

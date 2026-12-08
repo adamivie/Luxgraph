@@ -6,7 +6,9 @@
  * Owner: stage agent.
  */
 
-import { expect, type Locator, type Page, test as base } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
+
+import { type Browser, expect, type Locator, type Page, test as base } from '@playwright/test';
 
 import { type MockEngineServer, startMockEngineServer } from './fixtures/mockEngineServer';
 
@@ -189,4 +191,50 @@ test('the viewport starts and renders the live preview', async ({ page, engine }
   const canvas = page.locator('canvas[data-viewport]').first();
   await expect(canvas).toBeVisible();
   await expect(page.getByText(/viewport unavailable/i)).toHaveCount(0);
+});
+
+test('exports the points CSV: header plus one row per pixel', async ({ page, engine }) => {
+  await openStage(page, engine);
+  const download = page.waitForEvent('download');
+  await page.getByRole('group', { name: 'Export' }).getByRole('button', { name: 'Export points CSV…' }).click();
+  const file = await download;
+  expect(file.suggestedFilename()).toMatch(/-points\.csv$/);
+  const text = await readFile(await file.path(), 'utf8');
+  const lines = text.trim().split('\n');
+  expect(lines[0]).toBe('name,node,x,y,z,strand,controller,port,universe,channel');
+  // The demo stage has 50 pixels (the pixel-count chip).
+  expect(lines).toHaveLength(51);
+});
+
+test('the inspector shows the prop buffer map with its size', async ({ page, engine }) => {
+  const errors = trackErrors(page);
+  await openStage(page, engine);
+  await props(page).getByRole('treeitem', { name: /Truss/ }).click();
+  await expect(page.getByTestId('buffer-size')).toHaveText('50 × 1 · 50 px');
+  expect(engine.m1a.engine.allReceived('stage.buffer_map').length).toBeGreaterThan(0);
+  expect(errors).toEqual([]);
+});
+
+async function stageClient(browser: Browser, engine: MockEngineServer): Promise<Page> {
+  const page = await (await browser.newContext()).newPage();
+  await openStage(page, engine);
+  return page;
+}
+
+test('presence: other clients show in the top bar and their selection outlines the prop', async ({
+  page,
+  engine,
+  browser,
+}) => {
+  await openStage(page, engine);
+  const other = await stageClient(browser, engine);
+  await expect(page.getByTestId('clients-count')).toContainText('2');
+  const others = page.getByRole('group', { name: 'Also connected: 1' });
+  await expect(others.getByTestId('presence-avatar')).toHaveAttribute('title', /· stage$/);
+  await props(other).getByRole('treeitem', { name: /Truss/ }).click();
+  await expect.poll(() => engine.m1a.engine.allReceived('presence.set').length).toBeGreaterThan(0);
+  const vp = page.getByRole('application', { name: 'Stage viewport' });
+  await expect(vp.getByTestId('presence-outline')).toHaveCount(1, { timeout: 20_000 });
+  await other.context().close();
+  await expect(page.getByRole('group', { name: /Also connected/ })).toHaveCount(0);
 });

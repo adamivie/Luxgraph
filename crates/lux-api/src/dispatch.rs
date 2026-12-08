@@ -44,6 +44,7 @@ pub fn method_permission(method: &str) -> Option<&'static str> {
         "gesture.begin" | "gesture.update" | "gesture.end" | "live.set" | "live.release"
         | "live.trigger" => P::LIVE_SET,
         m if m.starts_with("transport.") => P::LIVE_TRANSPORT,
+        "clip.launch" | "clip.stop" => P::LIVE_LAUNCH,
         "output.blackout" => P::OUTPUT_BLACKOUT,
         // Changes what drives the LEDs (CPU or GPU backend), like the live output controls.
         "engine.gpu_retry" => P::LIVE_OUTPUT,

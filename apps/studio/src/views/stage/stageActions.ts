@@ -23,7 +23,8 @@ export type StageEvent =
   | { readonly t: 'duplicate' }
   | { readonly t: 'array' }
   | { readonly t: 'delete' }
-  | { readonly t: 'import' };
+  | { readonly t: 'import' }
+  | { readonly t: 'exportPoints' };
 
 type Listener = (ev: StageEvent) => void;
 const channels = new WeakMap<StageUiStore, Set<Listener>>();
@@ -134,6 +135,7 @@ export function createStageActions(store: StageUiStore): readonly UiAction[] {
     event('stage.array', 'Array selection', ['Shift+A'], { t: 'array' }),
     event('stage.delete', 'Delete selection', ['Delete', 'Backspace'], { t: 'delete' }),
     event('stage.import', 'Import xLights / points…', [], { t: 'import' }, ['xlights', 'xmodel', 'csv']),
+    event('stage.exportPoints', 'Export points CSV…', [], { t: 'exportPoints' }, ['csv', 'points', 'export', 'pixels']),
     {
       id: 'stage.select.none',
       label: 'Clear selection',

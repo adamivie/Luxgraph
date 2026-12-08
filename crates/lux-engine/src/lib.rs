@@ -45,6 +45,7 @@ pub mod studio;
 pub mod supervisor;
 pub mod telemetry;
 pub mod tokens;
+pub mod track_tap;
 pub mod watchdog;
 pub mod workers;
 

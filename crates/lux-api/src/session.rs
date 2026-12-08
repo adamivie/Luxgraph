@@ -32,7 +32,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::auth::{Role, RoleGrant, authorize_commands};
-use crate::control::{ControlResponse, ProjectRequest, RequestBody, StreamFrame, StreamSpec};
+use crate::control::{
+    ClipRequest, ControlResponse, ProjectRequest, RequestBody, StreamFrame, StreamSpec,
+};
 use crate::dispatch::{
     self, Bucket, Caller, live_item, live_items, method_permission, output_op, parse,
     parse_or_default, response_json, to_json, transport_op, via_json,
@@ -230,7 +232,7 @@ fn authenticate(
         Some(HelloAuth::Pairing { pairing_code }) => {
             ctx.pairing.redeem(pairing_code, now).ok().and_then(|r| {
                 let perms = Role::from_name(&r.role)?.default_permissions();
-                Some(RoleGrant::new(r.role, kind, perms))
+                Some(RoleGrant::new(r.role, kind, perms).with_label(&r.name))
             })
         }
     };
@@ -374,10 +376,13 @@ impl Conn {
         resumed: Option<bool>,
         resume_streams: Vec<OpenStream>,
     ) -> Self {
+        client.set_user(Some(info.name.clone()));
+        // History and lock origins carry the display name (07 §21.7 "by iPad FOH"): the
+        // `session.set {name}` kept across a resume, else the pairing's name, else the hello's.
         let origin = Origin {
             client: client.id,
             kind: client.kind,
-            user: Some(info.name.as_str().into()),
+            user: Some(client.display_name().into()),
             session: info.instance,
         };
         let caller = Caller {
@@ -714,6 +719,10 @@ impl Conn {
             }
             "session.set" => {
                 let p: SessionSetParams = parse(params)?;
+                if let Some(name) = &p.name {
+                    self.ctx.hub.set_name(&self.client, name)?;
+                    self.caller.origin.user = Some(self.client.display_name().into());
+                }
                 if let Some(s) = p.strict {
                     self.strict = s;
                 }
@@ -934,6 +943,24 @@ impl Conn {
                     self.client
                         .grant
                         .require(crate::auth::Permission::DOC_EDIT)?;
+                    if let Err(locked) = self.ctx.hub.check_show_lock(&self.client.grant) {
+                        // 01 §14.4: no document change under the show lock. The gesture ends
+                        // and its live values stay (show semantics), then the commit is
+                        // refused.
+                        let reply = self.control(
+                            RequestBody::GestureAbandon { gesture: g.gesture },
+                            true,
+                            |r| Ok(response_json(r)),
+                        );
+                        return Ok(match reply {
+                            Reply::Later(f) => Reply::Later(Box::pin(async move {
+                                f.await?;
+                                Err(locked)
+                            })),
+                            Reply::Now(r) => Reply::Now(r.and(Err(locked))),
+                            Reply::Nothing => Reply::Now(Err(locked)),
+                        });
+                    }
                 }
                 self.control(RequestBody::GestureEnd(g), true, |r| match r {
                     ControlResponse::Applied(a) => Ok(to_json(&GestureEndResult {
@@ -986,6 +1013,22 @@ impl Conn {
                 self.control_default(RequestBody::Live(op), want)
             }
             "panic" => self.control_default(RequestBody::Live(LiveOp::Panic), want),
+            "clip.launch" => {
+                let p: crate::proto::ClipLaunchParams = parse(params)?;
+                let track = parse_track(&p.track)?;
+                self.control_default(
+                    RequestBody::Clip(ClipRequest::Launch {
+                        track,
+                        slot: p.slot,
+                    }),
+                    want,
+                )
+            }
+            "clip.stop" => {
+                let p: crate::proto::ClipStopParams = parse_or_default(params)?;
+                let track = p.track.as_deref().map(parse_track).transpose()?;
+                self.control_default(RequestBody::Clip(ClipRequest::Stop { track }), want)
+            }
             m if m.starts_with("transport.") => {
                 let op = transport_op(&m["transport.".len()..], params)?;
                 self.control_default(RequestBody::Live(LiveOp::Transport(op)), want)
@@ -1037,12 +1080,7 @@ impl Conn {
             "sys.config.set" => {
                 let p: crate::proto::SysConfigSetParams = parse(params)?;
                 if let Some(on) = p.show_lock {
-                    let name = self
-                        .caller
-                        .origin
-                        .user
-                        .as_deref()
-                        .map_or_else(|| format!("client {}", self.client.id.0), str::to_owned);
+                    let name = self.client.display_name();
                     self.ctx
                         .hub
                         .set_show_lock(on.then(|| crate::proto::ShowLockInfo {
@@ -1055,12 +1093,7 @@ impl Conn {
             }
             "presence.set" => {
                 let p: crate::proto::PresenceSetParams = parse(params)?;
-                let name = self
-                    .caller
-                    .origin
-                    .user
-                    .as_deref()
-                    .map_or_else(|| format!("client {}", self.client.id.0), str::to_owned);
+                let name = self.client.display_name();
                 self.ctx.hub.set_presence(crate::proto::PresenceEntry {
                     client: self.client.id.0,
                     name,
@@ -1204,7 +1237,9 @@ impl Conn {
                     rate_hz: p.rate_hz,
                     params: p.params,
                 };
-                if spec.kind == StreamKind::NodeTap {
+                // `node_tap` and track-tap `pixels` streams bind engine resources that can be
+                // refused (Busy, unknown track): wait for Control's answer.
+                if spec.kind == StreamKind::NodeTap || is_track_tap(&spec) {
                     return self.open_node_tap(stream_id, spec);
                 }
                 self.open_stream_with_id(stream_id, spec)?;
@@ -1361,16 +1396,21 @@ impl Conn {
         Ok(())
     }
 
-    /// `stream.open {kind: "node_tap"}` (01-10): unlike the other kinds the reply waits for
-    /// Control, which validates the target (graph, node, port, instance) and allocates a
-    /// preview slot, so a bad tap is an error response rather than a later `client.error`.
+    /// `stream.open {kind: "node_tap"}` (01-10) and `{kind: "pixels", params: {tap:
+    /// "track"}}` (E7): unlike the other kinds the reply waits for Control, which validates
+    /// the target (graph, node, port, instance; or the track) and allocates a preview slot,
+    /// so a bad tap is an error response rather than a later `client.error`.
     /// A refused (or timed-out) open forgets the stream again; a timed-out one is also
     /// closed on the engine side in case Control accepts it late.
     fn open_node_tap(&mut self, stream_id: u16, spec: StreamSpec) -> Result<Reply, LuxError> {
         if !(spec.rate_hz.is_finite() && spec.rate_hz > 0.0 && spec.rate_hz <= 240.0) {
             return Err(LuxError::invalid_params("rate_hz must be within (0, 240]"));
         }
-        let _: NodeTapParams = parse(spec.params.clone())?;
+        if spec.kind == StreamKind::NodeTap {
+            let _: NodeTapParams = parse(spec.params.clone())?;
+        } else {
+            let _: PixelsStreamParams = parse(spec.params.clone())?;
+        }
         self.client.add_stream(OpenStream {
             stream_id,
             spec: spec.clone(),
@@ -1625,6 +1665,20 @@ impl Conn {
             result
         }))
     }
+}
+
+/// A track id parameter (`InvalidParams` with `path: "track"` if malformed).
+/// `true` for a `pixels` stream on the track tap (E7).
+fn is_track_tap(spec: &StreamSpec) -> bool {
+    spec.kind == StreamKind::Pixels
+        && spec.params.get("tap").and_then(Value::as_str) == Some("track")
+}
+
+fn parse_track(s: &str) -> Result<lux_core::id::TrackId, LuxError> {
+    s.parse().map_err(|e| LuxError::InvalidParams {
+        message: format!("{s:?} is not a track id: {e}"),
+        path: Some("track".to_owned()),
+    })
 }
 
 /// Lower-case hex.

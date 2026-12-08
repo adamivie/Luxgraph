@@ -45,6 +45,7 @@ use crate::node_tap::{NodeTapBinding, TapTick, binding_bit, fill_node_taps, prim
 use crate::preview_bus::{PreviewInput, PreviewTap};
 use crate::readback::ReadbackInput;
 use crate::show::{CompiledShow, ShowSwap};
+use crate::track_tap::TrackTapWriter;
 
 /// Most control events drained per tick (01 §8.1); the remainder waits for the next tick.
 pub const MAX_EVENTS_PER_TICK: usize = 4096;
@@ -433,17 +434,24 @@ impl Renderer {
         let master = match gpu.as_mut() {
             // GPU backend (D7): one encoder, one submit; the master comes back through the
             // readback ring (held while none is ready or the device is lost).
-            Some(g) => g.render(GpuTick {
-                runtimes,
-                store,
-                mixer,
-                slots: slots.as_slice(),
-                fx: &fx,
-                mix: &mix,
-                pool,
-                taps: &show.node_taps,
-                taps_wanted,
-            }),
+            Some(g) => {
+                // Track preview taps (E7): the GPU half downloads the wanted strips.
+                let mut writer = self.io.preview.as_mut().and_then(|p| {
+                    TrackTapWriter::new(p, mixer.program(), (show.epoch, frame, frame_time))
+                });
+                g.render(GpuTick {
+                    runtimes,
+                    store,
+                    mixer,
+                    slots: slots.as_slice(),
+                    fx: &fx,
+                    mix: &mix,
+                    pool,
+                    track_taps: writer.as_mut(),
+                    taps: &show.node_taps,
+                    taps_wanted,
+                })
+            }
             None => {
                 let mut tracks = Tracks {
                     runtimes,
@@ -453,7 +461,19 @@ impl Renderer {
                     taps: &show.node_taps,
                     tap_marks: 0,
                 };
-                let master = mixer.run_with(&mix, slots.as_slice(), &mut tracks);
+                // Track preview taps (E7): wanted, bound slots resolved to strips this tick.
+                let pixels = mixer.pixels();
+                let writer = self.io.preview.as_mut().and_then(|p| {
+                    TrackTapWriter::new(p, mixer.program(), (show.epoch, frame, frame_time))
+                });
+                let master = match writer {
+                    Some(mut w) => {
+                        let m = mixer.run_tapped(&mix, slots.as_slice(), &mut tracks, &mut w);
+                        w.finish(pixels);
+                        m
+                    }
+                    None => mixer.run_with(&mix, slots.as_slice(), &mut tracks),
+                };
                 tap_marks = tracks.tap_marks;
                 master
             }
@@ -577,6 +597,9 @@ impl Renderer {
                 Some(g) => g.meters(),
                 None => Some(mixer.meters()),
             });
+            // Clip launch state (the session grid of `live.state`): the CPU mixer runs the
+            // launch control on both backends.
+            buf.fill_play(mixer);
             rb.publish();
         }
         if self

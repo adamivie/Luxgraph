@@ -200,7 +200,20 @@ interface Claim {
   readonly span: UniverseSpanInfo;
   readonly run: string;
   readonly propName: string;
+  /** Who claimed the channels (for the engine-format S0806 message). */
+  readonly controller: string;
+  readonly controllerName: string;
+  readonly port: number;
+  readonly runIndex: number;
+  readonly universe: number;
 }
+
+/** A controller name as the engine prints it (Rust `{:?}` of a string). */
+const quoted = (name: string): string => JSON.stringify(name);
+
+/** `controller "Name" port P run R` with 1-based port and run numbers (lux-output messages). */
+const runLabel = (controllerName: string, port: number, run: number): string =>
+  `controller ${quoted(controllerName)} port ${String(port + 1)} run ${String(run + 1)}`;
 
 export interface MockAddressMap {
   readonly byPixel: ReadonlyMap<number, Addr>;
@@ -258,6 +271,17 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
   const guardrails: GuardrailInfo[] = [];
   const claims = new Map<string, Claim[]>();
   let maxUniverse = 0;
+  /**
+   * "Move later run to next free universe" targets: one past the highest universe any
+   * controller sends (lux-output `next_free_universe`), known only once every controller is
+   * placed, so the pins are filled in after the loop.
+   */
+  const nextFreePins: { kind: 'pin'; universe: number; channel: number }[] = [];
+  const nextFreePin = (): StartAddress => {
+    const pin = { kind: 'pin' as const, universe: 0, channel: 1 };
+    nextFreePins.push(pin);
+    return pin;
+  };
   const controllers = doc.controller_order
     .map((id) => doc.controllers[id])
     .filter((c): c is Controller => c !== undefined);
@@ -371,12 +395,13 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
         }
         const prevU = u;
         if (universes && start.kind === 'pin') {
-          if (start.universe - prevU > 8 && used)
+          // S0807: more than MAX_PIN_GAP (8) unused universes before a pinned start.
+          if (start.universe - prevU - 1 > 8 && used)
             guardrails.push({
               diagnostic: {
                 severity: 'Warning',
                 code: 'S0807',
-                message: `${prop?.name ?? 'A run'} is pinned to universe ${String(start.universe)}, leaving ${String(start.universe - prevU)} universes unused before it.`,
+                message: `${runLabel(c.name, port.index, ri)} is pinned at U${String(start.universe)}.${String(start.channel)}, leaving ${String(start.universe - prevU - 1)} unused universe(s) after U${String(prevU)}`,
                 target: runTarget(c, pos, ri),
               },
               fixes: [{ label: 'Set to Auto', commands: [setStart(c.id, port.index, ri, { kind: 'auto' })] }],
@@ -418,6 +443,7 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
         // Overlap detection per receiver IP and universe (S0806).
         const runKey = `${c.id}/${String(port.index)}/${String(ri)}`;
         let overlapWith: Claim | null = null;
+        let overlapAt: { universe: number; channel: number } | null = null;
         const runSpans: { universe: number; span: UniverseSpanInfo; first: number; last: number }[] = [];
         for (const a of addrs)
           for (const p of a.parts) {
@@ -437,7 +463,10 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
           const key = `${destOf(c)}#${String(s.universe)}`;
           for (const cl of claims.get(key) ?? [])
             if (cl.run !== runKey && cl.first <= s.last && s.first <= cl.last) {
-              overlapWith ??= cl;
+              if (overlapWith === null) {
+                overlapWith = cl;
+                overlapAt = { universe: s.universe, channel: Math.max(s.first, cl.first) };
+              }
               cl.span.conflict = true;
               s.span.conflict = true;
             }
@@ -446,7 +475,18 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
         for (const s of runSpans) {
           const key = `${destOf(c)}#${String(s.universe)}`;
           const list = claims.get(key) ?? [];
-          list.push({ first: s.first, last: s.last, span: s.span, run: runKey, propName: prop?.name ?? '' });
+          list.push({
+            first: s.first,
+            last: s.last,
+            span: s.span,
+            run: runKey,
+            propName: prop?.name ?? '',
+            controller: c.id,
+            controllerName: c.name,
+            port: port.index,
+            runIndex: ri,
+            universe: s.universe,
+          });
           claims.set(key, list);
           const us = spans.get(s.universe) ?? [];
           us.push(s.span);
@@ -467,14 +507,18 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
             },
             {
               label: 'Move later run to next free universe',
-              commands: [setStart(c.id, port.index, later, { kind: 'pin', universe: maxUniverse + 1, channel: 1 })],
+              commands: [setStart(c.id, port.index, later, nextFreePin())],
             },
           ];
           guardrails.push({
             diagnostic: {
               severity: 'Error',
               code: 'S0806',
-              message: `${prop?.name ?? 'A run'} on ${c.name} ${portName(port.index)} writes channels already used by ${overlapWith.propName}; it is not output.`,
+              message: `${runLabel(c.name, port.index, ri)} overlaps ${runLabel(overlapWith.controllerName, overlapWith.port, overlapWith.runIndex)}${
+                overlapAt === null
+                  ? ''
+                  : ` in universe ${String(overlapAt.universe)} channel ${String(overlapAt.channel)}`
+              }; ${overlapWith.controller === c.id ? 'the later run is not output' : 'both are sent to the same receiver'}`,
               target: runTarget(c, pos, ri),
             },
             fixes,
@@ -498,7 +542,7 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
             diagnostic: {
               severity: 'Warning',
               code: 'S0809',
-              message: `${portName(port.index)} of ${c.name} is at ${String(Math.round((100 * totalNodes) / capacity))} % of its ${String(capacity)} pixels.`,
+              message: `${runLabel(c.name, port.index, ri)} reaches node ${String(totalNodes)} of the port limit ${String(capacity)} (warning at 90%)`,
               target: runTarget(c, pos, ri),
             },
             fixes:
@@ -582,11 +626,8 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
       universe_use: universeUse,
     });
   }
+  for (const pin of nextFreePins) pin.universe = maxUniverse + 1;
   return { byPixel, all, summaries, guardrails, propRanges };
-}
-
-function portName(index: number): string {
-  return `port ${String(index + 1)}`;
 }
 
 // ------------------------------------------------------------------ queries

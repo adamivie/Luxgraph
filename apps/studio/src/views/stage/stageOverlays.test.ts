@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { type PixelGeometry } from '@/viewport';
 
-import { arrowheads, rangeCentroid, wirePath } from './stageOverlays';
+import { arrowheads, autoWiring, type LabelCandidate, placeLabels, rangeCentroid, wirePath } from './stageOverlays';
 
 function geometry(points: readonly (readonly [number, number, number])[]): PixelGeometry {
   return {
@@ -60,5 +60,43 @@ describe('stage overlays', () => {
     expect(heads).toHaveLength(3);
     // The first arrow sits half a spacing in, its tip 6 px further along +x.
     expect(heads[0]?.split(' ')[0]).toBe('56.0,0.0');
+  });
+});
+
+describe('automatic wiring and label placement (W10, W12)', () => {
+  const props = {
+    m: { model: { type: 'Matrix' } },
+    t: { model: { type: 'Tree' } },
+    g: { model: { type: 'CustomGrid' } },
+    l: { model: { type: 'Line' } },
+  };
+  it('shows the wiring when a matrix, tree or custom grid is selected', () => {
+    expect(autoWiring(['l'], props)).toBe(false);
+    expect(autoWiring([], props)).toBe(false);
+    expect(autoWiring(['l', 'm'], props)).toBe(true);
+    expect(autoWiring(['t'], props)).toBe(true);
+    expect(autoWiring(['g'], props)).toBe(true);
+    expect(autoWiring(['missing'], props)).toBe(false);
+  });
+
+  const label = (id: string, x: number, over: Partial<LabelCandidate> = {}): LabelCandidate => ({
+    id,
+    x,
+    y: 100,
+    text: 'Prop',
+    selected: false,
+    hovered: false,
+    size: 10,
+    ...over,
+  });
+  it('hides overlapped labels, keeping selected, then hovered, then larger props', () => {
+    expect([...placeLabels([label('a', 100), label('b', 300)])].sort()).toEqual(['a', 'b']);
+    expect([...placeLabels([label('a', 100), label('b', 110, { size: 50 })])]).toEqual(['b']);
+    expect([...placeLabels([label('a', 100, { hovered: true }), label('b', 110, { size: 50 })])]).toEqual(['a']);
+    expect(
+      [
+        ...placeLabels([label('a', 100, { hovered: true }), label('b', 110, { selected: true }), label('c', 400)]),
+      ].sort(),
+    ).toEqual(['b', 'c']);
   });
 });

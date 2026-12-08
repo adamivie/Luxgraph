@@ -1,6 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { memoryPrefsBackend, parseKeyOverrides, parseString, parseStringList, Prefs, type PrefsBackend } from './prefs';
+import {
+  defaultDisplayName,
+  displayNameOf,
+  memoryPrefsBackend,
+  parseKeyOverrides,
+  parseString,
+  parseStringList,
+  PREF_KEYS,
+  Prefs,
+  type PrefsBackend,
+  validateDisplayName,
+} from './prefs';
 
 function manualTimer() {
   let pending: (() => void) | null = null;
@@ -85,5 +96,26 @@ describe('Prefs', () => {
       new Map([['edit.undo', ['Mod+U']]]),
     );
     expect(parseKeyOverrides([])).toBeUndefined();
+  });
+});
+
+describe('display name (07 §14.5)', () => {
+  it('accepts 1–64 characters without control characters', () => {
+    expect(validateDisplayName('  FOH desk ')).toEqual({ name: 'FOH desk' });
+    expect(validateDisplayName('')).toHaveProperty('error');
+    expect(validateDisplayName('a'.repeat(64))).toEqual({ name: 'a'.repeat(64) });
+    expect(validateDisplayName('a'.repeat(65))).toHaveProperty('error');
+    expect(validateDisplayName('é😀'.repeat(32))).toEqual({ name: 'é😀'.repeat(32) });
+    expect(validateDisplayName('tab\there')).toHaveProperty('error');
+  });
+
+  it('defaults to "Studio" and 4 characters of a stable instance id', () => {
+    const prefs = new Prefs(memoryPrefsBackend());
+    const name = displayNameOf(prefs);
+    expect(name).toMatch(/^Studio [0-9a-f]{4}$/);
+    expect(displayNameOf(prefs)).toBe(name);
+    expect(defaultDisplayName('3fa1c0de')).toBe('Studio 3fa1');
+    prefs.set(PREF_KEYS.displayName, 'Lighting');
+    expect(displayNameOf(prefs)).toBe('Lighting');
   });
 });

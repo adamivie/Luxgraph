@@ -67,7 +67,7 @@ test('moving a fader streams live.set and commits the value; undo via the palett
   await connect(page, engine);
   await page.keyboard.press('Control+3');
   const fader = page.getByRole('slider', { name: 'Wash opacity' });
-  await expect(fader).toHaveAttribute('aria-valuenow', '0.8');
+  await expect.poll(async () => Number(await fader.getAttribute('aria-valuenow'))).toBeCloseTo(0.8, 5);
 
   const box = await fader.boundingBox();
   if (box === null) throw new Error('fader has no box');
@@ -83,7 +83,8 @@ test('moving a fader streams live.set and commits the value; undo via the palett
   expect(sent.some((p) => p.includes('/tracks/t1/mixer/opacity'))).toBe(true);
   await expect.poll(() => engine.m1a.engine.getAt('/mixer/tracks/t1/mixer/opacity')).toBeLessThan(0.8);
   const committed = Number(engine.m1a.engine.getAt('/mixer/tracks/t1/mixer/opacity'));
-  await expect(fader).toHaveAttribute('aria-valuenow', String(committed));
+  // The engine's values stream is f32: the fader shows the committed value at that precision.
+  await expect.poll(async () => Number(await fader.getAttribute('aria-valuenow'))).toBeCloseTo(committed, 5);
 
   // Undo through the command palette.
   await page.keyboard.press('Control+k');
@@ -93,7 +94,7 @@ test('moving a fader streams live.set and commits the value; undo via the palett
   await expect(page.getByRole('option').first()).toContainText('Undo');
   await page.keyboard.press('Enter');
   await expect.poll(() => engine.m1a.engine.getAt('/mixer/tracks/t1/mixer/opacity')).toBe(0.8);
-  await expect(fader).toHaveAttribute('aria-valuenow', '0.8');
+  await expect.poll(async () => Number(await fader.getAttribute('aria-valuenow'))).toBeCloseTo(0.8, 5);
   expect(engine.m1a.engine.allReceived('undo')).toHaveLength(1);
   expect(errors).toEqual([]);
 });

@@ -7,7 +7,17 @@ export { StudioShell } from './StudioShell';
 export { MODES, modeFromPath, TAB_MODES } from './modes/modes';
 export { createShellServices, ShellProvider, type ShellServices, type ShellServicesOptions } from './services';
 export { type ConnectionFactory, EngineHost, validateEngineUrl } from './engine/EngineHost';
-export { indexedDbPrefsBackend, memoryPrefsBackend, parseString, PREF_KEYS, Prefs } from './prefs/prefs';
+export {
+  defaultDisplayName,
+  displayNameOf,
+  indexedDbPrefsBackend,
+  memoryPrefsBackend,
+  parseBool,
+  parseString,
+  PREF_KEYS,
+  Prefs,
+  validateDisplayName,
+} from './prefs/prefs';
 export { CommandRegistry, type UiAction } from './commands/registry';
 export {
   type InspectorContribution,
@@ -37,6 +47,10 @@ export { Dialog, type DialogProps } from './dialogs/Dialog';
 export { EmptyState } from './modes/EmptyState';
 // Additive for the M1c Perform/Show views (design agent).
 export { hasPermission } from './commands/registry';
-export { type LiveParamBinding, useLiveParam } from './engine/useLiveParam';
+export { type GestureHolder, type LiveParamBinding, useLiveParam } from './engine/useLiveParam';
+export { LiveControlBadges, type LiveControlBadgesProps } from './engine/LiveControlBadges';
+export { showLockOf, type ShowLockState, useShowLockState } from './engine/useShowLockState';
 export { useHasDocument } from './engine/useDoc';
 export { getActionCtx, runAction, useActionCtx } from './commands/useActions';
+export { type ShowLockNotices, showLockNotices, useShowLockNotices } from './engine/showLockNotices';
+export { useOwnClientId, usePresence } from './engine/presence';

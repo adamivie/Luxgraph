@@ -37,6 +37,8 @@ import {
   type PatchOp,
   type PatchOrigin,
   type PingResult,
+  type PresenceEntry,
+  type PresenceMsg,
   type ProtocolVersion,
   type SafeModeReason,
   type SaveReport,
@@ -45,6 +47,7 @@ import {
   type StageLayout,
   type StreamOpenResult,
   type SubRef,
+  type TrackSessionMsg,
   type TransportSnap,
   type TxnRef,
   type UndoResult,
@@ -84,6 +87,7 @@ export type {
   HistoryJumpParams,
   HistoryListParams,
   Limits,
+  LiveCaptureParams,
   LiveReleaseParams,
   LiveSetItem,
   LiveSetParams,
@@ -100,6 +104,9 @@ export type {
   PixelFormat,
   PixelsStreamParams,
   PixelTap,
+  PresenceEntry,
+  PresenceMsg,
+  PresenceSetParams,
   ProjectNewParams,
   ProjectOpenParams,
   ProjectRecoverParams,
@@ -130,6 +137,7 @@ export type {
   SubFilter,
   SubRef,
   Topic,
+  TrackSessionMsg,
   TransportSnap,
   TxnRef,
   UndoParams,
@@ -414,8 +422,26 @@ export function isTransportSnap(v: unknown): v is TransportSnap {
   return isRecord(v) && isBool(v['playing']) && isNumOrNull(v['bpm']) && isNumOrNull(v['beat']) && isUint(v['at_ns']);
 }
 
+/** One track of the `live.state` session grid (01 §10.6; slots 0-based). */
+export function isTrackSessionMsg(v: unknown): v is TrackSessionMsg {
+  return (
+    isRecord(v) &&
+    isStr(v['track']) &&
+    optNull(v, 'playing', isUint) &&
+    optNull(v, 'queued', isUint) &&
+    opt(v, 'stopping', isBool) &&
+    optNull(v, 'queued_at_beat', isNum)
+  );
+}
+
 export function isLiveStateMsg(v: unknown): v is LiveStateMsg {
-  return isRecord(v) && isUint(v['epoch']) && isTransportSnap(v['transport']) && isUintArray(v['live_slots']);
+  return (
+    isRecord(v) &&
+    isUint(v['epoch']) &&
+    isTransportSnap(v['transport']) &&
+    isUintArray(v['live_slots']) &&
+    opt(v, 'session', (s) => Array.isArray(s) && s.every(isTrackSessionMsg))
+  );
 }
 
 export function isStageLayout(v: unknown): v is StageLayout {
@@ -430,7 +456,7 @@ export function isStageLayout(v: unknown): v is StageLayout {
 }
 
 export function isGesturePreemptedMsg(v: unknown): v is GesturePreemptedMsg {
-  return isRecord(v) && isUint(v['gesture']) && isStr(v['path']) && isUint(v['by']);
+  return isRecord(v) && isUint(v['gesture']) && isStr(v['path']) && isUint(v['by']) && opt(v, 'by_name', isStr);
 }
 
 export function isGestureBeginResult(v: unknown): v is GestureBeginResult {
@@ -552,4 +578,22 @@ export interface ProjectRecovered {
 
 export function isProjectRecovered(v: unknown): v is ProjectRecovered {
   return isRecord(v) && isUint(v['applied']) && Array.isArray(v['diagnostics']) && v['diagnostics'].every(isDiagnostic);
+}
+
+function isPresenceEntry(v: unknown): v is PresenceEntry {
+  if (typeof v !== 'object' || v === null) return false;
+  const e = v as Record<string, unknown>;
+  return (
+    typeof e['client'] === 'number' &&
+    typeof e['name'] === 'string' &&
+    typeof e['mode'] === 'string' &&
+    Array.isArray(e['selection'])
+  );
+}
+
+/** `presence` topic payload (07 §6.3): every connected client's latest presence. */
+export function isPresenceMsg(v: unknown): v is PresenceMsg {
+  if (typeof v !== 'object' || v === null) return false;
+  const clients = (v as Record<string, unknown>)['clients'];
+  return Array.isArray(clients) && clients.every(isPresenceEntry);
 }

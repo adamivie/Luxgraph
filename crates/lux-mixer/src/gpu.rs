@@ -16,6 +16,10 @@
 //! | `Inserts` | per insert: the effect instance's kernels (recorded by the caller through an [`InsertRecorder`], reading the strip frame as its effect input), then the dry/wet lerp kernel |
 //! | `MasterOut` | master meters (pre), epilogue kernel: grand master × fade → flash → sanitize (no limiter, 09 D7), master meters (post) |
 //!
+//! **Track preview taps** (M1c A2 E7): [`MixerGpu::record_tapped`] offers each wanted strip's
+//! output planes to a [`GpuStripTap`] right before the strip's blend (where the CPU mixer calls
+//! its [`crate::StripTap`]); the engine records a readback copy there.
+//!
 //! Every blend goes through the shared WGSL library [`lux_render::blend_gpu`], whose functions
 //! mirror the CPU reference [`lux_render::blend::blend_pixel`] (same formulas, f32 math; the
 //! frame planes are f16, so results agree to f16 precision).
@@ -262,6 +266,46 @@ impl InsertRecorder for NoInserts {
     }
 }
 
+/// Strip outputs for track preview taps on the GPU (M1c A2 E7, 07 §12.3), the counterpart of
+/// the CPU's [`crate::StripTap`]: [`MixerGpu::record_tapped`] offers every wanted strip's
+/// output at the point the CPU hands it to its tap (after inserts and scope, before the
+/// strip's blend; the caller scales it by the strip's `opacity × intensity`).
+pub trait GpuStripTap {
+    /// `true` if `strip`'s output is wanted this tick (skips the call otherwise).
+    fn wants(&self, strip: u16) -> bool;
+
+    /// The output planes of `strip` (`len` pixels) as of this point of the encoder, or `None`
+    /// when the strip produced nothing this tick (stopped, muted, solo-excluded). The tap
+    /// records what it needs (a readback copy) into `enc`; the planes are only valid at this
+    /// point of the command stream.
+    fn record_strip(
+        &mut self,
+        strip: u16,
+        planes: Option<(&wgpu::Buffer, &wgpu::Buffer)>,
+        len: u32,
+        enc: &mut FrameEncoder<'_>,
+    );
+}
+
+/// [`GpuStripTap`] that wants nothing.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NoGpuTap;
+
+impl GpuStripTap for NoGpuTap {
+    fn wants(&self, _strip: u16) -> bool {
+        false
+    }
+
+    fn record_strip(
+        &mut self,
+        _strip: u16,
+        _planes: Option<(&wgpu::Buffer, &wgpu::Buffer)>,
+        _len: u32,
+        _enc: &mut FrameEncoder<'_>,
+    ) {
+    }
+}
+
 /// The mixer-owned frames of a program on the GPU (accumulators, scratch, bus inputs). Built
 /// before the graph instances so insert effect graphs can bind their strip frame as input
 /// ([`MixerFrames::get`]), then moved into [`MixerGpu::with_frames`].
@@ -443,6 +487,12 @@ enum GpuOp {
     Meter(u32),
     /// Index into `MixerGpu::insert_draws`.
     Insert(u32),
+    /// A strip's output where the CPU hands it to its [`crate::StripTap`] (before its blend):
+    /// offered to the [`GpuStripTap`] of [`MixerGpu::record_tapped`].
+    Tap {
+        strip: u16,
+        src: DrawSrc,
+    },
     Master {
         acc: FrameSlot,
         group: wgpu::BindGroup,
@@ -878,6 +928,10 @@ impl MixerGpu {
                     if let MixOp::Composite { dst, .. } = *op
                         && let Some(ds) = src_of()
                     {
+                        ops.push(GpuOp::Tap {
+                            strip,
+                            src: ds.clone(),
+                        });
                         if meters_on && usize::from(strip) < strips {
                             let m = u32::try_from(meter_draws.len()).unwrap_or(u32::MAX);
                             meter_draws.push(MeterDraw {
@@ -1093,7 +1147,7 @@ impl MixerGpu {
         }
     }
 
-    /// A bind group with no entries (placeholder replaced before use).
+    /// A bind group with no entries, swapped for the real one before use.
     fn empty_group(device: &wgpu::Device) -> wgpu::BindGroup {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lux.mixer.empty"),
@@ -1409,6 +1463,18 @@ impl MixerGpu {
         self.empty.get(slot.index()).is_none_or(|e| *e)
     }
 
+    /// The planes of candidate `cand` of `src` (see [`candidate`](Self::candidate)).
+    fn planes_of(&self, src: &DrawSrc, cand: usize) -> Option<(&wgpu::Buffer, &wgpu::Buffer)> {
+        match src {
+            DrawSrc::Frame(f) => self.frames.get(f.index()).map(|x| (&x.rgbw, &x.alpha)),
+            DrawSrc::Live { instances, .. } => {
+                let inst = (*instances.get(cand)?)?;
+                let p = self.sources.get(inst as usize)?.as_ref()?;
+                Some((&p.rgbw, &p.alpha))
+            }
+        }
+    }
+
     /// The candidate bind group of a source this tick (`None`: no source).
     fn candidate(&self, src: &DrawSrc, live_ok: bool) -> Option<usize> {
         match src {
@@ -1425,11 +1491,23 @@ impl MixerGpu {
     /// Records the mixer into `enc` like [`GpuRecorder::record`], running insert effects
     /// through `inserts` (see [`InsertRecorder`]). Call after [`prepare`](Self::prepare) in the
     /// same tick. RT-safe: no allocation in our code.
+    pub fn record_with(&mut self, enc: &mut FrameEncoder<'_>, inserts: &mut dyn InsertRecorder) {
+        self.record_tapped(enc, inserts, &mut NoGpuTap);
+    }
+
+    /// [`record_with`](Self::record_with), offering each strip `taps` wants to it at the
+    /// point the CPU mixer hands it to its [`crate::StripTap`] (see [`GpuStripTap`]).
+    /// RT-safe: no allocation in our code.
     #[allow(
         clippy::too_many_lines,
         reason = "one match over the recorded op kinds"
     )]
-    pub fn record_with(&mut self, enc: &mut FrameEncoder<'_>, inserts: &mut dyn InsertRecorder) {
+    pub fn record_tapped(
+        &mut self,
+        enc: &mut FrameEncoder<'_>,
+        inserts: &mut dyn InsertRecorder,
+        taps: &mut dyn GpuStripTap,
+    ) {
         // This tick's uniforms (staged by `prepare`) land before any mixer dispatch.
         self.belt.end(&mut enc.encoder);
         let pixels = self.pixels;
@@ -1508,6 +1586,15 @@ impl MixerGpu {
                     if inserts.record_insert(d.instance, enc) && st.mix > 0.0 {
                         Self::dispatch(enc, &self.lerp, &d.group, px_groups);
                     }
+                }
+                GpuOp::Tap { strip, src } => {
+                    if !taps.wants(*strip) {
+                        continue;
+                    }
+                    let planes = self
+                        .candidate(src, live_ok)
+                        .and_then(|c| self.planes_of(src, c));
+                    taps.record_strip(*strip, planes, pixels, enc);
                 }
                 GpuOp::Meter(k) => {
                     let k = *k as usize;

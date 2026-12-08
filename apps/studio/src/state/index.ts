@@ -32,7 +32,7 @@ export {
 } from './frameScheduler';
 export { GestureController, type GestureState, LiveSender, newGestureId, type SessionMode } from './gestures';
 export { useConnState, useDocValue, useSlotValue } from './hooks';
-export { LiveBus, type LocalOverride } from './liveBus';
+export { LiveBus, type LocalOverride, type TrackSession } from './liveBus';
 export { applyPatch, parsePointer, PatchError, toPointer } from './patch';
 export { createStudioStore, type StudioState, type StudioStore, studioStore, useStudio } from './store';
 export { connectEngineSync, DEFAULT_TOPICS, type EditRequest, type EngineSync, type EngineSyncOptions } from './sync';

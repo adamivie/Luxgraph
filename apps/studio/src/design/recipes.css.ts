@@ -310,6 +310,21 @@ export const focusRing = {
   outlineOffset: vars.focus.offset,
 } as const;
 
+/**
+ * Native `<select>` with the design chevron (the `Select` widget's ▾, drawn in
+ * token colour with two gradients): kept native so keyboard, screen readers
+ * and `selectOption` behave as the platform does (M1c-A2 W12).
+ */
+export const selectChevron = {
+  appearance: 'none',
+  cursor: 'pointer',
+  paddingRight: '24px',
+  backgroundImage: `linear-gradient(45deg, transparent 50%, ${vars.color.text.secondary} 50%), linear-gradient(135deg, ${vars.color.text.secondary} 50%, transparent 50%)`,
+  backgroundPosition: 'calc(100% - 13px) 55%, calc(100% - 8px) 55%',
+  backgroundSize: '5px 5px, 5px 5px',
+  backgroundRepeat: 'no-repeat',
+} as const;
+
 /** Visually hidden but announced (state labels next to glyphs, 07 §22.1). */
 export const visuallyHidden = style({
   position: 'absolute',

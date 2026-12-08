@@ -210,10 +210,53 @@ export const PREF_KEYS = {
   keyOverrides: 'keys.overrides',
   fxMode: 'view.fx',
   lastMode: 'view.lastMode',
+  /** This Studio's display name (`session.set {name}`, 07 §14.5): presence, show lock, preemption. */
+  displayName: 'user.displayName',
+  /** Random per-browser id; its first 4 characters make the default display name. */
+  instanceId: 'user.instanceId',
+  /** The floating stage preview is collapsed in this mode (07 §6.1). */
+  pipCollapsed: (mode: string) => `preview.pipCollapsed:${mode}`,
   layout: (projectKey: string) => `layout:${projectKey}`,
   /** Recently used project paths on one engine (paths are engine-side). */
   recentProjects: (engineKey: string) => `projects.recent:${engineKey}`,
 } as const;
+
+/** 1–64 characters, no control characters (01 §14.2 `session.set {name}`). */
+export function validateDisplayName(raw: string): { readonly name: string } | { readonly error: string } {
+  const name = raw.trim();
+  if (name.length === 0) return { error: 'Enter a name others will see (1–64 characters).' };
+  if (Array.from(name).length > 64) return { error: 'Use at most 64 characters.' };
+  // eslint-disable-next-line no-control-regex -- the check is about control characters
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(name)) return { error: 'Remove control characters (tabs, line breaks).' };
+  return { name };
+}
+
+/** "Studio 3fa1": the default display name from the instance id. */
+export function defaultDisplayName(instanceId: string): string {
+  return `Studio ${instanceId.slice(0, 4)}`;
+}
+
+/** The instance id stored in prefs, created on first use. */
+export function instanceIdOf(prefs: Prefs): string {
+  const existing = prefs.get(PREF_KEYS.instanceId, parseString, '');
+  if (/^[0-9a-f]{8,}$/.test(existing)) return existing;
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  const id = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  prefs.set(PREF_KEYS.instanceId, id);
+  return id;
+}
+
+/** The display name to send: the saved one when valid, else the default. */
+export function displayNameOf(prefs: Prefs): string {
+  const saved = prefs.get(PREF_KEYS.displayName, parseString, '');
+  const v = validateDisplayName(saved);
+  return 'name' in v ? v.name : defaultDisplayName(instanceIdOf(prefs));
+}
+
+export function parseBool(raw: unknown): boolean | undefined {
+  return typeof raw === 'boolean' ? raw : undefined;
+}
 
 export function parseString(raw: unknown): string | undefined {
   return typeof raw === 'string' ? raw : undefined;

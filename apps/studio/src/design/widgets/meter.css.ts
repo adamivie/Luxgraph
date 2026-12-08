@@ -13,6 +13,15 @@ export const root = style([
     borderRadius: vars.radius.xs,
     selectors: {
       '&[data-limiting]': { outline: `1px solid ${vars.color.state.warn}`, outlineOffset: '1px' },
+      // Stale data (07 §7.4): frozen bar under the hatch texture.
+      '&[data-stale]::after': {
+        content: '""',
+        position: 'absolute',
+        inset: 0,
+        borderRadius: 'inherit',
+        backgroundImage: vars.texture.hatch,
+        pointerEvents: 'none',
+      },
     },
   },
 ]);

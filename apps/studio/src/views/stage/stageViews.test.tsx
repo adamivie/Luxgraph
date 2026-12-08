@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { readStage } from '@/model';
+import { defaultModel, readStage } from '@/model';
 
 import { renderShell } from '../../../tests/unit/support/shellHarness';
 import { projectPoint } from './CanvasView';
@@ -11,7 +11,7 @@ import { formatRanges, parseRanges } from './PropInspector';
 import { reorderIds } from './PropsList';
 import { deleteCommands, selRefOf } from './StageMode';
 import { stageStoreFor } from './stageContext';
-import { beginGesture, setTransforms } from './stageEdits';
+import { applyStage, beginGesture, setTransforms } from './stageEdits';
 import { initialDraw, stepDraw } from './tools';
 import { wirePicture } from './WiringOverlay';
 
@@ -142,6 +142,11 @@ describe('Stage mode', () => {
     expect(item).toHaveAttribute('aria-selected', 'true');
     expect(h.services.ui.getState().selection).toEqual({ k: 'prop', id: 'p1' });
     expect(await screen.findByLabelText('Prop name')).toHaveValue('Truss');
+    // The B5 buffer preview of the selected prop (a 50-node line: one row).
+    expect(await screen.findByTestId('buffer-size')).toHaveTextContent('50 × 1 · 50 px');
+    expect(h.m1a.engine.allReceived('stage.buffer_map').map((m) => m.params)).toContainEqual({
+      target: { prop: 'p1' },
+    });
   });
 
   it('switches tools from the toolbar and the keyboard', async () => {
@@ -246,5 +251,53 @@ describe('Stage mode', () => {
       expect(Object.keys(stageDoc(h.services).props)).toHaveLength(before - 1);
     });
     expect(h.m1a.undoLabels().at(-1)).toBe('Delete');
+  });
+
+  it('exports the points CSV from the toolbar (W10)', async () => {
+    const h = renderShell({ path: '/stage' });
+    await h.connect();
+    const blobs: Blob[] = [];
+    const names: string[] = [];
+    const create = vi.spyOn(URL, 'createObjectURL').mockImplementation((b: Blob | MediaSource) => {
+      if (b instanceof Blob) blobs.push(b);
+      return 'blob:points';
+    });
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      names.push(this.download);
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Export points CSV…' }));
+    await waitFor(() => {
+      expect(names).toHaveLength(1);
+    });
+    expect(names[0]).toMatch(/-points\.csv$/);
+    const text = (await blobs[0]?.text()) ?? '';
+    const lines = text.trim().split('\n');
+    expect(lines[0]).toBe('name,node,x,y,z,strand,controller,port,universe,channel');
+    expect(lines.length - 1).toBeGreaterThan(0);
+    expect(h.m1a.engine.allReceived('stage.export_points')).toHaveLength(1);
+    create.mockRestore();
+    revoke.mockRestore();
+    click.mockRestore();
+  });
+
+  it('brings up the wiring automatically for a selected matrix and says so on the toggle (W10)', async () => {
+    const h = renderShell({ path: '/stage' });
+    await h.connect();
+    await screen.findByRole('heading', { name: 'Stage' });
+    const first = Object.values(stageDoc(h.services).props)[0];
+    if (first === undefined) throw new Error('the demo has a prop');
+    const store = stageStoreFor(h.services);
+    act(() => {
+      store.getState().select([{ k: 'prop', id: first.id }], { k: 'prop', id: first.id }, 'replace');
+    });
+    // A selected line: the wiring stays off.
+    expect(screen.queryByTestId('wiring-auto')).not.toBeInTheDocument();
+    // The selected prop becomes a matrix: the wiring comes up by itself.
+    expect(
+      await applyStage(h.services, [{ op: 'set_model', prop: first.id, model: defaultModel('Matrix') }], 'Matrix'),
+    ).toBe(true);
+    expect(await screen.findByTestId('wiring-auto')).toHaveTextContent('Auto');
+    expect(screen.getByRole('button', { name: 'Show wiring' })).toHaveAttribute('aria-pressed', 'false');
   });
 });

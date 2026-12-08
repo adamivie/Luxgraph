@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { type Json, patchRun } from '@/model';
 
 import { renderShell } from '../../../tests/unit/support/shellHarness';
-import { describeFixCommand } from './GuardrailsPanel';
+import { describeFixCommand, guardrailTargetLabel } from './GuardrailsPanel';
 import { installerFileName } from './InstallerSheet';
 import { applyPatch, outputStoreFor } from './outputContext';
 import { createOutputStore } from './outputStore';
@@ -55,6 +55,12 @@ describe('output helpers', () => {
         value: false,
       }),
     ).toBe('set controllers/c1/output/protocol/layout/split_pixels → false');
+    // Guardrail targets read like the port strips: names and 1-based ports and runs (W9).
+    const ctrls = [{ controller: { id: 'c1', name: 'Roofline sACN' } }];
+    expect(guardrailTargetLabel('/stage/controllers/c1/ports/0/runs/1', ctrls)).toBe('Roofline sACN · Port 1 · Run 2');
+    expect(guardrailTargetLabel('controllers/c1/ports/2', ctrls)).toBe('Roofline sACN · Port 3');
+    expect(guardrailTargetLabel('/stage/controllers/zz', ctrls)).toBe('zz');
+    expect(guardrailTargetLabel('/stage/props/p1', ctrls)).toBe('props/p1');
     expect(walkStep(0, -1, 50)).toBe(49);
     expect(walkStep(49, 1, 50)).toBe(0);
     expect(installerFileName('Roofline sACN / left')).toBe('Roofline-sACN-left-installer.csv');

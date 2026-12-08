@@ -88,3 +88,54 @@ export function arrowheads(px: readonly (readonly [number, number])[], spacingPx
   }
   return out;
 }
+
+/** Prop models whose wiring is not obvious from the shape: selecting one shows the wiring (07 §9.5). */
+const AUTO_WIRING_MODELS: ReadonlySet<string> = new Set(['Matrix', 'Tree', 'CustomGrid']);
+
+/** Whether the selection alone brings up the wiring overlay (a matrix, tree or custom grid is selected). */
+export function autoWiring(
+  selected: readonly string[],
+  props: Readonly<Record<string, { readonly model: { readonly type: string } } | undefined>>,
+): boolean {
+  return selected.some((id) => {
+    const p = props[id];
+    return p !== undefined && AUTO_WIRING_MODELS.has(p.model.type);
+  });
+}
+
+/** One prop label to place: screen anchor, text width estimate and priority inputs. */
+export interface LabelCandidate {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  readonly text: string;
+  readonly selected: boolean;
+  readonly hovered: boolean;
+  /** Pixel count (larger props win ties). */
+  readonly size: number;
+}
+
+/** Approximate label box: 6.5 px per character at the overlay's 11 px font, 16 px tall. */
+function labelBox(c: LabelCandidate): { x0: number; y0: number; x1: number; y1: number } {
+  const w = Math.max(12, c.text.length * 6.5 + 8);
+  return { x0: c.x - w / 2, y0: c.y - 8, x1: c.x + w / 2, y1: c.y + 8 };
+}
+
+/**
+ * Greedy label collision avoidance (M1c-A2 W12): labels are placed in priority
+ * order (selected, then hovered, then larger props) and a label that would
+ * overlap one already placed is hidden. Returns the ids of the shown labels.
+ */
+export function placeLabels(candidates: readonly LabelCandidate[]): ReadonlySet<string> {
+  const rank = (c: LabelCandidate): number => (c.selected ? 2 : 0) + (c.hovered ? 1 : 0);
+  const order = [...candidates].sort((a, b) => rank(b) - rank(a) || b.size - a.size || a.id.localeCompare(b.id));
+  const placed: { x0: number; y0: number; x1: number; y1: number }[] = [];
+  const shown = new Set<string>();
+  for (const c of order) {
+    const b = labelBox(c);
+    if (placed.some((p) => b.x0 < p.x1 && b.x1 > p.x0 && b.y0 < p.y1 && b.y1 > p.y0)) continue;
+    placed.push(b);
+    shown.add(c.id);
+  }
+  return shown;
+}

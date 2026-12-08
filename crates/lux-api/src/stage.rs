@@ -132,6 +132,13 @@ pub struct SelectionErrorInfo {
     pub offset: u32,
     /// Bytes to underline (0 at the end of the text).
     pub len: u32,
+    /// The same position in characters (Unicode scalar values) from the start of the text:
+    /// what a user counts, and what the Studio shows as the column (`char_offset + 1`).
+    #[serde(default)]
+    pub char_offset: u32,
+    /// Characters to underline (0 at the end of the text).
+    #[serde(default)]
+    pub char_len: u32,
     /// Message.
     pub message: String,
 }
@@ -405,12 +412,14 @@ mod tests {
             error: SelectionErrorInfo {
                 offset: 3,
                 len: 1,
+                char_offset: 2,
+                char_len: 1,
                 message: "x".into(),
             },
         });
         assert_eq!(
             serde_json::to_value(&r).unwrap(),
-            json!({"ok": false, "error": {"offset": 3, "len": 1, "message": "x"}})
+            json!({"ok": false, "error": {"offset": 3, "len": 1, "char_offset": 2, "char_len": 1, "message": "x"}})
         );
     }
 }

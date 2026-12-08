@@ -4,6 +4,7 @@ import { useFxMode } from '@/design';
 import { Link } from '@/router';
 
 import { displayChord } from '../commands/keys';
+import { usePresence } from '../engine/presence';
 import { useEngine, useServices } from '../services';
 import * as css from './chrome.css';
 
@@ -16,6 +17,7 @@ export function StatusBar() {
   const pending = useStore(services.store, (s) => s.doc.pending.length);
   const project = useStore(services.store, (s) => s.status.engine?.project ?? null);
   const fx = useFxMode();
+  const clients = usePresence().length;
   const paletteKey = services.registry.keysOf('palette.open')[0];
   return (
     <footer className={css.statusBar} aria-label="Status bar">
@@ -33,6 +35,11 @@ export function StatusBar() {
       {pending > 0 && (
         <span className={css.statusItem} title="Edits waiting for the engine">
           {String(pending)} pending
+        </span>
+      )}
+      {clients > 0 && (
+        <span className={css.statusItem} title="Clients connected to the engine" data-testid="clients-count">
+          clients {String(clients)}
         </span>
       )}
       {project !== null && (

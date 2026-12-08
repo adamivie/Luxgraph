@@ -129,6 +129,14 @@ pub(crate) struct NodeFrame {
 impl Client {
     /// Connects to `addr` and says hello with `token`.
     pub(crate) async fn connect(addr: SocketAddr, token: &str) -> Self {
+        let (c, h) = Self::connect_with(addr, hello_params(token)).await;
+        assert_eq!(h["result"]["role"], "admin", "{h}");
+        c
+    }
+
+    /// Connects to `addr` and sends `session.hello` with `params`; returns the client and the
+    /// whole hello response (`result` or `error`).
+    pub(crate) async fn connect_with(addr: SocketAddr, params: Value) -> (Self, Value) {
         let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
         req.headers_mut()
             .insert("Sec-WebSocket-Protocol", "luxgraph.v1".parse().unwrap());
@@ -142,19 +150,53 @@ impl Client {
             node_re: Reassembler::new(),
             values_re: Reassembler::new(),
         };
-        let h = c
-            .call(
-                "session.hello",
-                json!({
-                    "protocol": {"major": 1, "minor": 0},
-                    "client": {"name": "e2e", "version": "0", "kind": "studio"},
-                    "auth": {"token": token},
-                    "features": ["patches.v1", "binary.v1"],
-                }),
-            )
-            .await;
-        assert_eq!(h["result"]["role"], "admin", "{h}");
-        c
+        let h = c.call("session.hello", params).await;
+        (c, h)
+    }
+
+    /// Sends a request without waiting for its response; returns its id.
+    pub(crate) async fn send(&mut self, method: &str, params: Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let text = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.ws
+            .send(Message::Text(text.to_string().into()))
+            .await
+            .unwrap();
+        id
+    }
+
+    /// Drops the connection abruptly (no `session.bye`), like a network failure would.
+    pub(crate) async fn drop_connection(mut self) {
+        let _ = self.ws.close(None).await;
+    }
+
+    /// The next notification `method` within `timeout` (buffered ones first), else `None`.
+    pub(crate) async fn note_within(&mut self, method: &str, timeout: Duration) -> Option<Value> {
+        if let Some(i) = self.notes.iter().position(|n| n["method"] == method) {
+            return Some(self.notes.remove(i));
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match self.next(left).await {
+                Some(Message::Text(t)) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["method"] == method {
+                        return Some(v);
+                    }
+                    self.notes.push(v);
+                }
+                Some(Message::Binary(b)) => {
+                    let _ = self.feed_pixels(&b);
+                }
+                Some(_) => {}
+                None => return None,
+            }
+        }
     }
 
     async fn next(&mut self, timeout: Duration) -> Option<Message> {
@@ -378,6 +420,16 @@ impl Client {
             );
         }
     }
+}
+
+/// `session.hello` params of a Studio authenticating with `token`.
+pub(crate) fn hello_params(token: &str) -> Value {
+    json!({
+        "protocol": {"major": 1, "minor": 0},
+        "client": {"name": "e2e", "version": "0", "kind": "studio"},
+        "auth": {"token": token},
+        "features": ["patches.v1", "binary.v1"],
+    })
 }
 
 /// sRGB8 of a linear colour (the `rgb8` pixels format).

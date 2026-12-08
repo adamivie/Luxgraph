@@ -22,6 +22,7 @@ export {
   type ConnStateKind,
   EngineClient,
   type EngineClientOptions,
+  type ReconnectReport,
   type ResyncReason,
   type SnapshotEvent,
 } from './EngineClient';

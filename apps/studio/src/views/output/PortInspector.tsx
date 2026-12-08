@@ -166,7 +166,7 @@ function StartEditor({
       </select>
       {start.kind === 'pin' && (
         <>
-          <label className={css.srOnly} htmlFor={`${id}-u`}>
+          <label className={css.pinLabel} htmlFor={`${id}-u`}>
             Universe
           </label>
           <IntField
@@ -178,7 +178,7 @@ function StartEditor({
               if (u !== null) set({ kind: 'pin', universe: u, channel: start.channel });
             }}
           />
-          <label className={css.srOnly} htmlFor={`${id}-ch`}>
+          <label className={css.pinLabel} htmlFor={`${id}-ch`}>
             Channel
           </label>
           <IntField

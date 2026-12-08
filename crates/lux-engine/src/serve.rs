@@ -53,6 +53,8 @@ pub struct ServeOptions {
     pub studio: Option<StudioSource>,
     /// Local browser sessions without a pairing code.
     pub local_pairing: LocalPairing,
+    /// Resume window of dropped sessions, seconds (`--session-keep-s`, 01 §10.9).
+    pub session_keep_s: u32,
 }
 
 impl ServeOptions {
@@ -70,6 +72,7 @@ impl ServeOptions {
             allowed_origins: Vec::new(),
             studio: None,
             local_pairing: LocalPairing::default(),
+            session_keep_s: lux_api::server::DEFAULT_SESSION_KEEP_S,
         }
     }
 }
@@ -125,6 +128,7 @@ impl Served {
             allowed_origins: opts.allowed_origins.clone(),
             studio: opts.studio.clone(),
             local_pairing: opts.local_pairing,
+            session_keep_s: opts.session_keep_s.max(1),
             ..ServerConfig::default()
         };
         // Paired devices are added to the token file; local browser sessions stay in memory.

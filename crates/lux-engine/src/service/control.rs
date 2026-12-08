@@ -20,6 +20,7 @@ use lux_model::Document;
 
 use crate::node_tap::{NodeTapRegistry, NodeTapRequest, ParsedTap};
 use crate::preview_bus::PreviewCmd;
+use crate::track_tap::{TrackTapRegistry, is_track_tap, resolve_track};
 use serde_json::Value;
 
 use super::EngineLink;
@@ -360,6 +361,8 @@ pub struct ControlService {
     shader_rejects: HashMap<(lux_core::id::GraphId, lux_core::id::NodeId), RejectedReload>,
     /// Open `node_tap` streams and their preview slots (01-10).
     node_taps: NodeTapRegistry,
+    /// Track preview taps of `pixels` streams (E7, 07 §12.3).
+    track_taps: TrackTapRegistry,
 }
 
 /// Prepared shader types kept beyond the document's own (recent edits stay warm for undo).
@@ -453,6 +456,7 @@ impl ControlService {
             shaders_rev: None,
             shader_rejects: HashMap::new(),
             node_taps: NodeTapRegistry::default(),
+            track_taps: TrackTapRegistry::default(),
         };
         // The hub replays the latest history state to every new subscriber; publish the boot
         // state (empty, or the recovered journal's) so a client never keeps a stale one from
@@ -713,17 +717,25 @@ impl ControlService {
         let catalog = self.catalog.clone();
         let r: Result<ControlResponse, LuxError> = match &req.body {
             RequestBody::Connected => {
-                self.clients.insert(client, ClientSession::default());
+                // A resumed session keeps its client id and its settings (mode, strict).
+                self.clients.entry(client).or_default();
+                Ok(ControlResponse::Empty)
+            }
+            RequestBody::SessionExpired => {
+                self.clients.remove(&client);
+                self.processor.forget_client(client);
                 Ok(ControlResponse::Empty)
             }
             RequestBody::Disconnected => {
-                self.clients.remove(&client);
+                // Session settings and the dedupe window stay until the session expires
+                // (`SessionExpired`), so a resume within the keep window continues them.
                 for o in self.processor.on_disconnect(client, now) {
                     self.publish_outcome(&o);
                 }
                 if let Some(p) = &self.preview {
                     let _ = p.try_send(PreviewCmd::CloseClient { client });
                 }
+                self.track_taps.close_client(client);
                 if self.node_taps.close_client(client) > 0
                     && let Err(e) = self.host.set_node_taps(self.node_taps.requests())
                 {
@@ -826,34 +838,36 @@ impl ControlService {
                     self.publish_outcome(&o);
                     ControlResponse::TxnAborted(report)
                 }),
-            RequestBody::GestureBegin(g) => {
-                let contested: Vec<String> = g
-                    .paths
-                    .iter()
-                    .filter(|p| self.processor.live_owned_by_other(p, client))
-                    .map(|p| p.as_str().to_owned())
-                    .collect();
-                self.processor
-                    .gesture_begin(client, g.clone())
-                    .map_err(LuxError::from)
-                    .map(|res| {
-                        for prev in &res.preempted {
-                            for path in &contested {
-                                self.send(Outbound::GesturePreempted {
-                                    client: *prev,
-                                    msg: GesturePreemptedMsg {
-                                        // The preempted gesture's id is not tracked here;
-                                        // clients match on `path`.
-                                        gesture: 0,
-                                        path: path.clone(),
-                                        by: client.0,
-                                    },
-                                });
-                            }
-                        }
-                        ControlResponse::Gesture(res)
-                    })
-            }
+            RequestBody::GestureBegin(g) => self
+                .processor
+                .gesture_begin(client, g.clone())
+                .map_err(LuxError::from)
+                .map(|res| {
+                    // One notice per path actually taken over, to the client that held it,
+                    // with its own gesture id (01 §14.2).
+                    for t in &res.taken {
+                        self.send(Outbound::GesturePreempted {
+                            client: t.client,
+                            msg: GesturePreemptedMsg {
+                                gesture: t.gesture.0,
+                                path: t.path.as_str().to_owned(),
+                                by: client.0,
+                                // The hub fills in the holder's display name.
+                                by_name: String::new(),
+                            },
+                        });
+                    }
+                    ControlResponse::Gesture(res)
+                }),
+            RequestBody::GestureAbandon { gesture } => self
+                .processor
+                .gesture_abandon(client, *gesture)
+                .map_err(LuxError::from)
+                .map(|o| {
+                    self.publish_outcome(&o);
+                    ControlResponse::Empty
+                }),
+            RequestBody::Clip(c) => self.clip(&req.origin, c),
             RequestBody::GestureEnd(g) => {
                 match self
                     .processor
@@ -1055,6 +1069,10 @@ impl ControlService {
                         .map(serde_json::from_value::<PixelsStreamParams>)
                         .transpose()
                         .map_err(LuxError::invalid_params)
+                        .and_then(|p| {
+                            p.map(|p| self.track_tap_params(client, *stream_id, p))
+                                .transpose()
+                        })
                 };
                 retarget.and(params).and_then(|params| {
                     self.preview_cmd(PreviewCmd::Update {
@@ -1067,6 +1085,7 @@ impl ControlService {
                 })
             }
             RequestBody::StreamClose { stream_id } => {
+                self.track_taps.close(client, *stream_id);
                 if self.node_taps.close(client, *stream_id).is_some()
                     && let Err(e) = self.host.set_node_taps(self.node_taps.requests())
                 {
@@ -1204,6 +1223,101 @@ impl ControlService {
         self.host.live(origin, op).map(|()| ControlResponse::Empty)
     }
 
+    /// `clip.launch` / `clip.stop` (01 §10.3, 05-14): validated against the document, then
+    /// issued as a live set of the track's launch slot `/tracks/{t}/session/slot` (requested
+    /// slot + 1, 0 = stop), so the show lock treats it like any live operation.
+    fn clip(
+        &mut self,
+        origin: &Origin,
+        req: &lux_api::control::ClipRequest,
+    ) -> Result<ControlResponse, LuxError> {
+        use lux_api::control::ClipRequest;
+        let doc = self.processor.doc();
+        let mut sets: Vec<(lux_core::id::TrackId, u32)> = Vec::new();
+        let mut quantize = None;
+        match req {
+            ClipRequest::Launch { track, slot } => {
+                let t = launchable_track(doc, *track)?;
+                let s =
+                    t.clip_slots
+                        .get(*slot as usize)
+                        .ok_or_else(|| LuxError::InvalidParams {
+                            message: format!(
+                                "track {:?} has {} clip slots; slot {} does not exist",
+                                t.name.as_str(),
+                                t.clip_slots.len(),
+                                u64::from(*slot) + 1
+                            ),
+                            path: Some("slot".to_owned()),
+                        })?;
+                if s.clip.is_none() && !s.has_stop {
+                    return Err(LuxError::InvalidParams {
+                        message: format!(
+                            "slot {} of track {:?} is empty and has no stop button",
+                            u64::from(*slot) + 1,
+                            t.name.as_str()
+                        ),
+                        path: Some("slot".to_owned()),
+                    });
+                }
+                quantize = Some(
+                    t.launch_quantize
+                        .unwrap_or(doc.mixer.session.launch_quantize),
+                );
+                sets.push((*track, slot.saturating_add(1)));
+            }
+            ClipRequest::Stop { track: Some(track) } => {
+                let t = launchable_track(doc, *track)?;
+                quantize = Some(
+                    t.launch_quantize
+                        .unwrap_or(doc.mixer.session.launch_quantize),
+                );
+                sets.push((*track, 0));
+            }
+            ClipRequest::Stop { track: None } => {
+                for (id, t) in &doc.mixer.tracks {
+                    if matches!(t.kind, lux_model::doc::mixer::TrackKind::Content)
+                        && !t.clip_slots.is_empty()
+                    {
+                        sets.push((*id, 0));
+                    }
+                }
+                // Stopping several tracks: each stops on its own grid; no single prediction.
+                if sets.len() == 1
+                    && let Some(t) = doc.mixer.tracks.get(&sets[0].0)
+                {
+                    quantize = Some(
+                        t.launch_quantize
+                            .unwrap_or(doc.mixer.session.launch_quantize),
+                    );
+                }
+            }
+        }
+        for (track, value) in sets {
+            let path = lux_model::ParamPath::new(&format!("/tracks/{track}/session/slot"))
+                .map_err(LuxError::internal)?;
+            self.live(
+                origin,
+                &LiveOp::SetLive {
+                    path,
+                    value: Value::from(value),
+                    smoothing_ms: None,
+                },
+                false,
+            )?;
+        }
+        let scheduled_at_beats = quantize.and_then(|q| {
+            let ts = lux_show::transport::TimeSig::COMMON;
+            let grid = q.grid_beats(ts.num, ts.den)?;
+            let beat = self.link.readback().map_or(0.0, |rb| rb.transport.beat);
+            Some(((beat / grid) - 1.0e-9).ceil() * grid)
+        });
+        Ok(ControlResponse::Json(
+            serde_json::to_value(lux_api::proto::ClipLaunchResult { scheduled_at_beats })
+                .map_err(LuxError::internal)?,
+        ))
+    }
+
     /// Writes `bpm` to `/project/settings/bpm` as one undoable command from `origin`.
     fn set_doc_bpm(&mut self, origin: &Origin, bpm: f64) -> Result<ControlResponse, LuxError> {
         if !bpm.is_finite() {
@@ -1331,13 +1445,18 @@ impl ControlService {
                 } else {
                     serde_json::from_value(spec.params.clone()).map_err(LuxError::invalid_params)?
                 };
-                self.preview_cmd(PreviewCmd::Open {
+                let params = self.track_tap_params(client, stream_id, params)?;
+                let opened = self.preview_cmd(PreviewCmd::Open {
                     client,
                     stream_id,
                     params,
                     rate_hz: spec.rate_hz,
                     sink,
-                })
+                });
+                if opened.is_err() {
+                    self.track_taps.close(client, stream_id);
+                }
+                opened
             }
             StreamKind::NodeTap => {
                 let tap = ParsedTap::parse(&spec.params)?;
@@ -1361,6 +1480,35 @@ impl ControlService {
             }
             _ => Err(unavailable(&format!("{:?} streams", spec.kind))),
         }
+    }
+
+    /// Binds a `tap: "track"` stream to a track preview slot (E7) and returns its params with
+    /// `track` naming that slot; other taps release any slot the stream held. The binding
+    /// reaches the Preview thread before the stream's open/update.
+    fn track_tap_params(
+        &mut self,
+        client: ClientId,
+        stream_id: u16,
+        mut params: PixelsStreamParams,
+    ) -> Result<PixelsStreamParams, LuxError> {
+        if !is_track_tap(&params) {
+            self.track_taps.close(client, stream_id);
+            return Ok(params);
+        }
+        if self.preview.is_none() {
+            return Err(unavailable("pixel preview"));
+        }
+        let track = resolve_track(self.processor.doc(), &params)?;
+        let grant = self.track_taps.open(client, stream_id, track)?;
+        if let Err(e) = self.preview_cmd(PreviewCmd::BindTrack {
+            slot: grant.slot,
+            binding: grant.binding,
+        }) {
+            self.track_taps.close(client, stream_id);
+            return Err(e);
+        }
+        params.track = Some(grant.slot);
+        Ok(params)
     }
 
     /// Validates `tap`, binds it to a preview slot for `(client, stream_id)` and hands the
@@ -1411,6 +1559,37 @@ impl ControlService {
         })
         .map(|_| ())
     }
+}
+
+/// The content track `id` with clip slots (`NotFound` / `InvalidParams` naming `track`).
+fn launchable_track(
+    doc: &Document,
+    id: lux_core::id::TrackId,
+) -> Result<&lux_model::doc::mixer::Track, LuxError> {
+    let t = doc
+        .mixer
+        .tracks
+        .get(&id)
+        .ok_or_else(|| LuxError::NotFound {
+            what: "track".to_owned(),
+            id: id.to_string(),
+        })?;
+    if !matches!(t.kind, lux_model::doc::mixer::TrackKind::Content) {
+        return Err(LuxError::InvalidParams {
+            message: format!(
+                "track {:?} is a group track; only content tracks launch clips",
+                t.name.as_str()
+            ),
+            path: Some("track".to_owned()),
+        });
+    }
+    if t.clip_slots.is_empty() {
+        return Err(LuxError::InvalidParams {
+            message: format!("track {:?} has no clip slots", t.name.as_str()),
+            path: Some("track".to_owned()),
+        });
+    }
+    Ok(t)
 }
 
 /// `(method, path)` of a fire-and-forget request, for `client.error`.

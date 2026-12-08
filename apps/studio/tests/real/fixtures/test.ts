@@ -60,12 +60,17 @@ export async function expectLive(page: Page, timeout = 20_000): Promise<void> {
 
 /**
  * Opens the Studio at `origin.url` (the engine itself, or a dev server in front of it) and waits
- * for the project to load (no pairing, no token).
+ * for the project (`project`, First Light by default) to load (no pairing, no token).
  */
-export async function openStudio(page: Page, origin: { readonly url: string }, path = ''): Promise<void> {
+export async function openStudio(
+  page: Page,
+  origin: { readonly url: string },
+  path = '',
+  project = 'First Light',
+): Promise<void> {
   await page.goto(`${origin.url}${path}`);
   await expectLive(page);
-  await expect(page.getByRole('button', { name: /^Project: First Light/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: `Project: ${project}` })).toBeVisible();
 }
 
 /** Runs a command through the command palette (Ctrl+K). */

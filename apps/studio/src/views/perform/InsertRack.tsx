@@ -90,6 +90,9 @@ function InsertRow({
         onChange={mix.onChange}
         onGestureEnd={mix.onGestureEnd}
       />
+      <span className={css.insertMix} aria-hidden>
+        {percent(mix.value)}
+      </span>
       <span className={css.insertActions}>
         <Button
           size="compact"

@@ -4,10 +4,12 @@
  */
 
 import { useStore } from 'zustand';
+import { useShallow } from 'zustand/react/shallow';
 
 import { Button } from '@/design';
 
 import { errorMessage } from '../engine/requests';
+import { downloadSnapshot, snapshotReadiness } from '../engine/snapshot';
 import { useReveal, type RevealTarget } from '../reveal';
 import { useServices } from '../services';
 import * as ui from '../ui.css';
@@ -30,6 +32,31 @@ export function targetOf(path: string | null | undefined): RevealTarget | null {
   return null;
 }
 
+/** "Download document snapshot" (W1): the mirror as JSON, for support; disabled with the reason while edits are in flight. */
+function SnapshotButton() {
+  const { store, toasts } = useServices();
+  const readiness = useStore(
+    store,
+    useShallow((s) => {
+      const r = snapshotReadiness(s);
+      return { ok: r.ok, reason: r.ok ? null : r.reason };
+    }),
+  );
+  return (
+    <Button
+      size="compact"
+      disabled={!readiness.ok}
+      title={readiness.reason ?? 'Save the document this window has as luxgraph-doc-rev<rev>.json'}
+      onClick={() => {
+        const r = downloadSnapshot(store.getState());
+        if ('file' in r) toasts.push({ severity: 'info', message: `Saved ${r.file}.`, key: 'snapshot' });
+      }}
+    >
+      Download document snapshot
+    </Button>
+  );
+}
+
 export function DiagnosticsPanel() {
   const { store } = useServices();
   const items = useStore(store, (s) => s.diag.items);
@@ -44,6 +71,8 @@ export function DiagnosticsPanel() {
         <span className={ui.muted}>
           {total === 0 ? 'No problems' : `${String(total)} ${total === 1 ? 'problem' : 'problems'}`}
         </span>
+        <span className={ui.spacer} />
+        <SnapshotButton />
       </div>
       <div className={ui.scroll}>
         {total === 0 ? (

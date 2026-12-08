@@ -186,7 +186,7 @@ export function metersOf(doc: Readonly<Record<string, unknown>>, epoch: number):
       if (coll === 'tracks') sum = Math.max(sum, mean);
       const c = list(raw['color']).map(Number);
       strips.push({
-        path: `mixer.${coll}.${id}`,
+        path: `/${coll}/${id}`,
         levels: levels(mean, [(c[0] ?? 0) / 255, (c[1] ?? 0) / 255, (c[2] ?? 0) / 255]),
       });
     }
@@ -194,9 +194,4 @@ export function metersOf(doc: Readonly<Record<string, unknown>>, epoch: number):
   const master = isRec(m['master']) ? m['master'] : {};
   const mi = typeof master['intensity'] === 'number' ? master['intensity'] : 1;
   return { epoch, strips, master_pre: levels(sum, [1, 1, 1]), master_post: levels(sum * mi, [1, 1, 1]) };
-}
-
-/** `clips.state` payload from the mock's clip transport. */
-export function clipsStateOf(epoch: number, playing: ReadonlyMap<string, number>): Json {
-  return { epoch, tracks: [...playing.entries()].map(([track, slot]) => ({ track, playing: slot, queued: null })) };
 }

@@ -189,3 +189,31 @@ describe('StudioShell', () => {
     });
   });
 });
+
+describe('presence and display name (W10, 07 §14.5)', () => {
+  it('publishes presence and the display name, and counts the connected clients', async () => {
+    const h = renderShell({ path: '/perform' });
+    await h.connect();
+    await waitFor(() => {
+      expect(h.m1a.engine.allReceived('presence.set').map((m) => m.params)).toContainEqual({
+        mode: 'perform',
+        selection: [],
+      });
+    });
+    expect(await screen.findByTestId('clients-count')).toHaveTextContent('clients 1');
+    // The default display name is "Studio" and the first 4 characters of the instance id.
+    await waitFor(() => {
+      const names = h.m1a.engine.allReceived('session.set').flatMap((m) => {
+        const p = m.params as { name?: unknown };
+        return typeof p.name === 'string' ? [p.name] : [];
+      });
+      expect(names.at(-1)).toMatch(/^Studio [0-9a-f]{4}$/);
+    });
+    act(() => {
+      h.services.prefs.set('user.displayName', 'FOH');
+    });
+    await waitFor(() => {
+      expect(h.m1a.engine.allReceived('session.set').map((m) => m.params)).toContainEqual({ name: 'FOH' });
+    });
+  });
+});

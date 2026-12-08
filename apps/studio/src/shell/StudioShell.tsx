@@ -5,11 +5,12 @@
  * store's `ui.mode` follows the route.
  */
 
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useStore } from 'zustand';
+import { useShallow } from 'zustand/react/shallow';
 
 import { grain, ToastRegion, vignette, visuallyHidden } from '@/design';
-import { useNavigate, usePathname } from '@/router';
+import { type Navigate, useNavigate, usePathname } from '@/router';
 import { type WorkspaceMode } from '@/state';
 
 import { BannerStack } from './chrome/BannerStack';
@@ -23,6 +24,9 @@ import { Dialog } from './dialogs/Dialog';
 import { ShellDialogs } from './dialogs/ProjectDialogs';
 import { errorMessage } from './engine/requests';
 import { useDocSummary } from './engine/useDoc';
+import { usePresencePublisher } from './engine/presence';
+import { showLockNotices } from './engine/showLockNotices';
+import { showLockOf } from './engine/useShowLockState';
 import { DockLayout } from './layout/DockLayout';
 import { defaultLayout, sanitizeLayout } from './layout/layoutModel';
 import { ContextMenuProvider } from './menus/Menu';
@@ -31,7 +35,7 @@ import { OutputMode } from './modes/OutputMode';
 import { PerformMode } from './modes/PerformMode';
 import { ArrangeMode, ContentMode, ShowMode, StageMode } from './modes/PlaceholderModes';
 import { CommandPalette } from './palette/CommandPalette';
-import { parseKeyOverrides, parseString, PREF_KEYS } from './prefs/prefs';
+import { displayNameOf, parseKeyOverrides, parseString, PREF_KEYS } from './prefs/prefs';
 import { type ShellServices, useEngine, useServices, useShellUi } from './services';
 import * as css from './shell.css';
 
@@ -82,12 +86,56 @@ function useModeSync(services: ShellServices, mode: WorkspaceMode | null): void 
     services.store.getState().setMode(mode);
     services.prefs.set(PREF_KEYS.lastMode, mode);
   }, [services, mode]);
-  const live = useStore(services.store, (s) => s.conn.state.kind === 'live');
+  // Session mode (01 §14.2): show on the Show route, and while a show lock this session
+  // may not edit under is on, so the engine never records undo entries for it.
+  const lockedOut = useStore(services.store, (s) => showLockOf(s).lockedOut);
+  const wanted = mode === null ? null : mode === 'show' || lockedOut ? 'show' : 'edit';
   useEffect(() => {
-    if (mode === null || connection === null || !live) return;
-    const wanted = mode === 'show' ? 'show' : 'edit';
-    if (connection.sync.mode() !== wanted) connection.sync.setMode(wanted).catch(() => undefined);
-  }, [connection, live, mode]);
+    if (wanted === null || connection === null) return;
+    connection.sync.setMode(wanted).catch(() => undefined);
+  }, [connection, wanted]);
+  // Display name (07 §14.5): sent with every session (re)start and whenever it changes.
+  useEffect(() => {
+    if (connection === null) return;
+    const push = (): void => {
+      connection.sync.setName(displayNameOf(services.prefs)).catch(() => undefined);
+    };
+    push();
+    return services.prefs.subscribe((key) => {
+      if (key === PREF_KEYS.displayName) push();
+    });
+  }, [connection, services]);
+}
+
+/**
+ * Show lock guard (07 §14.4, W6): while the lock binds this session it runs in
+ * Show — the shell moves there once, remembering the mode it left, and any
+ * later attempt to open an edit mode (deep link, back button) lands on Show
+ * with the reason inline. On unlock nothing jumps; Show offers the way back.
+ */
+function useShowLockGuard(services: ShellServices, mode: WorkspaceMode | null, navigate: Navigate): void {
+  const { lockedOut, by } = useStore(
+    services.store,
+    useShallow((s) => {
+      const l = showLockOf(s);
+      return { lockedOut: l.lockedOut, by: l.by };
+    }),
+  );
+  const wasLocked = useRef(false);
+  const lastBy = useRef<string | null>(null);
+  useEffect(() => {
+    const notices = showLockNotices(services.toasts).getState();
+    if (lockedOut) {
+      lastBy.current = by;
+      if (!wasLocked.current) notices.lockedFrom(mode === null || mode === 'show' ? null : mode);
+      else if (mode !== null && mode !== 'show') notices.block(mode);
+      wasLocked.current = true;
+      if (mode !== null && mode !== 'show') navigate(MODES.show.path, { replace: true });
+    } else if (wasLocked.current) {
+      wasLocked.current = false;
+      notices.onUnlock(lastBy.current ?? 'an admin');
+    }
+  }, [services, lockedOut, by, mode, navigate]);
 }
 
 /** The dock layout is persisted per project (07 §4.9). */
@@ -112,6 +160,7 @@ function useEditErrorToasts(services: ShellServices): void {
       if (s.doc.errors === prev.doc.errors) return;
       for (const e of s.doc.errors) {
         if (seen.has(e.seq)) continue;
+        if (e.error.kind === 'ShowLocked') showLockNotices(services.toasts).getState().refuse(e.label);
         services.toasts.push({
           severity: 'error',
           message: errorMessage(e.error, e.label),
@@ -144,6 +193,8 @@ export function StudioShell() {
   useBuiltins(services);
   useGlobalShortcuts(services);
   useModeSync(services, mode);
+  useShowLockGuard(services, mode, navigate);
+  usePresencePublisher(services, mode);
   useLayoutPersistence(services);
   useEditErrorToasts(services);
   const announcement = useAnnouncement(mode);

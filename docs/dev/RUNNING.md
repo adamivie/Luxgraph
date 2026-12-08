@@ -22,27 +22,27 @@ port, prints the URL (`http://127.0.0.1:7700/`) and, with `--open`, opens it in 
 browser. The page connects by itself: no token to copy (see §8). Faders, undo/redo
 (Ctrl+Z / Ctrl+Shift+Z) and **Save** work against the real project.
 
-* Without `--project`, the default project `<data_dir>/projects/first-light` is used. The first
+- Without `--project`, the default project `<data_dir>/projects/first-light` is used. The first
   launch creates it from the First Light example compiled into the binary; later launches
   reopen it with your saved edits. `<data_dir>` is `$LUXGRAPH_DATA_DIR`, else
   `$XDG_DATA_HOME/luxgraph` (`~/.local/share/luxgraph`) on Linux,
   `~/Library/Application Support/LuxGraph` on macOS, `%APPDATA%\LuxGraph` on Windows.
-* `--project DIR` opens `DIR`, or creates a new empty project there if it does not exist.
-* Output stays disarmed until you arm it in the Studio (or pass `--arm`).
-* For a single self-contained binary, build with the Studio embedded:
+- `--project DIR` opens `DIR`, or creates a new empty project there if it does not exist.
+- Output stays disarmed until you arm it in the Studio (or pass `--arm`).
+- For a single self-contained binary, build with the Studio embedded:
   `pnpm -C apps/studio build && cargo build --release -p lux-engine --features embed-studio`
   (the build fails with a clear message if `apps/studio/dist` has not been built;
   `LUX_STUDIO_DIST=DIR` embeds another build).
 
-| `studio` flag | Meaning |
-|---|---|
-| `--project DIR` | Project to open or create (default: the default project above) |
-| `--port N` | Loopback port (default 7700; `0` picks a free one) |
-| `--bind ADDR:PORT` | Serve on another address instead, e.g. `0.0.0.0:7700` for tablets on the LAN (they pair with a code, §8) |
-| `--open` | Open the URL in the default browser |
-| `--studio-dir DIR` | Serve this Studio build instead of the discovered one |
-| `--allow-host HOST`, `--allow-origin ORIGIN`, `--no-local-pairing` | Network access, see §8 |
-| `--arm`, `--play`, `--hz`, `--bpm`, `--safe-mode`, `--force-unlock`, `--threads` | As for `run` |
+| `studio` flag                                                                    | Meaning                                                                                                  |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `--project DIR`                                                                  | Project to open or create (default: the default project above)                                           |
+| `--port N`                                                                       | Loopback port (default 7700; `0` picks a free one)                                                       |
+| `--bind ADDR:PORT`                                                               | Serve on another address instead, e.g. `0.0.0.0:7700` for tablets on the LAN (they pair with a code, §8) |
+| `--open`                                                                         | Open the URL in the default browser                                                                      |
+| `--studio-dir DIR`                                                               | Serve this Studio build instead of the discovered one                                                    |
+| `--allow-host HOST`, `--allow-origin ORIGIN`, `--no-local-pairing`               | Network access, see §8                                                                                   |
+| `--arm`, `--play`, `--hz`, `--bpm`, `--safe-mode`, `--force-unlock`, `--threads` | As for `run`                                                                                             |
 
 **Which Studio build is served**, first match wins:
 
@@ -88,9 +88,14 @@ the wire, Perform/Show, and the node editor (`graph.spec.ts`, `graph-editor.spec
 "Rainbow chase" track graph opened from Perform, a palette node wired through an auto converter,
 params of five kinds, live `node_tap` thumbnails, the master output going black and back with
 undo/redo, a subgraph entered and edited, a graph preset saved and recalled, save, reopen and an
-engine restart, and ≤ 8 tap streams for 12 visible nodes. They run one at a time (fixed UDP ports). `LUX_ENGINE_BIN` /
-`LUX_RECV_BIN` select other binaries (default `target/debug/`). CI runs it in the `studio-real`
-job.
+engine restart, and ≤ 8 tap streams for 12 visible nodes. The M1c A2 specs add the 07 §27.6 exit
+tests 1 and 3–7 (`a2.spec`, `perform.spec`) and clip launch with live meters and clip thumbnails
+(`clips.spec`, on `examples/neon-garden`, once with `--gpu off` and once on the GPU backend). The
+socket-drop tests put a small WebSocket proxy (`fixtures/wsProxy.ts`) between the Studio and the
+engine. They run one at a time (fixed UDP ports). `LUX_ENGINE_BIN` / `LUX_RECV_BIN` select other
+binaries (default `target/debug/`). The GPU runs use `--gpu auto` and fall back to the CPU without
+an adapter; `LUX_REQUIRE_GPU=1` makes them use `--gpu require`, so they fail instead. CI runs the
+suite in the `studio-real` job, which installs lavapipe and sets `LUX_REQUIRE_GPU=1`.
 
 ## 1. Build
 
@@ -120,15 +125,15 @@ generated`.
 
 ## 2. The demo project: `examples/first-light`
 
-| Part | What it is |
-|---|---|
-| Roofline | Line prop, 300 RGB pixels (WS2811), 9 m, tags `roofline`, `line` |
-| Matrix | 32 × 16 serpentine matrix (2 strings × 256 nodes, 8 strands per string), tag `matrix` |
-| Controller 1 | **sACN** unicast to `127.0.0.1`, roofline on universes 1–2 |
+| Part         | What it is                                                                                                    |
+| ------------ | ------------------------------------------------------------------------------------------------------------- |
+| Roofline     | Line prop, 300 RGB pixels (WS2811), 9 m, tags `roofline`, `line`                                              |
+| Matrix       | 32 × 16 serpentine matrix (2 strings × 256 nodes, 8 strands per string), tag `matrix`                         |
+| Controller 1 | **sACN** unicast to `127.0.0.1`, roofline on universes 1–2                                                    |
 | Controller 2 | **Art-Net** (with ArtSync) to `127.0.0.1`, matrix string 1 (GRB) on universes 10–11, sourced from `127.0.0.2` |
-| Controller 3 | **DDP** to `127.0.0.1`, matrix string 0 (one 768-byte packet with push) |
-| Track 1 | `Rainbow chase`: rainbow along x, with a warm chase per strand Screen-blended on top. Track blend Add. |
-| Track 2 | `Matrix sparkle`: sparkle masked to the `matrix` tag. Track blend Screen at 90 % opacity. |
+| Controller 3 | **DDP** to `127.0.0.1`, matrix string 0 (one 768-byte packet with push)                                       |
+| Track 1      | `Rainbow chase`: rainbow along x, with a warm chase per strand Screen-blended on top. Track blend Add.        |
+| Track 2      | `Matrix sparkle`: sparkle masked to the `matrix` tag. Track blend Screen at 90 % opacity.                     |
 
 It renders at 40 Hz at 120 BPM (`project.json`).
 
@@ -206,12 +211,12 @@ target/release/lux-engine render-frames --project examples/first-light \
 
 It writes into `--out`:
 
-* `layout.json`: the receiver layout.
-* `frame_NNNNNN.png`: a spatial preview of the master frame (front view, sRGB). `--size`
+- `layout.json`: the receiver layout.
+- `frame_NNNNNN.png`: a spatial preview of the master frame (front view, sRGB). `--size`
   sets the PNG size.
-* `frame_NNNNNN.bin`: the encoded wire bytes of all devices for that frame, which is the arena
+- `frame_NNNNNN.bin`: the encoded wire bytes of all devices for that frame, which is the arena
   the Output thread sends from.
-* `devices.json`: where each device's bytes sit in the `.bin` files (`payload: [start, end)`),
+- `devices.json`: where each device's bytes sit in the `.bin` files (`payload: [start, end)`),
   with protocol, destination and packet count.
 
 `--format png|raw|both` (default `both`) chooses which per-frame files are written.
@@ -221,70 +226,75 @@ It writes into `--out`:
 Global flag: `--log FILTER` (or `LUX_LOG`), a `tracing` filter such as
 `info,lux_output=debug`. The default is `info`.
 
-| Command | Flag | Meaning |
-|---|---|---|
-| `run`, `render-frames` | `--project DIR` | Project directory (required) |
-| | `--hz HZ` | Render rate; overrides `project.json` `settings.render_hz`. Rates outside 1–1000 Hz are clamped, with W01-RENDER-RATE |
-| | `--bpm BPM` | Tempo; overrides `settings.bpm` |
-| | `--play` | Start the transport playing (otherwise it is stopped at beat 0) |
-| | `--set PATH=VALUE` | Live value at boot, repeatable. VALUE is JSON (`0.5`, `true`, `[1,0,0]`, `"Add"`). Bare words are taken as strings. It goes to Render as `ControlEvent::SetSlot { source: Script }` |
-| | `--threads N` | Render pool workers (0 = available cores − 2, at least 1) |
-| | `--gpu off\|auto\|require` | Render backend (M1d, see §9). Default `auto` for `run` and `studio`, `off` for `render-frames` |
-| `run` | `--arm` | Arm output. Disarmed, nothing is sent |
-| | `--export-layout FILE` | Write `layout_json` at start |
-| | `--duration SECS` | Stop by itself after SECS (graceful), for scripted runs |
-| `render-frames` | `--frames N` | Number of frames (default 1) |
-| | `--out DIR` | Output directory (created) |
-| | `--format png\|raw\|both` | Per-frame files |
-| | `--size PX` | PNG size (default 512) |
-| `validate` | `--project DIR`, `--hz HZ` | Load and compile |
-| | `--list-params` | Print every live parameter path with kind, range and document value |
-| | `--export-layout FILE` | Write `layout_json` |
-| | `--strict` | Fail on warnings too |
-| `studio` | see §0 | Engine + Studio web app on one port |
-| `run`, `studio` | `--allow-host HOST` | Also accept this `Host` name (repeatable, §8) |
-| | `--allow-origin ORIGIN` | Also accept browser pages from this origin (repeatable, §8) |
-| | `--studio-dir DIR` | Serve the Studio build in DIR at `/` |
-| | `--no-local-pairing` | Never grant local browser sessions; browsers pair with a code |
-| `run` | `--web-ui` | Serve the discovered Studio build at `/` (§0) |
-| `pair` | `--role R`, `--name N`, `--ttl S` | Print a single-use pairing code for a new device (§8); `--port`, `--url`, `--token` select the engine as for `ctl` |
+| Command                | Flag                              | Meaning                                                                                                                                                                             |
+| ---------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run`, `render-frames` | `--project DIR`                   | Project directory (required)                                                                                                                                                        |
+|                        | `--hz HZ`                         | Render rate; overrides `project.json` `settings.render_hz`. Rates outside 1–1000 Hz are clamped, with W01-RENDER-RATE                                                               |
+|                        | `--bpm BPM`                       | Tempo; overrides `settings.bpm`                                                                                                                                                     |
+|                        | `--play`                          | Start the transport playing (otherwise it is stopped at beat 0)                                                                                                                     |
+|                        | `--set PATH=VALUE`                | Live value at boot, repeatable. VALUE is JSON (`0.5`, `true`, `[1,0,0]`, `"Add"`). Bare words are taken as strings. It goes to Render as `ControlEvent::SetSlot { source: Script }` |
+|                        | `--threads N`                     | Render pool workers (0 = available cores − 2, at least 1)                                                                                                                           |
+|                        | `--gpu off\|auto\|require`        | Render backend (M1d, see §9). Default `auto` for `run` and `studio`, `off` for `render-frames`                                                                                      |
+| `run`                  | `--arm`                           | Arm output. Disarmed, nothing is sent                                                                                                                                               |
+|                        | `--export-layout FILE`            | Write `layout_json` at start                                                                                                                                                        |
+|                        | `--duration SECS`                 | Stop by itself after SECS (graceful), for scripted runs                                                                                                                             |
+| `render-frames`        | `--frames N`                      | Number of frames (default 1)                                                                                                                                                        |
+|                        | `--out DIR`                       | Output directory (created)                                                                                                                                                          |
+|                        | `--format png\|raw\|both`         | Per-frame files                                                                                                                                                                     |
+|                        | `--size PX`                       | PNG size (default 512)                                                                                                                                                              |
+| `validate`             | `--project DIR`, `--hz HZ`        | Load and compile                                                                                                                                                                    |
+|                        | `--list-params`                   | Print every live parameter path with kind, range and document value                                                                                                                 |
+|                        | `--export-layout FILE`            | Write `layout_json`                                                                                                                                                                 |
+|                        | `--strict`                        | Fail on warnings too                                                                                                                                                                |
+| `studio`               | see §0                            | Engine + Studio web app on one port                                                                                                                                                 |
+| `run`, `studio`        | `--allow-host HOST`               | Also accept this `Host` name (repeatable, §8)                                                                                                                                       |
+|                        | `--allow-origin ORIGIN`           | Also accept browser pages from this origin (repeatable, §8)                                                                                                                         |
+|                        | `--studio-dir DIR`                | Serve the Studio build in DIR at `/`                                                                                                                                                |
+|                        | `--no-local-pairing`              | Never grant local browser sessions; browsers pair with a code                                                                                                                       |
+| `run`                  | `--web-ui`                        | Serve the discovered Studio build at `/` (§0)                                                                                                                                       |
+| `pair`                 | `--role R`, `--name N`, `--ttl S` | Print a single-use pairing code for a new device (§8); `--port`, `--url`, `--token` select the engine as for `ctl`                                                                  |
 
 Live parameter paths are listed below; `validate --list-params` prints the exact ones.
 
-* `/master/intensity`, `/master/flash`, `/master/ftb` (fade to black)
-* `/tracks/{track}/mixer/{opacity|intensity|blend|mute|solo}` and `/tracks/{track}/flash`.
+- `/master/intensity`, `/master/flash`, `/master/ftb` (fade to black)
+- `/tracks/{track}/mixer/{opacity|intensity|blend|mute|solo}` and `/tracks/{track}/flash`.
   `blend` takes the 05 §5.3 modes (`Normal`, `Add`, `Multiply`, `Screen`, `Max`, `Min`,
   `Subtract`, `Difference`, `Overlay`, `SoftLight`, `HardLight`, `Exclusion`, `Mask`,
   `InverseMask`, `AlphaMask`, `Htp`, `Ltp`).
-* `/tracks/{track}/mixer/send/{bus}`: send amount; `/buses/{bus}/mixer/…` as for tracks.
-* `/tracks/{track}/session/slot`: the clip-slot launcher of a track with clip slots
+- `/tracks/{track}/mixer/send/{bus}`: send amount; `/buses/{bus}/mixer/…` as for tracks.
+- `/tracks/{track}/session/slot`: the clip-slot launcher of a track with clip slots
   (`0` = stop, `n` = launch slot `n − 1`, quantized by `launch_quantize`).
-* `/tracks/{track}/inserts/{insert}/{bypass|mix}`, `/buses/{bus}/inserts/{insert}/…`,
+- `/tracks/{track}/inserts/{insert}/{bypass|mix}`, `/buses/{bus}/inserts/{insert}/…`,
   `/master/inserts/{insert}/…`: insert effects (05 §3.4).
-* `/tracks/{track}/clips/{clip}/graph/nodes/{node}/params/{key}`: clip graphs. Inserts use
+- `/tracks/{track}/clips/{clip}/graph/nodes/{node}/params/{key}`: clip graphs. Inserts use
   `{/tracks/{t} | /buses/{b} | /master}/inserts/{i}/graph/nodes/…`. Nodes inside a subgraph
   have derived ids (`hash(host, inner)`, `lux_model::doc::graph::derived_node_id`).
-* `/outputs/{controller}/brightness` and `/outputs/{controller}/ports/{index}/brightness`
+- `/outputs/{controller}/brightness` and `/outputs/{controller}/ports/{index}/brightness`
 
 Environment variables:
 
-* `LUX_LOG`: the log filter, same as `--log`.
-* `LUX_RT_ABORT=1`: abort on the first heap allocation inside an RT section. Use it to find RT
+- `LUX_LOG`: the log filter, same as `--log`.
+- `LUX_RT_ABORT=1`: abort on the first heap allocation inside an RT section. Use it to find RT
   violations during development.
-* `LUX_GPU=0`: never open a GPU adapter (same as `--gpu off`).
-* `LUX_GPU_BACKENDS`: restrict wgpu backends, e.g. `vulkan`, `metal`, `dx12`, `gl`.
-* `LUX_REQUIRE_GPU=1` (tests only): a GPU test without an adapter fails instead of skipping.
+- `LUX_GPU=0`: never open a GPU adapter (same as `--gpu off`).
+- `LUX_GPU_BACKENDS`: restrict wgpu backends, e.g. `vulkan`, `metal`, `dx12`, `gl`.
+- `LUX_REQUIRE_GPU=1` (tests only): a GPU test without an adapter fails instead of skipping.
+- `LUX_SESSION_KEEP_S=N` / hidden flag `--session-keep-s N` on `studio` and `serve` (tests
+  only, 1–3600, default 60 = 01 §10.9): how long a dropped session stays resumable. After it,
+  `session.hello {resume}` answers `resumed: false` (resync) and the session's `seq` dedupe
+  window and `session.set` settings are forgotten. Real e2e tests use a few seconds to prove
+  the expiry path (M1c A2 test 5) without sleeping a minute.
 
 ## 6. Threads (M0)
 
-| Thread | Class | Role |
-|---|---|---|
-| main (Control) | normal | Loads the project, runs the synchronous full compile, publishes the epoch (ArcSwap plus swap ring), resolves `--set`, drops retired parts after the epoch ack, logs telemetry every 5 s |
-| `lux-render-main`, which runs the render loop on one pool worker | RT (SCHED_FIFO, or the nice fallback) | Fixed-grid pacing. Tick order per errata E19: swap → transport → events → graphs + mixer → colour → publish |
-| `lux-render-*` pool workers | RtPool | Parallel graph evaluation for large stages |
-| `lux-output` | RtHighest | TimerQueue, FreeRun/FrameLocked timing, Burst pacing, `sendmmsg` on Linux, sync packets, shutdown sends |
-| `lux-supervisor` | RtHighest | Heartbeat stall logging (M0: logging only) |
-| rt-log drainer | low | Forwards `rt_log!` records to `tracing` |
+| Thread                                                           | Class                                 | Role                                                                                                                                                                                    |
+| ---------------------------------------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| main (Control)                                                   | normal                                | Loads the project, runs the synchronous full compile, publishes the epoch (ArcSwap plus swap ring), resolves `--set`, drops retired parts after the epoch ack, logs telemetry every 5 s |
+| `lux-render-main`, which runs the render loop on one pool worker | RT (SCHED_FIFO, or the nice fallback) | Fixed-grid pacing. Tick order per errata E19: swap → transport → events → graphs + mixer → colour → publish                                                                             |
+| `lux-render-*` pool workers                                      | RtPool                                | Parallel graph evaluation for large stages                                                                                                                                              |
+| `lux-output`                                                     | RtHighest                             | TimerQueue, FreeRun/FrameLocked timing, Burst pacing, `sendmmsg` on Linux, sync packets, shutdown sends                                                                                 |
+| `lux-supervisor`                                                 | RtHighest                             | Heartbeat stall logging (M0: logging only)                                                                                                                                              |
+| rt-log drainer                                                   | low                                   | Forwards `rt_log!` records to `tracing`                                                                                                                                                 |
 
 On Linux, the RT classes need `CAP_SYS_NICE` (or an `rtprio` limit) for SCHED_FIFO. Without it,
 the engine falls back to `nice` and logs the degraded promotion. It runs either way.
@@ -294,41 +304,41 @@ the engine falls back to `nice` and logs the degraded promotion. It runs either 
 `run` with any of `--serve ADDR:PORT`, `--port N`, `--sidecar` or `--print-token` starts the
 **serving engine** (`lux_engine::backend`). On top of the M0 threads it runs:
 
-| Thread | Class | Role |
-|---|---|---|
-| main (Control) | normal | Owns the document, the undo log and command application (`ControlService`); answers API requests (C5); schedules compiles; installs epochs; republishes the readback at ≤ 30 Hz; batches journal lines |
-| `lux-compiler` | low | Incremental show compiles (latest-wins, 33 ms gesture debounce). Value-only edits skip it (`SetDocValue` slot writes) |
-| `lux-graveyard` | low | Drops retired epochs, output packages and released shows, never on Render / Output |
-| `lux-preview` | normal | Encodes `pixels` streams from the preview bus (LXB1 frames) |
-| `lux-persist` | normal | Project lock and heartbeat, saves, autosave snapshots and the journal |
-| tokio runtime (`lux-api`) | normal | WebSocket / REST server, sessions, auth, `values` / `live.state` streams |
+| Thread                    | Class  | Role                                                                                                                                                                                                   |
+| ------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| main (Control)            | normal | Owns the document, the undo log and command application (`ControlService`); answers API requests (C5); schedules compiles; installs epochs; republishes the readback at ≤ 30 Hz; batches journal lines |
+| `lux-compiler`            | low    | Incremental show compiles (latest-wins, 33 ms gesture debounce). Value-only edits skip it (`SetDocValue` slot writes)                                                                                  |
+| `lux-graveyard`           | low    | Drops retired epochs, output packages and released shows, never on Render / Output                                                                                                                     |
+| `lux-preview`             | normal | Encodes `pixels` streams from the preview bus (LXB1 frames)                                                                                                                                            |
+| `lux-persist`             | normal | Project lock and heartbeat, saves, autosave snapshots and the journal                                                                                                                                  |
+| tokio runtime (`lux-api`) | normal | WebSocket / REST server, sessions, auth, `values` / `live.state` streams                                                                                                                               |
 
 Ports and discovery:
 
-* `--port 7700` serves on `127.0.0.1:7700` (the default port when only `--sidecar` or
+- `--port 7700` serves on `127.0.0.1:7700` (the default port when only `--sidecar` or
   `--print-token` is given). `--port 0` picks a free port. `--serve 0.0.0.0:7700` serves on
   every interface (use tokens).
-* WebSocket endpoint `ws://HOST:PORT/ws`, subprotocol `luxgraph.v1`. The first message must
+- WebSocket endpoint `ws://HOST:PORT/ws`, subprotocol `luxgraph.v1`. The first message must
   be `session.hello`.
-* On bind the engine writes `<runtime_dir>/luxgraph/engine-<port>.json` (mode `0600`). It
+- On bind the engine writes `<runtime_dir>/luxgraph/engine-<port>.json` (mode `0600`). It
   holds the port, the pid, the project and the **local owner token** (role `admin`). The
   runtime dir is `$XDG_RUNTIME_DIR` on Linux, `~/Library/Application Support/LuxGraph/run`
   on macOS and `%LOCALAPPDATA%\LuxGraph\run` on Windows. The file is removed on clean
   shutdown.
-* `--sidecar` prints one JSON line on stdout once listening:
+- `--sidecar` prints one JSON line on stdout once listening:
   `{"event":"listening","pid":…,"port":…,"url":"ws://127.0.0.1:…/ws","runtime_file":"…"}`.
   The token is never printed (read it from the runtime file). `--print-token` prints it.
-* More tokens (other roles, remote devices) live in `<config_dir>/tokens.json`. Manage them
+- More tokens (other roles, remote devices) live in `<config_dir>/tokens.json`. Manage them
   with `lux-engine token create NAME --role operator`, `token list` and `token revoke NAME`.
 
 Project service (serving engine only):
 
-* The project lock is taken when the project opens. A second engine on the same project
+- The project lock is taken when the project opens. A second engine on the same project
   exits with code 4 unless `--force-unlock`.
-* Every applied batch is appended to the autosave journal (`<project>/.autosave/`, flushed to
+- Every applied batch is appended to the autosave journal (`<project>/.autosave/`, flushed to
   the OS per batch, fsynced every second). A snapshot is written at open and every 60 s while
   the document changes.
-* A clean shutdown (SIGINT / SIGTERM / `sys.shutdown`) writes the clean marker. After a crash
+- A clean shutdown (SIGINT / SIGTERM / `sys.shutdown`) writes the clean marker. After a crash
   or `kill -9`, the next `run` recovers the unsaved edits automatically (snapshot plus
   journal replay; `engine.status.dirty` is then true). Save with `project.save`.
 
@@ -375,19 +385,19 @@ Exit codes of `run`: 0 clean, 3 bind failure, 4 project locked, 5 project cannot
 
 **Static serving** (07 §2.3). Every path that is not `/ws` or under `/api/` is a Studio file:
 
-* Correct `Content-Type` per extension; unknown extensions are `application/octet-stream`
+- Correct `Content-Type` per extension; unknown extensions are `application/octet-stream`
   with `X-Content-Type-Options: nosniff`.
-* `index.html` (and the SPA fallback) is `Cache-Control: no-cache` with an `ETag`
+- `index.html` (and the SPA fallback) is `Cache-Control: no-cache` with an `ETag`
   (conditional requests get `304`). Files under `assets/` (Vite's content-hashed output) are
   `public, max-age=31536000, immutable`. Other files are `no-cache`.
-* Client routes (`/graph/…`, any path whose last segment has no `.`) get `index.html`; a
+- Client routes (`/graph/…`, any path whose last segment has no `.`) get `index.html`; a
   missing file (`/x.png`) is `404`, and unknown `/api/…` paths never fall back.
-* Every response carries the headers of `vite.config.ts`: `Cross-Origin-Opener-Policy:
-  same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (cross-origin isolation for
+- Every response carries the headers of `vite.config.ts`: `Cross-Origin-Opener-Policy:
+same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (cross-origin isolation for
   `SharedArrayBuffer`), plus `Cross-Origin-Resource-Policy: same-origin`,
   `Referrer-Policy: no-referrer`, and on HTML a `Content-Security-Policy` and
   `X-Frame-Options: DENY`.
-* Only `GET` and `HEAD` (`405` otherwise). Paths are percent-decoded once, strictly; `..`,
+- Only `GET` and `HEAD` (`405` otherwise). Paths are percent-decoded once, strictly; `..`,
   hidden files (`.env`), backslashes, drive letters and control characters are refused, and a
   directory source re-checks that the resolved file is still inside the build directory
   (symlinks cannot escape).
@@ -406,8 +416,8 @@ lux-engine studio --bind 0.0.0.0:7700 --allow-host foh.local
 **How a browser gets a token** (01 §15.3). Tokens never appear in a URL, the server log or
 `localStorage`.
 
-1. *Local session.* The page the engine served calls `POST /api/v1/pair/local
-   {"device_name": "…"}`. The engine grants an `admin` session token (valid until the engine
+1. _Local session._ The page the engine served calls `POST /api/v1/pair/local
+{"device_name": "…"}`. The engine grants an `admin` session token (valid until the engine
    stops, never written to disk) only if all of these hold: the TCP peer is loopback, `Host`
    names loopback, `Origin` is exactly `http://<Host>`, `Sec-Fetch-Site` (when sent) is
    `same-origin`, and the connecting socket belongs to the same OS user as the engine (Linux:
@@ -416,7 +426,7 @@ lux-engine studio --bind 0.0.0.0:7700 --allow-host foh.local
    prints a launch link carrying a single-use code in the URL **fragment**
    (`http://127.0.0.1:7700/#pair=123456`, valid 10 minutes); fragments are never sent to a
    server. `--no-local-pairing` turns local sessions off everywhere.
-2. *Pairing code.* `lux-engine pair [--role operator] [--name "FOH iPad"] [--ttl 120]` asks the
+2. _Pairing code._ `lux-engine pair [--role operator] [--name "FOH iPad"] [--ttl 120]` asks the
    running engine (`auth.pairing.start`, admin only) for a 6-digit, single-use code and prints
    it with the address to open. The device sends `POST /api/v1/pair {"code", "device_name"}`
    and receives a stored device token (in `<config_dir>/tokens.json`, revocable with
@@ -425,7 +435,7 @@ lux-engine studio --bind 0.0.0.0:7700 --allow-host foh.local
    (`429`). The lockout refuses codes and unknown tokens from that address; a valid token
    still connects, so another local process cannot lock the Studio out of its engine. A code can also authenticate one WebSocket session directly:
    `session.hello` with `"auth": {"pairing_code": "123456"}`.
-3. *Owner token.* Scripts and `ctl` keep using the owner token from the runtime file.
+3. _Owner token._ Scripts and `ctl` keep using the owner token from the runtime file.
 
 **Topics and methods added for the Studio** (M1): the `devices` topic (`DevicesMsg`: each
 output device's state (`Online`, `SendOnly`, `Degraded`, `Offline`, `Stale`, `Disabled`, `Unknown`) with reasons, packets/bytes/frames per
@@ -447,18 +457,18 @@ of a graph (LFOs, envelopes, parameter math) still runs on the CPU every tick an
 with the frame. Feedback pairs run on the GPU too (their history restarts black after a
 recompile; the CPU carries it). Also on the GPU (M1c-B1):
 
-* Texture steps: `conv.field_to_tex` texel kernels write `rgba16float` storage textures (or,
+- Texture steps: `conv.field_to_tex` texel kernels write `rgba16float` storage textures (or,
   on adapters without them or with `LUX_GPU_NO_STORAGE_TEXTURES=1`, packed texels plus a
   copy), the mip chain is regenerated on the device, and `conv.project` /
   `field.tex_as_field` / texture effects sample it like the CPU does;
-* `comp.blend` (a blend pass);
-* WGSL shader nodes (§13): Field and Pixel shaders inside the fused kernels (also per texel,
+- `comp.blend` (a blend pass);
+- WGSL shader nodes (§13): Field and Pixel shaders inside the fused kernels (also per texel,
   feeding a texture), Image shaders as render passes into their texture;
-* CPU-only nodes (`gen.fire`) run in a CPU partition of the otherwise GPU instance; their
+- CPU-only nodes (`gen.fire`) run in a CPU partition of the otherwise GPU instance; their
   output is uploaded in the same tick (no latency) and each such node is reported with a
   node-level `I01-GPU-FALLBACK` (info). A GPU-produced frame read by a CPU node arrives one
   frame late (`W0502`);
-* `node_tap` previews (§10) read the tapped value back from the device (one frame of latency);
+- `node_tap` previews (§10) read the tapped value back from the device (one frame of latency);
   opening a preview never moves an instance off the GPU, and the preview of a graph that no
   track plays runs on the GPU too.
 
@@ -533,20 +543,20 @@ drivers with no device on a new instance's first enumeration, and that races wit
 
 Everything below goes through the same WebSocket session as §7 (and through `lux-engine ctl`).
 
-| What | How |
-|---|---|
-| Meters | `sub.add {"topic": "meters"}`: latest-wins `MetersMsg { epoch, strips: [{ path, levels: { mean, peak, color } }], master_pre, master_post }`, one strip per track and bus, named by document path (`/tracks/{t}`, `/buses/{b}`). `master.meters: false` in `mixer.json` turns them off |
-| Clip slots | `live.set {"path": "/tracks/{t}/session/slot", "value": n}` launches slot `n − 1` (`0` stops); every playable clip of every slot is its own graph instance. Slot grid edits: `cmd.apply` with the mixer commands `add_clip_slot`, `remove_clip_slot`, `set_slot_clip` |
-| Inserts, scope | `live.set` on `…/inserts/{i}/bypass` and `…/mix`; `set_scope` (selection, feather) is a mixer command |
-| Tempo | `transport.set_bpm {"bpm": 128}` and `transport.tap_tempo {}` write `/project/settings/bpm` (undoable) and drive the transport |
-| Backend | `sys.status` → `backend: { kind, adapter, reason }`; after a device loss the engine re-creates the device on its own (§9); `engine.gpu_retry` → `{ started, detail }` starts one immediate attempt (operator retry) |
-| Node previews | `stream.open {"kind": "node_tap", "rate_hz": 30, "params": {"graph", "node", "port", "preview": {"thumb": [w, h]}}}` (or `"preview": "scalar"`). The reply comes after Control has validated the target (`NotFound` for an unknown graph, node or port; `Busy` past 8 taps). Frames are LXB1 kind 3: a 6-byte image header (`lux_api::stream::image`) and an RGBA8 front-view thumbnail of that node's output (a scalar tap sends one `RgbaF32` texel). `stream.close` frees the slot. On the GPU backend the tapped value is read back from the device (one frame behind) and the instance stays on the GPU; a graph nothing plays previews through its own preview instance, on the GPU as well, so shader nodes preview lit |
-| Live values | `stream.open {"kind": "values", "params": {"slots": [s]}}` streams the current slot values (LXB1 kind 4; slots from `params.list`) |
-| Diagnostics | `graph.diagnostics {"graph": id}` checks a graph from the document (also graphs nothing plays, Library graphs included) and returns each diagnostic with quick-fixes as ready `cmd.apply` batches |
-| Types | `graph.types {"graph": id}` resolved port types of the played instance (Texture, Field, PixelSignal, …) |
-| Subgraphs | `cmd.apply` graph ops `set_subgraph` (`{"Linked": {"library": id}}` or `{"Inline": graph}`), `expose_param`, `unexpose_param`, `group_into_subgraph`, `explode_subgraph`; `set_param` on a subgraph node sets an exposed param (structural: recompiles) |
-| Presets | `save_preset`, `delete_preset`, `recall_preset` (one undoable edit; live params take the value-only path), `apply_node_preset` |
-| Shader nodes | A node of type `user.shader:<sha256 hex of its source>` with params `source` (WGSL with `//! lux.*` directives, §13) and optionally `file`. `add_shader_node` (`source` or project-relative `file`) inserts one and the engine computes the type; `set_shader_source` replaces the source (and type, params reconciled); an invalid source is rejected (`E0701`, with line/column) and the last good one keeps running. `shader.reflect {"source"}` checks a source without changing anything, `graph.node_types {"graph"}` returns the built-in descriptors plus the graph's shader descriptors (params from the directives), `shader.enable {"ty"}` re-enables a suspect shader |
+| What           | How                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Meters         | `sub.add {"topic": "meters"}`: latest-wins `MetersMsg { epoch, strips: [{ path, levels: { mean, peak, color } }], master_pre, master_post }`, one strip per track and bus, named by document path (`/tracks/{t}`, `/buses/{b}`). `master.meters: false` in `mixer.json` turns them off                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Clip slots     | `live.set {"path": "/tracks/{t}/session/slot", "value": n}` launches slot `n − 1` (`0` stops); every playable clip of every slot is its own graph instance. Slot grid edits: `cmd.apply` with the mixer commands `add_clip_slot`, `remove_clip_slot`, `set_slot_clip`                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Inserts, scope | `live.set` on `…/inserts/{i}/bypass` and `…/mix`; `set_scope` (selection, feather) is a mixer command                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Tempo          | `transport.set_bpm {"bpm": 128}` and `transport.tap_tempo {}` write `/project/settings/bpm` (undoable) and drive the transport                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Backend        | `sys.status` → `backend: { kind, adapter, reason }`; after a device loss the engine re-creates the device on its own (§9); `engine.gpu_retry` → `{ started, detail }` starts one immediate attempt (operator retry)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Node previews  | `stream.open {"kind": "node_tap", "rate_hz": 30, "params": {"graph", "node", "port", "preview": {"thumb": [w, h]}}}` (or `"preview": "scalar"`). The reply comes after Control has validated the target (`NotFound` for an unknown graph, node or port; `Busy` past 8 taps). Frames are LXB1 kind 3: a 6-byte image header (`lux_api::stream::image`) and an RGBA8 front-view thumbnail of that node's output (a scalar tap sends one `RgbaF32` texel). `stream.close` frees the slot. On the GPU backend the tapped value is read back from the device (one frame behind) and the instance stays on the GPU; a graph nothing plays previews through its own preview instance, on the GPU as well, so shader nodes preview lit |
+| Live values    | `stream.open {"kind": "values", "params": {"slots": [s]}}` streams the current slot values (LXB1 kind 4; slots from `params.list`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Diagnostics    | `graph.diagnostics {"graph": id}` checks a graph from the document (also graphs nothing plays, Library graphs included) and returns each diagnostic with quick-fixes as ready `cmd.apply` batches                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Types          | `graph.types {"graph": id}` resolved port types of the played instance (Texture, Field, PixelSignal, …)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Subgraphs      | `cmd.apply` graph ops `set_subgraph` (`{"Linked": {"library": id}}` or `{"Inline": graph}`), `expose_param`, `unexpose_param`, `group_into_subgraph`, `explode_subgraph`; `set_param` on a subgraph node sets an exposed param (structural: recompiles)                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Presets        | `save_preset`, `delete_preset`, `recall_preset` (one undoable edit; live params take the value-only path), `apply_node_preset`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Shader nodes   | A node of type `user.shader:<sha256 hex of its source>` with params `source` (WGSL with `//! lux.*` directives, §13) and optionally `file`. `add_shader_node` (`source` or project-relative `file`) inserts one and the engine computes the type; `set_shader_source` replaces the source (and type, params reconciled); an invalid source is rejected (`E0701`, with line/column) and the last good one keeps running. `shader.reflect {"source"}` checks a source without changing anything, `graph.node_types {"graph"}` returns the built-in descriptors plus the graph's shader descriptors (params from the directives), `shader.enable {"ty"}` re-enables a suspect shader                                              |
 
 **Shader hot reload.** When a shader node names a `file` (relative paths resolve against the
 project directory), the `lux-shader-watch` thread polls it every 250 ms. Each change becomes a
@@ -567,14 +577,14 @@ A project that runs the M1d features together, on First Light's stage (the same 
 loopback controllers, so §2's notes on `127.0.0.2` and `lux-recv` apply unchanged). It renders at
 40 Hz, 124 BPM.
 
-| Part | What it is |
-|---|---|
-| Track 1 `Plasma garden` | `gen.plasma` whose hue an LFO swings (control output → `amount` param port) in OKLCH, with a **linked subgraph** `Rings` (a Library graph: `field.sphere` → `conv.gray` → `fx.colorize` → `comp.alpha`) composited over it with `comp.over`, folded per prop by `fx.mirror`. The subgraph's exposed `size` drives the sphere radius through `Linear(0.2, 1.6)`. Two graph presets: `Slow bloom` and `Hot`. **Insert** `Trails` (`fx.trails` → `fx.hue_shift`, 50 % wet) |
-| Track 2 `Projector` | **Clip slots**: slot 1 `Projector` (`field.radial` → `fx.gradient_map` → `conv.field_to_tex` 64×32 → `conv.project` with mip filtering → `fx.posterize`, screened with a hue-shifted copy of the texture wired straight into a pixel input, which inserts `field.tex_as_field`); slot 2 `Strobe bars` (`gen.bars` → `fx.strobe` at exactly 4 Hz, no limiter). Screen at 85 %, **scoped** to the `matrix` tag with a 0.25 m feather |
-| Track 3 `Fire` | `gen.fire` (Fire2012 per strand, a CPU node), scoped to the roofline, Add; **post-fader send** (60 %) to the bus |
-| Bus `Glow` | **Insert** `Soft glow` (`fx.blur` → `fx.brightness`), Screen at 50 % into the master |
-| Track 4 `Pulse shader` | Graph `Shader sketch`: a WGSL Pixel shader node (`shaders/pulse.wgsl`, a pulse travelling along each strand) hot-reloaded from the file, Add at 60 %. It runs on the GPU; on the CPU backend it is black with `E0501` (and `W0503` for the show), see §13 |
-| Track 5 `Kaleido shader` | Graph `Shader projector`: `field.radial` → `conv.gray` → `fx.gradient_map` → `conv.field_to_tex` 64×32 → a WGSL **Image** shader node (`shaders/kaleido.wgsl`: folds the texture into a turning kaleidoscope with `lux_sample`; `twist = 0` passes it through) → `conv.project` (mip, LOD 0.5). Add at 70 %, scoped to the `matrix` tag. GPU only, like track 4 |
+| Part                     | What it is                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Track 1 `Plasma garden`  | `gen.plasma` whose hue an LFO swings (control output → `amount` param port) in OKLCH, with a **linked subgraph** `Rings` (a Library graph: `field.sphere` → `conv.gray` → `fx.colorize` → `comp.alpha`) composited over it with `comp.over`, folded per prop by `fx.mirror`. The subgraph's exposed `size` drives the sphere radius through `Linear(0.2, 1.6)`. Two graph presets: `Slow bloom` and `Hot`. **Insert** `Trails` (`fx.trails` → `fx.hue_shift`, 50 % wet) |
+| Track 2 `Projector`      | **Clip slots**: slot 1 `Projector` (`field.radial` → `fx.gradient_map` → `conv.field_to_tex` 64×32 → `conv.project` with mip filtering → `fx.posterize`, screened with a hue-shifted copy of the texture wired straight into a pixel input, which inserts `field.tex_as_field`); slot 2 `Strobe bars` (`gen.bars` → `fx.strobe` at exactly 4 Hz, no limiter). Screen at 85 %, **scoped** to the `matrix` tag with a 0.25 m feather                                      |
+| Track 3 `Fire`           | `gen.fire` (Fire2012 per strand, a CPU node), scoped to the roofline, Add; **post-fader send** (60 %) to the bus                                                                                                                                                                                                                                                                                                                                                        |
+| Bus `Glow`               | **Insert** `Soft glow` (`fx.blur` → `fx.brightness`), Screen at 50 % into the master                                                                                                                                                                                                                                                                                                                                                                                    |
+| Track 4 `Pulse shader`   | Graph `Shader sketch`: a WGSL Pixel shader node (`shaders/pulse.wgsl`, a pulse travelling along each strand) hot-reloaded from the file, Add at 60 %. It runs on the GPU; on the CPU backend it is black with `E0501` (and `W0503` for the show), see §13                                                                                                                                                                                                               |
+| Track 5 `Kaleido shader` | Graph `Shader projector`: `field.radial` → `conv.gray` → `fx.gradient_map` → `conv.field_to_tex` 64×32 → a WGSL **Image** shader node (`shaders/kaleido.wgsl`: folds the texture into a turning kaleidoscope with `lux_sample`; `twist = 0` passes it through) → `conv.project` (mip, LOD 0.5). Add at 70 %, scoped to the `matrix` tag. GPU only, like track 4                                                                                                         |
 
 ```sh
 target/release/lux-engine validate --project examples/neon-garden   # on the CPU: 2 × (E0501 + W0503), the two shader nodes
@@ -618,11 +628,11 @@ the same texture chain without the Image node rendered on the CPU.
 Stage edits go through `cmd.apply` like every other command (`{"kind":"stage","args":{"op":…}}`).
 How each one reaches the running show:
 
-| Edit | Example ops | What the engine does |
-|---|---|---|
-| Geometry only | `nudge_transform`, `set_transform`, `align`, `mirror`, `set_pixel_positions` (same count) | **Geometry fast path**: the compiler rebuilds only the stage (positions, canvases, kNN) and ships a *geometry swap* with the **same epoch**. Render replaces the show `Arc` and keeps every node state, live value and runtime. Output keeps its package (no output-plan rebuild). `stage.layout.geom_version` changes, `epoch` does not |
-| Topology | `set_hidden_nodes`, `reorder_emitters`, `add_prop`, `set_model` (count change) | Incremental rebuild, new epoch. Per-pixel node state follows its pixels through `PixelRemap` (keyed by emitter and wire node) |
-| Patch | `set_start_address`, `move_run`, `patch_run`, `set_ports` | Output plan rebuilt for the affected controllers, new epoch. The new package is in place before the first frame of the epoch, so the wire moves in one step |
+| Edit          | Example ops                                                                               | What the engine does                                                                                                                                                                                                                                                                                                                     |
+| ------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Geometry only | `nudge_transform`, `set_transform`, `align`, `mirror`, `set_pixel_positions` (same count) | **Geometry fast path**: the compiler rebuilds only the stage (positions, canvases, kNN) and ships a _geometry swap_ with the **same epoch**. Render replaces the show `Arc` and keeps every node state, live value and runtime. Output keeps its package (no output-plan rebuild). `stage.layout.geom_version` changes, `epoch` does not |
+| Topology      | `set_hidden_nodes`, `reorder_emitters`, `add_prop`, `set_model` (count change)            | Incremental rebuild, new epoch. Per-pixel node state follows its pixels through `PixelRemap` (keyed by emitter and wire node)                                                                                                                                                                                                            |
+| Patch         | `set_start_address`, `move_run`, `patch_run`, `set_ports`                                 | Output plan rebuilt for the affected controllers, new epoch. The new package is in place before the first frame of the epoch, so the wire moves in one step                                                                                                                                                                              |
 
 Patch queries (R18, `09 C.3`) answer from the installed plan:
 
@@ -657,26 +667,26 @@ lux-engine ctl output.identify '{"target":{"prop":"<prop id>"}}'  # white on the
 lux-engine ctl output.identify '{"on":false}'                     # every identify off
 ```
 
-* Test patterns and prop identify are applied on Render after the mixer. Controller and
+- Test patterns and prop identify are applied on Render after the mixer. Controller and
   port identify runs on Output.
-* Identify switches itself off after `duration_s` (default 10 s).
-* `panic` and `output.blackout` clear every overlay and identify. They do not come back when
+- Identify switches itself off after `duration_s` (default 10 s).
+- `panic` and `output.blackout` clear every overlay and identify. They do not come back when
   the blackout is released.
-* Active overlays are listed in `engine.status.overlays`.
-* The overlay `level` is a plain user multiplier (default 1). No limiter is applied.
+- Active overlays are listed in `engine.status.overlays`.
+- The overlay `level` is a plain user multiplier (default 1). No limiter is applied.
 
 Live colour profile:
 
-* An inline controller colour profile with Greedy W extraction exposes
+- An inline controller colour profile with Greedy W extraction exposes
   `/outputs/<controller>/white_amount` as a live value (`live.set`, 0..1). It is applied in
   the colour pass without a recompile.
-* The FrameLocked send offset adapts on Output: `p99(render) + 1 ms`, slewed and clamped.
+- The FrameLocked send offset adapts on Output: `p99(render) + 1 ms`, slewed and clamped.
 
 E2E coverage:
 
-* `crates/lux-engine/tests/m1e_api.rs` drives all of the above over the real WebSocket API,
+- `crates/lux-engine/tests/m1e_api.rs` drives all of the above over the real WebSocket API,
   with loopback sACN, Art-Net and DDP receivers.
-* `crates/lux-engine/tests/zero_alloc.rs::serving_engine_stage_edit_storm_is_allocation_free`
+- `crates/lux-engine/tests/zero_alloc.rs::serving_engine_stage_edit_storm_is_allocation_free`
   checks that Render and Output stay allocation-free under a stage edit storm.
 
 ## 13. Writing a WGSL shader node (M1c-B1)
@@ -700,23 +710,23 @@ fn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {
 }
 ```
 
-* **Flavours** (by entry point): `fn field(ctx: LuxCtx) -> vec4<f32>` (or `-> f32`) — a field
+- **Flavours** (by entry point): `fn field(ctx: LuxCtx) -> vec4<f32>` (or `-> f32`) — a field
   evaluated per pixel, fused into the surrounding kernels; `fn pixel(ctx: LuxCtx, i: u32) ->
-  vec4<f32>` — like a field plus `lux_load(INPUT, j)` reads of `//! lux.input NAME : frame`
+vec4<f32>` — like a field plus `lux_load(INPUT, j)` reads of `//! lux.input NAME : frame`
   inputs (reading only `lux_load(INPUT, i)` keeps the node fusible; any other index makes it
   opaque: the input is materialized and out-of-range reads return 0); `fn image(uv: vec2<f32>,
-  px: vec2<f32>) -> vec4<f32>` with `//! lux.output out : texture size(w, h)` — a texture pass
+px: vec2<f32>) -> vec4<f32>` with `//! lux.output out : texture size(w, h)` — a texture pass
   (premultiplied RGBA; `width` / `height` params). `@compute` entry points are `E0706`.
-* **Outputs** are RGBW (`vec4`: r, g, b, w; α is 1); a `f32` field is `[v, 0, 0, 0]`.
-* **`LuxCtx`**: `pos`, `pos_norm`, `normal` (zero in M1, `I0705`), `uv`, `strand_u`,
+- **Outputs** are RGBW (`vec4`: r, g, b, w; α is 1); a `f32` field is `[v, 0, 0, 0]`.
+- **`LuxCtx`**: `pos`, `pos_norm`, `normal` (zero in M1, `I0705`), `uv`, `strand_u`,
   `strand_index`, `strand_len`, `grid`, `grid_size`, `prop_index`, `prop_rand`, `pixel_rand`,
   `time` (s, wraps at 3600), `beat` (wraps at 1024), `dt`. Only the fields a shader reads are
   computed.
-* **Texture inputs**: `//! lux.input NAME : texture` with a matching
+- **Texture inputs**: `//! lux.input NAME : texture` with a matching
   `var NAME: texture_2d<f32>;` global (any `@group`/`@binding`: the engine rebinds) takes a texture edge
   (`conv.field_to_tex`, another Image shader). Field, Pixel and Image shaders can all read
   texture inputs; mip levels are regenerated on the GPU after every write.
-* **Prelude helpers**: hashing `lux_hash_u32`, `lux_hash11/21/31/33` (integer in),
+- **Prelude helpers**: hashing `lux_hash_u32`, `lux_hash11/21/31/33` (integer in),
   `lux_hashf11/21/31/33` (float in); `lux_noise3`, `lux_fbm3(p, octaves, lacunarity, gain)`,
   `lux_worley3`; colour `lux_hsv2rgb`, `lux_rgb2hsv`, `lux_lin_to_oklab`, `lux_oklab_to_lin`,
   `lux_palette`, `lux_palette_cos(t, a, b, c, d)`; `lux_rotate2`; textures `lux_sample(t, uv)`
@@ -725,13 +735,13 @@ fn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {
   but follows the hardware's filtering precision); `lux_audio_band(i)` (0 in M1). Frame values
   for helpers and Image shaders: `lux_frame.time`, `.beat`, `.dt`, `.size` (Image output
   size in texels).
-* **Param types**: `f32` (unbounded unless `range`), `i32`, `u32`, `bool`, `enum(a, b, …)`,
+- **Param types**: `f32` (unbounded unless `range`), `i32`, `u32`, `bool`, `enum(a, b, …)`,
   `color` (`#rrggbb` sRGB or a linear tuple), `vec2`..`vec4`; attributes `range(a, b)`,
   `curve(linear|log|exp)`, `label("…")`, `unit(m|s|deg|hz|beats|"%")`, `doc("…")`. Every
   directive needs a matching member of the params struct and vice versa.
-* **Errors** carry a line and UTF-16 column (`shader.reflect`, `graph.diagnostics`). The old
+- **Errors** carry a line and UTF-16 column (`shader.reflect`, `graph.diagnostics`). The old
   `//! @param` / `@kind` grammar is rejected with `E0701` and a migration hint.
-* **Loops** are guarded in the compiled IR (hang protection, not a content limit): each loop
+- **Loops** are guarded in the compiled IR (hang protection, not a content limit): each loop
   breaks after `loop_limit` passes (default 4096, up to 65536) and all loops of one invocation
   share `loop_budget` passes (default 2^20, up to 2^24). The shader continues with what it
   computed.
@@ -782,21 +792,21 @@ the edits are ordinary undoable commands, Ctrl+S saves them to the project files
 
 **Stage** (07 §10, 03): the props tree, the 3D viewport and the inspectors.
 
-* The viewport draws the engine's pixel geometry (`stage.pixel_geometry`, LXPG) with the live,
+- The viewport draws the engine's pixel geometry (`stage.pixel_geometry`, LXPG) with the live,
   decimated `pixels` stream (WebGL2 in a worker; WebGPU where available). The chips show the
   backend, the stream rate and decimation, `Live`, the pixel count and the frame rate.
-* Transform edits (gizmo, inspector fields, nudges) take the engine's geometry fast path: the
+- Transform edits (gizmo, inspector fields, nudges) take the engine's geometry fast path: the
   geometry version moves, the topology version and pixel count do not, the stream keeps going.
   Node-count, model, add and delete edits change the topology: the engine recompiles and the
   preview remaps to the new pixel count. A gizmo drag is one undo entry.
-* Click a lit LED: its prop is selected and the bottom-left readout shows where that pixel goes
+- Click a lit LED: its prop is selected and the bottom-left readout shows where that pixel goes
   on the wire (`patch.lookup`: controller, port, universe and channels, wire order).
-* **Select by query…** checks the query on the engine (`stage.selection.resolve`), shows parse
+- **Select by query…** checks the query on the engine (`stage.selection.resolve`), shows parse
   errors with their column, and can save the result as a selection or a group.
-* **Canvases → Add** creates a canvas; the engine compiles it (`stage.canvases`), and a double
+- **Canvases → Add** creates a canvas; the engine compiles it (`stage.canvases`), and a double
   click opens its 2D view (`Back to 3D` returns).
-* Place (A), polyline (D) and matrix (M) tools add props; Delete removes the selection.
-* New entities get ULIDs from the Studio (the engine refuses any other id form).
+- Place (A), polyline (D) and matrix (M) tools add props; Delete removes the selection.
+- New entities get ULIDs from the Studio (the engine refuses any other id form).
 
 **Output** (09 patching UI): the controllers table, port strips (drag strings to patch, Alt+arrows
 to move runs), the universe map (click a span to read it), **Find address** (Ctrl+F,
@@ -808,9 +818,13 @@ installer sheet (CSV and print).
 
 **Perform** (07 §11): one strip per track with intensity, opacity (0–100 %, no cap), mute, solo,
 blend mode, inserts and sends, the master strip and the clip grid. A fader drag sends `live.set`
-while it moves and commits one document edit on release. Meters and clip launch need the engine's
-`meters.v1` / `clips.v1` features (M1d); until the engine advertises them the header shows
-`Meters: not served` and `Clips: read-only`.
+while it moves and commits one document edit on release. The engine advertises `meters.v1` and
+`clips.v1`: strip meters show the engine's levels, a clip press sends `clip.launch` (Stop sends
+`clip.stop`), and each tile of a playing clip shows its track's live output through a track tap
+(`stream.open {"kind": "pixels", "params": {"tap": "track", "track_id"}}`, at most 8 at once). Track
+taps work on both render backends; on the GPU backend tapped tracks share readback lanes and take
+turns when there are more tapped tracks than lanes. Against an engine without these features the
+header says `Meters: not served` and `Clips: read-only`.
 
 **Show** (07 §14): big track cards, the master fader, Blackout and hold-for-Panic. Entering Show
 stops every test pattern (07 §19.6). An admin can lock the show (`sys.config.set
@@ -824,12 +838,14 @@ lux-engine ctl auth.pairing.start '{"role":"editor","name":"FOH laptop"}'   # th
 
 E2E coverage (real engine, `pnpm e2e:real`):
 
-| Spec | Flows |
-|---|---|
-| `tests/real/stage.spec.ts` | geometry fast path, topology remap, undo/redo, save and reopen; live preview pixels; click-to-address, engine-resolved selections and groups, canvases and the 2D view, place and delete |
-| `tests/real/patching.spec.ts` | test pattern, tests chip and Esc, Output blackout, find (with `lux-recv` on the wire); walk pixels; port settings, the colour-order wizard and the universe map; a guardrail raised and cleared |
-| `tests/real/perform.spec.ts` | opacity drag (live while moving, one undo entry), blend, mute on the wire, meters/clips feature states; Show stops tests, the show lock across an admin and a paired editor, Show blackout on the wire |
-| `tests/real/output.spec.ts` | arming, controller health, master fader and blackout on sACN, Art-Net and DDP |
+| Spec                          | Flows                                                                                                                                                                                                                                              |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tests/real/stage.spec.ts`    | geometry fast path, topology remap, undo/redo, save and reopen; live preview pixels; click-to-address, engine-resolved selections and groups, canvases and the 2D view, place and delete                                                           |
+| `tests/real/patching.spec.ts` | test pattern, tests chip and Esc, Output blackout, find (with `lux-recv` on the wire); walk pixels; port settings, the colour-order wizard and the universe map; guardrails S0807 and S0806 raised and cleared, with the engine's 1-based messages |
+| `tests/real/perform.spec.ts`  | opacity drag (live while moving, one undo entry), blend, mute on the wire, meters and clips served; Show stops tests, the show lock across an admin and a paired editor, Show blackout on the wire                                                 |
+| `tests/real/a2.spec.ts`       | 07 §27.6 exit 1 (mirror deep-equals `doc.snapshot`), 3 (Show overrides make no undo entry), 4 (socket drop mid-gesture), 5 (resume, resync after the keep window, idempotent `seq`), 6 (preemption names the holder), W7 real meters               |
+| `tests/real/clips.spec.ts`    | on `neon-garden`, CPU and GPU backends: clip launch from a press and the keyboard, the playing tile draws the track's pixels, meters move, Stop stops                                                                                              |
+| `tests/real/output.spec.ts`   | arming, controller health, master fader and blackout on sACN, Art-Net and DDP                                                                                                                                                                      |
 
 The mock-engine suites (`pnpm e2e`, `pnpm e2e:docker`) add the §23.2 Stage scenarios, the 1 M-pixel
 preview perf harness (`/__perf/stage`, `tests/e2e/perf.spec.ts`), the 07 §27.6 exit tests and the

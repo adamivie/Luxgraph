@@ -13,7 +13,7 @@ import { useStore } from 'zustand';
 
 import { Button, Fader, StatusChip, tokens } from '@/design';
 import { mixerPaths } from '@/model';
-import { runAction, useLiveParam, useServices } from '@/shell';
+import { LiveControlBadges, runAction, useLiveParam, useServices } from '@/shell';
 
 import { useLive } from './engineFeatures';
 import { InsertRack } from './InsertRack';
@@ -49,6 +49,7 @@ export function MasterStrip(): ReactNode {
               source={meters.master('pre')}
               color={tokens.color.state.ok}
               length={faderLength}
+              stale={meters.stale}
             />
             <span className={css.meterCaption}>Pre</span>
           </div>
@@ -66,6 +67,7 @@ export function MasterStrip(): ReactNode {
             onGestureStart={binding.onGestureStart}
             onChange={binding.onChange}
             onGestureEnd={binding.onGestureEnd}
+            badge={<LiveControlBadges binding={binding} label="Master intensity" />}
           />
         </div>
         {meters.available && (
@@ -75,6 +77,7 @@ export function MasterStrip(): ReactNode {
               source={meters.master('post')}
               color={tokens.color.state.ok}
               length={faderLength}
+              stale={meters.stale}
             />
             <span className={css.meterCaption}>Post</span>
           </div>

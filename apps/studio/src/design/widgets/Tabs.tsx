@@ -11,6 +11,8 @@ export interface TabItem<Id extends string> {
   readonly label: ReactNode;
   readonly glyph?: string;
   readonly disabled?: boolean;
+  /** Why the tab is disabled: tooltip and accessible description. */
+  readonly reason?: string;
   /** Forced visual state for the design page. */
   readonly demoState?: DemoState;
 }
@@ -101,6 +103,8 @@ export function Tabs<Id extends string>({
             aria-selected={selected}
             aria-controls={panelId?.(item.id)}
             aria-disabled={disabled || undefined}
+            title={disabled ? item.reason : undefined}
+            aria-description={disabled ? item.reason : undefined}
             tabIndex={item.id === focusable ? 0 : -1}
             className={css.tab}
             data-demo-state={item.demoState}

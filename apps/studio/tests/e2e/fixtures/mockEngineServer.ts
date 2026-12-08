@@ -14,6 +14,8 @@ interface BridgedSocket {
   onopen: ((ev: unknown) => unknown) | null;
   onmessage: ((ev: { readonly data: unknown }) => unknown) | null;
   onclose: ((ev: { readonly code: number; readonly reason: string }) => unknown) | null;
+  /** WebSocket ready state (0 connecting, 1 open, 2 closing, 3 closed). */
+  readonly readyState: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
 }
@@ -35,6 +37,14 @@ export interface EngineControls {
   setStatus(patch: Record<string, unknown>): void;
   /** Open `node_tap` streams across every session (node editor e2e, test 8). */
   openNodeTaps(): number;
+  /** The engine's live override on a doc path (Show mode controls), else undefined. */
+  liveValueOf(path: string): unknown;
+  /** The document revision. */
+  readonly rev: number;
+  /** The slot holds a live override. */
+  isLive(path: string): boolean;
+  /** `engine.status` as the mock publishes it (show lock holder). */
+  readonly status: { readonly show_lock?: unknown };
 }
 
 export interface M1aControls {
@@ -43,7 +53,7 @@ export interface M1aControls {
 }
 
 interface M1aModule {
-  readonly createM1aEngine: (opts?: { readonly doc?: Record<string, unknown> }) => M1aControls;
+  readonly createM1aEngine: (opts?: Record<string, unknown>) => M1aControls;
   readonly demoDocument: () => Record<string, unknown>;
 }
 
@@ -84,6 +94,27 @@ export interface MockEngineServerOptions {
   readonly stage?: Record<string, unknown>;
   /** Graphs merged over the demo document's `graphs` (node editor e2e: a 12-node graph). */
   readonly graphs?: Record<string, unknown>;
+  /** Adds clip slots (t1: Intro, Drop, empty; t2: Sweep) for the clip grid scenarios. */
+  readonly clipSlots?: boolean;
+  /** Gesture grace after a drop (01 §10.7; the engine's 2 s). Default 0 = finish at once. */
+  readonly gestureGraceMs?: number;
+  /** Session keep window for resume (01 §10.9; the engine's `--session-keep-s`). */
+  readonly sessionRetentionMs?: number;
+}
+
+function rec(v: unknown): Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+/** The demo project's tracks get clip slots (the demo has none; Content editors are M1c-B). */
+function withClipSlots(doc: Record<string, unknown>): void {
+  const tracks = rec(rec(doc['mixer'])['tracks']);
+  const slot = (name: string | null) => ({
+    clip: name === null ? null : { clip: `c-${name}`, graph: 'g1', name },
+    has_stop: true,
+  });
+  tracks['t1'] = { ...rec(tracks['t1']), clip_slots: [slot('Intro'), slot('Drop'), slot(null)] };
+  tracks['t2'] = { ...rec(tracks['t2']), clip_slots: [slot('Sweep')] };
 }
 
 export async function startMockEngineServer(opts: MockEngineServerOptions = {}): Promise<MockEngineServer> {
@@ -92,19 +123,18 @@ export async function startMockEngineServer(opts: MockEngineServerOptions = {}):
   const modulePath = new URL('../../unit/support/m1aEngine.ts', import.meta.url).href;
   const mod: unknown = await import(modulePath);
   if (!isM1aModule(mod)) throw new Error('m1aEngine module has no createM1aEngine');
-  const demo = mod.demoDocument();
-  const m1a =
-    opts.stage === undefined && opts.graphs === undefined
-      ? mod.createM1aEngine()
-      : mod.createM1aEngine({
-          doc: {
-            ...demo,
-            ...(opts.stage === undefined ? {} : { stage: opts.stage }),
-            ...(opts.graphs === undefined
-              ? {}
-              : { graphs: { ...(demo['graphs'] as Record<string, unknown> | undefined), ...opts.graphs } }),
-          },
-        });
+  const doc = mod.demoDocument();
+  if (opts.stage !== undefined) doc['stage'] = opts.stage;
+  if (opts.graphs !== undefined)
+    doc['graphs'] = { ...(doc['graphs'] as Record<string, unknown> | undefined), ...opts.graphs };
+  if (opts.clipSlots === true) withClipSlots(doc);
+  const custom = opts.stage !== undefined || opts.graphs !== undefined || opts.clipSlots === true;
+  const m1a = mod.createM1aEngine({
+    valuesOnOpen: true,
+    ...(custom ? { doc } : {}),
+    ...(opts.gestureGraceMs === undefined ? {} : { gestureGraceMs: opts.gestureGraceMs }),
+    ...(opts.sessionRetentionMs === undefined ? {} : { sessionRetentionMs: opts.sessionRetentionMs }),
+  });
   m1a.engine.setDevices({
     devices: [
       { device: 'c1', state: 'Online', reasons: [], fps: 44, rtt_ms: 2 },
@@ -141,8 +171,9 @@ export async function startMockEngineServer(opts: MockEngineServerOptions = {}):
     ws.on('message', (data: Buffer, isBinary: boolean) => {
       if (isBinary) return;
       const text = data.toString('utf8');
-      if (open) sock.send(text);
-      else early.push(text);
+      // A frame still in flight when the engine dropped the socket is lost, as on a real network.
+      if (sock.readyState === 1) sock.send(text);
+      else if (!open) early.push(text);
     });
     ws.on('close', () => {
       sock.close();
