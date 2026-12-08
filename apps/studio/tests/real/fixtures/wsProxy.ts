@@ -35,7 +35,11 @@ export class WsProxy {
           port: target.port,
           method: req.method,
           path: req.url,
-          headers: { ...req.headers, host: upstream },
+          headers: {
+            ...req.headers,
+            host: upstream,
+            ...(req.headers.origin === undefined ? {} : { origin: `http://${upstream}` }),
+          },
         },
         (up) => {
           res.writeHead(up.statusCode ?? 502, up.headers);

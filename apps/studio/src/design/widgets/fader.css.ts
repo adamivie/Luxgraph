@@ -190,7 +190,10 @@ export const value = style({
   color: vars.color.text.primary,
 });
 
-/** Badges (live override, holder) float over the top end of the travel, never shifting the layout. */
+/**
+ * Badges (live override, holder) float just above the top end of the travel, never shifting the
+ * layout and never covering the travel: a cap at full scale stays grabbable.
+ */
 export const badgeSlot = style({
   position: 'absolute',
   zIndex: 1,
@@ -199,7 +202,7 @@ export const badgeSlot = style({
   alignItems: 'center',
   gap: '4px',
   selectors: {
-    '[data-orientation="vertical"] > &': { top: '-6px', left: '50%', transform: 'translateX(-50%)' },
+    '[data-orientation="vertical"] > &': { bottom: 'calc(100% + 2px)', left: '50%', transform: 'translateX(-50%)' },
     '[data-orientation="horizontal"] > &': { top: '-22px', left: 0 },
   },
 });
