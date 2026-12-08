@@ -214,6 +214,10 @@ export const PREF_KEYS = {
   displayName: 'user.displayName',
   /** Random per-browser id; its first 4 characters make the default display name. */
   instanceId: 'user.instanceId',
+  /** The computer's name as the desktop shell reports it (`device_name`): "<name> Studio". */
+  computerName: 'user.computerName',
+  /** The web first-run "Name this Studio" prompt was answered or dismissed. */
+  namePrompted: 'user.namePrompted',
   /** The floating stage preview is collapsed in this mode (07 §6.1). */
   pipCollapsed: (mode: string) => `preview.pipCollapsed:${mode}`,
   layout: (projectKey: string) => `layout:${projectKey}`,
@@ -231,8 +235,20 @@ export function validateDisplayName(raw: string): { readonly name: string } | { 
   return { name };
 }
 
-/** "Studio 3fa1": the default display name from the instance id. */
-export function defaultDisplayName(instanceId: string): string {
+/** The suffix a computer name gets in the default display name ("Stage PC Studio"). */
+const STUDIO_SUFFIX = ' Studio';
+
+/**
+ * The default display name: "<computer> Studio" when the desktop shell named the computer
+ * ("FOH-Mac Studio"), else "Studio" and 4 characters of the instance id ("Studio 3fa1").
+ */
+export function defaultDisplayName(instanceId: string, computerName: string | null = null): string {
+  if (computerName !== null) {
+    const chars = Array.from(computerName.trim());
+    const room = 64 - STUDIO_SUFFIX.length;
+    const base = validateDisplayName(chars.length > room ? chars.slice(0, room).join('') : chars.join(''));
+    if ('name' in base) return `${base.name}${STUDIO_SUFFIX}`;
+  }
   return `Studio ${instanceId.slice(0, 4)}`;
 }
 
@@ -247,11 +263,27 @@ export function instanceIdOf(prefs: Prefs): string {
   return id;
 }
 
+/** The default display name for this install (`defaultDisplayName` with the saved computer name). */
+export function defaultDisplayNameOf(prefs: Prefs): string {
+  const computer = prefs.get(PREF_KEYS.computerName, parseString, '');
+  return defaultDisplayName(instanceIdOf(prefs), computer === '' ? null : computer);
+}
+
 /** The display name to send: the saved one when valid, else the default. */
 export function displayNameOf(prefs: Prefs): string {
   const saved = prefs.get(PREF_KEYS.displayName, parseString, '');
   const v = validateDisplayName(saved);
-  return 'name' in v ? v.name : defaultDisplayName(instanceIdOf(prefs));
+  return 'name' in v ? v.name : defaultDisplayNameOf(prefs);
+}
+
+/**
+ * Whether the web first-run "Name this Studio" prompt is due: no name saved and the prompt
+ * not yet answered or dismissed. The desktop names itself after the computer instead.
+ */
+export function needsNamePrompt(prefs: Prefs, desktop: boolean): boolean {
+  if (desktop) return false;
+  if (prefs.get(PREF_KEYS.namePrompted, parseBool, false)) return false;
+  return !('name' in validateDisplayName(prefs.get(PREF_KEYS.displayName, parseString, '')));
 }
 
 export function parseBool(raw: unknown): boolean | undefined {

@@ -168,6 +168,15 @@ export function createTauriDesktopHost(ipc: TauriIpc = tauriIpc): DesktopHost {
     answerQuit: async (choice: QuitChoice) => {
       await call('quit_decision', { choice });
     },
+    deviceName: async () => {
+      try {
+        const name = await ipc.invoke('device_name');
+        return typeof name === 'string' && name.trim() !== '' ? name.trim() : null;
+      } catch (err) {
+        console.warn('desktop shell: no computer name', describeShellError(err).message);
+        return null;
+      }
+    },
     smokeMode: ipc.smokeMode,
     reportSmoke: async (ok, detail) => {
       await call('smoke_report', { ok, detail });

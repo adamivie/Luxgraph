@@ -91,6 +91,11 @@ export interface DesktopHost {
    */
   readonly onQuitRequested: (cb: (spawnedByUs: boolean) => void) => Unsubscribe;
   readonly answerQuit: (choice: QuitChoice) => Promise<void>;
+  /**
+   * The computer's name (`device_name`: the OS hostname, cleaned for display), or null
+   * when the shell cannot tell. The default display name becomes "<name> Studio".
+   */
+  readonly deviceName: () => Promise<string | null>;
   /** The shell runs the launch smoke test (`LUX_STUDIO_SMOKE=1`): report with `reportSmoke`. */
   readonly smokeMode: boolean;
   readonly reportSmoke: (ok: boolean, detail: string) => Promise<void>;

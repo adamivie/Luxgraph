@@ -75,6 +75,13 @@ async function start(): Promise<void> {
     },
   });
   await prefs.load();
+  // Desktop: the default display name is "<computer> Studio" (`device_name`); kept in prefs
+  // so it is there before the shell answers on the next launch.
+  if (desktop !== null)
+    void desktop.deviceName().then((name) => {
+      if (name !== null && prefs.get(PREF_KEYS.computerName, parseString, '') !== name)
+        prefs.set(PREF_KEYS.computerName, name);
+    });
 
   // Pairing mode keeps one encrypted device token per engine host (07 §2.3). The engine that
   // served this page is also asked for a local session (no code on its own machine) and gets

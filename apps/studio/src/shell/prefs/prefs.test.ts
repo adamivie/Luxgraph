@@ -4,6 +4,7 @@ import {
   defaultDisplayName,
   displayNameOf,
   memoryPrefsBackend,
+  needsNamePrompt,
   parseKeyOverrides,
   parseString,
   parseStringList,
@@ -117,5 +118,31 @@ describe('display name (07 §14.5)', () => {
     expect(defaultDisplayName('3fa1c0de')).toBe('Studio 3fa1');
     prefs.set(PREF_KEYS.displayName, 'Lighting');
     expect(displayNameOf(prefs)).toBe('Lighting');
+  });
+
+  it('defaults to "<computer> Studio" once the desktop shell named the computer', () => {
+    const prefs = new Prefs(memoryPrefsBackend());
+    prefs.set(PREF_KEYS.computerName, 'FOH-Mac');
+    expect(displayNameOf(prefs)).toBe('FOH-Mac Studio');
+    expect(defaultDisplayName('3fa1c0de', 'Stage PC')).toBe('Stage PC Studio');
+    // Unusable computer names fall back to the instance id; long ones keep the suffix.
+    expect(defaultDisplayName('3fa1c0de', '  ')).toBe('Studio 3fa1');
+    expect(defaultDisplayName('3fa1c0de', 'bad\nname')).toBe('Studio 3fa1');
+    const long = defaultDisplayName('3fa1c0de', 'x'.repeat(80));
+    expect(Array.from(long)).toHaveLength(64);
+    expect(long.endsWith('x Studio')).toBe(true);
+    prefs.set(PREF_KEYS.displayName, 'Lighting');
+    expect(displayNameOf(prefs)).toBe('Lighting');
+  });
+
+  it('asks for a name on the web until one is saved or the prompt is dismissed', () => {
+    const prefs = new Prefs(memoryPrefsBackend());
+    expect(needsNamePrompt(prefs, false)).toBe(true);
+    expect(needsNamePrompt(prefs, true)).toBe(false);
+    prefs.set(PREF_KEYS.displayName, 'FOH');
+    expect(needsNamePrompt(prefs, false)).toBe(false);
+    prefs.delete(PREF_KEYS.displayName);
+    prefs.set(PREF_KEYS.namePrompted, true);
+    expect(needsNamePrompt(prefs, false)).toBe(false);
   });
 });

@@ -11,9 +11,11 @@ export { createShellServices, ShellProvider, type ShellServices, type ShellServi
 export { type ConnectionFactory, EngineHost, validateEngineUrl } from './engine/EngineHost';
 export {
   defaultDisplayName,
+  defaultDisplayNameOf,
   displayNameOf,
   indexedDbPrefsBackend,
   memoryPrefsBackend,
+  needsNamePrompt,
   parseBool,
   parseString,
   PREF_KEYS,

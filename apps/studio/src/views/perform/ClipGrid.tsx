@@ -112,7 +112,7 @@ function Poster({ bitmap, width, height }: { bitmap: ImageBitmap; width: number;
   return <canvas ref={ref} className={css.clipThumb} width={width} height={height} />;
 }
 
-function thumbFor(thumbs: ClipThumbnails, track: string, slot: number, state: ClipSlotState): ReactNode | undefined {
+export function thumbFor(thumbs: ClipThumbnails, track: string, slot: number, state: ClipSlotState): ReactNode | undefined {
   if (state === 'playing' || state === 'stopping') {
     const status = thumbs.status(track);
     if (status !== undefined) {
@@ -142,7 +142,7 @@ function thumbFor(thumbs: ClipThumbnails, track: string, slot: number, state: Cl
 }
 
 /** The engine's message for a playing tile without a live preview (shown as the tile's tooltip). */
-function previewNote(thumbs: ClipThumbnails, track: string, state: ClipSlotState): string | undefined {
+export function previewNote(thumbs: ClipThumbnails, track: string, state: ClipSlotState): string | undefined {
   if (state !== 'playing' && state !== 'stopping') return undefined;
   const status = thumbs.status(track);
   return status === undefined ? undefined : `No live preview: ${status.message}`;

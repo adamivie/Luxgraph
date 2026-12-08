@@ -339,6 +339,37 @@ test('clips launch on press, open a live thumbnail and stop from the grid', asyn
   }
 });
 
+test('the clip thumbnail of a scoped track is framed on its lit pixels (C1)', async ({ page }) => {
+  // Track t1 lights only "Window", 12 pixels at the stage's corner: the tile must still read.
+  const engine = await startMockEngineServer({ clipSlots: true, scopedTrack: true });
+  try {
+    const errors = trackErrors(page);
+    await connect(page, engine);
+    await page.getByRole('radio', { name: 'Clips' }).click();
+    const grid = page.getByRole('table', { name: 'Clip grid' });
+    await grid.getByRole('button', { name: /Drop/ }).click();
+    const thumb = page.getByTestId('clip-thumb-t1');
+    await expect(thumb).toBeAttached();
+    // Share of the tile's pixels that are lit (the track colour, splatted and framed).
+    const litShare = (): Promise<number> =>
+      thumb.evaluate((el) => {
+        if (!(el instanceof HTMLCanvasElement)) return 0;
+        const ctx = el.getContext('2d');
+        if (ctx === null) return 0;
+        const { data } = ctx.getImageData(0, 0, el.width, el.height);
+        let lit = 0;
+        for (let i = 0; i < data.length; i += 4)
+          if ((data[i] ?? 0) + (data[i + 1] ?? 0) + (data[i + 2] ?? 0) > 120) lit++;
+        return lit / (el.width * el.height);
+      });
+    // Unframed, 12 pixels on a whole-stage view light well under 2 % of the tile.
+    await expect.poll(litShare, { message: 'the scoped track fills its tile', timeout: 10_000 }).toBeGreaterThan(0.12);
+    expect(errors).toEqual([]);
+  } finally {
+    await engine.close();
+  }
+});
+
 test('the floating stage preview collapses with Alt+P per mode', async ({ page, engine }) => {
   await connect(page, engine);
   const pip = page.getByRole('region', { name: 'Stage preview' });

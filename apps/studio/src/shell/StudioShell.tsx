@@ -105,7 +105,7 @@ function useModeSync(services: ShellServices, mode: WorkspaceMode | null): void 
     };
     push();
     return services.prefs.subscribe((key) => {
-      if (key === PREF_KEYS.displayName) push();
+      if (key === PREF_KEYS.displayName || key === PREF_KEYS.computerName) push();
     });
   }, [connection, services]);
 }

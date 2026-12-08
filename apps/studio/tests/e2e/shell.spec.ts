@@ -121,3 +121,43 @@ test('shows the reconnect banner while the engine is unreachable and recovers', 
   await expect(page.getByRole('slider', { name: 'Wash opacity' })).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test('the first visit asks to name this Studio; the name reaches the engine and sticks', async ({ page, engine }) => {
+  const errors = trackErrors(page);
+  await page.goto('/');
+  const prompt = page.getByRole('form', { name: 'Name this Studio' });
+  await expect(prompt).toBeVisible();
+  // Pre-filled with the browser and OS, never a cryptic id.
+  await expect(prompt.getByRole('textbox', { name: 'Your name' })).toHaveValue(/^Chrome on (Linux|macOS|Windows)$/);
+  await prompt.getByRole('textbox', { name: 'Your name' }).fill('FOH desk');
+  await prompt.getByRole('button', { name: 'Use this name' }).click();
+  await expect(page.getByRole('form', { name: 'Name this Studio' })).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Your name' })).toHaveValue('FOH desk');
+
+  await page.getByRole('textbox', { name: 'Engine address' }).fill(engine.url);
+  await page.getByRole('button', { name: 'Connect' }).click();
+  await page.getByLabel('Or an access token').fill('test-token');
+  await page.getByRole('button', { name: 'Use token' }).click();
+  await expect(page.getByRole('heading', { name: 'Stage' })).toBeVisible();
+  await expect
+    .poll(() =>
+      engine.m1a.engine
+        .allReceived('session.set')
+        .map((m) =>
+          typeof m.params === 'object' && m.params !== null ? (Reflect.get(m.params, 'name') as unknown) : undefined,
+        ),
+    )
+    .toContain('FOH desk');
+
+  // Answered once: a later visit does not ask again.
+  await page.reload();
+  await expect(
+    page.getByRole('group', { name: 'Mixer' }).or(page.getByRole('heading', { name: 'Stage' })),
+  ).toBeVisible();
+  await page.getByRole('button', { name: /^Project: / }).click();
+  await page.getByRole('menuitem', { name: 'Engine connection…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Engine connection' });
+  await expect(dialog.getByRole('textbox', { name: 'Your name' })).toHaveValue('FOH desk');
+  await expect(dialog.getByRole('button', { name: 'Not now' })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});

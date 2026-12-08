@@ -22,4 +22,5 @@ export const DESKTOP_COMMANDS = [
   'engine_pair',
   'quit_decision',
   'menu_sync',
+  'device_name',
 ] as const;

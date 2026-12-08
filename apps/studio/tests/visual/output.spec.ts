@@ -178,3 +178,42 @@ test('output screen has no axe violations', async ({ page, engine }) => {
   );
   expect(found).toEqual([]);
 });
+
+test('Add controller sheet: empty, filled, invalid address; Add like this pre-filled', async ({ page, engine }) => {
+  await openOutput(page, engine);
+  await page.getByRole('button', { name: 'Add controller…' }).click();
+  const sheet = page.getByRole('dialog', { name: 'Add controller' });
+  await expect(sheet.getByRole('textbox', { name: 'Name' })).toBeFocused();
+  await page.mouse.move(1, 1);
+  await expect(sheet).toHaveScreenshot('output-add-controller-empty.png');
+
+  await sheet.getByRole('textbox', { name: 'Name' }).fill('Roofline 2');
+  await sheet.getByRole('radio', { name: 'sACN' }).click();
+  await sheet.getByRole('textbox', { name: 'Address' }).fill('10.0.0.43');
+  await sheet.getByRole('textbox', { name: 'Ports' }).fill('4');
+  await sheet.getByRole('textbox', { name: 'Universes per port' }).fill('4');
+  await sheet.getByRole('textbox', { name: 'First universe' }).fill('20');
+  await sheet.getByLabel('Pixel IC').selectOption('ws2812b');
+  await sheet.getByLabel('Colour order').selectOption('GRB');
+  await sheet.getByRole('textbox', { name: 'Name' }).focus();
+  await expect(sheet.getByTestId('add-controller-summary')).toHaveText('4 ports · universes 20–35 · from channel 1');
+  await expect(sheet).toHaveScreenshot('output-add-controller-filled.png');
+
+  await sheet.getByRole('textbox', { name: 'Address' }).fill('roof-wled.local');
+  await sheet.getByRole('button', { name: 'Add controller' }).click();
+  await expect(
+    sheet.getByText('Use the controller’s IP address; the engine does not look up host names.'),
+  ).toBeVisible();
+  await page.mouse.move(1, 1);
+  await expect(sheet).toHaveScreenshot('output-add-controller-invalid.png');
+  const results = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();
+  expect(results.violations.map((v) => v.id)).toEqual([]);
+  await sheet.getByRole('button', { name: 'Cancel' }).click();
+  await expect(sheet).toBeHidden();
+
+  await page.getByRole('button', { name: 'Add a controller like Falcon F16' }).click();
+  const adopt = page.getByRole('dialog', { name: 'Add a controller like Falcon F16' });
+  await expect(adopt.getByRole('textbox', { name: 'Address' })).toBeFocused();
+  await page.mouse.move(1, 1);
+  await expect(adopt).toHaveScreenshot('output-add-controller-adopt.png');
+});
