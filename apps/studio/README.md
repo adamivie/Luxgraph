@@ -39,7 +39,15 @@ Install once at the repo root: `pnpm install` (one lockfile, `pnpm-lock.yaml`).
   `tests/real` drives the Stage editor (geometry and topology edits, undo/redo, save and reopen,
   the live preview, click-to-address, selections, canvases), the patching UI with the real wire
   output received by `tools/lux-recv`, and Perform/Show (fader gestures, mute, the show lock across
-  two clients, blackout).
+  two clients, blackout). `a2.spec` runs the 07 §27.6 exit tests 1 and 3–6, and `clips.spec`
+  launches clips with real meters and thumbnails on `examples/neon-garden`, on the CPU and the GPU
+  backend.
+- Real fixtures (`tests/real/fixtures/`): `engine.ts` starts the engine on a temporary copy of an
+  example (`EngineOptions.example`: `first-light` or `neon-garden`; `gpu`: `off`, `auto` or
+  `require`; `GPU_WANTED` is `require` when `LUX_REQUIRE_GPU=1`). `probe.ts` is a scripted client
+  that negotiates `binary.v1`, `presence`, `meters.v1`, `clips.v1` and `resume.v1` and can send
+  `cmd.apply` with an explicit `seq`. `wsProxy.ts` sits between the page and the engine so a test
+  can drop the socket mid-gesture.
 
 Details: [`docs/dev/RUNNING.md`](../../docs/dev/RUNNING.md) §0 and §11 (what each editor does
 against the engine).

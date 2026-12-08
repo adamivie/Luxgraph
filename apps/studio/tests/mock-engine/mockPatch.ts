@@ -271,6 +271,17 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
   const guardrails: GuardrailInfo[] = [];
   const claims = new Map<string, Claim[]>();
   let maxUniverse = 0;
+  /**
+   * "Move later run to next free universe" targets: one past the highest universe any
+   * controller sends (lux-output `next_free_universe`), known only once every controller is
+   * placed, so the pins are filled in after the loop.
+   */
+  const nextFreePins: { kind: 'pin'; universe: number; channel: number }[] = [];
+  const nextFreePin = (): StartAddress => {
+    const pin = { kind: 'pin' as const, universe: 0, channel: 1 };
+    nextFreePins.push(pin);
+    return pin;
+  };
   const controllers = doc.controller_order
     .map((id) => doc.controllers[id])
     .filter((c): c is Controller => c !== undefined);
@@ -496,7 +507,7 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
             },
             {
               label: 'Move later run to next free universe',
-              commands: [setStart(c.id, port.index, later, { kind: 'pin', universe: maxUniverse + 1, channel: 1 })],
+              commands: [setStart(c.id, port.index, later, nextFreePin())],
             },
           ];
           guardrails.push({
@@ -615,6 +626,7 @@ export function buildAddressMap(docJson: unknown): MockAddressMap {
       universe_use: universeUse,
     });
   }
+  for (const pin of nextFreePins) pin.universe = maxUniverse + 1;
   return { byPixel, all, summaries, guardrails, propRanges };
 }
 

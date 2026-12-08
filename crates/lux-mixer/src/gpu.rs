@@ -1147,7 +1147,7 @@ impl MixerGpu {
         }
     }
 
-    /// A bind group with no entries (placeholder replaced before use).
+    /// A bind group with no entries, swapped for the real one before use.
     fn empty_group(device: &wgpu::Device) -> wgpu::BindGroup {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lux.mixer.empty"),

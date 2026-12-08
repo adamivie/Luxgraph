@@ -539,7 +539,7 @@ E5–E9 (the wire types were added in §1). `SERVER_FEATURES` now advertises `"m
 | E4 show lock | done: `gesture.end {commit: true}` under the lock abandons the gesture (live value kept, no document change, no undo entry) and answers `ShowLocked` | scenarios + `session_a2.rs` |
 | E5 clips | done (`clip.launch`, `clip.stop`, `live.state.session`) | `lux-engine/tests/clips_a2.rs`, `zero_alloc.rs` |
 | E6 meters | done (`meters.v1`; strip meters keyed by `/tracks/{id}`) | `clips_a2.rs` |
-| E7 track taps | done on the CPU backend (see below) | `track_tap.rs` units, `lux-engine/tests/track_tap_a2.rs`, `zero_alloc.rs` |
+| E7 track taps | done on the CPU and GPU backends (see below) | `track_tap.rs` units, `gpu_show.rs` lane units, `lux-engine/tests/track_tap_a2.rs` (CPU and GPU), `zero_alloc.rs` |
 | E8 1-based numbers | done | `lux-output/tests/patching.rs` |
 | E9 char columns | asserted | `lux-engine/tests/m1c_api.rs::stage_queries` |
 
@@ -605,6 +605,43 @@ Port and run numbers in every message are 1-based (targets and `ports/{index}` p
 11. **Track tap `Busy` carries no message** (`LuxError::Busy` has only `retry_after_ms`).
 12. **A removed track's tap goes silent** (the protocol has no stream-ended notification);
     its buffer stays bound until the stream is closed.
-13. **Track taps on the GPU backend are not filled yet** (known gap): the GPU mixer keeps
-    strip frames on the device and the decimating copy + `ReadbackRing` of the plan is not
-    built. On a GPU show the stream opens and sends nothing; the Studio shows posters.
+13. **Track taps on the GPU backend take turns** (resolved; was a known gap). The GPU mixer
+    records a `GpuOp::Tap` before each content strip's composite (`MixerGpu::record_tapped`,
+    `GpuStripTap`). `GpuShow` copies a wanted strip's planes into one of a fixed set of
+    readback lanes (a `ReadbackRing` each, budget 64 MiB, at most one lane per content track).
+    The whole strip is copied, not decimated by a kernel as §2 E7 planned; range and decimation
+    are applied on the CPU like the CPU backend. When fewer lanes than tapped tracks exist,
+    lanes serve the tracks in turn. Copies are paced at 30 Hz per lane and tagged with a
+    per-lane epoch, so a copy that lands after its lane was rebound is dropped. The frame is
+    scaled by opacity × intensity on the CPU after readback. A stopped or muted strip publishes
+    black. Tests: the `gpu_show` lane units and
+    `track_tap_a2.rs::track_tap_streams_one_tracks_output_on_the_gpu` (skips without an
+    adapter; CI installs lavapipe).
+14. **A live value sent just before a recompile installs can be dropped** (known gap): Render
+    discards a `live.set` or `clip.launch` whose epoch is older than the program it is
+    running. It was seen once under load. `clips_a2.rs` waits for the new epoch. The fix
+    (Control re-sends live values when it installs a program) is not done.
+
+## 7. Integration status (both halves together)
+
+Every in-scope §27.6 test runs against the real engine in `tests/real/` and against the mock in
+`tests/e2e/`:
+
+| Test | Real engine (`pnpm e2e:real`) |
+|---|---|
+| 1 mirror equals `doc.snapshot` | `a2.spec` exit 1 |
+| 3 one undo entry in edit mode; none plus the live badge in show mode | `a2.spec` exit 3 |
+| 4 drop mid-gesture: revert in edit mode, held in show mode | `a2.spec` exit 4 |
+| 5 resume within the window, resync after it, idempotent `seq` | `a2.spec` exit 5 (short `--session-keep-s`; a retransmitted `seq` returns the same result and adds no history) |
+| 6 preemption names the holder | `a2.spec` exit 6 ("Held by FOH editor") |
+| 7 show lock switches the other client to Show | `perform.spec` "Show: the show lock refuses another client's edits …" |
+| W7/W8 meters, clip launch, thumbnails | `a2.spec` W7, `perform.spec`, `clips.spec` (neon-garden, once with `--gpu off` and once on the GPU backend) |
+| W9 1-based diagnostics | `patching.spec` (port limit and overlapping pinned run, exact engine strings) |
+
+The real fixtures negotiate `binary.v1`, `presence`, `meters.v1`, `clips.v1` and `resume.v1`.
+`LUX_REQUIRE_GPU=1` (set in CI, which installs lavapipe) makes the GPU runs fail instead of
+falling back to the CPU. The mock's guardrail messages use the engine's exact 1-based strings.
+
+Remaining known gaps: deviations 11 (`Busy` has no message), 12 (a removed track's tap goes
+silent) and 14 (a live value racing a recompile).
+

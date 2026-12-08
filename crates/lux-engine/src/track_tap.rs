@@ -353,7 +353,10 @@ impl<'a> TrackTapWriter<'a> {
     /// every tapped strip is offered every frame).
     pub fn finish(mut self, pixels: usize) {
         for slot in 0..TRACK_SLOTS {
-            if self.slots.get(usize::from(slot)).is_some_and(Option::is_some)
+            if self
+                .slots
+                .get(usize::from(slot))
+                .is_some_and(Option::is_some)
                 && self.hit & (1 << slot) == 0
             {
                 self.publish_black(slot, pixels);

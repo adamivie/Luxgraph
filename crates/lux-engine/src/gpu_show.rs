@@ -74,9 +74,9 @@ use lux_render::gpu::executor::{
     FrameUniform, GpuGraphDesc, GpuGraphRuntime, IoRef, KernelBinding, PixelColumns,
 };
 use lux_render::gpu::frame::unpack_frame;
+use lux_render::gpu::readback::READBACK_DEPTH;
 use lux_render::gpu::remap::{StateGather, upload_remap_table};
 use lux_render::gpu::rt::driver;
-use lux_render::gpu::readback::READBACK_DEPTH;
 use lux_render::gpu::{
     FrameEncoder, GpuContext, GpuRecorder, GpuResource, PipelineCache, ReadbackRing, TransientArena,
 };
@@ -518,7 +518,7 @@ impl GpuShow {
             fx,
             mix,
             pool,
-            mut track_taps,
+            track_taps,
         } = t;
 
         // Mixer control step: which instances play this tick, and the mixer uniforms.
@@ -667,7 +667,7 @@ impl GpuShow {
                 .decode_meters(&self.meter_scratch, &mut self.meters);
             self.have_meters = true;
         }
-        if let Some(w) = track_taps.as_deref_mut() {
+        if let Some(w) = track_taps {
             self.taps.publish(w, mixer);
         }
         self.master.view()
@@ -857,9 +857,15 @@ impl LaneTable {
 enum LaneOutcome {
     Idle,
     /// Publish the newest download of `tag`, if one is ready.
-    Download { slot: u16, strip: u16, tag: u64 },
+    Download {
+        slot: u16,
+        strip: u16,
+        tag: u64,
+    },
     /// Publish black.
-    Black { slot: u16 },
+    Black {
+        slot: u16,
+    },
 }
 
 /// Track preview taps on the GPU backend (M1c A2 E7). Each wanted track slot is served by a
@@ -948,7 +954,11 @@ impl TrackTaps {
                     if ready {
                         unpack_frame(&self.scratch, pixels, &mut self.frame.view_mut());
                         let gain = mixer.values().get(usize::from(strip)).map_or(0.0, |v| {
-                            if v.flash { 1.0 } else { v.opacity * v.intensity }
+                            if v.flash {
+                                1.0
+                            } else {
+                                v.opacity * v.intensity
+                            }
                         });
                         w.publish(slot, self.frame.view(), gain);
                     }
@@ -1508,7 +1518,11 @@ mod tests {
 
     #[test]
     fn lane_budget_scales_with_the_show() {
-        assert_eq!(tap_lanes(812, 3), 3, "small show: one lane per content track");
+        assert_eq!(
+            tap_lanes(812, 3),
+            3,
+            "small show: one lane per content track"
+        );
         assert_eq!(tap_lanes(812, 20), usize::from(TRACK_SLOTS));
         assert_eq!(tap_lanes(812, 0), 0, "no content tracks, no lanes");
         assert_eq!(tap_lanes(1_000_000, 8), 1, "a million pixels: one lane");
@@ -1569,7 +1583,10 @@ mod tests {
         t.assign(&w2, DT / 4.0);
         assert_eq!(t.lanes[0].slot, Some(2));
         assert_eq!(t.lanes[0].strip, 3);
-        assert_ne!(t.lanes[0].tag, before, "copies of the old track are discarded");
+        assert_ne!(
+            t.lanes[0].tag, before,
+            "copies of the old track are discarded"
+        );
         // Unwanted: idle.
         t.assign(&wanted(&[]), DT);
         assert_eq!(t.lanes[0].slot, None);
@@ -1590,7 +1607,11 @@ mod tests {
         assert_eq!(t.offer(5, false), 0, "nothing to copy");
         assert_eq!(t.outcome(0), LaneOutcome::Black { slot: 1 });
         t.assign(&w, DT);
-        assert_eq!(t.outcome(0), LaneOutcome::Black { slot: 1 }, "not offered: black");
+        assert_eq!(
+            t.outcome(0),
+            LaneOutcome::Black { slot: 1 },
+            "not offered: black"
+        );
         // Playing again: a new tag, so a copy from before the stop is never shown.
         t.assign(&w, DT);
         let _ = t.offer(5, true);
