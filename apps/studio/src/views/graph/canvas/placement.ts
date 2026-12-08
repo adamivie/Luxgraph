@@ -22,9 +22,19 @@ export const PLACEMENT_STEP = 24;
 /** Rings searched before giving up and using the requested point. */
 const MAX_RINGS = 60;
 
+/** Moving left (against the data flow) counts this much more than moving right or down. */
+const LEFTWARD_COST = 4;
+
+/** Squared distance of a grid offset, leftward offsets weighted (graphs read left → right). */
+function cost([dx, dy]: readonly [number, number]): number {
+  const wx = dx < 0 ? dx * LEFTWARD_COST : dx;
+  return wx * wx + dy * dy;
+}
+
 /**
  * The top-left of a free `size` rectangle nearest to `at` (Chebyshev rings on
- * a `PLACEMENT_STEP` grid, closest Euclidean candidate first within a ring).
+ * a `PLACEMENT_STEP` grid, cheapest candidate first within a ring, where a
+ * leftward step costs {@link LEFTWARD_COST}× a rightward or vertical one).
  * `occupied(rect)` answers whether any existing card intersects `rect`.
  */
 export function freeSpot(
@@ -41,7 +51,7 @@ export function freeSpot(
       candidates.push([i, -ring], [i, ring]);
       if (i !== -ring && i !== ring) candidates.push([-ring, i], [ring, i]);
     }
-    candidates.sort((a, b) => a[0] * a[0] + a[1] * a[1] - (b[0] * b[0] + b[1] * b[1]) || a[1] - b[1] || a[0] - b[0]);
+    candidates.sort((a, b) => cost(a) - cost(b) || a[1] - b[1] || b[0] - a[0]);
     for (const [cx, cy] of candidates) {
       const x = at[0] + cx * PLACEMENT_STEP;
       const y = at[1] + cy * PLACEMENT_STEP;

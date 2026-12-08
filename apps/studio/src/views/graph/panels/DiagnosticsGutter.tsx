@@ -58,7 +58,7 @@ export function DiagnosticsGutter({ target, diagnostics }: DiagnosticsGutterProp
   };
 
   return (
-    <section className={css.gutter} aria-label="Graph diagnostics">
+    <section className={css.gutter} data-open={open} aria-label="Graph diagnostics">
       <div className={css.gutterHeader}>
         <button
           type="button"

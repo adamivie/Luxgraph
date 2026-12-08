@@ -23,6 +23,12 @@ describe('freeSpot', () => {
     expect(Math.hypot(x + 24, y - 200)).toBeLessThan(card.w + NEW_NODE_SIZE.w + 3 * PLACEMENT_GAP);
   });
 
+  it('prefers the downstream (right-hand) side of a blocking card', () => {
+    const card: Rect = { x: 0, y: 0, w: 216, h: 2000 };
+    const [x] = freeSpot([0, 500], occupiedBy([card]));
+    expect(x).toBeGreaterThanOrEqual(card.w + PLACEMENT_GAP);
+  });
+
   it('finds room in a crowded neighbourhood and is deterministic', () => {
     const rects: Rect[] = [];
     for (let i = 0; i < 5; i += 1) for (let j = 0; j < 5; j += 1) rects.push({ x: i * 260, y: j * 320, w: 216, h: 300 });

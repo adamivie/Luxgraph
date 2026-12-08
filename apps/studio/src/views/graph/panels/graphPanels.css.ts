@@ -41,6 +41,8 @@ export const inspector = style({
   flexDirection: 'column',
   gap: '10px',
   minWidth: 0,
+  // The header reflows on the container's width (the inspector panel is resizable).
+  containerType: 'inline-size',
 });
 
 export const inspectorHeader = style([
@@ -51,6 +53,10 @@ export const inspectorHeader = style([
     alignItems: 'center',
     gap: '8px',
     padding: '8px 10px',
+    '@container': {
+      // Narrow inspector: name on the first row, the actions on a row of their own.
+      '(max-width: 380px)': { gridTemplateColumns: 'auto minmax(0, 1fr)' },
+    },
   },
 ]);
 
@@ -79,7 +85,13 @@ export const typeLine = style({
   whiteSpace: 'nowrap',
 });
 
-export const headerActions = style({ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' });
+export const headerActions = style({
+  display: 'flex',
+  alignItems: 'center',
+  gap: '6px',
+  flexWrap: 'wrap',
+  '@container': { '(max-width: 380px)': { gridColumn: '1 / -1' } },
+});
 
 export const categoryChip = style({
   display: 'inline-grid',
@@ -504,7 +516,19 @@ export const presetAdd = style([presetPad, { minWidth: '44px', justifyContent: '
 
 // ------------------------------------------------------------------ diagnostics
 
-export const gutter = style({ display: 'flex', flexDirection: 'column', gap: '4px', minHeight: 0 });
+/**
+ * A side column next to the canvas with a fixed width: long engine messages wrap inside it and
+ * never squeeze the canvas (collapsed: just the header).
+ */
+export const gutter = style({
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '4px',
+  minHeight: 0,
+  flex: '0 0 auto',
+  width: 'clamp(200px, 28%, 300px)',
+  selectors: { '&[data-open="false"]': { width: 'auto' } },
+});
 
 export const gutterHeader = style({ display: 'flex', alignItems: 'center', gap: '8px' });
 
@@ -516,7 +540,7 @@ export const gutterList = style({
   flexDirection: 'column',
   gap: '4px',
   overflowY: 'auto',
-  maxHeight: '220px',
+  minHeight: 0,
 });
 
 export const gutterItem = style([
@@ -527,6 +551,7 @@ export const gutterItem = style([
     gap: '4px 8px',
     padding: '6px 8px',
     fontSize: vars.type.ui.size.sm,
+    overflowWrap: 'anywhere',
   },
 ]);
 
