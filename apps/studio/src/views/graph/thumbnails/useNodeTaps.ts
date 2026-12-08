@@ -4,7 +4,10 @@
  * {thumb: [192, 108]} | "scalar"}}`, one lease per tap through
  * `EngineClient.openStream`), parses frames (`parseTapImage`), blooms them
  * and feeds the `ThumbnailCache`. Decisions run on a 250 ms timer, never per
- * frame, and apply only after the viewport settled (`decideTaps`).
+ * frame, and apply only after the viewport settled (`decideTaps`). Blooms go
+ * through one window-wide {@link BloomQueue}: latest frame per node, round
+ * robin, at most a quarter of the main thread (software GL would otherwise
+ * starve the UI and the decisions themselves).
  *
  * One {@link TapHub} per window (`tapHubFor(services)`) owns the cache, the
  * open set and the busy set, so the node cards inside the canvas and the
@@ -46,6 +49,7 @@ import {
   THUMBNAIL_BLOOM,
   THUMBNAIL_BLOOM_LOW_FX,
 } from './bloomCompositor';
+import { BloomQueue, type BloomQueueTimers } from './bloomQueue';
 import { imageLuminance, isTapImageError, parseTapImage } from './imageFrame';
 import { decideTaps, DECISION_INTERVAL_MS, desiredTaps, type TapCandidate } from './tapScheduler';
 import { SnapshotStore, ThumbnailCache, thumbKey } from './thumbnailCache';
@@ -64,6 +68,12 @@ export interface NodeTapsState {
   readonly open: ReadonlySet<EntityId>;
   readonly busy: ReadonlySet<EntityId>;
   readonly cache: ThumbnailCache;
+  /**
+   * Bumped when a key gets its first cache entry. The cache notifies per key, but a view that
+   * renders differently with and without an entry (the card's empty placeholder) re-renders on the
+   * hub snapshot, and a first bitmap can arrive after the last open/busy change.
+   */
+  readonly filled: number;
 }
 
 /** How an output previews (07 §8.6): image tap, scalar tap, or none (Texture: `W01-NODE-TAP`). */
@@ -177,12 +187,12 @@ export class TapHub {
   private readonly open = new Map<EntityId, OpenTap>();
   private readonly busyAt = new Map<EntityId, number>();
   private readonly listeners = new Set<() => void>();
-  private readonly inFlight = new Set<EntityId>();
-  private readonly pendingFrame = new Map<EntityId, Uint8Array>();
+  /** Blooms waiting for the main-thread budget (live frames and restored snapshots). */
+  private readonly blooms: BloomQueue;
   private readonly lastSnapshot = new Map<EntityId, number>();
   /** Preview port per node (candidates and restored snapshots), for `nodeKey`. */
   private readonly ports = new Map<EntityId, string>();
-  private snapshot: NodeTapsState = { open: new Set(), busy: new Set(), cache: this.cache };
+  private snapshot: NodeTapsState = { open: new Set(), busy: new Set(), cache: this.cache, filled: 0 };
   private transport: TapTransport | null = null;
   private unsubError: (() => void) | null = null;
   private context: TapContext | null = null;
@@ -196,9 +206,11 @@ export class TapHub {
       readonly now?: () => number;
       readonly snapshots?: SnapshotStore | null;
       readonly compositor?: () => BloomCompositor;
+      readonly timers?: BloomQueueTimers;
     } = {},
   ) {
     this.now = opts.now ?? (() => performance.now());
+    this.blooms = new BloomQueue({ now: this.now, ...(opts.timers === undefined ? {} : { timers: opts.timers }) });
     this.snapshots = opts.snapshots ?? null;
     this.makeCompositor = opts.compositor ?? createBloomCompositor;
   }
@@ -314,21 +326,27 @@ export class TapHub {
       this.ports.set(node, port);
       const key = this.keyOf(node, port);
       if (this.cache.get(key) !== undefined) continue;
+      // A live frame (or a restore) already waiting for this node wins.
+      if (this.blooms.has(node)) continue;
       const img = this.snapshots.load(ctx.graph, node);
       if (img === null) continue;
-      void this.bloomer()
-        .bloom(img, getFxMode() === 'low' ? THUMBNAIL_BLOOM_LOW_FX : THUMBNAIL_BLOOM)
-        .then(
-          (bmp) => {
-            if (this.cache.get(key) !== undefined) {
-              bmp.close();
-              return;
-            }
-            this.cache.put(key, bmp, this.now(), imageLuminance(img));
-            this.cache.pause(key);
-          },
-          () => undefined,
-        );
+      this.blooms.submit(node, () =>
+        this.bloomer()
+          .bloom(img, getFxMode() === 'low' ? THUMBNAIL_BLOOM_LOW_FX : THUMBNAIL_BLOOM)
+          .then(
+            (bmp) => {
+              if (this.cache.get(key) !== undefined) {
+                bmp.close();
+                return;
+              }
+              this.fill(key, () => {
+                this.cache.put(key, bmp, this.now(), imageLuminance(img));
+                this.cache.pause(key);
+              });
+            },
+            () => undefined,
+          ),
+      );
     }
   }
 
@@ -342,44 +360,39 @@ export class TapHub {
     const img = parseTapImage(payload);
     if (isTapImageError(img)) return;
     if (img.kind === 'scalar') {
-      if (preview === 'scalar') this.cache.putScalar(key, this.now(), img.value);
-      return;
-    }
-    // One bloom in flight per node; newer frames replace the waiting one (latest wins).
-    if (this.inFlight.has(node)) {
-      this.pendingFrame.set(node, payload.slice());
-      return;
-    }
-    this.inFlight.add(node);
-    const settle = (): void => {
-      this.inFlight.delete(node);
-      const next = this.pendingFrame.get(node);
-      if (next !== undefined) {
-        this.pendingFrame.delete(node);
-        this.onPayload(node, key, preview, next);
+      if (preview === 'scalar') {
+        const value = img.value;
+        this.fill(key, () => {
+          this.cache.putScalar(key, this.now(), value);
+        });
       }
-    };
-    void this.bloomer()
-      .bloom(img, getFxMode() === 'low' ? THUMBNAIL_BLOOM_LOW_FX : THUMBNAIL_BLOOM)
-      .then(
-        (bmp) => {
-          if (this.open.get(node)?.key !== key) bmp.close();
-          else {
+      return;
+    }
+    // Latest frame wins: a frame still waiting for the bloom budget is replaced (the parsed image
+    // owns a copy of its texels, so the transport's buffer is not retained).
+    this.blooms.submit(node, () =>
+      this.bloomer()
+        .bloom(img, getFxMode() === 'low' ? THUMBNAIL_BLOOM_LOW_FX : THUMBNAIL_BLOOM)
+        .then(
+          (bmp) => {
+            if (this.open.get(node)?.key !== key) {
+              bmp.close();
+              return;
+            }
             const at = this.now();
-            this.cache.put(key, bmp, at, imageLuminance(img));
+            this.fill(key, () => {
+              this.cache.put(key, bmp, at, imageLuminance(img));
+            });
             const ctx = this.context;
             const last = this.lastSnapshot.get(node);
             if (this.snapshots !== null && ctx !== null && (last === undefined || at - last >= SNAPSHOT_EVERY_MS)) {
               this.lastSnapshot.set(node, at);
               this.snapshots.save(ctx.graph, node, img);
             }
-          }
-          settle();
-        },
-        () => {
-          settle();
-        },
-      );
+          },
+          () => undefined,
+        ),
+    );
   }
 
   /** Releases a tap at once; its bitmap stays, greyed as paused (07 §8.6: never blank). */
@@ -387,13 +400,22 @@ export class TapHub {
     const t = this.open.get(node);
     if (t === undefined) return;
     this.open.delete(node);
-    this.pendingFrame.delete(node);
+    this.blooms.cancel(node);
     t.lease.release({ immediate: true });
     this.cache.pause(t.key);
   }
 
   private closeAll(): void {
     for (const node of [...this.open.keys()]) this.closeTap(node);
+  }
+
+  /** Runs a cache write; publishes a new snapshot when it gave `key` its first entry. */
+  private fill(key: string, write: () => void): void {
+    const had = this.cache.get(key) !== undefined;
+    write();
+    if (had || this.cache.get(key) === undefined) return;
+    this.snapshot = { ...this.snapshot, filled: this.snapshot.filled + 1 };
+    for (const l of [...this.listeners]) l();
   }
 
   private publish(): void {
@@ -403,12 +425,13 @@ export class TapHub {
     for (const [n, at] of this.busyAt) if (now - at < 60_000) busy.add(n);
     const prev = this.snapshot;
     if (sameSet(prev.open, open) && sameSet(prev.busy, busy)) return;
-    this.snapshot = { open, busy, cache: this.cache };
+    this.snapshot = { open, busy, cache: this.cache, filled: prev.filled };
     for (const l of [...this.listeners]) l();
   }
 
   dispose(): void {
     this.attach(null);
+    this.blooms.clear();
     this.context = null;
     this.compositor?.dispose();
     this.compositor = null;

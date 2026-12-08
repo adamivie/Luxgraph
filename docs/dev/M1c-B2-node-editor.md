@@ -412,6 +412,15 @@ specialised by `unit`:
 * **Bloom** (07 §7.10): a 2-level pass (threshold 0.8, radii 4/10 px, intensity 0.6) in one
   WebGL2 context per editor. Low-FX uses 1 level. Without WebGL2 the thumbnails are shown
   un-bloomed, and VD-5 records the skip.
+* **Bloom budget** (`thumbnails/bloomQueue.ts`): every bloom ends in a synchronous round trip
+  to the GPU process (`transferToImageBitmap`). That is well under 1 ms on a GPU but 5–15 ms
+  under software GL (SwiftShader on CI and VMs), where 8 taps × 15 Hz saturated the main thread
+  (timers seconds late, the 250 ms decisions stalled, 07 §27.6 test 8 timed out on CI). Blooms
+  therefore go through one window-wide queue: the latest frame per node, served round robin,
+  one at a time, spaced so that they take at most 25 % of the main thread (moving average of
+  their measured cost). On a GPU nothing is dropped; under software GL each thumbnail updates
+  at a few Hz and the UI stays responsive. The hub publishes a new snapshot when a node gets
+  its first bitmap, so the card swaps its empty placeholder for the canvas.
 
 ### 4.4 Code-editor seam for `user.shader` nodes
 
