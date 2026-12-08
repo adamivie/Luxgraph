@@ -277,6 +277,12 @@ pub struct StudioArgs {
     /// (CPU only) or `require` (fail without a GPU), as for `run`.
     #[arg(long, value_enum)]
     pub gpu: Option<GpuMode>,
+    /// Desktop shell mode (07 §2.2): as `run --sidecar` (runtime file, one JSON line on
+    /// stdout, own process group) with the project resolved as above, and without serving
+    /// or announcing the web app (the shell bundles the Studio). `--studio-dir` still serves
+    /// one.
+    #[arg(long)]
+    pub sidecar: bool,
 }
 
 /// What `run` does once the engine serves (set by `studio`, not a command-line flag).
@@ -313,7 +319,7 @@ impl StudioArgs {
             } else {
                 Some(self.port)
             },
-            sidecar: false,
+            sidecar: self.sidecar,
             print_token: false,
             safe_mode: self.safe_mode,
             force_unlock: self.force_unlock,
@@ -321,11 +327,11 @@ impl StudioArgs {
             stall_after_ms: 500,
             stall_fade_ms: 2000,
             web: self.web.clone(),
-            web_ui: true,
+            web_ui: !self.sidecar,
             launch: Launch {
-                announce: true,
-                open: self.open,
-                require_studio: true,
+                announce: !self.sidecar,
+                open: self.open && !self.sidecar,
+                require_studio: !self.sidecar,
             },
         }
     }
@@ -781,6 +787,19 @@ mod tests {
         assert!(run.serves() && run.web_ui);
         assert_eq!(run.port, Some(lux_api::server::DEFAULT_PORT));
         assert!(run.launch.announce && run.launch.require_studio && !run.launch.open);
+        assert!(!run.sidecar);
+
+        // Desktop shell mode: default project, runtime file and announce line, no web app.
+        let cli =
+            Cli::try_parse_from(["lux-engine", "studio", "--sidecar", "--port", "0"]).unwrap();
+        let Command::Studio(a) = cli.command else {
+            panic!("studio")
+        };
+        assert!(a.sidecar && a.project.is_none());
+        let run = a.to_run(PathBuf::from("p"));
+        assert!(run.sidecar && run.serves() && !run.web_ui);
+        assert_eq!(run.port, Some(0));
+        assert_eq!(run.launch, Launch::default());
 
         let cli = Cli::try_parse_from([
             "lux-engine",
