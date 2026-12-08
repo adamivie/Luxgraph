@@ -65,11 +65,7 @@ async function historyKey(page: Page, key: 'Control+z' | 'Control+Shift+z'): Pro
   await page.keyboard.press(key);
 }
 
-test('stage edits: geometry fast path, topology remap, undo/redo, save and reopen', async ({
-  page,
-  engine,
-  probe,
-}) => {
+test('stage edits: geometry fast path, topology remap, undo/redo, save and reopen', async ({ page, engine, probe }) => {
   const errors = trackErrors(page);
   await openStudio(page, engine, 'stage');
   const vp = viewport(page);
@@ -83,7 +79,9 @@ test('stage edits: geometry fast path, topology remap, undo/redo, save and reope
   await expect(vp).toHaveAttribute('data-geom', String(start.geom));
 
   // Geometry: move the roofline up by half a metre from the inspector.
-  await tree(page).getByRole('treeitem', { name: /^Roofline/ }).click();
+  await tree(page)
+    .getByRole('treeitem', { name: /^Roofline/ })
+    .click();
   await expect(page.getByLabel('Prop name')).toHaveValue('Roofline');
   await typeValue(page, page.getByRole('spinbutton', { name: 'Position Y' }), '3.5');
   await expect.poll(() => probe.docGet(ROOF_Y), { message: 'the engine applies the transform' }).toBe(3.5);
@@ -148,7 +146,9 @@ test('stage edits: geometry fast path, topology remap, undo/redo, save and reope
   await dialog.getByLabel('Project path on the engine').fill(engine.project);
   await dialog.getByRole('button', { name: 'Open' }).click();
   await expect(dialog).toHaveCount(0);
-  await expect.poll(() => probe.frame?.count, { message: 'the reopened project renders 200 roof nodes' }).toBe(remapped);
+  await expect
+    .poll(() => probe.frame?.count, { message: 'the reopened project renders 200 roof nodes' })
+    .toBe(remapped);
   await expect(tree(page).getByRole('treeitem', { name: /^Roofline 1 · 200/ })).toBeVisible();
   await expect(vp.getByText(`${remapped.toLocaleString('en-US')} px`)).toBeVisible();
   await expect(page.getByRole('list', { name: 'Undo history' })).toHaveCount(0);
@@ -188,8 +188,6 @@ test('the 3D preview draws the engine’s live pixels', async ({ page, engine, p
   await expect.poll(() => probe.brightness).toBe(0);
   await page.keyboard.press('Control+1');
   await expect(viewport(page).getByText('Live', { exact: true })).toBeVisible({ timeout: 20_000 });
-  await expect
-    .poll(() => viewportGlow(page), { message: 'dark LEDs darken the viewport' })
-    .toBeLessThan(lit * 0.1);
+  await expect.poll(() => viewportGlow(page), { message: 'dark LEDs darken the viewport' }).toBeLessThan(lit * 0.1);
   expect(errors).toEqual([]);
 });
