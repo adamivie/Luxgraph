@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { type Locator, type Page } from '@playwright/test';
 
 import { decodePng } from './fixtures/png';
-import { EngineProbe } from './fixtures/probe';
+import { FIRST_LIGHT_PIXELS } from './fixtures/engine';
+import { EngineProbe, sumRange } from './fixtures/probe';
 import {
   expect,
   expectLive,
@@ -85,6 +86,15 @@ async function wires(probe: EngineProbe, graph = G): Promise<string[]> {
   });
 }
 
+/** A document value, or `null` while the path does not exist yet (a param still at its default). */
+async function docValue(probe: EngineProbe, path: string): Promise<unknown> {
+  try {
+    return await probe.docGet(path);
+  } catch {
+    return null;
+  }
+}
+
 /** The node ids of graph `G` on the engine. */
 async function nodeIds(probe: EngineProbe): Promise<string[]> {
   return Object.keys(rec(await probe.docGet(`/graphs/${G}/nodes`)));
@@ -104,10 +114,22 @@ async function litShare(thumb: Locator): Promise<number> {
 /** Sum of the latest master frame's channel bytes (null before the first frame). */
 const masterSum = (probe: EngineProbe): number | null => probe.frame?.sum ?? null;
 
+/**
+ * Sum over the roofline's pixels (the first 300): only "Rainbow chase" lights them; the matrix
+ * also gets "Matrix sparkle" (app.spec.ts).
+ */
+const roofSum = (probe: EngineProbe): number | null => {
+  const f = probe.frame;
+  return f?.count === FIRST_LIGHT_PIXELS ? sumRange(f, 0, 300) : null;
+};
+
 /** Opens First Light's "Rainbow chase" track graph from Perform (track pick → Content). */
 async function openTrackGraph(page: Page): Promise<void> {
   await page.keyboard.press('Control+3');
-  await page.getByRole('region', { name: 'Tracks' }).getByRole('button', { name: /^Rainbow chase/ }).click();
+  await page
+    .getByRole('region', { name: 'Tracks' })
+    .getByRole('button', { name: /^Rainbow chase/ })
+    .click();
   await page.keyboard.press('Control+2');
   await expect(canvasOf(page)).toBeVisible();
 }
@@ -129,7 +151,9 @@ test('track graph from Perform: palette + auto converter, params of five kinds, 
   await expect(path.getByText('Clip instance')).toBeVisible();
   await expect(page.getByText('4 nodes · 3 wires · Content')).toBeVisible();
   // The compiler's own converter on the output wire is shown as a glyph.
-  await expect(page.getByRole('button', { name: /^Converter Rasterize on wire Chase over rainbow out → Out in/ })).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: /^Converter Rasterize on wire Chase over rainbow out → Out in/ }),
+  ).toBeVisible();
 
   // Live thumbnails (node_tap streams): lit pixels from the engine (VD-5: light is the content).
   const rainbowThumb = card(page, 'Rainbow').getByRole('img', { name: 'Rainbow preview' });
@@ -171,7 +195,10 @@ test('track graph from Perform: palette + auto converter, params of five kinds, 
   const diagnostics = async (): Promise<string[]> => {
     const r = rec(await probe.call('graph.diagnostics', { graph: G }));
     const list = Array.isArray(r['diagnostics']) ? (r['diagnostics'] as unknown[]) : [];
-    return list.map((d) => rec(rec(d)['diagnostic'])).filter((d) => d['severity'] === 'Error').map((d) => String(d['code']));
+    return list
+      .map((d) => rec(rec(d)['diagnostic']))
+      .filter((d) => d['severity'] === 'Error')
+      .map((d) => String(d['code']));
   };
   await expect.poll(diagnostics, { message: 'the edited graph compiles without errors' }).toEqual([]);
 
@@ -183,12 +210,12 @@ test('track graph from Perform: palette + auto converter, params of five kinds, 
   await radius.press('Enter');
   await inspector(page).getByRole('textbox', { name: 'Radius value' }).fill('8');
   await page.keyboard.press('Enter');
-  await expect.poll(() => probe.docGet(nodePath(blur, '/params/radius'))).toBe(8);
+  await expect.poll(() => docValue(probe, nodePath(blur, '/params/radius'))).toBe(8);
 
   // bool + colour (Chase).
   await selectNode(page, 'Chase');
   await inspector(page).getByRole('button', { name: 'Beat sync' }).click();
-  await expect.poll(() => probe.docGet(nodePath(CHASE, '/params/sync'))).toBe(true);
+  await expect.poll(() => docValue(probe, nodePath(CHASE, '/params/sync'))).toBe(true);
   const swatch = inspector(page).getByRole('button', { name: /^Colour: / });
   await swatch.click();
   await expect(swatch).toHaveAttribute('aria-expanded', 'true');
@@ -197,35 +224,39 @@ test('track graph from Perform: palette + auto converter, params of five kinds, 
   await lightness.press('Home');
   await page.keyboard.press('Escape');
   await expect
-    .poll(async () => {
-      const c = await probe.docGet(nodePath(CHASE, '/params/color'));
-      return Array.isArray(c) ? Math.max(...c.slice(0, 3).map(Number)) : -1;
-    }, { message: 'the chase colour goes dark' })
+    .poll(
+      async () => {
+        const c = await docValue(probe, nodePath(CHASE, '/params/color'));
+        return Array.isArray(c) ? Math.max(...c.slice(0, 3).map(Number)) : -1;
+      },
+      { message: 'the chase colour goes dark' },
+    )
     .toBeLessThan(0.05);
 
-  // enum + float (Blend, now off the output path), then Rainbow intensity to 0 → black output.
+  // enum + float (Blend, now off the output path), then Rainbow intensity to 0 → the
+  // roofline (lit by this track alone) goes black.
   await selectNode(page, 'Chase over rainbow');
   await inspector(page).getByRole('radio', { name: 'Add' }).click();
-  await expect.poll(() => probe.docGet(nodePath(BLEND, '/params/mode'))).toBe('add');
+  await expect.poll(() => docValue(probe, nodePath(BLEND, '/params/mode'))).toBe('add');
   const opacity = inspector(page).getByRole('slider', { name: 'Opacity' });
   await opacity.focus();
   await opacity.press('Home');
-  await expect.poll(() => probe.docGet(nodePath(BLEND, '/params/opacity'))).toBe(0);
+  await expect.poll(() => docValue(probe, nodePath(BLEND, '/params/opacity'))).toBe(0);
   await selectNode(page, 'Rainbow');
   const intensity = inspector(page).getByRole('slider', { name: 'Intensity' });
   await intensity.focus();
   await intensity.press('Home');
-  await expect.poll(() => probe.docGet(nodePath(RAINBOW, '/params/intensity'))).toBe(0);
-  await expect.poll(() => masterSum(probe), { message: 'the output goes black' }).toBe(0);
+  await expect.poll(() => docValue(probe, nodePath(RAINBOW, '/params/intensity'))).toBe(0);
+  await expect.poll(() => roofSum(probe), { message: 'the output goes black' }).toBe(0);
 
   // Undo (the intensity edit) brings the light back; redo takes it away again.
   const history = page.getByRole('region', { name: 'Bottom panels' });
   await history.getByRole('button', { name: 'Undo', exact: true }).click();
-  await expect.poll(() => probe.docGet(nodePath(RAINBOW, '/params/intensity'))).toBe(0.6);
-  await expect.poll(() => masterSum(probe), { message: 'undo relights the output' }).toBeGreaterThan(0);
+  await expect.poll(() => docValue(probe, nodePath(RAINBOW, '/params/intensity'))).toBe(0.6);
+  await expect.poll(() => roofSum(probe), { message: 'undo relights the output' }).toBeGreaterThan(0);
   await history.getByRole('button', { name: 'Redo', exact: true }).click();
-  await expect.poll(() => probe.docGet(nodePath(RAINBOW, '/params/intensity'))).toBe(0);
-  await expect.poll(() => masterSum(probe), { message: 'redo darkens it again' }).toBe(0);
+  await expect.poll(() => docValue(probe, nodePath(RAINBOW, '/params/intensity'))).toBe(0);
+  await expect.poll(() => roofSum(probe), { message: 'redo darkens it again' }).toBe(0);
   expect(errors).toEqual([]);
 });
 
@@ -282,9 +313,9 @@ test('subgraph enter/edit/exit, graph preset save + recall, save, reopen and eng
   const opacity = inspector(page).getByRole('slider', { name: 'Opacity' });
   await opacity.focus();
   await opacity.press('Home');
-  await expect.poll(() => probe.docGet(nodePath(BLEND, '/params/opacity'))).toBe(0);
+  await expect.poll(() => docValue(probe, nodePath(BLEND, '/params/opacity'))).toBe(0);
   await pad.click();
-  await expect.poll(() => probe.docGet(nodePath(BLEND, '/params/opacity'))).toBe(0.8);
+  await expect.poll(() => docValue(probe, nodePath(BLEND, '/params/opacity'))).toBe(0.8);
 
   // Save: the subgraph and the preset land in the graph file.
   await expect(projectButton(page)).toHaveAccessibleName('Project: First Light (unsaved changes)');
@@ -297,13 +328,13 @@ test('subgraph enter/edit/exit, graph preset save + recall, save, reopen and eng
   // An unsaved edit, then reopen from disk: the saved graph returns, the edit is gone.
   await selectNode(page, 'Rainbow');
   await page.getByRole('button', { name: 'Bypass Rainbow' }).first().click();
-  await expect.poll(() => probe.docGet(nodePath(RAINBOW, '/bypass'))).toBe(true);
+  await expect.poll(() => docValue(probe, nodePath(RAINBOW, '/bypass'))).toBe(true);
   await palette(page, 'Open project');
   const open = page.getByRole('dialog', { name: 'Open project' });
   await open.getByLabel('Project path on the engine').fill(engine.project);
   await open.getByRole('button', { name: 'Open' }).click();
   await expect(open).toHaveCount(0);
-  await expect.poll(() => probe.docGet(nodePath(RAINBOW, '/bypass'))).toBe(false);
+  await expect.poll(() => docValue(probe, nodePath(RAINBOW, '/bypass'))).toBe(false);
   await page.keyboard.press('Control+2');
   await expect(canvasOf(page)).toBeVisible();
   await expect(page.locator(`[aria-roledescription="node"][data-node="${host}"]`)).toBeVisible();
@@ -326,7 +357,9 @@ test('subgraph enter/edit/exit, graph preset save + recall, save, reopen and eng
   const after = await EngineProbe.connect(engine);
   try {
     expect(rec(await after.docGet(nodePath(host)))['subgraph']).toBeTruthy();
-    await expect.poll(() => masterSum(after), { message: 'the relaunched engine renders the saved graph' }).toBeGreaterThan(0);
+    await expect
+      .poll(() => masterSum(after), { message: 'the relaunched engine renders the saved graph' })
+      .toBeGreaterThan(0);
     expect(after.errors).toEqual([]);
   } finally {
     after.close();

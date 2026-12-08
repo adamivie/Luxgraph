@@ -31,7 +31,8 @@ describe('freeSpot', () => {
 
   it('finds room in a crowded neighbourhood and is deterministic', () => {
     const rects: Rect[] = [];
-    for (let i = 0; i < 5; i += 1) for (let j = 0; j < 5; j += 1) rects.push({ x: i * 260, y: j * 320, w: 216, h: 300 });
+    for (let i = 0; i < 5; i += 1)
+      for (let j = 0; j < 5; j += 1) rects.push({ x: i * 260, y: j * 320, w: 216, h: 300 });
     const a = freeSpot([500, 600], occupiedBy(rects));
     expect(freeSpot([500, 600], occupiedBy(rects))).toEqual(a);
     const placed: Rect = { x: a[0], y: a[1], w: NEW_NODE_SIZE.w, h: NEW_NODE_SIZE.h };

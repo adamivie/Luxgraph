@@ -568,8 +568,10 @@ export function GraphCanvas({
   const openPaletteFree = useCallback(
     (at: readonly [number, number] | null, fromPort: PortEnd | null) => {
       const { indexed: ix, viewport: v, size: sz } = latest.current;
-      const want: readonly [number, number] =
-        at ?? [v.x + sz.w / 2 / v.zoom - NEW_NODE_SIZE.w / 2, v.y + sz.h / 2 / v.zoom - NEW_NODE_SIZE.h / 2];
+      const want: readonly [number, number] = at ?? [
+        v.x + sz.w / 2 / v.zoom - NEW_NODE_SIZE.w / 2,
+        v.y + sz.h / 2 / v.zoom - NEW_NODE_SIZE.h / 2,
+      ];
       store.getState().openPalette(
         freeSpot(want, (area) => ix.index.query(area).length > 0),
         fromPort,
