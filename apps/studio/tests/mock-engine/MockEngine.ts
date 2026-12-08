@@ -64,6 +64,8 @@ import { encodeMessage, encodeValuesPayload, KIND, type ValuesEntry } from './lx
 import { expandPatchCommand, MockPatchService, PatchError } from './mockPatch';
 import { expandMixerCommand, metersOf } from './mockMixer';
 import { expandStageCommand, stageBufferMap, stageGeometry, stagePointsCsv, touchesLayout } from './mockStage';
+import { expandGraphCommand } from './mockGraph';
+import { BUSY_CODE, BUSY_DATA, graphQuery, tapFramePayload, tapSlotsFull } from './mockGraphApi';
 
 type Json = unknown;
 
@@ -470,6 +472,38 @@ export class MockEngine {
     }
   }
 
+  /** Open `node_tap` streams across every session (the engine's preview slots are global). */
+  openNodeTaps(): number {
+    let n = 0;
+    for (const s of this.sessions.values()) for (const st of s.streams.values()) if (st.kind === 'node_tap') n += 1;
+    return n;
+  }
+
+  /** Emits frame `seq` on every open `node_tap` stream (or only stream `only`): deterministic kind-3 images. */
+  emitNodeTaps(seq = 0, only?: number): void {
+    for (const c of this.conns) {
+      for (const [id, st] of c.session?.streams ?? []) {
+        if (st.kind !== 'node_tap' || (only !== undefined && id !== only)) continue;
+        this.sendBinary(
+          encodeMessage(
+            {
+              kind: KIND.nodeTap,
+              flags: 1,
+              streamId: id,
+              seq,
+              epochLo: this.epoch,
+              frameTimeNs: 0n,
+              chunkIndex: 0,
+              chunkCount: 1,
+            },
+            tapFramePayload(st.params, seq),
+          ),
+          c,
+        );
+      }
+    }
+  }
+
   /** Emits a `values` frame on every open values stream. */
   emitValues(entries: readonly ValuesEntry[], seq = 0): void {
     const payload = encodeValuesPayload(entries);
@@ -695,9 +729,16 @@ export class MockEngine {
         return {};
       }
       case 'stream.open': {
+        // Node taps share the engine-wide preview slots (panels agent, mockGraphApi.ts).
+        if (p['kind'] === 'node_tap' && tapSlotsFull(this.openNodeTaps()))
+          throw new RpcFailure(BUSY_CODE, 'busy: every preview slot is in use', BUSY_DATA);
         const id = this.nextStream++;
         this.sessionOf(c).streams.set(id, { kind: String(p['kind']), params: p['params'], forceKeyframes: 0 });
         // After the reply: the client knows the stream id before the first frame.
+        if (p['kind'] === 'node_tap')
+          setTimeout(() => {
+            this.emitNodeTaps(0, id);
+          }, 0);
         if (p['kind'] === 'values' && this.o.valuesOnOpen === true)
           setTimeout(() => {
             this.emitAllValues();
@@ -807,6 +848,14 @@ export class MockEngine {
       case 'output.wire_byte':
       case 'output.color_order.apply':
         return this.patchRequest(method, p, c);
+      case 'graph.types':
+      case 'graph.diagnostics':
+      case 'graph.node_types':
+        try {
+          return graphQuery(method, this.doc, p, this.epoch);
+        } catch (err) {
+          throw RpcFailure.notFound('graph', err instanceof Error ? err.message : String(p['graph']));
+        }
       default:
         throw new RpcFailure(-32601, `method not found: ${method}`, { code: 'MethodNotFound', method });
     }
@@ -1127,7 +1176,11 @@ export class MockEngine {
     if (cached !== undefined) return cached;
     if (this.readOnly) throw RpcFailure.forbidden('doc.edit (the project is read-only)');
     const commands = Array.isArray(p['commands']) ? p['commands'] : [];
-    if (commands.some((cmd) => isRec(cmd) && (cmd['kind'] === 'stage' || cmd['kind'] === 'mixer')))
+    if (
+      commands.some(
+        (cmd) => isRec(cmd) && (cmd['kind'] === 'stage' || cmd['kind'] === 'mixer' || cmd['kind'] === 'graph'),
+      )
+    )
       return this.applyStage(p, c, commands);
     const sets = commands.map((cmd, index) => {
       if (!isRec(cmd) || cmd['kind'] !== 'set' || !isRec(cmd['args']) || typeof cmd['args']['path'] !== 'string')
@@ -1173,6 +1226,7 @@ export class MockEngine {
             const args = isRec(cmd) ? cmd['args'] : null;
             expanded =
               expandMixerCommand(this.doc, cmd) ??
+              expandGraphCommand(this.doc, cmd) ??
               expandPatchCommand(this.doc, args) ??
               expandStageCommand(this.doc, args);
           } catch (err) {

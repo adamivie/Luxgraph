@@ -28,6 +28,8 @@ export type SelRef =
   | { readonly k: 'track'; readonly id: string }
   | { readonly k: 'controller'; readonly id: string }
   | { readonly k: 'graph'; readonly id: string }
+  /** A node of a graph (`graph` = the document graph; inline subgraph nodes carry the root graph). */
+  | { readonly k: 'node'; readonly id: string; readonly graph: string }
   | { readonly k: 'prop'; readonly id: string }
   | { readonly k: 'group'; readonly id: string }
   | { readonly k: 'assembly'; readonly id: string }

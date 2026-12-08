@@ -15,19 +15,19 @@
       "ty": "lux.sel.by_tag@1",
       "label": "Matrix pixels",
       "params": { "tag": "matrix" },
-      "pos": [0, 160]
+      "pos": [0, 300]
     },
     "01JFG000000000000000ND0013": {
       "id": "01JFG000000000000000ND0013",
       "ty": "lux.comp.selection_mask@1",
       "label": "Mask to matrix",
-      "pos": [240, 80]
+      "pos": [320, 150]
     },
     "01JFG000000000000000ND0014": {
       "id": "01JFG000000000000000ND0014",
       "ty": "lux.struct.graph_output@1",
       "label": "Out",
-      "pos": [480, 80]
+      "pos": [640, 190]
     }
   },
   "edges": {

@@ -22,20 +22,20 @@
         "speed": 40.0,
         "color": [1.0, 0.85, 0.6]
       },
-      "pos": [0, 160]
+      "pos": [0, 400]
     },
     "01JFG000000000000000ND0003": {
       "id": "01JFG000000000000000ND0003",
       "ty": "lux.comp.blend@1",
       "label": "Chase over rainbow",
       "params": { "mode": "screen", "opacity": 0.8 },
-      "pos": [240, 80]
+      "pos": [320, 200]
     },
     "01JFG000000000000000ND0004": {
       "id": "01JFG000000000000000ND0004",
       "ty": "lux.struct.graph_output@1",
       "label": "Out",
-      "pos": [480, 80]
+      "pos": [640, 240]
     }
   },
   "edges": {

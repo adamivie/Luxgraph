@@ -553,9 +553,15 @@ export type GraphDiagnosticsResult = {
 	diagnostics: GraphDiagnosticInfo[],
 };
 
-/**  `graph.node_types` params (M1c-B1 §8): node type descriptors for the editor. */
+/**
+ *  `graph.node_types` params (M1c-B1 §8, 07 §8.2 catalogue): node type descriptors for the
+ *  editor.
+ */
 export type GraphNodeTypesParams = {
-	/**  Graph whose shader node types are included (built-in types only if absent). */
+	/**
+	 *  Graph whose shader node types (`user.shader:<sha256>`, 02 §10) are included, also those
+	 *  inside its inline subgraphs (built-in types only if absent).
+	 */
 	graph?: string | null,
 };
 
@@ -566,6 +572,11 @@ export type GraphNodeTypesParams = {
 export type GraphNodeTypesResult = {
 	/**  Built-in descriptors plus the shader node types the graph uses. */
 	types: unknown[],
+	/**
+	 *  Shader nodes of the graph whose source does not reflect (`E0701`); their type stays
+	 *  unknown. Empty without a graph.
+	 */
+	diagnostics?: Diagnostic[],
 };
 
 /**  One machine-applicable quick-fix (02 §19): apply `commands` as one `doc.apply` batch. */

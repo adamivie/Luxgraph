@@ -35,6 +35,8 @@ export interface EngineControls {
   setDevices(payload: unknown): void;
   /** Patches `engine.status` (Perform/Show goldens: show lock, armed, blackout). */
   setStatus(patch: Record<string, unknown>): void;
+  /** Open `node_tap` streams across every session (node editor e2e, test 8). */
+  openNodeTaps(): number;
   /** The engine's live override on a doc path (Show mode controls), else undefined. */
   liveValueOf(path: string): unknown;
   /** The document revision. */
@@ -90,6 +92,8 @@ export interface MockEngineServer {
 export interface MockEngineServerOptions {
   /** Replaces the demo document's `stage` (Output goldens: conflicts, overflow). */
   readonly stage?: Record<string, unknown>;
+  /** Graphs merged over the demo document's `graphs` (node editor e2e: a 12-node graph). */
+  readonly graphs?: Record<string, unknown>;
   /** Adds clip slots (t1: Intro, Drop, empty; t2: Sweep) for the clip grid scenarios. */
   readonly clipSlots?: boolean;
   /** Gesture grace after a drop (01 §10.7; the engine's 2 s). Default 0 = finish at once. */
@@ -121,10 +125,13 @@ export async function startMockEngineServer(opts: MockEngineServerOptions = {}):
   if (!isM1aModule(mod)) throw new Error('m1aEngine module has no createM1aEngine');
   const doc = mod.demoDocument();
   if (opts.stage !== undefined) doc['stage'] = opts.stage;
+  if (opts.graphs !== undefined)
+    doc['graphs'] = { ...(doc['graphs'] as Record<string, unknown> | undefined), ...opts.graphs };
   if (opts.clipSlots === true) withClipSlots(doc);
+  const custom = opts.stage !== undefined || opts.graphs !== undefined || opts.clipSlots === true;
   const m1a = mod.createM1aEngine({
     valuesOnOpen: true,
-    ...(opts.stage === undefined && opts.clipSlots !== true ? {} : { doc }),
+    ...(custom ? { doc } : {}),
     ...(opts.gestureGraceMs === undefined ? {} : { gestureGraceMs: opts.gestureGraceMs }),
     ...(opts.sessionRetentionMs === undefined ? {} : { sessionRetentionMs: opts.sessionRetentionMs }),
   });

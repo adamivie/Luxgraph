@@ -78,6 +78,7 @@ export function OrgInspector({ selection }: OrgInspectorProps) {
     case 'track':
     case 'controller':
     case 'graph':
+    case 'node':
     case 'prop':
     case 'canvas':
     case 'bus':

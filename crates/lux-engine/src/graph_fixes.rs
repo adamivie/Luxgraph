@@ -1,5 +1,8 @@
 //! `graph.diagnostics` (02 §19): the compiler's diagnostics of a document graph with each
-//! quick-fix turned into ready-to-apply graph commands.
+//! quick-fix turned into ready-to-apply graph commands. Also `graph.node_types` (07 §8.2): the
+//! built-in descriptors plus those of a graph's registered user node types
+//! (`user.shader:<sha256>`), which the Studio cannot know from its generated built-in
+//! catalogue, and `shader.reflect`.
 //!
 //! The diagnostics come from [`lux_graph::quickfix::diagnose_on`] (subgraph expansion plus the
 //! stage-free analysis and the backend-dependent checks), so they are available whether or not the graph is playing. Each
@@ -179,31 +182,78 @@ pub fn graph_diagnostics(
     serde_json::to_value(GraphDiagnosticsResult { diagnostics }).map_err(LuxError::internal)
 }
 
-/// `graph.node_types` (M1c-B1 §8): the built-in descriptors plus those of the shader node
-/// types `p.graph` uses (sources that reflect), in the shape of the descriptor export
-/// ([`lux_graph::registry::descriptor_json`]), sorted by type ref.
+/// The shader node types of `graph` and of every inline subgraph inside it (depth first), as
+/// descriptor JSON keyed by type ref, plus the `E0701`s of sources that do not reflect.
+fn collect_user_types(
+    graph: &Graph,
+    out: &mut std::collections::BTreeMap<String, Value>,
+    diags: &mut Vec<lux_core::Diagnostic>,
+) {
+    let (registry, d) = builtin().with_shader_nodes(graph);
+    diags.extend(d);
+    for n in graph.nodes.values() {
+        if n.ty.0.starts_with(lux_graph::model::SHADER_TYPE_PREFIX)
+            && !out.contains_key(n.ty.0.as_str())
+            && let Some(t) = registry.get(&n.ty)
+        {
+            out.insert(
+                n.ty.0.to_string(),
+                lux_graph::registry::descriptor_json(t.as_ref()),
+            );
+        }
+        if let Some(inner) = n.subgraph.as_ref().and_then(|s| s.inline()) {
+            collect_user_types(inner, out, diags);
+        }
+    }
+}
+
+/// `graph.node_types` (M1c-B1 §8, 07 §8.2): the built-in descriptors plus those of the shader
+/// node types `p.graph` uses, also inside its inline subgraphs (sources that reflect), in the
+/// shape of the descriptor export ([`lux_graph::registry::descriptor_json`]), sorted by type
+/// ref; and the `E0701`s of the graph's sources that do not reflect.
 ///
 /// # Errors
 /// `invalid_params` for an unknown graph id.
 pub fn node_types(doc: &Document, p: &GraphNodeTypesParams) -> Result<Value, LuxError> {
-    let registry = builtin();
-    let types = match &p.graph {
-        Some(g) => {
-            let gid: GraphId = g.parse().map_err(LuxError::invalid_params)?;
-            let graph = doc
-                .graphs
-                .get(&gid)
-                .ok_or_else(|| LuxError::invalid_params(format!("unknown graph {gid}")))?;
-            let (with_shaders, _) = registry.with_shader_nodes(graph);
-            lux_graph::registry::export_descriptors(&with_shaders)
+    let mut types = std::collections::BTreeMap::new();
+    if let Value::Array(v) = lux_graph::registry::export_descriptors(builtin()) {
+        for d in v {
+            let ty = d
+                .get("ty")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            types.insert(ty, d);
         }
-        None => lux_graph::registry::export_descriptors(registry),
-    };
-    let types = match types {
-        Value::Array(v) => v,
-        other => vec![other],
-    };
-    serde_json::to_value(GraphNodeTypesResult { types }).map_err(LuxError::internal)
+    }
+    let mut raw = Vec::new();
+    if let Some(g) = &p.graph {
+        let gid: GraphId = g.parse().map_err(LuxError::invalid_params)?;
+        let graph = doc
+            .graphs
+            .get(&gid)
+            .ok_or_else(|| LuxError::invalid_params(format!("unknown graph {gid}")))?;
+        collect_user_types(graph, &mut types, &mut raw);
+    }
+    let diagnostics = wire_diagnostics(&raw)?;
+    serde_json::to_value(GraphNodeTypesResult {
+        types: types.into_values().collect(),
+        diagnostics,
+    })
+    .map_err(LuxError::internal)
+}
+
+/// Core diagnostics as API wire diagnostics.
+fn wire_diagnostics<T: serde::Serialize, U: serde::de::DeserializeOwned>(
+    raw: &[T],
+) -> Result<Vec<U>, LuxError> {
+    raw.iter()
+        .map(|d| {
+            serde_json::to_value(d)
+                .and_then(serde_json::from_value)
+                .map_err(LuxError::internal)
+        })
+        .collect()
 }
 
 /// `shader.reflect` (M1c-B1 §8): the type ref, descriptor and diagnostics (with spans) of a
@@ -218,15 +268,7 @@ pub fn shader_reflect(p: &ShaderReflectParams) -> Result<Value, LuxError> {
         .node_type
         .as_ref()
         .map(|t| lux_graph::registry::descriptor_json(t.as_ref()));
-    let diagnostics = report
-        .diagnostics
-        .iter()
-        .map(|d| {
-            serde_json::to_value(d)
-                .and_then(serde_json::from_value)
-                .map_err(LuxError::internal)
-        })
-        .collect::<Result<Vec<_>, LuxError>>()?;
+    let diagnostics = wire_diagnostics(&report.diagnostics)?;
     serde_json::to_value(ShaderReflectResult {
         ty: report.ty,
         descriptor,
@@ -323,6 +365,124 @@ mod tests {
             p2.doc().graphs[&gid].edges.len(),
             doc().graphs[&gid].edges.len()
         );
+    }
+
+    const PIXEL: &str = "//! lux.param gain : f32 = 0.5 range(0, 2)
+struct Params { gain: f32 }
+@group(0) @binding(0) var<uniform> params: Params;
+fn field(ctx: LuxCtx) -> vec4<f32> {
+    return vec4<f32>(params.gain, 0.0, 0.0, 1.0);
+}
+";
+
+    fn shader_node(id: u128, src: &str) -> lux_graph::model::NodeInstance {
+        serde_json::from_value(json!({
+            "id": NodeId::from_u128(id).to_string(),
+            "ty": lux_graph::shader_node::shader_type_ref(src),
+            "params": {"source": src},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn node_types_lists_shader_descriptors_including_inline_subgraphs() {
+        let mut d = doc();
+        let gid: GraphId = G1.parse().unwrap();
+        let g = std::sync::Arc::make_mut(d.graphs.get_mut(&gid).unwrap());
+        let top = shader_node(900, PIXEL);
+        g.nodes.insert(top.id, top);
+        // A different source inside an inline subgraph.
+        let inner_src = PIXEL.replace("0.5 range(0, 2)", "0.25 range(0, 4)");
+        let mut inner: Graph = serde_json::from_value(json!({
+            "schema": "luxgraph/graph@1.0.0",
+            "id": GraphId::from_u128(901).to_string(),
+            "kind": "Library",
+        }))
+        .unwrap();
+        let n = shader_node(902, &inner_src);
+        inner.nodes.insert(n.id, n);
+        let host: lux_graph::model::NodeInstance = serde_json::from_value(json!({
+            "id": NodeId::from_u128(903).to_string(),
+            "ty": "lux.struct.subgraph@1",
+        }))
+        .unwrap();
+        let host_id = host.id;
+        g.nodes.insert(host_id, host);
+        g.nodes.get_mut(&host_id).unwrap().subgraph =
+            Some(lux_graph::model::SubgraphRef::Inline(Box::new(inner)));
+        // And a broken one (source does not match the type).
+        let mut bad = shader_node(904, PIXEL);
+        bad.ty = NodeTypeRef(lux_graph::shader_node::shader_type_ref("other").into());
+        g.nodes.insert(bad.id, bad);
+
+        let r: GraphNodeTypesResult = serde_json::from_value(
+            node_types(
+                &d,
+                &GraphNodeTypesParams {
+                    graph: Some(G1.into()),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let tys: Vec<&str> = r
+            .types
+            .iter()
+            .filter_map(|x| x["ty"].as_str())
+            .filter(|t| t.starts_with(lux_graph::model::SHADER_TYPE_PREFIX))
+            .collect();
+        let mut want = vec![
+            lux_graph::shader_node::shader_type_ref(PIXEL),
+            lux_graph::shader_node::shader_type_ref(&inner_src),
+        ];
+        want.sort();
+        assert_eq!(tys, want);
+        // Same JSON shape as the generated built-in catalogue, with the reflected param.
+        let top_ty = lux_graph::shader_node::shader_type_ref(PIXEL);
+        let top_desc = r.types.iter().find(|x| x["ty"] == top_ty.as_str()).unwrap();
+        let gain = top_desc["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["key"] == "gain")
+            .expect("gain param");
+        assert_eq!(gain["spec"]["kind"], "float");
+        assert!(
+            top_desc["outputs"]
+                .as_array()
+                .is_some_and(|o| !o.is_empty())
+        );
+        assert!(
+            r.diagnostics.iter().any(|x| x.code == "E0701"),
+            "{:?}",
+            r.diagnostics
+        );
+    }
+
+    #[test]
+    fn node_types_of_a_graph_without_user_nodes_is_the_builtin_catalogue() {
+        let r: GraphNodeTypesResult = serde_json::from_value(
+            node_types(
+                &doc(),
+                &GraphNodeTypesParams {
+                    graph: Some(G1.into()),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(r.diagnostics.is_empty());
+        assert!(!r.types.is_empty(), "the built-in catalogue");
+        assert!(r.types.iter().all(|x| {
+            !x["ty"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with(lux_graph::model::SHADER_TYPE_PREFIX)
+        }));
+        let unknown = GraphNodeTypesParams {
+            graph: Some(GraphId::from_u128(77).to_string()),
+        };
+        assert!(node_types(&doc(), &unknown).is_err());
     }
 
     #[test]

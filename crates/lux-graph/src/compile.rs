@@ -241,7 +241,9 @@ impl GraphCompiler {
 
     /// [`GraphCompiler::compile`] with `node_tap` preview taps (01-10): every tapped output is
     /// materialized (fusion rule M1) and stays readable after `eval`; the program lists them
-    /// in [`GraphProgram::taps`]. Taps on unknown nodes/ports or non-value ports are ignored.
+    /// in [`GraphProgram::taps`]. A tapped node that does not reach the output is compiled too
+    /// (with its inputs) so it can be previewed; the output is unaffected. Taps on unknown
+    /// nodes/ports or non-value ports are ignored.
     #[must_use]
     pub fn compile_with_taps(
         &self,
@@ -265,6 +267,9 @@ impl GraphCompiler {
         let graph = prepared.as_ref().unwrap_or(graph);
         let mut a = Analysis::run(graph, cx.registry);
         a.diags.extend(shader_diags);
+        if !a.fatal {
+            a.keep_tapped(taps);
+        }
         let pixels = cx.stage.table().len;
         if a.fatal {
             // Still typed for `graph.types` (a schema or kind error does not hide the ports).
@@ -1210,7 +1215,26 @@ impl<'g, 'c> Analysis<'g, 'c> {
     /// Feedback writes whose read half is live are roots too (fixpoint).
     fn dce(&mut self) {
         let Some(root) = self.output else { return };
-        let mut stack = vec![root];
+        self.keep_live(vec![root]);
+    }
+
+    /// `node_tap` roots (01-10, 07 §8.6): a tapped node is previewable even when it does not
+    /// reach the graph output (a node just added from the palette, a graph without an output
+    /// node yet), so it and its inputs are kept like the output's. The output's own reachable
+    /// set — and so the rendered result — is unchanged.
+    fn keep_tapped(&mut self, taps: &[(NodeId, smol_str::SmolStr)]) {
+        let roots: Vec<usize> = taps
+            .iter()
+            .filter_map(|(node, _)| self.nodes.iter().position(|n| n.id == *node))
+            .filter(|&v| !self.nodes[v].live && self.nodes[v].ty.is_some())
+            .collect();
+        if !roots.is_empty() {
+            self.keep_live(roots);
+        }
+    }
+
+    /// Marks `stack` and everything it reads (backwards) live, to a fixpoint over feedback pairs.
+    fn keep_live(&mut self, mut stack: Vec<usize>) {
         loop {
             while let Some(v) = stack.pop() {
                 if self.nodes[v].live {

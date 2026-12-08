@@ -363,6 +363,72 @@ fn dead_nodes_are_eliminated() {
     assert_eq!(ci.program.kernels.len(), 1, "noise is dead");
 }
 
+#[test]
+fn tapped_dead_nodes_are_compiled_for_preview() {
+    let (doc, st) = stage();
+    let reg = NodeRegistry::builtin();
+    let make = |o: u128, gr: bool| -> Graph {
+        let mut nodes = vec![
+            (1, "lux.gen.solid@1", json!({})),
+            (2, "lux.gen.noise@1", json!({})),
+            (4, "lux.fx.blur@1", json!({})),
+        ];
+        if gr {
+            nodes.push((o, "lux.struct.graph_output@1", json!({})));
+        }
+        let edges: Vec<(u128, Value, u128, Value)> = if gr {
+            vec![
+                (1, json!({"Out": "out"}), o, json!({"In": "in"})),
+                (2, json!({"Out": "out"}), 4, json!({"In": "in"})),
+            ]
+        } else {
+            vec![(2, json!({"Out": "out"}), 4, json!({"In": "in"}))]
+        };
+        graph(&nodes, &edges)
+    };
+    let cx = CompileCx {
+        registry: &reg,
+        stage: &st,
+        doc_stage: &doc,
+        render_hz: 60.0,
+        fusion: lux_graph::fusion::FusionMode::On,
+        backend: lux_graph::BackendKind::Cpu,
+    };
+    let owner = GraphOwner::Clip {
+        track: TrackId::from_u128(1),
+        clip: ClipId::from_u128(2),
+        voice: 0,
+    };
+    let prefix = ParamPath::new("/tracks/t/clips/c/graph").unwrap();
+    let blur = NodeId::from_u128(4);
+    let taps = [(blur, smol_str::SmolStr::new("out"))];
+    for with_output in [true, false] {
+        let g = make(3, with_output);
+        let plain = GraphCompiler.compile(&g, owner, &prefix, &mut ParamTableBuilder::new(), &cx);
+        assert!(plain.program.tap(blur, "out").is_none());
+        let tapped = GraphCompiler.compile_with_taps(
+            &g,
+            owner,
+            &prefix,
+            &mut ParamTableBuilder::new(),
+            &cx,
+            &taps,
+        );
+        // Blur (and the noise it reads) are compiled so the tap has a value, whether or not the
+        // graph has an output; the output's own program is unchanged.
+        assert!(
+            tapped.program.tap(blur, "out").is_some(),
+            "with_output={with_output}"
+        );
+        assert!(tapped.program.kernels.len() > plain.program.kernels.len());
+        assert_eq!(
+            tapped.program.output.is_some(),
+            plain.program.output.is_some()
+        );
+        assert_eq!(codes(&tapped), codes(&plain));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Property test.
 

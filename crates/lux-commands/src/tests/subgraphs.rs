@@ -113,6 +113,22 @@ fn group_then_explode_restores_the_graph_content() {
     assert!(inner.interface.inputs.is_empty());
     // Every edge from the rest of the graph is kept on the host.
     assert_eq!(grouped.edges.len(), 3);
+    // The output interface nodes stand right of the grouped nodes, stacked, never on top of
+    // them (the subgraph opens readable).
+    let grouped_x = [ND1, ND2]
+        .iter()
+        .map(|id| before.nodes[&id.parse::<lux_core::id::NodeId>().unwrap()].pos[0])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut outs: Vec<[f32; 2]> = inner
+        .nodes
+        .values()
+        .filter(|n| n.ty.0 == "lux.struct.graph_output@1")
+        .map(|n| n.pos)
+        .collect();
+    assert_eq!(outs.len(), 2);
+    assert!(outs.iter().all(|p| p[0] >= grouped_x + 216.0), "{outs:?}");
+    outs.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    assert!(outs[1][1] - outs[0][1] >= 100.0, "{outs:?}");
     let host_id = host.id;
     apply_at(
         &mut p,

@@ -161,6 +161,8 @@ export class EngineClient {
   private readonly frameEvents = new Emitter<[StreamFrameMsg]>();
   private readonly errorEvents = new Emitter<[string]>();
   private readonly streamIdEvents = new Emitter<['opened' | 'closed', StreamSpec, number]>();
+  /** Failed `stream.open` / `stream.close` per spec (M1c B2: node taps refused with `Busy`). */
+  private readonly streamErrorEvents = new Emitter<[StreamSpec, unknown]>();
   private readonly reconnectEvents = new Emitter<[ReconnectReport]>();
   private lastReconnectValue: ReconnectReport | null = null;
 
@@ -223,6 +225,7 @@ export class EngineClient {
       },
       onError: (spec, err) => {
         this.errorEvents.emit(`stream ${spec.kind} failed: ${describe(err)}`);
+        this.streamErrorEvents.emit(spec, err);
       },
     };
     this.streams = new StreamManager(call, this.timers, streamEvents);
@@ -264,6 +267,11 @@ export class EngineClient {
   /** Stream ids opened/closed (to retarget decoders, 07 §5.2). */
   onStreamId(listener: (change: 'opened' | 'closed', spec: StreamSpec, streamId: number) => void): () => void {
     return this.streamIdEvents.on(listener);
+  }
+
+  /** A stream could not be opened or closed (the error as the engine reported it, e.g. `Busy` for node taps). */
+  onStreamError(listener: (spec: StreamSpec, err: unknown) => void): () => void {
+    return this.streamErrorEvents.on(listener);
   }
 
   /** Non-fatal problems (protocol violations, failed subscriptions) for logs and diagnostics. */

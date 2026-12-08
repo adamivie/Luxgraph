@@ -211,3 +211,6 @@ export {
   type WireByteParams,
 } from '@/gen/proto';
 export * from './api';
+
+// Graph (02, node editor: M1c part B, docs/dev/M1c-B2-node-editor.md).
+export * from './graph';

@@ -24,7 +24,8 @@
 //! An insert effect whose graph cannot run on the GPU cannot read the GPU strip frame, so such
 //! a show compiles for the CPU as a whole (a [`codes::GPU_BUILD`] warning names the insert).
 //! Every other fallback is per instance and reported as a [`codes::GPU_FALLBACK`] info
-//! diagnostic, never silently.
+//! diagnostic, never silently — except the editor preview instances of `node_tap`
+//! ([`GraphOwner::Preview`]), which are CPU by design and never mixed.
 //!
 //! The controls of a running insert instance are evaluated even when its strip frame turns
 //! out empty on the GPU (the CPU mixer skips the chain then); this affects only stateful
@@ -1177,7 +1178,10 @@ fn owner_label(owner: &GraphOwner) -> String {
     match owner {
         GraphOwner::Clip { track, .. } => format!("track {track}"),
         GraphOwner::Insert { insert } => format!("insert {insert}"),
-        other => format!("{other:?}"),
+        GraphOwner::Transition { track } => format!("transition on track {track}"),
+        GraphOwner::Modulator { id } => format!("modulator {id}"),
+        GraphOwner::Preview { session, .. } => format!("editor preview of session {session}"),
+        _ => "another owner".to_owned(),
     }
 }
 
@@ -1681,6 +1685,11 @@ pub fn build(
                 )));
             }
             per.push(None);
+            // An editor preview instance (`node_tap`) is CPU by design and never reaches the
+            // output, so it is not a fallback worth reporting; every show instance is.
+            if matches!(inst.owner, GraphOwner::Preview { .. }) {
+                continue;
+            }
             diags.push(
                 Diagnostic::info(
                     codes::GPU_FALLBACK,

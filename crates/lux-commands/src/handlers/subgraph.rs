@@ -500,6 +500,12 @@ fn port_salt(p: &PortRef) -> u128 {
     p.node.to_u128() ^ u128::from(crate::json::fnv1a64(key.as_bytes()))
 }
 
+/// Horizontal distance from the grouped nodes' left / right edge (node positions are the
+/// cards' top-left corners; a card is about 216 px wide) to the subgraph's interface nodes.
+const INTERFACE_GAP_X: f32 = 300.0;
+/// Vertical step between stacked interface nodes.
+const INTERFACE_STEP_Y: f32 = 120.0;
+
 /// The document rewrite of `GroupIntoSubgraph`.
 fn group(
     outer: &Graph,
@@ -582,11 +588,37 @@ fn group(
             ps.iter().map(|p| p[1]).sum::<f32>() / k,
         ]
     };
+    // Interface nodes flank the grouped nodes (inputs left, outputs right, stacked), so the
+    // subgraph opens readable instead of piling them onto the group's centre.
+    let bounds = {
+        let ps: Vec<[f32; 2]> = set
+            .iter()
+            .filter_map(|id| outer.nodes.get(id))
+            .map(|n| n.pos)
+            .collect();
+        let min_x = ps.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        let max_x = ps.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = ps.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+        if ps.is_empty() {
+            [centre[0], centre[0], centre[1]]
+        } else {
+            [min_x, max_x, min_y]
+        }
+    };
+    #[allow(clippy::cast_precision_loss)] // interface port counts are tiny
+    let iface_pos = |left: bool, k: usize| -> [f32; 2] {
+        let x = if left {
+            bounds[0] - INTERFACE_GAP_X
+        } else {
+            bounds[1] + INTERFACE_GAP_X
+        };
+        [x, bounds[2] + k as f32 * INTERFACE_STEP_Y]
+    };
     let any_type = |k: usize| PortTypeSpec::Var {
         id: VarId(u8::try_from(k).unwrap_or(u8::MAX)),
         class: TypeClass::Any,
     };
-    let iface_node = |id: NodeId, ty: &str, key: &SmolStr| NodeInstance {
+    let iface_node = |id: NodeId, ty: &str, key: &SmolStr, pos: [f32; 2]| NodeInstance {
         id,
         ty: NodeTypeRef(ty.into()),
         label: None,
@@ -598,7 +630,7 @@ fn group(
         .collect(),
         bypass: false,
         on_error: None,
-        pos: centre,
+        pos,
         subgraph: None,
     };
     let mut outer_new = outer.clone();
@@ -606,7 +638,9 @@ fn group(
     for (k, src) in sources.iter().enumerate() {
         let key = port_key("in", k, sources.len());
         let gin = derived_node(port_salt(src) ^ 0x1);
-        inner.nodes.insert(gin, iface_node(gin, GRAPH_INPUT, &key));
+        inner
+            .nodes
+            .insert(gin, iface_node(gin, GRAPH_INPUT, &key, iface_pos(true, k)));
         inner.interface.inputs.push(InterfacePort {
             key: key.clone(),
             ty: any_type(k),
@@ -639,9 +673,10 @@ fn group(
     for (k, src) in sinks.iter().enumerate() {
         let key = port_key("out", k, sinks.len());
         let gout = derived_node(port_salt(src) ^ 0x3);
-        inner
-            .nodes
-            .insert(gout, iface_node(gout, GRAPH_OUTPUT, &key));
+        inner.nodes.insert(
+            gout,
+            iface_node(gout, GRAPH_OUTPUT, &key, iface_pos(false, k)),
+        );
         inner.interface.outputs.push(InterfacePort {
             key: key.clone(),
             ty: any_type(k),

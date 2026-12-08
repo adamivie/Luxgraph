@@ -223,6 +223,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Install Chromium for Playwright
         run: pnpm -C apps/studio exec playwright install --with-deps chromium
+      # Every spec under apps/studio/tests/real, including the node editor on the real engine
+      # (graph.spec.ts: 07 §27.6 tests 2 and 8; graph-editor.spec.ts: the M1c B2 flows).
       - name: Real-engine e2e (Playwright project `real`)
         run: pnpm -C apps/studio e2e:real
       - name: Upload Playwright report

@@ -111,8 +111,83 @@ fn compat_ts() -> String {
             .collect();
         let _ = writeln!(s, "  '{from}': {{ {} }},", entries.join(", "));
     }
-    s.push_str("};\n");
+    s.push_str("};\n\n");
+    plan_ts(&mut s, &types);
     s
+}
+
+/// The full 02 §3.5 matrix of `lux_graph::convert::plan_conversion` (auto-converter chains and
+/// their wire glyphs), appended to `compat.ts` for the node editor's drop preview (07 §8.4).
+fn plan_ts(s: &mut String, types: &[lux_graph::types::PortType]) {
+    use lux_graph::convert::{AutoConverter, ConversionError, plan_conversion};
+    s.push_str(
+        "/** Converter node the compiler inserts on an edge (02 §3.6); `Splat` is not in M1. */\n",
+    );
+    let names: Vec<String> = AutoConverter::ALL
+        .iter()
+        .map(|a| format!("  | '{a:?}'"))
+        .collect();
+    let _ = writeln!(
+        s,
+        "export type AutoConverterName =\n{};\n",
+        names.join("\n")
+    );
+    s.push_str(
+        "/** Registered node type, wire glyph and tooltip of an auto-converter. */\n\
+         export interface AutoConverterInfo {\n  readonly nodeType: string;\n  readonly glyph: string;\n  readonly label: string;\n}\n\n",
+    );
+    s.push_str(
+        "export const AUTO_CONVERTERS: Readonly<Record<AutoConverterName, AutoConverterInfo>> = {\n",
+    );
+    for a in AutoConverter::ALL {
+        let _ = writeln!(
+            s,
+            "  '{a:?}': {{ nodeType: {}, glyph: {}, label: {} }},",
+            serde_json::Value::from(a.node_type()),
+            serde_json::Value::from(a.glyph()),
+            serde_json::Value::from(a.label())
+        );
+    }
+    s.push_str("};\n\n");
+    s.push_str(
+        "/**\n * `plan_conversion(from, to)`: the converter chain inserted on the edge (source side first)\n\
+         \x20* and whether a free promotion follows, or why the edge is refused (`E0301` rate mismatch,\n\
+         \x20* `E0202` converter not in this milestone). A missing entry is `E0201` (incompatible).\n */\n\
+         export type ConversionPlan =\n\
+         \x20 | { readonly ok: true; readonly chain: readonly AutoConverterName[]; readonly promote: boolean }\n\
+         \x20 | { readonly ok: false; readonly code: 'E0301' | 'E0202'; readonly message: string };\n\n",
+    );
+    s.push_str(
+        "export const PLAN: Readonly<Record<PortTypeName, Readonly<Partial<Record<PortTypeName, ConversionPlan>>>>> = {\n",
+    );
+    for from in types {
+        let _ = writeln!(s, "  '{from}': {{");
+        for to in types {
+            let entry = match plan_conversion(*from, *to) {
+                Ok(plan) => {
+                    let chain: Vec<String> =
+                        plan.chain.iter().map(|a| format!("'{a:?}'")).collect();
+                    format!(
+                        "{{ ok: true, chain: [{}], promote: {} }}",
+                        chain.join(", "),
+                        plan.promote
+                    )
+                }
+                Err(e @ ConversionError::Incompatible { .. }) => {
+                    assert_eq!(e.code(), "E0201");
+                    continue;
+                }
+                Err(e) => format!(
+                    "{{ ok: false, code: '{}', message: {} }}",
+                    e.code(),
+                    serde_json::Value::from(e.to_string())
+                ),
+            };
+            let _ = writeln!(s, "    '{to}': {entry},");
+        }
+        s.push_str("  },\n");
+    }
+    s.push_str("};\n");
 }
 
 /// Marker that starts the golden-vector JSON in `curves.ts`.
