@@ -162,7 +162,10 @@ fn add_shader_node_rejects_invalid_sources_and_params() {
         index: None,
     };
     let e = f
-        .apply(bad("//! @param x: f32 = 1\nfn field(ctx: LuxCtx) -> f32 { return 1.0; }", json!({})))
+        .apply(bad(
+            "//! @param x: f32 = 1\nfn field(ctx: LuxCtx) -> f32 { return 1.0; }",
+            json!({}),
+        ))
         .unwrap_err();
     assert!(e.contains("legacy directive '@param'"), "{e}");
     let e = f.apply(bad(V1, json!({ "mode": "c" }))).unwrap_err();
@@ -218,7 +221,12 @@ fn set_shader_source_with_exact_params() {
         graph: g1(),
         node: NODE.parse().unwrap(),
         source: V2.to_owned(),
-        params: Some(json!({ "level": 0.5, "mode": 7 }).as_object().unwrap().clone()),
+        params: Some(
+            json!({ "level": 0.5, "mode": 7 })
+                .as_object()
+                .unwrap()
+                .clone(),
+        ),
     })
     .unwrap();
     let params = f.node()["params"].as_object().unwrap().clone();

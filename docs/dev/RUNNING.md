@@ -521,10 +521,10 @@ loopback controllers, so §2's notes on `127.0.0.2` and `lux-recv` apply unchang
 | Track 2 `Projector` | **Clip slots**: slot 1 `Projector` (`field.radial` → `fx.gradient_map` → `conv.field_to_tex` 64×32 → `conv.project` with mip filtering → `fx.posterize`, screened with a hue-shifted copy of the texture wired straight into a pixel input, which inserts `field.tex_as_field`); slot 2 `Strobe bars` (`gen.bars` → `fx.strobe` at exactly 4 Hz, no limiter). Screen at 85 %, **scoped** to the `matrix` tag with a 0.25 m feather |
 | Track 3 `Fire` | `gen.fire` (Fire2012 per strand, a CPU node), scoped to the roofline, Add; **post-fader send** (60 %) to the bus |
 | Bus `Glow` | **Insert** `Soft glow` (`fx.blur` → `fx.brightness`), Screen at 50 % into the master |
-| Graph `Shader sketch` | A WGSL pixel shader node hot-reloaded from `shaders/pulse.wgsl`. It is on no track (user WGSL renders black, `W0702`) |
+| Track 4 `Pulse shader` | Graph `Shader sketch`: a WGSL Pixel shader node (`shaders/pulse.wgsl`, a pulse travelling along each strand) hot-reloaded from the file, Add at 60 %. It runs on the GPU; on the CPU backend it is black with `E0501` (and `W0503` for the show), see §13 |
 
 ```sh
-target/release/lux-engine validate --project examples/neon-garden   # 0 errors, 0 warnings
+target/release/lux-engine validate --project examples/neon-garden   # on the CPU: E0501 + W0503 (pulse shader)
 target/release/lux-engine render-frames --project examples/neon-garden --frames 80 --play \
     --out /tmp/neon-garden            # add --gpu require for the GPU backend
 target/release/lux-engine run --project examples/neon-garden --port 7700 --arm --play
@@ -618,3 +618,67 @@ E2E coverage:
   with loopback sACN, Art-Net and DDP receivers.
 * `crates/lux-engine/tests/zero_alloc.rs::serving_engine_stage_edit_storm_is_allocation_free`
   checks that Render and Output stay allocation-free under a stage edit storm.
+
+## 13. Writing a WGSL shader node (M1c-B1)
+
+A shader node is a WGSL file whose `//! lux.*` directives declare its params and inputs (02
+§10.3). Shader nodes run **on the GPU only**: on the CPU backend the node is black with `E0501`
+and the show reports `W0503` per instance.
+
+```wgsl
+//! lux.node name="Chase" loop_limit=4096 loop_budget=1048576
+//! lux.param span : f32 = 0.1 range(0, 1) label("Width")
+//! lux.param mode : enum(forward, backward) = forward
+//! lux.param tint : color = #ff8000
+//! Free text after `//!` is documentation.
+struct Params { span: f32, mode: u32, tint: vec4<f32> }
+@group(0) @binding(0) var<uniform> params: Params;
+fn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {
+    let head = fract(ctx.time * 0.25);
+    let d = abs(ctx.strand_u - head);
+    return params.tint * select(0.0, 1.0 - d / params.span, d < params.span);
+}
+```
+
+* **Flavours** (by entry point): `fn field(ctx: LuxCtx) -> vec4<f32>` (or `-> f32`) — a field
+  evaluated per pixel, fused into the surrounding kernels; `fn pixel(ctx: LuxCtx, i: u32) ->
+  vec4<f32>` — like a field plus `lux_load(INPUT, j)` reads of `//! lux.input NAME : frame`
+  inputs (reading only `lux_load(INPUT, i)` keeps the node fusible; any other index makes it
+  opaque: the input is materialized and out-of-range reads return 0); `fn image(uv: vec2<f32>,
+  px: vec2<f32>) -> vec4<f32>` with `//! lux.output out : texture size(w, h)` — a texture pass
+  (premultiplied RGBA; `width` / `height` params). `@compute` entry points are `E0706`.
+* **Outputs** are RGBW (`vec4`: r, g, b, w; α is 1); a `f32` field is `[v, 0, 0, 0]`.
+* **`LuxCtx`**: `pos`, `pos_norm`, `normal` (zero in M1, `I0705`), `uv`, `strand_u`,
+  `strand_index`, `strand_len`, `grid`, `grid_size`, `prop_index`, `prop_rand`, `pixel_rand`,
+  `time` (s, wraps at 3600), `beat` (wraps at 1024), `dt`. Only the fields a shader reads are
+  computed.
+* **Prelude helpers**: `lux_hash11/21/31/33`, `lux_hashf11/31`, `lux_noise3`, `lux_fbm3`,
+  `lux_worley3`, `lux_hsv2rgb`, `lux_rgb2hsv`, `lux_rotate2`, `lux_palette`.
+* **Param types**: `f32` (unbounded unless `range`), `i32`, `u32`, `bool`, `enum(a, b, …)`,
+  `color` (`#rrggbb` sRGB or a linear tuple), `vec2`..`vec4`; attributes `range(a, b)`,
+  `curve(linear|log|exp)`, `label("…")`, `unit(m|s|deg|hz|beats|"%")`, `doc("…")`. Every
+  directive needs a matching member of the params struct and vice versa.
+* **Errors** carry a line and UTF-16 column (`shader.reflect`, `graph.diagnostics`). The old
+  `//! @param` / `@kind` grammar is rejected with `E0701` and a migration hint.
+* **Loops** are guarded in the compiled IR (hang protection, not a content limit): each loop
+  breaks after `loop_limit` passes (default 4096, up to 65536) and all loops of one invocation
+  share `loop_budget` passes (default 2^20, up to 2^24). The shader continues with what it
+  computed.
+
+Adding one: `cmd.apply` with `{"kind":"graph","args":{"op":"add_shader_node","graph":G,
+"file":"shaders/chase.wgsl","pos":[0,0]}}` (or `"source": "…"`); the engine reads the file
+(project-relative only) and computes the type `user.shader:<sha256>`. `shader.reflect
+{"source": …}` checks a source without changing anything; `graph.node_types {"graph": G}`
+returns the descriptors including the graph's shaders.
+
+**Hot reload**: edit the file while the engine runs; the node's source follows within ~250 ms
+(an undoable `set_shader_source`). Params are reconciled: same-named params keep valid values,
+removed ones are pruned, new ones read their defaults. An edit that does not compile is
+rejected with its diagnostics and the last good source keeps rendering. Changing only `//!`
+lines (labels, ranges, defaults) reuses the compiled GPU pipeline.
+
+**Suspect shaders**: if the GPU device is lost while a newly introduced shader is running (or
+the engine dies with it), the shader is marked suspect in `<data_dir>/state/shader_guard.json`
+and later builds leave it out (black, `W0704`). After fixing it, re-enable it with
+`lux-engine ctl shader.enable '{"ty":"user.shader:<sha256>"}'`.
+

@@ -176,7 +176,10 @@ impl ShaderGuard {
         self.state.suspect.extend(armed);
         self.armed_since = None;
         if n > 0 {
-            tracing::warn!(count = n, "GPU lost with shaders armed; marking them suspect (W0704)");
+            tracing::warn!(
+                count = n,
+                "GPU lost with shaders armed; marking them suspect (W0704)"
+            );
             self.persist();
         }
         n

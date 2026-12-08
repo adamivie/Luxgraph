@@ -87,12 +87,12 @@ fn flavour_detection_and_signatures() {
                 fn image(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> { return vec4<f32>(); }\n";
     let e = reflect(both).unwrap_err();
     assert!(e[0].message.contains("ambiguous flavour"), "{e:?}");
-    assert_eq!(e[0].span.unwrap().line, 1);
+    assert_eq!(e[0].span.as_deref().copied().unwrap().line, 1);
     let e = reflect("fn f() {}\n").unwrap_err();
     assert!(e[0].message.contains("no shader flavour"));
     let e = reflect("\nfn pixel(c: LuxCtx) -> vec4<f32> { return vec4<f32>(); }\n").unwrap_err();
     assert!(e[0].message.contains("wrong signature"), "{e:?}");
-    assert_eq!(e[0].span.unwrap().line, 2);
+    assert_eq!(e[0].span.as_deref().copied().unwrap().line, 2);
     let e = reflect("fn image(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(); }\n").unwrap_err();
     assert!(
         e[0].message
@@ -143,7 +143,11 @@ fn type_matching_table() {
         );
         let e = reflect(&src).unwrap_err();
         assert_eq!(e[0].code, "E0701");
-        assert_eq!(e[0].span.unwrap().line, 1, "{wgsl} {decl}");
+        assert_eq!(
+            e[0].span.as_deref().copied().unwrap().line,
+            1,
+            "{wgsl} {decl}"
+        );
     }
     // A directive naming no member.
     let e =
@@ -166,7 +170,7 @@ fn unsupported_resources_and_samplers() {
     )
     .unwrap_err();
     assert!(e[0].message.contains("unsupported resource"), "{e:?}");
-    assert_eq!(e[0].span.unwrap().line, 1);
+    assert_eq!(e[0].span.as_deref().copied().unwrap().line, 1);
     let e = reflect(
         "@group(0) @binding(0) var t: texture_2d<f32>;\n\
          @group(0) @binding(1) var s0: sampler;\n@group(0) @binding(2) var s1: sampler;\n\
@@ -200,7 +204,7 @@ fn frames_own_and_neighbour_loads() {
                   fn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> { return lux_load(a, i); }\n";
     let r = reflect(unused).unwrap();
     assert_eq!(codes(&r.notes), ["W0703"]);
-    assert_eq!(r.notes[0].span.unwrap().line, 2);
+    assert_eq!(r.notes[0].span.as_deref().copied().unwrap().line, 2);
     let e = reflect("//! lux.input a : frame\nfn field(c: LuxCtx) -> f32 { return 0.0; }\n")
         .unwrap_err();
     assert!(e[0].message.contains("Pixel flavour only"));
@@ -210,13 +214,13 @@ fn frames_own_and_neighbour_loads() {
 fn errors_map_to_user_lines() {
     let e = reflect("// one\n// two\nfn field(c: LuxCtx) -> f32 { return 1.0 }\n").unwrap_err();
     assert_eq!(e[0].code, "E0701");
-    assert_eq!(e[0].span.unwrap().line, 3, "{e:?}");
+    assert_eq!(e[0].span.as_deref().copied().unwrap().line, 3, "{e:?}");
     // Validation error (type mismatch) on line 2.
     let e = reflect("fn field(c: LuxCtx) -> f32 {\n  return c.pos;\n}\n").unwrap_err();
-    assert_eq!(e[0].span.unwrap().line, 2, "{e:?}");
+    assert_eq!(e[0].span.as_deref().copied().unwrap().line, 2, "{e:?}");
     // After multi-byte characters: column in UTF-16 units.
     let e = reflect("// é𝄞\nfn field(c: LuxCtx) -> f32 { let é = 1.0; return x; }\n").unwrap_err();
-    let s = e[0].span.unwrap();
+    let s = e[0].span.as_deref().copied().unwrap();
     assert_eq!(s.line, 2);
     let line = "fn field(c: LuxCtx) -> f32 { let é = 1.0; return x; }";
     let col = line[..line.find("x;").unwrap()].encode_utf16().count() as u32 + 1;

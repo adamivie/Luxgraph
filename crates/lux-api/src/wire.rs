@@ -525,11 +525,11 @@ mod conformance {
         d.related = vec!["/a".into()];
         d.epoch = Epoch(9);
         same::<Diagnostic>(&d);
-        d.span = Some(lux_core::SourceSpan {
+        d.span = Some(Box::new(lux_core::SourceSpan {
             line: 3,
             col: 7,
             len: 2,
-        });
+        }));
         same::<Diagnostic>(&d);
         same::<Origin>(&origin());
         same::<Origin>(&RealOrigin::system());

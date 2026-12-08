@@ -69,9 +69,10 @@ pub struct Diagnostic {
     /// Epoch of the compile that produced it (`Epoch::BOOT` for load-time diagnostics).
     #[serde(default)]
     pub epoch: Epoch,
-    /// Source span inside the target's text (shader nodes, 02 §10.3).
+    /// Source span inside the target's text (shader nodes, 02 §10.3). Boxed: most
+    /// diagnostics have none, and it keeps `Diagnostic` small enough to return by value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub span: Option<SourceSpan>,
+    pub span: Option<Box<SourceSpan>>,
 }
 
 impl Diagnostic {
@@ -131,7 +132,7 @@ impl Diagnostic {
     /// Sets the source span (see [`SourceSpan`]).
     #[must_use]
     pub fn with_span(mut self, span: SourceSpan) -> Self {
-        self.span = Some(span);
+        self.span = Some(Box::new(span));
         self
     }
 

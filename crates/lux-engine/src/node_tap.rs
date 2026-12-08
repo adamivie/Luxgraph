@@ -568,11 +568,19 @@ impl std::fmt::Debug for TapTick<'_, '_> {
 }
 
 /// Copies every subscribed tap into its preview slot (Render, after the colour pass).
-/// `evaluated` has the [`binding_bit`] of each binding whose primary instance ran on the CPU
-/// this tick; the other subscribed bindings evaluate their preview instance (once per tick
-/// per instance). Real-time safe: bounded copies into preallocated frames, no allocation, no
-/// lock. Returns the number of frames published.
-pub fn fill_node_taps(bindings: &[NodeTapBinding], evaluated: u32, t: TapTick<'_, '_>) -> usize {
+/// `evaluated` has the [`binding_bit`] of each binding whose primary instance ran this tick
+/// (its tapped values are readable from its runtime); `preview_ran` those whose preview
+/// instance already ran this tick (the GPU backend runs it with the show,
+/// [`crate::gpu_show::GpuShow::tap_marks`]); the other subscribed bindings evaluate their
+/// preview instance here on the CPU (once per tick per instance). Real-time safe: bounded
+/// copies into preallocated frames, no allocation, no lock. Returns the number of frames
+/// published.
+pub fn fill_node_taps(
+    bindings: &[NodeTapBinding],
+    evaluated: u32,
+    preview_ran: u32,
+    t: TapTick<'_, '_>,
+) -> usize {
     let TapTick {
         preview,
         runtimes,
@@ -592,6 +600,8 @@ pub fn fill_node_taps(bindings: &[NodeTapBinding], evaluated: u32, t: TapTick<'_
         }
         let source = if evaluated & binding_bit(i) != 0 {
             b.primary
+        } else if preview_ran & binding_bit(i) != 0 {
+            b.preview
         } else if let Some(p) = b.preview {
             let done = bindings
                 .iter()

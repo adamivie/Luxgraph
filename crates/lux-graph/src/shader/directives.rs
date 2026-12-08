@@ -930,8 +930,8 @@ mod tests {
             "legacy directive '@param' — use '//! lux.param NAME : TYPE = DEFAULT range(a,b)' \
              (see docs/spec/02-node-graph.md §10.3)"
         );
-        assert_eq!(d.diags[0].span.unwrap().line, 2);
-        assert_eq!(d.diags[0].span.unwrap().col, 1);
+        assert_eq!(d.diags[0].span.as_deref().copied().unwrap().line, 2);
+        assert_eq!(d.diags[0].span.as_deref().copied().unwrap().col, 1);
         assert!(d.diags[1].message.contains("'@kind'"));
     }
 
@@ -940,7 +940,7 @@ mod tests {
         let d = parse("//! lux.frobnicate x\n//! lux.param a: f32 wobble(3)\n//! lux.node foo=1\n");
         assert_eq!(codes(&d), ["W0703", "W0703", "W0703"]);
         assert_eq!(
-            d.diags[0].span.unwrap(),
+            d.diags[0].span.as_deref().copied().unwrap(),
             SourceSpan {
                 line: 1,
                 col: 9,
@@ -949,7 +949,7 @@ mod tests {
         );
         // The param itself still parses.
         assert!(d.param("a").is_some());
-        assert_eq!(d.diags[1].span.unwrap().col, 22);
+        assert_eq!(d.diags[1].span.as_deref().copied().unwrap().col, 22);
     }
 
     #[test]
@@ -966,7 +966,7 @@ mod tests {
             if !ok {
                 assert_eq!(d.diags[0].code, "E0701");
                 // Span at the value.
-                assert_eq!(d.diags[0].span.unwrap().col, 25);
+                assert_eq!(d.diags[0].span.as_deref().copied().unwrap().col, 25);
             }
         }
         let d = parse("//! lux.node loop_budget=16777216\n");
@@ -980,11 +980,11 @@ mod tests {
     fn errors_carry_spans() {
         let d = parse("\n  //! lux.param gain f32\n");
         assert_eq!(codes(&d), ["E0701"]);
-        let s = d.diags[0].span.unwrap();
+        let s = d.diags[0].span.as_deref().copied().unwrap();
         assert_eq!((s.line, s.col), (2, 22));
         let d = parse("//! lux.param x: float\n");
         assert!(d.diags[0].message.contains("unknown param type 'float'"));
-        assert_eq!(d.diags[0].span.unwrap().col, 18);
+        assert_eq!(d.diags[0].span.as_deref().copied().unwrap().col, 18);
         let d = parse("//! lux.param x: f32 range(2, 1)\n");
         assert_eq!(codes(&d), ["E0701"]);
         let d = parse("//! lux.param é: f32\n");

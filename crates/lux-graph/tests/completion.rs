@@ -215,7 +215,7 @@ fn compute_shaders_are_e0706_and_legacy_is_e0701() {
         .find(|d| d.code == "E0701")
         .unwrap();
     assert!(legacy_diag.message.starts_with("legacy directive '@kind'"));
-    assert_eq!(legacy_diag.span.unwrap().line, 1);
+    assert_eq!(legacy_diag.span.as_deref().unwrap().line, 1);
 }
 
 #[test]

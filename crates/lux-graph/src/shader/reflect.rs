@@ -230,7 +230,7 @@ fn check_default(p: &directives::ParamDirective) -> Result<(), String> {
 
 /// Visits every statement of `block`, recursively.
 pub(crate) fn walk(block: &naga::Block, f: &mut dyn FnMut(&Statement)) {
-    for s in block.iter() {
+    for s in block {
         f(s);
         match s {
             Statement::Block(b) => walk(b, f),

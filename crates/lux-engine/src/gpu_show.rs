@@ -88,6 +88,7 @@ use lux_render::gpu::{
 use lux_render::{GraphRuntime, StateStore};
 use lux_stage::PixelRemap;
 
+use crate::node_tap::NodeTapBinding;
 use crate::show::CompiledShow;
 
 /// Diagnostic codes of the GPU backend.
@@ -355,6 +356,11 @@ pub struct GpuShow {
     have_master: bool,
     latency: Latency,
     needed: Box<[bool]>,
+    /// `node_tap` bindings (bits, [`crate::node_tap::binding_bit`]) whose primary instance ran
+    /// this tick, and those whose preview instance ran in its place (01-10; see
+    /// [`GpuShow::tap_marks`]).
+    tap_primary: u32,
+    tap_preview: u32,
     /// Instance `i` is an insert effect (recorded by the mixer, never on its own).
     is_insert: Box<[bool]>,
     /// Meter downloads (`None` when the program has no meters).
@@ -388,6 +394,11 @@ pub struct GpuTick<'a, 'f> {
     pub mix: &'a MixCx,
     /// Render pool (CPU-evaluated instances).
     pub pool: &'a rayon::ThreadPool,
+    /// The show's `node_tap` bindings (01-10).
+    pub taps: &'a [NodeTapBinding],
+    /// Bits ([`crate::node_tap::binding_bit`]) of the bindings with subscribers: a binding
+    /// whose primary instance does not play this tick runs its preview instance instead.
+    pub taps_wanted: u32,
 }
 
 impl std::fmt::Debug for GpuTick<'_, '_> {
@@ -420,12 +431,23 @@ impl GpuShow {
     }
 
     /// `true` if instance `i` was evaluated by its CPU runtime in the last
-    /// [`GpuShow::render`] (an [`GpuInstance::Upload`] instance the mixer needed), so values
-    /// tapped from it are current (`node_tap`, 01-10).
+    /// [`GpuShow::render`] (an [`GpuInstance::Upload`] instance that ran), so values tapped
+    /// from it are current (`node_tap`, 01-10).
     #[must_use]
     pub fn cpu_evaluated(&self, i: usize) -> bool {
         self.needed.get(i).copied().unwrap_or(false)
             && matches!(self.instances.get(i), Some(GpuInstance::Upload))
+    }
+
+    /// `node_tap` marks of the last [`GpuShow::render`] (01-10): `(primary, preview)` bits
+    /// ([`crate::node_tap::binding_bit`]) of the subscribed bindings whose primary instance,
+    /// respectively preview instance, ran. The tapped values of a ran instance are readable
+    /// from its CPU runtime: CPU-produced values from this tick, device-produced ones read
+    /// back from the previous tick (one frame of latency; the plan's `ReadbackIssue` →
+    /// `ReadbackFrameConsume` of each pinned register).
+    #[must_use]
+    pub fn tap_marks(&self) -> (u32, u32) {
+        (self.tap_primary, self.tap_preview)
     }
 
     /// Number of instances whose kernels run on the GPU.
@@ -512,6 +534,8 @@ impl GpuShow {
             fx,
             mix,
             pool,
+            taps,
+            taps_wanted,
         } = t;
 
         // Mixer control step: which instances play this tick, and the mixer uniforms.
@@ -534,6 +558,30 @@ impl GpuShow {
                 {
                     *n = true;
                 }
+            }
+        }
+
+        // `node_tap` (01-10): a subscribed tap reads its primary instance when that plays,
+        // else its never-mixed preview instance, which then runs here like any other instance
+        // (on the GPU when it has kernels: a shader graph previews lit, never black).
+        self.tap_primary = 0;
+        self.tap_preview = 0;
+        for (b, tap) in taps.iter().enumerate().take(32) {
+            let bit = crate::node_tap::binding_bit(b);
+            if taps_wanted & bit == 0 {
+                continue;
+            }
+            if tap
+                .primary
+                .is_some_and(|p| self.needed.get(p as usize).copied().unwrap_or(false))
+            {
+                self.tap_primary |= bit;
+            } else if let Some(p) = tap.preview
+                && let Some(n) = self.needed.get_mut(p as usize)
+                && !self.is_insert.get(p as usize).copied().unwrap_or(true)
+            {
+                *n = true;
+                self.tap_preview |= bit;
             }
         }
 
@@ -761,11 +809,8 @@ fn gpu_ineligible(program: &GraphProgram, effect_inputs: bool) -> Option<String>
     if program.output.is_none() {
         return Some("the graph has no output".to_owned());
     }
-    // A `node_tap` reads the tapped value on the CPU (01-10). Insert effects keep their
-    // kernels (their strip frame lives on the GPU); their taps use the preview instance.
-    if !program.taps.is_empty() && !effect_inputs {
-        return Some("a node_tap preview of it is open".to_owned());
-    }
+    // A `node_tap` value produced on the device is read back (pinned registers, see
+    // `RenderPlan::build`): taps never move an instance off the GPU (01-10).
     for step in &program.steps {
         let why = match step {
             Step::Control { .. }
@@ -1298,6 +1343,8 @@ pub fn build(
             have_master: false,
             latency: cx.latency,
             needed: vec![false; n].into_boxed_slice(),
+            tap_primary: 0,
+            tap_preview: 0,
             is_insert,
             meter_ring,
             meter_scratch: vec![0u8; usize::try_from(meter_bytes).unwrap_or(0)].into_boxed_slice(),

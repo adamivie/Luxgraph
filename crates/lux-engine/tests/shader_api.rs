@@ -69,7 +69,10 @@ async fn shader_methods_over_the_api() {
         .await;
     let d = &r["diagnostics"][0];
     assert!(
-        d["message"].as_str().unwrap().contains("legacy directive '@param'"),
+        d["message"]
+            .as_str()
+            .unwrap()
+            .contains("legacy directive '@param'"),
         "{r}"
     );
     assert_eq!(d["span"]["line"], json!(1));
@@ -136,16 +139,15 @@ async fn shader_methods_over_the_api() {
 
     // graph.diagnostics of the graph that is not playing, on the CPU backend: E0501 at the
     // shader node.
-    let r = c
-        .ok("graph.diagnostics", json!({ "graph": G_FREE }))
-        .await;
+    let r = c.ok("graph.diagnostics", json!({ "graph": G_FREE })).await;
     let target = format!("/graphs/{G_FREE}/nodes/{node}");
     assert!(
         r["diagnostics"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["diagnostic"]["code"] == "E0501" && d["diagnostic"]["target"] == json!(target)),
+            .any(|d| d["diagnostic"]["code"] == "E0501"
+                && d["diagnostic"]["target"] == json!(target)),
         "{r}"
     );
 

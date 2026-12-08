@@ -25,7 +25,7 @@ pub fn build_shader_passes(
 ) -> Result<(), String> {
     let params_vec4 = program.params.block_len.div_ceil(4);
     let derived_vec4 = program.derived_len.div_ceil(4).max(1);
-    let max_uniform = u64::from(limits.max_uniform_buffer_binding_size);
+    let max_uniform = limits.max_uniform_buffer_binding_size;
     for st in &program.steps {
         let Step::ShaderImage {
             node,

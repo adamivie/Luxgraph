@@ -710,6 +710,20 @@ impl RenderPlan {
         if !composed {
             steps.push(PlanStep::ComposeParams);
         }
+        // Pinned registers are `node_tap` values (01-10), read on the CPU: on the GPU every one
+        // the device produces is read back too (one frame of latency, like a GPU → CPU edge,
+        // but no consuming node is latent). CPU-produced registers are already on the host.
+        if gpu {
+            for &f in input.pinned {
+                if usize::from(f) < nf
+                    && !cpu_written.get(usize::from(f)).copied().unwrap_or(true)
+                    && !readbacks.iter().any(|&(_, r)| r == f)
+                {
+                    let ring = ReadbackRingId::try_from(readbacks.len()).unwrap_or(u16::MAX);
+                    readbacks.push((ring, f));
+                }
+            }
+        }
         // GPU → CPU edges: consume last tick's download at the start of the tick (before the
         // CPU partition), issue this tick's download after the GPU steps.
         if !readbacks.is_empty() {
@@ -958,6 +972,53 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s, PlanStep::ReadbackIssue { .. }))
         );
+    }
+
+    /// 01-10 on the GPU: a pinned (tapped) register produced by a kernel is read back like a
+    /// GPU → CPU edge (consumed at the start of the tick, issued at the end) without making
+    /// any node latent; a CPU-produced tap needs no readback; the CPU backend reads none.
+    #[test]
+    fn gpu_taps_read_back_with_latency() {
+        let steps = [cpu_step(0, None, 0), kernel(1, 0, Some(0), 1), kernel(2, 1, Some(1), 2)];
+        let plan = |gpu: bool| {
+            RenderPlan::build(
+                &PlanInput {
+                    steps: &steps,
+                    frame_regs: 3,
+                    textures: &[],
+                    output: Some(2),
+                    pinned: &[0, 1],
+                    state_keys: &[],
+                },
+                FusionPlan::default(),
+                if gpu {
+                    BackendKind::Gpu
+                } else {
+                    BackendKind::Cpu
+                },
+            )
+        };
+        let p = plan(true);
+        assert!(p.latent.is_empty());
+        assert!(matches!(
+            p.steps.first(),
+            Some(PlanStep::ReadbackFrameConsume { ring: 0, dst: 1 })
+        ));
+        assert!(matches!(
+            p.steps.last(),
+            Some(PlanStep::ReadbackIssue { src: 1, ring: 0 })
+        ));
+        let rings = p
+            .steps
+            .iter()
+            .filter(|s| matches!(s, PlanStep::ReadbackIssue { .. }))
+            .count();
+        assert_eq!(rings, 1, "the CPU-produced tap is not read back: {:?}", p.steps);
+        assert_eq!(p.resources[1].lifetime, Lifetime::Pinned);
+        assert!(!plan(false).steps.iter().any(|s| matches!(
+            s,
+            PlanStep::ReadbackIssue { .. } | PlanStep::ReadbackFrameConsume { .. }
+        )));
     }
 
     /// M1c-B1 §4.2: GPU texel kernels into a mipped texture regenerate the chain; the CPU

@@ -87,7 +87,7 @@ impl std::fmt::Display for ShaderError {
             }
             first = false;
             write!(f, "{}", d.message)?;
-            if let Some(s) = d.span {
+            if let Some(s) = d.span.as_deref() {
                 write!(f, " [{}:{}]", s.line, s.col)?;
             }
         }
