@@ -391,3 +391,22 @@ export const perfReadout = style({
   fontSize: '12px',
   color: vars.color.text.secondary,
 });
+
+/* Vec3 rows: label above, three equal fields that shrink with the inspector. */
+export const fieldStacked = style({
+  display: 'grid',
+  gridTemplateColumns: 'minmax(0, 1fr)',
+  gap: '4px',
+  minWidth: 0,
+  fontSize: vars.type.ui.size.sm,
+  color: vars.color.text.secondary,
+});
+
+export const vec3 = style({
+  display: 'grid',
+  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+  gap: '4px',
+  minWidth: 0,
+});
+
+export const axisField = style({ selectors: { '&&': { minWidth: 0 } } });

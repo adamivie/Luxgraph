@@ -375,10 +375,20 @@ describe('runtime', () => {
       stale: false,
     };
     rt.handle(msg);
-    expect(out.find((m) => m.t === 'pixelsDone')).toEqual({ t: 'pixelsDone', data });
+    // A newer frame before the next draw supersedes it: the old buffer goes straight back.
+    const newer = new ArrayBuffer(1000 * 3);
+    rt.handle({ ...msg, data: newer });
+    expect(out.filter((m) => m.t === 'pixelsDone')).toEqual([{ t: 'pixelsDone', data }]);
     while (queue.length > 0) queue.shift()?.();
     expect(backend.frames.length).toBe(1);
+    // Only the newest frame is uploaded, once; its buffer is held until the next upload.
     expect(backend.colours).toHaveLength(1);
+    expect(out.filter((m) => m.t === 'pixelsDone')).toHaveLength(1);
+    rt.handle({ ...msg, data: new ArrayBuffer(1000 * 3) });
+    while (queue.length > 0) queue.shift()?.();
+    expect(out.filter((m) => m.t === 'pixelsDone').at(-1)).toEqual({ t: 'pixelsDone', data: newer });
+    expect(backend.colours).toHaveLength(2);
+    const drawn = backend.frames.length;
     // Nothing changed: no further frame is scheduled.
     expect(queue).toHaveLength(0);
     rt.handle({
@@ -386,7 +396,7 @@ describe('runtime', () => {
       ev: { type: 'wheel', x: 200, y: 150, buttons: 0, shift: false, alt: false, ctrl: false, deltaY: -100 },
     });
     while (queue.length > 0) queue.shift()?.();
-    expect(backend.frames.length).toBe(2);
+    expect(backend.frames.length).toBe(drawn + 1);
     expect(out.some((m) => m.t === 'camera')).toBe(true);
     rt.handle({ t: 'pick', id: 7, x: 10, y: 10 });
     await Promise.resolve();

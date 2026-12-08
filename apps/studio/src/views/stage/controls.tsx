@@ -118,24 +118,27 @@ export function Vec3Row({
 }) {
   const axes = ['X', 'Y', 'Z'] as const;
   return (
-    <Row label={label}>
-      {axes.map((a, k) => (
-        <AxisField
-          key={a}
-          label={`${label} ${a}`}
-          value={value[k] ?? 0}
-          step={step}
-          {...(unit === undefined ? {} : { unit })}
-          {...(decimals === undefined ? {} : { decimals })}
-          disabled={disabled === true}
-          send={(v, gesture) => {
-            const next: [number, number, number] = [value[0], value[1], value[2]];
-            next[k] = v;
-            send(next, gesture);
-          }}
-        />
-      ))}
-    </Row>
+    <div className={css.fieldStacked} role="group" aria-label={label}>
+      <span>{label}</span>
+      <div className={css.vec3}>
+        {axes.map((a, k) => (
+          <AxisField
+            key={a}
+            label={`${label} ${a}`}
+            value={value[k] ?? 0}
+            step={step}
+            {...(unit === undefined ? {} : { unit })}
+            {...(decimals === undefined ? {} : { decimals })}
+            disabled={disabled === true}
+            send={(v, gesture) => {
+              const next: [number, number, number] = [value[0], value[1], value[2]];
+              next[k] = v;
+              send(next, gesture);
+            }}
+          />
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -155,7 +158,9 @@ function AxisField({
 }) {
   const edit = useGestureEdit(send, value);
   // A finite range enables scrubbing and arrow keys (ValueField needs one).
-  return <ValueField label={label} value={value} min={-10_000} max={10_000} {...rest} {...edit} />;
+  return (
+    <ValueField className={css.axisField} label={label} value={value} min={-10_000} max={10_000} {...rest} {...edit} />
+  );
 }
 
 export function TextRow({

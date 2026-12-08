@@ -121,7 +121,7 @@ test('the selection builder reports errors inline and selects matches', async ({
   await expect(page.getByRole('alert')).toContainText('Column 11');
   await q.fill('prop:"Truss"');
   await expect(page.getByRole('alert')).toHaveCount(0);
-  await expect(page.getByText('1 props')).toBeVisible();
+  await expect(page.getByText('1 props', { exact: true })).toBeVisible();
   await q.press('Enter');
   await expect(props(page).getByRole('treeitem', { name: /Truss/ })).toHaveAttribute('aria-selected', 'true');
 });

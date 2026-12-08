@@ -112,7 +112,15 @@ export function createViewportRuntime(
   let theme: ViewportTheme | null = null;
   let geometry: PixelGeometry | null = null;
   let bvh: EmitterBvh | null = null;
+  /** The colours on the GPU, kept (with the buffer behind them) for context-loss restore. */
   let lastColours: ColourFrame | null = null;
+  let heldBuffer: ArrayBuffer | null = null;
+  /**
+   * The newest frame not yet uploaded. Frames arriving faster than the
+   * viewport draws are coalesced: only the latest is uploaded, once per drawn
+   * frame, and superseded buffers go straight back to the decode pool.
+   */
+  let pending: { readonly frame: ColourFrame; readonly buffer: ArrayBuffer } | null = null;
   let mode: { colour: ColourMode; exposure: number; showUnlit: boolean; bulbScale: number; showScenery: boolean } = {
     colour: 'design',
     exposure: 1,
@@ -141,6 +149,12 @@ export function createViewportRuntime(
   let lastFrameAt = 0;
   let dropped = 0;
   let points = 0;
+
+  const releaseHeld = (): void => {
+    if (heldBuffer === null) return;
+    post({ t: 'pixelsDone', data: heldBuffer }, [heldBuffer]);
+    heldBuffer = null;
+  };
 
   const aspect = (): number => width / Math.max(1, height);
 
@@ -216,6 +230,15 @@ export function createViewportRuntime(
     }
     if (dirty && backend !== null) {
       dirty = false;
+      if (pending !== null) {
+        const upStart = now();
+        backend.uploadColours(pending.frame);
+        uploadAcc += now() - upStart;
+        releaseHeld();
+        lastColours = pending.frame;
+        heldBuffer = pending.buffer;
+        pending = null;
+      }
       const depth = backend.kind === 'webgpu' ? 'zero_to_one' : 'neg_one_to_one';
       const start = now();
       backend.render({
@@ -349,8 +372,15 @@ export function createViewportRuntime(
     bvh = g.pos === null ? null : new EmitterBvh(g.emitters, g.pos);
     points = g.len;
     // Colour frames index the old table; drop them until the next frame arrives.
-    if (lastColours !== null && lastColours.first + (lastColours.count - 1) * lastColours.decimate >= g.len)
+    const outOfRange = (c: ColourFrame): boolean => c.first + (c.count - 1) * c.decimate >= g.len;
+    if (lastColours !== null && outOfRange(lastColours)) {
       lastColours = null;
+      releaseHeld();
+    }
+    if (pending !== null && outOfRange(pending.frame)) {
+      post({ t: 'pixelsDone', data: pending.buffer }, [pending.buffer]);
+      pending = null;
+    }
     backend?.setGeometry(g);
     const b = geometryBounds(g);
     if (b !== null && !cameraFramed) {
@@ -397,20 +427,18 @@ export function createViewportRuntime(
         setGeometryBlob(msg.lxpg);
         return;
       case 'pixels': {
-        const start = now();
-        const frameData: ColourFrame = {
-          format: msg.format,
-          first: msg.first,
-          count: msg.count,
-          decimate: msg.decimate,
-          data: new Uint8Array(msg.data),
+        if (pending !== null) post({ t: 'pixelsDone', data: pending.buffer }, [pending.buffer]);
+        pending = {
+          frame: {
+            format: msg.format,
+            first: msg.first,
+            count: msg.count,
+            decimate: msg.decimate,
+            data: new Uint8Array(msg.data),
+          },
+          buffer: msg.data,
         };
-        backend?.uploadColours(frameData);
-        uploadAcc += now() - start;
         stale = msg.stale;
-        // Keep a copy only for context-loss restore; the buffer itself goes back to the pool.
-        lastColours = { ...frameData, data: frameData.data.slice() };
-        post({ t: 'pixelsDone', data: msg.data }, [msg.data]);
         request();
         return;
       }

@@ -11,7 +11,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { type CameraState, syntheticColours, syntheticStage, type ViewportStats, type ViewportToMain } from '@/viewport';
+import { type CameraState, gradientColours, syntheticColours, syntheticStage, type ViewportStats, type ViewportToMain } from '@/viewport';
 
 import * as s from './stage.css';
 import { useViewportHost } from './useViewportHost';
@@ -40,7 +40,14 @@ interface PerfReport {
 declare global {
   interface Window {
     __luxgraphPerf?: PerfReport;
+    /** Frames fed so far, updated every animation frame. */
+    __luxgraphFramesSent?: number;
   }
+}
+
+/** `?pattern=gradient`: one static left-to-right gradient frame (the exit test 9 reference picture, used by goldens). */
+function staticGradient(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('pattern') === 'gradient';
 }
 
 function pixelCount(): number {
@@ -53,6 +60,7 @@ function pixelCount(): number {
 export default function PerfStage(): React.JSX.Element {
   const box = useRef<HTMLDivElement | null>(null);
   const [pixels] = useState(pixelCount);
+  const [gradient] = useState(staticGradient);
   const [report, setReport] = useState<PerfReport>({
     pixels,
     framesSent: 0,
@@ -90,6 +98,16 @@ export default function PerfStage(): React.JSX.Element {
     host.send({ t: 'geometry', topo: stage.topo, geom: stage.geom, lxpg: stage.lxpg.slice(0) });
     host.send({ t: 'frame', what: 'all' });
     host.send({ t: 'mode', colour: 'output', exposure: 1, showUnlit: false, bulbScale: 1, showScenery: true });
+    if (gradient) {
+      const out = new Uint8Array(stage.len * 3);
+      gradientColours(stage.len, out);
+      host.send(
+        { t: 'pixels', epoch: 1, format: 'rgb8', first: 0, count: stage.len, decimate: 1, data: out.buffer, stale: false },
+        [out.buffer],
+      );
+      sent.current = 1;
+      return;
+    }
     const ring: Uint8Array[] = [];
     for (let k = 0; k < FRAME_RING; k += 1) {
       const out = new Uint8Array(stage.len * 3);
@@ -109,13 +127,14 @@ export default function PerfStage(): React.JSX.Element {
       }
       n += 1;
       sent.current = n;
+      window.__luxgraphFramesSent = n;
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(raf);
     };
-  }, [host, pixels]);
+  }, [host, pixels, gradient]);
 
   const fps = report.stats?.fps ?? 0;
   return (

@@ -920,7 +920,7 @@ function readPort(cx: Ctx, v: unknown, i: number, path: string): Port {
   const at = tagged(addressing);
   const co = o['color_order'];
   return {
-    index: uint(cx, o, 'index', i + 1, path),
+    index: uint(cx, o, 'index', i, path),
     kind: oneOf(cx, o, 'kind', ['Pixel', 'Dmx', 'Virtual'] as const, 'Pixel', path),
     addressing:
       at !== null && at[0] === 'Absolute'
