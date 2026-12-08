@@ -104,12 +104,12 @@ test('Perform: an opacity drag is live while it moves and one undo entry; blend 
     await page.getByRole('button', { name: 'Mute Rainbow chase', exact: true }).click();
     await expect.poll(() => recv.latest()?.sum ?? 0, { message: 'unmuting lights the wire again' }).toBeGreaterThan(0);
 
-    // Meters and clip launch follow what the engine advertises (meters.v1 / clips.v1): without
-    // them Perform says so instead of showing dead meters or launch buttons.
+    // The engine serves meters and clip launching (meters.v1 / clips.v1): Perform shows live
+    // meters and no "not served" / "read-only" notices (clips: clips.spec.ts).
+    expect(probe.serverFeatures).toEqual(expect.arrayContaining(['meters.v1', 'clips.v1']));
     const perform = page.getByTestId('perform-mode');
-    if (probe.serverFeatures.includes('meters.v1')) await expect(perform.getByText('not served')).toHaveCount(0);
-    else await expect(perform.getByText('not served')).toBeVisible();
-    if (!probe.serverFeatures.includes('clips.v1')) await expect(perform.getByText('read-only')).toBeVisible();
+    await expect(perform.getByText('not served')).toHaveCount(0);
+    await expect(perform.getByText('read-only')).toHaveCount(0);
     expect(errors).toEqual([]);
   } finally {
     await recv.stop();

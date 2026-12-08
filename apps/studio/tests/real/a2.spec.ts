@@ -17,6 +17,8 @@ import { expect, expectLive, openStudio, palette, projectButton, reconnectBanner
  * 6. preemption names the holder ("Held by FOH editor");
  * 7. (perform.spec.ts) the show lock moves other clients to Show.
  *
+ * W7 (meters) is here too; clips and their live thumbnails are in clips.spec.ts.
+ *
  * The socket is cut in a loopback proxy ({@link WsProxy}): the net worker's socket is not
  * visible to `routeWebSocket`, and the engine must see a plain disconnect.
  */
@@ -257,14 +259,11 @@ test('exit 6: a preempted fader names the client that took it', async ({ page, e
   await editor.context().close();
 });
 
-test('W7: Perform strip meters report real levels when the engine serves meters', async ({ page, engine, probe }) => {
+test('W7: Perform strip meters report the engine’s real levels', async ({ page, engine, probe }) => {
+  expect(probe.serverFeatures, 'the engine serves meters (meters.v1)').toContain('meters.v1');
   await openStudio(page, engine, 'perform');
   const perform = page.getByTestId('perform-mode');
-  if (!probe.serverFeatures.includes('meters.v1')) {
-    // An engine without D1 meters: Perform says so instead of drawing dead meters.
-    await expect(perform.getByText('not served')).toBeVisible();
-    return;
-  }
+  await expect(perform.getByText('not served')).toHaveCount(0);
   await expect(perform.getByText('live', { exact: true })).toBeVisible();
   await expect
     .poll(async () => Number((await perform.locator('[data-level]').first().getAttribute('data-level')) ?? '0'), {

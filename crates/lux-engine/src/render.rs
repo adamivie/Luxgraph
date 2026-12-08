@@ -421,15 +421,22 @@ impl Renderer {
         let master = match gpu.as_mut() {
             // GPU backend (D7): one encoder, one submit; the master comes back through the
             // readback ring (held while none is ready or the device is lost).
-            Some(g) => g.render(GpuTick {
-                runtimes,
-                store,
-                mixer,
-                slots: slots.as_slice(),
-                fx: &fx,
-                mix: &mix,
-                pool,
-            }),
+            Some(g) => {
+                // Track preview taps (E7): the GPU half downloads the wanted strips.
+                let mut writer = self.io.preview.as_mut().and_then(|p| {
+                    TrackTapWriter::new(p, mixer.program(), (show.epoch, frame, frame_time))
+                });
+                g.render(GpuTick {
+                    runtimes,
+                    store,
+                    mixer,
+                    slots: slots.as_slice(),
+                    fx: &fx,
+                    mix: &mix,
+                    pool,
+                    track_taps: writer.as_mut(),
+                })
+            }
             None => {
                 let mut tracks = Tracks {
                     runtimes,

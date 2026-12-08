@@ -1,7 +1,9 @@
 //! M1c A2 E7: track preview taps (07 §12.3) over a real WebSocket. A `pixels` stream with
 //! `tap: "track"` shows one mixer track's output (after opacity and intensity, before it is
 //! blended into the master), follows its track across reorders, and at most 8 distinct
-//! tracks are tapped at a time.
+//! tracks are tapped at a time. The taps stream on the CPU backend and on the GPU backend
+//! (readback lanes of the GPU mixer's strip outputs, `GpuMode::Require`; skipped without an
+//! adapter, lavapipe in CI).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -9,6 +11,8 @@ mod common;
 use common::ids::{TRACK1, TRACK2};
 use common::ws::{Client, Pixels, Served, backend_options, srgb};
 use common::{Capture, GOLDEN_LINE_PX, GOLDEN_MATRIX_PX, TempDir, golden_project};
+use lux_engine::GpuMode;
+use lux_render::gpu::testenv::gpu_or_skip;
 use serde_json::{Value, json};
 
 const WARM: [f32; 3] = [0.4, 0.2, 0.0];
@@ -57,13 +61,30 @@ fn track_tap(params: Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn track_tap_streams_one_tracks_output() {
-    let home = TempDir::new("track-tap");
+    tap_session(GpuMode::Off, "track-tap").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn track_tap_streams_one_tracks_output_on_the_gpu() {
+    if gpu_or_skip("track_tap_streams_one_tracks_output_on_the_gpu").is_none() {
+        return;
+    }
+    tap_session(GpuMode::Require, "track-tap-gpu").await;
+}
+
+async fn tap_session(gpu: GpuMode, name: &str) {
+    let home = TempDir::new(name);
     let cap = Capture::start();
     let proj = golden_project(home.path(), cap.ports, false);
-    let served = Served::start(backend_options(&proj, home.path()));
+    let mut opts = backend_options(&proj, home.path());
+    opts.engine.gpu = gpu;
+    let served = Served::start(opts);
 
     // One stream per client (each client decodes one pixels stream).
     let mut blue = Client::connect(served.addr, &served.token).await;
+    let status = blue.ok("sys.status", json!({})).await;
+    let kind = if gpu == GpuMode::Off { "cpu" } else { "gpu" };
+    assert_eq!(status["backend"]["kind"], kind, "{status}");
     blue.ok("stream.open", track_tap(json!({"track_id": TRACK2})))
         .await;
     blue.pixels_until(blue_only).await;
@@ -96,6 +117,15 @@ async fn track_tap_streams_one_tracks_output() {
     m.ok("live.release", json!({"path": opacity})).await;
     blue.pixels_until(blue_only).await;
 
+    // A muted track shows black, and its picture again when unmuted.
+    let mute = opacity.replace("/opacity", "/mute");
+    m.ok("live.set", json!({"path": mute, "value": true})).await;
+    blue.pixels_until(|p| p.rgb.len() == LEN && all_close(&p.rgb, BLACK))
+        .await;
+    m.ok("live.release", json!({"path": mute})).await;
+    blue.pixels_until(blue_only).await;
+    warm.pixels_until(warm_only).await;
+
     // Errors: unknown id, malformed id, index past the content tracks.
     let e = m
         .call(
@@ -117,8 +147,9 @@ async fn track_tap_streams_one_tracks_output() {
     );
 
     drop((blue, warm, m));
-    served.stop();
+    let report = served.stop();
     drop(cap);
+    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
 }
 
 #[tokio::test(flavor = "multi_thread")]

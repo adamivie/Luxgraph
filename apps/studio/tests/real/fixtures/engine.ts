@@ -29,8 +29,11 @@ export const STUDIO_DIST = join(REPO, 'apps/studio/dist');
 export const ENGINE_BIN = envPath('LUX_ENGINE_BIN') ?? join(REPO, 'target/debug/lux-engine');
 /** The virtual receiver: `LUX_RECV_BIN`, else the workspace debug build. */
 export const RECV_BIN = envPath('LUX_RECV_BIN') ?? join(REPO, 'target/debug/lux-recv');
-/** The demo project the tests copy. */
+/** The bundled examples a test can run (`EngineOptions.example`). */
+export type ExampleName = 'first-light' | 'neon-garden';
+/** The demo project the tests copy by default. */
 export const EXAMPLE_PROJECT = join(REPO, 'examples/first-light');
+const exampleDir = (name: ExampleName): string => join(REPO, 'examples', name);
 
 /** First Light's stage: 300 roofline + 32 × 16 matrix pixels (RUNNING.md §2). */
 export const FIRST_LIGHT_PIXELS = 812;
@@ -87,9 +90,28 @@ export interface EngineOptions {
    * `default`: no `--project`; the engine seeds its default project from the bundled example.
    */
   readonly project?: 'copy' | 'default';
+  /**
+   * The example copied by `project: 'copy'`: `first-light` (default) or `neon-garden` (the
+   * showcase: clip slots on the Projector track, inserts, a return bus).
+   */
+  readonly example?: ExampleName;
   /** Resume window of dropped sessions (`--session-keep-s`, test flag; default 60 s). */
   readonly sessionKeepS?: number;
+  /**
+   * Render backend (`--gpu`): `auto` (the engine default: GPU when an adapter initialises,
+   * else CPU), `off` (CPU only) or `require` (fail without a GPU). Unset: the engine default.
+   */
+  readonly gpu?: GpuMode;
 }
+
+/** The engine's `--gpu` modes. */
+export type GpuMode = 'auto' | 'off' | 'require';
+
+/**
+ * The GPU mode of a test that wants the GPU backend: `require` where a GPU is guaranteed
+ * (`LUX_REQUIRE_GPU=1`, CI's lavapipe), else `auto` (the CPU backend where there is none).
+ */
+export const GPU_WANTED: GpuMode = envPath('LUX_REQUIRE_GPU') === '1' ? 'require' : 'auto';
 
 /** How an engine process ended. */
 export interface EngineExit {
@@ -103,7 +125,8 @@ export class EngineProcess {
   /** The project directory (`copy`), or null until the engine reports the seeded one. */
   readonly projectDir: string | null;
   private readonly env: Record<string, string>;
-  private readonly opts: Required<Omit<EngineOptions, 'sessionKeepS'>> & Pick<EngineOptions, 'sessionKeepS'>;
+  private readonly opts: Required<Omit<EngineOptions, 'sessionKeepS' | 'gpu'>> &
+    Pick<EngineOptions, 'sessionKeepS' | 'gpu'>;
   private proc: ChildProcess | null = null;
   private exited: Promise<EngineExit> | null = null;
   private runtime: RuntimeFile | null = null;
@@ -115,15 +138,17 @@ export class EngineProcess {
     this.opts = {
       arm: opts.arm ?? false,
       project: opts.project ?? 'copy',
+      example: opts.example ?? 'first-light',
       ...(opts.sessionKeepS === undefined ? {} : { sessionKeepS: opts.sessionKeepS }),
+      ...(opts.gpu === undefined ? {} : { gpu: opts.gpu }),
     };
     this.root = mkdtempSync(join(tmpdir(), 'lux-real-'));
     for (const sub of ['run', 'data', 'config', 'state', 'cache', 'projects']) {
       mkdirSync(join(this.root, sub), { mode: 0o700 });
     }
     if (this.opts.project === 'copy') {
-      this.projectDir = join(this.root, 'projects', 'first-light');
-      cpSync(EXAMPLE_PROJECT, this.projectDir, { recursive: true });
+      this.projectDir = join(this.root, 'projects', this.opts.example);
+      cpSync(exampleDir(this.opts.example), this.projectDir, { recursive: true });
     } else {
       this.projectDir = null;
     }
@@ -236,6 +261,7 @@ export class EngineProcess {
     if (this.projectDir !== null) args.push('--project', this.projectDir);
     if (this.opts.arm) args.push('--arm');
     if (this.opts.sessionKeepS !== undefined) args.push('--session-keep-s', String(this.opts.sessionKeepS));
+    if (this.opts.gpu !== undefined) args.push('--gpu', this.opts.gpu);
     this.appendLog(`\n[e2e] launch ${String(this.launches)}: ${ENGINE_BIN} ${args.join(' ')}\n`);
     const proc = spawn(ENGINE_BIN, args, { cwd: this.root, env: this.env, stdio: ['ignore', 'pipe', 'pipe'] });
     this.proc = proc;

@@ -234,7 +234,8 @@ test('a port edit raises a guardrail from the engine’s patch check; undo clear
   await capacity.press('Enter');
   await expect.poll(() => probe.docGet(`${ROOF_PORT}/max_pixels`)).toBe(310);
   await expect(cards).toContainText('S0809');
-  await expect(cards).toContainText('reaches node 300 of the port limit 310');
+  // Port and run numbers read 1-based, as everywhere in the UI (lux-output messages, M1c A2 W9).
+  await expect(cards).toContainText('controller "Roofline sACN" port 1 run 1 reaches node 300 of the port limit 310');
   // The inspector's capacity meter reads the new limit.
   await expect(inspector.getByText('300 / 310 pixels')).toBeVisible();
 
@@ -242,6 +243,44 @@ test('a port edit raises a guardrail from the engine’s patch check; undo clear
   await page.locator('body').click({ position: { x: 2, y: 2 } });
   await page.keyboard.press('Control+z');
   await expect.poll(() => probe.docGet(`${ROOF_PORT}/max_pixels`)).toBeNull();
+  await expect(cards).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('an overlapping pinned run raises S0806 naming both runs 1-based; its fix clears it', async ({
+  page,
+  engine,
+  probe,
+}) => {
+  const errors = trackErrors(page);
+  await openStudio(page, engine, 'output');
+  // A second run on Matrix top's port, pinned onto the first run's universe 10 channel 1.
+  await probe.apply([
+    {
+      kind: 'stage',
+      args: {
+        op: 'patch_run',
+        controller: '01JFG000000000000000CT0002',
+        port: 0,
+        index: 1,
+        run: {
+          String: {
+            emitter: { Prop: '01JFG000000000000000PR0002' },
+            string: 0,
+            start: { kind: 'pin', universe: 10, channel: 1 },
+          },
+        },
+      },
+    },
+  ]);
+  await page.getByRole('tab', { name: 'Guardrails' }).click();
+  const cards = page.getByRole('list', { name: 'Guardrails' });
+  await expect(cards).toContainText('S0806');
+  await expect(cards).toContainText(
+    'controller "Matrix top Art-Net" port 1 run 2 overlaps controller "Matrix top Art-Net" port 1 run 1 in universe 10 channel 1; the later run is not output',
+  );
+  // "Set all to Auto" (the engine's fix) places the pinned run after the first one.
+  await cards.getByRole('button', { name: /Auto/ }).first().click();
   await expect(cards).toHaveCount(0);
   expect(errors).toEqual([]);
 });

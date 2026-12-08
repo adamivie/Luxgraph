@@ -19,8 +19,6 @@ import WebSocket, { WebSocketServer } from 'ws';
 export class WsProxy {
   private readonly sockets = new Set<WebSocket>();
   private blocked = false;
-  /** Observes every text frame (`up` = Studio → engine). */
-  tap: ((dir: 'up' | 'down', text: string) => void) | null = null;
 
   private readonly server: Server;
   private readonly wss: WebSocketServer;
@@ -87,11 +85,9 @@ export class WsProxy {
         this.sockets.add(engine);
         for (const m of pending.splice(0)) client.send(m.data, { binary: m.binary });
         engine.on('message', (data, binary) => {
-          if (!binary) this.tap?.('down', String(data));
           client.send(data, { binary });
         });
         client.on('message', (data, binary) => {
-          if (!binary) this.tap?.('up', String(data));
           if (engine.readyState === WebSocket.OPEN) engine.send(data, { binary });
         });
         const close = (): void => {
