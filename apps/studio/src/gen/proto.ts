@@ -501,6 +501,26 @@ export type GraphDiagnosticsResult = {
 	diagnostics: GraphDiagnosticInfo[],
 };
 
+/**
+ *  `graph.node_types` params (07 §8.2 catalogue): the node types of a graph that are not
+ *  built in (`user.shader:<sha256>` nodes, 02 §10), including those inside inline subgraphs.
+ */
+export type GraphNodeTypesParams = {
+	/**  Graph id. */
+	graph: string,
+};
+
+/**
+ *  `graph.node_types` result. Built-in descriptors are generated into the Studio
+ *  (`apps/studio/src/gen/nodes.ts`); this carries only the graph's registered user types.
+ */
+export type GraphNodeTypesResult = {
+	/**  Descriptors (the `NodeDescriptor` JSON of `nodes.ts`), sorted by type ref. */
+	descriptors: unknown[],
+	/**  Shader nodes whose source does not reflect (`E0701`); their type stays unknown. */
+	diagnostics: Diagnostic[],
+};
+
 /**  One machine-applicable quick-fix (02 §19): apply `commands` as one `doc.apply` batch. */
 export type GraphQuickFix = {
 	/**  Short label ("Replace with lux.gen.solid@1"). */

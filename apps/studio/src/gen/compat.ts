@@ -78,3 +78,293 @@ export const COMPAT: Readonly<Record<PortTypeName, Readonly<Partial<Record<PortT
   'Selection': { 'Selection': 'same' },
   'Geometry': { 'Geometry': 'same' },
 };
+
+/** Converter node the compiler inserts on an edge (02 §3.6); `Splat` is not in M1. */
+export type AutoConverterName =
+  | 'Project'
+  | 'Rasterize'
+  | 'FieldToTex'
+  | 'TexAsField'
+  | 'Fill'
+  | 'Gray'
+  | 'VecToColor'
+  | 'EdgeDetect'
+  | 'Pulse'
+  | 'SelectionMask'
+  | 'SelectionField';
+
+/** Registered node type, wire glyph and tooltip of an auto-converter. */
+export interface AutoConverterInfo {
+  readonly nodeType: string;
+  readonly glyph: string;
+  readonly label: string;
+}
+
+export const AUTO_CONVERTERS: Readonly<Record<AutoConverterName, AutoConverterInfo>> = {
+  'Project': { nodeType: "lux.conv.project@1", glyph: "⧉", label: "Project texture onto pixels" },
+  'Rasterize': { nodeType: "lux.conv.rasterize@1", glyph: "▦", label: "Rasterize" },
+  'FieldToTex': { nodeType: "lux.conv.field_to_tex@1", glyph: "▣", label: "Field to texture" },
+  'TexAsField': { nodeType: "lux.field.tex_as_field@1", glyph: "◫", label: "Texture as field" },
+  'Fill': { nodeType: "lux.conv.fill@1", glyph: "■", label: "Fill" },
+  'Gray': { nodeType: "lux.conv.gray@1", glyph: "◐", label: "Grey" },
+  'VecToColor': { nodeType: "lux.conv.vec_to_color@1", glyph: "⬡", label: "Vector to colour" },
+  'EdgeDetect': { nodeType: "lux.conv.edge@1", glyph: "⎍", label: "Edge detect" },
+  'Pulse': { nodeType: "lux.conv.pulse@1", glyph: "⏉", label: "Pulse" },
+  'SelectionMask': { nodeType: "lux.conv.selection_mask@1", glyph: "◩", label: "Selection mask" },
+  'SelectionField': { nodeType: "lux.conv.selection_field@1", glyph: "◪", label: "Selection field" },
+};
+
+/**
+ * `plan_conversion(from, to)`: the converter chain inserted on the edge (source side first)
+ * and whether a free promotion follows, or why the edge is refused (`E0301` rate mismatch,
+ * `E0202` converter not in this milestone). A missing entry is `E0201` (incompatible).
+ */
+export type ConversionPlan =
+  | { readonly ok: true; readonly chain: readonly AutoConverterName[]; readonly promote: boolean }
+  | { readonly ok: false; readonly code: 'E0301' | 'E0202'; readonly message: string };
+
+export const PLAN: Readonly<Record<PortTypeName, Readonly<Partial<Record<PortTypeName, ConversionPlan>>>>> = {
+  'Frame': {
+    'Frame': { ok: true, chain: [], promote: false },
+    'Texture': { ok: false, code: 'E0202', message: "conversion Frame -> Texture needs Splat (Frame → Texture), not available in this milestone" },
+    'Scalar': { ok: false, code: 'E0301', message: "rate mismatch: Frame cannot feed Scalar; insert a reduction node (Average/Probe)" },
+    'Int': { ok: false, code: 'E0301', message: "rate mismatch: Frame cannot feed Int; insert a reduction node (Average/Probe)" },
+    'Bool': { ok: false, code: 'E0301', message: "rate mismatch: Frame cannot feed Bool; insert a reduction node (Average/Probe)" },
+    'Vec2': { ok: false, code: 'E0301', message: "rate mismatch: Frame cannot feed Vec2; insert a reduction node (Average/Probe)" },
+    'Vec3': { ok: false, code: 'E0301', message: "rate mismatch: Frame cannot feed Vec3; insert a reduction node (Average/Probe)" },
+    'Vec4': { ok: false, code: 'E0301', message: "rate mismatch: Frame cannot feed Vec4; insert a reduction node (Average/Probe)" },
+    'Color': { ok: false, code: 'E0301', message: "rate mismatch: Frame cannot feed Color; insert a reduction node (Average/Probe)" },
+    'Trigger': { ok: false, code: 'E0301', message: "rate mismatch: Frame cannot feed Trigger; insert a reduction node (Average/Probe)" },
+    'AudioFeatures': { ok: false, code: 'E0301', message: "rate mismatch: Frame cannot feed AudioFeatures; insert a reduction node (Average/Probe)" },
+    'Selection': { ok: false, code: 'E0301', message: "rate mismatch: Frame cannot feed Selection; insert a reduction node (Average/Probe)" },
+    'Geometry': { ok: false, code: 'E0301', message: "rate mismatch: Frame cannot feed Geometry; insert a reduction node (Average/Probe)" },
+  },
+  'Texture': {
+    'Frame': { ok: true, chain: ['Project'], promote: false },
+    'Texture': { ok: true, chain: [], promote: false },
+    'Field<Color>': { ok: true, chain: ['TexAsField'], promote: false },
+    'Scalar': { ok: false, code: 'E0301', message: "rate mismatch: Texture cannot feed Scalar; insert a reduction node (Average/Probe)" },
+    'Int': { ok: false, code: 'E0301', message: "rate mismatch: Texture cannot feed Int; insert a reduction node (Average/Probe)" },
+    'Bool': { ok: false, code: 'E0301', message: "rate mismatch: Texture cannot feed Bool; insert a reduction node (Average/Probe)" },
+    'Vec2': { ok: false, code: 'E0301', message: "rate mismatch: Texture cannot feed Vec2; insert a reduction node (Average/Probe)" },
+    'Vec3': { ok: false, code: 'E0301', message: "rate mismatch: Texture cannot feed Vec3; insert a reduction node (Average/Probe)" },
+    'Vec4': { ok: false, code: 'E0301', message: "rate mismatch: Texture cannot feed Vec4; insert a reduction node (Average/Probe)" },
+    'Color': { ok: false, code: 'E0301', message: "rate mismatch: Texture cannot feed Color; insert a reduction node (Average/Probe)" },
+    'Trigger': { ok: false, code: 'E0301', message: "rate mismatch: Texture cannot feed Trigger; insert a reduction node (Average/Probe)" },
+    'AudioFeatures': { ok: false, code: 'E0301', message: "rate mismatch: Texture cannot feed AudioFeatures; insert a reduction node (Average/Probe)" },
+    'Selection': { ok: false, code: 'E0301', message: "rate mismatch: Texture cannot feed Selection; insert a reduction node (Average/Probe)" },
+    'Geometry': { ok: false, code: 'E0301', message: "rate mismatch: Texture cannot feed Geometry; insert a reduction node (Average/Probe)" },
+  },
+  'Field<Scalar>': {
+    'Frame': { ok: true, chain: ['Gray', 'Rasterize'], promote: false },
+    'Texture': { ok: true, chain: ['Gray', 'FieldToTex'], promote: false },
+    'Field<Scalar>': { ok: true, chain: [], promote: false },
+    'Field<Color>': { ok: true, chain: ['Gray'], promote: false },
+    'Scalar': { ok: false, code: 'E0301', message: "rate mismatch: Field<Scalar> cannot feed Scalar; insert a reduction node (Average/Probe)" },
+    'Int': { ok: false, code: 'E0301', message: "rate mismatch: Field<Scalar> cannot feed Int; insert a reduction node (Average/Probe)" },
+    'Bool': { ok: false, code: 'E0301', message: "rate mismatch: Field<Scalar> cannot feed Bool; insert a reduction node (Average/Probe)" },
+    'Vec2': { ok: false, code: 'E0301', message: "rate mismatch: Field<Scalar> cannot feed Vec2; insert a reduction node (Average/Probe)" },
+    'Vec3': { ok: false, code: 'E0301', message: "rate mismatch: Field<Scalar> cannot feed Vec3; insert a reduction node (Average/Probe)" },
+    'Vec4': { ok: false, code: 'E0301', message: "rate mismatch: Field<Scalar> cannot feed Vec4; insert a reduction node (Average/Probe)" },
+    'Color': { ok: false, code: 'E0301', message: "rate mismatch: Field<Scalar> cannot feed Color; insert a reduction node (Average/Probe)" },
+    'Trigger': { ok: false, code: 'E0301', message: "rate mismatch: Field<Scalar> cannot feed Trigger; insert a reduction node (Average/Probe)" },
+    'AudioFeatures': { ok: false, code: 'E0301', message: "rate mismatch: Field<Scalar> cannot feed AudioFeatures; insert a reduction node (Average/Probe)" },
+    'Selection': { ok: false, code: 'E0301', message: "rate mismatch: Field<Scalar> cannot feed Selection; insert a reduction node (Average/Probe)" },
+    'Geometry': { ok: false, code: 'E0301', message: "rate mismatch: Field<Scalar> cannot feed Geometry; insert a reduction node (Average/Probe)" },
+  },
+  'Field<Vec2>': {
+    'Field<Vec2>': { ok: true, chain: [], promote: false },
+    'Scalar': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec2> cannot feed Scalar; insert a reduction node (Average/Probe)" },
+    'Int': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec2> cannot feed Int; insert a reduction node (Average/Probe)" },
+    'Bool': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec2> cannot feed Bool; insert a reduction node (Average/Probe)" },
+    'Vec2': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec2> cannot feed Vec2; insert a reduction node (Average/Probe)" },
+    'Vec3': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec2> cannot feed Vec3; insert a reduction node (Average/Probe)" },
+    'Vec4': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec2> cannot feed Vec4; insert a reduction node (Average/Probe)" },
+    'Color': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec2> cannot feed Color; insert a reduction node (Average/Probe)" },
+    'Trigger': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec2> cannot feed Trigger; insert a reduction node (Average/Probe)" },
+    'AudioFeatures': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec2> cannot feed AudioFeatures; insert a reduction node (Average/Probe)" },
+    'Selection': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec2> cannot feed Selection; insert a reduction node (Average/Probe)" },
+    'Geometry': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec2> cannot feed Geometry; insert a reduction node (Average/Probe)" },
+  },
+  'Field<Vec3>': {
+    'Frame': { ok: true, chain: ['VecToColor', 'Rasterize'], promote: false },
+    'Texture': { ok: true, chain: ['VecToColor', 'FieldToTex'], promote: false },
+    'Field<Vec3>': { ok: true, chain: [], promote: false },
+    'Field<Color>': { ok: true, chain: ['VecToColor'], promote: false },
+    'Scalar': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec3> cannot feed Scalar; insert a reduction node (Average/Probe)" },
+    'Int': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec3> cannot feed Int; insert a reduction node (Average/Probe)" },
+    'Bool': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec3> cannot feed Bool; insert a reduction node (Average/Probe)" },
+    'Vec2': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec3> cannot feed Vec2; insert a reduction node (Average/Probe)" },
+    'Vec3': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec3> cannot feed Vec3; insert a reduction node (Average/Probe)" },
+    'Vec4': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec3> cannot feed Vec4; insert a reduction node (Average/Probe)" },
+    'Color': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec3> cannot feed Color; insert a reduction node (Average/Probe)" },
+    'Trigger': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec3> cannot feed Trigger; insert a reduction node (Average/Probe)" },
+    'AudioFeatures': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec3> cannot feed AudioFeatures; insert a reduction node (Average/Probe)" },
+    'Selection': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec3> cannot feed Selection; insert a reduction node (Average/Probe)" },
+    'Geometry': { ok: false, code: 'E0301', message: "rate mismatch: Field<Vec3> cannot feed Geometry; insert a reduction node (Average/Probe)" },
+  },
+  'Field<Color>': {
+    'Frame': { ok: true, chain: ['Rasterize'], promote: false },
+    'Texture': { ok: true, chain: ['FieldToTex'], promote: false },
+    'Field<Color>': { ok: true, chain: [], promote: false },
+    'Scalar': { ok: false, code: 'E0301', message: "rate mismatch: Field<Color> cannot feed Scalar; insert a reduction node (Average/Probe)" },
+    'Int': { ok: false, code: 'E0301', message: "rate mismatch: Field<Color> cannot feed Int; insert a reduction node (Average/Probe)" },
+    'Bool': { ok: false, code: 'E0301', message: "rate mismatch: Field<Color> cannot feed Bool; insert a reduction node (Average/Probe)" },
+    'Vec2': { ok: false, code: 'E0301', message: "rate mismatch: Field<Color> cannot feed Vec2; insert a reduction node (Average/Probe)" },
+    'Vec3': { ok: false, code: 'E0301', message: "rate mismatch: Field<Color> cannot feed Vec3; insert a reduction node (Average/Probe)" },
+    'Vec4': { ok: false, code: 'E0301', message: "rate mismatch: Field<Color> cannot feed Vec4; insert a reduction node (Average/Probe)" },
+    'Color': { ok: false, code: 'E0301', message: "rate mismatch: Field<Color> cannot feed Color; insert a reduction node (Average/Probe)" },
+    'Trigger': { ok: false, code: 'E0301', message: "rate mismatch: Field<Color> cannot feed Trigger; insert a reduction node (Average/Probe)" },
+    'AudioFeatures': { ok: false, code: 'E0301', message: "rate mismatch: Field<Color> cannot feed AudioFeatures; insert a reduction node (Average/Probe)" },
+    'Selection': { ok: false, code: 'E0301', message: "rate mismatch: Field<Color> cannot feed Selection; insert a reduction node (Average/Probe)" },
+    'Geometry': { ok: false, code: 'E0301', message: "rate mismatch: Field<Color> cannot feed Geometry; insert a reduction node (Average/Probe)" },
+  },
+  'PixelSignal<Scalar>': {
+    'Frame': { ok: true, chain: ['Gray', 'Rasterize'], promote: false },
+    'Texture': { ok: false, code: 'E0202', message: "conversion PixelSignal<Scalar> -> Texture needs Splat (PixelSignal → Frame → Texture), not available in this milestone" },
+    'Field<Scalar>': { ok: true, chain: [], promote: true },
+    'Field<Color>': { ok: true, chain: ['Gray'], promote: true },
+    'PixelSignal<Scalar>': { ok: true, chain: [], promote: false },
+    'PixelSignal<Color>': { ok: true, chain: ['Gray'], promote: false },
+    'Scalar': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Scalar> cannot feed Scalar; insert a reduction node (Average/Probe)" },
+    'Int': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Scalar> cannot feed Int; insert a reduction node (Average/Probe)" },
+    'Bool': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Scalar> cannot feed Bool; insert a reduction node (Average/Probe)" },
+    'Vec2': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Scalar> cannot feed Vec2; insert a reduction node (Average/Probe)" },
+    'Vec3': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Scalar> cannot feed Vec3; insert a reduction node (Average/Probe)" },
+    'Vec4': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Scalar> cannot feed Vec4; insert a reduction node (Average/Probe)" },
+    'Color': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Scalar> cannot feed Color; insert a reduction node (Average/Probe)" },
+    'Trigger': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Scalar> cannot feed Trigger; insert a reduction node (Average/Probe)" },
+    'AudioFeatures': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Scalar> cannot feed AudioFeatures; insert a reduction node (Average/Probe)" },
+    'Selection': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Scalar> cannot feed Selection; insert a reduction node (Average/Probe)" },
+    'Geometry': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Scalar> cannot feed Geometry; insert a reduction node (Average/Probe)" },
+  },
+  'PixelSignal<Vec2>': {
+    'PixelSignal<Vec2>': { ok: true, chain: [], promote: false },
+    'Scalar': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec2> cannot feed Scalar; insert a reduction node (Average/Probe)" },
+    'Int': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec2> cannot feed Int; insert a reduction node (Average/Probe)" },
+    'Bool': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec2> cannot feed Bool; insert a reduction node (Average/Probe)" },
+    'Vec2': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec2> cannot feed Vec2; insert a reduction node (Average/Probe)" },
+    'Vec3': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec2> cannot feed Vec3; insert a reduction node (Average/Probe)" },
+    'Vec4': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec2> cannot feed Vec4; insert a reduction node (Average/Probe)" },
+    'Color': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec2> cannot feed Color; insert a reduction node (Average/Probe)" },
+    'Trigger': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec2> cannot feed Trigger; insert a reduction node (Average/Probe)" },
+    'AudioFeatures': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec2> cannot feed AudioFeatures; insert a reduction node (Average/Probe)" },
+    'Selection': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec2> cannot feed Selection; insert a reduction node (Average/Probe)" },
+    'Geometry': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec2> cannot feed Geometry; insert a reduction node (Average/Probe)" },
+  },
+  'PixelSignal<Vec3>': {
+    'Frame': { ok: true, chain: ['VecToColor', 'Rasterize'], promote: false },
+    'Texture': { ok: false, code: 'E0202', message: "conversion PixelSignal<Vec3> -> Texture needs Splat (PixelSignal → Frame → Texture), not available in this milestone" },
+    'Field<Vec3>': { ok: true, chain: [], promote: true },
+    'Field<Color>': { ok: true, chain: ['VecToColor'], promote: true },
+    'PixelSignal<Vec3>': { ok: true, chain: [], promote: false },
+    'PixelSignal<Color>': { ok: true, chain: ['VecToColor'], promote: false },
+    'Scalar': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec3> cannot feed Scalar; insert a reduction node (Average/Probe)" },
+    'Int': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec3> cannot feed Int; insert a reduction node (Average/Probe)" },
+    'Bool': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec3> cannot feed Bool; insert a reduction node (Average/Probe)" },
+    'Vec2': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec3> cannot feed Vec2; insert a reduction node (Average/Probe)" },
+    'Vec3': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec3> cannot feed Vec3; insert a reduction node (Average/Probe)" },
+    'Vec4': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec3> cannot feed Vec4; insert a reduction node (Average/Probe)" },
+    'Color': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec3> cannot feed Color; insert a reduction node (Average/Probe)" },
+    'Trigger': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec3> cannot feed Trigger; insert a reduction node (Average/Probe)" },
+    'AudioFeatures': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec3> cannot feed AudioFeatures; insert a reduction node (Average/Probe)" },
+    'Selection': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec3> cannot feed Selection; insert a reduction node (Average/Probe)" },
+    'Geometry': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Vec3> cannot feed Geometry; insert a reduction node (Average/Probe)" },
+  },
+  'PixelSignal<Color>': {
+    'Frame': { ok: true, chain: ['Rasterize'], promote: false },
+    'Texture': { ok: false, code: 'E0202', message: "conversion PixelSignal<Color> -> Texture needs Splat (PixelSignal → Frame → Texture), not available in this milestone" },
+    'Field<Color>': { ok: true, chain: [], promote: true },
+    'PixelSignal<Color>': { ok: true, chain: [], promote: false },
+    'Scalar': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Color> cannot feed Scalar; insert a reduction node (Average/Probe)" },
+    'Int': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Color> cannot feed Int; insert a reduction node (Average/Probe)" },
+    'Bool': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Color> cannot feed Bool; insert a reduction node (Average/Probe)" },
+    'Vec2': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Color> cannot feed Vec2; insert a reduction node (Average/Probe)" },
+    'Vec3': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Color> cannot feed Vec3; insert a reduction node (Average/Probe)" },
+    'Vec4': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Color> cannot feed Vec4; insert a reduction node (Average/Probe)" },
+    'Color': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Color> cannot feed Color; insert a reduction node (Average/Probe)" },
+    'Trigger': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Color> cannot feed Trigger; insert a reduction node (Average/Probe)" },
+    'AudioFeatures': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Color> cannot feed AudioFeatures; insert a reduction node (Average/Probe)" },
+    'Selection': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Color> cannot feed Selection; insert a reduction node (Average/Probe)" },
+    'Geometry': { ok: false, code: 'E0301', message: "rate mismatch: PixelSignal<Color> cannot feed Geometry; insert a reduction node (Average/Probe)" },
+  },
+  'Scalar': {
+    'Frame': { ok: true, chain: ['Fill'], promote: false },
+    'Field<Scalar>': { ok: true, chain: [], promote: true },
+    'Field<Vec2>': { ok: true, chain: [], promote: true },
+    'Field<Vec3>': { ok: true, chain: [], promote: true },
+    'Field<Color>': { ok: true, chain: [], promote: true },
+    'PixelSignal<Scalar>': { ok: true, chain: [], promote: true },
+    'PixelSignal<Vec2>': { ok: true, chain: [], promote: true },
+    'PixelSignal<Vec3>': { ok: true, chain: [], promote: true },
+    'PixelSignal<Color>': { ok: true, chain: [], promote: true },
+    'Scalar': { ok: true, chain: [], promote: false },
+    'Int': { ok: true, chain: [], promote: true },
+    'Bool': { ok: true, chain: [], promote: true },
+    'Vec2': { ok: true, chain: [], promote: true },
+    'Vec3': { ok: true, chain: [], promote: true },
+    'Vec4': { ok: true, chain: [], promote: true },
+    'Color': { ok: true, chain: ['Gray'], promote: false },
+    'Trigger': { ok: true, chain: ['EdgeDetect'], promote: false },
+  },
+  'Int': {
+    'Scalar': { ok: true, chain: [], promote: true },
+    'Int': { ok: true, chain: [], promote: false },
+    'Bool': { ok: true, chain: [], promote: true },
+    'Vec2': { ok: true, chain: [], promote: true },
+    'Vec3': { ok: true, chain: [], promote: true },
+    'Vec4': { ok: true, chain: [], promote: true },
+    'Trigger': { ok: true, chain: ['EdgeDetect'], promote: false },
+  },
+  'Bool': {
+    'Scalar': { ok: true, chain: [], promote: true },
+    'Int': { ok: true, chain: [], promote: true },
+    'Bool': { ok: true, chain: [], promote: false },
+    'Vec2': { ok: true, chain: [], promote: true },
+    'Vec3': { ok: true, chain: [], promote: true },
+    'Vec4': { ok: true, chain: [], promote: true },
+    'Trigger': { ok: true, chain: ['EdgeDetect'], promote: false },
+  },
+  'Vec2': {
+    'Field<Vec2>': { ok: true, chain: [], promote: true },
+    'PixelSignal<Vec2>': { ok: true, chain: [], promote: true },
+    'Vec2': { ok: true, chain: [], promote: false },
+  },
+  'Vec3': {
+    'Field<Vec3>': { ok: true, chain: [], promote: true },
+    'Field<Color>': { ok: true, chain: ['VecToColor'], promote: true },
+    'PixelSignal<Vec3>': { ok: true, chain: [], promote: true },
+    'PixelSignal<Color>': { ok: true, chain: ['VecToColor'], promote: true },
+    'Vec3': { ok: true, chain: [], promote: false },
+    'Color': { ok: true, chain: ['VecToColor'], promote: false },
+  },
+  'Vec4': {
+    'Vec4': { ok: true, chain: [], promote: false },
+  },
+  'Color': {
+    'Frame': { ok: true, chain: ['Fill'], promote: false },
+    'Field<Color>': { ok: true, chain: [], promote: true },
+    'PixelSignal<Color>': { ok: true, chain: [], promote: true },
+    'Color': { ok: true, chain: [], promote: false },
+  },
+  'Trigger': {
+    'Scalar': { ok: true, chain: ['Pulse'], promote: false },
+    'Int': { ok: true, chain: ['Pulse'], promote: true },
+    'Bool': { ok: true, chain: ['Pulse'], promote: true },
+    'Trigger': { ok: true, chain: [], promote: false },
+  },
+  'AudioFeatures': {
+    'AudioFeatures': { ok: true, chain: [], promote: false },
+  },
+  'Selection': {
+    'Frame': { ok: true, chain: ['SelectionMask'], promote: false },
+    'Field<Scalar>': { ok: true, chain: ['SelectionField'], promote: true },
+    'Field<Color>': { ok: true, chain: ['SelectionField', 'Gray'], promote: true },
+    'PixelSignal<Scalar>': { ok: true, chain: ['SelectionField'], promote: false },
+    'PixelSignal<Color>': { ok: true, chain: ['SelectionField', 'Gray'], promote: false },
+    'Selection': { ok: true, chain: [], promote: false },
+  },
+  'Geometry': {
+    'Geometry': { ok: true, chain: [], promote: false },
+  },
+};

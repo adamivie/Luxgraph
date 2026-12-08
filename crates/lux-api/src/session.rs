@@ -1133,6 +1133,10 @@ impl Conn {
                 let p: crate::proto::GraphDiagnosticsParams = parse(params)?;
                 self.control_default(RequestBody::GraphDiagnostics(p), want)
             }
+            "graph.node_types" => {
+                let p: crate::proto::GraphNodeTypesParams = parse(params)?;
+                self.control_default(RequestBody::GraphNodeTypes(p), want)
+            }
             "stage.pixel_geometry" => {
                 let p: PixelGeometryParams = parse(params)?;
                 p.sections()?;

@@ -442,28 +442,29 @@ fn port_json(p: &PortDescriptor) -> serde_json::Value {
 pub fn export_descriptors(registry: &NodeRegistry) -> serde_json::Value {
     let mut ds: Vec<&NodeDescriptor> = registry.descriptors().collect();
     ds.sort_by_key(|d| d.ty);
-    serde_json::Value::Array(
-        ds.into_iter()
-            .map(|d| {
-                serde_json::json!({
-                    "ty": d.ty,
-                    "category": format!("{:?}", d.category),
-                    "label": d.label,
-                    "doc": d.doc,
-                    "deterministic": d.deterministic,
-                    "inputs": d.inputs.iter().map(port_json).collect::<Vec<_>>(),
-                    "outputs": d.outputs.iter().map(port_json).collect::<Vec<_>>(),
-                    "params": d.params.iter().map(|p| serde_json::json!({
-                        "key": p.key,
-                        "label": p.label,
-                        "modulatable": p.modulatable,
-                        "doc": p.doc,
-                        "spec": kind_json(&p.kind),
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect(),
-    )
+    serde_json::Value::Array(ds.into_iter().map(descriptor_json).collect())
+}
+
+/// JSON form of one descriptor (the `NodeDescriptor` shape of `apps/studio/src/gen/nodes.ts`):
+/// used by the descriptor export and by `graph.node_types` for registered user node types.
+#[must_use]
+pub fn descriptor_json(d: &NodeDescriptor) -> serde_json::Value {
+    serde_json::json!({
+        "ty": d.ty,
+        "category": format!("{:?}", d.category),
+        "label": d.label,
+        "doc": d.doc,
+        "deterministic": d.deterministic,
+        "inputs": d.inputs.iter().map(port_json).collect::<Vec<_>>(),
+        "outputs": d.outputs.iter().map(port_json).collect::<Vec<_>>(),
+        "params": d.params.iter().map(|p| serde_json::json!({
+            "key": p.key,
+            "label": p.label,
+            "modulatable": p.modulatable,
+            "doc": p.doc,
+            "spec": kind_json(&p.kind),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// `apps/studio/src/gen/nodes.ts` (02-20, 07): TypeScript types of the descriptor export plus

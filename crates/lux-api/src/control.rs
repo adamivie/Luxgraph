@@ -229,6 +229,8 @@ pub enum RequestBody {
     GraphTypes(GraphTypesParams),
     /// `graph.diagnostics` (02 §19): diagnostics with quick-fixes.
     GraphDiagnostics(crate::proto::GraphDiagnosticsParams),
+    /// `graph.node_types` (07 §8.2): descriptors of the graph's registered user node types.
+    GraphNodeTypes(crate::proto::GraphNodeTypesParams),
     /// `stage.pixel_geometry` / `GET /api/v1/stage/pixel-geometry` (07 R2): an LXPG blob.
     PixelGeometry(PixelGeometryParams),
     /// `asset.upload.end` / `POST /api/v1/assets`: import a fully received, hash-verified file

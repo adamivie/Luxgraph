@@ -1217,6 +1217,25 @@ pub struct GraphDiagnosticsResult {
     pub diagnostics: Vec<GraphDiagnosticInfo>,
 }
 
+/// `graph.node_types` params (07 §8.2 catalogue): the node types of a graph that are not
+/// built in (`user.shader:<sha256>` nodes, 02 §10), including those inside inline subgraphs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GraphNodeTypesParams {
+    /// Graph id.
+    pub graph: String,
+}
+
+/// `graph.node_types` result. Built-in descriptors are generated into the Studio
+/// (`apps/studio/src/gen/nodes.ts`); this carries only the graph's registered user types.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct GraphNodeTypesResult {
+    /// Descriptors (the `NodeDescriptor` JSON of `nodes.ts`), sorted by type ref.
+    #[specta(type = Vec<Unknown>)]
+    pub descriptors: Vec<Value>,
+    /// Shader nodes whose source does not reflect (`E0701`); their type stays unknown.
+    pub diagnostics: Vec<wire::Diagnostic>,
+}
+
 /// `stage.pixel_geometry` params / REST query (07 R2).
 #[derive(
     Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema,

@@ -772,6 +772,10 @@ impl ControlService {
                 crate::graph_fixes::graph_diagnostics(self.processor.doc(), p)
                     .map(ControlResponse::Json)
             }
+            RequestBody::GraphNodeTypes(p) => {
+                crate::graph_fixes::graph_node_types(self.processor.doc(), p)
+                    .map(ControlResponse::Json)
+            }
             RequestBody::PixelGeometry(p) => self
                 .host
                 .pixel_geometry(self.processor.doc(), p)
