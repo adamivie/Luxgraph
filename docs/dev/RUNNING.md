@@ -510,6 +510,21 @@ split into encoder/record/submit. `LUX_EDIT_STORM_SECS` shortens it. On lavapipe
 are expected and only reported, because lavapipe runs the GPU work inside the submit.
 `MESA_VK_ENABLE_SUBMIT_THREAD=1` gives it a hardware-like asynchronous queue.
 
+**CI-only lavapipe crashes.** CI's Ubuntu runner can have a newer Vulkan loader and Mesa than
+your machine. To reproduce a crash that only happens there:
+
+```sh
+CARGO_TARGET_DIR=… tools/gpu-repro-lavapipe.sh [-n RUNS] [-g] [-v] [-p PKG] TEST... [-- test args]
+```
+
+It builds the tests, then runs them in a loop in an `ubuntu:26.04` container with the same packages
+as CI and `LUX_REQUIRE_GPU=1`. `-g` runs them under gdb with loader debug symbols and prints every
+thread's backtrace at the first crash; `-v` adds the Vulkan validation layer.
+
+The engine creates one `wgpu::Instance` per process (`GpuContext::new`). Recent Vulkan loaders unload
+drivers with no device on a new instance's first enumeration, and that races with other threads
+(see `device.rs`).
+
 ## 10. M1d over the API
 
 Everything below goes through the same WebSocket session as §7 (and through `lux-engine ctl`).
