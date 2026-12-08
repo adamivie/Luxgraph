@@ -306,11 +306,15 @@ pub fn selection_resolve(
                     .get(offset..)
                     .and_then(|rest| rest.chars().next())
                     .map_or(0, char::len_utf8);
+                // Columns are counted in characters (what the user sees), not bytes.
+                let char_offset = text.get(..offset).map_or(0, |head| head.chars().count());
                 return Ok(SelectionResolveResult::Err(SelectionRejected {
                     ok: false,
                     error: SelectionErrorInfo {
                         offset: u32::try_from(offset).unwrap_or(u32::MAX),
                         len: u32::try_from(len).unwrap_or(0),
+                        char_offset: u32::try_from(char_offset).unwrap_or(u32::MAX),
+                        char_len: u32::from(len > 0),
                         message: e.message,
                     },
                 }));

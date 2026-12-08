@@ -839,6 +839,7 @@ impl Hub {
                 at_ns: rb.transport.at_ns,
             },
             live_slots,
+            session: Vec::new(),
         };
         {
             let mut st = lock(&self.state);

@@ -690,6 +690,8 @@ impl ControlService {
                                         gesture: 0,
                                         path: path.clone(),
                                         by: client.0,
+                                        // The hub fills in the holder's display name.
+                                        by_name: String::new(),
                                     },
                                 });
                             }

@@ -119,6 +119,33 @@ export type ClientKind =
 "script";
 
 /**
+ *  `clip.launch` params: launch slot `slot` (0-based) of `track`. Launching an empty slot
+ *  stops the track when the slot has a stop button and is refused otherwise.
+ */
+export type ClipLaunchParams = {
+	/**  Track id. */
+	track: string,
+	/**  Slot index (0-based). */
+	slot: number,
+};
+
+/**  `clip.launch` / `clip.stop` result. */
+export type ClipLaunchResult = {
+	/**
+	 *  Predicted transport beat of the launch (best effort from the readback transport and
+	 *  the quantize grid; Render's schedule is authoritative, `live.state` confirms it).
+	 *  Absent = the next frame (no quantize).
+	 */
+	scheduled_at_beats?: number | null,
+};
+
+/**  `clip.stop` params. */
+export type ClipStopParams = {
+	/**  Track id; absent = every track. */
+	track?: string | null,
+};
+
+/**
  *  `output.color_order.apply` params (M1c B7b): the wizard answers, one per wire byte; the
  *  derived order is written to the port's `color_order` as one undo entry.
  */
@@ -479,6 +506,12 @@ export type GesturePreemptedMsg = {
 	path: string,
 	/**  New owner. */
 	by: number,
+	/**
+	 *  The new owner's display name (`session.set {name}`, else the token's user, else
+	 *  `client {by}`), so the preempted client can show who holds the control (07 §4.7).
+	 *  Filled by the hub at delivery.
+	 */
+	by_name?: string,
 };
 
 /**  A diagnostic with its quick-fixes. */
@@ -741,6 +774,12 @@ export type LiveStateMsg = {
 	transport: TransportSnap,
 	/**  Slots with an active live override. */
 	live_slots: number[],
+	/**
+	 *  Session grid: clip playback per content track (01 §10.6 `live.state` session grid,
+	 *  05-14 simple clip slots), in document track order. Empty when the show has no
+	 *  launchable tracks.
+	 */
+	session?: TrackSessionMsg[],
 };
 
 /**  API error (01 §21). */
@@ -1216,6 +1255,11 @@ export type PixelsStreamParams = {
 	tap?: PixelTap,
 	/**  Mixer track index for `tap = "track"`. */
 	track?: number | null,
+	/**
+	 *  Track id for `tap = "track"` (wins over `track`; resolved by the engine per epoch,
+	 *  so the stream follows the track across recompiles and reorders).
+	 */
+	track_id?: string | null,
 	/**  Format. */
 	format?: PixelFormat,
 	/**  `[first, end)` PixelTable range. */
@@ -1628,6 +1672,13 @@ export type SelectionErrorInfo = {
 	offset: number,
 	/**  Bytes to underline (0 at the end of the text). */
 	len: number,
+	/**
+	 *  The same position in characters (Unicode scalar values) from the start of the text:
+	 *  what a user counts, and what the Studio shows as the column (`char_offset + 1`).
+	 */
+	char_offset?: number,
+	/**  Characters to underline (0 at the end of the text). */
+	char_len?: number,
 	/**  Message. */
 	message: string,
 };
@@ -2040,6 +2091,23 @@ export type Topic =
 "presence" | 
 /**  `meters` (latest-wins, ≤ 30/s): strip and master meters (05-11). */
 "meters";
+
+/**
+ *  One track's clip playback in [`LiveStateMsg::session`]. Slot indices are 0-based
+ *  positions in the track's `slots` list.
+ */
+export type TrackSessionMsg = {
+	/**  Track id. */
+	track: string,
+	/**  Playing slot. */
+	playing?: number | null,
+	/**  Slot waiting for its quantize grid line (pending launch). */
+	queued?: number | null,
+	/**  A stop is waiting for its quantize grid line. */
+	stopping?: boolean,
+	/**  Transport beat of the pending launch or stop. */
+	queued_at_beat?: number | null,
+};
 
 /**  Transport position / tempo (06 §7.2 subset, 07 R5). */
 export type TransportSnap = {
