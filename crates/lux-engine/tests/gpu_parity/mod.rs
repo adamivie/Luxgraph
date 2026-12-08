@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 
 use crate::common::{copy_dir, example_dir};
 
+pub(crate) mod tex_tol;
+
 /// Parity tolerance, derived from what WGSL guarantees (M1d-VERIFICATION, "parity budget"):
 ///
 /// * GPU frames are stored as f16, and WGSL lets an f32 → f16 conversion round to *either*

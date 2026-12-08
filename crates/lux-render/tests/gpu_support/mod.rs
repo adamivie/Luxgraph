@@ -16,6 +16,11 @@ use lux_render::gpu::{
     PipelineCache, PixelColumns, TransientArena,
 };
 
+/// Per-element bounds of the texture path (`tex_tol`, M1c-B1 §4.4), shared with the engine
+/// parity suite.
+#[path = "../../../lux-engine/tests/gpu_parity/tex_tol.rs"]
+pub mod tex_tol;
+
 /// f16 storage tolerance of the parity suite (02 §20.2).
 pub const F16_TOL: f32 = 2e-3;
 

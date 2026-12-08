@@ -40,6 +40,8 @@ pub const RETIRE_WAIT: Duration = Duration::from_secs(2);
 pub const GPU_ENV: &str = "LUX_GPU";
 /// Environment variable selecting the backends to try (`vulkan,gl,metal,dx12`).
 pub const GPU_BACKENDS_ENV: &str = "LUX_GPU_BACKENDS";
+/// Environment variable forcing the texel-buffer fallback ([`GpuOptions::no_storage_textures`]).
+pub const NO_STORAGE_TEXTURES_ENV: &str = "LUX_GPU_NO_STORAGE_TEXTURES";
 
 /// How to pick an adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +52,9 @@ pub struct GpuOptions {
     pub allow_software: bool,
     /// Disable the GPU entirely (`--cpu` / `LUX_GPU=0`).
     pub disabled: bool,
+    /// Treat the adapter as lacking `rgba16float` storage textures, so texel kernels use the
+    /// packed-buffer + copy fallback (M1c-B1 §4.1; tests, `LUX_GPU_NO_STORAGE_TEXTURES=1`).
+    pub no_storage_textures: bool,
 }
 
 impl Default for GpuOptions {
@@ -58,6 +63,7 @@ impl Default for GpuOptions {
             backends: wgpu::Backends::all(),
             allow_software: true,
             disabled: false,
+            no_storage_textures: false,
         }
     }
 }
@@ -70,6 +76,12 @@ impl GpuOptions {
             let v = v.to_string_lossy().trim().to_ascii_lowercase();
             if matches!(v.as_str(), "0" | "off" | "false" | "cpu" | "no") {
                 self.disabled = true;
+            }
+        }
+        if let Some(v) = std::env::var_os(NO_STORAGE_TEXTURES_ENV) {
+            let v = v.to_string_lossy().trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "1" | "on" | "true" | "yes") {
+                self.no_storage_textures = true;
             }
         }
         if let Some(v) = std::env::var_os(GPU_BACKENDS_ENV) {
@@ -270,7 +282,8 @@ impl GpuContext {
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&device_desc))
             .map_err(|e| GpuInitError::Device(e.to_string()))?;
-        let caps = caps_of(&adapter, &device.limits(), device.features());
+        let mut caps = caps_of(&adapter, &device.limits(), device.features());
+        caps.storage_rgba16f &= !opts.no_storage_textures;
 
         let shared = Arc::new(Shared::default());
         {

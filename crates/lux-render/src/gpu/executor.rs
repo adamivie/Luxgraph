@@ -462,7 +462,8 @@ enum Target {
         len: u32,
     },
     Buffer(wgpu::Buffer),
-    Texture(wgpu::Texture),
+    /// A texture (cleared through its `TextureClear`; kernels bind it by view).
+    Texture,
 }
 
 impl Target {
@@ -478,7 +479,7 @@ impl Target {
         match r {
             GpuResource::Frame(f) => Self::of_frame(f),
             GpuResource::Buffer(b) => Self::Buffer(b.clone()),
-            GpuResource::Texture(t, _) => Self::Texture(t.clone()),
+            GpuResource::Texture(..) => Self::Texture,
         }
     }
 }
@@ -1747,7 +1748,7 @@ impl GpuRecorder for GpuGraphRuntime {
                                 Target::Buffer(b) => enc.clear_buffer(b),
                                 // A failed texel kernel leaves a transparent texture (every
                                 // level), like the CPU's `CpuImage::clear`.
-                                Target::Texture(_) => {
+                                Target::Texture => {
                                     if let Some((_, c)) =
                                         self.tex_clears.iter().find(|(s, _)| *s == out)
                                     {
@@ -1777,7 +1778,7 @@ impl GpuRecorder for GpuGraphRuntime {
                         enc.clear_buffer(alpha);
                     }
                     Target::Buffer(b) => enc.clear_buffer(b),
-                    Target::Texture(_) => {
+                    Target::Texture => {
                         if let Some((_, c)) = self.tex_clears.iter().find(|(s, _)| *s == res) {
                             c.record(enc);
                         }

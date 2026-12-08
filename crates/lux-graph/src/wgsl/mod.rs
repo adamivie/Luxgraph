@@ -124,6 +124,19 @@ pub enum TexelTarget {
     Attachment,
 }
 
+/// Component of a sampled texel for `SampleTex` channel `imm & 0xff`: textures hold
+/// premultiplied RGBA (no W plane), so R/G/B are `x`/`y`/`z`, alpha (channel 4) is `w`, and W
+/// (channel 3) reads 0 (`None`), as on the CPU VM.
+fn tex_channel(imm: u32) -> Option<&'static str> {
+    match imm & 0xff {
+        0 => Some("x"),
+        1 => Some("y"),
+        2 => Some("z"),
+        4 => Some("w"),
+        _ => None,
+    }
+}
+
 /// The domain a kernel is emitted for.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum EmitDomain {
@@ -345,11 +358,13 @@ fn insn_expr(insn: &Insn, state_elems: u8) -> Result<Option<String>, CodegenErro
         Op::StStore => return Ok(None),
         // Manual bilinear / trilinear sampling (`lux_render::texture`, M1c-B1 §4.3); the
         // section walk shares one sample between the channels of the same UV and level.
-        Op::SampleTex => format!(
-            "lx_tex_sample_level(tex{}, vec2<f32>({a}, {b}), {c}).{}",
-            imm >> 8,
-            ch(imm & 0xff)
-        ),
+        Op::SampleTex => match tex_channel(imm) {
+            Some(ch) => format!(
+                "lx_tex_sample_level(tex{}, vec2<f32>({a}, {b}), {c}).{ch}",
+                imm >> 8
+            ),
+            None => "0.0".to_owned(),
+        },
         Op::Neg => format!("-({a})"),
         Op::Abs => format!("abs({a})"),
         Op::Floor => format!("floor({a})"),
@@ -595,11 +610,10 @@ pub fn emit_program(
                     id
                 }
             };
-            let ch = ["x", "y", "z", "w"]
-                .get((insn.imm & 0xff) as usize)
-                .copied()
-                .unwrap_or("x");
-            let _ = writeln!(w, "    vr{} = ts{id}.{ch};", insn.dst);
+            let _ = match tex_channel(insn.imm) {
+                Some(ch) => writeln!(w, "    vr{} = ts{id}.{ch};", insn.dst),
+                None => writeln!(w, "    vr{} = 0.0;", insn.dst),
+            };
             if [key.1, key.2, key.3].contains(&Src::V(insn.dst)) {
                 sample = None;
             }
