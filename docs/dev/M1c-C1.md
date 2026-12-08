@@ -741,6 +741,12 @@ serving engine with a `telemetry_frames` subscriber, both allocation-free),
   padding). The master now sits in a dock with the same padding and the same thin, invisible
   scrollbar, and the strip scroller always shows its thumb, so every fader lines up.
 
+- Visual goldens: `perform.spec.ts` and `shader-inspector.spec.ts` now pin full effects (pref
+  `view.fx`, as `stage.spec.ts` does), because the automatic low-FX toast could land in a shot
+  under a loaded rasteriser; the shader inspector also masks its live preview canvas.
+  Regenerated in the pinned container: the Perform goldens (master dock), `shader-inspector-420`,
+  `shader-editor-docked` and `desktop-chip-popover-toast`.
+
 ### 10.3 Known gaps
 
 - §3.8 GPU feedback history across recompiles is not done: a GPU feedback loop restarts black

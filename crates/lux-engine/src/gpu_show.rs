@@ -67,7 +67,7 @@ use lux_core::rt::SlotState;
 use lux_core::time::Epoch;
 use lux_graph::caps::{EngineCaps, GpuCaps};
 use lux_graph::fusion::{Domain, FusionPlan};
-use lux_graph::plan::{KernelArg, KernelOut, PlanInput, RenderPlan};
+use lux_graph::plan::{KernelArg, KernelOut, Lifetime, PlanInput, RenderPlan, ResourceDesc};
 use lux_graph::program::{Step, ValueRef};
 use lux_graph::registry::BuiltinOp;
 use lux_graph::state::StateKey;
@@ -84,7 +84,7 @@ use lux_render::gpu::blend_pass::{self, BlendPass, BlendPassDesc};
 use lux_render::gpu::executor::{
     FrameUniform, GpuGraphDesc, GpuGraphRuntime, IoRef, KernelBinding, PixelColumns,
 };
-use lux_render::gpu::frame::unpack_frame;
+use lux_render::gpu::frame::{GpuFrame, unpack_frame};
 use lux_render::gpu::readback::READBACK_DEPTH;
 use lux_render::gpu::remap::{StateGather, upload_remap_table};
 use lux_render::gpu::rt::driver;
@@ -337,6 +337,10 @@ struct GatherSpec {
 pub struct GpuStatePool {
     buffers: HashMap<StateKey, wgpu::Buffer>,
     used: Vec<StateKey>,
+    /// Feedback stores (02 §6.7) by the pair's state key, kept across recompiles so a
+    /// feedback loop keeps its history like the CPU `StateStore` does (M1c-C1 §3.8).
+    frames: HashMap<StateKey, GpuFrame>,
+    used_frames: Vec<StateKey>,
 }
 
 impl GpuStatePool {
@@ -398,16 +402,56 @@ impl GpuStatePool {
         (fresh, src)
     }
 
+    /// The feedback store of pair `key` for `pixels` pixels: the previous build's frame when
+    /// its pixel count matches and `fresh` is false (the loop keeps its history across the
+    /// recompile), else a new zeroed (black) frame that replaces it. The returned frame shares
+    /// the pooled buffers, so the running epoch keeps writing the history the next one reads.
+    fn feedback(
+        &mut self,
+        device: &wgpu::Device,
+        key: StateKey,
+        pixels: u32,
+        fresh: bool,
+    ) -> GpuFrame {
+        self.used_frames.push(key);
+        let frame = match self.frames.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if fresh || e.get().len != pixels {
+                    e.insert(GpuFrame::new(device, pixels));
+                }
+                e.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(GpuFrame::new(device, pixels))
+            }
+        };
+        GpuFrame {
+            rgbw: frame.rgbw.clone(),
+            alpha: frame.alpha.clone(),
+            len: frame.len,
+        }
+    }
+
     /// Drops the buffers the last build did not use (call after each build).
     fn retain_used(&mut self) {
         let used = std::mem::take(&mut self.used);
         self.buffers.retain(|k, _| used.contains(k));
+        let used = std::mem::take(&mut self.used_frames);
+        self.frames.retain(|k, _| used.contains(k));
     }
 
     /// Forgets every buffer (device change).
     pub fn clear(&mut self) {
         self.buffers.clear();
         self.used.clear();
+        self.frames.clear();
+        self.used_frames.clear();
+    }
+
+    /// Number of carried feedback stores.
+    #[must_use]
+    pub fn feedback_len(&self) -> usize {
+        self.frames.len()
     }
 
     /// Number of carried state buffers.
@@ -1399,6 +1443,20 @@ fn instance_kernels(
     let mut kernels = Vec::with_capacity(program.kernels.len());
     let mut buffers: Vec<wgpu::Buffer> = Vec::new();
     let mut carried: Vec<(StateKey, GpuResource)> = Vec::new();
+    // Feedback stores (02 §6.7, persistent frame resources keyed by the pair's state key)
+    // carry their history across recompiles like kernel state (M1c-C1 §3.8): an unchanged key
+    // (instance, node, slot, signature) at an unchanged pixel count keeps its buffer. A stage
+    // topology change (pixel remap) starts the loop black, since its rows moved.
+    for pr in &plan.resources {
+        if let (Lifetime::Persistent(key), ResourceDesc::FrameBuf { .. }) = (pr.lifetime, pr.desc)
+            && !carried.iter().any(|(k, _)| *k == key)
+        {
+            let frame = cx
+                .states
+                .feedback(device, key, pixels, cx.remap.is_some());
+            carried.push((key, GpuResource::Frame(frame)));
+        }
+    }
     let mut gathers: Vec<GatherSpec> = Vec::new();
     // Texel tables uploaded once per texture register.
     let mut texel_sets: Vec<Option<PixelColumns>> = vec![None; program.textures.len()];
@@ -1808,7 +1866,7 @@ pub fn build(
             .as_ref()
             .map_or((0, 0), |p| (p.params.defaults.len(), p.control_regs));
         masks.extend(k.buffers.iter().cloned());
-        let input: Vec<&lux_render::gpu::GpuFrame> =
+        let input: Vec<&GpuFrame> =
             insert_io.get(i).copied().flatten().into_iter().collect();
         let rt = GpuGraphRuntime::build(
             cx.ctx,
