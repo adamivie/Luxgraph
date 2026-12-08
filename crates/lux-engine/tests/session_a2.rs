@@ -368,3 +368,25 @@ async fn gesture_commit_under_show_lock_is_refused_and_keeps_the_live_value() {
     assert!(r["undo_entry"].is_number(), "{r}");
     assert!((master_doc(&mut admin).await - 0.6).abs() < 1e-6);
 }
+
+/// History origins carry the display name (07 §21.7: "Undo 'Set opacity' (by iPad FOH)"): the
+/// pairing's name, then the `session.set {name}` once set, not the hello's client name.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_origins_name_the_client() {
+    let (_home, _cap, served) = boot("a2-origin", None);
+    let mut admin = Client::connect(served.addr, &served.token).await;
+    let mut editor = paired(&served, &mut admin, "editor", "FOH laptop").await;
+    editor.ok("cmd.apply", set_name(1, "a")).await;
+    editor
+        .ok("session.set", json!({"name": "FOH editor"}))
+        .await;
+    editor.ok("cmd.apply", set_name(2, "b")).await;
+    let list = admin.ok("history.list", json!({"limit": 10})).await;
+    let users: Vec<&str> = list
+        .as_array()
+        .map_or_else(|| panic!("history.list is not an array"), |a| a.as_slice())
+        .iter()
+        .map(|e| e["origin"]["user"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(users, ["FOH editor", "FOH laptop"], "{list}");
+}
