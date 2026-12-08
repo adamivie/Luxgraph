@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod golden;
+mod inline_at;
 mod locks;
 mod props;
 mod scenarios;

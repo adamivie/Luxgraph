@@ -51,6 +51,24 @@ function nodeOf(g: Rec, graph: string, id: string): Rec {
   return n;
 }
 
+/** Walks `at` (host node ids) into nested inline subgraphs; graph-level ops refuse a non-empty `at`. */
+function resolveAt(root: Rec, graph: string, rootBase: string, at: unknown, op: string): { g: Rec; base: string } {
+  if (at === undefined || at === null) return { g: root, base: rootBase };
+  if (!Array.isArray(at)) throw new Error('at must be an array of node ids');
+  if (at.length > 0 && op === 'remove_graph') throw new Error(`${op} cannot target an inline subgraph (at)`);
+  let g = root;
+  let base = rootBase;
+  for (const raw of at) {
+    const host = str(raw, 'at host');
+    const sub = nodeOf(g, graph, host)['subgraph'];
+    const inline = isRec(sub) ? sub['Inline'] : undefined;
+    if (!isRec(inline)) throw new Error(`node ${host} has no inline subgraph`);
+    g = inline;
+    base = `${base}/nodes/${esc(host)}/subgraph/Inline`;
+  }
+  return { g, base };
+}
+
 /** The single key of a `PortKey` JSON (`{"In": "x"}` → `In:x`), for "same input" comparisons. */
 function portId(ref: unknown): string | null {
   if (!isRec(ref) || typeof ref['node'] !== 'string' || !isRec(ref['port'])) return null;
@@ -95,8 +113,8 @@ export function expandGraphCommand(doc: Readonly<Record<string, unknown>>, cmd: 
     return sets;
   }
   const graph = str(a['graph'], 'graph');
-  const g = graphOf(doc, graph);
-  const base = `/graphs/${esc(graph)}`;
+  // `GraphEdit.at` (M1c-C1 X1): the op applies inside the inline subgraph the host chain names.
+  const { g, base } = resolveAt(graphOf(doc, graph), graph, `/graphs/${esc(graph)}`, a['at'], op);
   const nodePath = (id: string): string => `${base}/nodes/${esc(id)}`;
   switch (op) {
     case 'remove_graph':

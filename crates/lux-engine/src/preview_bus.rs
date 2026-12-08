@@ -41,7 +41,10 @@ pub const TRACK_SLOTS: u16 = 8;
 /// `node_tap` preview slots (`Node(i)` for `i < NODE_SLOTS`, 01-10). A slot is bound to one
 /// `(graph, node, port)` by Control ([`crate::node_tap::NodeTapRegistry`]); the compile
 /// materializes that output and Render copies it with [`crate::node_tap::fill_node_taps`].
-pub const NODE_SLOTS: u16 = 8;
+/// The pool is shared by every session, each holding at most
+/// [`crate::node_tap::TAPS_PER_SESSION_INSTANCE`] per graph instance (M1c-C1 X7: two Studios
+/// get their full budget each).
+pub const NODE_SLOTS: u16 = 16;
 
 /// Tap selector (01 §10.8 pixels payload `tap`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -60,15 +63,16 @@ pub enum PreviewTap {
 }
 
 impl PreviewTap {
-    /// Bit in [`PreviewTaps`] (tracks share bits modulo 61 above the fixed taps).
+    /// Bit in [`PreviewTaps`] (tracks share bits modulo 37 above the fixed taps; node slots have
+    /// bits 40..64, one per slot).
     #[must_use]
     pub const fn bit(self) -> u64 {
         match self {
             Self::Master => 1,
             Self::Wire => 1 << 1,
             Self::OutputLight => 1 << 2,
-            Self::Track(i) => 1 << (3 + (i as u64 % 53)),
-            Self::Node(i) => 1 << (56 + (i as u64 % 8)),
+            Self::Track(i) => 1 << (3 + (i as u64 % 37)),
+            Self::Node(i) => 1 << (40 + (i as u64 % 24)),
         }
     }
 

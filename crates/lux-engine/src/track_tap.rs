@@ -13,8 +13,9 @@
 //!   its destination) to the writer ([`lux_mixer::StripTap`]), which copies it into the
 //!   preallocated frame: no allocation, no lock. A bound strip that produced nothing this
 //!   frame (stopped, muted) is published as black.
-//! - A removed track simply stops producing frames (the protocol has no stream-ended
-//!   notification); the buffer stays bound until the stream closes.
+//! - A removed track ends its streams: Control finds them with [`TrackTapRegistry::vanished`]
+//!   after each document change, frees the buffer and sends `stream.closed`
+//!   (`target_removed`, naming the track; M1c-C1, A2 deviation 12).
 
 use std::collections::HashMap;
 
@@ -64,13 +65,15 @@ impl TrackTapRegistry {
     /// returns its slot. A track already bound shares its slot.
     ///
     /// # Errors
-    /// `Busy` when all [`TRACK_SLOTS`] slots show other tracks; the stream's previous binding
-    /// is kept in that case.
+    /// `Busy` (with a message naming the tracks shown, via `name_of`) when all
+    /// [`TRACK_SLOTS`] slots show other tracks; the stream's previous binding is kept in that
+    /// case.
     pub fn open(
         &mut self,
         client: ClientId,
         stream_id: u16,
         track: TrackId,
+        name_of: &dyn Fn(TrackId) -> String,
     ) -> Result<TrackTapGrant, LuxError> {
         let previous = self.streams.get(&(client, stream_id)).copied();
         if let Some(slot) = previous
@@ -98,14 +101,29 @@ impl TrackTapRegistry {
             (Some(i), _, _) | (None, Some(i), _) => i,
             (None, None, Some(p)) => usize::from(p),
             (None, None, None) => {
-                return Err(LuxError::busy(1000));
+                let shown: Vec<String> = self
+                    .slots
+                    .iter()
+                    .flatten()
+                    .map(|u| name_of(u.binding.track))
+                    .collect();
+                return Err(LuxError::busy_because(
+                    1000,
+                    format!(
+                        "all {TRACK_SLOTS} track preview buffers are in use ({})",
+                        shown.join(", ")
+                    ),
+                ));
             }
         };
         if previous.is_some() {
             self.close(client, stream_id);
         }
         let slot = u16::try_from(target).unwrap_or(0);
-        let entry = self.slots.get_mut(target).ok_or(LuxError::busy(1000))?;
+        let entry = self
+            .slots
+            .get_mut(target)
+            .ok_or_else(|| LuxError::internal("track preview slot out of range"))?;
         let binding = match entry {
             Some(u) => {
                 u.refs += 1;
@@ -157,6 +175,22 @@ impl TrackTapRegistry {
     #[must_use]
     pub fn get(&self, client: ClientId, stream_id: u16) -> Option<u16> {
         self.streams.get(&(client, stream_id)).copied()
+    }
+
+    /// The streams whose track is no longer in `doc`, as `(client, stream_id, track)`, in a
+    /// stable order.
+    #[must_use]
+    pub fn vanished(&self, doc: &Document) -> Vec<(ClientId, u16, TrackId)> {
+        let mut out: Vec<(ClientId, u16, TrackId)> = self
+            .streams
+            .iter()
+            .filter_map(|(&(client, stream_id), &slot)| {
+                let track = self.slots.get(usize::from(slot))?.as_ref()?.binding.track;
+                (!doc.mixer.tracks.contains_key(&track)).then_some((client, stream_id, track))
+            })
+            .collect();
+        out.sort_by_key(|(c, s, _)| (c.0, *s));
+        out
     }
 
     /// Number of distinct tracks bound.
@@ -405,27 +439,39 @@ mod tests {
         TrackId::from_u128(n)
     }
 
+    fn tname(t: TrackId) -> String {
+        format!("track \"T{}\"", t.to_u128())
+    }
+
     #[test]
     fn shares_slots_per_track_and_refuses_a_ninth_track() {
         let mut r = TrackTapRegistry::default();
-        let a = r.open(ClientId(1), 1, id(1)).unwrap();
-        let b = r.open(ClientId(2), 1, id(1)).unwrap();
+        let a = r.open(ClientId(1), 1, id(1), &tname).unwrap();
+        let b = r.open(ClientId(2), 1, id(1), &tname).unwrap();
         assert_eq!(a, b, "two streams of one track share a slot");
         for n in 2..=8 {
-            r.open(ClientId(1), u16::try_from(n).unwrap(), id(n))
+            r.open(ClientId(1), u16::try_from(n).unwrap(), id(n), &tname)
                 .unwrap();
         }
         assert_eq!(r.bound(), 8);
-        let err = r.open(ClientId(3), 1, id(9)).unwrap_err();
-        assert!(matches!(err, LuxError::Busy { .. }), "{err:?}");
+        let err = r.open(ClientId(3), 1, id(9), &tname).unwrap_err();
+        match &err {
+            LuxError::Busy {
+                message: Some(m), ..
+            } => {
+                assert!(m.contains("all 8 track preview buffers"), "{m}");
+                assert!(m.contains("track \"T1\"") && m.contains("track \"T8\""), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
         // A ninth stream of an already bound track still fits.
-        assert_eq!(r.open(ClientId(3), 2, id(5)).unwrap().binding.track, id(5));
+        assert_eq!(r.open(ClientId(3), 2, id(5), &tname).unwrap().binding.track, id(5));
         // Releasing one reader keeps the slot; releasing the last frees it.
         assert!(r.close(ClientId(1), 1));
         assert_eq!(r.bound(), 8);
         assert!(r.close(ClientId(2), 1));
         assert_eq!(r.bound(), 7);
-        let c = r.open(ClientId(3), 1, id(9)).unwrap();
+        let c = r.open(ClientId(3), 1, id(9), &tname).unwrap();
         assert_eq!(c.slot, a.slot);
         assert_ne!(c.binding.generation, a.binding.generation);
         assert_eq!(r.close_client(ClientId(3)), 2);
@@ -433,19 +479,37 @@ mod tests {
     }
 
     #[test]
+    fn streams_of_removed_tracks_are_found() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/first-light");
+        let mut doc = lux_model::load_project(&root).unwrap().document;
+        let tracks: Vec<TrackId> = doc.mixer.tracks.keys().copied().collect();
+        let mut r = TrackTapRegistry::default();
+        r.open(ClientId(1), 4, tracks[0], &tname).unwrap();
+        r.open(ClientId(2), 7, tracks[0], &tname).unwrap();
+        r.open(ClientId(1), 5, tracks[1], &tname).unwrap();
+        assert!(r.vanished(&doc).is_empty());
+        doc.mixer.tracks.remove(&tracks[0]);
+        assert_eq!(
+            r.vanished(&doc),
+            vec![(ClientId(1), 4, tracks[0]), (ClientId(2), 7, tracks[0])]
+        );
+    }
+
+    #[test]
     fn retargeting_a_sole_reader_reuses_its_slot_when_full() {
         let mut r = TrackTapRegistry::default();
         for n in 1..=8 {
-            r.open(ClientId(1), u16::try_from(n).unwrap(), id(n))
+            r.open(ClientId(1), u16::try_from(n).unwrap(), id(n), &tname)
                 .unwrap();
         }
         let before = r.get(ClientId(1), 3).unwrap();
-        let g = r.open(ClientId(1), 3, id(42)).unwrap();
+        let g = r.open(ClientId(1), 3, id(42), &tname).unwrap();
         assert_eq!(g.slot, before);
         assert_eq!(g.binding.track, id(42));
         assert_eq!(r.bound(), 8);
         // Same track again: unchanged grant.
-        assert_eq!(r.open(ClientId(1), 3, id(42)).unwrap(), g);
+        assert_eq!(r.open(ClientId(1), 3, id(42), &tname).unwrap(), g);
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub mod gpu_recovery;
 pub mod gpu_shader;
 pub mod gpu_show;
 pub mod graph_fixes;
+pub mod names;
 pub mod node_tap;
 pub mod offline;
 pub mod output_thread;

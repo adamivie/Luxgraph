@@ -54,7 +54,9 @@ import { GraphPicker } from './panels/GraphPicker';
 import { newGraphCommand, nextGraphName } from './panels/playOnTrack';
 import { PlayOnTrackDialog } from './panels/PlayOnTrackDialog';
 import { NodePalette } from './panels/NodePalette';
+import { projectIdOf, runNodePresetMigration } from './panels/nodePresets';
 import { PresetBar } from './panels/PresetBar';
+import { PerfToggle } from './perf/PerfToggle';
 import { SubgraphBanner } from './panels/SubgraphBanner';
 
 /** Prefs key of the last graph opened in this project window. */
@@ -108,6 +110,27 @@ export function GraphMode(): ReactElement {
 
   // Graph actions while the mode is mounted.
   useEffect(() => registerGraphActions(services, store), [services, store]);
+  // X4: the one-time import of the legacy per-window node presets into the open project, as soon as it can run.
+  useEffect(() => {
+    let last: readonly unknown[] = [];
+    const check = (): void => {
+      const st = services.store.getState();
+      // Re-checked when the project, the session (features, permissions), the connection, the mode or the
+      // show lock changes; a run that could not happen yet (show mode, read-only) is retried then.
+      const key = [
+        projectIdOf(st.doc.view),
+        st.conn.session,
+        st.conn.state.kind,
+        st.ui.mode,
+        st.status.engine?.show_lock ?? null,
+      ];
+      if (key.length === last.length && key.every((v, i) => v === last[i])) return;
+      last = key;
+      void runNodePresetMigration(services);
+    };
+    check();
+    return services.store.subscribe(check);
+  }, [services]);
 
   // Entering Content with a track selected (picked in Perform or the Browser): edit its graph.
   useEffect(() => {
@@ -253,6 +276,7 @@ export function GraphMode(): ReactElement {
             Play on track…
           </Button>
         )}
+        {read !== null && <PerfToggle />}
         <Button
           size="compact"
           aria-expanded={picker}

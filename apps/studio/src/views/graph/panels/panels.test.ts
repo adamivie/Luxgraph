@@ -5,6 +5,8 @@ import { NODE_DESCRIPTORS } from '@/gen/nodes';
 import {
   builtinCatalogue,
   type GraphDoc,
+  type Json,
+  type NodePresetDoc,
   NO_FRECENCY,
   normalizeValue,
   PARAM_WIDGET_KINDS,
@@ -22,7 +24,7 @@ import {
   NODE_TAP_SLOTS,
   tapSlotsFull,
 } from '../../../../tests/mock-engine/mockGraphApi';
-import { materializeEdits } from '../inspector/EdgeInspector';
+import { materializeEdits, materializePlan } from '../inspector/materialize';
 import { entityNames, fixCommands, nameEntities, worstSeverity } from './diagnosticLook';
 import { graphOpAt, withMapEntry } from './editAccess';
 import { exposedKeyError, suggestKey } from './ExposeParamDialog';
@@ -30,8 +32,18 @@ import { filterPlaces } from './GraphPicker';
 import { wirePath } from './GhostNode';
 import { type GraphPlace } from './graphNavigation';
 import { creationEdits, prefsFrecency } from './NodePalette';
-import { createNodePresetLibrary, NODE_PRESETS_PREF, parseNodePresets } from './nodePresets';
+import {
+  legacyPresetSource,
+  migrationPlan,
+  NODE_PRESETS_PREF,
+  parseNodePresets,
+  presetNameError,
+  projectIdOf,
+} from './nodePresets';
 import { presetJson } from './PresetBar';
+
+const g2Raw = (): Record<string, Json> => demoGraphs()['g2'] as Record<string, Json>;
+const nodesOf = (g: Record<string, Json>): Record<string, Json> => g['nodes'] as Record<string, Json>;
 
 const wired = (): GraphDoc => {
   const r = readGraphJson(demoGraphs()['g2'], '/graphs/g2');
@@ -117,6 +129,27 @@ describe('creation and materialize edits', () => {
     const edits = materializeEdits(g, builtinCatalogue(), edge, ['Rasterize'], mint);
     expect(edits?.map((e) => e.kind)).toEqual(['disconnect', 'add_node', 'connect', 'connect']);
   });
+
+  it('chooses materialize_converter with graph.materialize.v1, the B2 edits without (M1c-C1 X2)', () => {
+    const g = wired();
+    const edge = g.edges.get('e1');
+    if (edge === undefined) throw new Error('no e1');
+    const base = { graph: g, catalogue: builtinCatalogue(), edge, chain: ['Rasterize'] as const, mint };
+    expect(materializePlan({ ...base, native: true, target: { root: 'g2', chain: [] } })).toEqual({
+      kind: 'native',
+      op: { op: 'materialize_converter', graph: 'g2', edge: 'e1' },
+    });
+    const old = materializePlan({ ...base, native: false, target: { root: 'g2', chain: [] } });
+    expect(old.kind === 'edits' ? old.edits.map((e) => e.kind) : old.kind).toEqual([
+      'disconnect',
+      'add_node',
+      'connect',
+      'connect',
+    ]);
+    expect(materializePlan({ ...base, chain: [], native: false, target: { root: 'g2', chain: [] } }).kind).toBe(
+      'unavailable',
+    );
+  });
 });
 
 describe('graph ops on inline targets (X1)', () => {
@@ -125,6 +158,22 @@ describe('graph ops on inline targets (X1)', () => {
     const op = { op: 'delete_preset', graph: 'g2', preset: 'p1' } as const;
     expect(graphOpAt({ root: 'g2', chain: [] }, g, op, (x) => x)).toEqual({ kind: 'graph', args: op });
     expect(graphOpAt({ root: 'g2', chain: ['missing'] }, g, op, (x) => x)).toBeNull();
+  });
+
+  it('addresses an inline subgraph with `at` under graph.at.v1 (M1c-C1 X1)', () => {
+    const inner = {
+      ...g2Raw(),
+      nodes: { ...nodesOf(g2Raw()), H: { id: 'H', ty: 'lux.struct.subgraph@1', subgraph: { Inline: g2Raw() } } },
+    };
+    const doc = readGraphJson(inner, '/graphs/g2')?.graph;
+    if (doc === undefined) throw new Error('fixture');
+    const op = { op: 'delete_preset', graph: 'g2', preset: 'p1' } as const;
+    expect(graphOpAt({ root: 'g2', chain: ['H'] }, doc, op, (x) => x, true)).toEqual({
+      kind: 'graph',
+      args: { ...op, at: ['H'] },
+    });
+    const rewrite = graphOpAt({ root: 'g2', chain: ['H'] }, doc, op, (x) => x, false);
+    expect((rewrite?.args as { op: string }).op).toBe('set_subgraph');
   });
 
   it('replaces and removes map entries', () => {
@@ -181,21 +230,54 @@ describe('exposed keys, presets, places', () => {
   });
 });
 
-describe('node preset library', () => {
-  it('saves, lists (stable snapshots) and removes presets per node type', () => {
+describe('node preset library (M1c-C1 X4)', () => {
+  const preset = (id: string, name: string, values: Record<string, Json | null>, ty = 't'): NodePresetDoc => ({
+    id,
+    ty,
+    name,
+    tags: [],
+    values,
+  });
+
+  it('lists the pre-C1 prefs library read-only, sorted, with stable snapshots', () => {
     const prefs = new Prefs(memoryPrefsBackend());
-    const lib = createNodePresetLibrary(prefs, mint);
-    const saved = lib.save({ name: '  Bright  ', ty: 't', values: { level: 2 } });
-    lib.save({ name: 'Another', ty: 't', values: {} });
-    expect(saved.name).toBe('Bright');
+    prefs.set(NODE_PRESETS_PREF, [
+      { id: 'b', name: 'Bright', ty: 't', values: { level: 2 } },
+      { id: 'a', name: 'Another', ty: 't', values: {} },
+      { id: 1 },
+    ]);
+    const lib = legacyPresetSource(prefs);
     const list = lib.list('t');
     expect(list.map((e) => e.name)).toEqual(['Another', 'Bright']);
     expect(lib.list('t')).toBe(list);
-    lib.remove(saved.id);
-    expect(lib.list('t').map((e) => e.name)).toEqual(['Another']);
-    expect(prefs.get(NODE_PRESETS_PREF, parseNodePresets, [])).toHaveLength(1);
     expect(parseNodePresets([{ id: 1 }, { id: 'a', name: 'n', ty: 't', values: {} }])).toHaveLength(1);
     expect(parseNodePresets('junk')).toBeUndefined();
+  });
+
+  it('plans the one-time import: fresh ids, skips equal presets already in the document', () => {
+    const legacy = [
+      preset('old1', 'Bright', { level: 2, tint: { r: 1, g: 0 } }),
+      preset('old2', 'Dim', { level: 0.1 }),
+      preset('old3', 'Dim', { level: 0.1 }),
+      preset('old4', '   ', { level: 1 }),
+    ];
+    const doc = [preset('D1', 'Bright', { tint: { g: 0, r: 1 }, level: 2 })];
+    const plan = migrationPlan(legacy, doc, mint);
+    expect(plan.map((p) => p.name)).toEqual(['Dim']);
+    expect(plan[0]?.id).not.toBe('old2');
+    expect(migrationPlan(legacy, [...doc, ...plan], mint)).toEqual([]);
+  });
+
+  it('validates names as the engine does (1–256 UTF-8 bytes)', () => {
+    expect(presetNameError('')).not.toBeNull();
+    expect(presetNameError('ok')).toBeNull();
+    expect(presetNameError('é'.repeat(128))).toBeNull();
+    expect(presetNameError('é'.repeat(129))).toMatch(/258 bytes/);
+  });
+
+  it('reads the project id', () => {
+    expect(projectIdOf({ project: { id: 'P' } })).toBe('P');
+    expect(projectIdOf({})).toBeNull();
   });
 });
 

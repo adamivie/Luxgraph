@@ -25,6 +25,7 @@ import { type DropClass, type EntityId, type NodeCatalogue, type ResolvedTypes }
 import { type NodeDiagnostics } from '../graphContext';
 import { type Lod } from '../graphEditorStore';
 import * as css from './canvas.css';
+import { type PerfBadgeModel } from '../perf/perfModel';
 import { NodeCard } from './NodeCard';
 import { connectedOf, type Scene } from './scene';
 import { type Rect } from './viewportMath';
@@ -51,6 +52,8 @@ export interface NodeLayerProps {
   readonly pinned: ReadonlySet<EntityId>;
   /** Nodes whose thumbnail tap is refused (engine preview slots busy), with the engine's reason. */
   readonly busy: ReadonlyMap<EntityId, string>;
+  /** Perf overlay badges (empty while the overlay is off; 07 §8.8 R9). */
+  readonly perf: ReadonlyMap<EntityId, PerfBadgeModel>;
   readonly onToggleBypass: (node: EntityId, bypass: boolean) => void;
   /** World rect the cards occupy (graph bounds plus a margin), see the extent box above; null when empty. */
   readonly extent: Rect | null;
@@ -97,6 +100,7 @@ function NodeLayerImpl({ ref, ...props }: NodeLayerProps): ReactElement {
             tabStop={props.tabStop === id}
             pinned={props.pinned.has(id)}
             busy={props.busy.get(id) ?? null}
+            perf={props.perf.get(id) ?? null}
             onToggleBypass={props.onToggleBypass}
           />
         );

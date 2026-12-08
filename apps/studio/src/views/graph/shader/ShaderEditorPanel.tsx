@@ -336,7 +336,10 @@ function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps)
     setChip({ kind: 'applying', source: t });
     setRejection(null);
     try {
-      await sync.submit({ commands: [graphCommandAt(setShaderSourceOp(target.root, node, t), target.chain)], label: APPLY_LABEL });
+      await sync.submit({
+        commands: [graphCommandAt(setShaderSourceOp(target.root, node, t), target.chain)],
+        label: APPLY_LABEL,
+      });
     } catch (err) {
       sent.current.delete(t);
       setChip({ kind: 'idle' });
@@ -345,7 +348,7 @@ function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps)
       // R1: place the spans from a fresh reflect of the same text.
       reflect.retry();
     }
-  }, [reason, reflect, applied, conflict, services, target.root, node]);
+  }, [reason, reflect, applied, conflict, services, target.root, target.chain, node]);
   const applyLatest = useRef(apply);
   useLayoutEffect(() => {
     applyLatest.current = apply;

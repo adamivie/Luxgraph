@@ -222,6 +222,9 @@ fn library_change(key: &str, before: usize, after: usize) -> Change {
         (b, a) if a > b => Change::Add {
             path: base.key(key),
         },
+        (b, a) if a < b => Change::Remove {
+            path: base.key(key),
+        },
         _ => Change::Upsert {
             path: base.key(key),
         },

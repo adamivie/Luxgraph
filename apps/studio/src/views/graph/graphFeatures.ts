@@ -29,7 +29,7 @@ export const GRAPH_FEATURES = {
 export type GraphFeature = (typeof GRAPH_FEATURES)[keyof typeof GRAPH_FEATURES];
 
 /** True when the current session negotiated `feature` (read once, for event handlers). */
-export function hasGraphFeature(services: ShellServices, feature: GraphFeature): boolean {
+export function hasGraphFeature(services: Pick<ShellServices, 'store'>, feature: GraphFeature): boolean {
   return services.store.getState().conn.session?.features.includes(feature) === true;
 }
 

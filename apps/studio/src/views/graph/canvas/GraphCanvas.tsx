@@ -54,7 +54,7 @@ import {
   REROUTE_NODE_TYPE,
   targetKey,
 } from '@/model';
-import { useServices } from '@/shell';
+import { type MenuItem, useServices } from '@/shell';
 import { ghostsOf } from '@/state';
 
 import { emitGraphEvent, enterHost, duplicateEdits, onGraphEvent } from '../commands/graphActions';
@@ -62,6 +62,7 @@ import { applyGraphEdits, type GraphGhostValue, parseGraphGhost } from '../comma
 import { graphStoreFor, type NodeDiagnostics } from '../graphContext';
 import { type Interaction, type PortEnd, type Viewport } from '../graphEditorStore';
 import { EdgeInspector } from '../inspector/EdgeInspector';
+import { MATERIALIZE_LABEL, sendMaterialize } from '../inspector/materialize';
 import { GhostNode } from '../panels/GhostNode';
 import { NODE_TYPE_MIME, usePaletteGhost } from '../panels/NodePalette';
 import { useNodeTaps } from '../thumbnails/useNodeTaps';
@@ -71,6 +72,8 @@ import { type CanvasEvent, type Effect, type HitTarget, step, type StepContext }
 import { Minimap } from './Minimap';
 import { anchorWorld, findAnchor, type NodeGeometry } from './nodeGeometry';
 import { NodeLayer } from './NodeLayer';
+import { EMPTY_PERF_VIEW, perfBadges } from '../perf/perfModel';
+import { usePerfTelemetry } from '../perf/perfStore';
 import { portId, shownType } from './NodeCard';
 import { globalFrameSource } from './frameCoalescer';
 import { GridMotion } from './gridMotion';
@@ -354,6 +357,10 @@ export function GraphCanvas({
 
   // Live thumbnails: the visible nodes are the tap candidates (07 §8.6, ≤ 8 taps).
   const taps = useNodeTaps(target, visible);
+  // Per-node perf overlay (07 §8.8 R9): the stream runs only while the overlay is on.
+  const perfState = usePerfTelemetry(target);
+  const perfView = perfState.enabled ? perfState.view : EMPTY_PERF_VIEW;
+  const perf = useMemo(() => perfBadges(perfView, diagnostics.byNode), [perfView, diagnostics.byNode]);
 
   // Wires.
   const anchor = useCallback(
@@ -484,6 +491,31 @@ export function GraphCanvas({
     }
     return out;
   }, [lod, wires, scene, catalogue]);
+
+  // Converter glyph context menu (M1c-C1 X2): open the wire, or materialize its chain directly.
+  const glyphMenu = useCallback(
+    (edgeId: EntityId): readonly MenuItem[] => {
+      const edge = read.graph.edges.get(edgeId);
+      const chain = glyphs.find((g) => g.edge === edgeId)?.chain ?? [];
+      return [
+        {
+          label: 'Open wire…',
+          onSelect: () => {
+            setInspecting(edgeId);
+          },
+        },
+        {
+          label: MATERIALIZE_LABEL,
+          disabled: readOnlyReason !== null || edge === undefined,
+          onSelect: () => {
+            if (edge === undefined) return;
+            void sendMaterialize(services, target, read.graph, catalogue, edge, chain);
+          },
+        },
+      ];
+    },
+    [read.graph, glyphs, readOnlyReason, services, target, catalogue],
+  );
 
   const previewGlyph = useMemo(() => {
     if (
@@ -1271,6 +1303,7 @@ export function GraphCanvas({
         tabStop={tabStopId}
         pinned={pinned}
         busy={taps.busyReason}
+        perf={perf}
         onToggleBypass={onToggleBypass}
       >
         {paletteGhost !== null && <GhostNode {...paletteGhost} />}
@@ -1281,6 +1314,7 @@ export function GraphCanvas({
         size={size}
         preview={previewGlyph}
         onOpen={setInspecting}
+        menu={glyphMenu}
       />
       <div className={css.overlay} aria-hidden="true">
         {marquee !== null && (

@@ -167,7 +167,18 @@ export type GestureId = number;
 export type TxnId = number;
 
 /** Features this client asks for (01 §10.2). */
-export const CLIENT_FEATURES: readonly string[] = ['patches.v1', 'binary.v1', 'presence', 'meters.v1', 'clips.v1'];
+export const CLIENT_FEATURES: readonly string[] = [
+  'patches.v1',
+  'binary.v1',
+  'presence',
+  'meters.v1',
+  'clips.v1',
+  // M1c-C1 (node editor): inline subgraph addressing, materialize, project node presets, telemetry.
+  'graph.at.v1',
+  'graph.materialize.v1',
+  'node_presets.v1',
+  'telemetry.frames.v1',
+];
 
 /** Every `ClientKind` serde name (`lux-api::wire::ClientKind`). */
 export const CLIENT_KINDS = [

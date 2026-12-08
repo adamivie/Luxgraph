@@ -610,6 +610,8 @@ impl ShowCompiler {
                 session: 0,
                 graph,
                 node,
+                at: Box::default(),
+                doc_node: None,
                 port: port.into_boxed_str(),
                 instance: TapInstance::Every,
             })

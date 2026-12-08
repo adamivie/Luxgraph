@@ -9,6 +9,7 @@ use lux_api::LuxError;
 use lux_api::control::{ControlResponse, ProjectRequest, ReplyTx, RequestBody};
 use lux_api::proto::{
     EngineStatus, GesturePreemptedMsg, GraphTypesParams, PixelGeometryParams, PixelsStreamParams,
+    StreamClosedMsg, StreamClosedReason,
 };
 use lux_api::stream::StreamKind;
 use lux_api::{ControlRequest, EngineHandle as _, Outbound};
@@ -363,6 +364,12 @@ pub struct ControlService {
     node_taps: NodeTapRegistry,
     /// Track preview taps of `pixels` streams (E7, 07 §12.3).
     track_taps: TrackTapRegistry,
+    /// Display name of each connected session (`Origin::user`, the hub's display name), for
+    /// refusals that name who holds a resource (M1c-C1 X7).
+    client_names: HashMap<ClientId, String>,
+    /// The document as of the last check of the open taps' targets: a removed target is named
+    /// from it in `stream.closed` (A2 deviation 12).
+    tap_doc: Document,
 }
 
 /// Prepared shader types kept beyond the document's own (recent edits stay warm for undo).
@@ -457,7 +464,10 @@ impl ControlService {
             shader_rejects: HashMap::new(),
             node_taps: NodeTapRegistry::default(),
             track_taps: TrackTapRegistry::default(),
+            client_names: HashMap::new(),
+            tap_doc: Document::default(),
         };
+        service.tap_doc = service.processor.doc().clone();
         // The hub replays the latest history state to every new subscriber; publish the boot
         // state (empty, or the recovered journal's) so a client never keeps a stale one from
         // an earlier engine across a restart.
@@ -658,6 +668,7 @@ impl ControlService {
         if let Some(p) = &o.patch {
             self.dirty = true;
             self.send(Outbound::Patch(Arc::new(p.clone())));
+            self.close_vanished_streams(StreamClosedReason::TargetRemoved);
         }
         if o.history_changed {
             self.send_history();
@@ -668,6 +679,65 @@ impl ControlService {
                 &Origin::system(),
                 &LiveOp::ReleaseLive { path: path.clone() },
             );
+        }
+    }
+
+    /// Ends the engine-side streams whose target left the document (A2 deviation 12): track
+    /// taps of removed tracks and node taps of removed graphs, hosts or nodes. Each frees its
+    /// preview slot, stops on the Preview thread and gets `stream.closed`, whose message names
+    /// the target as it was before the change.
+    fn close_vanished_streams(&mut self, reason: StreamClosedReason) {
+        let doc = self.processor.doc().clone();
+        let before = std::mem::replace(&mut self.tap_doc, doc.clone());
+        if self.track_taps.bound() == 0 && self.node_taps.is_empty() {
+            return;
+        }
+        let names = crate::names::Names::new(&before);
+        let what = |name: String| match reason {
+            StreamClosedReason::ProjectClosed => {
+                format!("{} is not in the opened project", capitalized(&name))
+            }
+            _ => format!("{} was removed", capitalized(&name)),
+        };
+        let mut ended: Vec<(ClientId, StreamClosedMsg)> = Vec::new();
+        for (client, stream_id, track) in self.track_taps.vanished(&doc) {
+            self.track_taps.close(client, stream_id);
+            ended.push((
+                client,
+                StreamClosedMsg {
+                    stream_id,
+                    kind: StreamKind::Pixels,
+                    reason,
+                    message: what(names.track(track)),
+                },
+            ));
+        }
+        let nodes = self.node_taps.vanished(&doc);
+        for (client, stream_id, r) in &nodes {
+            self.node_taps.close(*client, *stream_id);
+            ended.push((
+                *client,
+                StreamClosedMsg {
+                    stream_id: *stream_id,
+                    kind: StreamKind::NodeTap,
+                    reason,
+                    message: what(names.node(r.graph, &r.at, r.document_node())),
+                },
+            ));
+        }
+        if !nodes.is_empty()
+            && let Err(e) = self.host.set_node_taps(self.node_taps.requests())
+        {
+            tracing::warn!("node_tap slots not released: {e}");
+        }
+        for (client, msg) in ended {
+            if let Err(e) = self.preview_cmd(PreviewCmd::Close {
+                client,
+                stream_id: msg.stream_id,
+            }) {
+                tracing::debug!(stream = msg.stream_id, "closing an ended stream: {e}");
+            }
+            self.send(Outbound::StreamClosed { client, msg });
         }
     }
 
@@ -721,6 +791,11 @@ impl ControlService {
     fn handle(&mut self, req: ControlRequest) {
         let now = Instant::now();
         let client = req.client;
+        if let Some(name) = &req.origin.user
+            && self.client_names.get(&client).map(String::as_str) != Some(name.as_str())
+        {
+            self.client_names.insert(client, name.to_string());
+        }
         let session = self.clients.get(&client).copied().unwrap_or_default();
         let fire_and_forget = req.reply.is_none();
         let catalog = self.catalog.clone();
@@ -732,6 +807,7 @@ impl ControlService {
             }
             RequestBody::SessionExpired => {
                 self.clients.remove(&client);
+                self.client_names.remove(&client);
                 self.processor.forget_client(client);
                 Ok(ControlResponse::Empty)
             }
@@ -1422,6 +1498,7 @@ impl ControlService {
                 reason: "project_open",
             });
             self.send_history();
+            self.close_vanished_streams(StreamClosedReason::ProjectClosed);
         }
         if let Some(report) = done.saved {
             self.dirty = false;
@@ -1513,7 +1590,11 @@ impl ControlService {
             return Err(unavailable("pixel preview"));
         }
         let track = resolve_track(self.processor.doc(), &params)?;
-        let grant = self.track_taps.open(client, stream_id, track)?;
+        let doc = self.processor.doc();
+        let names = crate::names::Names::new(doc);
+        let grant = self
+            .track_taps
+            .open(client, stream_id, track, &|t| names.track(t))?;
         if let Err(e) = self.preview_cmd(PreviewCmd::BindTrack {
             slot: grant.slot,
             binding: grant.binding,
@@ -1537,7 +1618,10 @@ impl ControlService {
             return Err(unavailable("node_tap streams (no preview thread)"));
         }
         self.host.check_node_tap(self.processor.doc(), tap)?;
-        let request = self.node_taps.open(client, stream_id, tap)?;
+        let names = &self.client_names;
+        let name_of =
+            |c: ClientId| names.get(&c).cloned().unwrap_or_else(|| format!("client {}", c.0));
+        let request = self.node_taps.open(client, stream_id, tap, &name_of)?;
         if let Err(e) = self.host.set_node_taps(self.node_taps.requests()) {
             self.node_tap_unbind(client, stream_id);
             return Err(e);
@@ -1573,6 +1657,14 @@ impl ControlService {
         })
         .map(|_| ())
     }
+}
+
+/// `name` with its first letter in upper case (`track "Glow"` → `Track "Glow"`).
+fn capitalized(name: &str) -> String {
+    let mut c = name.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 /// The content track `id` with clip slots (`NotFound` / `InvalidParams` naming `track`).

@@ -7,7 +7,7 @@ pub(crate) use lux_model::doc::graph::derive_u128;
 pub use lux_model::doc::graph::derived_node_id;
 pub use lux_model::doc::subgraph::{
     EXPOSED_SEP, Expansion, MAX_DEPTH, SUBGRAPH, expand, expand_subgraphs, inline_subgraph,
-    valid_exposed_key,
+    runtime_edge_id, runtime_node_id, valid_exposed_key,
 };
 
 #[cfg(test)]
@@ -197,6 +197,37 @@ mod tests {
         let inline = json!({"Inline": serde_json::to_value(&g).unwrap()});
         let e = expand(&host_graph(inline, json!({"level": 0.25})), &|_| None);
         assert_eq!(amount(&e.graph), json!(0.5));
+    }
+
+    #[test]
+    fn runtime_ids_follow_nested_inline_hosts() {
+        // `outer ⊃ host 11 ⊃ (inner ∪ host 12 ⊃ inner)`: an inner node two levels down expands
+        // to `runtime_node_id([11, 12], node)`.
+        let mut mid = inner();
+        mid.id = lux_core::id::GraphId::from_u128(0x77);
+        let deep = json!({"Inline": serde_json::to_value(inner()).unwrap()});
+        let h12 = NodeId::from_u128(12);
+        mid.nodes.insert(
+            h12,
+            serde_json::from_value(json!({
+                "id": nid(12), "ty": lux_model::doc::subgraph::SUBGRAPH, "subgraph": deep
+            }))
+            .unwrap(),
+        );
+        let g = host_graph(json!({"Inline": serde_json::to_value(&mid).unwrap()}), json!({}));
+        let e = expand(&g, &|_| None);
+        assert!(!lux_core::diag::has_errors(&e.diagnostics), "{:?}", e.diagnostics);
+        let h11 = NodeId::from_u128(11);
+        let two = NodeId::from_u128(2);
+        assert!(e.graph.nodes.contains_key(&runtime_node_id(&[h11], two)));
+        assert!(e.graph.nodes.contains_key(&runtime_node_id(&[h11, h12], two)));
+        assert_eq!(runtime_node_id(&[], two), two);
+        // Edges between ordinary inner nodes derive the same way (interface edges are rewired).
+        let e1 = lux_core::id::EdgeId::from_u128(0xabc);
+        assert_eq!(
+            runtime_edge_id(&[h11, h12], e1),
+            lux_model::doc::graph::derived_edge_id(h11, lux_model::doc::graph::derived_edge_id(h12, e1))
+        );
     }
 
     #[test]

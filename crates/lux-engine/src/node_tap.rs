@@ -79,12 +79,43 @@ pub struct NodeTapRequest {
     pub session: u64,
     /// Tapped graph.
     pub graph: GraphId,
-    /// Tapped node (document id).
+    /// Tapped node: its runtime id in the expanded graph (the document id for a node of the
+    /// document graph itself; [`lux_model::doc::subgraph::runtime_node_id`] inside inline
+    /// subgraphs, M1c-C1 X1).
     pub node: NodeId,
+    /// Inline host chain of the tapped node (empty: a node of the document graph).
+    pub at: Box<[NodeId]>,
+    /// The tapped node's document id inside its inline graph, when it differs from
+    /// [`Self::node`] (`None` at the root).
+    pub doc_node: Option<NodeId>,
     /// Output port key.
     pub port: Box<str>,
     /// Instance selection.
     pub instance: TapInstance,
+}
+
+impl NodeTapRequest {
+    /// The document path of the tapped node (nested under its inline hosts).
+    #[must_use]
+    pub fn target(&self) -> String {
+        tap_target(self.graph, &self.at, self.document_node())
+    }
+
+    /// The tapped node's id in its own (document or inline) graph.
+    #[must_use]
+    pub fn document_node(&self) -> NodeId {
+        self.doc_node.unwrap_or(self.node)
+    }
+}
+
+/// `/graphs/{g}/nodes/{h1}/subgraph/Inline/…/nodes/{node}`.
+fn tap_target(graph: GraphId, at: &[NodeId], node: NodeId) -> String {
+    let mut s = format!("/graphs/{graph}");
+    for h in at {
+        s.push_str(&format!("/nodes/{h}/subgraph/Inline"));
+    }
+    s.push_str(&format!("/nodes/{node}"));
+    s
 }
 
 /// What a binding reads after evaluation.
@@ -154,7 +185,10 @@ pub enum NodeTapView {
 pub struct ParsedTap {
     /// Graph.
     pub graph: GraphId,
-    /// Node.
+    /// Inline host chain (outermost first) of the node (M1c-C1 X1); empty for a node of the
+    /// document graph.
+    pub at: Vec<NodeId>,
+    /// Node (its id in its own graph).
     pub node: NodeId,
     /// Output port.
     pub port: Box<str>,
@@ -162,15 +196,6 @@ pub struct ParsedTap {
     pub instance: TapInstance,
     /// View.
     pub view: NodeTapView,
-}
-
-/// `node_tap` inside an inline subgraph (`NodeTapParams.at`, M1c-C1 X1).
-#[expect(
-    clippy::unimplemented,
-    reason = "M1c-C1 skeleton, implemented by the engine agent (docs/dev/M1c-C1.md)"
-)]
-fn inline_tap_skeleton(hosts: usize) -> ! {
-    unimplemented!("owner: engine agent (M1c-C1 X1: node_tap inside {hosts} inline hosts)")
 }
 
 impl ParsedTap {
@@ -194,9 +219,14 @@ impl ParsedTap {
         if p.port.is_empty() {
             return Err(LuxError::invalid_params("port must not be empty"));
         }
-        if !p.at.is_empty() {
-            inline_tap_skeleton(p.at.len());
-        }
+        let at = p
+            .at
+            .iter()
+            .map(|h| {
+                h.parse::<NodeId>()
+                    .map_err(|_| LuxError::invalid_params(format!("bad host id {h:?} in at")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let instance = match p.instance {
             None | Some(serde_json::Value::Null) => TapInstance::Auto,
             Some(v) => match serde_json::from_value::<GraphOwner>(v) {
@@ -229,11 +259,18 @@ impl ParsedTap {
         };
         Ok(Self {
             graph,
+            at,
             node,
             port: p.port.into_boxed_str(),
             instance,
             view,
         })
+    }
+
+    /// The tapped node's id in the expanded graph the compiler builds.
+    #[must_use]
+    pub fn runtime_node(&self) -> NodeId {
+        lux_model::doc::subgraph::runtime_node_id(&self.at, self.node)
     }
 
     /// Checks the target against the document and, with a `registry` that knows the node
@@ -247,25 +284,44 @@ impl ParsedTap {
         doc: &Document,
         registry: Option<&NodeRegistry>,
     ) -> Result<(), LuxError> {
-        let graph = doc
+        let mut graph = doc
             .graphs
             .get(&self.graph)
+            .map(AsRef::as_ref)
             .ok_or_else(|| LuxError::NotFound {
                 what: "graph".to_owned(),
                 id: self.graph.to_string(),
             })?;
-        let node = graph
-            .nodes
-            .get(&self.node)
-            .ok_or_else(|| LuxError::NotFound {
-                what: "node".to_owned(),
-                id: self.node.to_string(),
+        let names = crate::names::Names::new(doc);
+        for host in &self.at {
+            let node = graph.nodes.get(host).ok_or_else(|| LuxError::NotFound {
+                what: format!("subgraph node in {}", names.graph_label(graph)),
+                id: host.to_string(),
             })?;
+            graph = node
+                .subgraph
+                .as_ref()
+                .and_then(lux_model::doc::graph::SubgraphRef::inline)
+                .ok_or_else(|| {
+                    LuxError::invalid_params(format!(
+                        "{} is not an inline subgraph",
+                        names.node_label(node)
+                    ))
+                })?;
+        }
+        let node = graph.nodes.get(&self.node).ok_or_else(|| LuxError::NotFound {
+            what: if self.at.is_empty() {
+                "node".to_owned()
+            } else {
+                format!("node inside {}", names.graph_label(graph))
+            },
+            id: self.node.to_string(),
+        })?;
         if let Some(ty) = registry.and_then(|r| r.get(&node.ty)) {
             let outputs = &ty.descriptor().outputs;
             if !outputs.iter().any(|o| o.key == &*self.port) {
                 return Err(LuxError::NotFound {
-                    what: format!("output port of {}", node.ty.0),
+                    what: format!("output port of {}", names.node_label(node)),
                     id: self.port.to_string(),
                 });
             }
@@ -281,9 +337,17 @@ struct OpenTap {
     request: NodeTapRequest,
 }
 
-/// Control-side registry of open `node_tap` streams: at most [`NODE_SLOTS`] at a time,
-/// across all sessions (each slot is one preallocated preview frame on Render, and each
-/// `(session, graph)` costs one budgeted preview instance).
+/// Node taps one session may hold on one graph instance (07 §8.6, M1c-C1 X7): a session's
+/// budget is its own, so two Studios never starve each other within the [`NODE_SLOTS`] pool.
+pub const TAPS_PER_SESSION_INSTANCE: usize = 8;
+
+/// Retry hint of a refused `node_tap` open.
+const TAP_RETRY_MS: u32 = 1000;
+
+/// Control-side registry of open `node_tap` streams: at most [`NODE_SLOTS`] at a time across
+/// all sessions (each slot is one preallocated preview frame on Render, and each
+/// `(session, graph)` costs one budgeted preview instance), and at most
+/// [`TAPS_PER_SESSION_INSTANCE`] per session and graph instance.
 #[derive(Debug, Default)]
 pub struct NodeTapRegistry {
     open: Vec<OpenTap>,
@@ -292,32 +356,56 @@ pub struct NodeTapRegistry {
 
 impl NodeTapRegistry {
     /// Opens (or replaces) the tap of stream `(client, stream_id)`; returns its request.
+    /// `name_of` gives a session's display name for the refusal message.
     ///
     /// # Errors
-    /// `Busy` when every preview slot is in use.
+    /// `Busy` (with a message naming the resource) when the session already holds its
+    /// budget on that graph instance, or when every preview slot is in use.
     pub fn open(
         &mut self,
         client: ClientId,
         stream_id: u16,
         tap: &ParsedTap,
+        name_of: &dyn Fn(ClientId) -> String,
     ) -> Result<NodeTapRequest, LuxError> {
-        let slot = match self
+        let existing = self
             .open
             .iter()
-            .position(|o| o.client == client && o.stream_id == stream_id)
-        {
+            .position(|o| o.client == client && o.stream_id == stream_id);
+        let same_instance = |o: &&OpenTap| {
+            o.client == client
+                && o.request.graph == tap.graph
+                && o.request.instance == tap.instance
+                && o.stream_id != stream_id
+        };
+        let held = self.open.iter().filter(same_instance).count();
+        if held >= TAPS_PER_SESSION_INSTANCE {
+            return Err(LuxError::busy_because(
+                TAP_RETRY_MS,
+                format!(
+                    "every preview slot of this graph is in use by this session \
+                     ({held} of {TAPS_PER_SESSION_INSTANCE}); close a thumbnail to free one"
+                ),
+            ));
+        }
+        let slot = match existing {
             Some(i) => self.open.swap_remove(i).request.slot,
-            None => (0..NODE_SLOTS)
-                .find(|s| self.open.iter().all(|o| o.request.slot != *s))
-                .ok_or(LuxError::busy(1000))?,
+            None => match (0..NODE_SLOTS).find(|s| self.open.iter().all(|o| o.request.slot != *s))
+            {
+                Some(s) => s,
+                None => return Err(self.pool_full(name_of)),
+            },
         };
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let runtime = tap.runtime_node();
         let request = NodeTapRequest {
             slot,
             generation: self.next_generation,
             session: u64::from(client.0),
             graph: tap.graph,
-            node: tap.node,
+            node: runtime,
+            at: tap.at.clone().into_boxed_slice(),
+            doc_node: (runtime != tap.node).then_some(tap.node),
             port: tap.port.clone(),
             instance: tap.instance,
         };
@@ -328,6 +416,57 @@ impl NodeTapRegistry {
         });
         self.open.sort_by_key(|o| o.request.slot);
         Ok(request)
+    }
+
+    /// The refusal when every slot is in use, naming who holds them.
+    fn pool_full(&self, name_of: &dyn Fn(ClientId) -> String) -> LuxError {
+        let mut holders: Vec<(ClientId, usize)> = Vec::new();
+        for o in &self.open {
+            match holders.iter_mut().find(|(c, _)| *c == o.client) {
+                Some((_, n)) => *n += 1,
+                None => holders.push((o.client, 1)),
+            }
+        }
+        let who: Vec<String> = holders
+            .iter()
+            .map(|(c, n)| format!("{}: {n}", name_of(*c)))
+            .collect();
+        LuxError::busy_because(
+            TAP_RETRY_MS,
+            format!(
+                "all {NODE_SLOTS} preview slots are in use ({})",
+                who.join(", ")
+            ),
+        )
+    }
+
+    /// The open taps whose target is no longer in `doc` (graph, inline hosts or node removed),
+    /// as `(client, stream_id, request)`.
+    #[must_use]
+    pub fn vanished(&self, doc: &Document) -> Vec<(ClientId, u16, NodeTapRequest)> {
+        self.open
+            .iter()
+            .filter(|o| {
+                let r = &o.request;
+                let mut graph = match doc.graphs.get(&r.graph) {
+                    Some(g) => g.as_ref(),
+                    None => return true,
+                };
+                for h in &r.at {
+                    match graph
+                        .nodes
+                        .get(h)
+                        .and_then(|n| n.subgraph.as_ref())
+                        .and_then(lux_model::doc::graph::SubgraphRef::inline)
+                    {
+                        Some(inner) => graph = inner,
+                        None => return true,
+                    }
+                }
+                !graph.nodes.contains_key(&r.document_node())
+            })
+            .map(|o| (o.client, o.stream_id, o.request.clone()))
+            .collect()
     }
 
     /// Closes the tap of `(client, stream_id)`; `None` if it is not a node tap.
@@ -498,7 +637,7 @@ impl<'a> TapPlan<'a> {
                             r.port, r.node, r.graph
                         ),
                     )
-                    .with_target(format!("/graphs/{}/nodes/{}", r.graph, r.node))
+                    .with_target(r.target())
                     .with_epoch(epoch),
                 );
                 continue;
@@ -996,6 +1135,7 @@ mod tests {
     fn parsed(graph: GraphId, node: NodeId) -> ParsedTap {
         ParsedTap {
             graph,
+            at: Vec::new(),
             node,
             port: "out".into(),
             instance: TapInstance::Auto,
@@ -1080,38 +1220,146 @@ mod tests {
         assert_eq!(out, vec![half, half, half, 255, 0, 0, 0, 0, 255, 0, 0, 255]);
     }
 
+    fn name_of(c: ClientId) -> String {
+        ["FOH editor", "Lighting desk", "Phone"]
+            .get(c.0 as usize - 1)
+            .map_or_else(|| format!("client {}", c.0), |s| (*s).to_owned())
+    }
+
+    fn busy_message(r: Result<NodeTapRequest, LuxError>) -> String {
+        match r {
+            Err(LuxError::Busy {
+                message: Some(m),
+                retry_after_ms,
+            }) => {
+                assert!(retry_after_ms > 0);
+                m
+            }
+            other => panic!("expected Busy with a message, got {other:?}"),
+        }
+    }
+
     #[test]
     fn registry_allocates_slots_and_generations() {
         let mut reg = NodeTapRegistry::default();
         let (g, n) = (Id::from_u128(1), Id::from_u128(2));
         let tap = parsed(g, n);
         let mut gens = Vec::new();
-        for s in 0..NODE_SLOTS {
-            let r = reg.open(ClientId(1), s + 10, &tap).unwrap();
+        let per = u16::try_from(TAPS_PER_SESSION_INSTANCE).unwrap();
+        for s in 0..per {
+            let r = reg.open(ClientId(1), s + 10, &tap, &name_of).unwrap();
             assert_eq!(r.slot, s);
             gens.push(r.generation);
         }
-        assert!(matches!(
-            reg.open(ClientId(2), 1, &tap),
-            Err(LuxError::Busy { .. })
-        ));
-        // Re-opening a stream keeps its slot with a new generation.
-        let again = reg.open(ClientId(1), 12, &tap).unwrap();
+        // Re-opening a stream keeps its slot with a new generation (within the budget).
+        let again = reg.open(ClientId(1), 12, &tap, &name_of).unwrap();
         assert_eq!(again.slot, 2);
         assert!(!gens.contains(&again.generation));
         // A freed slot is reused with a new generation.
         let closed = reg.close(ClientId(1), 13).unwrap();
         assert_eq!(closed.slot, 3);
-        let next = reg.open(ClientId(2), 1, &tap).unwrap();
+        let next = reg.open(ClientId(2), 1, &tap, &name_of).unwrap();
         assert_eq!(next.slot, 3);
         assert_ne!(next.generation, closed.generation);
         assert_eq!(next.session, 2);
-        assert_eq!(reg.close_client(ClientId(1)), usize::from(NODE_SLOTS) - 1);
+        assert_eq!(reg.close_client(ClientId(1)), usize::from(per) - 1);
         assert_eq!(reg.len(), 1);
         assert!(reg.close(ClientId(1), 10).is_none());
         let reqs = reg.requests();
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].slot, 3);
+    }
+
+    #[test]
+    fn each_session_has_its_own_budget_per_instance() {
+        let mut reg = NodeTapRegistry::default();
+        let (g, n) = (Id::from_u128(1), Id::from_u128(2));
+        let tap = parsed(g, n);
+        let per = u16::try_from(TAPS_PER_SESSION_INSTANCE).unwrap();
+        // Two Studios × 8 fill the 16-slot pool; neither starves the other.
+        for c in [1, 2] {
+            for s in 0..per {
+                reg.open(ClientId(c), s, &tap, &name_of).unwrap();
+            }
+        }
+        assert_eq!(reg.len(), usize::from(NODE_SLOTS));
+        // The 9th tap of one session on that instance: the session's own budget.
+        let m = busy_message(reg.open(ClientId(1), 99, &tap, &name_of));
+        assert!(m.contains("this session") && m.contains("8 of 8"), "{m}");
+        // A third session is refused only because the pool is full, naming the holders.
+        let m = busy_message(reg.open(ClientId(3), 1, &tap, &name_of));
+        assert!(m.contains("all 16 preview slots"), "{m}");
+        assert!(m.contains("FOH editor: 8") && m.contains("Lighting desk: 8"), "{m}");
+        // Closing frees exactly one slot.
+        reg.close(ClientId(2), 0).unwrap();
+        let third = reg.open(ClientId(3), 1, &tap, &name_of).unwrap();
+        assert_eq!(third.slot, 8);
+        assert!(reg.open(ClientId(3), 2, &tap, &name_of).is_err());
+        // Disconnecting frees every slot of the session.
+        assert_eq!(reg.close_client(ClientId(1)), usize::from(per));
+        for s in 2..=8 {
+            reg.open(ClientId(3), s, &tap, &name_of).unwrap();
+        }
+        let m = busy_message(reg.open(ClientId(3), 50, &tap, &name_of));
+        assert!(m.contains("this session"), "{m}");
+        // Another instance of the same graph has its own per-session budget (15 of 16 used).
+        let mut other = tap.clone();
+        other.instance = TapInstance::Every;
+        reg.open(ClientId(3), 50, &other, &name_of).unwrap();
+        let m = busy_message(reg.open(ClientId(3), 51, &other, &name_of));
+        assert!(m.contains("all 16 preview slots"), "{m}");
+    }
+
+    #[test]
+    fn inline_taps_resolve_to_runtime_ids_and_vanish_with_their_host() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/first-light");
+        let mut doc = lux_model::load_project(&root).unwrap().document;
+        let g1: GraphId = "01JFG000000000000000GR0001".parse().unwrap();
+        let nd1: NodeId = "01JFG000000000000000ND0001".parse().unwrap();
+        let host: NodeId = Id::from_u128(0x40);
+        // Move ND1 into an inline subgraph of host 0x40.
+        {
+            let g = std::sync::Arc::make_mut(doc.graphs.get_mut(&g1).unwrap());
+            let mut inner = g.clone();
+            inner.id = Id::from_u128(0x41);
+            inner.nodes.retain(|k, _| *k == nd1);
+            inner.edges.clear();
+            g.nodes.insert(
+                host,
+                serde_json::from_value(serde_json::json!({
+                    "id": host.to_string(), "ty": "lux.struct.subgraph@1", "label": "Glow FX",
+                    "subgraph": {"Inline": serde_json::to_value(&inner).unwrap()}
+                }))
+                .unwrap(),
+            );
+        }
+        let tap = ParsedTap::parse(&serde_json::json!({
+            "graph": g1.to_string(), "at": [host.to_string()], "node": nd1.to_string(),
+            "port": "out", "preview": "scalar"
+        }))
+        .unwrap();
+        tap.validate(&doc, None).unwrap();
+        assert_eq!(
+            tap.runtime_node(),
+            lux_model::doc::subgraph::runtime_node_id(&[host], nd1)
+        );
+        let mut reg = NodeTapRegistry::default();
+        let r = reg.open(ClientId(1), 1, &tap, &name_of).unwrap();
+        assert_eq!(r.node, tap.runtime_node());
+        assert_eq!(r.document_node(), nd1);
+        assert!(r.target().contains("/subgraph/Inline/nodes/"));
+        assert!(reg.vanished(&doc).is_empty());
+        // A host that is not an inline subgraph is refused by name.
+        let mut bad = tap.clone();
+        bad.at = vec![nd1];
+        let e = bad.validate(&doc, None).unwrap_err().to_string();
+        assert!(e.contains("is not an inline subgraph") && !crate::names::contains_ulid(&e), "{e}");
+        // Removing the host makes the tap vanish.
+        std::sync::Arc::make_mut(doc.graphs.get_mut(&g1).unwrap())
+            .nodes
+            .shift_remove(&host);
+        assert_eq!(reg.vanished(&doc).len(), 1);
     }
 
     #[test]
@@ -1157,6 +1405,8 @@ mod tests {
             session: 7,
             graph: g,
             node: Id::from_u128(5),
+            at: Box::default(),
+            doc_node: None,
             port: "out".into(),
             instance,
         };

@@ -750,6 +750,88 @@ fn remove_node(
     Ok(inverse)
 }
 
+/// `materialize_converter` (02 §4.7, M1c-C1 X2): replace edge `edge` by the converter chain
+/// the compiler would insert for it, with the hidden nodes' derived ids (their state survives).
+/// The nodes and chain edges are appended, so the inverse (`remove_nodes`, then `connect` of the
+/// old edge at its old index) restores the exact node and edge order.
+fn materialize(
+    doc: &mut Document,
+    g: GraphId,
+    edge: EdgeId,
+    cx: &mut ApplyCx<'_>,
+    a: &mut Applied,
+) -> Result<(), ValidationReason> {
+    let gr = graph_ref(doc, g)?;
+    let index = gr.edges.get_index_of(&edge).ok_or_else(|| dangling(edge))?;
+    let path = edge_path(g, edge);
+    let chain = cx
+        .catalog
+        .materialize_converter(gr, edge)
+        .map_err(|m| type_mismatch(path.clone(), m))?;
+    if chain.nodes.is_empty() {
+        return Err(type_mismatch(path, "the edge needs no converter node"));
+    }
+    if !cx.replay && gr.nodes.len() + chain.nodes.len() > uidx(cx.limits.max_nodes_per_graph) {
+        return Err(ValidationReason::LimitExceeded {
+            limit: "max_nodes_per_graph".into(),
+        });
+    }
+    for id in chain
+        .nodes
+        .iter()
+        .map(|n| any(n.id))
+        .chain(chain.edges.iter().map(|e| any(e.id)))
+    {
+        // Materialized before (or a colliding id): the derived ids must be new.
+        ensure_new(doc, id)?;
+    }
+    let old = &gr.edges[index];
+    let old_json = view::to_json(old, &path)?;
+    let pos_of = |n: NodeId| gr.nodes.get(&n).map_or([0.0; 2], |x| x.pos);
+    let (from, to) = (pos_of(old.from.node), pos_of(old.to.node));
+    let count = chain.nodes.len();
+    let mut nodes = chain.nodes;
+    for (k, n) in nodes.iter_mut().enumerate() {
+        // Evenly spaced between the endpoints (UI only).
+        #[allow(clippy::cast_precision_loss)]
+        let t = (k + 1) as f32 / (count + 1) as f32;
+        n.pos = [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t];
+    }
+    let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+    let gm = graph_mut(doc, g)?;
+    gm.edges.shift_remove(&edge);
+    a.changes.push(Change::Remove { path });
+    a.touched.push(any(edge));
+    for n in nodes {
+        a.changes.push(Change::Add {
+            path: node_path(g, n.id),
+        });
+        a.touched.push(any(n.id));
+        a.created.push(any(n.id));
+        gm.nodes.insert(n.id, n);
+    }
+    for e in chain.edges {
+        a.changes.push(Change::Add {
+            path: edge_path(g, e.id),
+        });
+        a.touched.push(any(e.id));
+        gm.edges.insert(e.id, e);
+    }
+    a.inverse = smallvec![
+        Command::graph(GraphCommand::RemoveNodes {
+            graph: g,
+            nodes: ids,
+        }),
+        Command::graph(GraphCommand::Connect {
+            graph: g,
+            edge: old_json,
+            index: Some(idx(index)),
+        }),
+    ];
+    a.dirty = structural(g);
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn apply_graph(
     doc: &mut Document,
@@ -1036,13 +1118,8 @@ fn apply_graph(
         | GraphCommand::SetShaderSource { .. } => {
             return super::subgraph::apply(doc, cmd, cx);
         }
-        #[expect(
-            clippy::unimplemented,
-            reason = "M1c-C1 skeleton, implemented by the engine agent (docs/dev/M1c-C1.md)"
-        )]
-        GraphCommand::MaterializeConverter { graph, edge } => {
-            let _ = (graph, edge);
-            unimplemented!("owner: engine agent (M1c-C1 X2: materialize_converter)")
+        GraphCommand::MaterializeConverter { graph: g, edge } => {
+            materialize(doc, *g, *edge, cx, &mut a)?;
         }
         GraphCommand::AddShaderNode {
             graph: g,

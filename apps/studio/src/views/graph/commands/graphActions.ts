@@ -48,6 +48,7 @@ import { hasPermission, type ShellServices, type UiAction } from '@/shell';
 
 import { graphApiFor } from '../graphApi';
 import { GRAPH_FEATURES, hasGraphFeature } from '../graphFeatures';
+import { perfHubFor } from '../perf/perfStore';
 import { type GraphEditorStore } from '../graphEditorStore';
 import { instanceJson } from '../panels/graphNavigation';
 import { createFragmentClipboard, type FragmentClipboard } from './clipboard';
@@ -532,11 +533,24 @@ export function registerGraphActions(
       group: 'graph',
       scope,
       keywords: ['preview', 'tap', 'keep'],
-      defaultKeys: ['P'],
+      // `P` is the perf overlay (07 §8.8 R9, M1c-C1 X5).
+      defaultKeys: ['Shift+P'],
       when: () => hasGraph() && sel().primary !== null,
       run: () => {
         const node = sel().primary;
         if (node !== null) store.getState().togglePinned(node);
+      },
+    },
+    {
+      id: 'graph.togglePerf',
+      label: 'Toggle perf overlay',
+      group: 'graph',
+      scope,
+      keywords: ['performance', 'telemetry', 'cost', 'ms', 'profile'],
+      defaultKeys: ['P'],
+      when: () => hasGraph() && hasGraphFeature(services, GRAPH_FEATURES.telemetryFrames),
+      run: () => {
+        perfHubFor(services).toggle();
       },
     },
   ];
