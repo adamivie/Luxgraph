@@ -92,6 +92,10 @@ test('moving a fader streams live.set and commits the value; undo via the palett
   await expect(palette).toBeFocused();
   await palette.fill('undo');
   await expect(page.getByRole('option').first()).toContainText('Undo');
+  // Wait until it is available, as a user would: it can be briefly off while the engine catches up.
+  await expect(
+    page.getByRole('dialog', { name: 'Search palette' }).getByRole('option', { selected: true }),
+  ).not.toHaveAttribute('aria-disabled', 'true');
   await page.keyboard.press('Enter');
   await expect.poll(() => engine.m1a.engine.getAt('/mixer/tracks/t1/mixer/opacity')).toBe(0.8);
   await expect.poll(async () => Number(await fader.getAttribute('aria-valuenow'))).toBeCloseTo(0.8, 5);

@@ -95,6 +95,10 @@ async function downloadSnapshot(
   await page.keyboard.press('Control+k');
   await page.getByRole('combobox').fill('Download document snapshot');
   await expect(page.getByRole('option').first()).toContainText('Download document snapshot');
+  // Wait until it is available, as a user would: it can be briefly off while the engine catches up.
+  await expect(
+    page.getByRole('dialog', { name: 'Search palette' }).getByRole('option', { selected: true }),
+  ).not.toHaveAttribute('aria-disabled', 'true');
   const download = page.waitForEvent('download');
   await page.keyboard.press('Enter');
   const file = await download;
@@ -130,6 +134,10 @@ test('exit 3: a fader drag is one undo entry and undo restores the value', async
   await page.keyboard.press('Control+k');
   await page.getByRole('combobox').fill('undo');
   await expect(page.getByRole('option').first()).toContainText('Undo');
+  // Wait until it is available, as a user would: it can be briefly off while the engine catches up.
+  await expect(
+    page.getByRole('dialog', { name: 'Search palette' }).getByRole('option', { selected: true }),
+  ).not.toHaveAttribute('aria-disabled', 'true');
   await page.keyboard.press('Enter');
   await expect.poll(() => engine.m1a.engine.getAt('/mixer/tracks/t2/mixer/opacity')).toBe(1);
   await expect(page.getByRole('slider', { name: 'Beams opacity' })).toHaveAttribute('aria-valuenow', '1');

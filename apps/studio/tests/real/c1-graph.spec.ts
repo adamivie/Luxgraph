@@ -5,7 +5,7 @@ import { type Browser, type Locator, type Page } from '@playwright/test';
 
 import { FIRST_LIGHT_PIXELS, GPU_WANTED } from './fixtures/engine';
 import { type EngineProbe, sumRange } from './fixtures/probe';
-import { dragWire, expect, openStudio, palette, test, trackErrors } from './fixtures/test';
+import { dragWire, expect, openStudio, palette, projectButton, test, trackErrors } from './fixtures/test';
 
 /**
  * M1c-C1 flows on the real engine (docs/dev/M1c-C1.md §6), every step checked on the engine
@@ -365,7 +365,8 @@ test('X4: a node preset is saved to the project, reaches a second Studio, surviv
   await width.press('End');
   await expect.poll(() => docValue(probe, nodePath(CHASE, '/params/width'))).not.toBe(0);
   await page.keyboard.press('Control+s');
-  await expect(page.getByRole('button', { name: 'Project: First Light' })).toBeVisible();
+  // The exact name: "Project: First Light (unsaved changes)" also contains the clean label.
+  await expect(projectButton(page)).toHaveAccessibleName('Project: First Light');
   const project = readFileSync(join(engine.project, 'project.json'), 'utf8');
   expect(project).toContain('Hairline');
 

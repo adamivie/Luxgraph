@@ -3,7 +3,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   defaultDisplayName,
   displayNameOf,
+  localStoragePrefsJournal,
   memoryPrefsBackend,
+  memoryPrefsJournal,
   needsNamePrompt,
   parseKeyOverrides,
   parseString,
@@ -90,6 +92,117 @@ describe('Prefs', () => {
     await prefs.flush();
     expect(onError).toHaveBeenCalledTimes(2);
     expect(prefs.get('x', (v) => (typeof v === 'number' ? v : undefined), 0)).toBe(1);
+  });
+
+  it('keeps a change made just before the page goes away (07 §4.9 journal)', async () => {
+    // A backend whose write never completes: the page is unloading.
+    const stored = memoryPrefsBackend({ 'user.displayName': 'FOH desk' });
+    const hung: PrefsBackend = { loadAll: stored.loadAll, write: () => new Promise<void>(() => undefined) };
+    const journal = memoryPrefsJournal();
+    const page1 = new Prefs(hung, { ...manualTimer(), journal });
+    await page1.load();
+    page1.set('engine.url', 'ws://desk:7700/ws');
+    page1.delete('user.displayName');
+    page1.persistNow();
+    expect(journal.contents()).toEqual({
+      entries: { 'engine.url': 'ws://desk:7700/ws' },
+      removed: ['user.displayName'],
+    });
+
+    // Next page: the journal wins over the backend and is written through, then dropped.
+    const write = vi.spyOn(stored, 'write');
+    const page2 = new Prefs(stored, { ...manualTimer(), journal });
+    await page2.load();
+    expect(page2.get('engine.url', parseString, '')).toBe('ws://desk:7700/ws');
+    expect(page2.has('user.displayName')).toBe(false);
+    await page2.flush();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(stored.data.get('engine.url')).toBe('ws://desk:7700/ws');
+    expect(stored.data.has('user.displayName')).toBe(false);
+    expect(journal.contents()).toBeNull();
+  });
+
+  it('journals writes still in flight, and a completed write drops only what it covered', async () => {
+    const stored = memoryPrefsBackend();
+    const waiting: (() => void)[] = [];
+    const slow: PrefsBackend = {
+      loadAll: stored.loadAll,
+      write: (entries, removed) =>
+        new Promise<void>((resolve) => {
+          waiting.push(() => {
+            void stored.write(entries, removed).then(resolve);
+          });
+        }),
+    };
+    // Completes the next write once the backend has been asked for it.
+    const release = async (): Promise<void> => {
+      await vi.waitFor(() => {
+        expect(waiting.length).toBeGreaterThan(0);
+      });
+      waiting.shift()?.();
+    };
+    const journal = memoryPrefsJournal();
+    const prefs = new Prefs(slow, { ...manualTimer(), journal });
+    await prefs.load();
+    prefs.set('a', 1);
+    const first = prefs.flush(); // `a` is in flight.
+    prefs.set('b', 2); // `b` is pending.
+    prefs.persistNow(); // journals both; starts writing `b` behind `a`.
+    expect(journal.contents()).toEqual({ entries: { a: 1, b: 2 }, removed: [] });
+    await release();
+    await first;
+    expect(journal.contents()).toEqual({ entries: { b: 2 }, removed: [] });
+    await release();
+    await prefs.flush();
+    expect(journal.contents()).toBeNull();
+    expect(stored.data.get('b')).toBe(2);
+  });
+
+  it('retries a failed write on the next flush and leaves an empty journal alone', async () => {
+    const stored = memoryPrefsBackend();
+    let fail = true;
+    const flaky: PrefsBackend = {
+      loadAll: stored.loadAll,
+      write: (entries, removed) => (fail ? Promise.reject(new Error('busy')) : stored.write(entries, removed)),
+    };
+    const onError = vi.fn();
+    const journal = memoryPrefsJournal();
+    const prefs = new Prefs(flaky, { ...manualTimer(), journal, onError });
+    await prefs.load();
+    prefs.persistNow();
+    expect(journal.contents()).toBeNull();
+    prefs.set('k', 'v');
+    await prefs.flush();
+    expect(onError).toHaveBeenCalledTimes(1);
+    fail = false;
+    await prefs.flush();
+    expect(stored.data.get('k')).toBe('v');
+  });
+
+  it('keeps the journal in localStorage, ignoring malformed or unavailable storage', () => {
+    const items = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => items.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        items.set(k, v);
+      },
+      removeItem: (k: string) => {
+        items.delete(k);
+      },
+    } as unknown as Storage;
+    const journal = localStoragePrefsJournal(() => storage, 'j');
+    expect(journal.read()).toBeNull();
+    journal.write({ entries: { a: [1] }, removed: ['b'] });
+    expect(journal.read()).toEqual({ entries: { a: [1] }, removed: ['b'] });
+    items.set('j', '{"entries":[],"removed":[]}');
+    expect(journal.read()).toBeNull();
+    items.set('j', 'not json');
+    expect(journal.read()).toBeNull();
+    journal.clear();
+    expect(items.has('j')).toBe(false);
+    const none = localStoragePrefsJournal(() => null);
+    none.write({ entries: { a: 1 }, removed: [] });
+    expect(none.read()).toBeNull();
   });
 
   it('parses key overrides, dropping malformed entries', () => {

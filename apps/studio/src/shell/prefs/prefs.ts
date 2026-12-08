@@ -8,6 +8,13 @@
  * synchronous reads from memory and writes through, debounced, to the
  * backend. Values are untrusted JSON: every reader validates.
  *
+ * The backend is asynchronous and `pagehide` cannot wait for it, so a change
+ * made just before a reload or a closed tab would be lost (the engine address
+ * of a connection made a moment ago, say). {@link Prefs.persistNow} writes
+ * whatever the backend has not confirmed to a synchronous {@link PrefsJournal}
+ * (web: `localStorage`); the next {@link Prefs.load} applies it over the
+ * backend's values and drops each entry once the backend holds it.
+ *
  * Secrets never go here (the engine token lives in the encrypted token store
  * of `@/net`, 01 §15.1).
  */
@@ -91,9 +98,92 @@ export function indexedDbPrefsBackend(factory: IDBFactory = indexedDB): PrefsBac
   };
 }
 
+/** Changes the backend has not confirmed yet: values by key, and deleted keys. */
+export interface JournalContents {
+  readonly entries: Readonly<Record<string, unknown>>;
+  readonly removed: readonly string[];
+}
+
+/** A small synchronous store that outlives the page (see {@link Prefs.persistNow}). */
+export interface PrefsJournal {
+  readonly read: () => JournalContents | null;
+  readonly write: (contents: JournalContents) => void;
+  readonly clear: () => void;
+}
+
+function parseJournal(raw: unknown): JournalContents | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const entries: unknown = Reflect.get(raw, 'entries');
+  const removed: unknown = Reflect.get(raw, 'removed');
+  if (typeof entries !== 'object' || entries === null || Array.isArray(entries)) return null;
+  if (!Array.isArray(removed)) return null;
+  return {
+    entries: entries as Record<string, unknown>,
+    removed: removed.filter((k): k is string => typeof k === 'string'),
+  };
+}
+
+/** Web journal: one JSON value in `localStorage`. Unavailable storage (privacy mode, quota) is a no-op. */
+export function localStoragePrefsJournal(
+  storage: () => Storage | null = () => (typeof localStorage === 'undefined' ? null : localStorage),
+  key = 'luxgraph-prefs-journal',
+): PrefsJournal {
+  return {
+    read() {
+      try {
+        const text = storage()?.getItem(key) ?? null;
+        return text === null ? null : parseJournal(JSON.parse(text));
+      } catch {
+        return null;
+      }
+    },
+    write(contents) {
+      try {
+        storage()?.setItem(key, JSON.stringify(contents));
+      } catch {
+        // Best effort: the async backend still gets the change if the page lives long enough.
+      }
+    },
+    clear() {
+      try {
+        storage()?.removeItem(key);
+      } catch {
+        // Nothing to clear.
+      }
+    },
+  };
+}
+
+export function memoryPrefsJournal(): PrefsJournal & { readonly contents: () => JournalContents | null } {
+  let text: string | null = null;
+  return {
+    contents: () => (text === null ? null : parseJournal(JSON.parse(text))),
+    read: () => (text === null ? null : parseJournal(JSON.parse(text))),
+    write: (c) => {
+      text = JSON.stringify(c);
+    },
+    clear: () => {
+      text = null;
+    },
+  };
+}
+
+/** JSON text of a value, or null when it has none (a journal only keeps what JSON can carry). */
+function jsonOf(v: unknown): string | null {
+  try {
+    // `undefined` (and functions) have no JSON text: `stringify` returns undefined for them.
+    const text = JSON.stringify(v) as string | undefined;
+    return text ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export interface PrefsOptions {
   /** Debounce for writes (ms). */
   readonly flushMs?: number;
+  /** Where {@link Prefs.persistNow} puts changes the backend has not confirmed. */
+  readonly journal?: PrefsJournal;
   readonly onError?: (err: unknown) => void;
   readonly setTimer?: (cb: () => void, ms: number) => unknown;
   readonly clearTimer?: (handle: unknown) => void;
@@ -107,8 +197,12 @@ export class Prefs {
   private timer: unknown = null;
   private flushing: Promise<void> = Promise.resolve();
   private readonly backend: PrefsBackend;
-  private readonly opts: Required<Omit<PrefsOptions, 'onError'>> & {
+  /** Changes handed to the backend whose write has not completed yet. */
+  private readonly inFlight = new Map<string, unknown>();
+  private readonly inFlightRemoved = new Set<string>();
+  private readonly opts: Required<Omit<PrefsOptions, 'onError' | 'journal'>> & {
     readonly onError: ((err: unknown) => void) | undefined;
+    readonly journal: PrefsJournal | undefined;
   };
 
   constructor(backend: PrefsBackend, opts: PrefsOptions = {}) {
@@ -116,6 +210,7 @@ export class Prefs {
     this.opts = {
       flushMs: opts.flushMs ?? 300,
       onError: opts.onError,
+      journal: opts.journal,
       setTimer: opts.setTimer ?? ((cb, ms) => setTimeout(cb, ms)),
       clearTimer:
         opts.clearTimer ??
@@ -125,14 +220,66 @@ export class Prefs {
     };
   }
 
-  /** Loads all stored prefs. A failing backend leaves the defaults in place (reported via `onError`). */
+  /**
+   * Loads all stored prefs, then the journal of changes the last page could not
+   * finish writing (they are newer than the backend's values and are written
+   * through to it). A failing backend leaves the defaults in place (reported via
+   * `onError`).
+   */
   async load(): Promise<void> {
     try {
       const all = await this.backend.loadAll();
-      for (const [k, v] of all) if (!this.dirty.has(k)) this.values.set(k, v);
+      for (const [k, v] of all) if (!this.dirty.has(k) && !this.removed.has(k)) this.values.set(k, v);
     } catch (err) {
       this.opts.onError?.(err);
     }
+    const journal = this.opts.journal?.read() ?? null;
+    if (journal === null) return;
+    let replayed = false;
+    for (const [k, v] of Object.entries(journal.entries)) {
+      if (this.dirty.has(k) || this.removed.has(k)) continue;
+      this.values.set(k, v);
+      this.dirty.add(k);
+      replayed = true;
+    }
+    for (const k of journal.removed) {
+      if (this.dirty.has(k) || this.removed.has(k) || k in journal.entries) continue;
+      this.values.delete(k);
+      this.removed.add(k);
+      replayed = true;
+    }
+    if (replayed) void this.flush();
+    else this.opts.journal?.clear();
+  }
+
+  /**
+   * For `pagehide`: writes every change the backend has not confirmed (pending
+   * or in flight) to the journal synchronously, then starts the async write.
+   * Whichever finishes, nothing is lost: the next {@link load} replays the
+   * journal, and each completed backend write drops what it covered.
+   */
+  persistNow(): void {
+    const journal = this.opts.journal;
+    if (journal !== undefined) {
+      const prev = journal.read();
+      const entries: Record<string, unknown> = { ...(prev?.entries ?? {}) };
+      const removed = new Set(prev?.removed ?? []);
+      const put = (k: string, v: unknown): void => {
+        if (jsonOf(v) === null) return;
+        entries[k] = v;
+        removed.delete(k);
+      };
+      const drop = (k: string): void => {
+        Reflect.deleteProperty(entries, k);
+        removed.add(k);
+      };
+      for (const [k, v] of this.inFlight) put(k, v);
+      for (const k of this.inFlightRemoved) drop(k);
+      for (const k of this.dirty) put(k, this.values.get(k));
+      for (const k of this.removed) drop(k);
+      if (Object.keys(entries).length > 0 || removed.size > 0) journal.write({ entries, removed: [...removed] });
+    }
+    void this.flush();
   }
 
   /** Reads and validates a value; returns `fallback` when absent or invalid. */
@@ -181,12 +328,48 @@ export class Prefs {
     const removed = [...this.removed];
     this.dirty.clear();
     this.removed.clear();
+    for (const [k, v] of entries) {
+      this.inFlight.set(k, v);
+      this.inFlightRemoved.delete(k);
+    }
+    for (const k of removed) {
+      this.inFlight.delete(k);
+      this.inFlightRemoved.add(k);
+    }
     this.flushing = this.flushing
       .then(() => this.backend.write(entries, removed))
-      .catch((err: unknown) => {
-        this.opts.onError?.(err);
-      });
+      .then(
+        () => {
+          this.settle(entries, removed, true);
+        },
+        (err: unknown) => {
+          this.settle(entries, removed, false);
+          this.opts.onError?.(err);
+        },
+      );
     return this.flushing;
+  }
+
+  /** A backend write finished: it is no longer in flight, and on success the journal forgets what it covered. */
+  private settle(entries: ReadonlyMap<string, unknown>, removed: readonly string[], ok: boolean): void {
+    for (const [k, v] of entries) if (this.inFlight.get(k) === v) this.inFlight.delete(k);
+    for (const k of removed) if (!this.inFlight.has(k)) this.inFlightRemoved.delete(k);
+    if (!ok) {
+      // Not written: back to pending (unless changed since), so the next flush retries it.
+      for (const [k, v] of entries) if (!this.dirty.has(k) && this.values.get(k) === v) this.dirty.add(k);
+      for (const k of removed) if (!this.values.has(k)) this.removed.add(k);
+      return;
+    }
+    const journal = this.opts.journal;
+    if (journal === undefined) return;
+    const prev = journal.read();
+    if (prev === null) return;
+    const left: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(prev.entries))
+      if (!entries.has(k) || jsonOf(entries.get(k)) !== jsonOf(v)) left[k] = v;
+    const leftRemoved = prev.removed.filter((k) => !removed.includes(k));
+    if (Object.keys(left).length === 0 && leftRemoved.length === 0) journal.clear();
+    else journal.write({ entries: left, removed: leftRemoved });
   }
 
   private schedule(): void {

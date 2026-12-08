@@ -14,6 +14,7 @@ import {
   createShellServices,
   type DesktopSession,
   indexedDbPrefsBackend,
+  localStoragePrefsJournal,
   parseString,
   PREF_KEYS,
   Prefs,
@@ -70,6 +71,7 @@ async function start(): Promise<void> {
   const pageEngineUrl = defaultEngineUrl();
 
   const prefs = new Prefs(indexedDbPrefsBackend(), {
+    journal: localStoragePrefsJournal(),
     onError: (err) => {
       console.warn('preferences unavailable; using defaults', err);
     },
@@ -130,7 +132,7 @@ async function start(): Promise<void> {
     });
 
   addEventListener('pagehide', () => {
-    void prefs.flush();
+    prefs.persistNow();
   });
 
   createRoot(container).render(<App history={createBrowserHistory(import.meta.env.BASE_URL)} services={services} />);

@@ -14,6 +14,7 @@ export {
   defaultDisplayNameOf,
   displayNameOf,
   indexedDbPrefsBackend,
+  localStoragePrefsJournal,
   memoryPrefsBackend,
   needsNamePrompt,
   parseBool,
