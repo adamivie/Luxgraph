@@ -91,7 +91,7 @@ function panZoomLoop(page: Page, ms: number): Promise<LoopResult & { readonly st
               clientY: cy,
               deltaMode: 0,
               deltaX: pan ? (phase < 10 ? 60 : -60) : 0,
-              deltaY: pan ? 0 : phase < 30 ? 120 : -120,
+              deltaY: pan ? 0 : phase < 30 ? 40 : -40,
             }),
           );
           steps += 1;
@@ -164,14 +164,16 @@ test('a 500-node graph stays interactive through a pan/zoom loop', async ({ page
   await expect.poll(async () => (await report(page))?.fps.length ?? 0, { timeout: 20_000 }).toBeGreaterThan(0);
   await page.waitForTimeout(3_000);
 
-  // Zoom in to `full` LOD first so the loop exercises mounted cards, not only blocks.
+  // Zoom in step by step until `full` LOD, so the loop pans mounted cards and its zoom wobble
+  // (10 × 40 px out, then back: about 0.55×) crosses the full ↔ compact threshold each cycle.
   const b = await canvas.boundingBox();
   if (b === null) throw new Error('canvas has no box');
-  const cx = b.x + b.width / 2;
-  const cy = b.y + b.height / 2;
-  await page.mouse.move(cx, cy);
-  for (let i = 0; i < 12; i += 1) await page.mouse.wheel(0, -240);
-  await expect.poll(async () => (await report(page))?.lod, { timeout: 10_000 }).toBe('full');
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+  for (let i = 0; i < 60 && (await hud.getAttribute('data-lod')) !== 'full'; i += 1) {
+    await page.mouse.wheel(0, -60);
+    await page.waitForTimeout(60);
+  }
+  await expect(hud).toHaveAttribute('data-lod', 'full');
 
   const software = await softwareRenderer(page);
   const result = await panZoomLoop(page, 10_000);

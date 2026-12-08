@@ -58,7 +58,7 @@ import { ghostsOf } from '@/state';
 import { emitGraphEvent, enterHost, duplicateEdits, onGraphEvent } from '../commands/graphActions';
 import { applyGraphEdits, type GraphGhostValue, parseGraphGhost } from '../commands/graphEdits';
 import { graphStoreFor, type NodeDiagnostics } from '../graphContext';
-import { type Interaction, type PortEnd } from '../graphEditorStore';
+import { type Interaction, type Lod, type PortEnd } from '../graphEditorStore';
 import { EdgeInspector } from '../inspector/EdgeInspector';
 import { GhostNode } from '../panels/GhostNode';
 import { NODE_TYPE_MIME, usePaletteGhost } from '../panels/NodePalette';
@@ -96,7 +96,7 @@ export interface GraphCanvasProps {
   readonly readOnlyReason: string | null;
 }
 
-/** Cards stay mounted this fraction of a screen beyond the viewport (pans reveal no gaps, 07 §8.1). */
+/** At `full` LOD cards mount this fraction of a screen beyond the viewport (pans reveal no gaps); compact cards mount on screen only. */
 const VISIBLE_MARGIN = 0.25;
 
 /** Mounted cards stay mounted until they are this many screens away (no churn on back-and-forth pans). */
@@ -105,8 +105,15 @@ const KEEP_MARGIN = 1;
 /** The mounted-card set with hysteresis: mount inside the near rect, unmount outside the far one. */
 class MountHysteresis {
   #ids = new Set<EntityId>();
+  #lod: Lod | null = null;
 
-  retain(near: Iterable<EntityId>, far: Iterable<EntityId>): ReadonlySet<EntityId> {
+  /** A LOD change re-renders every mounted card: retained ones are dropped then, not carried over. */
+  retain(lod: Lod, near: Iterable<EntityId>, far: Iterable<EntityId>): ReadonlySet<EntityId> {
+    if (lod !== this.#lod) {
+      this.#lod = lod;
+      this.#ids = new Set(near);
+      return this.#ids;
+    }
     const keep = new Set(far);
     const next = new Set(near);
     for (const id of this.#ids) if (keep.has(id)) next.add(id);
@@ -287,7 +294,8 @@ export function GraphCanvas({
     const ids = new Set<EntityId>(
       hasSize
         ? mounted.retain(
-            indexed.index.query(visibleWorld(viewport, size.w, size.h, VISIBLE_MARGIN * span)),
+            lod,
+            indexed.index.query(visibleWorld(viewport, size.w, size.h, (lod === 'full' ? VISIBLE_MARGIN : 0) * span)),
             indexed.index.query(visibleWorld(viewport, size.w, size.h, KEEP_MARGIN * span)),
           )
         : indexed.scene.nodes.keys(),
