@@ -188,6 +188,7 @@ fn gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free() {
     ) else {
         return;
     };
+    let cap = Capture::start();
     let dir = TempDir::new("za-gpu-tex");
     let params = |ty: &str| {
         if ty == "lux.conv.project@1" {
@@ -209,6 +210,9 @@ fn gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free() {
         ("fire", vec!["lux.gen.fire@1", "lux.fx.brightness@1"]),
     ] {
         let project = gpu_parity::chain_project(dir.path(), tag, &chain, &params);
+        // Send to local capture sockets like the other steady-state tests: the demo's
+        // controllers source Art-Net from 127.0.0.2, which only Linux has on loopback.
+        common::retarget(&project, cap.ports);
         assert_eq!(
             steady_state_on(&project, Some(&ctx), Vec::new()),
             0,
@@ -250,9 +254,12 @@ fn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {
     return 0.5 * (lux_load(src, i - 1u) + lux_load(src, i + 1u));
 }
 ";
+    let cap = Capture::start();
     let dir = TempDir::new("za-gpu-shader");
     let project = dir.path().join("shaders");
     common::copy_dir(&common::example_dir(), &project);
+    // Local capture sockets, like the other steady-state tests (no 127.0.0.2 source).
+    common::retarget(&project, cap.ports);
     let id = |i: usize| format!("01JZA00000000000000ND{i:05}");
     let nodes: Vec<(usize, String, serde_json::Value)> = vec![
         (1, shader_type_ref(FIELD), json!({ "source": FIELD })),
