@@ -26,6 +26,7 @@ pub mod graph_fixes;
 pub mod names;
 pub mod node_tap;
 pub mod offline;
+pub mod origins;
 pub mod output_thread;
 pub mod params;
 pub mod patch_service;

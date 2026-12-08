@@ -72,6 +72,17 @@ fn derive(edge: u128, salt: u64) -> u128 {
     (u128::from(b) << 64) | u128::from(a)
 }
 
+/// Every id a hidden converter node inserted on edge `edge` can have (any converter at any
+/// position of its chain), for the reverse lookup of a converter node's edge (the telemetry
+/// layout's `origins`, M1c-C1 X5).
+pub fn converter_node_ids(edge: EdgeId) -> impl Iterator<Item = NodeId> {
+    let raw = edge.to_u128();
+    AutoConverter::ALL.into_iter().flat_map(move |c| {
+        (0..AutoConverter::ALL.len() as u64)
+            .map(move |k| NodeId::from_u128(derive(raw, (u64::from(c.tag()) << 8) | k)))
+    })
+}
+
 /// The converter nodes edge `e` of `graph` needs (`None`: no converter node, or a converter
 /// type that is not registered, or types that do not resolve).
 fn converters_of(
@@ -268,6 +279,8 @@ mod tests {
         for e in g.edges.keys() {
             if let Ok(c) = chain_for_edge(&g, &reg, *e) {
                 changed = true;
+                let ids: Vec<NodeId> = converter_node_ids(*e).collect();
+                assert!(c.nodes.iter().all(|n| ids.contains(&n.id)));
                 by_hand.edges.shift_remove(e);
                 for n in c.nodes {
                     by_hand.nodes.insert(n.id, n);

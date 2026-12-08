@@ -1227,6 +1227,8 @@ impl ShowCompiler {
             .map(|r| GpuRemap::new(r, &self.prev_state_keys, &planned.plan.keys));
         let gpu = self.build_gpu(&mut show, gpu_remap.as_ref(), &mut diagnostics);
         self.record_shader_versions(doc, &show, gpu.as_deref(), &compiled_graphs);
+        // Inner nodes of subgraphs are reported at their nested document paths (M1c-C1 X1).
+        crate::origins::nest_compile_diagnostics(doc, &mut diagnostics);
         // Everything but the stage's own diagnostics (render rate, graphs, mixer, output plan,
         // GPU backend): a later geometry swap keeps these and replaces the stage's.
         self.other_diagnostics = diagnostics[..other_from]

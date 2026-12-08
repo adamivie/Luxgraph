@@ -441,6 +441,7 @@ impl ControlService {
         preview: Option<Sender<PreviewCmd>>,
     ) -> Self {
         link.publish_rev(processor.doc().rev);
+        let tap_doc = processor.doc().clone();
         let mut service = Self {
             requests,
             outbound,
@@ -465,9 +466,8 @@ impl ControlService {
             node_taps: NodeTapRegistry::default(),
             track_taps: TrackTapRegistry::default(),
             client_names: HashMap::new(),
-            tap_doc: Document::default(),
+            tap_doc,
         };
-        service.tap_doc = service.processor.doc().clone();
         // The hub replays the latest history state to every new subscriber; publish the boot
         // state (empty, or the recovered journal's) so a client never keeps a stale one from
         // an earlier engine across a restart.

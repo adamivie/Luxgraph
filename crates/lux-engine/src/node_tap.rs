@@ -1320,7 +1320,7 @@ mod tests {
         let host: NodeId = Id::from_u128(0x40);
         // Move ND1 into an inline subgraph of host 0x40.
         {
-            let g = std::sync::Arc::make_mut(doc.graphs.get_mut(&g1).unwrap());
+            let g = Arc::make_mut(doc.graphs.get_mut(&g1).unwrap());
             let mut inner = g.clone();
             inner.id = Id::from_u128(0x41);
             inner.nodes.retain(|k, _| *k == nd1);
@@ -1356,7 +1356,7 @@ mod tests {
         let e = bad.validate(&doc, None).unwrap_err().to_string();
         assert!(e.contains("is not an inline subgraph") && !crate::names::contains_ulid(&e), "{e}");
         // Removing the host makes the tap vanish.
-        std::sync::Arc::make_mut(doc.graphs.get_mut(&g1).unwrap())
+        Arc::make_mut(doc.graphs.get_mut(&g1).unwrap())
             .nodes
             .shift_remove(&host);
         assert_eq!(reg.vanished(&doc).len(), 1);

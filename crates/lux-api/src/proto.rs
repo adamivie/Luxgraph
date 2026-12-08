@@ -45,6 +45,7 @@ pub const SERVER_FEATURES: &[&str] = &[
     "resume.v1",
     "meters.v1",
     "clips.v1",
+    features::STREAM_CLOSED,
 ];
 
 /// Feature names of the M1c-C1 additions (01 §10.2). The engine lists a feature in

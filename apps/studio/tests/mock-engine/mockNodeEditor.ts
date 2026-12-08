@@ -5,7 +5,8 @@
  * the engine's wire shapes (docs/dev/M1c-C1.md).
  */
 
-import { AUTO_CONVERTERS, classifyDrop, parsePortType, parsePortTypeSpec } from '../../src/model/graph/types';
+import { AUTO_CONVERTERS } from '../../src/gen/compat';
+import { classifyDrop, parsePortType, parsePortTypeSpec } from '../../src/model/graph/types';
 import { NODE_DESCRIPTORS, type NodeDescriptor } from '../../src/gen/nodes';
 import { type Json } from '../../src/model/json';
 import {
@@ -110,6 +111,14 @@ export function materializeConverter(g: Rec, base: string, edgeId: string): DocS
   return sets;
 }
 
+/** The document pointer of a `node_tap` stream's node (`{graph, node, at?}`), null when malformed. */
+export function nodeTapPath(params: unknown): string | null {
+  if (!isRec(params) || typeof params['graph'] !== 'string' || typeof params['node'] !== 'string') return null;
+  const at = Array.isArray(params['at']) ? params['at'].map(String) : [];
+  const inner = at.map((h) => `/nodes/${esc(h)}/subgraph/Inline`).join('');
+  return `/graphs/${esc(params['graph'])}${inner}/nodes/${esc(params['node'])}`;
+}
+
 // ------------------------------------------------------------------------------------- X4
 
 const NAME_MAX_BYTES = 256;
@@ -133,14 +142,19 @@ export function expandProjectNodePresetCommand(doc: Readonly<Rec>, cmd: unknown)
       if (presets === null) sets.push({ path: '/project/node_presets', value: {} });
       sets.push({
         path: `/project/node_presets/${esc(p['id'])}`,
-        value: { id: p['id'], ty: p['ty'], name: p['name'], tags: json(p['tags'] ?? []), values: json(p['values'] ?? {}) },
+        value: {
+          id: p['id'],
+          ty: p['ty'],
+          name: p['name'],
+          tags: json(p['tags'] ?? []),
+          values: json(p['values'] ?? {}),
+        },
       });
       return sets;
     }
     case 'delete_node_preset': {
       const id = a['preset'];
-      if (typeof id !== 'string' || presets === null || presets[id] === undefined)
-        throw new Error(`unknown node preset ${String(id)}`);
+      if (typeof id !== 'string' || presets?.[id] === undefined) throw new Error(`unknown node preset ${String(id)}`);
       return [{ path: `/project/node_presets/${esc(id)}`, value: undefined }];
     }
     default:
@@ -161,9 +175,9 @@ interface LayoutInstance {
 }
 
 /**
- * `telemetry.layout` of the document: one instance per clip slot that names a
- * graph (`Clip` owner) and per mixer insert (`Insert` owner), node indices in
- * document order. Deterministic so tests can assert on it.
+ * `telemetry.layout` of the document: one instance per track clip (fixed clip
+ * and filled clip slots, `Clip` owner) and per insert (`Insert` owner), node
+ * indices in document order. Deterministic so tests can assert on it.
  */
 export function telemetryLayout(doc: Readonly<Rec>, epoch: number): { epoch: number; instances: Json[] } {
   const instances: LayoutInstance[] = [];
@@ -173,21 +187,22 @@ export function telemetryLayout(doc: Readonly<Rec>, epoch: number): { epoch: num
     return isRec(g) && isRec(g['nodes']) ? Object.keys(g['nodes']) : [];
   };
   const tracks = isRec(doc['mixer']) && isRec(doc['mixer']['tracks']) ? doc['mixer']['tracks'] : {};
+  const add = (owner: Json, graph: unknown): void => {
+    if (typeof graph !== 'string' || !isRec(graphs[graph])) return;
+    instances.push({ idx: instances.length, owner, graph, nodes: nodeIds(graph) });
+  };
   for (const [track, t] of Object.entries(tracks)) {
     if (!isRec(t)) continue;
-    const clips = isRec(t['clips']) ? t['clips'] : {};
-    for (const [clip, c] of Object.entries(clips)) {
-      const graph = isRec(c) && typeof c['graph'] === 'string' ? c['graph'] : null;
-      if (graph === null || !isRec(graphs[graph])) continue;
-      instances.push({ idx: instances.length, owner: { Clip: { track, clip, voice: 0 } }, graph, nodes: nodeIds(graph) });
+    const fixed = isRec(t['fixed_clip']) ? t['fixed_clip'] : null;
+    if (fixed !== null && typeof fixed['clip'] === 'string')
+      add({ Clip: { track, clip: fixed['clip'], voice: 0 } }, fixed['graph']);
+    for (const slot of Array.isArray(t['clip_slots']) ? t['clip_slots'] : []) {
+      const clip = isRec(slot) && isRec(slot['clip']) ? slot['clip'] : null;
+      if (clip !== null && typeof clip['clip'] === 'string')
+        add({ Clip: { track, clip: clip['clip'], voice: 0 } }, clip['graph']);
     }
-    const inserts = isRec(t['mixer']) && Array.isArray(t['mixer']['inserts']) ? t['mixer']['inserts'] : [];
-    for (const ins of inserts) {
-      const graph = isRec(ins) && typeof ins['graph'] === 'string' ? ins['graph'] : null;
-      const id = isRec(ins) && typeof ins['id'] === 'string' ? ins['id'] : null;
-      if (graph === null || id === null || !isRec(graphs[graph])) continue;
-      instances.push({ idx: instances.length, owner: { Insert: { insert: id } }, graph, nodes: nodeIds(graph) });
-    }
+    for (const ins of Array.isArray(t['inserts']) ? t['inserts'] : [])
+      if (isRec(ins) && typeof ins['id'] === 'string') add({ Insert: { insert: ins['id'] } }, ins['graph']);
   }
   return {
     epoch,
@@ -221,7 +236,12 @@ export function telemetryFramesPayload(
     const ids = Array.isArray(inst['nodes']) ? inst['nodes'].map(String) : [];
     ids.forEach((id, node) => {
       const cpu = syntheticCost(id, frame);
-      nodes.push({ instance: idx, node, cpu_ns: cpu, gpu_ns: gpu === GpuTiming.measured ? Math.round(cpu / 2) : 0xffff_ffff });
+      nodes.push({
+        instance: idx,
+        node,
+        cpu_ns: cpu,
+        gpu_ns: gpu === GpuTiming.measured ? Math.round(cpu / 2) : 0xffff_ffff,
+      });
     });
   }
   nodes.sort((x, y) => y.cpu_ns - x.cpu_ns);
@@ -237,7 +257,7 @@ export function telemetryFramesPayload(
         frame,
         epoch: layout.epoch,
         wake_lateness_ns: 0,
-        phase_ns: [0, 0, 0, 0, 0, 0],
+        phase_ns: [0, 0, 0, 0, 0, 0, 0, 0],
         arr_ns: 0,
         cpu_render_ns: kept.reduce((s, n) => s + n.cpu_ns, 0) + other,
         gpu_frame_ns: 0xffff_ffff,

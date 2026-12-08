@@ -123,7 +123,11 @@ describe('TapHub busy reasons (A2 deviation 11)', () => {
     const err = new LuxRpcError(
       -32011,
       'busy',
-      { code: 'Busy', retry_after_ms: 1000, message: 'every preview slot of this graph is in use by this Studio (8 of 8)' },
+      {
+        code: 'Busy',
+        retry_after_ms: 1000,
+        message: 'every preview slot of this graph is in use by this Studio (8 of 8)',
+      },
       'stream.open',
     );
     t.fail(spec, err);

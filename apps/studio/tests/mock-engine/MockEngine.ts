@@ -65,6 +65,7 @@ import { expandPatchCommand, MockPatchService, PatchError } from './mockPatch';
 import { expandMixerCommand, metersOf } from './mockMixer';
 import { expandStageCommand, stageBufferMap, stageGeometry, stagePointsCsv, touchesLayout } from './mockStage';
 import { expandGraphCommand } from './mockGraph';
+import { expandProjectNodePresetCommand, nodeTapPath, telemetryFramesPayload, telemetryLayout } from './mockNodeEditor';
 import { BUSY_CODE, BUSY_DATA, graphQuery, tapFramePayload, tapSlotsFull } from './mockGraphApi';
 import { MockShaders, type MockShaderState, reflectShader } from './mockShader';
 
@@ -310,7 +311,18 @@ const DEFAULT_PERMISSIONS = [
 ];
 
 /** Features the mock serves (01 §10.2); `meters.v1` / `clips.v1` back the Perform views (design agent). */
-const DEFAULT_FEATURES = ['patches.v1', 'binary.v1', 'meters.v1', 'clips.v1'];
+const DEFAULT_FEATURES = [
+  'patches.v1',
+  'binary.v1',
+  'meters.v1',
+  'clips.v1',
+  // M1c-C1 node editor (nodeeditor agent, mockNodeEditor.ts).
+  'graph.at.v1',
+  'graph.materialize.v1',
+  'node_presets.v1',
+  'telemetry.frames.v1',
+  'stream.closed.v1',
+];
 
 export class MockEngine {
   doc: Record<string, Json>;
@@ -495,6 +507,32 @@ export class MockEngine {
     let n = 0;
     for (const s of this.sessions.values()) for (const st of s.streams.values()) if (st.kind === 'node_tap') n += 1;
     return n;
+  }
+
+  /** Emits frame `seq` on every open `telemetry_frames` stream (or only `only`): synthetic per-node costs (X5). */
+  emitTelemetryFrames(seq = 0, only?: number): void {
+    const layout = telemetryLayout(this.doc, this.epoch);
+    for (const c of this.conns) {
+      for (const [id, st] of c.session?.streams ?? []) {
+        if (st.kind !== 'telemetry_frames' || (only !== undefined && id !== only)) continue;
+        this.sendBinary(
+          encodeMessage(
+            {
+              kind: KIND.telemetryFrames,
+              flags: 0,
+              streamId: id,
+              seq,
+              epochLo: this.epoch,
+              frameTimeNs: 0n,
+              chunkIndex: 0,
+              chunkCount: 1,
+            },
+            telemetryFramesPayload(layout, st.params, seq),
+          ),
+          c,
+        );
+      }
+    }
   }
 
   /** Emits frame `seq` on every open `node_tap` stream (or only stream `only`): deterministic kind-3 images. */
@@ -757,6 +795,10 @@ export class MockEngine {
           setTimeout(() => {
             this.emitNodeTaps(0, id);
           }, 0);
+        if (p['kind'] === 'telemetry_frames')
+          setTimeout(() => {
+            this.emitTelemetryFrames(0, id);
+          }, 0);
         if (p['kind'] === 'values' && this.o.valuesOnOpen === true)
           setTimeout(() => {
             this.emitAllValues();
@@ -866,6 +908,8 @@ export class MockEngine {
       case 'output.wire_byte':
       case 'output.color_order.apply':
         return this.patchRequest(method, p, c);
+      case 'telemetry.layout':
+        return telemetryLayout(this.doc, this.epoch);
       case 'graph.types':
       case 'graph.diagnostics':
       case 'graph.node_types':
@@ -1219,7 +1263,9 @@ export class MockEngine {
     const commands = Array.isArray(p['commands']) ? p['commands'] : [];
     if (
       commands.some(
-        (cmd) => isRec(cmd) && (cmd['kind'] === 'stage' || cmd['kind'] === 'mixer' || cmd['kind'] === 'graph'),
+        (cmd) =>
+          isRec(cmd) &&
+          (cmd['kind'] === 'stage' || cmd['kind'] === 'mixer' || cmd['kind'] === 'graph' || cmd['kind'] === 'project'),
       )
     )
       return this.applyStage(p, c, commands);
@@ -1268,6 +1314,7 @@ export class MockEngine {
             expanded =
               expandMixerCommand(this.doc, cmd) ??
               expandGraphCommand(this.doc, cmd) ??
+              expandProjectNodePresetCommand(this.doc, cmd) ??
               expandPatchCommand(this.doc, args) ??
               expandStageCommand(this.doc, args);
           } catch (err) {
@@ -1370,7 +1417,31 @@ export class MockEngine {
     }
     this.setStatus({ dirty: true });
     if (forward.some((op) => op.path.startsWith('/mixer/'))) this.publishMeters();
+    if (forward.some((op) => op.path.startsWith('/graphs/'))) this.closeRemovedTaps();
     return { patch, entry };
+  }
+
+  /** `stream.closed {reason: "target_removed"}` for node taps whose node is gone (A2 dev 12, nodeeditor agent). */
+  private closeRemovedTaps(): void {
+    for (const s of this.sessions.values()) {
+      for (const [id, st] of s.streams) {
+        if (st.kind !== 'node_tap') continue;
+        const path = nodeTapPath(st.params);
+        if (path === null || this.getAt(path) !== undefined) continue;
+        s.streams.delete(id);
+        if (s.conn !== null)
+          this.send(s.conn, {
+            jsonrpc: '2.0',
+            method: 'stream.closed',
+            params: {
+              stream_id: id,
+              kind: 'node_tap',
+              reason: 'target_removed',
+              message: 'the tapped node was removed',
+            },
+          });
+      }
+    }
   }
 
   private historyChanged(): HistoryChangedMsg {

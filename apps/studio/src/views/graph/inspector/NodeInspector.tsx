@@ -153,6 +153,21 @@ function NodeInspectorBody({ target, graph, node, descriptor, alsoNodes, blocked
       alsoNodes={alsoNodes}
     />
   );
+  const paramSections = (
+    <>
+      {live.length > 0 && (
+        <InspectorSection id="graph.node.params" title="Parameters">
+          {live.map(row)}
+        </InspectorSection>
+      )}
+      {structural.length > 0 && (
+        <InspectorSection id="graph.node.structure" title="Structure">
+          {structural.map(row)}
+        </InspectorSection>
+      )}
+    </>
+  );
+  const panelOwnsParams = panels.some((p) => p.ownsParams === true);
 
   return (
     <div className={css.inspector} aria-label={`${title} node`} data-node={node.id}>
@@ -236,23 +251,20 @@ function NodeInspectorBody({ target, graph, node, descriptor, alsoNodes, blocked
         </div>
       )}
       {panels.map((p) => (
-        <p.component key={p.id} target={target} node={node.id} readOnly={readOnly} />
+        <p.component
+          key={p.id}
+          target={target}
+          node={node.id}
+          readOnly={readOnly}
+          {...(p.ownsParams === true ? { params: paramSections } : {})}
+        />
       ))}
       {descriptor === undefined && (
         <p className={css.summary}>
           The engine does not know this node type, so its params cannot be shown. Stored values are kept.
         </p>
       )}
-      {live.length > 0 && (
-        <InspectorSection id="graph.node.params" title="Parameters">
-          {live.map(row)}
-        </InspectorSection>
-      )}
-      {structural.length > 0 && (
-        <InspectorSection id="graph.node.structure" title="Structure">
-          {structural.map(row)}
-        </InspectorSection>
-      )}
+      {!panelOwnsParams && paramSections}
       {descriptor !== undefined && descriptor.inputs.length > 0 && (
         <InspectorSection id="graph.node.inputs" title="Inputs" defaultOpen={false}>
           <ul className={css.inputList}>

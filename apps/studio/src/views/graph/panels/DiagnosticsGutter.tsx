@@ -133,7 +133,11 @@ export function DiagnosticsGutter({ target, diagnostics }: DiagnosticsGutterProp
                         key={fix.label}
                         size="compact"
                         disabled={!editable}
-                        title={editable ? undefined : 'This engine applies quick fixes to document graphs only: exit the subgraph first.'}
+                        title={
+                          editable
+                            ? undefined
+                            : 'This engine applies quick fixes to document graphs only: exit the subgraph first.'
+                        }
                         onClick={() => void applyQuickFix(services, fix)}
                       >
                         {fix.label}

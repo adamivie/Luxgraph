@@ -63,6 +63,7 @@ import { ShaderBuildBanner } from './ShaderBuildBanner';
 import { type ShaderEditorHandle, type ShaderViewState } from './editorTypes';
 import * as css from './shaderEditor.css';
 import { ShaderProblems } from './ShaderProblems';
+import { useShaderLayout } from './shaderLayout';
 import { useShaderReflect } from './useShaderReflect';
 import { useShaderStatus } from './useShaderStatus';
 
@@ -145,7 +146,7 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-export function ShaderEditorPanel({ target, node, readOnly }: ParamPanelProps): ReactElement | null {
+export function ShaderEditorPanel({ target, node, readOnly, params }: ParamPanelProps): ReactElement | null {
   const read = useGraphRead(target);
   const catalogue = useCatalogue(target.root);
   const doc = read?.graph.nodes.get(node);
@@ -160,6 +161,7 @@ export function ShaderEditorPanel({ target, node, readOnly }: ParamPanelProps): 
       readOnly={readOnly}
       applied={typeof source === 'string' ? source : ''}
       label={doc.label ?? catalogue.get(doc.ty)?.label ?? null}
+      params={params}
     />
   );
 }
@@ -169,8 +171,10 @@ interface BodyProps extends ParamPanelProps {
   readonly label: string | null;
 }
 
-function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps): ReactElement {
+function ShaderEditorBody({ target, node, readOnly, applied, label, params }: BodyProps): ReactElement {
   const services = useServices();
+  // M1c-C1: 420 px inspector (remembered) or the bottom dock while this editor is shown.
+  const layout = useShaderLayout();
   const ids = useId();
   const hintId = `${ids}-hint`;
   const countId = `${ids}-count`;
@@ -588,6 +592,19 @@ function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps)
           Live
         </Toggle>
         {applyButton(applyRef)}
+        <Toggle
+          size="compact"
+          pressed={layout.docked}
+          title={
+            layout.docked
+              ? 'Move the editor back to the side inspector'
+              : 'Dock the editor below the canvas (full width, resizable)'
+          }
+          data-testid="shader-dock"
+          onPressedChange={layout.setDocked}
+        >
+          Dock
+        </Toggle>
         <Button
           size="compact"
           aria-label="Open the large editor"
@@ -608,6 +625,8 @@ function ShaderEditorBody({ target, node, readOnly, applied, label }: BodyProps)
         <kbd className={css.kbd}>Esc</kbd> <kbd className={css.kbd}>Esc</kbd> leave the editor · Ctrl/⌘ Z in the editor
         undoes typing; Undo outside it reverts an apply.
       </p>
+      {/* M1c-C1: the reflected params sit above the problems list. */}
+      {params}
       <ShaderProblems
         diagnostics={problems}
         onReveal={reveal}

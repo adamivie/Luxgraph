@@ -14,6 +14,7 @@
  */
 
 import { type Json } from '../../src/model/json';
+import { materializeConverter } from './mockNodeEditor';
 import { descriptorOf, reflectErrors, shaderType } from './mockShader';
 
 type Rec = Record<string, unknown>;
@@ -318,6 +319,8 @@ export function expandGraphCommand(doc: Readonly<Record<string, unknown>>, cmd: 
       return recallPreset(g, graph, base, str(a['preset'], 'preset'));
     case 'group_into_subgraph':
       return groupIntoSubgraph(g, graph, base, a);
+    case 'materialize_converter':
+      return materializeConverter(g, base, str(a['edge'], 'edge'));
     case 'explode_subgraph':
       return explodeSubgraph(g, graph, base, str(a['node'], 'node'));
     default:

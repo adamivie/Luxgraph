@@ -4,6 +4,8 @@
  * Owner: shell agent (docs/dev/M1b-frontend.md).
  */
 export { StudioShell } from './StudioShell';
+// Layout edits for view-owned layouts (M1c-C1: the shader editor's width and bottom dock).
+export { AREA_LIMITS, defaultLayout, findPanel, type LayoutState, movePanel, resizeArea } from './layout/layoutModel';
 export { MODES, modeFromPath, TAB_MODES } from './modes/modes';
 export { createShellServices, ShellProvider, type ShellServices, type ShellServicesOptions } from './services';
 export { type ConnectionFactory, EngineHost, validateEngineUrl } from './engine/EngineHost';
