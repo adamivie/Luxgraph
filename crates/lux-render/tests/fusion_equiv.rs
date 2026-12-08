@@ -23,6 +23,7 @@ fn compile_mode(
     fusion: FusionMode,
 ) -> (CompiledInstance, ParamTable) {
     let cx = CompileCx {
+        backend: lux_graph::BackendKind::Cpu,
         registry: reg,
         stage: &fx.stage,
         doc_stage: &fx.doc,

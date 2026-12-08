@@ -159,6 +159,7 @@ pub(crate) const fn float(
     doc: &'static str,
 ) -> ParamDescriptor {
     ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key,
         label,
         kind: ParamKind::Float {
@@ -180,6 +181,7 @@ pub(crate) const fn color(
     doc: &'static str,
 ) -> ParamDescriptor {
     ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key,
         label,
         kind: ParamKind::Color { default },
@@ -197,6 +199,7 @@ pub(crate) const fn boolean(
     doc: &'static str,
 ) -> ParamDescriptor {
     ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key,
         label,
         kind: ParamKind::Bool { default },
@@ -215,6 +218,7 @@ pub(crate) const fn enumeration(
     doc: &'static str,
 ) -> ParamDescriptor {
     ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key,
         label,
         kind: ParamKind::Enum { options, default },
@@ -233,6 +237,7 @@ pub(crate) const fn int(
     doc: &'static str,
 ) -> ParamDescriptor {
     ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key,
         label,
         kind: ParamKind::Int { min, max, default },
@@ -249,6 +254,7 @@ pub(crate) const fn text(
     doc: &'static str,
 ) -> ParamDescriptor {
     ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key,
         label,
         kind: ParamKind::Text { default },
@@ -260,6 +266,7 @@ pub(crate) const fn text(
 /// Seed param (live; integer-valued).
 pub(crate) const fn seed() -> ParamDescriptor {
     ParamDescriptor {
+        ui: crate::registry::ParamUi::DEFAULT,
         key: "seed",
         label: "Seed",
         kind: ParamKind::Seed,

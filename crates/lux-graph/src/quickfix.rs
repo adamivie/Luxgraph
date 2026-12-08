@@ -79,6 +79,33 @@ pub fn diagnose(
     let expansion = crate::subgraph::expand(graph, resolve);
     let mut diags = expansion.diagnostics;
     diags.extend(crate::compile::check(&expansion.graph, registry));
+    with_fixes(diags, graph, registry)
+}
+
+/// [`diagnose`] plus the backend-dependent diagnostics of [`crate::compile::check_on`]
+/// (`E0501` at GPU-only nodes on the CPU backend, node types' static checks), M1c-B1 §8.
+#[must_use]
+pub fn diagnose_on(
+    graph: &Graph,
+    registry: &NodeRegistry,
+    resolve: &dyn Fn(&str) -> Option<Graph>,
+    backend: crate::caps::BackendKind,
+) -> Vec<FixedDiagnostic> {
+    let expansion = crate::subgraph::expand(graph, resolve);
+    let mut diags = expansion.diagnostics;
+    diags.extend(crate::compile::check_on(
+        &expansion.graph,
+        registry,
+        backend,
+    ));
+    with_fixes(diags, graph, registry)
+}
+
+fn with_fixes(
+    diags: Vec<Diagnostic>,
+    graph: &Graph,
+    registry: &NodeRegistry,
+) -> Vec<FixedDiagnostic> {
     diags
         .into_iter()
         .map(|d| FixedDiagnostic {

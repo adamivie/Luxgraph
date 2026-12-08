@@ -418,6 +418,19 @@ impl Renderer {
             }),
         };
         let mut tap_marks = 0u32;
+        let mut tap_previewed = 0u32;
+        // Subscribed `node_tap` bindings (the GPU backend runs their preview instances when
+        // the primary does not play; the CPU path evaluates those after the mix).
+        let taps_wanted = match self.io.preview.as_ref() {
+            Some(preview) if gpu.is_some() => show
+                .node_taps
+                .iter()
+                .enumerate()
+                .take(32)
+                .filter(|(_, b)| preview.wants(PreviewTap::Node(b.slot)))
+                .fold(0, |m, (i, _)| m | binding_bit(i)),
+            _ => 0,
+        };
         let master = match gpu.as_mut() {
             // GPU backend (D7): one encoder, one submit; the master comes back through the
             // readback ring (held while none is ready or the device is lost).
@@ -435,6 +448,8 @@ impl Renderer {
                     mix: &mix,
                     pool,
                     track_taps: writer.as_mut(),
+                    taps: &show.node_taps,
+                    taps_wanted,
                 })
             }
             None => {
@@ -538,16 +553,12 @@ impl Renderer {
             && let Some(preview) = self.io.preview.as_mut()
         {
             if let Some(g) = gpu.as_ref() {
-                tap_marks = show
-                    .node_taps
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| b.primary.is_some_and(|p| g.cpu_evaluated(p as usize)))
-                    .fold(0, |m, (i, _)| m | binding_bit(i));
+                (tap_marks, tap_previewed) = g.tap_marks();
             }
             fill_node_taps(
                 &show.node_taps,
                 tap_marks,
+                tap_previewed,
                 TapTick {
                     preview,
                     runtimes,

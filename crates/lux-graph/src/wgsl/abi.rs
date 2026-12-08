@@ -75,6 +75,18 @@ pub enum IoBinding {
     TextureOut,
     /// Compile-time pixel mask (`array<f32>`, one per [`crate::ir::VmProgram::masks`] entry).
     Mask,
+    /// Texels-domain output without `rgba16float` storage textures (M1c-B1 §4.1 fallback):
+    /// read-write `array<vec2<u32>>` of packed f16 texels (two `pack2x16float` words, RGBA),
+    /// rows padded to [`texel_row_texels`] texels; the executor copies it into level 0 of the
+    /// output texture after the dispatch.
+    TexelBuf,
+}
+
+/// Texels per row of an [`IoBinding::TexelBuf`] for a `w`-texel-wide texture: `w` rounded up
+/// to the 256-byte row alignment of buffer → texture copies (8 bytes per `rgba16float` texel).
+#[must_use]
+pub const fn texel_row_texels(w: u32) -> u32 {
+    w.next_multiple_of(32)
 }
 
 impl IoBinding {
@@ -83,7 +95,12 @@ impl IoBinding {
     pub const fn bindings(self) -> u32 {
         match self {
             Self::FrameIn | Self::FrameOut | Self::TextureIn => 2,
-            Self::FieldIn | Self::FieldOut | Self::State | Self::TextureOut | Self::Mask => 1,
+            Self::FieldIn
+            | Self::FieldOut
+            | Self::State
+            | Self::TextureOut
+            | Self::Mask
+            | Self::TexelBuf => 1,
         }
     }
 
@@ -99,6 +116,7 @@ impl IoBinding {
             Self::TextureIn => 6,
             Self::TextureOut => 7,
             Self::Mask => 8,
+            Self::TexelBuf => 9,
         }
     }
 }

@@ -82,6 +82,7 @@ fn chain(reg: &NodeRegistry, chain: &[&str]) -> Graph {
 fn compile(g: &Graph, reg: &NodeRegistry, fusion: FusionMode) -> CompiledInstance {
     let (doc, st) = stage();
     let cx = CompileCx {
+        backend: lux_graph::BackendKind::Cpu,
         registry: reg,
         stage: &st,
         doc_stage: &doc,
@@ -116,6 +117,7 @@ fn prelude_validates() {
 fn every_catalogue_kernel_validates() {
     let reg = NodeRegistry::builtin();
     let cx = EmitCx {
+        domain: lux_graph::wgsl::EmitDomain::Pixels,
         caps: &caps(),
         canvas: None,
     };
@@ -177,6 +179,7 @@ fn fused_kernel_snapshot() {
         &ci.program.kernels[0],
         &[NodeId::from_u128(2)],
         &EmitCx {
+            domain: lux_graph::wgsl::EmitDomain::Pixels,
             caps: &caps(),
             canvas: None,
         },
@@ -211,6 +214,7 @@ fn division_perturbation_hook_emits_valid_wgsl() {
             &ci.program.kernels[0],
             &[NodeId::from_u128(1)],
             &EmitCx {
+                domain: lux_graph::wgsl::EmitDomain::Pixels,
                 caps: &caps(),
                 canvas: None,
             },
@@ -267,4 +271,95 @@ fn wgsl_math_goldens() {
     ] {
         assert!(p.contains(needle), "{needle}");
     }
+}
+
+/// M1c-B1 §4.1/§4.3: texture kernels emit in their plan domain. Texel kernels (`field_to_tex`
+/// and its fused upstream) validate for both targets: a `textureStore` into an `rgba16float`
+/// storage texture, or packed f16 texels into a row-padded buffer (adapters without
+/// `rgba16float` storage). Sampling kernels (`project`, `tex_as_field`) read R/G/B from
+/// `x`/`y`/`z` and alpha from `w` of one shared sample, and W as 0 (textures have no W plane,
+/// like the CPU VM).
+#[test]
+fn texture_kernels_emit_in_their_domain_and_validate() {
+    use lux_graph::fusion::Domain;
+    use lux_graph::wgsl::abi::IoBinding;
+    use lux_graph::wgsl::{EmitDomain, TexelTarget};
+    let reg = NodeRegistry::builtin();
+    let caps = caps();
+    let mut texel_kernels = 0;
+    let mut sampling_kernels = 0;
+    for (fusion, ch) in [
+        (
+            FusionMode::Off,
+            vec![
+                "lux.gen.gradient@1",
+                "lux.conv.field_to_tex@1",
+                "lux.conv.project@1",
+            ],
+        ),
+        (
+            FusionMode::On,
+            vec![
+                "lux.gen.rainbow@1",
+                "lux.conv.field_to_tex@1",
+                "lux.field.tex_as_field@1",
+                "lux.fx.brightness@1",
+            ],
+        ),
+    ] {
+        let ci = compile(&chain(&reg, &ch), &reg, fusion);
+        for (ki, k) in ci.program.kernels.iter().enumerate() {
+            let io = &ci.program.plan.kernel_io[ki];
+            let targets: &[Option<TexelTarget>] = match io.domain {
+                Domain::Texels { .. } => {
+                    &[Some(TexelTarget::Storage), Some(TexelTarget::Attachment)]
+                }
+                _ => &[None],
+            };
+            for target in targets {
+                let domain = match (io.domain, target) {
+                    (Domain::Texels { w, h }, Some(t)) => EmitDomain::Texels { w, h, target: *t },
+                    _ => EmitDomain::Pixels,
+                };
+                let cx = EmitCx {
+                    domain,
+                    caps: &caps,
+                    canvas: None,
+                };
+                let w = emit_program(k, &[], &cx)
+                    .unwrap_or_else(|e| panic!("{ch:?} kernel {ki} {domain:?}: {e:?}"));
+                if let Err(e) = validate(&w.source) {
+                    panic!("{ch:?} kernel {ki} {domain:?}: {e}\n{}", w.source);
+                }
+                assert_eq!(w.io.len(), w.io_ports.len());
+                match target {
+                    Some(TexelTarget::Storage) => {
+                        assert!(w.io.contains(&IoBinding::TextureOut), "{:?}", w.io);
+                        assert!(w.source.contains("textureStore(out_tex"));
+                        assert_eq!(w.workgroup, [16, 16, 1]);
+                        texel_kernels += 1;
+                    }
+                    Some(TexelTarget::Attachment) => {
+                        assert!(w.io.contains(&IoBinding::TexelBuf), "{:?}", w.io);
+                        assert!(w.source.contains("out_texels["));
+                        assert!(!w.source.contains("textureStore"));
+                    }
+                    None if w.io.contains(&IoBinding::TextureIn) => {
+                        // One shared sample per (texture, UV, level); alpha from `.w`.
+                        assert!(
+                            w.source.contains("lx_tex_sample_level(tex0"),
+                            "{}",
+                            w.source
+                        );
+                        assert!(w.source.contains("= ts0.w;"), "{}", w.source);
+                        assert_eq!(w.source.matches("lx_tex_sample_level(tex0").count(), 1);
+                        sampling_kernels += 1;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    assert_eq!(texel_kernels, 2, "one texel kernel per chain");
+    assert!(sampling_kernels >= 2, "{sampling_kernels}");
 }

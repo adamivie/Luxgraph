@@ -35,7 +35,10 @@ use crate::compiler::graph_cache::{
     CachedGraph, GraphCache, GraphCacheKey, ReusableCompile, ReuseStats,
 };
 use crate::compiler::graveyard::Graveyard;
-use crate::gpu_show::{GpuBuildCx, GpuRemap, GpuShow, GpuStatePool, Latency, codes as gpu_codes};
+use crate::compiler::shader_fallback::{ProbeMemo, ShaderLastGood};
+use crate::gpu_show::{
+    GpuBuildCx, GpuInstance, GpuRemap, GpuShow, GpuStatePool, Latency, Probe, codes as gpu_codes,
+};
 use crate::node_tap::{NodeTapRequest, TapInstance, TapPlan};
 use crate::show::{CompiledShow, ProgramInstance, ShowSwap};
 use crate::workers::{JobHandle, WorkerPool};
@@ -51,6 +54,9 @@ pub mod codes {
     pub const PARAM_PREFIX: &str = "E01-PARAM-PREFIX";
     /// The render rate is not usable; the default rate is used instead.
     pub const RENDER_RATE: &str = "W01-RENDER-RATE";
+    /// A GPU-only node (a WGSL shader node) is in a CPU show: it renders black (spec F25;
+    /// one per instance, targeted at the node).
+    pub const GPU_ONLY_IN_CPU_SHOW: &str = "W0503";
 }
 
 /// Lowest and highest render rates accepted by the engine (Hz).
@@ -115,6 +121,15 @@ pub struct ShowCompiler {
     other_diagnostics: Arc<[Diagnostic]>,
     /// GPU backend (`None`: every epoch renders on the CPU).
     gpu: Option<GpuCompile>,
+    /// Download latency of GPU epochs (kept across a device loss, so a re-created device
+    /// compiles with the same policy, [`Self::set_gpu_device`]).
+    latency: Latency,
+    /// Last version of each shader node that built on the GPU (02 §10.4): a newer version
+    /// the device rejects is replaced by it in the compiled program while the document keeps
+    /// the new one ([`crate::compiler::shader_fallback`]).
+    shader_last_good: ShaderLastGood,
+    /// [`crate::gpu_show::probe`] results by instance cache key (dropped on device change).
+    probe_memo: ProbeMemo,
     /// Track scope resolution (05-9; [`DefaultScopes`] unless replaced by the stage, M1e).
     scopes: Arc<dyn StageScopesProvider>,
 }
@@ -205,6 +220,9 @@ impl ShowCompiler {
             encoded_capacity: None,
             other_diagnostics: Arc::from(Vec::new()),
             gpu: None,
+            latency: Latency::Pipelined,
+            shader_last_good: ShaderLastGood::default(),
+            probe_memo: ProbeMemo::default(),
             scopes: Arc::new(DefaultScopes),
         }
     }
@@ -220,9 +238,16 @@ impl ShowCompiler {
     /// device drops the pipeline cache and the carried GPU state (a device-loss recompile
     /// starts the CPU from its own state store, 01 §8.4).
     pub fn set_gpu(&mut self, ctx: Option<Arc<GpuContext>>, latency: Latency) {
+        if ctx.is_some() {
+            // Kept across a loss (`ctx: None`) for the re-created device (`set_gpu_device`).
+            self.latency = latency;
+        }
         match (ctx, self.gpu.as_mut()) {
             (Some(ctx), Some(g)) if Arc::ptr_eq(&ctx, &g.ctx) => g.latency = latency,
             (Some(ctx), _) => {
+                // Probe results belong to a device; last good versions are only candidates
+                // and are probed again on the new device before they are used.
+                self.probe_memo.clear();
                 self.gpu = Some(GpuCompile {
                     stage: StageGpu::new(Arc::clone(&ctx)),
                     ctx,
@@ -231,8 +256,24 @@ impl ShowCompiler {
                     latency,
                 });
             }
-            (None, _) => self.gpu = None,
+            (None, _) => {
+                self.probe_memo.clear();
+                self.gpu = None;
+            }
         }
+    }
+
+    /// Switches subsequent compiles to `ctx` with the latency of the last [`Self::set_gpu`]
+    /// (a device re-created after a loss, 01 §8.4; Compiler thread). The next compile builds
+    /// the whole show for the new device; shaders marked suspect stay left out.
+    pub fn set_gpu_device(&mut self, ctx: Arc<GpuContext>) {
+        self.set_gpu(Some(ctx), self.latency);
+    }
+
+    /// The last good shader node versions (02 §10.4; tests and diagnostics).
+    #[must_use]
+    pub fn shader_last_good(&self) -> &ShaderLastGood {
+        &self.shader_last_good
     }
 
     /// Backend the next compile targets.
@@ -330,6 +371,224 @@ impl ShowCompiler {
                 None
             }
         }
+    }
+
+    /// [`crate::gpu_show::probe`] of one instance program, memoised by its cache key. `None`
+    /// when there is no live device (or it was lost during the probe).
+    fn probe_cached(
+        &mut self,
+        key: &GraphCacheKey,
+        program: &GraphProgram,
+        stage: &lux_stage::CompiledStage,
+        effect_inputs: bool,
+    ) -> Option<Probe> {
+        if let Some(p) = self.probe_memo.get(key, self.generation) {
+            return Some(p);
+        }
+        let g = self.gpu.as_ref().filter(|g| !g.ctx.is_lost())?;
+        let threads = u16::try_from(self.workers.threads()).unwrap_or(u16::MAX);
+        let caps = g
+            .ctx
+            .engine_caps(threads, crate::gpu_backend::DEFAULT_MEM_BUDGET);
+        let probe =
+            crate::gpu_show::probe(&g.ctx, &g.pipelines, &caps, stage, program, effect_inputs);
+        if g.ctx.is_lost() {
+            // A loss during the probe says nothing about the program.
+            return None;
+        }
+        self.probe_memo.put(*key, probe.clone(), self.generation);
+        Some(probe)
+    }
+
+    /// 02 §10.4, "the previous pipeline stays live until the new one validates": when shader
+    /// nodes of an instance differ from their last good versions and the device rejects the
+    /// instance (`probe`), finds the fewest of those nodes whose last good versions make it
+    /// build, and returns that program with an error at each substituted node (the code the
+    /// rejection names, e.g. `E0707`, else `E0701`). `None`: keep `compiled` (it builds, it
+    /// cannot run on the GPU for other reasons, no node has a last good version, or no
+    /// substitution builds either; the GPU build then reports the node black with its error).
+    fn shader_fallback(
+        &mut self,
+        src: &InstanceSrc<'_>,
+        compiled: &Arc<ReusableCompile>,
+        stage: &Arc<lux_stage::CompiledStage>,
+        doc_stage: &lux_stage::doc::Stage,
+        render_hz: f32,
+        epoch: Epoch,
+    ) -> Option<Fallback> {
+        let candidates = self.shader_last_good.candidates(src.graph_id, src.graph);
+        if candidates.is_empty() {
+            return None;
+        }
+        let effect_inputs = matches!(src.owner, GraphOwner::Insert { .. });
+        let reason = match self.probe_cached(src.key, &compiled.program, stage, effect_inputs)? {
+            Probe::Rejected(reason) => reason,
+            Probe::Accepted | Probe::Ineligible(_) => return None,
+        };
+        // Grow the substituted set in node order until the instance builds, then drop every
+        // node it does not need (a valid edit next to a rejected one stays live).
+        let mut chosen: Vec<NodeId> = Vec::with_capacity(candidates.len());
+        let mut found = None;
+        for node in candidates {
+            chosen.push(node);
+            if let Some(sub) =
+                self.try_substitute(src, &chosen, stage, doc_stage, render_hz, effect_inputs)
+            {
+                found = Some(sub);
+                break;
+            }
+        }
+        let Some(mut found) = found else {
+            tracing::warn!(
+                graph = %src.graph_id,
+                %reason,
+                "the GPU rejected a shader version and its last good version does not build either"
+            );
+            return None;
+        };
+        let mut i = 0;
+        while chosen.len() > 1 && i < chosen.len() {
+            let mut fewer = chosen.clone();
+            fewer.remove(i);
+            match self.try_substitute(src, &fewer, stage, doc_stage, render_hz, effect_inputs) {
+                Some(sub) => {
+                    found = sub;
+                    chosen = fewer;
+                }
+                None => i += 1,
+            }
+        }
+        tracing::warn!(
+            graph = %src.graph_id,
+            nodes = ?chosen,
+            %reason,
+            "the GPU rejected a shader version; its last good version keeps running"
+        );
+        let code = crate::gpu_show::rejection_code(&reason).to_owned();
+        let diagnostics = chosen
+            .iter()
+            .map(|node| {
+                Diagnostic::error(
+                    code.clone(),
+                    format!(
+                        "{}: {reason}; the last good version keeps running until the new one \
+                         builds",
+                        gpu_codes::SHADER_GPU_REJECTED_MSG
+                    ),
+                )
+                .with_target(format!("/graphs/{}/nodes/{node}", src.graph_id))
+                .with_epoch(epoch)
+            })
+            .collect();
+        Some(Fallback {
+            sub: found,
+            diagnostics,
+        })
+    }
+
+    /// Compiles `src` with `nodes` at their last good versions (through the per-graph cache)
+    /// and keeps it if it builds on the GPU.
+    fn try_substitute(
+        &mut self,
+        src: &InstanceSrc<'_>,
+        nodes: &[NodeId],
+        stage: &Arc<lux_stage::CompiledStage>,
+        doc_stage: &lux_stage::doc::Stage,
+        render_hz: f32,
+        effect_inputs: bool,
+    ) -> Option<Substituted> {
+        let graph = self
+            .shader_last_good
+            .substitute(src.graph_id, src.graph, nodes);
+        let key = GraphCacheKey {
+            structure: GraphCache::structure_hash(&graph, &self.registry),
+            ..*src.key
+        };
+        let (compiled, impls) = if let Some(hit) = self.cache.get(&key) {
+            let c = Arc::clone(&hit.compiled);
+            let impls = lux_graph::compile::rebuild_impls(&c.recipes, stage, doc_stage);
+            (c, impls)
+        } else {
+            let cx = CompileCx {
+                backend: BackendKind::Gpu,
+                registry: &self.registry,
+                stage,
+                doc_stage,
+                render_hz,
+                fusion: self.fusion,
+            };
+            let mut local = ParamTableBuilder::new();
+            let taps: Vec<_> = src
+                .taps
+                .iter()
+                .map(|(n, p)| (*n, p.as_str().into()))
+                .collect();
+            // RT-AUDIT: not an RT path; the same 01 §19.4 guard as the worker compiles.
+            let ci = catch_unwind(AssertUnwindSafe(|| {
+                GraphCompiler
+                    .compile_with_taps(&graph, src.owner, src.prefix, &mut local, &cx, &taps)
+            }))
+            .ok()?;
+            let (ci, impls) = ReusableCompile::split(ci);
+            let ci = Arc::new(ci);
+            self.cache.insert(
+                key,
+                CachedGraph {
+                    compiled: Arc::clone(&ci),
+                    types: Arc::clone(&ci.program.types),
+                    plan: Arc::clone(&ci.program.plan),
+                    generation: self.generation,
+                },
+            );
+            (ci, impls)
+        };
+        if let Some(e) = self.cache.entries_mut(&key) {
+            e.generation = self.generation;
+        }
+        match self.probe_cached(&key, &compiled.program, stage, effect_inputs)? {
+            Probe::Accepted => Some(Substituted {
+                graph,
+                compiled,
+                impls,
+            }),
+            Probe::Rejected(_) | Probe::Ineligible(_) => None,
+        }
+    }
+
+    /// Records the shader nodes of every instance that built on the GPU as last good (02
+    /// §10.4), except nodes with an error or a suspect mark (`W0704`) in their program, and
+    /// drops the records of nodes that left the document.
+    fn record_shader_versions(
+        &mut self,
+        doc: &Document,
+        show: &CompiledShow,
+        gpu: Option<&GpuShow>,
+        graphs: &[(GraphId, lux_model::doc::graph::Graph)],
+    ) {
+        let mut seen: HashSet<(GraphId, NodeId)> = HashSet::new();
+        for (i, (graph_id, graph)) in graphs.iter().enumerate() {
+            seen.extend(graph.nodes.keys().map(|n| (*graph_id, *n)));
+            let built =
+                gpu.is_some_and(|g| matches!(g.instances().get(i), Some(GpuInstance::Kernels(_))));
+            if !built {
+                continue;
+            }
+            let Some(program) = show
+                .instances
+                .get(i)
+                .and_then(|inst| show.graphs.get(inst.program as usize))
+            else {
+                continue;
+            };
+            let skip: HashSet<NodeId> = program
+                .diagnostics
+                .iter()
+                .filter(|d| d.is_error() || d.code == "W0704")
+                .filter_map(|d| node_of_target(d.target.as_deref()?))
+                .collect();
+            self.shader_last_good.record(*graph_id, graph, &skip);
+        }
+        self.shader_last_good.prune(doc, &seen);
     }
 
     /// Hit/miss counters of the per-graph compile reuse in the last compile.
@@ -497,10 +756,14 @@ impl ShowCompiler {
         if self.gpu.as_ref().is_some_and(|g| g.ctx.is_lost()) {
             // One-way within a process (01 §8.4, `BackendState`): after a loss the engine
             // stays on the CPU; the pipeline cache and carried GPU state die with the device.
-            tracing::warn!("GPU device lost: compiling for the CPU from now on");
+            tracing::warn!("GPU device lost: compiling for the CPU until a device is re-created");
             self.gpu = None;
+            self.probe_memo.clear();
         }
         let render_hz = sanitize_hz(render_hz, &mut diagnostics);
+        // Programs are compiled for the backend that will run them (02 §6.9): GPU-only node
+        // types (WGSL shaders) are E0501 + black on the CPU.
+        let compile_backend = self.backend();
 
         // Stage (03), answering the graph programs' requests (03 §17.2 step 5).
         self.stage.set_requests(stage_requests(doc));
@@ -535,6 +798,9 @@ impl ShowCompiler {
         let mut impls_per_instance = Vec::new();
         let mut lookup = Instances::default();
         let mut state_entries: Vec<(StateKey, StateInit)> = Vec::new();
+        // The graph each instance was compiled from (index = instance), with any shader
+        // nodes at their last good versions (02 §10.4).
+        let mut compiled_graphs: Vec<(GraphId, lux_model::doc::graph::Graph)> = Vec::new();
         // Phase 1 (02 §6.16): resolve every instance to a cache hit or a worker job.
         let topology = stage_topology(&doc.stage);
         let registry_gen = self.registry.len() as u64;
@@ -610,7 +876,11 @@ impl ShowCompiler {
                 instance: owner.instance_id(),
                 structure: GraphCache::structure_hash(&graph, &self.registry),
                 registry: registry_gen,
-                caps: render_hz.to_bits().into(),
+                // Render rate, backend and the shader suspect set (M1c-B1 §7.2: a shader marked
+                // suspect or re-enabled builds differently, W0704 / black).
+                caps: u64::from(render_hz.to_bits())
+                    | (u64::from(compile_backend as u8) << 32)
+                    | (lux_graph::shader::suspect_generation() << 40),
                 taps: taps_hash(&taps),
                 topology,
             };
@@ -622,10 +892,13 @@ impl ShowCompiler {
                     let doc_stage = Arc::clone(&doc_stage);
                     let graph = graph.clone();
                     let prefix = prefix.clone();
+                    let taps = taps.clone();
                     let fusion = self.fusion;
+                    let backend = compile_backend;
                     Work::Miss(self.workers.spawn(move || {
                         catch_unwind(AssertUnwindSafe(|| {
                             let cx = CompileCx {
+                                backend,
                                 registry: &registry,
                                 stage: &stage,
                                 doc_stage: &doc_stage,
@@ -649,6 +922,8 @@ impl ShowCompiler {
                 graph,
                 owner,
                 key,
+                prefix,
+                taps,
                 work,
             });
         }
@@ -703,10 +978,35 @@ impl ShowCompiler {
             if let Some(e) = self.cache.entries_mut(&job.key) {
                 e.generation = self.generation;
             }
+            // 02 §10.4: a shader version the device rejects never replaces the running one;
+            // the instance runs the nodes' last good versions instead (errors at the nodes).
+            let fallback = if compile_backend == BackendKind::Gpu {
+                self.shader_fallback(
+                    &InstanceSrc {
+                        graph_id: job.graph_id,
+                        graph: &job.graph,
+                        owner: job.owner,
+                        prefix: &job.prefix,
+                        taps: &job.taps,
+                        key: &job.key,
+                    },
+                    &compiled,
+                    &stage,
+                    &doc.stage,
+                    render_hz,
+                    epoch,
+                )
+            } else {
+                None
+            };
+            let (compiled, impls, job_graph, fallback_diags) = match fallback {
+                Some(f) => (f.sub.compiled, f.sub.impls, f.sub.graph, f.diagnostics),
+                None => (compiled, impls, job.graph, Vec::new()),
+            };
             let (program, relink_diags) = lux_graph::compile::relink_params(
                 &compiled.program,
                 &compiled.live,
-                &job.graph,
+                &job_graph,
                 &mut params,
             );
             diagnostics.extend(
@@ -723,6 +1023,40 @@ impl ShowCompiler {
                         d
                     }),
             );
+            diagnostics.extend(fallback_diags);
+            // Spec F25 / M1c-B1 §5: every instance of a GPU-only node in a CPU show (its build
+            // reported E0501 and renders black) adds W0503 at show level.
+            if compile_backend == BackendKind::Cpu {
+                diagnostics.extend(
+                    program
+                        .diagnostics
+                        .iter()
+                        // The backend gate's E0501 targets the node (the graph-kind E0501
+                        // targets the graph).
+                        .filter(|d| {
+                            d.code == "E0501"
+                                && d.target.as_deref().is_some_and(|t| t.contains("/nodes/"))
+                        })
+                        .map(|d| {
+                            Diagnostic::warning(
+                                codes::GPU_ONLY_IN_CPU_SHOW,
+                                format!(
+                                    "GPU-only node in a CPU show: {} (graph {}, instance {:?}) \
+                                     renders black",
+                                    d.target.as_deref().unwrap_or("a node"),
+                                    job.graph_id,
+                                    job.owner.instance_id()
+                                ),
+                            )
+                            .with_target(
+                                d.target
+                                    .clone()
+                                    .unwrap_or_else(|| format!("/graphs/{}", job.graph_id)),
+                            )
+                            .with_epoch(epoch)
+                        }),
+                );
+            }
             let index = u32::try_from(instances.len()).unwrap_or(u32::MAX);
             let state_base = u32::try_from(state_entries.len()).unwrap_or(u32::MAX);
             state_entries.extend(program.state_entries());
@@ -736,6 +1070,7 @@ impl ShowCompiler {
             });
             programs.push(Arc::new(program));
             impls_per_instance.push(impls);
+            compiled_graphs.push((job.graph_id, job_graph));
         }
         let (node_tap_bindings, tap_diags) = tap_plan.bindings(&instances, &programs, epoch);
         diagnostics.extend(tap_diags);
@@ -743,6 +1078,7 @@ impl ShowCompiler {
         stats.total_hits += u64::from(stats.hits);
         self.reuse = stats;
         self.cache.retain_generation(self.generation);
+        self.probe_memo.retain_generation(self.generation);
         self.generation += 1;
 
         if cancelled() {
@@ -888,6 +1224,7 @@ impl ShowCompiler {
             .filter(|_| self.gpu.is_some())
             .map(|r| GpuRemap::new(r, &self.prev_state_keys, &planned.plan.keys));
         let gpu = self.build_gpu(&mut show, gpu_remap.as_ref(), &mut diagnostics);
+        self.record_shader_versions(doc, &show, gpu.as_deref(), &compiled_graphs);
         // Everything but the stage's own diagnostics (render rate, graphs, mixer, output plan,
         // GPU backend): a later geometry swap keeps these and replaces the stage's.
         self.other_diagnostics = diagnostics[..other_from]
@@ -1021,7 +1358,41 @@ struct TrackJob {
     graph: lux_model::doc::graph::Graph,
     owner: GraphOwner,
     key: GraphCacheKey,
+    /// Param prefix of the instance.
+    prefix: ParamPath,
+    /// `node_tap` taps of the instance.
+    taps: Vec<(NodeId, String)>,
     work: Work,
+}
+
+/// One instance as compiled, for [`ShowCompiler::shader_fallback`].
+struct InstanceSrc<'a> {
+    graph_id: GraphId,
+    graph: &'a lux_model::doc::graph::Graph,
+    owner: GraphOwner,
+    prefix: &'a ParamPath,
+    taps: &'a [(NodeId, String)],
+    key: &'a GraphCacheKey,
+}
+
+/// An instance compiled with some shader nodes at their last good versions.
+struct Substituted {
+    graph: lux_model::doc::graph::Graph,
+    compiled: Arc<ReusableCompile>,
+    impls: Box<[lux_graph::NodeImpl]>,
+}
+
+/// What [`ShowCompiler::shader_fallback`] found: the instance to run instead and the errors
+/// to report at the substituted nodes.
+struct Fallback {
+    sub: Substituted,
+    diagnostics: Vec<Diagnostic>,
+}
+
+/// The node id of a diagnostic target `/graphs/{g}/nodes/{n}[/…]`.
+fn node_of_target(target: &str) -> Option<NodeId> {
+    let (_, rest) = target.split_once("/nodes/")?;
+    rest.split('/').next()?.parse().ok()
 }
 
 /// Hash of the stage document (selections and pixel domains depend on all of it).

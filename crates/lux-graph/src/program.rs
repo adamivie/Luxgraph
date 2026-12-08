@@ -173,6 +173,22 @@ pub enum Step {
         /// Destination frame register.
         dst: u16,
     },
+    /// Image-flavour user shader (02 §10.1): one render pass of the node's rewritten module
+    /// into texture register `texture` (level 0, then its mips are regenerated). GPU only:
+    /// the CPU runtime writes a transparent texture.
+    ShaderImage {
+        /// Node slot (its `NodeImpl` is structural; the template lives in `shader`).
+        node: u16,
+        /// Index into [`GraphProgram::shaders`].
+        shader: u16,
+        /// Texture registers bound to the template's texture inputs (`None` = unconnected:
+        /// a 1×1 transparent dummy).
+        inputs: SmallVec<[Option<u16>; 2]>,
+        /// Destination texture register.
+        texture: u16,
+        /// Absolute param block range `[start, end)` of the shader's user params.
+        params: (u32, u32),
+    },
 }
 
 /// Runtime kind of a node slot.
@@ -316,6 +332,11 @@ pub struct GraphProgram {
     pub fold: crate::fold::FoldReport,
     /// Diagnostics.
     pub diagnostics: Arc<[Diagnostic]>,
+    /// Kernel indices whose program calls a user shader ([`crate::ir::Op::ShaderCall`]):
+    /// they only execute on the GPU; the CPU runtime writes black instead of running the VM.
+    pub gpu_only: Box<[u16]>,
+    /// Image-flavour shader nodes of the program ([`Step::ShaderImage`] `shader`).
+    pub shaders: Box<[crate::shader::ImageShaderNode]>,
 }
 
 impl GraphProgram {

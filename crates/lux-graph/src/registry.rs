@@ -168,6 +168,44 @@ pub struct PortDescriptor {
     pub required: bool,
 }
 
+/// How a param's slider maps to its value (UI only; exported as `ui.curve`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ParamCurve {
+    /// Linear.
+    #[default]
+    Linear,
+    /// Logarithmic (fine control near the low end).
+    Log,
+    /// Exponential (fine control near the high end).
+    Exp,
+}
+
+impl ParamCurve {
+    /// Lowercase name (`linear`, `log`, `exp`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Log => "log",
+            Self::Exp => "exp",
+        }
+    }
+}
+
+/// UI hints of a param (02 §10.3 `curve(...)`); they never affect evaluation.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ParamUi {
+    /// Slider mapping.
+    pub curve: ParamCurve,
+}
+
+impl ParamUi {
+    /// Linear slider (the default of every built-in param).
+    pub const DEFAULT: Self = Self {
+        curve: ParamCurve::Linear,
+    };
+}
+
 /// Param declaration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParamDescriptor {
@@ -181,6 +219,8 @@ pub struct ParamDescriptor {
     pub modulatable: bool,
     /// Docs.
     pub doc: &'static str,
+    /// UI hints.
+    pub ui: ParamUi,
 }
 
 /// Static description of a node type.
@@ -271,6 +311,8 @@ pub enum BuiltNode {
     Selection(PixelSet),
     /// Handled by the compiler itself (graph input/output).
     Structural,
+    /// A user shader that is not a pixel kernel (Image flavour render pass, 02 §10.1).
+    Shader(crate::shader::ShaderBuilt),
 }
 
 impl std::fmt::Debug for BuiltNode {
@@ -282,8 +324,63 @@ impl std::fmt::Debug for BuiltNode {
             Self::Builtin(op) => write!(f, "Builtin({op:?})"),
             Self::Selection(s) => write!(f, "Selection({} px)", s.len()),
             Self::Structural => f.write_str("Structural"),
+            Self::Shader(s) => write!(f, "Shader({s:?})"),
         }
     }
+}
+
+/// Backends a node type can execute on (02 §6.9 backend selection).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BackendSet {
+    /// Runs on the CPU backend (VM / CPU node).
+    pub cpu: bool,
+    /// Runs on the GPU backend.
+    pub gpu: bool,
+}
+
+impl BackendSet {
+    /// Every backend (all built-in nodes).
+    pub const ALL: Self = Self {
+        cpu: true,
+        gpu: true,
+    };
+    /// GPU only (WGSL shader nodes).
+    pub const GPU: Self = Self {
+        cpu: false,
+        gpu: true,
+    };
+
+    /// True if `backend` is in the set.
+    #[must_use]
+    pub const fn contains(self, backend: crate::caps::BackendKind) -> bool {
+        match backend {
+            crate::caps::BackendKind::Cpu => self.cpu,
+            crate::caps::BackendKind::Gpu => self.gpu,
+        }
+    }
+
+    /// Names (`"cpu"`, `"gpu"`) for descriptor export.
+    #[must_use]
+    pub fn names(self) -> Vec<&'static str> {
+        let mut v = Vec::with_capacity(2);
+        if self.cpu {
+            v.push("cpu");
+        }
+        if self.gpu {
+            v.push("gpu");
+        }
+        v
+    }
+}
+
+/// Inputs of [`NodeType::check`]: diagnostics a type can report about a node without
+/// compiling (`graph.diagnostics` of graphs that are not playing, 02 §19).
+#[derive(Copy, Clone, Debug)]
+pub struct CheckCx<'a> {
+    /// The document node.
+    pub instance: &'a NodeInstance,
+    /// Backend the engine currently compiles for.
+    pub backend: crate::caps::BackendKind,
 }
 
 /// A node type (02 §5.3).
@@ -300,6 +397,19 @@ pub trait NodeType: Send + Sync + 'static {
     /// State declaration (None = stateless). Called once per built instance.
     fn state_desc(&self) -> Option<StateDesc> {
         None
+    }
+
+    /// Backends this type executes on. A node whose type lacks the compile's backend is
+    /// disabled with `E0501` (black output, 02 §6.9).
+    fn backends(&self) -> BackendSet {
+        BackendSet::ALL
+    }
+
+    /// Static diagnostics of a node of this type (no compile, no stage): reported by
+    /// `graph.diagnostics` for graphs that are not playing. Targets are filled by the caller.
+    fn check(&self, cx: &CheckCx<'_>) -> Vec<Diagnostic> {
+        let _ = cx;
+        Vec::new()
     }
 }
 
@@ -436,34 +546,37 @@ fn port_json(p: &PortDescriptor) -> serde_json::Value {
     })
 }
 
+/// JSON form of one node type's descriptor (02-20 descriptor export; also `graph.node_types`).
+#[must_use]
+pub fn descriptor_json(t: &dyn NodeType) -> serde_json::Value {
+    let d = t.descriptor();
+    serde_json::json!({
+        "ty": d.ty,
+        "category": format!("{:?}", d.category),
+        "label": d.label,
+        "doc": d.doc,
+        "deterministic": d.deterministic,
+        "backends": t.backends().names(),
+        "inputs": d.inputs.iter().map(port_json).collect::<Vec<_>>(),
+        "outputs": d.outputs.iter().map(port_json).collect::<Vec<_>>(),
+        "params": d.params.iter().map(|p| serde_json::json!({
+            "key": p.key,
+            "label": p.label,
+            "modulatable": p.modulatable,
+            "doc": p.doc,
+            "spec": kind_json(&p.kind),
+            "ui": {"curve": p.ui.curve.name()},
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// Every descriptor of `registry` as JSON, sorted by type ref (02-20): the source of the
 /// editor's node palette, param inspectors (ranges, units, docs) and the generated TS types.
 #[must_use]
 pub fn export_descriptors(registry: &NodeRegistry) -> serde_json::Value {
-    let mut ds: Vec<&NodeDescriptor> = registry.descriptors().collect();
-    ds.sort_by_key(|d| d.ty);
-    serde_json::Value::Array(
-        ds.into_iter()
-            .map(|d| {
-                serde_json::json!({
-                    "ty": d.ty,
-                    "category": format!("{:?}", d.category),
-                    "label": d.label,
-                    "doc": d.doc,
-                    "deterministic": d.deterministic,
-                    "inputs": d.inputs.iter().map(port_json).collect::<Vec<_>>(),
-                    "outputs": d.outputs.iter().map(port_json).collect::<Vec<_>>(),
-                    "params": d.params.iter().map(|p| serde_json::json!({
-                        "key": p.key,
-                        "label": p.label,
-                        "modulatable": p.modulatable,
-                        "doc": p.doc,
-                        "spec": kind_json(&p.kind),
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect(),
-    )
+    let mut ts: Vec<&Arc<dyn NodeType>> = registry.types.values().collect();
+    ts.sort_by_key(|t| t.descriptor().ty);
+    serde_json::Value::Array(ts.into_iter().map(|t| descriptor_json(&**t)).collect())
 }
 
 /// `apps/studio/src/gen/nodes.ts` (02-20, 07): TypeScript types of the descriptor export plus
@@ -494,12 +607,15 @@ pub fn descriptors_ts(registry: &NodeRegistry) -> String {
          \t| { kind: 'vec'; n: number; default: number[]; unit: string }\n\
          \t| { kind: 'seed' }\n\t| { kind: 'selection' }\n\
          \t| { kind: 'text'; default: string };\n\n\
+         /** UI hints of a param (`curve` maps the slider). */\n\
+         export interface ParamUi {\n\tcurve: 'linear' | 'log' | 'exp';\n}\n\n\
          /** Param declaration. */\n\
          export interface ParamDescriptor {\n\tkey: string;\n\tlabel: string;\n\
-         \tmodulatable: boolean;\n\tdoc: string;\n\tspec: ParamSpec;\n}\n\n\
+         \tmodulatable: boolean;\n\tdoc: string;\n\tspec: ParamSpec;\n\tui: ParamUi;\n}\n\n\
          /** Static description of a node type. */\n\
          export interface NodeDescriptor {\n\tty: string;\n\tcategory: NodeCategory;\n\
          \tlabel: string;\n\tdoc: string;\n\tdeterministic: boolean;\n\
+         \tbackends: ('cpu' | 'gpu')[];\n\
          \tinputs: PortDescriptor[];\n\toutputs: PortDescriptor[];\n\
          \tparams: ParamDescriptor[];\n}\n\n",
     );
