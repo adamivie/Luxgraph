@@ -13,7 +13,7 @@ mod common;
 mod gpu_parity;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use common::TempDir;
 use gpu_parity::{
@@ -45,11 +45,20 @@ fn devices(test: &str) -> Option<Vec<(&'static str, Arc<GpuContext>)>> {
         .allowed_usages
         .contains(wgpu::TextureUsages::STORAGE_BINDING);
     assert_eq!(shared.caps.storage_rgba16f, has);
-    let fallback = GpuContext::new(&GpuOptions {
-        no_storage_textures: true,
-        ..GpuOptions::default().with_env()
-    })
-    .unwrap_or_else(|e| panic!("{test}: second device: {e}"));
+    // One fallback device per test process, like the shared one (`testenv`): the tests of
+    // this file run in parallel, and creating a device in each of them at the same time
+    // multiplies driver start-up and concurrent device creation on software Vulkan.
+    static FALLBACK: OnceLock<Result<Arc<GpuContext>, String>> = OnceLock::new();
+    let fallback = FALLBACK
+        .get_or_init(|| {
+            GpuContext::new(&GpuOptions {
+                no_storage_textures: true,
+                ..GpuOptions::default().with_env()
+            })
+            .map_err(|e| e.to_string())
+        })
+        .clone()
+        .unwrap_or_else(|e| panic!("{test}: second device: {e}"));
     assert!(!fallback.caps.storage_rgba16f);
     eprintln!("{test}: adapter rgba16float storage = {has}");
     let mut out = vec![("buffer+copy", fallback)];
