@@ -130,7 +130,9 @@ export class PixelGeometryCache {
     let lastErr: unknown = null;
     for (let attempt = 0; attempt <= RETRY_MS.length; attempt += 1) {
       try {
-        return await this.fetchBlob(key, signal);
+        const buf = await this.fetchBlob(key, signal);
+        if (signal.aborted) throw abortError();
+        return buf;
       } catch (err) {
         if (signal.aborted) throw abortError();
         lastErr = err;

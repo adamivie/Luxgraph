@@ -7,7 +7,7 @@ use lux_core::{Diagnostic, Severity};
 use lux_model::doc::stage::{EmitterId, NodeRangeSet, Prop, PropModel, Stage};
 
 use crate::buffer::{BufferTables, build_buffers};
-use crate::canvas::{CanvasHistory, CanvasTables, compile_canvases};
+use crate::canvas::{CanvasHistory, CanvasTables, GeometryMap, compile_canvases};
 use crate::geometry::{
     ASSET_UNAVAILABLE, AssetSource, ModelError, NoAssets, PropGeometry, prop_geometry_with,
 };
@@ -50,6 +50,10 @@ pub struct CompiledStage {
     pub buffers: Arc<BufferTables>,
     /// Compiled canvases in slot order (03 §10).
     pub canvases: Arc<CanvasTables>,
+    /// Generated geometry of every emitter of the table (wire order, prop-local positions
+    /// before the prop's transform; 03 §5.1): the source of the preview's `pos_local`,
+    /// wire-node and bulb-size data.
+    pub geometry: Arc<GeometryMap>,
 }
 
 impl CompiledStage {
@@ -251,6 +255,10 @@ impl StageCompiler {
             .any(|d| d.code == "S0001" && d.is_error());
         diags.extend(table_diags);
 
+        let geometry_published = match (&self.prev, over_limit) {
+            (Some(prev), true) => prev.geometry.clone(),
+            _ => Arc::new(geometry.clone()),
+        };
         let (rt, patch) = match (&self.prev, over_limit) {
             (Some(prev), true) => (prev.rt.clone(), prev.patch.clone()),
             _ => {
@@ -320,6 +328,7 @@ impl StageCompiler {
             grid,
             buffers,
             canvases,
+            geometry: geometry_published,
         });
         self.prev = Some(compiled.clone());
         compiled

@@ -220,7 +220,7 @@ export function invert(m: Float32Array): Float32Array {
     a(4) * a(2) * a(9) +
     a(8) * a(1) * a(6) -
     a(8) * a(2) * a(5);
-  const det = a(0) * (inv[0] ?? 0) + a(1) * (inv[4] ?? 0) + a(2) * (inv[8] ?? 0) + a(3) * (inv[12] ?? 0);
+  const det = a(0) * inv[0] + a(1) * inv[4] + a(2) * inv[8] + a(3) * inv[12];
   if (Math.abs(det) < 1e-30) return identity();
   for (let i = 0; i < 16; i += 1) inv[i] = (inv[i] ?? 0) / det;
   return inv;

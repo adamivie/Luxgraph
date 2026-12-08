@@ -45,11 +45,26 @@ fn parse_err(line: usize, message: impl Into<String>) -> PointImportError {
     }
 }
 
-/// Address of a pixel for the CSV exporter. The caller supplies it (typically from
-/// `lux_output::address::AddressMap`), so `lux-stage` does not depend on `lux-output`.
+/// Where a pixel lands, for the CSV exporter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PixelAddress {
+    /// Controller name.
+    pub controller: String,
+    /// Physical port.
+    pub port: u16,
+    /// Universe; `None` for byte-stream protocols (DDP).
+    pub universe: Option<u16>,
+    /// 1-based first channel in the universe, or 1-based first byte of the pixel in the
+    /// device stream for byte-stream protocols.
+    pub channel: u32,
+}
+
+/// Address of a pixel for the CSV exporter. The caller supplies it (typically
+/// `lux_output::address::AddressMap` through `lux_output::address::CsvAddresses`), so
+/// `lux-stage` does not depend on `lux-output`.
 pub trait PixelAddressSource {
-    /// `(controller name, port, universe, channel)` of table pixel `px`, if patched.
-    fn address(&self, px: u32) -> Option<(String, u16, u16, u16)>;
+    /// Address of table pixel `px`, if patched.
+    fn address(&self, px: u32) -> Option<PixelAddress>;
 }
 
 /// Largest wire index accepted from an `index` column (bounds memory on hostile input).
@@ -414,7 +429,8 @@ fn csv_field(out: &mut String, s: &str) {
 /// Exports every pixel as `name,node,x,y,z,strand,controller,port,universe,channel` (03 §20
 /// `csv_points`: emitter name, wire index, world metres, the strand index within the emitter,
 /// address). Pixels without a strand leave `strand` empty; unpatched pixels leave the address
-/// columns empty.
+/// columns empty; byte-stream (DDP) pixels leave `universe` empty and give the 1-based stream
+/// byte in `channel`.
 #[must_use]
 pub fn csv_points(stage: &Stage, table: &PixelTable, addr: &dyn PixelAddressSource) -> String {
     let mut out = String::from("name,node,x,y,z,strand,controller,port,universe,channel\n");
@@ -440,9 +456,13 @@ pub fn csv_points(stage: &Stage, table: &PixelTable, addr: &dyn PixelAddressSour
             let _ = write!(out, "{k}");
         }
         out.push(',');
-        if let Some((ctrl, port, universe, channel)) = addr.address(px) {
-            csv_field(&mut out, &ctrl);
-            let _ = write!(out, ",{port},{universe},{channel}");
+        if let Some(a) = addr.address(px) {
+            csv_field(&mut out, &a.controller);
+            let _ = write!(out, ",{},", a.port);
+            if let Some(u) = a.universe {
+                let _ = write!(out, "{u}");
+            }
+            let _ = write!(out, ",{}", a.channel);
         } else {
             out.push_str(",,,");
         }
@@ -518,8 +538,13 @@ mod tests {
 
         struct FirstTwo;
         impl PixelAddressSource for FirstTwo {
-            fn address(&self, px: u32) -> Option<(String, u16, u16, u16)> {
-                (px < 2).then(|| ("Yard, east".to_owned(), 1, 7, 1 + 3 * px as u16))
+            fn address(&self, px: u32) -> Option<PixelAddress> {
+                (px < 3).then(|| PixelAddress {
+                    controller: if px < 2 { "Yard, east" } else { "DDP" }.to_owned(),
+                    port: 1,
+                    universe: (px < 2).then_some(7),
+                    channel: if px < 2 { 1 + 3 * px } else { 70_001 },
+                })
             }
         }
         let stage = crate::test_util::stage(vec![crate::test_util::line(1, "Roof", 4, 2, &[])]);
@@ -540,7 +565,7 @@ mod tests {
             "name,node,x,y,z,strand,controller,port,universe,channel\n\
              Roof,0,-0.375,1,0,0,\"Yard, east\",1,7,1\n\
              Roof,1,-0.125,1,0,0,\"Yard, east\",1,7,4\n\
-             Roof,2,0.125,1,0,1,,,,\n\
+             Roof,2,0.125,1,0,1,DDP,1,,70001\n\
              Roof,3,0.375,1,0,1,,,,\n"
         );
     }

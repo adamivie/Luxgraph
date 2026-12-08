@@ -547,6 +547,45 @@ impl AddressMap {
     }
 }
 
+/// [`AddressMap`] as the address source of `lux_stage::points::csv_points` (03 §20): each
+/// patched pixel gives its controller name, port and first universe part, or for byte-stream
+/// controllers (DDP) the 1-based stream byte with no universe.
+#[derive(Clone, Copy, Debug)]
+pub struct CsvAddresses<'a> {
+    map: &'a AddressMap,
+    stage: &'a lux_model::doc::stage::Stage,
+}
+
+impl<'a> CsvAddresses<'a> {
+    /// Addresses of `map`, controller names from `stage`.
+    #[must_use]
+    pub const fn new(map: &'a AddressMap, stage: &'a lux_model::doc::stage::Stage) -> Self {
+        Self { map, stage }
+    }
+}
+
+impl lux_stage::points::PixelAddressSource for CsvAddresses<'_> {
+    fn address(&self, px: u32) -> Option<lux_stage::points::PixelAddress> {
+        let a = self.map.lookup(px)?;
+        let (universe, channel) = match (a.parts.first(), a.byte) {
+            (Some(part), _) => (Some(part.universe), u32::from(part.channel)),
+            (None, Some(byte)) => (None, byte.checked_add(1)?),
+            (None, None) => return None,
+        };
+        let controller = self
+            .stage
+            .controllers
+            .get(&a.controller)
+            .map_or_else(|| a.controller.to_string(), |c| c.name.clone());
+        Some(lux_stage::points::PixelAddress {
+            controller,
+            port: a.port,
+            universe,
+            channel,
+        })
+    }
+}
+
 /// Index of every pixel part by `(controller, universe, channel)`: test oracle helper.
 #[doc(hidden)]
 #[must_use]

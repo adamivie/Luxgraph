@@ -39,11 +39,11 @@ export function createRaster2d(canvas: OffscreenCanvas | HTMLCanvasElement, maxP
 
   const rebin = (): void => {
     const g = geometry;
-    if (g === null || g.pos === null) {
+    const pos = g?.pos ?? null;
+    if (g === null || pos === null) {
       bins = new Int32Array(0);
       return;
     }
-    const pos = g.pos;
     let x0 = Infinity;
     let y0 = Infinity;
     let x1 = -Infinity;

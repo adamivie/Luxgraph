@@ -1030,8 +1030,7 @@ impl Conn {
             }
             "stage.pixel_geometry" => {
                 let p: PixelGeometryParams = parse(params)?;
-                crate::lxpg::LxpgFields::parse(p.fields.as_deref())
-                    .map_err(|f| LuxError::invalid_params(format!("unknown field `{f}`")))?;
+                p.sections()?;
                 self.control_default(RequestBody::PixelGeometry(p), want)
             }
             "project.new" => {

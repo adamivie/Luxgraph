@@ -38,7 +38,8 @@ export interface ViewportQuality {
 }
 
 export interface ViewportInit {
-  readonly canvas: OffscreenCanvas;
+  /** Transferred `OffscreenCanvas` (worker) or the element itself (main-thread fallback). */
+  readonly canvas: OffscreenCanvas | HTMLCanvasElement;
   readonly backend: RendererBackendKind;
   readonly dpr: number;
   readonly width: number;
@@ -144,4 +145,8 @@ export type ViewportToMain =
   /** ¼-res blurred viewport copy for glass panels (≤ 30 Hz). */
   | { readonly t: 'glassCopy'; readonly bitmap: ImageBitmap }
   | { readonly t: 'contextLost'; readonly restoring: boolean }
+  /** A `pixels` buffer is consumed: hand it back to the decode worker's pool (07 §5.4). */
+  | { readonly t: 'pixelsDone'; readonly data: ArrayBuffer }
+  /** Geometry parsed: emitter bounds for main-thread hit tests and framing. */
+  | { readonly t: 'geometryReady'; readonly len: number; readonly emitters: number; readonly bounds: readonly number[] }
   | { readonly t: 'error'; readonly message: string };

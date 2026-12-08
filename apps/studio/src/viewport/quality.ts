@@ -56,11 +56,16 @@ export const MAX_STEP_LEVEL = 3;
 function sameChoice(a: StreamChoice, b: StreamChoice): boolean {
   if (a.rateHz !== b.rateHz || a.decimate !== b.decimate || a.format !== b.format || a.encoding !== b.encoding)
     return false;
-  if (a.ranges === null || b.ranges === null) return a.ranges === b.ranges;
-  return (
-    a.ranges.length === b.ranges.length &&
-    a.ranges.every((r, i) => r[0] === b.ranges?.[i]?.[0] && r[1] === b.ranges[i]?.[1])
-  );
+  const ra = a.ranges;
+  const rb = b.ranges;
+  if (ra === null || rb === null) return ra === rb;
+  if (ra.length !== rb.length) return false;
+  for (let i = 0; i < ra.length; i += 1) {
+    const [a0, a1] = ra[i] ?? [0, 0];
+    const [b0, b1] = rb[i] ?? [0, 0];
+    if (a0 !== b0 || a1 !== b1) return false;
+  }
+  return true;
 }
 
 /** Merges ranges to at most `max` by closing the smallest gaps. */

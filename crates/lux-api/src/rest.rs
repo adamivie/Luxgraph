@@ -743,8 +743,7 @@ async fn pixel_geometry(
     Query(q): Query<PixelGeometryParams>,
 ) -> ApiResult {
     let c = guard(&ctx, &headers, Some(Permission::READ))?;
-    crate::lxpg::LxpgFields::parse(q.fields.as_deref())
-        .map_err(|f| err(LuxError::invalid_params(format!("unknown field `{f}`"))))?;
+    q.sections().map_err(err)?;
     match call(&ctx, &c, RequestBody::PixelGeometry(q)).await? {
         ControlResponse::Bytes(b) => {
             Ok(([(header::CONTENT_TYPE, "application/octet-stream")], b).into_response())

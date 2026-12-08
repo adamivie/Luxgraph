@@ -575,7 +575,13 @@ mod tests {
         let c = StageCompiler::new().compile(s);
         let mut d = Vec::new();
         (
-            compile_canvases(s, c.table(), &CanvasHistory::new(), &mut d),
+            compile_canvases(
+                s,
+                c.table(),
+                &CanvasHistory::new(),
+                &GeometryMap::new(),
+                &mut d,
+            ),
             d,
         )
     }
@@ -685,6 +691,67 @@ mod tests {
         // On the equator: t = acos(0)/π = 0.5 (widened to 1 cm around 0.5); s is periodic.
         close(sph.uv[4], [0.0, 0.5]);
         close(sph.uv[0], [0.5, 0.5]);
+    }
+
+    struct OneAsset(Arc<[u8]>);
+
+    impl crate::geometry::AssetSource for OneAsset {
+        fn asset_bytes(&self, _id: lux_core::id::AssetId) -> Option<Arc<[u8]>> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn custom_mesh_uv_takes_vertex_coordinates() {
+        use lux_model::doc::stage::{
+            EmitterId, MeshPixelMode, MeshPropParams, PropModel, VertexOrder,
+        };
+        // Three vertices; the third has no texture coordinate.
+        let obj = b"v 0 0 0\nv 1 0 0\nv 2 0 0\nvt 0.1 0.2\nvt 0.9 0.8\nf 1/1 2/2 3\n";
+        let mut mesh = line(1, "Mesh", 1, 1, &[]);
+        mesh.model = PropModel::Mesh(MeshPropParams {
+            asset: lux_core::id::AssetId::from_u128(5),
+            mesh_index: 0,
+            mode: MeshPixelMode::Vertices {
+                order: VertexOrder::FileOrder,
+            },
+            unit_scale: 1.0,
+        });
+        let mut s = stage(vec![mesh, line(2, "L", 2, 1, &[])]);
+        let emitter = EmitterId::Prop(crate::test_util::pid(1));
+        s.canvases.insert(
+            cid(1),
+            canvas(
+                1,
+                CanvasProjection::Custom {
+                    source: CustomUvSource::MeshUv { emitter },
+                },
+            ),
+        );
+        let mut c = StageCompiler::new();
+        c.set_assets(Arc::new(OneAsset(Arc::from(&obj[..]))));
+        let out = c.compile(&s);
+        let slot = &out.canvases.slots[0];
+        assert_eq!(slot.pixels.len(), 5);
+        let uv: Vec<[f32; 2]> = slot.uv.to_vec();
+        assert_eq!(uv[0], [0.1, 0.2]);
+        assert_eq!(uv[1], [0.9, 0.8]);
+        // No coordinate in the file, and the pixels of the other prop: invalid.
+        assert!(
+            uv[2..].iter().all(|p| p[0].is_nan() && p[1].is_nan()),
+            "{uv:?}"
+        );
+        // A reversed prop keeps each pixel's coordinate with its vertex.
+        s.props.get_mut(&crate::test_util::pid(1)).unwrap().reverse = true;
+        let out = c.compile(&s);
+        let uv = &out.canvases.slots[0].uv;
+        assert!(uv[0][0].is_nan());
+        assert_eq!(&uv[1..3], &[[0.9, 0.8], [0.1, 0.2]]);
+        // Without UVs in the file every member is invalid, never a panic.
+        let mut c = StageCompiler::new();
+        c.set_assets(Arc::new(OneAsset(Arc::from(&b"v 0 0 0\nv 1 0 0\n"[..]))));
+        let out = c.compile(&s);
+        assert!(out.canvases.slots[0].uv.iter().all(|p| p[0].is_nan()));
     }
 
     #[test]

@@ -13,12 +13,16 @@ export {
   type CameraMatrices,
   cameraMatrices,
   type CameraState,
+  DEFAULT_CAMERA,
   type DepthRange,
+  easeStandard,
   frameBounds,
+  isOrtho,
   lerpCamera,
   orbit,
   pan,
   presetView,
+  rayAt,
   type ViewKind,
   zoomAt,
 } from './camera';
@@ -31,7 +35,13 @@ export {
 } from './backend/types';
 export { createWebgl2Backend } from './backend/webgl2';
 export { createWebgpuBackend } from './backend/webgpu';
-export { type GeometryFetch, type GeometryKey, PixelGeometryCache } from './geometryCache';
+export {
+  type GeometryFetch,
+  type GeometryKey,
+  geometryKeyString,
+  type GeometryListener,
+  PixelGeometryCache,
+} from './geometryCache';
 export {
   createViewportHost,
   probeViewportCapabilities,
@@ -44,15 +54,19 @@ export {
   LXPG_HEADER_LEN,
   LXPG_MAGIC,
   LXPG_VERSION,
+  encodeLxpg,
+  isLxpgError,
   type LxpgEmitter,
   type LxpgError,
   LxpgField,
   type LxpgFieldName,
   lxpgFieldsQuery,
   parseLxpg,
+  PixelFlag,
   type PixelGeometry,
 } from './lxpg';
-export { EmitterBvh, type EmitterBounds } from './picking';
+export { EmitterBvh, type EmitterBounds, instanceToPixel, pointInPolygon } from './picking';
+export { invert, multiply, project, unproject, type V3 } from './mat4';
 export {
   type ColourMode,
   type EmitterInfoMsg,
@@ -70,12 +84,23 @@ export {
   type GpuTier,
   HYSTERESIS_MS,
   type LinkClass,
+  MAX_STEP_LEVEL,
   measureGpuTier,
+  mergeRanges,
   POINT_BUDGET,
   PreviewQualityController,
+  qualityFor,
   type QualityInputs,
   type StreamChoice,
 } from './quality';
 export { createRaster2d, type Raster2d } from './raster2d';
-export { createViewportRuntime, type ViewportRuntime } from './runtime';
-export { syntheticColours, syntheticStage, type SyntheticStage, type SyntheticStageOptions } from './synthetic';
+export { estimateBulbM } from './backend/webgl2';
+export { createViewportRuntime, geometryBounds, type ViewportRuntime, type ViewportRuntimeOptions } from './runtime';
+export {
+  gradientColours,
+  syntheticColours,
+  syntheticStage,
+  type SyntheticStage,
+  type SyntheticStageOptions,
+  wallWidthFor,
+} from './synthetic';

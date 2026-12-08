@@ -869,7 +869,7 @@ mod tests {
             vec![Some([0.25, 0.5]), Some([0.75, 1.0]), None, Some([0.1, 0.2])]
         );
         // Global indices across objects: the face of object 1 names vertices of object 0.
-        let two = "v 0 0 0\nvt 0.5 0.5\no b\nv 3 3 3\nf 2/1 1/1\n";
+        let two = "o a\nv 0 0 0\nvt 0.5 0.5\no b\nv 3 3 3\nf 2/1 1/1\n";
         assert_eq!(
             uvs(&load_mesh(two.as_bytes(), 1).unwrap()),
             vec![Some([0.5, 0.5])]

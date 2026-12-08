@@ -31,7 +31,13 @@ import {
   WIRE_VS,
   XFORM_W,
 } from './shaders';
-import { type BackendFactory, type ColourFrame, type FrameParams, type PickResult, type RendererBackend } from './types';
+import {
+  type BackendFactory,
+  type ColourFrame,
+  type FrameParams,
+  type PickResult,
+  type RendererBackend,
+} from './types';
 
 type GL = WebGL2RenderingContext;
 
@@ -252,10 +258,21 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     if (allocate) gl.texStorage2D(gl.TEXTURE_2D, 1, internal, TABLE_W, rows);
     const full = Math.floor(count / TABLE_W);
-    if (full > 0) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TABLE_W, full, format, type, data.subarray(0, full * TABLE_W * comps));
+    if (full > 0)
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TABLE_W, full, format, type, data.subarray(0, full * TABLE_W * comps));
     const rest = count - full * TABLE_W;
     if (rest > 0)
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, full, rest, 1, format, type, data.subarray(full * TABLE_W * comps, count * comps));
+      gl.texSubImage2D(
+        gl.TEXTURE_2D,
+        0,
+        0,
+        full,
+        rest,
+        1,
+        format,
+        type,
+        data.subarray(full * TABLE_W * comps, count * comps),
+      );
   };
 
   const setGeometry = (g: PixelGeometry): void => {
@@ -361,7 +378,13 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   };
 
   /** Instance count and extra step for the bulb pass under the point budget. */
-  const bulbInstances = (): { readonly n: number; readonly step: number; readonly first: number; readonly d: number; readonly cols: number } => {
+  const bulbInstances = (): {
+    readonly n: number;
+    readonly step: number;
+    readonly first: number;
+    readonly d: number;
+    readonly cols: number;
+  } => {
     const g = geometry;
     if (g === null) return { n: 0, step: 1, first: 0, d: 1, cols: 0 };
     const f = colFrame;
@@ -464,7 +487,11 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
         return t.degraded;
       case 'wiring':
         return t.wireIn;
-      default:
+      case 'selection':
+      case 'walk':
+      case 'gizmo':
+      case 'labels':
+      case 'canvasBounds':
         return t.selection;
     }
   };
@@ -601,7 +628,8 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     for (let j = 0; j < 2 * R + 1; j += 1)
       for (let i = 0; i < 2 * R + 1; i += 1) {
         const o = (j * (2 * R + 1) + i) * 4;
-        const id = ((out[o] ?? 0) | ((out[o + 1] ?? 0) << 8) | ((out[o + 2] ?? 0) << 16) | ((out[o + 3] ?? 0) << 24)) >>> 0;
+        const id =
+          ((out[o] ?? 0) | ((out[o + 1] ?? 0) << 8) | ((out[o + 2] ?? 0) << 16) | ((out[o + 3] ?? 0) << 24)) >>> 0;
         const d = (i - R) ** 2 + (j - R) ** 2;
         if (id > 0 && d < bestD) {
           bestD = d;
@@ -618,7 +646,8 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       theme = t;
     },
     setQuality: (q) => {
-      const changed = q.bloom !== quality.bloom || q.bloomScale !== quality.bloomScale || q.bloomLevels !== quality.bloomLevels;
+      const changed =
+        q.bloom !== quality.bloom || q.bloomScale !== quality.bloomScale || q.bloomLevels !== quality.bloomLevels;
       quality = q;
       if (changed && hdr !== null) rebuildTargets();
     },
