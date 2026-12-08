@@ -16,37 +16,28 @@ import { type GraphOp } from '../graph/commands';
 export const AUTO_APPLY_MS = 600;
 
 /** The graph op of one apply. */
-export function setShaderSourceOp(graph: EntityId, node: EntityId, source: string): GraphOp {
-  void graph;
-  void node;
-  void source;
+export function setShaderSourceOp(_graph: EntityId, _node: EntityId, _source: string): GraphOp {
   throw new Error('owner: editor agent');
 }
 
 /** The graph op creating a shader node from a template (`add_shader_node`; the engine computes the type). */
 export function addShaderNodeOp(
-  graph: EntityId,
-  id: EntityId,
-  source: string,
-  pos: readonly [number, number],
-  label: string | null,
+  _graph: EntityId,
+  _id: EntityId,
+  _source: string,
+  _pos: readonly [number, number],
+  _label: string | null,
 ): GraphOp {
-  void graph;
-  void id;
-  void source;
-  void pos;
-  void label;
   throw new Error('owner: editor agent');
 }
 
 /** Why Apply is unavailable for `draft`, or null when it can be applied. */
-export function applyBlocker(args: {
+export function applyBlocker(_args: {
   readonly draft: string;
   readonly applied: string;
   readonly reflectedSource: string | null;
   readonly reflectHasErrors: boolean;
   readonly readOnlyReason: string | null;
 }): string | null {
-  void args;
   throw new Error('owner: editor agent');
 }

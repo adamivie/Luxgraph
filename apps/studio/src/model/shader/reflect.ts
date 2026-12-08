@@ -38,26 +38,22 @@ export interface ReflectSchedulerOptions {
 }
 
 /** Narrows an untrusted `shader.reflect` result. */
-export function parseReflectResult(res: unknown): ShaderReflectResult | null {
-  void res;
+export function parseReflectResult(_res: unknown): ShaderReflectResult | null {
   throw new Error('owner: editor agent');
 }
 
 /** `true` if any diagnostic is an error. */
-export function hasErrorDiagnostics(diagnostics: readonly Diagnostic[]): boolean {
-  void diagnostics;
+export function hasErrorDiagnostics(_diagnostics: readonly Diagnostic[]): boolean {
   throw new Error('owner: editor agent');
 }
 
 export class ReflectScheduler {
-  constructor(opts: ReflectSchedulerOptions) {
-    void opts;
+  constructor(_opts: ReflectSchedulerOptions) {
     throw new Error('owner: editor agent');
   }
 
   /** The editor text changed. */
-  update(source: string): void {
-    void source;
+  update(_source: string): void {
     throw new Error('owner: editor agent');
   }
 

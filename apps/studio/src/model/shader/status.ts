@@ -11,8 +11,7 @@
 import { type ShaderBuildState, type ShaderNodeStatus, type ShaderStatusResult } from '@/gen/proto';
 
 /** Narrows an untrusted `shader.status` result. */
-export function parseShaderStatus(res: unknown): ShaderStatusResult | null {
-  void res;
+export function parseShaderStatus(_res: unknown): ShaderStatusResult | null {
   throw new Error('owner: editor agent');
 }
 
@@ -28,7 +27,6 @@ export interface BuildBanner {
 }
 
 /** The banner for a node's status, or null when it runs normally. */
-export function bannerFor(status: ShaderNodeStatus): BuildBanner | null {
-  void status;
+export function bannerFor(_status: ShaderNodeStatus): BuildBanner | null {
   throw new Error('owner: editor agent');
 }

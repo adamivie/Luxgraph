@@ -12,7 +12,6 @@ import { type ReactElement } from 'react';
 
 import { type DesktopHost } from './desktopHost';
 
-export function EngineSidecarChip(props: { readonly host: DesktopHost }): ReactElement {
-  void props;
+export function EngineSidecarChip(_props: { readonly host: DesktopHost }): ReactElement {
   throw new Error('owner: desktop agent');
 }

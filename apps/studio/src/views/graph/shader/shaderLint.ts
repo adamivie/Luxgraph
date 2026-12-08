@@ -18,9 +18,7 @@ import { type Diagnostic } from '@/gen/proto';
 import { type LineIndex } from '@/model';
 
 /** Engine diagnostics → CodeMirror diagnostics (spanless ones attach to line 1, point). */
-export function toCmDiagnostics(index: LineIndex, diagnostics: readonly Diagnostic[]): readonly CmDiagnostic[] {
-  void index;
-  void diagnostics;
+export function toCmDiagnostics(_index: LineIndex, _diagnostics: readonly Diagnostic[]): readonly CmDiagnostic[] {
   throw new Error('owner: editor agent');
 }
 

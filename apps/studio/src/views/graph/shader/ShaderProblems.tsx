@@ -17,7 +17,6 @@ export interface ShaderProblemsProps {
   readonly onReveal: (d: Diagnostic) => void;
 }
 
-export function ShaderProblems(props: ShaderProblemsProps): ReactElement {
-  void props;
+export function ShaderProblems(_props: ShaderProblemsProps): ReactElement {
   throw new Error('owner: editor agent');
 }

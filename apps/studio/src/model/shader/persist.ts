@@ -42,7 +42,6 @@ export function memoKey(projectKey: string, graph: string, node: string): string
 }
 
 /** Parses a stored memo (untrusted), or null. */
-export function parseMemo(v: unknown): ShaderEditorMemo | null {
-  void v;
+export function parseMemo(_v: unknown): ShaderEditorMemo | null {
   throw new Error('owner: editor agent');
 }

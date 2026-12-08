@@ -27,7 +27,6 @@ export function shaderTemplates(): readonly ShaderTemplate[] {
 }
 
 /** The template of a flavour. */
-export function shaderTemplate(flavour: ShaderFlavour): ShaderTemplate {
-  void flavour;
+export function shaderTemplate(_flavour: ShaderFlavour): ShaderTemplate {
   throw new Error('owner: editor agent');
 }

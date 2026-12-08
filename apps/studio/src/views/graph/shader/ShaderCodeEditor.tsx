@@ -44,7 +44,6 @@ export interface ShaderEditorHandle {
   readonly focus: () => void;
 }
 
-export function ShaderCodeEditor(props: ShaderCodeEditorProps): ReactElement {
-  void props;
+export function ShaderCodeEditor(_props: ShaderCodeEditorProps): ReactElement {
   throw new Error('owner: editor agent');
 }

@@ -18,7 +18,6 @@ import { type ReactElement } from 'react';
 
 import { type ParamPanelProps } from '../inspector/paramPanels';
 
-export function ShaderEditorPanel(props: ParamPanelProps): ReactElement {
-  void props;
+export function ShaderEditorPanel(_props: ParamPanelProps): ReactElement {
   throw new Error('owner: editor agent');
 }

@@ -112,7 +112,6 @@ pub fn menu_sync(state: crate::menu::MenuState) {
 }
 
 /// The invoke handler with every command.
-#[must_use]
 pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     #[cfg(not(feature = "smoke"))]
     {

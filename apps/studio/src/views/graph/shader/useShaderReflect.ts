@@ -14,7 +14,6 @@ export interface ShaderReflect {
   readonly flush: () => Promise<ReflectState>;
 }
 
-export function useShaderReflect(initialSource: string): ShaderReflect {
-  void initialSource;
+export function useShaderReflect(_initialSource: string): ShaderReflect {
   throw new Error('owner: editor agent');
 }

@@ -36,8 +36,7 @@ export class LineIndex {
   }
 
   /** The 1-based line and UTF-16 column of `offset` (clamped to the text). */
-  position(offset: number): { readonly line: number; readonly col: number } {
-    void offset;
+  position(_offset: number): { readonly line: number; readonly col: number } {
     throw new Error('owner: editor agent');
   }
 }
@@ -47,15 +46,11 @@ export class LineIndex {
  * (to the end of the identifier, or one character), so a squiggle is always
  * visible; spans past the end of a line or the text are clamped.
  */
-export function spanToRange(index: LineIndex, span: SourceSpan): SourceRange {
-  void index;
-  void span;
+export function spanToRange(_index: LineIndex, _span: SourceSpan): SourceRange {
   throw new Error('owner: editor agent');
 }
 
 /** The engine span of an editor range (for tests and "copy location"). */
-export function rangeToSpan(index: LineIndex, range: SourceRange): SourceSpan {
-  void index;
-  void range;
+export function rangeToSpan(_index: LineIndex, _range: SourceRange): SourceSpan {
   throw new Error('owner: editor agent');
 }

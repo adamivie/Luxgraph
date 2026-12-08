@@ -12,7 +12,10 @@
 //!
 //! Owner: desktop agent.
 
-#![expect(clippy::unimplemented, reason = "skeleton bodies; owner: desktop agent")]
+#![expect(
+    clippy::unimplemented,
+    reason = "skeleton bodies; owner: desktop agent"
+)]
 
 pub mod commands;
 pub mod events;

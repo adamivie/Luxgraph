@@ -10,8 +10,6 @@
 import { type CommandRegistry } from '../commands/registry';
 import { type DesktopHost, type Unsubscribe } from './desktopHost';
 
-export function bridgeMenus(host: DesktopHost, registry: CommandRegistry): Unsubscribe {
-  void host;
-  void registry;
+export function bridgeMenus(_host: DesktopHost, _registry: CommandRegistry): Unsubscribe {
   throw new Error('owner: desktop agent');
 }

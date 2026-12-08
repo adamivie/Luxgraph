@@ -10,8 +10,6 @@
 import { type EntityId, type ShaderNodeStatus } from '@/model';
 
 /** The status of one node, or null while unknown (or not a shader node). */
-export function useShaderStatus(graph: EntityId, node: EntityId): ShaderNodeStatus | null {
-  void graph;
-  void node;
+export function useShaderStatus(_graph: EntityId, _node: EntityId): ShaderNodeStatus | null {
   throw new Error('owner: editor agent');
 }

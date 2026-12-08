@@ -15,7 +15,6 @@ import { type ReactElement } from 'react';
 
 import { type DesktopHost } from './desktopHost';
 
-export function QuitDialog(props: { readonly host: DesktopHost }): ReactElement | null {
-  void props;
+export function QuitDialog(_props: { readonly host: DesktopHost }): ReactElement | null {
   throw new Error('owner: desktop agent');
 }

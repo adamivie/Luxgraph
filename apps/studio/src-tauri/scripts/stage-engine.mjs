@@ -56,4 +56,4 @@ mkdirSync(outDir, { recursive: true });
 const staged = join(outDir, `lux-engine-${triple}${exe}`);
 copyFileSync(built, staged);
 if (exe === '') chmodSync(staged, 0o755);
-console.log(`staged ${built} -> ${staged}`);
+process.stdout.write(`staged ${built} -> ${staged}\n`);

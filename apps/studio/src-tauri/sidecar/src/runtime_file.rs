@@ -35,7 +35,10 @@ pub struct RuntimeFile {
 
 /// On-disk shape (private: the token only leaves this module as a [`Secret`]).
 #[derive(Deserialize)]
-#[allow(dead_code, reason = "skeleton; read by `RuntimeFile::read` (owner: desktop agent)")]
+#[allow(
+    dead_code,
+    reason = "skeleton; read by `RuntimeFile::read` (owner: desktop agent)"
+)]
 struct Raw {
     schema: String,
     pid: u32,

@@ -20,7 +20,6 @@ export interface ShaderBuildBannerProps {
   readonly onShowProblem: () => void;
 }
 
-export function ShaderBuildBanner(props: ShaderBuildBannerProps): ReactElement | null {
-  void props;
+export function ShaderBuildBanner(_props: ShaderBuildBannerProps): ReactElement | null {
   throw new Error('owner: editor agent');
 }

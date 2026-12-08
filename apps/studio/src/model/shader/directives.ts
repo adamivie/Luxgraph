@@ -38,7 +38,6 @@ export interface DirectiveLine {
 }
 
 /** Every directive line of `source`, in order. */
-export function scanDirectives(source: string): readonly DirectiveLine[] {
-  void source;
+export function scanDirectives(_source: string): readonly DirectiveLine[] {
   throw new Error('owner: editor agent');
 }
