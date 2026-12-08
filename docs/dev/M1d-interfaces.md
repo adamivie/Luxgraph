@@ -1116,8 +1116,8 @@ integration section's "Texture and fire graphs fall back to the CPU" no longer h
 
 ### Known gaps (texture)
 
-* `node_tap` previews still send the tapped graph to the CPU fallback (GPU taps through
-  readback are not implemented).
+* ~~`node_tap` previews still send the tapped graph to the CPU fallback~~ Fixed: taps are read
+  back from the device (Completion: 02-21 shaders + GPU textures).
 * A faulted `comp.blend` node (CPU: output cleared) is not mirrored on the GPU blend pass,
   which keeps blending; built-in blend has no fault source today.
 * Hardware `textureSample` filtering (user Image shaders) has no table bound; see M1c-B1 §4.4.
@@ -1224,9 +1224,10 @@ Row 02-21 is PASS in M1d-VERIFICATION.
 
 ### Known gaps (shader)
 
-* A shader that passes naga validation but is rejected by the wgpu pipeline build makes the
-  whole epoch fall back to the CPU (`W01-GPU-BUILD`) instead of keeping the previous program
-  with an `E0701` "GPU pipeline rejected shader" (M1c-B1 §6 step 4).
+* A shader that passes naga validation but is rejected by the GPU build no longer goes
+  unreported: its instance falls back to the CPU and the node gets an error (`E0707` / `E0701`
+  "GPU pipeline rejected shader"; Completion: 02-21 shaders + GPU textures). The previous
+  program is not kept (M1c-B1 §6 step 4 wanted that); the node is black until fixed.
 * The automatic GPU re-init worker after a device loss (M1c-B1 §7.2, 1 s / 5 s / 30 s backoff)
   is not implemented: the backend stays on the CPU until restart or an explicit retry, as
   before. Suspects are recorded and honoured on the next GPU process.
@@ -1237,3 +1238,77 @@ Row 02-21 is PASS in M1d-VERIFICATION.
 * The Naga "original vs emitted produce identical outputs on hardware" corpus check is covered
   by the CPU-side round trip plus the per-flavour GPU twins, not by a separate GPU corpus run.
 
+## Completion (02-21 shaders + GPU textures)
+
+Integration of the two M1c-B1 halves (branch `claude/m1c-shaders`): WGSL shader nodes and the
+GPU texture path now work together, in played and unplayed graphs, live over the API.
+
+### What works together
+
+* **Shaders in texture graphs**: a Field shader feeds `conv.field_to_tex` (evaluated per texel
+  inside the texel kernel), a Field or Pixel shader samples a texture input (`lux_sample`,
+  same arithmetic as `field.tex_as_field`), and an Image shader is a render pass in a texture
+  chain (`conv.field_to_tex` → Image → `conv.project`); the mip chain is regenerated after the
+  pass. Fused and unfused builds are identical bit for bit; the Image results match the CPU
+  texture chain within `tex_tolerance`.
+* **Hot reload while playing on the GPU**: `set_shader_source` from the file watcher recompiles
+  the played instance; master and tap follow, directive-only edits keep the pipeline, invalid
+  edits are rejected and the last good source keeps rendering.
+
+### Seams fixed
+
+1. **`node_tap` on a GPU instance** used to move the whole instance to the CPU fallback (a
+   shader track went black as soon as its node was previewed, and previews of shader nodes
+   were black). Now `lux-graph::plan` gives every pinned (tapped) frame register that a GPU
+   step writes a readback ring (`ReadbackIssue` at the end of the tick, `ReadbackFrameConsume`
+   at the start of the next: one frame of latency); the instance stays on the GPU.
+   `GpuTick` carries `taps: &[NodeTapBinding]` and `taps_wanted: u32`; `GpuShow::render`
+   marks, per wanted binding, the primary instance if a track evaluates it, otherwise runs the
+   graph's preview instance on the GPU (it is not inserted in the mix);
+   `GpuShow::tap_marks() -> (primary, preview)` feeds
+   `node_tap::fill_node_taps(bindings, evaluated, preview_ran, tick)`, which reads the preview
+   instance's registers for the bits in `preview_ran`.
+2. **Rejected GPU builds** were reported only as a graph-level fallback. `GpuShow` now adds an
+   error at every shader node of an instance whose GPU build failed: `E0707` (Image output
+   above `max_texture_dimension_2d`) or `E0701` "GPU pipeline rejected shader: {reason}"
+   (`codes::SHADER_GPU_REJECTED`).
+3. `graph.diagnostics` of graphs nothing plays includes the backend-dependent checks (`E0501`
+   at shader nodes on the CPU backend) and node types' static notes; `graph.node_types`
+   returns shader descriptors (params from directives); the type ref is computed by the
+   server (`add_shader_node`, `set_shader_source`). TypeScript bindings regenerated.
+
+### neon-garden
+
+* Track 4 `Pulse shader` (Pixel shader) unchanged; new track 5 `Kaleido shader`: graph
+  `Shader projector` (`01JNG000000000000000GR0009`): radial → gray → gradient map →
+  `field_to_tex` 64×32 → Image shader `shaders/kaleido.wgsl` (segments / twist / speed) →
+  `project` mip LOD 0.5; Add 70 %, scoped to `matrix`.
+* On the GPU every instance of the project runs on the GPU (`I01` only at node level for
+  `gen.fire`). On the CPU both shader tracks are black with `E0501` + `W0503`
+  (`validate`: 2 errors, 2 warnings).
+
+### Tests
+
+* `lux-engine/tests/gpu_shader_textures.rs` (new): `field_shader_renders_into_a_texture`,
+  `field_shader_samples_a_texture_input`, `image_shader_in_a_texture_chain` (manual and
+  hardware sampling), `image_shader_matches_its_uv_twin` (LOD 0 / 2.5); both texel targets.
+* `lux-engine/tests/shader_gpu_live.rs` (new): served GPU engine; played shader lit, tap lit
+  with the master still lit, unplayed graph's preview lit, hot reload (master + tap), directive
+  edit, rejected edit; no RT-thread allocation.
+* `gpu_shaders.rs::rejected_gpu_build_is_an_error_at_the_shader_node`.
+* `lux-graph` unit test `plan::tests::gpu_taps_read_back_with_latency`;
+  `lux-graph/tests/neon_garden_shader.rs` (both shaders embed their files).
+* `showcase.rs::shader_tracks` (replaces `pulse_shader_track`): CPU black with `E0501` +
+  `W0503` at both nodes; GPU all kernels, pulse matches its twin, kaleido with `twist = 0`
+  matches the chain without the Image node on the CPU (`tex_tolerance`), default twist lit and
+  moving; the API session checks the shader strips' meters and GPU taps on both shader graphs.
+* `zero_alloc.rs::gpu_shader_and_tap_steady_state_is_allocation_free` (Field → texture → Image
+  → project → Pixel neighbour shader, two taps open).
+
+### Known gaps (02-21 integration)
+
+* Taps on a graph without an output node are not previewable (`W0105`), on both backends.
+* A GPU→CPU frame edge's latency is checked by the plan unit tests, not by a device test of a
+  CPU node downstream of a shader.
+* No GPU re-init worker after a device loss (see Known gaps (shader)).
+* Only lavapipe is verified.

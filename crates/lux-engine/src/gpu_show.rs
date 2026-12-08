@@ -9,17 +9,22 @@
 //! | Control nodes, param composition, kernel `prepare` | CPU ([`GraphRuntime::eval_controls`]) |
 //! | Kernel bodies (single and fused) | GPU: WGSL emitted from the very `VmProgram` the VM runs ([`lux_graph::wgsl::emit_program`]) |
 //! | Feedback pairs (02 §6.7) | GPU: copies into / out of the executor's persistent feedback stores |
-//! | Programs with CPU nodes, built-in blends or textures | CPU ([`GraphRuntime::eval`]), output uploaded into the instance's exported frame |
+//! | Texel kernels, mip chains, texture sampling (M1c-B1 §4) | GPU: kernels in the plan's Texels domain into `rgba16float` textures (or packed texels + copy), `GenerateMips` passes |
+//! | `comp.blend` | GPU `BlendPass` |
+//! | WGSL shader nodes (02 §10) | GPU: Field / Pixel shaders inside the fused kernels, Image shaders as `ImagePass`es ([`crate::gpu_shader`]) |
+//! | CPU-only nodes (`gen.fire`) | CPU partition of the instance ([`GraphRuntime::eval_partition`]), uploaded in the same tick (no latency); a GPU frame such a node reads is read back with one frame of latency (`W0502`) |
+//! | `node_tap` values (01-10) | read back from the device (pinned registers; one frame of latency), so a tap never moves an instance off the GPU; a tap whose primary instance does not play runs its preview instance in the same encoder |
+//! | Programs with no GPU lowering (no output, an effect input outside an insert chain, a failed build) | CPU ([`GraphRuntime::eval`]), output uploaded into the instance's exported frame |
 //! | Mixer control (solo, launches, fade) | CPU ([`MixerRt::update`]) |
 //! | Mixer pixels and the master epilogue (no limiter, 09 D7) | GPU ([`MixerGpu`]) |
 //! | Insert effects (05-6) | GPU: the effect instance's kernels, recorded by the mixer at its chain position, reading the strip frame through `InputFrame` |
 //! | Strip and master meters (05-11) | GPU reduction, downloaded through a second [`ReadbackRing`] |
 //! | Colour pass and output encode | CPU, from the downloaded master frame |
 //!
-//! An insert effect whose graph needs the CPU (CPU nodes, textures) cannot read the
-//! GPU strip frame, so such a show compiles for the CPU as a whole (a [`codes::GPU_BUILD`]
-//! warning names the insert). Every other fallback is per instance and reported as a
-//! [`codes::GPU_FALLBACK`] info diagnostic, never silently.
+//! An insert effect whose graph cannot run on the GPU cannot read the GPU strip frame, so such
+//! a show compiles for the CPU as a whole (a [`codes::GPU_BUILD`] warning names the insert).
+//! Every other fallback is per instance and reported as a [`codes::GPU_FALLBACK`] info
+//! diagnostic, never silently.
 //!
 //! The controls of a running insert instance are evaluated even when its strip frame turns
 //! out empty on the GPU (the CPU mixer skips the chain then); this affects only stateful
@@ -71,6 +76,7 @@ use lux_graph::wgsl::{
 use lux_graph::{FrameCtx, FrameRef, GraphOwner, GraphProgram};
 use lux_mixer::gpu::{InsertRecorder, MixerFrames, MixerGpu, SourcePlanes};
 use lux_mixer::{MeterBlock, MixCx, MixerRt};
+use lux_model::doc::graph::SHADER_TYPE_PREFIX;
 use lux_render::blend::Frame;
 use lux_render::gpu::arena::merge_requirements;
 use lux_render::gpu::blend_pass::{self, BlendPass, BlendPassDesc};
@@ -99,6 +105,9 @@ pub mod codes {
     /// The GPU half of the show could not be built; the whole show runs on the CPU this
     /// epoch (warning; the message carries the wgpu / codegen error).
     pub const GPU_BUILD: &str = "W01-GPU-BUILD";
+    /// A shader node's instance could not be built for the GPU (pipeline or pass rejected):
+    /// error at the node, which renders black on the CPU fallback (02 §10.4).
+    pub const SHADER_GPU_REJECTED: &str = "E0701";
     /// A CPU node reads a frame produced on the GPU: it sees the previous tick's value (one
     /// frame of latency, 02 §6.9; warning, once per build, targeted at the consuming node).
     pub const GPU_CPU_LATENCY: &str = "W0502";
@@ -1240,6 +1249,31 @@ pub fn build(
                 .with_target(format!("/graphs/{}", program.graph))
                 .with_epoch(show.epoch),
             );
+            // WGSL shader nodes are GPU-only: on the CPU they are black, so a rejected GPU
+            // build is an error at each of them (02 §10.4, M1c-B1 §6 step 4), never a silent
+            // black node. A build error naming its own code (`E0707: …`) keeps it.
+            for spec in program
+                .nodes
+                .iter()
+                .filter(|n| n.ty.0.starts_with(SHADER_TYPE_PREFIX))
+            {
+                let code = reason
+                    .split_once(':')
+                    .map(|(c, _)| c)
+                    .filter(|c| c.len() == 5 && c.starts_with('E'))
+                    .map_or(codes::SHADER_GPU_REJECTED.to_owned(), str::to_owned);
+                diags.push(
+                    Diagnostic::error(
+                        code,
+                        format!(
+                            "GPU pipeline rejected shader: {reason}; the node renders black \
+                             until the source is fixed"
+                        ),
+                    )
+                    .with_target(format!("/graphs/{}/nodes/{}", program.graph, spec.id))
+                    .with_epoch(show.epoch),
+                );
+            }
         }
     }
     cx.states.retain_used();

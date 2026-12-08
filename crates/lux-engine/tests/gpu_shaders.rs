@@ -793,3 +793,65 @@ fn guard_suspect(guard: &mut lux_engine::shader_guard::ShaderGuard, hash: [u8; 3
     assert_eq!(guard.arm([hash], std::time::Instant::now()), 1);
     assert_eq!(guard.on_device_lost(), 1);
 }
+
+/// A shader whose GPU build is rejected (here an Image output wider than the adapter's
+/// `max_texture_dimension_2d`, E0707, which reflection cannot know) leaves its instance on the
+/// CPU fallback, where the GPU-only node is black: the build error is reported as an error at
+/// the shader node with its own code (02 §10.4, M1c-B1 §6 step 4), never a silent black node.
+#[test]
+fn rejected_gpu_build_is_an_error_at_the_shader_node() {
+    let Some(ctx) = gpu_or_skip("rejected_gpu_build_is_an_error_at_the_shader_node") else {
+        return;
+    };
+    let too_wide = ctx.device.limits().max_texture_dimension_2d + 1;
+    let src = format!(
+        "//! lux.output out : texture size({too_wide}, 1)
+fn image(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {{
+    return vec4<f32>(uv.x, 0.5, 0.0, 1.0);
+}}
+"
+    );
+    let dir = TempDir::new("shader-rejected");
+    let ty = shader_type_ref(&src);
+    let p = project(
+        dir.path(),
+        "rejected",
+        &[
+            (1, &ty, sp(&src, json!({}))),
+            (2, "lux.conv.project@1", json!({})),
+            (3, "lux.struct.graph_output@1", json!({})),
+        ],
+        &[(1, "out", 2, "in"), (2, "out", 3, "in")],
+    );
+    let mut opts = EngineOptions::new(&p);
+    opts.play = true;
+    let mut pr = prepare(&opts).unwrap();
+    pr.compiler.reset();
+    pr.compiler
+        .set_gpu(Some(Arc::clone(&ctx)), Latency::Synchronous);
+    pr.swap = pr.compiler.compile(&pr.document, pr.render_hz).unwrap();
+    assert_eq!(pr.show().backend, BackendKind::Gpu);
+    let node = format!("/graphs/01JFG000000000000000GR0001/nodes/{}", nid(1));
+    let at_node: Vec<_> = pr
+        .show()
+        .diagnostics
+        .iter()
+        .filter(|d| d.target.as_deref() == Some(&*node))
+        .map(|d| (d.severity, d.code.to_string(), d.message.clone()))
+        .collect();
+    assert!(
+        at_node
+            .iter()
+            .any(|(s, code, m)| *s == lux_core::diag::Severity::Error
+                && code == "E0707"
+                && m.contains("max_texture_dimension_2d")),
+        "{at_node:?}"
+    );
+    let g = pr.swap.gpu.as_ref().expect("GPU half");
+    assert!(matches!(g.instances().first(), Some(GpuInstance::Upload)));
+    let frames = render(pr, 1, |_, _| {});
+    assert!(
+        frames[0].iter().all(|px| px[..4].iter().all(|v| *v == 0.0)),
+        "the rejected shader renders black"
+    );
+}

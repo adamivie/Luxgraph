@@ -687,3 +687,31 @@ Sequencing: Phase 0 (shader), then shader and texture in parallel. The texture a
 7. GPU→CPU edges add one frame of latency (W0502), as spec §6.9 allows.
 8. Loop guards silently break. There is no runtime "guard tripped" diagnostic, because that would need a readback.
 9. Automatic GPU re-init is bounded at 3 attempts. After that it is operator-initiated through the existing retry.
+
+## 14. As built (deviations from this plan)
+
+Recorded after the integration of the shader and texture halves (M1d-interfaces, "Completion
+(shader: M1c-B1, row 02-21)" and "Completion (02-21 shaders + GPU textures)").
+
+1. **Texel targets**: besides `rgba16float` storage textures, adapters without storage textures
+   (or `LUX_GPU_NO_STORAGE_TEXTURES=1`) write packed texels to a buffer and copy them into the
+   texture; both targets are tested.
+2. **Emission names** use per-instance prefixes (`u<h8>_n<slot>_`), see §13 item 3.
+3. **Rejected GPU builds** (§6 step 4): the previous program is not kept. The instance falls
+   back to the CPU and every shader node in it gets an error (`E0707` for an Image output above
+   `max_texture_dimension_2d`, else `E0701` "GPU pipeline rejected shader"); the node is black
+   until the source is fixed. A source naga rejects is still refused at `set_shader_source`, so
+   the last good source keeps running in that (common) case.
+4. **GPU re-init worker** (§7.2, and §13 item 9): not implemented. After a device loss the
+   backend stays on the CPU until restart or an explicit retry; suspects are recorded and
+   honoured by the next GPU build. Disarming is time based (2 s on a live GPU epoch).
+5. **`node_tap` on the GPU** (not in this plan): tapped registers written on the GPU are read
+   back with one frame of latency instead of moving the instance to the CPU, and the preview
+   instance of a graph that no track plays runs on the GPU, so shader nodes preview lit
+   everywhere.
+6. **Graphs without an output node** fall back to the CPU per instance, and their node taps are
+   not previewable (`W0105`, both backends), as before M1c-B1.
+7. **Shader texture sampling**: `lux_sample` / `lux_sample_level` are manual bilinear over
+   `textureLoad` (the CPU sampler's arithmetic), not hardware `textureSample`; that is what
+   makes Image shaders comparable to the CPU texture chain within `tex_tolerance`. Hardware
+   sampling with a user sampler remains allowed and unbounded (§13 item 4).

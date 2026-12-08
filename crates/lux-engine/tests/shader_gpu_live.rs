@@ -31,9 +31,9 @@ use serde_json::{Value, json};
 static GLOBAL: RtGuardAlloc = RtGuardAlloc::system();
 
 const G_PLAYED: &str = "01JFG000000000000000GR0001";
-const G_FREE: &str = "01JSL000000000000000GR0002";
-const N_PLAYED: &str = "01JSL000000000000000ND0001";
-const N_FREE: &str = "01JSL000000000000000ND0002";
+const G_FREE: &str = "01JSV000000000000000GR0002";
+const N_PLAYED: &str = "01JSV000000000000000ND0001";
+const N_FREE: &str = "01JSV000000000000000ND0002";
 
 /// A Field shader painting every pixel `(r, g, b)` · `gain`.
 fn solid(r: f32, g: f32, b: f32) -> String {
@@ -56,7 +56,7 @@ fn live_project(dir: &Path, source: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(p.join("shaders")).unwrap();
     std::fs::write(p.join("shaders/live.wgsl"), source).unwrap();
     std::fs::write(p.join("shaders/free.wgsl"), solid(0.0, 0.0, 0.5)).unwrap();
-    let out = "01JSL000000000000000ND0009";
+    let out = "01JSV000000000000000ND0009";
     let graph = json!({
         "schema": "luxgraph/graph@1.0.0",
         "id": G_PLAYED,
@@ -67,8 +67,8 @@ fn live_project(dir: &Path, source: &str) -> std::path::PathBuf {
                         "pos": [0.0, 0.0] },
             out: { "id": out, "ty": "lux.struct.graph_output@1", "pos": [200.0, 0.0] }
         },
-        "edges": { "01JSL000000000000000ED0001": {
-            "id": "01JSL000000000000000ED0001",
+        "edges": { "01JSV000000000000000ED0001": {
+            "id": "01JSV000000000000000ED0001",
             "from": { "node": N_PLAYED, "port": { "Out": "out" } },
             "to": { "node": out, "port": { "In": "in" } } } },
         "settings": { "seed": 1 }
@@ -178,15 +178,18 @@ async fn shaders_play_preview_and_hot_reload_on_the_gpu() {
         json!({"kind": "pixels", "rate_hz": 30, "params": {"format": "rgb8"}}),
     )
     .await;
-    c.pixels_until(|p| all_pixels(p, [true, false, false])).await;
+    c.pixels_until(|p| all_pixels(p, [true, false, false]))
+        .await;
 
     // A tap on the played shader node: its preview is lit, and the instance stays on the GPU
     // (a CPU fallback would render the GPU-only node black and darken the master).
     let tap = open_tap(&mut c, G_PLAYED, N_PLAYED).await;
-    c.node_frame_until(|f| f.stream_id == tap && tap_texels(f, [true, false, false]) > 16)
+    let tapped = c
+        .node_frame_until(|f| f.stream_id == tap && tap_texels(f, [true, false, false]) > 16)
         .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    c.pixels_until(|p| all_pixels(p, [true, false, false])).await;
+    // Frames of the epoch compiled with the tap (or later) are still lit.
+    c.pixels_until(|p| p.epoch >= tapped.epoch && all_pixels(p, [true, false, false]))
+        .await;
 
     // A shader graph that no track plays previews through its preview instance, on the GPU.
     c.ok(
@@ -206,6 +209,27 @@ async fn shaders_play_preview_and_hot_reload_on_the_gpu() {
         }}]}),
     )
     .await;
+    let free_out = "01JSV000000000000000ND0008";
+    for (seq, args) in [
+        (
+            3,
+            json!({"op": "add_node", "graph": G_FREE, "node": {
+                "id": free_out, "ty": "lux.struct.graph_output@1", "pos": [200.0, 0.0] }}),
+        ),
+        (
+            4,
+            json!({"op": "connect", "graph": G_FREE, "edge": {
+                "id": "01JSV000000000000000ED0002",
+                "from": {"node": N_FREE, "port": {"Out": "out"}},
+                "to": {"node": free_out, "port": {"In": "in"}} }}),
+        ),
+    ] {
+        c.ok(
+            "cmd.apply",
+            json!({"seq": seq, "commands": [{"kind": "graph", "args": args}]}),
+        )
+        .await;
+    }
     let free_tap = open_tap(&mut c, G_FREE, N_FREE).await;
     c.node_frame_until(|f| f.stream_id == free_tap && tap_texels(f, [false, false, true]) > 16)
         .await;
@@ -213,31 +237,44 @@ async fn shaders_play_preview_and_hot_reload_on_the_gpu() {
     // Hot reload while playing: the file's new colour reaches the master and the tap.
     let green = solid(0.0, 0.5, 0.0);
     std::fs::write(&file, &green).unwrap();
-    c.pixels_until(|p| all_pixels(p, [false, true, false])).await;
+    c.pixels_until(|p| all_pixels(p, [false, true, false]))
+        .await;
     c.node_frame_until(|f| f.stream_id == tap && tap_texels(f, [false, true, false]) > 16)
         .await;
     let ty_path = format!("/graphs/{G_PLAYED}/nodes/{N_PLAYED}/ty");
-    assert_eq!(doc_value(&mut c, &ty_path).await, json!(shader_type_ref(&green)));
+    assert_eq!(
+        doc_value(&mut c, &ty_path).await,
+        json!(shader_type_ref(&green))
+    );
 
     // A directive-only edit (another range and label) reloads without changing the output.
-    let relabelled = green.replace("range(0, 4) label(\"Gain\")", "range(0, 8) label(\"Level\")");
+    let relabelled = green.replace(
+        "range(0, 4) label(\"Gain\")",
+        "range(0, 8) label(\"Level\")",
+    );
     std::fs::write(&file, &relabelled).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while doc_value(&mut c, &ty_path).await != json!(shader_type_ref(&relabelled)) {
         assert!(tokio::time::Instant::now() < deadline, "never reloaded");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    c.pixels_until(|p| all_pixels(p, [false, true, false])).await;
+    c.pixels_until(|p| all_pixels(p, [false, true, false]))
+        .await;
 
     // An invalid edit is rejected: the last good program keeps running, nothing errors.
-    std::fs::write(&file, "fn field(ctx: LuxCtx) -> vec4<f32> { return nope; }\n").unwrap();
+    std::fs::write(
+        &file,
+        "fn field(ctx: LuxCtx) -> vec4<f32> { return nope; }\n",
+    )
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
         doc_value(&mut c, &ty_path).await,
         json!(shader_type_ref(&relabelled))
     );
     assert!(errors_of(&mut c, G_PLAYED).await.is_empty());
-    c.pixels_until(|p| all_pixels(p, [false, true, false])).await;
+    c.pixels_until(|p| all_pixels(p, [false, true, false]))
+        .await;
 
     drop(c);
     let report = served.stop();

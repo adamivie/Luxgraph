@@ -48,19 +48,34 @@ fn slot(show: &lux_engine::CompiledShow, path: &str) -> SlotId {
 /// Runs the Render tick and the Output scheduler on this thread and returns the allocation
 /// count of the measured frames.
 fn steady_state(project: &Path) -> u64 {
-    steady_state_on(project, None)
+    steady_state_on(project, None, Vec::new())
 }
 
 /// [`steady_state`] with the show compiled for `gpu` (pipelined downloads, like the live
 /// engine) when given; graph instance 0 must then run on the GPU (kernels, texture passes,
-/// blend passes, CPU partition), never through the CPU fallback.
-fn steady_state_on(project: &Path, gpu: Option<&Arc<lux_render::gpu::GpuContext>>) -> u64 {
+/// blend passes, shader passes, CPU partition), never through the CPU fallback, and the show
+/// must be error-free. `taps` are compile-only `node_tap`s (01-10) on every instance: their
+/// values are read back from the device each tick on the GPU.
+fn steady_state_on(
+    project: &Path,
+    gpu: Option<&Arc<lux_render::gpu::GpuContext>>,
+    taps: Vec<(lux_core::id::GraphId, lux_core::id::NodeId, String)>,
+) -> u64 {
     assert!(lux_core::rt::alloc::guard_is_installed());
     let mut opts = EngineOptions::new(project);
     opts.play = true;
     opts.arm = true;
     let mut prepared = prepare(&opts).unwrap();
-    assert_eq!(prepared.counts().0, 0, "project has errors");
+    if gpu.is_none() {
+        assert_eq!(prepared.counts().0, 0, "project has errors");
+    }
+    if !taps.is_empty() {
+        prepared.compiler.set_taps(taps);
+        prepared.swap = prepared
+            .compiler
+            .compile(&prepared.document, prepared.render_hz)
+            .unwrap();
+    }
     if let Some(ctx) = gpu {
         prepared.compiler.reset();
         prepared.compiler.set_gpu(
@@ -71,6 +86,13 @@ fn steady_state_on(project: &Path, gpu: Option<&Arc<lux_render::gpu::GpuContext>
             .compiler
             .compile(&prepared.document, prepared.render_hz)
             .unwrap();
+        let errors: Vec<_> = prepared
+            .show()
+            .diagnostics
+            .iter()
+            .filter(|d| d.is_error())
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
         let half = prepared.swap.gpu.as_ref().expect("GPU half");
         assert!(
             matches!(
@@ -187,8 +209,106 @@ fn gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free() {
         ("fire", vec!["lux.gen.fire@1", "lux.fx.brightness@1"]),
     ] {
         let project = gpu_parity::chain_project(dir.path(), tag, &chain, &params);
-        assert_eq!(steady_state_on(&project, Some(&ctx)), 0, "{chain:?}");
+        assert_eq!(
+            steady_state_on(&project, Some(&ctx), Vec::new()),
+            0,
+            "{chain:?}"
+        );
     }
+}
+
+/// M1c-B1 §9: steady state with WGSL shader nodes of every executable flavour on the GPU — a
+/// Field shader evaluated per texel into a mipped texture, an Image shader pass reading it
+/// (then its own mip chain), the projection, and an opaque Pixel shader with neighbour loads —
+/// with `node_tap` values of the projection and of the Pixel shader read back from the device
+/// every tick (01-10) is allocation free on Render and Output.
+#[test]
+fn gpu_shader_and_tap_steady_state_is_allocation_free() {
+    use lux_graph::shader_node::shader_type_ref;
+    use serde_json::json;
+    let Some(ctx) =
+        lux_render::gpu::testenv::gpu_or_skip("gpu_shader_and_tap_steady_state_is_allocation_free")
+    else {
+        return;
+    };
+    const FIELD: &str = "//! lux.param gain : f32 = 1.0
+struct Params { gain: f32 }
+@group(0) @binding(0) var<uniform> params: Params;
+fn field(ctx: LuxCtx) -> vec4<f32> {
+    return vec4<f32>(ctx.uv.x, ctx.uv.y, 0.25, 0.0) * params.gain;
+}
+";
+    const IMAGE: &str = "//! lux.output out : texture size(64, 32)
+//! lux.input src : texture
+@group(1) @binding(0) var src: texture_2d<f32>;
+fn image(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {
+    return lux_sample(src, vec2<f32>(1.0) - uv) * (0.5 + 0.5 * sin(lux_frame.time));
+}
+";
+    const PIXEL: &str = "//! lux.input src : frame
+fn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {
+    return 0.5 * (lux_load(src, i - 1u) + lux_load(src, i + 1u));
+}
+";
+    let dir = TempDir::new("za-gpu-shader");
+    let project = dir.path().join("shaders");
+    common::copy_dir(&common::example_dir(), &project);
+    let id = |i: usize| format!("01JZA00000000000000ND{i:05}");
+    let nodes: Vec<(usize, String, serde_json::Value)> = vec![
+        (1, shader_type_ref(FIELD), json!({ "source": FIELD })),
+        (
+            2,
+            "lux.conv.field_to_tex@1".into(),
+            json!({ "width": 64, "height": 32 }),
+        ),
+        (3, shader_type_ref(IMAGE), json!({ "source": IMAGE })),
+        (
+            4,
+            "lux.conv.project@1".into(),
+            json!({ "filter": "mip", "lod": 1.5 }),
+        ),
+        (5, shader_type_ref(PIXEL), json!({ "source": PIXEL })),
+        (6, "lux.struct.graph_output@1".into(), json!({})),
+    ];
+    let edges = [
+        (1, "out", 2, "in"),
+        (2, "out", 3, "src"),
+        (3, "out", 4, "in"),
+        (4, "out", 5, "src"),
+        (5, "out", 6, "in"),
+    ];
+    let mut nm = serde_json::Map::new();
+    for (i, ty, params) in &nodes {
+        nm.insert(id(*i), json!({ "id": id(*i), "ty": ty, "params": params }));
+    }
+    let mut em = serde_json::Map::new();
+    for (k, (from, out, to, inp)) in edges.iter().enumerate() {
+        let eid = format!("01JZA00000000000000ED{k:05}");
+        em.insert(
+            eid.clone(),
+            json!({ "id": eid,
+                    "from": { "node": id(*from), "port": { "Out": out } },
+                    "to": { "node": id(*to), "port": { "In": inp } } }),
+        );
+    }
+    let graph = json!({
+        "schema": "luxgraph/graph@1.0.0",
+        "id": "01JFG000000000000000GR0001",
+        "name": "shaders",
+        "nodes": nm,
+        "edges": em
+    });
+    std::fs::write(
+        project.join("content/graphs/01JFG000000000000000GR0001.json"),
+        serde_json::to_string_pretty(&graph).unwrap(),
+    )
+    .unwrap();
+    let g: lux_core::id::GraphId = "01JFG000000000000000GR0001".parse().unwrap();
+    let taps = vec![
+        (g, id(4).parse().unwrap(), "out".to_owned()),
+        (g, id(5).parse().unwrap(), "out".to_owned()),
+    ];
+    assert_eq!(steady_state_on(&project, Some(&ctx), taps), 0);
 }
 
 #[test]
@@ -472,7 +592,8 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
 /// 01-10 edit storm: structural and value edits of the tapped graphs while two `node_tap`
 /// streams are open recompile with the taps in the cache key and rebind the preview slots on
 /// every swap; Render / Output stay allocation free and the taps keep streaming (GPU backend
-/// when an adapter exists: tapped instances fall back to the CPU).
+/// when an adapter exists: tapped values are read back from the device, the instances stay on
+/// the GPU).
 #[test]
 fn edit_storm_with_node_taps_open_is_allocation_free() {
     use common::ws::{Client, Served, backend_options};

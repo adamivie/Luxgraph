@@ -979,7 +979,11 @@ mod tests {
     /// any node latent; a CPU-produced tap needs no readback; the CPU backend reads none.
     #[test]
     fn gpu_taps_read_back_with_latency() {
-        let steps = [cpu_step(0, None, 0), kernel(1, 0, Some(0), 1), kernel(2, 1, Some(1), 2)];
+        let steps = [
+            cpu_step(0, None, 0),
+            kernel(1, 0, Some(0), 1),
+            kernel(2, 1, Some(1), 2),
+        ];
         let plan = |gpu: bool| {
             RenderPlan::build(
                 &PlanInput {
@@ -1013,7 +1017,11 @@ mod tests {
             .iter()
             .filter(|s| matches!(s, PlanStep::ReadbackIssue { .. }))
             .count();
-        assert_eq!(rings, 1, "the CPU-produced tap is not read back: {:?}", p.steps);
+        assert_eq!(
+            rings, 1,
+            "the CPU-produced tap is not read back: {:?}",
+            p.steps
+        );
         assert_eq!(p.resources[1].lifetime, Lifetime::Pinned);
         assert!(!plan(false).steps.iter().any(|s| matches!(
             s,

@@ -31,8 +31,8 @@ use std::sync::Arc;
 
 use common::{TempDir, copy_dir, example_dir};
 use gpu_parity::{assert_parity_with, case_prepared, render, tex_tolerance};
-use lux_engine::Prepared;
-use lux_engine::gpu_show::{GpuInstance, codes};
+use lux_engine::gpu_show::{GpuInstance, Latency, codes};
+use lux_engine::{EngineOptions, Prepared, prepare};
 use lux_graph::caps::BackendKind;
 use lux_graph::fusion::FusionMode;
 use lux_graph::plan::{PlanStep, RenderPlan};
@@ -153,7 +153,15 @@ fn gpu_case(
     fusion: FusionMode,
     ctx: &Arc<GpuContext>,
 ) -> (Prepared, Arc<RenderPlan>) {
-    let p = case_prepared(name, project, fusion, Some(ctx));
+    // `prepare` compiles for the CPU first (where the shader is E0501); recompile on `ctx`.
+    let mut opts = EngineOptions::new(project);
+    opts.play = true;
+    let mut p = prepare(&opts).unwrap();
+    p.compiler.reset();
+    p.compiler.set_fusion(fusion);
+    p.compiler
+        .set_gpu(Some(Arc::clone(ctx)), Latency::Synchronous);
+    p.swap = p.compiler.compile(&p.document, p.render_hz).unwrap();
     assert_eq!(p.show().backend, BackendKind::Gpu, "{name}");
     let fallbacks: Vec<_> = p
         .show()
@@ -205,7 +213,7 @@ fn field(ctx: LuxCtx) -> vec4<f32> {
 /// A Field shader evaluated per texel: `shader(uv) → field_to_tex → project` on the GPU equals
 /// the built-in `coords(uv) → vec_to_color → field_to_tex → project` on the CPU (both compute
 /// the texel's normalised position from the same texel table), at LOD 0 (bilinear) and through
-/// the GPU mip chain (LOD 1.5).
+/// the GPU mip chain (LOD 1.5); fused and unfused runs are bit-identical.
 #[test]
 fn field_shader_renders_into_a_texture() {
     let Some(devs) = devices("field_shader_renders_into_a_texture") else {
@@ -223,7 +231,11 @@ fn field_shader_renders_into_a_texture() {
                 (4, "lux.conv.project@1", proj(lod)),
                 (5, "lux.struct.graph_output@1", json!({})),
             ],
-            &[(1, "out", 3, "in"), (3, "out", 4, "in"), (4, "out", 5, "in")],
+            &[
+                (1, "out", 3, "in"),
+                (3, "out", 4, "in"),
+                (4, "out", 5, "in"),
+            ],
         );
         let [a, b] = uv_field();
         let cpu_p = project(
@@ -267,11 +279,10 @@ fn field_shader_renders_into_a_texture() {
                 assert_parity_with(&name, &cpu, &gpu, &tol);
                 runs.push(gpu);
             }
-            assert_parity_with(
-                &format!("field shader → texture fused == unfused, LOD {lod}, {target}"),
-                &runs[0],
-                &runs[1],
-                &|v| 2.0 * tol(v),
+            // Fusion must not change a shader's arithmetic (M1c-B1 §10.2).
+            assert_eq!(
+                runs[0], runs[1],
+                "field shader → texture, LOD {lod}, {target}: fused != unfused"
             );
         }
     }
@@ -287,7 +298,7 @@ fn field(ctx: LuxCtx) -> vec4<f32> {
 
 /// A Field shader reading a texture input: `field_to_tex → shader(lux_sample(src, uv))` on the
 /// GPU equals `field_to_tex → tex_as_field` on the CPU (`lux_sample` mirrors `sample_planes`,
-/// M1c-B1 §4.3), unfused and fused into the downstream kernel.
+/// M1c-B1 §4.3), unfused and fused into the downstream kernel (bit-identical).
 #[test]
 fn field_shader_samples_a_texture_input() {
     let Some(devs) = devices("field_shader_samples_a_texture_input") else {
@@ -349,11 +360,10 @@ fn field_shader_samples_a_texture_input() {
             assert_parity_with(&name, &cpu, &gpu, &tol);
             runs.push(gpu);
         }
-        assert_parity_with(
-            &format!("field shader samples a texture fused == unfused, {target}"),
-            &runs[0],
-            &runs[1],
-            &|v| 2.0 * tol(v),
+        // Fusion must not change a shader's arithmetic (M1c-B1 §10.2).
+        assert_eq!(
+            runs[0], runs[1],
+            "field shader samples a texture, {target}: fused != unfused"
         );
     }
 }
@@ -437,7 +447,8 @@ fn image_shader_in_a_texture_chain() {
         );
         for (target, ctx) in &devs {
             for fusion in [FusionMode::Off, FusionMode::On] {
-                let name = format!("image shader ({variant}) in a texture chain, {target} ({fusion:?})");
+                let name =
+                    format!("image shader ({variant}) in a texture chain, {target} ({fusion:?})");
                 let (p, plan) = gpu_case(&name, &gpu_p, fusion, ctx);
                 assert_eq!(p.show().graphs[0].shaders.len(), 1, "{name}");
                 // The Image pass is followed by its texture's mip chain.
@@ -447,7 +458,10 @@ fn image_shader_in_a_texture_chain() {
                     .position(|s| matches!(s, PlanStep::GpuPass { .. }))
                     .unwrap_or_else(|| panic!("{name}: no Image pass: {:?}", plan.steps));
                 assert!(
-                    matches!(plan.steps.get(pass + 1), Some(PlanStep::GenerateMips { .. })),
+                    matches!(
+                        plan.steps.get(pass + 1),
+                        Some(PlanStep::GenerateMips { .. })
+                    ),
                     "{name}: {:?}",
                     plan.steps
                 );
