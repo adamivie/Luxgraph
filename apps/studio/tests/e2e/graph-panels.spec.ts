@@ -146,8 +146,8 @@ test('07 §27.6 test 2: palette → ghost → solid; Field<Color> → Frame wire
 
   // The unconnected required input is reported by the engine.
   const gutter = page.getByRole('region', { name: 'Graph diagnostics' });
-  const toggle = gutter.getByRole('button', { name: /Diagnostics/ });
-  if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+  // An error opens the gutter by itself (it stays collapsed for notes only).
+  await expect(gutter.getByRole('button', { name: /Diagnostics/ })).toHaveAttribute('aria-expanded', 'true');
   await expect(gutter.getByText(/required input "in" is not connected/)).toBeVisible();
 
   // Wire Plasma (Field<Color>) → Blur (Frame) with the pointer: auto Rasterize, ▦ on the edge.
