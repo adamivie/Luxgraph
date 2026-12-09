@@ -41,7 +41,8 @@ use lux_core::rt::SlotState;
 use lux_render::blend_gpu::wgsl_library;
 use lux_render::gpu::scope::capture;
 use lux_render::gpu::{
-    FrameEncoder, GpuFrame, GpuRecorder, GpuValidationError, UploadBelt, rt::driver,
+    FrameEncoder, GpuContext, GpuFrame, GpuRecorder, GpuValidationError, UploadBelt, WarmGroup,
+    Warmup, rt::driver,
 };
 
 use crate::exec::MixerRt;
@@ -582,7 +583,124 @@ struct Built {
     meter: wgpu::ComputePipeline,
 }
 
+/// The mixer's kernels on one device: the sources are fixed, so they are created and executed
+/// once per device ([`GpuContext::pipelines`], `lux_render::gpu::warm`) on the compile side,
+/// shared by every [`MixerGpu`] built later, and never first used on Render.
+#[derive(Debug)]
+pub struct MixerPipelines {
+    /// composite, lerp, mask, epilogue, meter.
+    pipes: [wgpu::ComputePipeline; 5],
+    layouts: Layouts,
+}
+
+impl MixerPipelines {
+    /// `(label, main, layout entries)` of composite, lerp, mask, epilogue and meter.
+    fn specs() -> [(&'static str, &'static str, Vec<wgpu::BindGroupLayoutEntry>); 5] {
+        [
+            (
+                "lux.mixer.composite",
+                COMPOSITE_MAIN,
+                vec![
+                    storage(0, false),
+                    storage(1, false),
+                    storage(2, true),
+                    storage(3, true),
+                    uniform(4, COMPOSITE_UNIFORM),
+                ],
+            ),
+            (
+                "lux.mixer.lerp",
+                LERP_MAIN,
+                vec![
+                    storage(0, false),
+                    storage(1, false),
+                    storage(2, true),
+                    storage(3, true),
+                    uniform(4, LERP_UNIFORM),
+                ],
+            ),
+            (
+                "lux.mixer.mask",
+                MASK_MAIN,
+                vec![storage(0, false), storage(1, false), storage(2, true)],
+            ),
+            (
+                "lux.mixer.epilogue",
+                EPILOGUE_MAIN,
+                vec![
+                    storage(0, false),
+                    storage(1, false),
+                    uniform(2, EPILOGUE_UNIFORM),
+                ],
+            ),
+            (
+                "lux.mixer.meter",
+                METER_MAIN,
+                vec![
+                    storage(0, true),
+                    storage(1, true),
+                    storage(2, false),
+                    uniform(3, METER_UNIFORM),
+                ],
+            ),
+        ]
+    }
+
+    /// The device's set, created and warmed on first use (compile side; blocking then).
+    ///
+    /// # Errors
+    /// [`GpuValidationError`] when a pipeline does not compile.
+    pub fn shared(ctx: &GpuContext) -> Result<Arc<Self>, GpuValidationError> {
+        ctx.pipelines(Self::new)
+    }
+
+    fn new(ctx: &GpuContext) -> Result<Self, GpuValidationError> {
+        let device = &ctx.device;
+        let specs = Self::specs();
+        let made = capture(device, || {
+            specs
+                .each_ref()
+                .map(|(label, main, entries)| pipeline(device, label, main, entries))
+        })?;
+        let [
+            (composite, composite_l),
+            (lerp, lerp_l),
+            (mask, mask_l),
+            (epilogue, epilogue_l),
+            (meter, meter_l),
+        ] = made;
+        let set = Self {
+            pipes: [composite, lerp, mask, epilogue, meter],
+            layouts: Layouts {
+                composite: composite_l,
+                lerp: lerp_l,
+                mask: mask_l,
+                epilogue: epilogue_l,
+                meter: meter_l,
+            },
+        };
+        // Executed once here with scratch bindings; a failed warm-up is counted on the context
+        // (`warm_stats`) and leaves the pipelines valid.
+        let layouts = [
+            &set.layouts.composite,
+            &set.layouts.lerp,
+            &set.layouts.mask,
+            &set.layouts.epilogue,
+            &set.layouts.meter,
+        ];
+        let mut w = Warmup::new(ctx);
+        let recorded = set.pipes.iter().zip(layouts).zip(&specs).try_for_each(
+            |((p, layout), (_, _, entries))| w.compute(p, &[WarmGroup::scratch(layout, entries)]),
+        );
+        if recorded.is_ok() {
+            let _ = w.run();
+        }
+        Ok(set)
+    }
+}
+
 /// Bind group layouts of the mixer kernels.
+#[derive(Debug)]
 struct Layouts {
     composite: wgpu::BindGroupLayout,
     lerp: wgpu::BindGroupLayout,
@@ -633,21 +751,21 @@ fn write_words(staging: &mut [u8], slot: u32, words: [u32; 4]) {
 }
 
 impl MixerGpu {
-    /// Builds the pipelines, the mixer-owned frames, the uniform buffer and every bind group
-    /// (compile side; blocking). `sources[i]` is graph instance `i`'s exported frame (`None`:
+    /// Builds the mixer-owned frames, the uniform buffer and every bind group on the device's
+    /// shared, warmed [`MixerPipelines`] (compile side; blocking). `sources[i]` is graph instance `i`'s exported frame (`None`:
     /// not on the GPU; strips playing it are silent here, inserts running it pass through).
     /// `pixels` must match the frames.
     ///
     /// # Errors
     /// [`MixerGpuError`].
     pub fn new(
-        device: &wgpu::Device,
+        ctx: &GpuContext,
         program: Arc<MixerProgram>,
         pixels: u32,
         sources: Vec<Option<SourcePlanes>>,
     ) -> Result<Self, MixerGpuError> {
-        let frames = MixerFrames::new(device, &program, pixels);
-        Self::with_frames(device, program, pixels, sources, frames)
+        let frames = MixerFrames::new(&ctx.device, &program, pixels);
+        Self::with_frames(ctx, program, pixels, sources, frames)
     }
 
     /// [`new`](Self::new) with mixer frames built beforehand ([`MixerFrames::new`] for the same
@@ -656,7 +774,7 @@ impl MixerGpu {
     /// # Errors
     /// [`MixerGpuError`].
     pub fn with_frames(
-        device: &wgpu::Device,
+        ctx: &GpuContext,
         program: Arc<MixerProgram>,
         pixels: u32,
         sources: Vec<Option<SourcePlanes>>,
@@ -679,7 +797,11 @@ impl MixerGpu {
             }
         }
         let frames = frames.0;
-        let built = capture(device, || Self::build(device, &program, &sources, &frames))?;
+        let device = &ctx.device;
+        let pipelines = MixerPipelines::shared(ctx)?;
+        let built = capture(device, || {
+            Self::build(device, &pipelines, &program, &sources, &frames)
+        })?;
         let n_frames = frames.len();
         let strips = program.strips.len();
         let staging = vec![0u8; usize::try_from(built.uniforms.size()).unwrap_or(0)];
@@ -710,81 +832,19 @@ impl MixerGpu {
         })
     }
 
-    fn pipelines(device: &wgpu::Device) -> ([wgpu::ComputePipeline; 5], Layouts) {
-        let (composite, composite_l) = pipeline(
-            device,
-            "lux.mixer.composite",
-            COMPOSITE_MAIN,
-            &[
-                storage(0, false),
-                storage(1, false),
-                storage(2, true),
-                storage(3, true),
-                uniform(4, COMPOSITE_UNIFORM),
-            ],
-        );
-        let (lerp, lerp_l) = pipeline(
-            device,
-            "lux.mixer.lerp",
-            LERP_MAIN,
-            &[
-                storage(0, false),
-                storage(1, false),
-                storage(2, true),
-                storage(3, true),
-                uniform(4, LERP_UNIFORM),
-            ],
-        );
-        let (mask, mask_l) = pipeline(
-            device,
-            "lux.mixer.mask",
-            MASK_MAIN,
-            &[storage(0, false), storage(1, false), storage(2, true)],
-        );
-        let (epilogue, epilogue_l) = pipeline(
-            device,
-            "lux.mixer.epilogue",
-            EPILOGUE_MAIN,
-            &[
-                storage(0, false),
-                storage(1, false),
-                uniform(2, EPILOGUE_UNIFORM),
-            ],
-        );
-        let (meter, meter_l) = pipeline(
-            device,
-            "lux.mixer.meter",
-            METER_MAIN,
-            &[
-                storage(0, true),
-                storage(1, true),
-                storage(2, false),
-                uniform(3, METER_UNIFORM),
-            ],
-        );
-        (
-            [composite, lerp, mask, epilogue, meter],
-            Layouts {
-                composite: composite_l,
-                lerp: lerp_l,
-                mask: mask_l,
-                epilogue: epilogue_l,
-                meter: meter_l,
-            },
-        )
-    }
-
     #[allow(
         clippy::too_many_lines,
         reason = "one linear walk of the op list building its GPU resources"
     )]
     fn build(
         device: &wgpu::Device,
+        pipelines: &MixerPipelines,
         program: &MixerProgram,
         sources: &[Option<SourcePlanes>],
         frames: &[GpuFrame],
     ) -> Built {
-        let ([composite, lerp, mask, epilogue, meter], layouts) = Self::pipelines(device);
+        let [composite, lerp, mask, epilogue, meter] = pipelines.pipes.clone();
+        let layouts = &pipelines.layouts;
         let meters_on = program.master.meters;
         let strips = program.strips.len();
 

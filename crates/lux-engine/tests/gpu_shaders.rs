@@ -657,7 +657,7 @@ fn directive_only_edit_hits_the_pipeline_cache() {
                 },
             )
             .unwrap();
-            cache.get_or_create(&ctx.device, &wk, &caps).unwrap();
+            cache.get_or_create(&ctx, &wk, &caps).unwrap();
         }
     };
     compile_kernels(FIELD);

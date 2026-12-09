@@ -14,15 +14,17 @@
 //!
 //! **Owner:** texture agent.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use lux_graph::plan::ResSlot;
 
 use crate::blend::BlendMode;
 
+use super::device::GpuContext;
 use super::encoder::{FrameEncoder, workgroups};
 use super::executor::{GpuBuildError, GpuPass, GpuPassBuilder, PassBuildCx};
 use super::scope;
+use super::warm::{WarmGroup, Warmup};
 
 /// Offset value meaning "this param does not exist" (the CPU default applies).
 pub const NO_PARAM: u32 = u32::MAX;
@@ -109,10 +111,88 @@ pub struct BlendPassDesc {
     pub opacity_offset: u32,
 }
 
+/// The device-wide blend pipeline: the kernel source is the same for every `comp.blend`, so it
+/// is created and warmed once per device ([`GpuContext::pipelines`], [`super::warm`]) instead
+/// of once per pass and build.
+#[derive(Debug)]
+struct BlendPipeline {
+    pipeline: wgpu::ComputePipeline,
+    /// Group 0 (params, cfg) and group 1 (a, b, out planes).
+    layouts: [wgpu::BindGroupLayout; 2],
+}
+
+impl BlendPipeline {
+    /// Layout entries of groups 0 and 1 (see [`source`]).
+    fn entries() -> [Vec<wgpu::BindGroupLayoutEntry>; 2] {
+        let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let read = wgpu::BufferBindingType::Storage { read_only: true };
+        let write = wgpu::BufferBindingType::Storage { read_only: false };
+        [
+            vec![buffer(0, read), buffer(1, wgpu::BufferBindingType::Uniform)],
+            vec![
+                buffer(0, read),
+                buffer(1, read),
+                buffer(2, read),
+                buffer(3, read),
+                buffer(4, write),
+                buffer(5, write),
+            ],
+        ]
+    }
+
+    /// Creates and warms the pipeline (Compiler / Worker; blocking).
+    fn new(ctx: &GpuContext) -> Result<Self, scope::GpuValidationError> {
+        let device = &ctx.device;
+        let entries = Self::entries();
+        let made = scope::capture(device, || {
+            let layouts = [0, 1].map(|g| {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("lux.blend.graph"),
+                    entries: &entries[g],
+                })
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("lux.blend.graph"),
+                bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1])],
+                immediate_size: 0,
+            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("lux.blend.graph"),
+                source: wgpu::ShaderSource::Wgsl(source().into()),
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("lux.blend.graph"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+            Self { pipeline, layouts }
+        })?;
+        // A failed warm-up is counted on the context and leaves the pipeline valid.
+        let mut w = Warmup::new(ctx);
+        let groups = [0, 1].map(|g| WarmGroup::scratch(&made.layouts[g], &entries[g]));
+        if w.compute(&made.pipeline, &groups).is_ok() {
+            let _ = w.run();
+        }
+        Ok(made)
+    }
+}
+
 /// The built blend dispatch (bind groups for both feedback parities).
 #[derive(Debug)]
 pub struct BlendPass {
-    pipeline: wgpu::ComputePipeline,
+    pipeline: Arc<BlendPipeline>,
     g0: wgpu::BindGroup,
     io: [wgpu::BindGroup; 2],
     groups: u32,
@@ -137,19 +217,11 @@ impl GpuPassBuilder for BlendPassDesc {
         let d = *self;
         let device = &cx.ctx.device;
         let n = cx.pixels;
+        let pipeline = cx
+            .ctx
+            .pipelines(BlendPipeline::new)
+            .map_err(GpuBuildError::Gpu)?;
         let built = scope::capture(device, || {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("lux.blend.graph"),
-                source: wgpu::ShaderSource::Wgsl(source().into()),
-            });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("lux.blend.graph"),
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
             let cfg_words: [u32; 8] = [
                 d.mode_offset,
                 d.opacity_offset,
@@ -178,9 +250,9 @@ impl GpuPassBuilder for BlendPassDesc {
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             });
-            (pipeline, cfg, dummy)
+            (cfg, dummy)
         })?;
-        let (pipeline, cfg, dummy) = built;
+        let (cfg, dummy) = built;
         let frames = |slot: Option<ResSlot>, parity: usize| -> Result<_, GpuBuildError> {
             Ok(match slot {
                 Some(s) => {
@@ -201,7 +273,7 @@ impl GpuPassBuilder for BlendPassDesc {
             let (g0p, g1) = scope::capture(device, || {
                 let g0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("lux.blend.uniforms"),
-                    layout: &pipeline.get_bind_group_layout(0),
+                    layout: &pipeline.layouts[0],
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -223,7 +295,7 @@ impl GpuPassBuilder for BlendPassDesc {
                     .collect();
                 let g1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("lux.blend.io"),
-                    layout: &pipeline.get_bind_group_layout(1),
+                    layout: &pipeline.layouts[1],
                     entries: &entries,
                 });
                 (g0, g1)
@@ -278,7 +350,7 @@ impl GpuPass for BlendPass {
                 label: None,
                 timestamp_writes,
             });
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(&pipeline.pipeline);
             pass.set_bind_group(0, g0, &[]);
             pass.set_bind_group(1, io, &[]);
             pass.dispatch_workgroups(groups, 1, 1);

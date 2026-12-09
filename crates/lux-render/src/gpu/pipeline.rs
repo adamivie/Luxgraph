@@ -1,5 +1,7 @@
 //! Compute pipeline cache (02 §6.14). In-memory, keyed by [`PipelineKey`]; pipelines are created
-//! on Workers fanned out by the compile job, never on Render.
+//! on Workers fanned out by the compile job, never on Render, and executed once there with
+//! scratch bindings ([`super::warm`]) so a driver that finishes its compile on first use
+//! (lavapipe's LLVM JIT) does so before Render records the pipeline.
 //!
 //! # Binding contract (codegen ↔ executor)
 //!
@@ -38,7 +40,9 @@ use lux_graph::wgsl::WgslKernel;
 use lux_graph::wgsl::abi::{self, IoBinding};
 use wgpu::naga;
 
+use super::device::GpuContext;
 use super::scope::{self, GpuValidationError};
+use super::warm::{WarmGroup, Warmup};
 
 /// `blake3(wgsl ‖ layout ‖ caps)`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -157,6 +161,9 @@ pub struct ReflectedBinding {
     pub name: String,
     /// Kind.
     pub kind: BindingKind,
+    /// Minimum size in bytes of a buffer binding as the shader declares it (naga layout; for a
+    /// runtime-sized array one element); 0 for textures and samplers.
+    pub min_size: u64,
 }
 
 /// What a kernel's WGSL declares (naga reflection; no device needed).
@@ -361,10 +368,17 @@ pub fn reflect(
                 )));
             }
         };
+        let min_size = match var.space {
+            naga::AddressSpace::Uniform | naga::AddressSpace::Storage { .. } => {
+                u64::from(inner.size(module.to_ctx()))
+            }
+            _ => 0,
+        };
         groups[group].push(ReflectedBinding {
             binding: rb.binding,
             name,
             kind,
+            min_size,
         });
     }
     for g in &mut groups {
@@ -480,6 +494,66 @@ impl CompiledKernel {
             abi::GROUP_IO => Some(&self.io_layout),
             _ => None,
         }
+    }
+
+    /// Executes the pipeline once (`1 × 1 × 1` dispatch) with scratch bindings sized from the
+    /// reflection ([`super::warm`]). [`PipelineCache::get_or_create`] does this for every
+    /// pipeline it creates. Worker thread; blocking.
+    ///
+    /// # Errors
+    /// [`GpuValidationError`] when wgpu rejects the warm-up (the pipeline stays valid).
+    pub fn warm(&self, ctx: &GpuContext) -> Result<(), GpuValidationError> {
+        let mut w = Warmup::new(ctx);
+        self.record_warm(&mut w, &[])?;
+        w.run()
+    }
+
+    /// Records one `1 × 1 × 1` dispatch into `w` with scratch bindings, except group 2's
+    /// `io_textures` (live sampled texture views and samplers of one bind site, see
+    /// [`WarmGroup::bound`]). Build side.
+    ///
+    /// # Errors
+    /// [`GpuValidationError::Layout`] for a binding the warm-up cannot fake or a live entry
+    /// that is not a sampled texture view or sampler.
+    pub fn record_warm(
+        &self,
+        w: &mut Warmup<'_>,
+        io_textures: &[wgpu::BindGroupEntry<'_>],
+    ) -> Result<(), GpuValidationError> {
+        let entries: [Vec<wgpu::BindGroupLayoutEntry>; 3] = std::array::from_fn(|g| {
+            self.reflection.groups[g]
+                .iter()
+                .map(|b| wgpu::BindGroupLayoutEntry {
+                    binding: b.binding,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: match b.kind.layout_type() {
+                        // The shader's own minimum (fixed-size arrays and structs).
+                        wgpu::BindingType::Buffer {
+                            ty,
+                            has_dynamic_offset,
+                            min_binding_size,
+                        } => wgpu::BindingType::Buffer {
+                            ty,
+                            has_dynamic_offset,
+                            min_binding_size: min_binding_size
+                                .or(wgpu::BufferSize::new(b.min_size)),
+                        },
+                        other => other,
+                    },
+                    count: None,
+                })
+                .collect()
+        });
+        let groups = [
+            WarmGroup::scratch(&self.uniform_layout, &entries[0]),
+            WarmGroup::scratch(&self.pixel_layout, &entries[1]),
+            WarmGroup {
+                layout: &self.io_layout,
+                entries: &entries[2],
+                bound: io_textures,
+            },
+        ];
+        w.compute(&self.pipeline, &groups)
     }
 
     /// Compiles `kernel` on `device` without caching (Worker thread; blocking).
@@ -600,16 +674,19 @@ impl PipelineCache {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Get or create the pipeline for `kernel`.
+    /// Get or create the pipeline for `kernel`. A created pipeline is executed once with
+    /// scratch bindings before it is returned ([`CompiledKernel::warm`]), so the driver's
+    /// first-use work never lands on Render.
     ///
     /// # Errors
     /// [`GpuValidationError`] (reported as `E0701` via the kernel's source map).
     pub fn get_or_create(
         &self,
-        device: &wgpu::Device,
+        ctx: &GpuContext,
         kernel: &WgslKernel,
         caps: &EngineCaps,
     ) -> Result<Arc<CompiledKernel>, GpuValidationError> {
+        let device = &ctx.device;
         let key = PipelineKey::of(kernel, caps);
         let generation = self.generation.load(Ordering::Relaxed);
         {
@@ -624,8 +701,11 @@ impl PipelineCache {
                 return Ok(Arc::clone(&e.kernel));
             }
         }
-        // Create outside the lock: other Workers keep using the cache meanwhile.
-        let created = Arc::new(CompiledKernel::create(device, kernel, caps)?);
+        // Create (and warm) outside the lock: other Workers keep using the cache meanwhile.
+        let created = CompiledKernel::create(device, kernel, caps)?;
+        // A failed warm-up is counted on the context (`warm_stats`); the pipeline stays valid.
+        let _ = created.warm(ctx);
+        let created = Arc::new(created);
         self.misses.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.lock();
         if inner.device.as_ref() != Some(device) {

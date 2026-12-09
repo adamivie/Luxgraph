@@ -108,6 +108,28 @@ impl MipChain {
         })
     }
 
+    /// Records one draw per level `k ≥ 1` of `texture` into `w` reading level `k − 1` itself
+    /// (the texture is only sampled; the target is scratch, see [`super::warm`]), so the
+    /// driver's per-texture first-use work happens on the build side. Build side.
+    ///
+    /// # Errors
+    /// [`GpuValidationError::Layout`] when the pipeline cannot be warmed.
+    pub fn record_warm(
+        pipeline: &FullscreenPipeline,
+        texture: &wgpu::Texture,
+        w: &mut super::Warmup<'_>,
+    ) -> Result<(), GpuValidationError> {
+        for k in 1..texture.mip_level_count() {
+            let src = raster::level_view(texture, k - 1);
+            let entry = [wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&src),
+            }];
+            pipeline.warm_with(w, &[&entry])?;
+        }
+        Ok(())
+    }
+
     /// Mip levels this chain writes (`levels − 1`).
     #[must_use]
     pub fn len(&self) -> usize {

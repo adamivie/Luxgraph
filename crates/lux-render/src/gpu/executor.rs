@@ -134,20 +134,10 @@ impl SystemKernels {
         let source =
             SANITIZE_WGSL.replace("FRAME_MAX", &format!("{:.1}", lux_graph::params::FRAME_MAX));
         scope::capture(device, || {
-            let entry = |binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            };
             let sanitize_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("lux.sys.sanitize"),
-                    entries: &[entry(0), entry(1)],
+                    entries: &Self::sanitize_entries(),
                 });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("lux.sys.sanitize"),
@@ -178,6 +168,43 @@ impl SystemKernels {
                 mip: super::texture::mip_pipeline(device)?,
             })
         })
+    }
+
+    /// Layout entries of the sanitize kernel (rgbw rw, alpha rw).
+    fn sanitize_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+        let entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        [entry(0), entry(1)]
+    }
+
+    /// Executes every built-in pipeline once with scratch bindings ([`super::warm`]); called
+    /// by [`GpuContext::system_kernels`](super::GpuContext::system_kernels) on creation.
+    /// Blocking; never on Render.
+    ///
+    /// # Errors
+    /// [`GpuValidationError`] when wgpu rejects the warm-up (the kernels stay valid).
+    pub fn warm(&self, ctx: &GpuContext) -> Result<(), GpuValidationError> {
+        let mut w = super::Warmup::new(ctx);
+        let sanitize = Self::sanitize_entries();
+        w.compute(
+            &self.sanitize,
+            &[super::WarmGroup::scratch(&self.sanitize_layout, &sanitize)],
+        )?;
+        let gather = super::remap::layout_entries();
+        w.compute(
+            &self.gather,
+            &[super::WarmGroup::scratch(&self.gather_layout, &gather)],
+        )?;
+        self.mip.warm(&mut w)?;
+        w.run()
     }
 }
 
@@ -1231,6 +1258,61 @@ impl GpuGraphRuntime {
             }
         }
 
+        // First use of every texture-reading pipeline with the textures and sampler it reads
+        // at its bind site ([`super::warm`]; buffers and storage targets stay scratch, so no
+        // live resource is written): drivers may specialise texture functions on texture and
+        // sampler state, which the pipeline cache's scratch warm-up cannot know.
+        let mut warm = super::Warmup::new(ctx);
+        let mut warm_ok = true;
+        for (ki, k) in kernels.iter().enumerate() {
+            if !k.io.contains(&IoBinding::TextureIn) {
+                continue;
+            }
+            let texel_buf = texel_copies
+                .get(ki)
+                .and_then(Option::as_ref)
+                .map(|c| &c.buffer);
+            let bound = Self::io_bound(
+                k, &resolver, &states, &buffers, swap_pairs, 0, texel_buf, &unbound,
+            )?;
+            let textures: Vec<wgpu::BindGroupEntry<'_>> = io_entries(&bound, &sampler)
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e.resource,
+                        wgpu::BindingResource::TextureView(_) | wgpu::BindingResource::Sampler(_)
+                    )
+                })
+                .collect();
+            // Storage texture views are written by the kernel: never live.
+            let storage: Vec<u32> = textures
+                .iter()
+                .filter(|e| {
+                    k.kernel.reflection.groups[abi::GROUP_IO as usize]
+                        .iter()
+                        .any(|b| {
+                            b.binding == e.binding
+                                && matches!(b.kind, BindingKind::StorageTexture { .. })
+                        })
+                })
+                .map(|e| e.binding)
+                .collect();
+            let sampled: Vec<wgpu::BindGroupEntry<'_>> = textures
+                .into_iter()
+                .filter(|e| !storage.contains(&e.binding))
+                .collect();
+            warm_ok &= k.kernel.record_warm(&mut warm, &sampled).is_ok();
+        }
+        for (slot, _) in &mips {
+            if let Ok(Resolved::Res(GpuResource::Texture(t, _))) = resolver.resolve(*slot) {
+                warm_ok &= super::texture::MipChain::record_warm(&system.mip, t, &mut warm).is_ok();
+            }
+        }
+        if warm_ok {
+            // Counted on the context (`warm_stats`); a rejected warm-up leaves the runtime valid.
+            let _ = warm.run();
+        }
+
         // Level clears of texture resources a step may clear (texel kernel outputs, Clear).
         let mut tex_clears: Vec<(ResSlot, super::texture::TextureClear)> = Vec::new();
         for step in &plan.steps {
@@ -1351,13 +1433,30 @@ impl GpuGraphRuntime {
         unbound: &Unbound<'_>,
     ) -> Result<wgpu::BindGroup, GpuBuildError> {
         // Resolve first (views must outlive the entries).
-        enum Bound<'a> {
-            Frame(&'a GpuFrame),
-            Buffer(&'a wgpu::Buffer),
-            Sampled(&'a wgpu::TextureView),
-            Storage(wgpu::TextureView),
-        }
-        let mut bound: Vec<Bound<'_>> = Vec::with_capacity(k.io.len());
+        let bound = Self::io_bound(
+            k, resolver, states, buffers, swap_pairs, parity, texel_buf, unbound,
+        )?;
+        let entries = io_entries(&bound, sampler);
+        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lux.bg.io"),
+            layout: &k.kernel.io_layout,
+            entries: &entries,
+        }))
+    }
+
+    /// The resources of kernel `k`'s group 2 for `parity`, in `k.io` order.
+    #[allow(clippy::too_many_arguments)]
+    fn io_bound<'a>(
+        k: &KernelBinding,
+        resolver: &'a Resolver<'_>,
+        states: &'a [(StateKey, GpuResource)],
+        buffers: &'a [wgpu::Buffer],
+        swap_pairs: &[(ResSlot, ResSlot)],
+        parity: usize,
+        texel_buf: Option<&'a wgpu::Buffer>,
+        unbound: &Unbound<'a>,
+    ) -> Result<Vec<Bound<'a>>, GpuBuildError> {
+        let mut bound: Vec<Bound<'a>> = Vec::with_capacity(k.io.len());
         for (io, r) in k.io.iter().zip(k.refs.iter()) {
             if *io == IoBinding::TexelBuf {
                 let buf = texel_buf.ok_or_else(|| GpuBuildError::Resource {
@@ -1436,53 +1535,7 @@ impl GpuGraphRuntime {
                 _ => return Err(bad("resource kind does not match the binding")),
             });
         }
-        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(bound.len() * 2);
-        let mut binding = 0u32;
-        for b in &bound {
-            match b {
-                Bound::Frame(f) => {
-                    entries.push(wgpu::BindGroupEntry {
-                        binding,
-                        resource: f.rgbw.as_entire_binding(),
-                    });
-                    entries.push(wgpu::BindGroupEntry {
-                        binding: binding + 1,
-                        resource: f.alpha.as_entire_binding(),
-                    });
-                    binding += 2;
-                }
-                Bound::Buffer(buf) => {
-                    entries.push(wgpu::BindGroupEntry {
-                        binding,
-                        resource: buf.as_entire_binding(),
-                    });
-                    binding += 1;
-                }
-                Bound::Sampled(v) => {
-                    entries.push(wgpu::BindGroupEntry {
-                        binding,
-                        resource: wgpu::BindingResource::TextureView(v),
-                    });
-                    entries.push(wgpu::BindGroupEntry {
-                        binding: binding + 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    });
-                    binding += 2;
-                }
-                Bound::Storage(v) => {
-                    entries.push(wgpu::BindGroupEntry {
-                        binding,
-                        resource: wgpu::BindingResource::TextureView(v),
-                    });
-                    binding += 1;
-                }
-            }
-        }
-        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lux.bg.io"),
-            layout: &k.kernel.io_layout,
-            entries: &entries,
-        }))
+        Ok(bound)
     }
 
     /// The staged uniform block (ParamBlock, derived values and controls as codegen lays them
@@ -1889,4 +1942,62 @@ impl GpuRecorder for GpuGraphRuntime {
             self.parity ^= 1;
         }
     }
+}
+
+/// One resolved group-2 resource of a kernel ([`GpuGraphRuntime::io_bound`]).
+enum Bound<'a> {
+    Frame(&'a GpuFrame),
+    Buffer(&'a wgpu::Buffer),
+    Sampled(&'a wgpu::TextureView),
+    Storage(wgpu::TextureView),
+}
+
+/// The group-2 bind group entries of `bound` (bindings expand as [`super::pipeline::io_expansion`]).
+fn io_entries<'b>(
+    bound: &'b [Bound<'_>],
+    sampler: &'b wgpu::Sampler,
+) -> Vec<wgpu::BindGroupEntry<'b>> {
+    let mut entries: Vec<wgpu::BindGroupEntry<'b>> = Vec::with_capacity(bound.len() * 2);
+    let mut binding = 0u32;
+    for b in bound {
+        match b {
+            Bound::Frame(f) => {
+                entries.push(wgpu::BindGroupEntry {
+                    binding,
+                    resource: f.rgbw.as_entire_binding(),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: binding + 1,
+                    resource: f.alpha.as_entire_binding(),
+                });
+                binding += 2;
+            }
+            Bound::Buffer(buf) => {
+                entries.push(wgpu::BindGroupEntry {
+                    binding,
+                    resource: buf.as_entire_binding(),
+                });
+                binding += 1;
+            }
+            Bound::Sampled(v) => {
+                entries.push(wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::TextureView(v),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: binding + 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                });
+                binding += 2;
+            }
+            Bound::Storage(v) => {
+                entries.push(wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::TextureView(v),
+                });
+                binding += 1;
+            }
+        }
+    }
+    entries
 }

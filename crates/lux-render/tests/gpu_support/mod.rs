@@ -329,7 +329,7 @@ pub fn caps(gpu: &GpuContext) -> EngineCaps {
 #[must_use]
 pub fn compile(gpu: &GpuContext, cache: &PipelineCache, k: &WgslKernel) -> Arc<CompiledKernel> {
     cache
-        .get_or_create(&gpu.device, k, &caps(gpu))
+        .get_or_create(gpu, k, &caps(gpu))
         .unwrap_or_else(|e| panic!("pipeline: {e}"))
 }
 
