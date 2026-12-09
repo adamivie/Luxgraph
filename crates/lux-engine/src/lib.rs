@@ -9,6 +9,7 @@
 //! [`ShowSwap`], [`RtState`](render::RtState). [`Engine`] is the library form of
 //! `lux-engine run`; [`Offline`] drives the same Render tick from the calling thread.
 
+pub mod adapter_profile;
 pub mod backend;
 pub mod bench;
 pub mod cli;

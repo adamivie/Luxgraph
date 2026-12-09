@@ -159,6 +159,16 @@ jobs:
             --seconds 20 --warmup 3 \
             --require-adapter hardware --require-adapter virtual \
             --json bench/bench.json --markdown bench/bench.md
+      # Diagnostic, never a gate: what this adapter charges per dispatch, per compute pass, per
+      # submit and per byte (host-timed, median of 41 rounds; the paravirtual Apple GPU has no
+      # timestamp queries). Runs after the bench so it cannot disturb it.
+      - name: Adapter profile (diagnostic)
+        if: ${{ !cancelled() && (matrix.require || steps.probe.outputs.class == 'hardware' || steps.probe.outputs.class == 'virtual') }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          ./target/release/lux-engine --log warn bench --adapter-profile --gpu auto \
+            --json bench/adapter-profile.json --markdown bench/adapter-profile.md
       - name: Other macOS jobs during the measurement
         if: ${{ always() && runner.os == 'macOS' && hashFiles('bench/quiet-wait.json') != '' }}
         env:
@@ -177,6 +187,8 @@ jobs:
           echo >> "$GITHUB_STEP_SUMMARY"
           cat bench/quiet.md >> "$GITHUB_STEP_SUMMARY" || true
           cat bench/bench.md >> "$GITHUB_STEP_SUMMARY" || true
+          echo >> "$GITHUB_STEP_SUMMARY"
+          cat bench/adapter-profile.md >> "$GITHUB_STEP_SUMMARY" || true
       - name: Upload the report
         if: always()
         uses: actions/upload-artifact@v4

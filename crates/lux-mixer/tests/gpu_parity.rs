@@ -128,8 +128,8 @@ fn sums_beyond_the_f16_range_match_the_cpu() {
     let slots = h.slots.clone();
     let got = gpu_frame(&gpu, &h, &src, &cx, &slots);
     assert_eq!(
-        cpu[0][0],
-        lux_graph::params::FRAME_MAX,
+        cpu[0][0].to_bits(),
+        lux_graph::params::FRAME_MAX.to_bits(),
         "the CPU clamps the sum"
     );
     for k in 0..5 {

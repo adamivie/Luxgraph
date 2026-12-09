@@ -477,6 +477,9 @@ impl Scenario {
 /// [`EngineError::BenchBudget`] when a budget is missed or the adapter is not of a required
 /// class; other [`EngineError`]s when a scenario cannot be loaded or started.
 pub fn bench(args: &BenchArgs, rt_setup: String) -> Result<(), EngineError> {
+    if args.adapter_profile {
+        return adapter_profile(args);
+    }
     let mut scenarios: Vec<Scenario> = args
         .project
         .iter()
@@ -1692,6 +1695,31 @@ fn rig_stage(pixels: u32) -> (serde_json::Value, serde_json::Value, serde_json::
         "controller_order": controller_ids,
     });
     (props, controllers, stage)
+}
+
+/// `bench --adapter-profile`: profiles the adapter `--gpu` selects (see
+/// [`crate::adapter_profile`]). Fails only without a GPU.
+fn adapter_profile(args: &BenchArgs) -> Result<(), EngineError> {
+    let Some(opts) = crate::engine::gpu_options(args.gpu) else {
+        return Err(EngineError::Usage(
+            "--adapter-profile needs a GPU (not --gpu off)".into(),
+        ));
+    };
+    let ctx = lux_render::gpu::GpuContext::new(&opts)
+        .map_err(|e| EngineError::Usage(format!("--adapter-profile: no GPU adapter: {e}")))?;
+    tracing::info!(adapter = %ctx.describe(), "bench: adapter profile");
+    let p = crate::adapter_profile::run(&ctx);
+    let md = crate::adapter_profile::markdown(&p);
+    if let Some(path) = &args.json {
+        let text = serde_json::to_string_pretty(&p)
+            .map_err(|e| EngineError::io("serialising the report", std::io::Error::other(e)))?;
+        write_file(path, &text)?;
+    }
+    if let Some(path) = &args.markdown {
+        write_file(path, &md)?;
+    }
+    println!("{md}");
+    Ok(())
 }
 
 #[cfg(test)]

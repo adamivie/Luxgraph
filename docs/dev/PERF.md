@@ -133,6 +133,27 @@ Exit status: 0 when every check of every scenario passed (and the adapter requir
 None of these is dedicated GPU hardware, so the **hardware** column above has never been
 exercised in CI. The numbers taken so far are in M1d-VERIFICATION.md §C.
 
+### Adapter profile (`bench --adapter-profile`, diagnostic)
+
+Where an adapter has no timestamp queries, a GPU frame cannot be split into fixed cost and
+bandwidth. `lux-engine bench --adapter-profile [--json F] [--markdown F]` measures the adapter
+directly instead, host-timed from `queue.submit` to `on_submitted_work_done`, median of 41
+rounds after 5 warm-up rounds per case:
+
+* an empty one-workgroup dispatch recorded N = 1, 8, 32, 64 times: as N dispatches in one
+  compute pass, as N one-dispatch passes in one command buffer, and as N one-dispatch submits.
+  The least-squares slope over N is the **cost per dispatch, per pass and per submit**; the
+  N = 1 time is the empty round trip;
+* a buffer copy and a read + write kernel at 3, 12, 24 and 48 MB. The slope over size, with
+  the read and the write both counted, is the **effective GB/s** (fixed cost excluded); each
+  size's time is listed too;
+* the host cost of `create_command_encoder` + `finish` with the queue idle.
+
+The GPU perf job runs it after the engine bench on the macOS and Windows runners and adds it
+to the job summary and the `engine-bench-*` artifact (`adapter-profile.{json,md}`). It never
+fails the job. It is how plan changes are weighed between dispatch count and bytes on the
+runner.
+
 ### Local reference (software, not GPU evidence)
 
 This container (4 cores, lavapipe = llvmpipe 20.1.2 on Vulkan, Mesa 25.2.8), release build,

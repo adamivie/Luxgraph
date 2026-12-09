@@ -102,6 +102,11 @@ pub struct BenchArgs {
     /// Keep the generated rig projects (their paths are logged).
     #[arg(long)]
     pub keep_rigs: bool,
+    /// Instead of scenarios, profile the GPU adapter: fixed cost per dispatch, per compute
+    /// pass and per submit, and effective copy / kernel bandwidth (diagnostic, never fails on
+    /// the numbers; `--json` / `--markdown` take its report).
+    #[arg(long, conflicts_with_all = ["project", "rig", "serve"])]
+    pub adapter_profile: bool,
     /// Serve the engine (API and Studio build, loopback) while the one scenario runs, and
     /// measure it with the Studio's 3D preview attached, as the app runs (docs/dev/PERF.md
     /// §4). Prints `LUX-BENCH {json}` lines on stdout: `serving` (URL and a viewer token),
