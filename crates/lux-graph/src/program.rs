@@ -78,6 +78,10 @@ pub enum Step {
         frame_out: Option<u16>,
         /// Control output registers (in control-output order).
         controls_out: SmallVec<[u16; 2]>,
+        /// The node's GPU lowering ([`crate::node::CpuNode::gpu_lowering`]): on the GPU
+        /// backend the step is a node-encoded GPU pass (its control part, `prepare`, runs on
+        /// the CPU), not a CPU-partition step plus upload.
+        gpu: Option<Arc<crate::node::GpuLowering>>,
     },
     /// Built-in operation (`comp.blend`).
     Builtin {

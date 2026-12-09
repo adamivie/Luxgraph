@@ -1800,7 +1800,7 @@ pub enum MediaStatus { Ok, Eof, Stalled, Lost(&'static str) }
 | `gen.sparkle` | Field·Color | density (per second per pixel), decay (s), color/palette, peak | K | P (per-pixel energy, `StateLoad/Store` inline) | M0 |
 | `gen.noise` | Field·Color | type (simplex/perlin/value/worley), scale, octaves (structural), lacunarity, gain, speed (time axis), gradient | K | N | M0 (CPU), M1 (GPU) |
 | `gen.plasma` | Field·Color | scale, complexity (1–4 terms, structural), speed, palette | K | N | M1 |
-| `gen.fire` | Texture (canvas) or PixelSignal (per-strand, "upward along strand") | cooling, sparking, height, palette (fire default), wind | G/C (heat diffusion on a grid, Texels domain or per-strand array) | P/T | M1 |
+| `gen.fire` | Texture (canvas) or PixelSignal (per-strand, "upward along strand") | cooling, sparking, height, palette (fire default), wind | G/C (heat diffusion on a grid, Texels domain or per-strand array). M1 ships the per-strand PixelSignal form: a CPU node with a GPU lowering (one invocation per strand and step, then one per pixel for the palette; its control part runs on the CPU). Both arms draw from a counter-based hash RNG keyed by seed, step counter and strand (salted by the emitter's document id), so they produce the same output for the same seed and frame | N + P (step clock; per-pixel heat, carried across recompiles and remapped with its pixels, §8.5)/T | M1 |
 | `gen.bars` | Field·Color | count, direction (axis or angle), width, softness, palette, motion (scroll/bounce/compress) | K | N | M1 |
 | `gen.strobe_gen` | Field·Color | rate (beats), duty, color | K | N | M1 |
 | `gen.text` | Texture | text, font asset, size, color, align, scroll (none/left/up), speed, outline | G/C + Worker raster | T (atlas) | M2 |

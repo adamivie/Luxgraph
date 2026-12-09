@@ -49,12 +49,14 @@ open: the numbers include its overhead, and GPU frame times come from timestamp 
 
 **The rigs.** `--rig N` copies `--rig-content` (default neon-garden: plasma, hue shift,
 a linked subgraph, `fx.trails` feedback, blur, field→texture projection, two WGSL shader
-nodes, an insert chain, a return bus with an insert, scoped tracks, and the CPU-only
-`gen.fire`) onto a generated stage: 128 × 128 matrices tagged `matrix` and 1 000-pixel lines
+nodes, an insert chain, a return bus with an insert, scoped tracks, and `gen.fire`) onto a generated stage: 128 × 128 matrices tagged `matrix` and 1 000-pixel lines
 tagged `roofline` (about 1/16 of the pixels), exactly N pixels, every pixel patched to DDP so
-the colour pass and output encode run for all of them. neon-garden's `gen.fire` has no GPU
-lowering: its instance runs on the CPU and is uploaded each tick (the report lists this
-`I01-GPU-FALLBACK`); it is part of the content on purpose (a real show mixes both).
+the colour pass and output encode run for all of them. neon-garden's `gen.fire` is a CPU
+node with a GPU lowering (`gpu/fire_pass.rs`: one invocation per strand and step, its heat in a
+per-pixel state buffer); only its few control scalars are computed on the CPU, so the content
+runs wholly on the GPU and the report lists no `I01-GPU-FALLBACK`. Before that lowering the
+fire instance ran its whole frame on the CPU and uploaded it each tick (about 20 B/px, which
+cost ~19 / 42 ms p50 / p99 of `controls` at 1 M px on macOS 15).
 
 ### Reading the report
 
@@ -70,7 +72,7 @@ Per scenario, for the measured window (and separately for the warm-up):
 | `held` | ticks that presented the previous GPU frame (`FrameFlags::GPU_HELD`): the newest master download had not completed. Render never waits for the GPU (01 §8.4), so this is how a GPU slower than 60 Hz shows up |
 | `gpu_behind` | ticks that submitted no GPU work because every master download was still in flight (backpressure, `FrameFlags::GPU_BEHIND`). Such a tick has nothing new to present, so it is also held |
 | `fresh_fps` | `(ticks − held) / seconds`: the rate of new frames reaching the colour pass |
-| `gpu_section_ms` | host wall time of the GPU tick's sections: `controls` (control parts, CPU partitions such as `gen.fire` and CPU-fallback instances with their uploads), `encoder` (command-encoder creation), `record` (graphs, mixer, readback copies), `submit`, `consume` (download consume and unpack, meters, taps), then three parts of `consume`: `consume.copy` (the master download's copy out of its mapped staging buffer), `consume.unmap`, `consume.unpack` (into the CPU master); the parts are zero on a tick that delivered no download |
+| `gpu_section_ms` | host wall time of the GPU tick's sections: `controls` (control parts, including those of GPU-lowered CPU nodes such as `gen.fire`; CPU partitions and CPU-fallback instances with their uploads), `encoder` (command-encoder creation), `record` (graphs, mixer, readback copies), `submit`, `consume` (download consume and unpack, meters, taps), then three parts of `consume`: `consume.copy` (the master download's copy out of its mapped staging buffer), `consume.unmap`, `consume.unpack` (into the CPU master); the parts are zero on a tick that delivered no download |
 | `slowest` | the window's five slowest ticks, each with its wake lateness, graphs and colour phases and GPU sections, and held / behind flags: a stall that sits in one section is a wait; one spread over every section of the tick (with a late wake before it) is the Render thread descheduled. The markdown lists them for scenarios whose tick exceeded the period |
 | `gpu_dispatches`, `gpu_passes` | compute dispatches and passes recorded per tick (one compute pass holds every untimed dispatch; copies, clears and render passes add the rest) |
 | `gpu_latency_2` | ticks that presented at 2 frames of readback latency (the rest at 1). The latency adapts: it rises to 2 when the frame of 1 tick ago had not completed, and relaxes to 1 after a streak of early completions |
@@ -78,6 +80,7 @@ Per scenario, for the measured window (and separately for the warm-up):
 | `tick_ms` | the whole Render tick on the CPU (swap, events, controls, GPU encoder recording + submit, colour pass, output encode, publish). `graphs_ms` and `color_ms` split out the graph/GPU and colour+encode phases |
 | `wake_late_ms` | how late the pacer woke the thread |
 | `gpu_ms` | timestamp-query span of a GPU frame (from a frame a few ticks back) |
+| `gpu_nodes` | GPU time per node from the same timestamp queries, every pass of a node summed per frame (a node pass such as `gen.fire`'s sim / wind / colour dispatches; a kernel under its owner node), the eight costliest by p99 with their node type. The markdown lists them under "GPU time by node". Empty without timestamp queries or with `--no-node-timing` |
 | `rt_violations` | allocations inside Render/Output RT sections |
 | `frame_log_dropped` | frame stats lost before the bench collected them (must be 0, or a gap would be miscounted as a skip) |
 | `checks` | every check with value, limit and verdict |

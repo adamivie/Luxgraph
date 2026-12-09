@@ -32,6 +32,31 @@ impl StateStore {
         self.objs.get_mut(idx as usize).and_then(Option::as_mut)
     }
 
+    /// Two distinct state objects at once (a CPU node's custom state and its per-pixel
+    /// buffer). `None` for an absent index, an empty slot, or `a == b` (the second). RT-safe.
+    pub fn pair_mut(
+        &mut self,
+        a: Option<u32>,
+        b: Option<u32>,
+    ) -> (Option<&mut StateObj>, Option<&mut StateObj>) {
+        match (a, b) {
+            (Some(a), Some(b)) if a != b => {
+                let (a, b) = (a as usize, b as usize);
+                let (lo, hi, swap) = if a < b { (a, b, false) } else { (b, a, true) };
+                if hi >= self.objs.len() {
+                    let one = self.objs.get_mut(lo).and_then(Option::as_mut);
+                    return if swap { (None, one) } else { (one, None) };
+                }
+                let (left, right) = self.objs.split_at_mut(hi);
+                let (x, y) = (left[lo].as_mut(), right[0].as_mut());
+                if swap { (y, x) } else { (x, y) }
+            }
+            (Some(a), _) => (self.get_mut(a), None),
+            (None, Some(b)) => (None, self.get_mut(b)),
+            (None, None) => (None, None),
+        }
+    }
+
     /// Installs a new epoch at swap time (tick step 0, Render thread): moves carried objects
     /// from the old store into `new_states` per `plan.carry`, runs migrations, and returns the
     /// old store's remainder for retirement off the RT thread (Graveyard / Control in M0).
@@ -152,6 +177,32 @@ mod tests {
             Some(StateObj::CpuBuf(b)) => b,
             other => panic!("expected a buffer, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pair_mut_returns_two_distinct_objects() {
+        let init = StateInit::PixelBuf { len: 2 };
+        let mut store = StateStore::new();
+        let a = plan_states(&[], &[(key(1, 1), init), (key(2, 1), init)]);
+        let _ = store.install(&a.plan, a.new_states);
+        for (x, y) in [(0, 1), (1, 0)] {
+            let (p, q) = store.pair_mut(Some(x), Some(y));
+            let (Some(StateObj::CpuBuf(p)), Some(StateObj::CpuBuf(q))) = (p, q) else {
+                panic!("two buffers");
+            };
+            p[0] = x as f32 + 10.0;
+            q[0] = y as f32 + 10.0;
+        }
+        assert_eq!(buf(&mut store, 0)[0], 10.0);
+        assert_eq!(buf(&mut store, 1)[0], 11.0);
+        let (p, q) = store.pair_mut(Some(0), Some(7));
+        assert!(p.is_some() && q.is_none());
+        let (p, q) = store.pair_mut(Some(7), Some(1));
+        assert!(p.is_none() && q.is_some());
+        let (p, q) = store.pair_mut(None, Some(1));
+        assert!(p.is_none() && q.is_some());
+        let (p, q) = store.pair_mut(Some(1), Some(1));
+        assert!(p.is_some() && q.is_none());
     }
 
     #[test]

@@ -197,12 +197,12 @@ fn steady_state_on(
 
 /// M1c-B1: steady state with GPU texture steps installed — a texel kernel, its GPU mip chain,
 /// trilinear sampling and a `comp.blend` `BlendPass` (`gradient → field_to_tex → project(mip)
-/// → blend`) — and with a CPU node in a GPU instance (`gen.fire → brightness`: CPU partition,
-/// same-tick upload) is allocation free on Render and Output.
+/// → blend`) — and with `gen.fire` in a GPU instance (`gen.fire → brightness`: the fire pass,
+/// its control part on the CPU) is allocation free on Render and Output.
 #[test]
-fn gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free() {
+fn gpu_texture_blend_and_fire_pass_steady_state_is_allocation_free() {
     let Some(ctx) = lux_render::gpu::testenv::gpu_or_skip(
-        "gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free",
+        "gpu_texture_blend_and_fire_pass_steady_state_is_allocation_free",
     ) else {
         return;
     };

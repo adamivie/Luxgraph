@@ -173,14 +173,14 @@ fn feedback_remap_project(dir: &Path, extra: bool) -> PathBuf {
     p
 }
 
-/// M1c-C1 §10.3 / 02 §8.5: a stage topology change (pixel remap) carries a feedback loop's
-/// history to the pixels' new indices on both backends. Renders `project` unedited on the CPU
+/// M1c-C1 §10.3 / 02 §8.5: a stage topology change (pixel remap) carries per-pixel history (a
+/// feedback loop's, `gen.fire`'s heat) to the pixels' new indices on both backends. Renders `project` unedited on the CPU
 /// (the reference), and with `edit` applied before frame `FRAMES / 2` on the CPU and on the
 /// GPU. Every pixel that survives the edit must continue its *own* history: from the swap on
 /// it equals the reference at its old index (positions are unchanged, so its input is too).
 /// Pixels the edit added start from the initial value (transparent black) on both backends,
 /// and the GPU matches the CPU frame by frame. Returns `(survivors, new pixels)`.
-fn assert_feedback_follows_remap(
+fn assert_history_follows_remap(
     name: &str,
     ctx: &Arc<lux_render::gpu::GpuContext>,
     project: &Path,
@@ -198,7 +198,7 @@ fn assert_feedback_follows_remap(
     assert_eq!(
         g.gpu_instances(),
         g.instances().len(),
-        "the feedback instance must run on the GPU: {:?}",
+        "the instance must run on the GPU: {:?}",
         gpu.show().diagnostics
     );
     let remap: RefCell<Option<Arc<lux_stage::PixelRemap>>> = RefCell::new(None);
@@ -208,14 +208,14 @@ fn assert_feedback_follows_remap(
         let r = s
             .pixel_remap
             .as_ref()
-            .expect("a topology change remaps the feedback history");
+            .expect("a topology change remaps the per-pixel history");
         *remap.borrow_mut() = Some(Arc::clone(&r.remap));
     });
     let gpu = render_with_edit(gpu, FRAMES, at, edit, None, &|s| {
         assert!(s.pixel_remap.is_some(), "a topology change remaps");
         let g = s.gpu.as_ref().expect("GPU half");
         let (gathers, pending) = g.gathers();
-        assert!(gathers > 0, "the GPU feedback history must be gathered");
+        assert!(gathers > 0, "the GPU per-pixel history must be gathered");
         assert!(pending);
     });
     let remap = remap.into_inner().expect("remap seen");
@@ -236,7 +236,7 @@ fn assert_feedback_follows_remap(
                 assert!(
                     (got - want).abs() <= 1.0e-6,
                     "{name}: CPU frame {k} pixel {i} (was {o}) plane {p}: {got} != {want}: \
-                     the feedback history did not follow its pixel"
+                     the per-pixel history did not follow its pixel"
                 );
             }
         }
@@ -261,7 +261,7 @@ fn feedback_history_follows_an_emitter_reorder() {
         order.reverse();
         doc.stage.emitter_order = order.into_iter().collect();
     };
-    let (kept, added) = assert_feedback_follows_remap("feedback reorder", &ctx, &project, &edit);
+    let (kept, added) = assert_history_follows_remap("feedback reorder", &ctx, &project, &edit);
     assert!(kept > 0);
     assert_eq!(added, 0);
 }
@@ -285,7 +285,7 @@ fn feedback_history_follows_a_prop_added_in_front() {
         order.insert(0, EmitterId::Prop(id));
         doc.stage.emitter_order = order.into_iter().collect();
     };
-    let (kept, added) = assert_feedback_follows_remap("feedback add", &ctx, &project, &edit);
+    let (kept, added) = assert_history_follows_remap("feedback add", &ctx, &project, &edit);
     assert!(kept > 0);
     assert_eq!(added, 40);
 }
@@ -311,7 +311,7 @@ fn feedback_history_follows_a_prop_removal() {
             .collect();
         doc.stage.emitter_order = order.into_iter().collect();
     };
-    let (kept, added) = assert_feedback_follows_remap("feedback remove", &ctx, &project, &edit);
+    let (kept, added) = assert_history_follows_remap("feedback remove", &ctx, &project, &edit);
     assert!(kept > 0);
     assert_eq!(added, 0);
 }
@@ -740,4 +740,250 @@ fn emitter_reorder_on_gpu_remaps_per_pixel_state_like_cpu() {
     let gpu = render_with_edit(gpu, FRAMES, at, &edit, None, &check);
     drop(cap);
     assert_parity("emitter reorder", &cpu, &gpu);
+}
+
+// ---------------------------------------------------------------------------------------------
+// `gen.fire` on the GPU (its GPU lowering: a node pass over the per-pixel heat state).
+
+/// Nodes the matrix of [`fire_project`] hides at the start of its first string: its first
+/// strand is shorter than the strand next to it, so the wind couples strands of uneven length.
+const FIRE_HIDDEN: u32 = 5;
+
+/// Graph 1 of the demo copy as `gen.fire → output` with `params` (stage: the 300-pixel roofline
+/// and the 16-strand matrix, its first strand `FIRE_HIDDEN` pixels short), the only track of
+/// the mixer, and with `extra` the [`extra_prop`] first in the emitter order.
+fn fire_project(dir: &Path, name: &str, params: &serde_json::Value, extra: bool) -> PathBuf {
+    let p = feedback_remap_project(&dir.join(name), extra);
+    let g = |n: &str| format!("01JFG000000000000000ND000{n}");
+    let graph = json!({
+        "schema": "luxgraph/graph@1.0.0",
+        "id": "01JFG000000000000000GR0001",
+        "name": "GPU fire",
+        "nodes": {
+            g("1"): { "id": g("1"), "ty": "lux.gen.fire@1", "params": params, "pos": [0, 0] },
+            g("4"): { "id": g("4"), "ty": "lux.struct.graph_output@1", "pos": [400, 0] }
+        },
+        "edges": {
+            "01JFG000000000000000ED0001": {
+                "id": "01JFG000000000000000ED0001",
+                "from": { "node": g("1"), "port": { "Out": "out" } },
+                "to": { "node": g("4"), "port": { "In": "in" } }
+            }
+        },
+        "settings": { "seed": 5 }
+    });
+    std::fs::write(
+        p.join("content/graphs/01JFG000000000000000GR0001.json"),
+        serde_json::to_string_pretty(&graph).unwrap(),
+    )
+    .unwrap();
+    let props_path = p.join("stage/props.json");
+    let mut props: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&props_path).unwrap()).unwrap();
+    for prop in props["props"].as_array_mut().unwrap() {
+        if prop["model"]["type"] == "Matrix" {
+            prop["hidden_nodes"] = json!([{ "start": 0, "end": FIRE_HIDDEN }]);
+        }
+    }
+    std::fs::write(&props_path, serde_json::to_string_pretty(&props).unwrap()).unwrap();
+    p
+}
+
+/// Fire params with a high step rate (2–3 steps per 60 Hz frame), frequent sparks and `wind`.
+fn fire_params(wind: f32) -> serde_json::Value {
+    json!({ "cooling": 0.3, "sparking": 0.9, "rate": 150.0, "wind": wind, "white": 0.2 })
+}
+
+/// The plan of graph 1's GPU instance: the fire node is a GPU pass (no CPU-partition step, no
+/// upload) and the show reports no `I01-GPU-FALLBACK` at all.
+fn assert_fire_on_gpu(name: &str, p: &lux_engine::Prepared) {
+    assert_eq!(p.show().backend, BackendKind::Gpu, "{name}");
+    let diags = &p.show().diagnostics;
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.code == lux_engine::gpu_show::codes::GPU_FALLBACK),
+        "{name}: gen.fire must not fall back to the CPU: {diags:?}"
+    );
+    let g = p.swap.gpu.as_ref().expect("GPU half");
+    assert_eq!(g.gpu_instances(), g.instances().len(), "{name}: {diags:?}");
+    let Some(GpuInstance::Kernels(rt)) = g.instances().first() else {
+        panic!("{name}: graph 1 is not a GPU instance: {diags:?}");
+    };
+    let plan = &rt.plan;
+    assert!(
+        plan.cpu_steps.iter().all(|c| !c),
+        "{name}: {:?}",
+        plan.steps
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| matches!(s, lux_graph::plan::PlanStep::GpuPass { .. })),
+        "{name}: {:?}",
+        plan.steps
+    );
+    assert!(
+        !plan.steps.iter().any(|s| matches!(
+            s,
+            lux_graph::plan::PlanStep::Upload { .. } | lux_graph::plan::PlanStep::Cpu { .. }
+        )),
+        "{name}: {:?}",
+        plan.steps
+    );
+}
+
+/// Sum of RGB over a frame.
+fn lit(f: &[[f32; 5]]) -> f32 {
+    f.iter().map(|p| p[0] + p[1] + p[2]).sum()
+}
+
+/// `gen.fire` runs on the GPU (no `I01-GPU-FALLBACK`, no CPU partition, no upload) and renders
+/// like the CPU frame by frame over 17 strands of uneven length on two emitters, with the wind
+/// blowing either way and calm: the counter-based RNG draws the same sparks on both backends.
+#[test]
+fn fire_runs_on_the_gpu_without_fallback_like_the_cpu() {
+    let Some(ctx) = gpu_or_skip("fire_runs_on_the_gpu_without_fallback_like_the_cpu") else {
+        return;
+    };
+    let dir = TempDir::new("gpu-fire");
+    for (k, wind) in [0.45f32, -0.45, 0.0].into_iter().enumerate() {
+        let name = format!("fire wind {wind}");
+        let project = fire_project(dir.path(), &format!("f{k}"), &fire_params(wind), false);
+        let gpu = prepared(&project, Some(&ctx));
+        assert_fire_on_gpu(&name, &gpu);
+        let cpu = render(prepared(&project, None), FRAMES, |_, _| {});
+        let gpu = render(gpu, FRAMES, |_, _| {});
+        assert!(lit(&cpu[FRAMES - 1]) > 1.0, "{name}: the fire burns");
+        assert_parity(&name, &cpu, &gpu);
+    }
+}
+
+/// A recompile keeps the fire burning on both backends (02 §8.5): the heat (per-pixel state)
+/// and the step clock (node state) keep their keys, so they are carried — the GPU keeps its
+/// heat buffer. An edit that leaves the node's behaviour unchanged continues the unedited run
+/// exactly; a structural param edit (`stops`) continues the same heat with the new palette, the
+/// GPU matching the CPU frame by frame across the swap.
+#[test]
+fn fire_heat_survives_a_recompile() {
+    let Some(ctx) = gpu_or_skip("fire_heat_survives_a_recompile") else {
+        return;
+    };
+    let dir = TempDir::new("gpu-fire-recompile");
+    let project = fire_project(dir.path(), "f", &fire_params(0.45), false);
+    let graph: lux_core::id::GraphId = "01JFG000000000000000GR0001".parse().unwrap();
+    let node: lux_core::id::NodeId = "01JFG000000000000000ND0001".parse().unwrap();
+    let set = move |key: &'static str, v: serde_json::Value| {
+        move |doc: &mut lux_model::Document| {
+            let g = Arc::make_mut(doc.graphs.get_mut(&graph).unwrap());
+            g.nodes.get_mut(&node).unwrap().params.insert(
+                lux_model::doc::graph::ParamKey(key.into()),
+                lux_model::doc::graph::ParamValue(v.clone()),
+            );
+        }
+    };
+    let check = |s: &lux_engine::show::ShowSwap| {
+        assert!(s.pixel_remap.is_none());
+    };
+    let check_gpu = |s: &lux_engine::show::ShowSwap| {
+        assert!(s.gpu.is_some(), "the recompile rebuilds the GPU half");
+        assert!(s.pixel_remap.is_none());
+    };
+    let at = FRAMES / 2;
+    let reference = render(prepared(&project, None), FRAMES, |_, _| {});
+    // The same value written again: a full recompile that changes nothing about the fire.
+    let same = set("cooling", json!(0.3));
+    let cpu = render_with_edit(prepared(&project, None), FRAMES, at, &same, None, &check);
+    let gpu = render_with_edit(
+        prepared(&project, Some(&ctx)),
+        FRAMES,
+        at,
+        &same,
+        None,
+        &check_gpu,
+    );
+    assert!(lit(&reference[at]) > 1.0);
+    for k in 0..FRAMES {
+        for (i, (a, b)) in cpu[k].iter().zip(&reference[k]).enumerate() {
+            for p in 0..5 {
+                assert!(
+                    (a[p] - b[p]).abs() <= 1.0e-6,
+                    "frame {k} pixel {i} plane {p}: {} != {}: the fire restarted",
+                    a[p],
+                    b[p]
+                );
+            }
+        }
+    }
+    assert_parity("fire across a recompile", &cpu, &gpu);
+    // A structural edit: same heat, three palette stops.
+    let stops = set("stops", json!(3));
+    let cpu = render_with_edit(prepared(&project, None), FRAMES, at, &stops, None, &check);
+    let gpu = render_with_edit(
+        prepared(&project, Some(&ctx)),
+        FRAMES,
+        at,
+        &stops,
+        None,
+        &check_gpu,
+    );
+    assert!(
+        lit(&gpu[at]) > 1.0,
+        "the first frame after the swap is not a cold start"
+    );
+    assert_parity("fire across a stops edit", &cpu, &gpu);
+}
+
+/// The fire's heat follows its pixels through a stage topology change on both backends: an
+/// emitter reorder, a prop added in front (its strands start cold) and a prop removed. Every
+/// surviving strand keeps its random stream (the RNG is salted by its emitter's document id),
+/// so a surviving pixel continues the unedited run exactly at its new index, and the GPU
+/// (heat buffer gathered through the remap) matches the CPU frame by frame.
+#[test]
+fn fire_heat_follows_a_remap() {
+    use lux_model::doc::stage::EmitterId;
+    let Some(ctx) = gpu_or_skip("fire_heat_follows_a_remap") else {
+        return;
+    };
+    let dir = TempDir::new("gpu-fire-remap");
+    let reorder = |doc: &mut lux_model::Document| {
+        let mut order = lux_stage::effective_emitter_order(&doc.stage);
+        order.reverse();
+        doc.stage.emitter_order = order.into_iter().collect();
+    };
+    let project = fire_project(dir.path(), "reorder", &fire_params(0.45), false);
+    let (kept, added) = assert_history_follows_remap("fire reorder", &ctx, &project, &reorder);
+    assert!(kept > 0);
+    assert_eq!(added, 0);
+
+    let add = |doc: &mut lux_model::Document| {
+        let prop = extra_prop();
+        let id = prop.id;
+        doc.stage.props.insert(id, prop);
+        let mut order = lux_stage::effective_emitter_order(&doc.stage);
+        order.retain(|e| *e != EmitterId::Prop(id));
+        order.insert(0, EmitterId::Prop(id));
+        doc.stage.emitter_order = order.into_iter().collect();
+    };
+    let project = fire_project(dir.path(), "add", &fire_params(-0.45), false);
+    let (kept, added) = assert_history_follows_remap("fire add", &ctx, &project, &add);
+    assert!(kept > 0);
+    assert_eq!(added, 40);
+
+    let remove = |doc: &mut lux_model::Document| {
+        let id: lux_core::id::PropId = EXTRA_PROP.parse().unwrap();
+        doc.stage.props.remove(&id);
+        let order: Vec<EmitterId> = doc
+            .stage
+            .emitter_order
+            .iter()
+            .copied()
+            .filter(|e| *e != EmitterId::Prop(id))
+            .collect();
+        doc.stage.emitter_order = order.into_iter().collect();
+    };
+    let project = fire_project(dir.path(), "remove", &fire_params(0.45), true);
+    let (kept, added) = assert_history_follows_remap("fire remove", &ctx, &project, &remove);
+    assert!(kept > 0);
+    assert_eq!(added, 0);
 }

@@ -1,7 +1,7 @@
 //! M1c-B1 GPU texture path and per-step CPU/GPU mixing, end to end through the engine's real
 //! Render tick (§4, §10.2): texture graphs (`field_to_tex`, `project` bilinear and mip,
-//! `tex_as_field`) and graphs with a CPU node (`gen.fire`) run on the GPU backend instead of the
-//! `I01-GPU-FALLBACK` CPU fallback, and render like the CPU backend within the Precision
+//! `tex_as_field`) and graphs with `gen.fire` (a CPU node with a GPU lowering) run on the GPU
+//! backend instead of the `I01-GPU-FALLBACK` CPU fallback, and render like the CPU backend within the Precision
 //! contract (`tex_tolerance`: the frame budget plus the `tex_tol` texture stages).
 //!
 //! Every texture case runs twice: on the shared device (`rgba16float` storage textures when the
@@ -215,13 +215,12 @@ fn tex_as_field_fused_and_unfused_match_cpu_and_each_other() {
     }
 }
 
-/// M1c-B1 §4.6 per-step mixing: `gen.fire` (a CPU-only node) stays on the CPU, its frame is
-/// uploaded in the same tick (no latency: frame-exact parity) and the downstream kernel runs on
-/// the GPU. The instance is a GPU instance; the CPU node is reported with a node-targeted
-/// `I01-GPU-FALLBACK`, and no `W0502` is raised (no GPU → CPU edge).
+/// `gen.fire` (a CPU node with a GPU lowering) is a node-encoded GPU pass on the GPU backend:
+/// no CPU-partition step, no upload, no `I01-GPU-FALLBACK`, no `W0502`; alone and feeding a
+/// kernel, unfused and fused, it renders like the CPU frame by frame.
 #[test]
-fn cpu_fire_node_uploads_into_gpu_kernels_without_latency() {
-    let Some(ctx) = gpu_or_skip("cpu_fire_node_uploads_into_gpu_kernels_without_latency") else {
+fn fire_node_is_a_gpu_pass_without_fallback() {
+    let Some(ctx) = gpu_or_skip("fire_node_is_a_gpu_pass_without_fallback") else {
         return;
     };
     let dir = TempDir::new("gpu-mix-fire");
@@ -238,20 +237,25 @@ fn cpu_fire_node_uploads_into_gpu_kernels_without_latency() {
             let p = case_prepared(&name, &project, fusion, Some(&ctx));
             let diags = &p.show().diagnostics;
             assert!(
-                diags.iter().any(|d| d.code == codes::GPU_FALLBACK
-                    && d.target.as_deref().is_some_and(|t| t.contains("/nodes/"))),
-                "{name}: the CPU node is reported: {diags:?}"
-            );
-            assert!(
-                !diags.iter().any(|d| d.code == codes::GPU_CPU_LATENCY),
+                !diags
+                    .iter()
+                    .any(|d| d.code == codes::GPU_FALLBACK || d.code == codes::GPU_CPU_LATENCY),
                 "{name}: {diags:?}"
             );
             drop(p);
             let (_, plan) = case(&ctx, &name, &project, fusion, &tolerance);
-            assert!(plan.cpu_steps.iter().any(|c| *c), "{name}");
+            assert!(plan.cpu_steps.iter().all(|c| !c), "{name}");
             assert!(plan.latent.is_empty(), "{name}");
             assert!(
                 plan.steps
+                    .iter()
+                    .any(|s| matches!(s, PlanStep::GpuPass { .. })),
+                "{name}: {:?}",
+                plan.steps
+            );
+            assert!(
+                !plan
+                    .steps
                     .iter()
                     .any(|s| matches!(s, PlanStep::Upload { .. })),
                 "{name}: {:?}",
