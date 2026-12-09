@@ -43,7 +43,17 @@
 // Owner: desktop agent.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { accessSync, constants, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -424,7 +434,8 @@ const CHECKS = {
         const conv = spawnSync('rpm2archive', [copy], { maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'inherit'] });
         if (conv.status !== 0) throw new Error(`rpm2archive exited with ${String(conv.status)}`);
         if (conv.stdout.length > 0) writeFileSync(tgz, conv.stdout);
-        if (!existsSync(tgz)) throw new Error('rpm2archive produced no tarball (neither on stdout nor beside the file)');
+        if (!existsSync(tgz))
+          throw new Error('rpm2archive produced no tarball (neither on stdout nor beside the file)');
         const r = spawnSync('tar', ['-xzf', tgz], { cwd: dir, stdio: ['ignore', 'inherit', 'inherit'] });
         if (r.status !== 0) throw new Error(`tar exited with ${String(r.status)}`);
         rmSync(copy);
