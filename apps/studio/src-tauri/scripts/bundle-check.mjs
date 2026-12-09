@@ -376,7 +376,19 @@ function stopRunning(file) {
 const INSTALL_KEY = `HKCU:\\Software\\${publisher}\\${product}`;
 
 /** @param {string} script */
-const powershell = (script) => out('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]).trim();
+/**
+ * Runs a PowerShell script and returns its output. Any error stops it with a non-zero exit;
+ * otherwise it exits 0 explicitly (`-Command` reports a failed last statement as exit 1 even
+ * when the error was expected, e.g. a lookup of a key that is not there).
+ * @param {string} script
+ */
+const powershell = (script) =>
+  out('powershell.exe', [
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    `$ErrorActionPreference = 'Stop'; ${script}; exit 0`,
+  ]).trim();
 
 /** @param {string} s */
 const psQuote = (s) => `'${s.replaceAll("'", "''")}'`;
@@ -390,7 +402,7 @@ const installKeyExists = () => powershell(`Test-Path -LiteralPath ${psQuote(INST
  */
 function installKeyValue(name) {
   const v = powershell(
-    `$k = Get-Item -LiteralPath ${psQuote(INSTALL_KEY)} -ErrorAction SilentlyContinue; if ($k) { $k.GetValue(${psQuote(name)}) }`,
+    `if (Test-Path -LiteralPath ${psQuote(INSTALL_KEY)}) { (Get-Item -LiteralPath ${psQuote(INSTALL_KEY)}).GetValue(${psQuote(name)}) }`,
   );
   return v === '' ? undefined : v;
 }
@@ -400,8 +412,8 @@ function removeInstallKey() {
   const parent = INSTALL_KEY.slice(0, INSTALL_KEY.lastIndexOf('\\'));
   powershell(
     `Remove-Item -LiteralPath ${psQuote(INSTALL_KEY)} -Recurse -Force; ` +
-      `$p = Get-Item -LiteralPath ${psQuote(parent)} -ErrorAction SilentlyContinue; ` +
-      `if ($p -and $p.SubKeyCount -eq 0 -and $p.ValueCount -eq 0) { Remove-Item -LiteralPath ${psQuote(parent)} }`,
+      `if (Test-Path -LiteralPath ${psQuote(parent)}) { $p = Get-Item -LiteralPath ${psQuote(parent)}; ` +
+      `if ($p.SubKeyCount -eq 0 -and $p.ValueCount -eq 0) { Remove-Item -LiteralPath ${psQuote(parent)} } }`,
   );
 }
 
