@@ -104,12 +104,22 @@ function useBeatTicker(active: boolean): number {
   return active ? beat : Number.NaN;
 }
 
-function Poster({ bitmap, width, height }: { bitmap: ImageBitmap; width: number; height: number }): ReactNode {
+function Poster({
+  bitmap,
+  width,
+  height,
+  testId,
+}: {
+  bitmap: ImageBitmap;
+  width: number;
+  height: number;
+  testId: string;
+}): ReactNode {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     ref.current?.getContext('2d')?.drawImage(bitmap, 0, 0, width, height);
   }, [bitmap, width, height]);
-  return <canvas ref={ref} className={css.clipThumb} width={width} height={height} />;
+  return <canvas ref={ref} className={css.clipThumb} width={width} height={height} data-testid={testId} />;
 }
 
 export function thumbFor(
@@ -143,7 +153,14 @@ export function thumbFor(
   }
   if (state === 'empty') return undefined;
   const poster = thumbs.poster(track, slot);
-  return poster === undefined ? undefined : <Poster bitmap={poster} width={thumbs.width} height={thumbs.height} />;
+  return poster === undefined ? undefined : (
+    <Poster
+      bitmap={poster}
+      width={thumbs.width}
+      height={thumbs.height}
+      testId={`clip-poster-${track}-${String(slot)}`}
+    />
+  );
 }
 
 /** The engine's message for a playing tile without a live preview (shown as the tile's tooltip). */

@@ -106,6 +106,11 @@ export interface ThumbFrameMsg {
   readonly frozen: boolean;
   /** Pixels that landed on the image. */
   readonly landed: number;
+  /**
+   * Lit pixels of this frame (any channel above `LIT_THRESHOLD`): 0 for a dark frame, such as
+   * the off phase of a strobe. Lets the Studio keep a lit frame for the clip's poster.
+   */
+  readonly lit: number;
   /** How much of the stage the image frames (1: all of it; smaller: zoomed to the lit pixels). */
   readonly zoom: number;
   /** Decode + raster time of this frame (07 §27.8 telemetry). */
@@ -256,6 +261,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
         height: t.height,
         frozen: r.frozen,
         landed,
+        lit: s.thumbScratch.view.lastLit,
         zoom: thumbZoom(s.thumbScratch.view, t.geom),
         decodeMs: now() - startedAt,
         buffer,

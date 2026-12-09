@@ -176,6 +176,15 @@ describe('rasterThumb framing and splat', () => {
     expect(landed).toBe(len);
   });
 
+  it('counts the lit pixels of the last frame (0 for a dark one: a strobe off phase)', () => {
+    const { pos, len, matrix } = scopedStage();
+    const geom = thumbGeometry(pos, len);
+    const lit = render(geom, frame(len, matrix, len, [100, 100, 100]), len, [0]);
+    expect(lit.scratch.view.lastLit).toBe(len - matrix);
+    const dark = render(geom, frame(len, 0, 0, [0, 0, 0]), len, [0]);
+    expect(dark.scratch.view.lastLit).toBe(0);
+  });
+
   it('decodes rgb565, rgbw8 and rgb16f the same way as rgb8', () => {
     const pos = new Float32Array(grid(4, 4, 0, 0, 1, 1));
     const geom = thumbGeometry(pos, 16);
@@ -249,5 +258,7 @@ describe('decode host thumbnails', () => {
     // Zoomed in: the matrix and the wall pixels around it land, the rest of the wall is off-image.
     expect(last?.landed).toBeGreaterThanOrEqual(len - matrix);
     expect(last?.landed).toBeLessThan(len);
+    // The lit pixels (the matrix) travel with the frame for the clip poster.
+    expect(last?.lit).toBe(len - matrix);
   });
 });

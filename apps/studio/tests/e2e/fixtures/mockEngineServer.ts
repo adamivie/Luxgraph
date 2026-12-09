@@ -103,6 +103,8 @@ export interface MockEngineServerOptions {
    * track t1 to it, so t1's track tap lights a few pixels only (clip thumbnail framing, C1).
    */
   readonly scopedTrack?: boolean;
+  /** Track taps strobe: frame `seq` is lit only when `seq % period < on` (clip posters, C1 §6.1). */
+  readonly trackStrobe?: { readonly period: number; readonly on: number };
   /** Adds this many tracks after the demo's three (mixer overflow: edge fade, "N more" chip). */
   readonly extraTracks?: number;
   /** Gives track t1 three inserts (strips with and without inserts keep equal fader heights). */
@@ -209,6 +211,7 @@ export async function startMockEngineServer(opts: MockEngineServerOptions = {}):
   const m1a = mod.createM1aEngine({
     valuesOnOpen: true,
     ...(custom ? { doc } : {}),
+    ...(opts.trackStrobe === undefined ? {} : { trackStrobe: opts.trackStrobe }),
     ...(opts.gestureGraceMs === undefined ? {} : { gestureGraceMs: opts.gestureGraceMs }),
     ...(opts.sessionRetentionMs === undefined ? {} : { sessionRetentionMs: opts.sessionRetentionMs }),
   });
