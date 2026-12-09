@@ -34,14 +34,24 @@ export function shaderStatusFor(services: ShellServices): GraphQueryStore<Shader
 }
 
 export interface ShaderStatusRead {
-  /** The status of the node, or null while unknown (or not a top-level shader node, R3). */
+  /** The status of the node, or null while unknown. */
   readonly status: ShaderNodeStatus | null;
   /** Refetch now. */
   readonly refresh: () => void;
 }
 
-/** The status of one node; `graph` null (inline subgraph, R3) reads nothing. */
-export function useShaderStatus(graph: EntityId | null, node: EntityId): ShaderStatusRead {
+/** True when `status` is the node `node` at the host chain `chain` (`shader.status` lists inline subgraphs' nodes with their `at`, M1c-C1 §6.6). */
+export function isStatusOf(status: ShaderNodeStatus, chain: readonly EntityId[], node: EntityId): boolean {
+  const at = status.at ?? [];
+  return status.node === node && at.length === chain.length && at.every((h, i) => h === chain[i]);
+}
+
+/**
+ * The status of node `node` of the graph `graph` reached through the inline
+ * host chain `chain` (empty: the graph itself); `graph` null (an inline
+ * subgraph on an engine without `graph.at.v1`) reads nothing.
+ */
+export function useShaderStatus(graph: EntityId | null, chain: readonly EntityId[], node: EntityId): ShaderStatusRead {
   const services = useServices();
   const store = shaderStatusFor(services);
   // A new instance key is a new entry: it fetches at once (the old one is released).
@@ -55,5 +65,5 @@ export function useShaderStatus(graph: EntityId | null, node: EntityId): ShaderS
   const refresh = useCallback(() => {
     setNonce((n) => n + 1);
   }, []);
-  return { status: result?.nodes.find((n) => n.node === node) ?? null, refresh };
+  return { status: result?.nodes.find((n) => isStatusOf(n, chain, node)) ?? null, refresh };
 }
