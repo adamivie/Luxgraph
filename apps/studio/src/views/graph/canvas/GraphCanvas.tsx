@@ -1169,7 +1169,8 @@ export function GraphCanvas({
         if (n === undefined || g === undefined) return;
         const at: readonly [number, number] =
           d === 'out' ? [n.pos[0] + g.w + 80, n.pos[1]] : [n.pos[0] - 300, n.pos[1]];
-        st.openPalette(at, { node, port: { dir: d, key: k } });
+        // Like Tab: the nearest free spot to that point, never on top of a card (C1 §6.2).
+        openPaletteFree(at, { node, port: { dir: d, key: k } });
         return;
       }
       if (focused !== null && targetEl.getAttribute('data-node') === focused) {

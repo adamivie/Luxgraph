@@ -215,6 +215,37 @@ test('groups into an inline subgraph, edits inside it and exits through the brea
   expect(errors).toEqual([]);
 });
 
+test('Enter on an output port adds the node clear of the cards (C1 §6.2)', async ({ page, engine }) => {
+  const errors = trackErrors(page);
+  await connect(page, engine);
+  await openGraph(page, 'Chain');
+  // Plasma's output: the default spot (right of Plasma) is where Hue shift already sits.
+  await page.locator('[data-port="c1|out|out"]').focus();
+  await page.keyboard.press('Enter');
+  const palette = page.getByRole('dialog', { name: /^Add (a )?node/ });
+  await expect(palette).toBeVisible();
+  await palette.getByRole('combobox', { name: 'Search nodes' }).fill('invert');
+  await page.keyboard.press('Enter');
+  await expect(palette).toHaveCount(0);
+  const added = (): string | undefined =>
+    Object.keys(nodesOf(engine, 'gc')).find((id) => !['c1', 'c2', 'c3', 'c4'].includes(id));
+  await expect.poll(added).toBeDefined();
+  const id = added() ?? '';
+  const box = async (sel: string): Promise<{ x: number; y: number; width: number; height: number }> => {
+    const b = await page.locator(sel).boundingBox();
+    if (b === null) throw new Error(`no box for ${sel}`);
+    return b;
+  };
+  const mine = await box(`[aria-roledescription="node"][data-node="${id}"]`);
+  for (const other of ['c1', 'c2', 'c3', 'c4']) {
+    const b = await box(`[aria-roledescription="node"][data-node="${other}"]`);
+    const overlap =
+      mine.x < b.x + b.width && b.x < mine.x + mine.width && mine.y < b.y + b.height && b.y < mine.y + mine.height;
+    expect(overlap, `new card over ${other}`).toBe(false);
+  }
+  expect(errors).toEqual([]);
+});
+
 test('keyboard only: palette from the canvas adds a node, Escape clears, Delete removes it', async ({
   page,
   engine,
