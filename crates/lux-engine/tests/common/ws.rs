@@ -447,12 +447,36 @@ impl Client {
     ) -> NodeFrame {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut last = None;
+        // What did arrive meanwhile, per (stream, epoch): a failure then says whether a stream
+        // went silent, or kept sending frames of an older epoch.
+        let mut seen = std::collections::BTreeMap::<(u16, u32), u32>::new();
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             match self.node_frame_within(left).await {
                 Some(f) if want(&f) => return f,
-                Some(f) => last = Some(f),
-                None => panic!("node_tap frames never matched; last {last:?}"),
+                Some(f) => {
+                    *seen.entry((f.stream_id, f.epoch)).or_default() += 1;
+                    last = Some(f);
+                }
+                None => {
+                    // Stream ends and the engine's own account of the taps and the GPU.
+                    let notes: Vec<String> = self
+                        .notes
+                        .iter()
+                        .map(ToString::to_string)
+                        .filter(|n| {
+                            ["stream.closed", "NODE-TAP", "GPU", "lost", "panic"]
+                                .iter()
+                                .any(|k| n.contains(k))
+                        })
+                        .map(|n| n.chars().take(600).collect())
+                        .collect();
+                    let last = last.map(|f| (f.stream_id, f.epoch, f.image));
+                    panic!(
+                        "node_tap frames never matched; frames seen per (stream, epoch) {seen:?}; \
+                         last {last:?}; notes {notes:#?}"
+                    )
+                }
             }
         }
     }

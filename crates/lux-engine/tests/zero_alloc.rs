@@ -743,7 +743,11 @@ fn edit_storm_with_node_taps_open_is_allocation_free() {
         for _ in 0..5 {
             last = c.pixels().await;
         }
-        // Both taps survived every swap.
+        // Both taps survived every swap. (Printed for a failure's report: the epoch waited for.)
+        println!(
+            "tap streams {taps:?}, pixels epochs first {} last {}",
+            first.epoch, last.epoch
+        );
         for id in taps {
             c.node_frame_until(|f| f.stream_id == id && f.epoch == last.epoch)
                 .await;
