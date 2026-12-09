@@ -76,6 +76,14 @@ fn gamut_map(clip: bool, c_in: vec3<f32>) -> vec3<f32> {
     return limit_over(false, c);
 }
 
+// One step of the W-extraction minimum: (kmax, found) folded with c / ex when ex > 0.
+fn kmax_step(kf: vec2<f32>, c: f32, ex: f32) -> vec2<f32> {
+    if (ex <= 0.0) { return kf; }
+    let q = c / ex;
+    if (kf.y == 0.0) { return vec2<f32>(q, 1.0); }
+    return vec2<f32>(min(kf.x, q), 1.0);
+}
+
 // Stages 1–5 (`pixel_duties_live`): emitter duties [r, g, b, w].
 fn duties(p: u32, rgbw_in: vec4<f32>, bright: f32, white: f32) -> vec4<f32> {
     let k = max(fin(bright), 0.0);
@@ -119,14 +127,13 @@ fn duties(p: u32, rgbw_in: vec4<f32>, bright: f32, white: f32) -> vec4<f32> {
         c = limit_over(clip, c);
     }
     if (amount > 0.0) {
-        var found = false;
-        var kmax = 0.0;
-        for (var i = 0u; i < 3u; i = i + 1u) {
-            if (ex[i] > 0.0) {
-                let q = c[i] / ex[i];
-                if (!found) { kmax = q; found = true; } else { kmax = min(kmax, q); }
-            }
-        }
+        // min over the emitters' c / ex (constant components only, see `Solve`).
+        var kf = vec2<f32>(0.0, 0.0);
+        kf = kmax_step(kf, c.x, ex.x);
+        kf = kmax_step(kf, c.y, ex.y);
+        kf = kmax_step(kf, c.z, ex.z);
+        let found = kf.y != 0.0;
+        let kmax = kf.x;
         if (found) {
             let kk = clamp(kmax * amount, 0.0, 1.0 - w_emit);
             c = vec3<f32>(
@@ -246,47 +253,81 @@ fn sum_ma(cell: u32) -> f32 {
     return f32(hi) * 268435456.0 + f32(lo) * 0.0625;
 }
 
+// The 8 limit classes of one zone or PSU. Classes are only ever addressed by constant
+// components (`.x` … `.w`), never by a dynamic index: a dynamically indexed write to a
+// function-local vector or array is not natively addressable in HLSL, and FXC (D3D12 without
+// dxcompiler) must then unroll the enclosing loop, which fails for runtime trip counts
+// (`tests/shader_portability.rs` guards this for every kernel).
 struct Solve { t0: vec4<f32>, t1: vec4<f32> };
 
-fn get8(s: Solve, c: u32) -> f32 { if (c < 4u) { return s.t0[c]; } return s.t1[c - 4u]; }
-fn set8(s: ptr<function, Solve>, c: u32, v: f32) {
-    if (c < 4u) { (*s).t0[c] = v; } else { (*s).t1[c - 4u] = v; }
+fn splat8(v: f32) -> Solve { return Solve(vec4<f32>(v), vec4<f32>(v)); }
+fn mul8(a: Solve, b: Solve) -> Solve { return Solve(a.t0 * b.t0, a.t1 * b.t1); }
+// `x + c0 + c1 + … + c7`, left to right (the CPU's summation order).
+fn sum8_from(x: f32, s: Solve) -> f32 {
+    var acc = x;
+    acc = acc + s.t0.x; acc = acc + s.t0.y; acc = acc + s.t0.z; acc = acc + s.t0.w;
+    acc = acc + s.t1.x; acc = acc + s.t1.y; acc = acc + s.t1.z; acc = acc + s.t1.w;
+    return acc;
+}
+fn load8(base: u32) -> Solve {
+    return Solve(
+        vec4<f32>(scratch[base], scratch[base + 1u], scratch[base + 2u], scratch[base + 3u]),
+        vec4<f32>(scratch[base + 4u], scratch[base + 5u], scratch[base + 6u], scratch[base + 7u]),
+    );
+}
+fn store8(base: u32, s: Solve) {
+    scratch[base] = s.t0.x; scratch[base + 1u] = s.t0.y;
+    scratch[base + 2u] = s.t0.z; scratch[base + 3u] = s.t0.w;
+    scratch[base + 4u] = s.t1.x; scratch[base + 5u] = s.t1.y;
+    scratch[base + 6u] = s.t1.z; scratch[base + 7u] = s.t1.w;
+}
+
+// One class of the priority policy: (t, excess left). Once the excess is used up the
+// remaining classes keep t = 1 (the CPU loop breaks).
+fn prio_class(ic: f32, floor: f32, excess: f32) -> vec2<f32> {
+    if (excess <= 0.0) { return vec2<f32>(1.0, excess); }
+    let reducible = ic * (1.0 - floor);
+    let cut = min(excess, reducible);
+    var t = 1.0;
+    if (ic > 0.0) { t = 1.0 - cut / ic; }
+    return vec2<f32>(t, excess - cut);
 }
 
 // `solve` (04 §6.3): policy 0 proportional, 1 priority with `floor`.
 fn solve(policy: u32, floor: f32, i: Solve, iq: f32, l: f32) -> Solve {
-    var t = Solve(vec4<f32>(1.0), vec4<f32>(1.0));
-    var iv = 0.0;
-    for (var c = 0u; c < CLASSES; c = c + 1u) { iv = iv + get8(i, c); }
-    if (iq + iv <= l || iv <= 0.0) { return t; }
+    let iv = sum8_from(0.0, i);
+    if (iq + iv <= l || iv <= 0.0) { return splat8(1.0); }
     if (policy == 0u) {
-        let s = max((l - iq) / iv, 0.0);
-        return Solve(vec4<f32>(s), vec4<f32>(s));
+        return splat8(max((l - iq) / iv, 0.0));
     }
-    var excess = iq + iv - l;
-    for (var c = 0u; c < CLASSES; c = c + 1u) {
-        let ic = get8(i, c);
-        let reducible = ic * (1.0 - floor);
-        let cut = min(excess, reducible);
-        if (ic > 0.0) { set8(&t, c, 1.0 - cut / ic); }
-        excess = excess - cut;
-        if (excess <= 0.0) { break; }
-    }
-    if (excess > 0.0) {
-        var denom = 0.0;
-        for (var c = 0u; c < CLASSES; c = c + 1u) { denom = denom + get8(t, c) * get8(i, c); }
+    var e = vec2<f32>(1.0, iq + iv - l);
+    var t0 = vec4<f32>(1.0);
+    var t1 = vec4<f32>(1.0);
+    e = prio_class(i.t0.x, floor, e.y); t0.x = e.x;
+    e = prio_class(i.t0.y, floor, e.y); t0.y = e.x;
+    e = prio_class(i.t0.z, floor, e.y); t0.z = e.x;
+    e = prio_class(i.t0.w, floor, e.y); t0.w = e.x;
+    e = prio_class(i.t1.x, floor, e.y); t1.x = e.x;
+    e = prio_class(i.t1.y, floor, e.y); t1.y = e.x;
+    e = prio_class(i.t1.z, floor, e.y); t1.z = e.x;
+    e = prio_class(i.t1.w, floor, e.y); t1.w = e.x;
+    var t = Solve(t0, t1);
+    if (e.y > 0.0) {
+        // Floors are not enough: proportional on what is left, over every class.
+        let denom = sum8_from(0.0, mul8(t, i));
         if (denom > 0.0) {
-            let s = max((l - iq) / denom, 0.0);
-            for (var c = 0u; c < CLASSES; c = c + 1u) { set8(&t, c, get8(t, c) * s); }
+            t = mul8(t, splat8(max((l - iq) / denom, 0.0)));
         }
     }
     return t;
 }
 
 fn zone_currents(z: u32) -> Solve {
-    var i = Solve(vec4<f32>(0.0), vec4<f32>(0.0));
-    for (var c = 0u; c < CLASSES; c = c + 1u) { set8(&i, c, sum_ma(z * CLASSES + c)); }
-    return i;
+    let b = z * CLASSES;
+    return Solve(
+        vec4<f32>(sum_ma(b), sum_ma(b + 1u), sum_ma(b + 2u), sum_ma(b + 3u)),
+        vec4<f32>(sum_ma(b + 4u), sum_ma(b + 5u), sum_ma(b + 6u), sum_ma(b + 7u)),
+    );
 }
 
 fn zonef(z: u32, k: u32) -> f32 { return bitcast<f32>(zones[z * ZONE_WORDS + k]); }
@@ -302,20 +343,20 @@ fn limiter(@builtin(local_invocation_index) lid: u32) {
     // Zone stage. Zone record: psu, limit, quiescent, mode (0 estimate, 1 zone-only, 2 full),
     // policy, floor.
     for (var z = lid; z < nz; z = z + WG) {
-        var t = Solve(vec4<f32>(1.0), vec4<f32>(1.0));
+        var t = splat8(1.0);
         if (zones[z * ZONE_WORDS + 3u] != 0u) {
             t = solve(zones[z * ZONE_WORDS + 4u], zonef(z, 5u), zone_currents(z),
                       zonef(z, 2u), zonef(z, 1u));
         }
-        for (var c = 0u; c < CLASSES; c = c + 1u) { scratch[z * CLASSES + c] = get8(t, c); }
+        store8(z * CLASSES, t);
     }
     storageBarrier();
     workgroupBarrier();
     // PSU stage. PSU record: first, count, limit, policy, floor, enabled.
     for (var p = lid; p < np; p = p + WG) {
-        var ip = Solve(vec4<f32>(0.0), vec4<f32>(0.0));
+        var ip = splat8(0.0);
         var iq = 0.0;
-        var u = Solve(vec4<f32>(1.0), vec4<f32>(1.0));
+        var u = splat8(1.0);
         if (psus[p * PSU_WORDS + 5u] != 0u) {
             let first = psus[p * PSU_WORDS + 0u];
             let count = psus[p * PSU_WORDS + 1u];
@@ -323,24 +364,18 @@ fn limiter(@builtin(local_invocation_index) lid: u32) {
                 if (k >= arrayLength(&psu_zones)) { break; }
                 let z = psu_zones[k];
                 if (z >= nz) { continue; }
-                let i = zone_currents(z);
-                for (var c = 0u; c < CLASSES; c = c + 1u) {
-                    set8(&ip, c, get8(ip, c) + scratch[z * CLASSES + c] * get8(i, c));
-                }
+                let tz = mul8(load8(z * CLASSES), zone_currents(z));
+                ip = Solve(ip.t0 + tz.t0, ip.t1 + tz.t1);
                 iq = iq + zonef(z, 2u);
             }
-            var tot = iq;
-            for (var c = 0u; c < CLASSES; c = c + 1u) { tot = tot + get8(ip, c); }
+            let tot = sum8_from(iq, ip);
             let lim = psuf(p, 2u);
             if (tot > lim) {
                 u = solve(psus[p * PSU_WORDS + 3u], psuf(p, 4u), ip, iq, lim);
             }
         }
-        var v = 0.0;
-        for (var c = 0u; c < CLASSES; c = c + 1u) {
-            v = v + get8(u, c) * get8(ip, c);
-            scratch[u_base + p * CLASSES + c] = get8(u, c);
-        }
+        let v = sum8_from(0.0, mul8(u, ip));
+        store8(u_base + p * CLASSES, u);
         scratch[q_base + p] = iq;
         scratch[v_base + p] = v;
     }
@@ -392,6 +427,11 @@ fn encode_unit(p: u32, duty: f32) -> f32 {
     return clamp(code, 0.0, 1.0);
 }
 
+// `d[slot]` for slot < 4 without a dynamic index into a function-local vector.
+fn comp4(d: vec4<f32>, slot: u32) -> f32 {
+    return select(select(select(d.x, d.y, slot == 1u), d.z, slot == 2u), d.w, slot == 3u);
+}
+
 fn put_byte(word: ptr<function, u32>, acc: ptr<function, u32>, off: u32, b: u32) {
     let wi = off >> 2u;
     if (wi != *word) {
@@ -427,7 +467,7 @@ fn pass_b(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
         var v = 0u;
         if (depth == 2u) {
             if (slot < 4u) {
-                v = u32(encode_unit(p, d[slot]) * 65535.0 + 0.5);
+                v = u32(encode_unit(p, comp4(d, slot)) * 65535.0 + 0.5);
             } else if (slot >= 256u && slot < 512u) {
                 v = (slot - 256u) * 257u;
             }
@@ -435,7 +475,7 @@ fn pass_b(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
             put_byte(&word, &acc, base + 2u * j + 1u, v);
         } else {
             if (slot < 4u) {
-                v = u32(encode_unit(p, d[slot]) * 255.0 + 0.5);
+                v = u32(encode_unit(p, comp4(d, slot)) * 255.0 + 0.5);
             } else if (slot >= 256u && slot < 512u) {
                 v = slot - 256u;
             }

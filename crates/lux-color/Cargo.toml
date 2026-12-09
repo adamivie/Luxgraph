@@ -15,7 +15,8 @@ lux-model.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-naga.workspace = true
+# The HLSL/MSL/SPIR-V writers compile the colour kernels in tests/shader_portability.rs.
+naga = { workspace = true, features = ["hlsl-out", "msl-out", "spv-out"] }
 proptest.workspace = true
 smallvec.workspace = true
 
