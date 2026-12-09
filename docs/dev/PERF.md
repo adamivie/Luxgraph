@@ -166,8 +166,13 @@ renderer string and the WebGPU adapter info and classifies the run as software w
 renderer is SwiftShader, llvmpipe/lavapipe, softpipe, WARP, "basic render" or "software".
 
 **Report fields**: `gpu` (WebGL vendor/renderer, WebGPU adapter), `viewportBackend`
-(`webgpu` or `webgl2`), `display.hz` (main-thread rAF median on an idle page), `loadedMainThreadRaf` (the same under the 1 M-pixel load, recorded only), `draws` (count, fps and the
-draw-to-draw interval distribution from the viewport worker), `stream` (fixture wire rate,
+(`webgpu` or `webgl2`), `display` (main-thread rAF on an idle page: `hz` and `periodMs` from the base period —
+the mean of the intervals within 0.5–1.5 × the median, since `performance.now()` is
+coarsened to about 100 µs — and `missedFraction`, the intervals spanning two or more
+vsyncs), `loadedMainThreadRaf` (the same under the 1 M-pixel load, recorded only), `draws`
+(count, fps and the draw-to-draw interval distribution from the viewport worker), `present`
+(colour frames received by the viewport, drawn, coalesced; the arrival-to-draw latency
+distribution; frames superseded after waiting longer than 1.25 display periods), `stream` (fixture wire rate,
 decoded frames/s, decode ms), `viewport` (CPU, GPU timer-query and upload ms of the last
 window), `mainThreadLagMs` (16 ms timer lateness over the window), `checks`.
 
@@ -176,14 +181,25 @@ decoded and nothing fails to decode):
 
 | Check | Limit |
 |---|---|
-| display rate (main-thread rAF on an idle page, before the harness loads) | ≥ 59 Hz (60 fps cannot be shown on a slower display; the run then fails rather than claims) |
+| display rate (base rAF period on an idle page, before the harness loads) | ≥ 59 Hz (60 fps cannot be shown on a slower display; the run then fails rather than claims) |
 | orbit: draw rate | ≥ 57 fps (95 % of 60) |
 | orbit: draw interval p95 | ≤ 20 ms (1.2 frames) |
-| stream: draw rate | ≥ 95 % of min(60, decoded frames/s): each arriving frame is drawn at the next display frame, two frames in one display frame are coalesced, so the fixture's delivery rate bounds the draw rate |
+| stream: present latency (arrival in the viewport → the draw that uploads it) | p95 ≤ 1.25 display periods, p99 ≤ 2 display periods |
+| stream: frames superseded after waiting > 1.25 display periods | ≤ 1 % of frames received |
 | decoded frames/s | ≥ 55 |
 | main-thread lag p95 | ≤ 12 ms (07 §23.2) |
 | decode per frame | ≤ 8 ms (07 §27.8) |
 | colour upload per frame | ≤ 4 ms |
+
+Why the stream is judged by latency, not by draw count: the viewport draws a newly arrived
+frame at the next display frame, and two frames arriving within one display frame are
+coalesced (only the newest can be shown). With the fixture's delivery jitter (57 frames/s
+over the wire on the macOS runner) that makes the number of draws a property of the arrival
+pattern: the first CI run drew 54.3 fps from 57.2 decoded/s while the orbit run, which draws
+every display frame with the same stream, held 59.7 fps. What the renderer controls is how
+long an arrived frame waits — at most one display period when it keeps up — and whether a
+frame is ever dropped after waiting longer than that, which is what the stream checks
+measure. The renderer's own sustained rate at 1 M points is the orbit check.
 
 Locally in this container Chrome 158 renders with SwiftShader (correctly reported as
 software): 1 M points draw at 0.7–0.8 fps, decoded frames still arrive, nothing fails.

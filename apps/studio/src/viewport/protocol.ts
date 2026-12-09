@@ -139,6 +139,19 @@ export interface ViewportStats {
    * (docs/dev/PERF.md). Bounded by the draws in one window.
    */
   readonly frameIntervalsMs: readonly number[];
+  /** Colour frames that arrived in this window (drawn, superseded or still pending). */
+  readonly framesReceived: number;
+  /**
+   * Per drawn colour frame of this window: ms from its arrival in the viewport to
+   * the draw that uploaded it (the GPU perf spec's present latency).
+   */
+  readonly presentLatencyMs: readonly number[];
+  /**
+   * Per colour frame superseded by a newer one before it was drawn: its age at
+   * that moment, ms. A frame superseded within one display frame was coalesced;
+   * an older one waited for a draw that did not come.
+   */
+  readonly supersededAgesMs: readonly number[];
 }
 
 export type ViewportToMain =

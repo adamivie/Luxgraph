@@ -69,6 +69,12 @@ interface PerfReport {
   readonly samples: readonly number[];
   /** The viewport's draw-to-draw intervals, ms, oldest first (newest {@link MAX_INTERVALS}). */
   readonly intervals: readonly number[];
+  /** Colour frames that reached the viewport so far. */
+  readonly framesReceived: number;
+  /** Arrival-to-draw latency per drawn colour frame, ms (newest {@link MAX_INTERVALS}). */
+  readonly presentLatencies: readonly number[];
+  /** Age of each colour frame superseded before it was drawn, ms (newest {@link MAX_INTERVALS}). */
+  readonly supersededAges: readonly number[];
   readonly backend: string | null;
   readonly source: 'local' | 'engine';
   readonly decode: DecodeReport | null;
@@ -133,6 +139,9 @@ export default function PerfStage(): React.JSX.Element {
     stats: null,
     samples: [],
     intervals: [],
+    framesReceived: 0,
+    presentLatencies: [],
+    supersededAges: [],
     backend: null,
     source: engine === null ? 'local' : 'engine',
     decode: null,
@@ -148,6 +157,9 @@ export default function PerfStage(): React.JSX.Element {
         framesSent: sent.current,
         samples: [...r.samples, stats.fps].slice(-120),
         intervals: [...r.intervals, ...stats.frameIntervalsMs].slice(-MAX_INTERVALS),
+        framesReceived: r.framesReceived + stats.framesReceived,
+        presentLatencies: [...r.presentLatencies, ...stats.presentLatencyMs].slice(-MAX_INTERVALS),
+        supersededAges: [...r.supersededAges, ...stats.supersededAgesMs].slice(-MAX_INTERVALS),
       }));
     } else if (msg.t === 'ready') {
       const backend = msg.backend;

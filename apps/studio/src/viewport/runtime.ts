@@ -120,7 +120,7 @@ export function createViewportRuntime(
    * viewport draws are coalesced: only the latest is uploaded, once per drawn
    * frame, and superseded buffers go straight back to the decode pool.
    */
-  let pending: { readonly frame: ColourFrame; readonly buffer: ArrayBuffer } | null = null;
+  let pending: { readonly frame: ColourFrame; readonly buffer: ArrayBuffer; readonly at: number } | null = null;
   let mode: { colour: ColourMode; exposure: number; showUnlit: boolean; bulbScale: number; showScenery: boolean } = {
     colour: 'design',
     exposure: 1,
@@ -149,6 +149,9 @@ export function createViewportRuntime(
   let lastFrameAt = 0;
   let dropped = 0;
   let intervals: number[] = [];
+  let received = 0;
+  let latencies: number[] = [];
+  let supersededAges: number[] = [];
   let points = 0;
 
   const releaseHeld = (): void => {
@@ -235,6 +238,7 @@ export function createViewportRuntime(
         const upStart = now();
         backend.uploadColours(pending.frame);
         uploadAcc += now() - upStart;
+        latencies.push(t - pending.at);
         releaseHeld();
         lastColours = pending.frame;
         heldBuffer = pending.buffer;
@@ -273,11 +277,17 @@ export function createViewportRuntime(
             points,
             framesDropped: dropped,
             frameIntervalsMs: intervals,
+            framesReceived: received,
+            presentLatencyMs: latencies,
+            supersededAgesMs: supersededAges,
           },
         },
         [],
       );
       intervals = [];
+      received = 0;
+      latencies = [];
+      supersededAges = [];
       frames = 0;
       cpuAcc = 0;
       uploadAcc = 0;
@@ -431,8 +441,14 @@ export function createViewportRuntime(
         setGeometryBlob(msg.lxpg);
         return;
       case 'pixels': {
-        if (pending !== null) post({ t: 'pixelsDone', data: pending.buffer }, [pending.buffer]);
+        const at = now();
+        received += 1;
+        if (pending !== null) {
+          supersededAges.push(at - pending.at);
+          post({ t: 'pixelsDone', data: pending.buffer }, [pending.buffer]);
+        }
         pending = {
+          at,
           frame: {
             format: msg.format,
             first: msg.first,

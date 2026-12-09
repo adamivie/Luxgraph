@@ -21,8 +21,10 @@
  * Budgets apply on a hardware GPU (the renderer string is not SwiftShader,
  * llvmpipe, WARP or "software"): 60 fps needs a display of at least 59 Hz, a
  * mean draw rate ≥ 57 fps with draw intervals p95 ≤ 20 ms (orbit), the stream
- * decoded at ≥ 55 frames/s and drawn at ≥ 95 % of min(60, decoded rate)
- * (stream: the fixture's delivery bounds what can be drawn), main-thread lag
+ * decoded at ≥ 55 frames/s, every arriving frame drawn at the next display
+ * frame (stream: arrival-to-draw latency p95 ≤ 1.25 and p99 ≤ 2 display
+ * periods; ≤ 1 % of frames superseded after waiting longer than 1.25 periods —
+ * frames superseded sooner were coalesced into one display frame), main-thread lag
  * p95 ≤ 12 ms (07 §23.2), decode ≤ 8 ms and colour upload ≤ 4 ms per frame.
  * Under a software renderer only the path is checked (1 M points, frames
  * decoded, no decode errors) and the numbers are reported.
@@ -46,6 +48,9 @@ interface PerfWindow {
     readonly framesSent: number;
     readonly samples: readonly number[];
     readonly intervals: readonly number[];
+    readonly framesReceived: number;
+    readonly presentLatencies: readonly number[];
+    readonly supersededAges: readonly number[];
     readonly backend: string | null;
     readonly stats: {
       readonly fps: number;
@@ -153,8 +158,22 @@ async function gpuInfo(page: Page): Promise<GpuInfo> {
   });
 }
 
-/** The display (compositor) frame rate seen by main-thread rAF over `ms`: median interval → Hz. */
-async function displayHz(page: Page, ms: number): Promise<{ readonly hz: number; readonly intervals: Dist }> {
+interface DisplayRate {
+  /** 1000 / the base period: the mean of the intervals within 0.5–1.5 × the median. */
+  readonly hz: number;
+  readonly periodMs: number;
+  /** Intervals longer than 1.5 base periods (frames the page's rAF did not get). */
+  readonly missedFraction: number;
+  readonly intervals: Dist;
+}
+
+/**
+ * The display (vsync) rate seen by main-thread rAF over `ms`. The base period is the mean of
+ * the intervals near the median: `performance.now()` is coarsened (100 µs, jittered) so the
+ * median alone reads 16.7 or 17.0 ms on a 60 Hz display, and intervals spanning two or more
+ * vsyncs (a frame the page did not get) say how steady delivery is, not how fast the display is.
+ */
+async function displayHz(page: Page, ms: number): Promise<DisplayRate> {
   const intervals = await page.evaluate(
     (dur) =>
       new Promise<number[]>((resolve) => {
@@ -172,7 +191,15 @@ async function displayHz(page: Page, ms: number): Promise<{ readonly hz: number;
     ms,
   );
   const d = dist(intervals);
-  return { hz: d.p50 > 0 ? 1000 / d.p50 : 0, intervals: d };
+  const near = intervals.filter((x) => x >= 0.5 * d.p50 && x <= 1.5 * d.p50);
+  const periodMs = near.length > 0 ? near.reduce((a, b) => a + b, 0) / near.length : 0;
+  const missed = intervals.filter((x) => periodMs > 0 && x > 1.5 * periodMs).length;
+  return {
+    hz: periodMs > 0 ? 1000 / periodMs : 0,
+    periodMs,
+    missedFraction: intervals.length > 0 ? missed / intervals.length : 0,
+    intervals: d,
+  };
 }
 
 /** Main-thread lag: how late a 16 ms timer fires over `ms` (07 §23.2), as in perf.spec.ts. */
@@ -250,6 +277,14 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
     const draws = dist(intervals);
     const drawSpanS = intervals.reduce((a, b) => a + b, 0) / 1000;
     const drawFps = drawSpanS > 0 ? intervals.length / drawSpanS : 0;
+    // Present latency and superseded frames of the window (same bounded-tail rule).
+    const tail = (a: readonly number[], b: readonly number[]): number[] =>
+      b.slice(b.length - Math.max(0, b.length - a.length));
+    const latency = dist(tail(before.presentLatencies, after.presentLatencies));
+    const supersededAges = tail(before.supersededAges, after.supersededAges);
+    const received = after.framesReceived - before.framesReceived;
+    const period = display.periodMs;
+    const lateSuperseded = supersededAges.filter((a) => a > 1.25 * period).length;
     const decode = after.decode;
     const decodedFrames = (decode?.framesDecoded ?? 0) - decodedBefore;
     const decodedFps = decodedFrames / elapsedS;
@@ -282,15 +317,28 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
         );
         check('draw interval p95', `${draws.p95.toFixed(2)} ms`, '≤ 20 ms', draws.p95 <= 20);
       } else {
-        // The viewport draws each arriving frame at the next display frame; two frames landing in
-        // one display frame are coalesced (only the newest is drawn). Drawn frames must keep up
-        // with the decoded stream, whose own rate is the fixture's delivery (checked below).
-        const want = 0.95 * Math.min(TARGET_FPS, decodedFps);
+        // The viewport draws each arriving frame at the next display frame: it waits at most one
+        // period. Two frames landing in one display frame are coalesced (only the newest can be
+        // shown), so the draw count follows the stream's arrival jitter, not the renderer; the
+        // renderer is judged by how long frames wait, and by frames dropped after waiting longer
+        // than a display frame.
         check(
-          'draw rate vs decoded stream',
-          `${drawFps.toFixed(2)} fps drawn, ${decodedFps.toFixed(2)} decoded/s`,
-          `≥ 95 % of min(60, decoded) = ${want.toFixed(2)} fps`,
-          drawFps >= want,
+          'present latency p95',
+          `${latency.p95.toFixed(2)} ms`,
+          `≤ 1.25 display periods (${(1.25 * period).toFixed(2)} ms)`,
+          latency.n > 0 && latency.p95 <= 1.25 * period,
+        );
+        check(
+          'present latency p99',
+          `${latency.p99.toFixed(2)} ms`,
+          `≤ 2 display periods (${(2 * period).toFixed(2)} ms)`,
+          latency.n > 0 && latency.p99 <= 2 * period,
+        );
+        check(
+          'frames dropped after waiting > 1.25 display periods',
+          `${String(lateSuperseded)} of ${String(received)} received`,
+          '≤ 1 %',
+          received > 0 && lateSuperseded <= 0.01 * received,
         );
       }
       check('decoded frames/s', decodedFps.toFixed(2), '≥ 55', decodedFps >= 55);
@@ -318,9 +366,26 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
       pixels: PIXELS,
       warmupS,
       measuredS: elapsedS,
-      display: { hz: display.hz, rafIntervalsMs: display.intervals },
-      loadedMainThreadRaf: { hz: loadedRaf.hz, intervalsMs: loadedRaf.intervals },
+      display: {
+        hz: display.hz,
+        periodMs: display.periodMs,
+        missedFraction: display.missedFraction,
+        rafIntervalsMs: display.intervals,
+      },
+      loadedMainThreadRaf: {
+        hz: loadedRaf.hz,
+        missedFraction: loadedRaf.missedFraction,
+        intervalsMs: loadedRaf.intervals,
+      },
       draws: { count: intervals.length, fps: drawFps, intervalsMs: draws },
+      present: {
+        received,
+        drawn: latency.n,
+        superseded: supersededAges.length,
+        supersededLate: lateSuperseded,
+        latencyMs: latency,
+        supersededAgeMs: dist(supersededAges),
+      },
       statsWindowsFps: windows,
       stream: { wireFps, decodedFps, decodeMs: decode?.decodeMs ?? null, keyframeRequests: decode?.keyframeRequests },
       viewport: {
@@ -355,6 +420,13 @@ function markdown(r: {
   readonly viewportBackend: string | null;
   readonly display: { readonly hz: number };
   readonly draws: { readonly count: number; readonly fps: number; readonly intervalsMs: Dist };
+  readonly present: {
+    readonly received: number;
+    readonly drawn: number;
+    readonly superseded: number;
+    readonly supersededLate: number;
+    readonly latencyMs: Dist;
+  };
   readonly stream: { readonly wireFps: number; readonly decodedFps: number };
   readonly viewport: { readonly gpuMs: number | null; readonly uploadMs: number | null };
   readonly mainThreadLagMs: Dist;
@@ -369,6 +441,8 @@ function markdown(r: {
     '| Draws | Draw fps | Interval p50 / p95 / p99 / max (ms) | Decoded/s | Wire/s | Viewport GPU ms | Upload ms | Main lag p95 (ms) |',
     '|---:|---:|---|---:|---:|---:|---:|---:|',
     `| ${String(r.draws.count)} | ${r.draws.fps.toFixed(2)} | ${d.p50.toFixed(2)} / ${d.p95.toFixed(2)} / ${d.p99.toFixed(2)} / ${d.max.toFixed(2)} | ${r.stream.decodedFps.toFixed(1)} | ${r.stream.wireFps.toFixed(1)} | ${r.viewport.gpuMs === null ? 'n/a' : r.viewport.gpuMs.toFixed(2)} | ${(r.viewport.uploadMs ?? 0).toFixed(2)} | ${r.mainThreadLagMs.p95.toFixed(2)} |`,
+    '',
+    `Present: ${String(r.present.received)} frames received, ${String(r.present.drawn)} drawn, ${String(r.present.superseded)} coalesced (${String(r.present.supersededLate)} after waiting > 1.25 display periods); arrival-to-draw latency p50 / p95 / p99 / max ${r.present.latencyMs.p50.toFixed(2)} / ${r.present.latencyMs.p95.toFixed(2)} / ${r.present.latencyMs.p99.toFixed(2)} / ${r.present.latencyMs.max.toFixed(2)} ms.`,
     '',
     ...r.checks.map((c) => `- ${c.pass ? 'pass' : '**FAIL**'}: ${c.name}: ${c.value} (limit ${c.limit})`),
     '',
