@@ -61,6 +61,8 @@ pub struct FullscreenPipeline {
     pub pipeline: wgpu::RenderPipeline,
     /// Its bind group layouts, by group.
     pub layouts: Box<[wgpu::BindGroupLayout]>,
+    /// The entries of each layout (scratch bindings of [`Self::warm`]).
+    entries: Box<[Box<[wgpu::BindGroupLayoutEntry]>]>,
 }
 
 impl FullscreenPipeline {
@@ -126,8 +128,45 @@ impl FullscreenPipeline {
                 multiview_mask: None,
                 cache: None,
             });
-            Self { pipeline, layouts }
+            Self {
+                pipeline,
+                layouts,
+                entries: groups.iter().map(|g| Box::from(*g)).collect(),
+            }
         })
+    }
+
+    /// Records one draw of the pipeline with scratch bindings into `w` ([`super::warm`]), so
+    /// the driver's first-use work happens before Render records it. Build side.
+    ///
+    /// # Errors
+    /// [`scope::GpuValidationError::Layout`] for a binding the warm-up cannot fake.
+    pub fn warm(&self, w: &mut super::Warmup<'_>) -> Result<(), scope::GpuValidationError> {
+        self.warm_with(w, &[])
+    }
+
+    /// [`Self::warm`] with live sampled texture views and samplers of one bind site:
+    /// `bound[g]` for group `g` (missing groups are scratch; see [`super::WarmGroup::bound`]).
+    ///
+    /// # Errors
+    /// As [`Self::warm`], and for a live entry that is not a sampled view or sampler.
+    pub fn warm_with(
+        &self,
+        w: &mut super::Warmup<'_>,
+        bound: &[&[wgpu::BindGroupEntry<'_>]],
+    ) -> Result<(), scope::GpuValidationError> {
+        let groups: Vec<super::WarmGroup<'_>> = self
+            .layouts
+            .iter()
+            .zip(&self.entries)
+            .enumerate()
+            .map(|(g, (layout, entries))| super::WarmGroup {
+                layout,
+                entries,
+                bound: bound.get(g).copied().unwrap_or(&[]),
+            })
+            .collect();
+        w.fullscreen(&self.pipeline, TARGET_FORMAT, &groups)
     }
 }
 
@@ -271,32 +310,40 @@ impl ImagePass {
     /// # Errors
     /// [`scope::GpuValidationError`] when wgpu rejects the module, layout or pipeline.
     pub fn prepare(
-        device: &wgpu::Device,
+        ctx: &GpuContext,
         desc: ImagePassDesc,
     ) -> Result<Box<dyn GpuPassBuilder>, scope::GpuValidationError> {
-        let pipeline = Arc::new(Self::pipeline(device, &desc)?);
+        let pipeline = Arc::new(Self::pipeline(ctx, &desc)?);
         Ok(Box::new(ImagePassBuilder {
             desc,
             pipeline: Some(pipeline),
         }))
     }
 
-    /// The fullscreen pipeline of `desc` (error scope; blocking).
+    /// The fullscreen pipeline of `desc` (error scope; blocking), executed once with scratch
+    /// bindings ([`super::warm`]) so Render never pays its first use.
     fn pipeline(
-        device: &wgpu::Device,
+        ctx: &GpuContext,
         desc: &ImagePassDesc,
     ) -> Result<FullscreenPipeline, scope::GpuValidationError> {
+        let device = &ctx.device;
         let g0_entries = Self::group0_entries(desc);
         let g1_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..desc.inputs.len() as u32)
             .flat_map(|k| [texture_entry(2 * k), sampler_entry(2 * k + 1)])
             .collect();
-        FullscreenPipeline::new(
+        let pipeline = FullscreenPipeline::new(
             device,
             &desc.label,
             &desc.wgsl,
             &desc.entry,
             &[&g0_entries, &g1_entries],
-        )
+        )?;
+        // A failed warm-up is counted on the context and leaves the pipeline valid.
+        let mut w = super::Warmup::new(ctx);
+        if pipeline.warm(&mut w).is_ok() {
+            let _ = w.run();
+        }
+        Ok(pipeline)
     }
 
     /// Group-0 layout entries of `desc` (exposed for tests and tools).
@@ -330,7 +377,7 @@ impl GpuPassBuilder for ImagePassBuilder {
         let (w, h) = (output.width(), output.height());
         let pipeline = match pipeline {
             Some(p) => p,
-            None => Arc::new(ImagePass::pipeline(device, &desc)?),
+            None => Arc::new(ImagePass::pipeline(cx.ctx, &desc)?),
         };
         // `1 / size` in f64, rounded once (no quotient in the shader, Precision contract).
         let consts: [f32; 4] = [
@@ -355,6 +402,18 @@ impl GpuPassBuilder for ImagePassBuilder {
                 None => cx.dummy_texture_view().clone(),
             });
         }
+        let mut e1 = Vec::with_capacity(views.len() * 2);
+        for (k, v) in views.iter().enumerate() {
+            let k = k as u32;
+            e1.push(wgpu::BindGroupEntry {
+                binding: 2 * k,
+                resource: wgpu::BindingResource::TextureView(v),
+            });
+            e1.push(wgpu::BindGroupEntry {
+                binding: 2 * k + 1,
+                resource: wgpu::BindingResource::Sampler(cx.sampler),
+            });
+        }
         let groups = scope::capture(device, || {
             let mut e0 = Vec::with_capacity(4);
             if desc.params_vec4 > 0 {
@@ -377,18 +436,6 @@ impl GpuPassBuilder for ImagePassBuilder {
                 binding: 3,
                 resource: constants.as_entire_binding(),
             });
-            let mut e1 = Vec::with_capacity(views.len() * 2);
-            for (k, v) in views.iter().enumerate() {
-                let k = k as u32;
-                e1.push(wgpu::BindGroupEntry {
-                    binding: 2 * k,
-                    resource: wgpu::BindingResource::TextureView(v),
-                });
-                e1.push(wgpu::BindGroupEntry {
-                    binding: 2 * k + 1,
-                    resource: wgpu::BindingResource::Sampler(cx.sampler),
-                });
-            }
             [
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(&desc.label),
@@ -402,6 +449,14 @@ impl GpuPassBuilder for ImagePassBuilder {
                 }),
             ]
         })?;
+        // First use with this pass's own input textures and sampler (the driver may specialise
+        // its texture functions on their state); everything else is scratch. A rejected
+        // warm-up is counted on the context and leaves the pass valid.
+        let mut warm = super::Warmup::new(cx.ctx);
+        if pipeline.warm_with(&mut warm, &[&[], &e1]).is_ok() {
+            let _ = warm.run();
+        }
+        drop(e1);
         Ok(Box::new(ImagePass {
             pipeline,
             groups,

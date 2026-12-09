@@ -17,6 +17,7 @@
 //! | [`stage`] | [`StageGpu`]: M1e stage buffers (bind group 1) resident on the device, full / geometry-only uploads through the belt |
 //! | [`remap`] | [`StateGather`]: swap-time gather of GPU per-pixel state through the M1e `PixelRemap` |
 //! | [`timer`] | [`GpuTimer`]: timestamp queries per compute pass for the per-node perf telemetry (M1c-C1 X5) |
+//! | [`warm`] | [`Warmup`]: every pipeline executed once off Render, with scratch bindings, before a plan that records it is installed |
 //! | [`rt`] | [`rt::DriverScope`]: RT accounting of calls into wgpu (allocation measurement) |
 //! | [`testenv`] | [`testenv::gpu_or_skip`]: adapter for tests or a LOUD skip |
 //!
@@ -40,10 +41,11 @@ pub mod testenv;
 pub mod texture;
 pub mod timer;
 pub mod upload;
+pub mod warm;
 
 pub use arena::{GpuResource, TransientArena};
 pub use device::{
-    DeviceLostEvent, GpuContext, GpuInitError, GpuOptions, GpuTimestamps, RETIRE_WAIT,
+    DeviceLostEvent, GpuContext, GpuInitError, GpuOptions, GpuTimestamps, RETIRE_WAIT, WarmStats,
 };
 pub use encoder::{FrameEncoder, GpuRecorder};
 pub use executor::{
@@ -58,3 +60,4 @@ pub use scope::GpuValidationError;
 pub use stage::{StageBuffers, StageGpu, StageGpuStats};
 pub use timer::{GpuPassTime, GpuTimer};
 pub use upload::{UploadBelt, UploadStats};
+pub use warm::{WarmGroup, Warmup};

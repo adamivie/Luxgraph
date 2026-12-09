@@ -351,8 +351,20 @@ impl ShowCompiler {
             columns,
             remap,
         };
+        let warm_before = g.ctx.warm_stats();
         let built = crate::gpu_show::build(&mut cx, show);
         g.pipelines.trim(PIPELINE_KEEP_EPOCHS);
+        let warm = g.ctx.warm_stats();
+        if warm.failures > warm_before.failures {
+            // Every pipeline is executed once here, off Render (`lux_render::gpu::warm`); a
+            // rejected warm-up leaves the show correct, but its first frames pay the driver's
+            // first-use cost on Render.
+            tracing::warn!(
+                rejected = warm.failures - warm_before.failures,
+                epoch = show.epoch.0,
+                "GPU pipeline warm-up rejected; the first frames of this epoch may run late"
+            );
+        }
         match built {
             Ok((gpu, diags)) => {
                 diagnostics.extend(diags);

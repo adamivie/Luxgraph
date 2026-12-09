@@ -47,12 +47,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 ";
 
-/// Creates the gather pipeline and its layout (part of [`SystemKernels`]; call inside an
-/// error scope).
-pub(crate) fn create_pipeline(
-    device: &wgpu::Device,
-) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
-    let source = GATHER_WGSL.replace("NO_SOURCE", &format!("{NO_SOURCE}u"));
+/// Layout entries of the gather pipeline (uniform, `new_to_old`, src, dst).
+pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
     let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -63,14 +59,23 @@ pub(crate) fn create_pipeline(
         },
         count: None,
     };
+    [
+        entry(0, wgpu::BufferBindingType::Uniform),
+        entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+        entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
+        entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
+    ]
+}
+
+/// Creates the gather pipeline and its layout (part of [`SystemKernels`]; call inside an
+/// error scope).
+pub(crate) fn create_pipeline(
+    device: &wgpu::Device,
+) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    let source = GATHER_WGSL.replace("NO_SOURCE", &format!("{NO_SOURCE}u"));
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("lux.sys.gather"),
-        entries: &[
-            entry(0, wgpu::BufferBindingType::Uniform),
-            entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
-            entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
-            entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
-        ],
+        entries: &layout_entries(),
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("lux.sys.gather"),

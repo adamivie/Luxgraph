@@ -257,6 +257,15 @@ a standalone Node 22 WebSocket client (not the repo's test client), with `tools/
 One 84 ms `render stalled` at the first GPU frames (lavapipe JIT on first dispatch; same as the
 12-07 audit). None on the CPU backend.
 
+> **Fixed 2026-12-09 (task #60).** Measured with a fresh shader cache (as in the Studio e2e
+> fixture and CI): Render's second GPU submit of the boot epoch took 290–345 ms (First Light),
+> blocked in `vkQueueSubmit` while lavapipe JIT-compiled the epoch's shaders; neon-garden kept a
+> further 54–67 ms of texture-function JIT. Every pipeline is now executed once on the build side
+> before the show reaches Render (02 §6.14 "Warm-up", `lux_render::gpu::warm`): all first
+> submits are ≤ 2.5 ms on both projects and the boot log has no `render stalled` line.
+> Regression test: `lux-engine/tests/gpu_first_frames.rs` (fresh device, Mesa shader cache
+> disabled; fails with the warm-up disabled: first tick 275 ms vs the 75 ms stall threshold).
+
 ### A.3 Exit criteria (M1-plan §3.4)
 
 | # | Criterion | Status | Evidence (2026-12-08) |
@@ -403,7 +412,7 @@ Release binaries built from this tree. The receiver layout came from
 | `stream.open {kind:"node_tap"}` | returns a `stream_id`, then a `client.error` notification: `MethodNotFound: NodeTap streams (not available in this engine build)`. No kind-3 frames. **FAIL** at verification; **fixed by the completion**, see 01-10 below |
 
 One cold-start run on the GPU logged a single 84 ms `render stalled` at the first frames
-(lavapipe JIT on first dispatch). The other four GPU runs had none.
+(lavapipe JIT on first dispatch). The other four GPU runs had none. (Fixed 2026-12-09 by the pipeline warm-up, see §A.2.)
 
 ## 3. M1d exit criteria (M1-plan §3.4)
 
