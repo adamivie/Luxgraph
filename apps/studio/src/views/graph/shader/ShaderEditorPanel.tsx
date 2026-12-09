@@ -222,6 +222,7 @@ function ShaderEditorBody({ target, node, readOnly, applied, label, params }: Bo
   }, [text]);
   const lastKey = useRef(0);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const wellRef = useRef<HTMLDivElement | null>(null);
   const applyRef = useRef<HTMLButtonElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
 
@@ -402,7 +403,11 @@ function ShaderEditorBody({ target, node, readOnly, applied, label, params }: Bo
   const serve = useCallback((req: ShaderFocusRequest) => {
     const h = handle.current;
     if (h === null) return;
-    panelRef.current?.scrollIntoView({ block: 'nearest' });
+    // Reveal the code being focused, not the whole panel: when a palette request is served
+    // the panel may or may not have reached its final place and height in the inspector
+    // (448 px outside the scroll container or 660 px inside it, depending on timing), so a
+    // `nearest` scroll of the whole panel landed in different places run to run.
+    (wellRef.current ?? panelRef.current)?.scrollIntoView({ block: 'nearest' });
     if (req.span === null) h.focus();
     else h.revealSpan(req.span.line, req.span.col, req.span.len);
   }, []);
@@ -616,7 +621,7 @@ function ShaderEditorBody({ target, node, readOnly, applied, label, params }: Bo
           ⤢
         </Button>
       </div>
-      <div className={css.editorWell}>
+      <div ref={wellRef} className={css.editorWell}>
         {expanded ? <p className={css.editorLoading}>Editing in the large editor.</p> : null}
         {editor}
       </div>
