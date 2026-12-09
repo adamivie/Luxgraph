@@ -261,4 +261,58 @@ describe('decode host thumbnails', () => {
     // The lit pixels (the matrix) travel with the frame for the clip poster.
     expect(last?.lit).toBe(len - matrix);
   });
+
+  it("draws a stream's first frame that arrived before its thumbnail registration", () => {
+    // The net worker posts frames straight to the decoder while `thumb_stream` comes through the
+    // main thread after the `stream.open` reply: the first frame can win that race (C1 §6.1, a
+    // strobe lit on its first frame only left no poster).
+    const { pos, len, matrix } = scopedStage();
+    const out: DecoderOutMsg[] = [];
+    const host = createDecodeHost({ post: (m) => out.push(m), now: () => 0 });
+    const enc = new PixelStreamEncoder({
+      streamId: 4,
+      encoding: 'raw',
+      keyframeEvery: 1,
+      sub: { firstPixel: 0, count: len, format: FORMAT.rgb8, tap: 2, decimate: 1 },
+    });
+    const lit = frame(len, matrix, len, [255, 200, 40]);
+    for (const m of enc.encode(lit, 0n)) host.handle(toFrameMsg(m));
+    expect(out.filter((m) => m.t === 'thumb')).toHaveLength(0);
+    // The reply that names the stream resets its decoder (connection.ts) before the
+    // registration: the early frame is kept through it.
+    host.handle({ t: 'reset_stream', streamId: 4 });
+    // Registration before its layout: still nothing to draw with.
+    host.handle({ t: 'thumb_stream', streamId: 4, key: 'g2' });
+    expect(out.filter((m) => m.t === 'thumb')).toHaveLength(0);
+    // The layout arrives: the early frame is drawn, once.
+    host.handle({ t: 'thumb_geometry', key: 'g2', width: W, height: H, ...thumbGeometry(pos, len) });
+    const thumbs = out.filter((m): m is ThumbFrameMsg => m.t === 'thumb');
+    expect(thumbs).toHaveLength(1);
+    expect(thumbs[0]?.lit).toBe(len - matrix);
+    host.handle({ t: 'thumb_geometry', key: 'g2', width: W, height: H, ...thumbGeometry(pos, len) });
+    expect(out.filter((m) => m.t === 'thumb')).toHaveLength(1);
+  });
+
+  it('keeps only the first few frames of a stream that never becomes a thumbnail', () => {
+    const { pos, len, matrix } = scopedStage();
+    const out: DecoderOutMsg[] = [];
+    const host = createDecodeHost({ post: (m) => out.push(m), now: () => 0 });
+    const enc = new PixelStreamEncoder({
+      streamId: 5,
+      encoding: 'raw',
+      keyframeEvery: 1,
+      sub: { firstPixel: 0, count: len, format: FORMAT.rgb8, tap: 2, decimate: 1 },
+    });
+    // Ten raw frames (a stage preview): delivered as pixels; a registration after them has no
+    // stale frame from long ago to draw.
+    for (let i = 0; i < 10; i += 1) {
+      for (const m of enc.encode(frame(len, matrix, len, [255, 200, 40]), 0n)) host.handle(toFrameMsg(m));
+      const last = out.at(-1);
+      if (last?.t === 'pixels') host.handle({ t: 'release', streamId: 5, buffer: last.buffer });
+    }
+    expect(out.filter((m) => m.t === 'pixels')).toHaveLength(10);
+    host.handle({ t: 'thumb_geometry', key: 'g3', width: W, height: H, ...thumbGeometry(pos, len) });
+    host.handle({ t: 'thumb_stream', streamId: 5, key: 'g3' });
+    expect(out.filter((m) => m.t === 'thumb')).toHaveLength(0);
+  });
 });
