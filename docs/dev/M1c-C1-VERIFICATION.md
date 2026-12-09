@@ -80,6 +80,7 @@ There were no page errors and no console errors in any run.
 | Dev 14 live values during recompiles | PARTIAL | engine test `live_a2::set_during_recompile_lands` passes. Not provoked by hand in the browser: a recompile window is too short to hit by pointer |
 | §3.7 diagnostics use names | PASS | `diag_names.rs`; walkthrough diagnostics show names. The E0103 text names the input, not the node (§6) |
 | §3.8 GPU feedback history survives recompiles | PASS (fixed here, F1) | new `gpu_e2e::feedback_history_survives_a_param_recompile`; it fails with carry-over disabled and passes with it |
+| §3.8 / §10.3 feedback history across a stage topology change (pixel remap), both backends | PASS (fixed after this verification, F9) | `gpu_e2e::feedback_history_follows_an_emitter_reorder`, `…_a_prop_added_in_front`, `…_a_prop_removal`: the CPU history follows its pixels (equal to the unedited render at the old index) and the GPU matches the CPU frame by frame. Unit tests: `remap::tests` (planar jobs, plan), `gpu_show::tests::gpu_remap_resolves_feedback_jobs_by_key`, `lux-render` `gpu_remap.rs` (table upload, frame gather against the CPU planar gather, bit-exact words) |
 | §3.9 tap tempo: one undo entry per run | PASS | walkthrough (6 taps, one entry); `mixer_ws::meters_backend_and_tempo_over_the_api` (8 + 4 taps, 2 entries) |
 | §3.10 controller add/adopt | PASS | `fl-03`…`fl-05`; `patching.spec.ts`; output component tests |
 | Polish: StatusBanner layout | PASS | `/design` banner golden; widget tests |
@@ -103,7 +104,7 @@ There were no page errors and no console errors in any run.
 
 | | Defect | Fix |
 |---|---|---|
-| F1 | §3.8: a GPU feedback loop lost its history on every recompile | `lux-engine/src/gpu_show.rs`: `GpuStatePool` keeps persistent feedback frames by `StateKey` and hands them to the new program unless the pixel count changes or a remap is pending. New test `gpu_e2e::feedback_history_survives_a_param_recompile` |
+| F1 | §3.8: a GPU feedback loop lost its history on every recompile | `lux-engine/src/gpu_show.rs`: `GpuStatePool` keeps persistent feedback frames by `StateKey` and hands them to the new program unless the pixel count changes or a remap is pending (a remap is handled by F9). New test `gpu_e2e::feedback_history_survives_a_param_recompile` |
 | F2 | The palette inside an inline subgraph added the node unwired (E0103), unlike on the top level | `NodePalette.tsx` `paletteWireFrom`: inside a subgraph it wires from the selection using the declared port types. Unit test; `c1-graph.spec.ts` "X1" updated (auto-wire, then a pointer wire, undo/redo) |
 | F3 | Materialized converters landed on top of their end nodes | Engine `materialized_positions` (spaced on the wire, or in a row under the midpoint when cramped), mirrored by the Studio fallback (`materializedPositions`) and the mock engine. Tests on both sides |
 | F4 | The docked shader editor showed only about 5 code lines | `NodeInspector` plus `graphPanels.css.ts`: at ≥ 880 px of container width the inspector splits into a side column (summary, docs, preview) and a main column (params, editor) |
@@ -111,6 +112,7 @@ There were no page errors and no console errors in any run.
 | F6 | Perform at 1024 and 900 px: strips collapsed to zero width, then (once stacked) drew their rows over each other, and the preview covered them | Perform is a size container. Below 720 px the preview stacks under the mixer; the strips keep a minimum usable height (`STRIP_MIN_HEIGHT`), the body scrolls, and the preview row keeps its own height. The mixer viewport is never narrower than one strip |
 | F7 | A web Studio went by "Studio b2f1" in history and presence until named | `knownBrowserDeviceName(ua)`; `defaultDisplayName` uses "<Browser> on <OS>" on the web (desktop: the hostname) |
 | F8 | The `shader-editor-docked` golden was flaky once the live preview showed beside the editor | The visual spec masks canvases in the bottom dock too |
+| F9 | (follow-up to remaining issue 13) A stage topology change lost feedback history. The GPU started the loop black. The CPU did not remap it either: `plan_pixel_remap` only knew kernel state (`SLOT_PIXELS`), so a reorder carried the buffer with its rows at the old indices, and a count change prefix-copied the planar `r,g,b,w,a` buffer, smearing its planes into each other | `lux-engine/src/remap.rs`: feedback buffers (`SLOT_FEEDBACK`) get planar remap jobs (`PixelRemapJob::planes`), gathered plane by plane at the swap; a feedback buffer is never prefix-migrated (without a remap it starts fresh, 02 §6.7). `gpu_show.rs`: a remapped feedback pair gets a fresh frame gathered from the previous one (`GpuStatePool::feedback_remapped`, `lux_render::gpu::remap::frame_gathers`) in the existing first-tick gather pass. The gather kernel now moves `u32` words (bit-exact for packed f16 and `f32` alike); it stays a system kernel warmed off Render. Tests: see the §3.8 / §10.3 row |
 
 ## 5. Shared files touched (minimal, additive)
 
@@ -135,6 +137,9 @@ There were no page errors and no console errors in any run.
 - `apps/studio/tests/visual/shader-inspector.spec.ts`
 - four goldens
 - `docs/dev/M1c-C1.md` §10 (the X1 row, and §10.3: §3.8 closed)
+- F9: `crates/lux-engine/src/remap.rs`, `crates/lux-render/src/gpu/remap.rs`,
+  `crates/lux-render/tests/gpu_remap.rs` (new), `crates/lux-graph/src/feedback.rs`
+  (`FEEDBACK_PLANES`), `docs/spec/02-node-graph.md` §6.7 and §8.5
 
 ## 6. Remaining issues
 
@@ -162,10 +167,12 @@ and the test that fails without it.
    zoom. The minimap also steps aside (`data-yielded`, inert) while a card is under it. The real
    X1 spec no longer hides it. Tests: `minimapClear.test.ts`, and e2e `graph-panels.spec.ts`
    "the minimap never covers a card or a port".
-4. **Narrow top bar. Fixed.** The top bar is a size container and collapses by priority:
-   status values, then the mode tabs (to a menu), compact transport, LEDs only, and minimal.
-   The safety cluster never shrinks. Test: e2e `shell.spec.ts` "the top bar degrades by
-   priority at narrow widths".
+4. **Narrow top bar. Fixed.** The top bar measures its own content (`useFitLevel`) and
+   collapses by priority until nothing overflows: status values, then the mode tabs (to a
+   menu), compact transport, LEDs only, and minimal. It steps back up only when the flexible
+   gaps have room to spare, so it does not oscillate. Font metrics no longer matter. The
+   safety cluster never shrinks. Tests: `useFitLevel.test.ts`, and e2e `shell.spec.ts` "the
+   top bar degrades by priority at narrow widths".
 5. **Low-FX toast under lavapipe.** Expected (unchanged).
 6. **Shader templates in subgraphs. Fixed.** The engine already creates (`add_shader_node` with
    `at`), expands, types and renders shader nodes inside inline subgraphs. New GPU test:
@@ -194,8 +201,8 @@ and the test that fails without it.
 10. **Dev 14.** Still covered by the engine test only.
 11. **Tauri GTK menu.** Still not checked on a real desktop.
 12. **3D preview at 60 fps.** The reference-laptop measurement has still not been taken.
-13. **GPU feedback on stage topology change.** Still open: the loop starts black after a pixel
-    remap.
+13. **GPU feedback on stage topology change. Fixed (F9).** The feedback history follows its
+    pixels across a remap on both backends, with CPU/GPU parity across the swap.
 14. **Session listing.** Still open: there is no `session.list` method.
 15. **Graph view jump after a palette add. Fixed.** On the first E0103 the diagnostics gutter
     opened, which widened it from its collapsed auto width (~159 px) to its open width
