@@ -32,8 +32,12 @@ use lux_render::gpu::scope::{GpuValidationError, capture};
 use lux_render::gpu::{FrameEncoder, GpuContext, GpuFrame, UploadBelt, WarmGroup, Warmup};
 
 /// Default `color.gpu_threshold` (04 §5.10): the GPU colour path runs for plans that encode
-/// more than this many pixels.
-pub const DEFAULT_GPU_THRESHOLD: u32 = 200_000;
+/// more than this many pixels. On the GPU backend both paths download through the same
+/// readback ring (the arena instead of the f16 master), so the GPU path adds no latency there
+/// and saves the master unpack and the CPU colour pass (≈ 27 ns per pixel, p50, on the macOS CI
+/// runner: 2.75 ms at 100 k). Below this the CPU pass costs about 0.5 ms or less, and small
+/// shows keep the bit-exact CPU encoder.
+pub const DEFAULT_GPU_THRESHOLD: u32 = 20_000;
 
 /// Environment variable overriding `color.gpu_threshold` (encoded pixels; `max` or any
 /// value ≥ 2³² − 1 keeps the CPU colour pass everywhere, `0` uses the GPU path for every GPU

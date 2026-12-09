@@ -139,30 +139,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 ";
 
+/// Workgroups of a meter's first stage (each sums a strided share of the pixels; the second
+/// stage, one workgroup, adds their partial sums). A single workgroup over every pixel runs on
+/// one GPU core, latency-bound: at 1 M pixels on lavapipe each meter took twice as long as a
+/// full-frame pass, and on a real GPU, with dozens of cores idle, the gap is far wider.
+const METER_PARTS: u32 = 256;
+
 const METER_MAIN: &str = r"
 struct Meter { k: f32, slot: u32, n: u32, pad: u32 }
 @group(0) @binding(0) var<storage, read> s_rgbw: array<vec2<u32>>;
 @group(0) @binding(1) var<storage, read> s_a: array<f32>;
 @group(0) @binding(2) var<storage, read_write> meters: array<vec4<f32>>;
 @group(0) @binding(3) var<uniform> u: Meter;
+/// Per slot, METER_PARTS × (Σ(luma, r, g, b), (peak, 0, 0, 0)).
+@group(0) @binding(4) var<storage, read_write> parts: array<vec4<f32>>;
 
 var<workgroup> w_sum: array<vec4<f32>, 256>;
 var<workgroup> w_peak: array<f32, 256>;
 
-// One workgroup per meter: strided partial sums per invocation, then a tree reduction. Sums
-// (not means) are written; the CPU divides by the pixel count after the readback.
-@compute @workgroup_size(256)
-fn main(@builtin(local_invocation_index) li: u32) {
-    var acc = vec4<f32>(0.0);
-    var peak = 0.0;
-    for (var i = li; i < u.n; i = i + 256u) {
-        let p = lux_load(s_rgbw[i], s_a[i]);
-        let l = lux_luma(p.c);
-        acc = acc + vec4<f32>(l, p.c.x, p.c.y, p.c.z);
-        peak = max(peak, l);
-    }
-    w_sum[li] = acc;
-    w_peak[li] = peak;
+fn reduce(li: u32) {
     workgroupBarrier();
     for (var stride = 128u; stride > 0u; stride = stride / 2u) {
         if (li < stride) {
@@ -171,6 +166,47 @@ fn main(@builtin(local_invocation_index) li: u32) {
         }
         workgroupBarrier();
     }
+}
+
+// Stage 1, METER_PARTS workgroups: workgroup w sums pixels w·256 + li + j·METER_PARTS·256
+// (a fixed order, so the result is deterministic) and stores its partial sum and peak.
+@compute @workgroup_size(256)
+fn main(
+    @builtin(local_invocation_index) li: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    var acc = vec4<f32>(0.0);
+    var peak = 0.0;
+    for (var i = wg.x * 256u + li; i < u.n; i = i + METER_PARTSu * 256u) {
+        let p = lux_load(s_rgbw[i], s_a[i]);
+        let l = lux_luma(p.c);
+        acc = acc + vec4<f32>(l, p.c.x, p.c.y, p.c.z);
+        peak = max(peak, l);
+    }
+    w_sum[li] = acc;
+    w_peak[li] = peak;
+    reduce(li);
+    if (li == 0u) {
+        let at = (u.slot * METER_PARTSu + wg.x) * 2u;
+        parts[at] = w_sum[0];
+        parts[at + 1u] = vec4<f32>(w_peak[0], 0.0, 0.0, 0.0);
+    }
+}
+
+// Stage 2, one workgroup: the partial sums of the slot, then the meter. Sums (not means) are
+// written; the CPU divides by the pixel count after the readback.
+@compute @workgroup_size(256)
+fn finish(@builtin(local_invocation_index) li: u32) {
+    var acc = vec4<f32>(0.0);
+    var peak = 0.0;
+    for (var w = li; w < METER_PARTSu; w = w + 256u) {
+        let at = (u.slot * METER_PARTSu + w) * 2u;
+        acc = acc + parts[at];
+        peak = max(peak, parts[at + 1u].x);
+    }
+    w_sum[li] = acc;
+    w_peak[li] = peak;
+    reduce(li);
     if (li == 0u) {
         let t = w_sum[0] * u.k;
         meters[u.slot * 2u] = vec4<f32>(t.x, w_peak[0] * u.k, t.y, t.z);
@@ -369,16 +405,23 @@ fn uniform(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// The kernel `main` of `main` (with its bind group layout) and, when the source has one, its
+/// second entry point `finish` on the same layout (the meter's reduction stage).
 fn pipeline(
     device: &wgpu::Device,
     label: &str,
     main: &str,
     entries: &[wgpu::BindGroupLayoutEntry],
-) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+) -> (
+    wgpu::ComputePipeline,
+    wgpu::BindGroupLayout,
+    Option<wgpu::ComputePipeline>,
+) {
     let source = format!(
         "{}\n{PRELUDE}\n{}",
         wgsl_library(),
         main.replace("FRAME_MAX", &format!("{:.1}", crate::exec::FRAME_MAX))
+            .replace("METER_PARTSu", &format!("{METER_PARTS}u"))
     );
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(label),
@@ -389,19 +432,22 @@ fn pipeline(
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
+    let has_finish = source.contains("fn finish(");
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
-    let p = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&pl),
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: wgpu::PipelineCompilationOptions::default(),
-        cache: None,
-    });
-    (p, layout)
+    let entry = |name: &str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some(name),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        })
+    };
+    (entry("main"), layout, has_finish.then(|| entry("finish")))
 }
 
 fn whole(buffer: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
@@ -547,6 +593,7 @@ pub struct MixerGpu {
     epilogue: wgpu::ComputePipeline,
     lerp: wgpu::ComputePipeline,
     meter: wgpu::ComputePipeline,
+    meter_finish: wgpu::ComputePipeline,
     uniforms: wgpu::Buffer,
     /// Meter sums, [`METER_FLOATS`] per slot: strips, then master pre and post (`None`: meters
     /// are off in the document).
@@ -581,6 +628,7 @@ struct Built {
     epilogue: wgpu::ComputePipeline,
     lerp: wgpu::ComputePipeline,
     meter: wgpu::ComputePipeline,
+    meter_finish: wgpu::ComputePipeline,
 }
 
 /// The mixer's kernels on one device: the sources are fixed, so they are created and executed
@@ -588,8 +636,8 @@ struct Built {
 /// shared by every [`MixerGpu`] built later, and never first used on Render.
 #[derive(Debug)]
 pub struct MixerPipelines {
-    /// composite, lerp, mask, epilogue, meter.
-    pipes: [wgpu::ComputePipeline; 5],
+    /// composite, lerp, mask, epilogue, meter (stage 1), meter (stage 2: `finish`).
+    pipes: [wgpu::ComputePipeline; 6],
     layouts: Layouts,
 }
 
@@ -641,6 +689,7 @@ impl MixerPipelines {
                     storage(1, true),
                     storage(2, false),
                     uniform(3, METER_UNIFORM),
+                    storage(4, false),
                 ],
             ),
         ]
@@ -663,14 +712,17 @@ impl MixerPipelines {
                 .map(|(label, main, entries)| pipeline(device, label, main, entries))
         })?;
         let [
-            (composite, composite_l),
-            (lerp, lerp_l),
-            (mask, mask_l),
-            (epilogue, epilogue_l),
-            (meter, meter_l),
+            (composite, composite_l, _),
+            (lerp, lerp_l, _),
+            (mask, mask_l, _),
+            (epilogue, epilogue_l, _),
+            (meter, meter_l, meter_finish),
         ] = made;
+        let Some(meter_finish) = meter_finish else {
+            unreachable!("the meter source has a `finish` entry point")
+        };
         let set = Self {
-            pipes: [composite, lerp, mask, epilogue, meter],
+            pipes: [composite, lerp, mask, epilogue, meter, meter_finish],
             layouts: Layouts {
                 composite: composite_l,
                 lerp: lerp_l,
@@ -687,11 +739,18 @@ impl MixerPipelines {
             &set.layouts.mask,
             &set.layouts.epilogue,
             &set.layouts.meter,
+            &set.layouts.meter,
         ];
+        let [.., meter_spec] = &specs;
         let mut w = Warmup::new(ctx);
-        let recorded = set.pipes.iter().zip(layouts).zip(&specs).try_for_each(
-            |((p, layout), (_, _, entries))| w.compute(p, &[WarmGroup::scratch(layout, entries)]),
-        );
+        let recorded = set
+            .pipes
+            .iter()
+            .zip(layouts)
+            .zip(specs.iter().chain([meter_spec]))
+            .try_for_each(|((p, layout), (_, _, entries))| {
+                w.compute(p, &[WarmGroup::scratch(layout, entries)])
+            });
         if recorded.is_ok() {
             let _ = w.run();
         }
@@ -815,6 +874,7 @@ impl MixerGpu {
             epilogue: built.epilogue,
             lerp: built.lerp,
             meter: built.meter,
+            meter_finish: built.meter_finish,
             belt: UploadBelt::new(device, UploadBelt::footprint(built.uniforms.size()), 1),
             staging: staging.into_boxed_slice(),
             uniforms: built.uniforms,
@@ -843,7 +903,7 @@ impl MixerGpu {
         sources: &[Option<SourcePlanes>],
         frames: &[GpuFrame],
     ) -> Built {
-        let [composite, lerp, mask, epilogue, meter] = pipelines.pipes.clone();
+        let [composite, lerp, mask, epilogue, meter, meter_finish] = pipelines.pipes.clone();
         let layouts = &pipelines.layouts;
         let meters_on = program.master.meters;
         let strips = program.strips.len();
@@ -1049,6 +1109,16 @@ impl MixerGpu {
             })
         });
 
+        // The meters' first-stage partial sums: METER_PARTS × 2 vec4 per slot.
+        let parts = meters_on.then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lux.mixer.meter_parts"),
+                size: ((strips + 2) * METER_PARTS as usize * 2 * 16) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        });
+
         // Bind groups that need the uniform / meter buffers.
         let planes = |src: &DrawSrc, cand: usize| -> Option<(wgpu::Buffer, wgpu::Buffer)> {
             match src {
@@ -1088,7 +1158,9 @@ impl MixerGpu {
                         },
                     ],
                 });
-                if let (Some(m), Some(mb)) = (meters.as_mut(), meter_buf.as_ref()) {
+                if let (Some(m), Some(mb), Some(parts)) =
+                    (meters.as_mut(), meter_buf.as_ref(), parts.as_ref())
+                {
                     for (slot, g) in [&mut m.pre, &mut m.post] {
                         *g = bind_group(
                             device,
@@ -1099,6 +1171,7 @@ impl MixerGpu {
                                 whole(&f.alpha),
                                 whole(mb),
                                 uniform_at(&uniforms, *slot, METER_UNIFORM),
+                                whole(parts),
                             ],
                         );
                     }
@@ -1130,7 +1203,7 @@ impl MixerGpu {
                 })
                 .collect();
         }
-        if let Some(mb) = meter_buf.as_ref() {
+        if let (Some(mb), Some(parts)) = (meter_buf.as_ref(), parts.as_ref()) {
             for m in &mut meter_draws {
                 m.groups = (0..candidates(&m.src))
                     .map(|c| {
@@ -1144,6 +1217,7 @@ impl MixerGpu {
                                 whole(&alpha),
                                 whole(mb),
                                 uniform_at(&uniforms, m.uniform, METER_UNIFORM),
+                                whole(parts),
                             ],
                         ))
                     })
@@ -1182,6 +1256,7 @@ impl MixerGpu {
             epilogue,
             lerp,
             meter,
+            meter_finish,
         }
     }
 
@@ -1482,6 +1557,12 @@ impl MixerGpu {
         self.insert_draws.iter().any(|d| d.instance == i)
     }
 
+    /// One meter: the partial sums over every pixel, then their reduction into the slot.
+    fn meter(&self, enc: &mut FrameEncoder<'_>, group: &wgpu::BindGroup) {
+        Self::dispatch(enc, &self.meter, group, METER_PARTS);
+        Self::dispatch(enc, &self.meter_finish, group, 1);
+    }
+
     fn dispatch(
         enc: &mut FrameEncoder<'_>,
         pipeline: &wgpu::ComputePipeline,
@@ -1658,7 +1739,7 @@ impl MixerGpu {
                     if let Some(c) = self.candidate(&m.src, live_ok)
                         && let Some(Some(g)) = m.groups.get(c)
                     {
-                        Self::dispatch(enc, &self.meter, g, 1);
+                        self.meter(enc, g);
                     }
                 }
                 GpuOp::Draw(k) => {
@@ -1684,11 +1765,11 @@ impl MixerGpu {
                 GpuOp::Master { acc, group, meters } => {
                     if self.touch(enc, *acc) {
                         if let Some(m) = meters {
-                            Self::dispatch(enc, &self.meter, &m.pre.1, 1);
+                            self.meter(enc, &m.pre.1);
                         }
                         Self::dispatch(enc, &self.epilogue, group, px_groups);
                         if let Some(m) = meters {
-                            Self::dispatch(enc, &self.meter, &m.post.1, 1);
+                            self.meter(enc, &m.post.1);
                         }
                     }
                 }

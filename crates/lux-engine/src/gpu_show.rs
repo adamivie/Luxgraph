@@ -677,6 +677,10 @@ pub struct GpuShow {
     /// Newest issue number seen complete (or already consumed).
     observed_seq: u64,
     needed: Box<[bool]>,
+    /// Instances whose exported frame is transparent black and has not been written since:
+    /// an instance that does not run is cleared once, not every tick (a 1 M-pixel frame is
+    /// 12 MB of writes).
+    blank: Box<[bool]>,
     /// `node_tap` bindings (bits, [`crate::node_tap::binding_bit`]) whose primary instance ran
     /// this tick, and those whose preview instance ran in its place (01-10; see
     /// [`GpuShow::tap_marks`]).
@@ -1284,15 +1288,23 @@ impl GpuShow {
                     continue;
                 }
                 let needed = self.needed.get(i).copied().unwrap_or(false);
+                let Some(blank) = self.blank.get_mut(i) else {
+                    continue;
+                };
                 enc.instance = u32::try_from(i).unwrap_or(UNTRACKED);
                 match inst {
-                    GpuInstance::Kernels(g) if needed => g.record(&mut enc),
-                    GpuInstance::Upload if needed => {}
+                    GpuInstance::Kernels(g) if needed => {
+                        g.record(&mut enc);
+                        *blank = false;
+                    }
+                    GpuInstance::Upload if needed => *blank = false,
+                    _ if *blank => {}
                     _ => {
                         if let Some(f) = self.arena.exported.get(i) {
                             enc.clear_buffer(&f.rgbw);
                             enc.clear_buffer(&f.alpha);
                         }
+                        *blank = true;
                     }
                 }
             }
@@ -2774,6 +2786,7 @@ pub fn build(
             submit_tick: [0; 16],
             observed_seq: 0,
             needed: vec![false; n].into_boxed_slice(),
+            blank: vec![false; n].into_boxed_slice(),
             tap_primary: 0,
             tap_preview: 0,
             is_insert,
