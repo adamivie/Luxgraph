@@ -112,7 +112,7 @@ use lux_render::gpu::{
 use lux_render::{GraphRuntime, StateStore};
 use lux_stage::PixelRemap;
 
-use crate::gpu_color::{GpuColor, adopt_gains, encoded_pixels};
+use crate::gpu_color::{GpuColor, adopt_power, encoded_pixels};
 use crate::node_tap::NodeTapBinding;
 use crate::preview_bus::TRACK_SLOTS;
 use crate::show::CompiledShow;
@@ -1309,17 +1309,17 @@ impl GpuShow {
                 }
                 if issue_color && let Some(c) = self.color.as_mut() {
                     // 04 §5.10: pass A, limiter, pass B after the master is final, then the
-                    // arena (and the gains) download.
+                    // arena (and the limiter state) download.
                     ctick.limiter.adopt(&c.color.plan().power);
                     c.color
                         .record(&mut enc, queue, slots, ctick.dt, ctick.limiter);
                     let (arena, gains) = c.color.readback_sources();
                     let tag = Epoch(c.tag);
-                    if c.color.limits() {
+                    if c.color.estimates() {
                         c.ring.issue_two(
                             enc.encoder(),
                             (arena, arena.size()),
-                            (gains, c.color.gains_bytes()),
+                            (gains, c.color.power_bytes()),
                             tag,
                         );
                     } else {
@@ -1492,13 +1492,13 @@ impl GpuShow {
         if source == Source::Arena
             && arena
             && let Some(c) = self.color.as_ref()
-            && c.color.limits()
+            && c.color.estimates()
         {
-            // The presented frame's limiter state becomes the CPU's (it continues from it
-            // when the CPU colour pass takes over).
+            // The presented frame's limiter state (gains and sums) becomes the CPU's: the
+            // meters read it, and the CPU colour pass continues from it when it takes over.
             ctick.limiter.adopt(&c.color.plan().power);
             if let Some(g) = c.scratch.get(c.color.arena_readback_bytes() as usize..) {
-                adopt_gains(g, ctick.limiter);
+                adopt_power(g, ctick.limiter);
             }
         }
         if let Some(ring) = self.meter_ring.as_mut()

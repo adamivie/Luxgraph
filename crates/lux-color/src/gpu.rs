@@ -8,7 +8,7 @@
 use lux_ic::{BitDepth, Emitter};
 use lux_model::doc::output::GamutMode;
 
-use crate::power::{NO_INDEX, PolicyRt, PowerPlan, ZoneMode};
+use crate::power::{NO_INDEX, PolicyRt, PowerPlan, SrcCells, ZoneMode};
 use crate::program::{ColorProgram, EncodeRt, ExtractPlan};
 
 /// WGSL of the colour kernels (entry points `pass_a`, `limiter`, `pass_b`).
@@ -26,8 +26,10 @@ pub const SEGMENT_WORDS: usize = 12;
 pub const ZONE_WORDS: usize = 8;
 /// Words per PSU record.
 pub const PSU_WORDS: usize = 8;
+/// Words per port fuse record (stored after the zone records in the zone buffer).
+pub const FUSE_WORDS: usize = 8;
 /// Words of the `Params` uniform.
-pub const PARAMS_WORDS: usize = 12;
+pub const PARAMS_WORDS: usize = 16;
 
 /// Slot code of a constant byte `v` (`Fixed(v)`).
 const FIXED_BASE: u32 = 256;
@@ -101,10 +103,9 @@ pub struct SegmentGpu {
     pub live: u32,
     /// First flattened index (prefix sum of `count`).
     pub flat: u32,
-    /// Zone index ([`NO_INDEX`]: not limited, no estimate).
-    pub zone: u32,
-    /// Priority class.
-    pub class: u32,
+    /// Power cells of the segment's source ([`crate::power::SrcCells`]; [`SrcCells::NONE`]
+    /// when the plan does not estimate).
+    pub cells: SrcCells,
     /// Current per channel at duty 1 (mA).
     pub ma: f32,
 }
@@ -122,10 +123,10 @@ impl SegmentGpu {
             self.prog,
             self.live,
             self.flat,
-            self.zone,
-            self.class,
+            self.cells.sum,
+            self.cells.zone_gain,
             self.ma.to_bits(),
-            0,
+            self.cells.fuse_gain,
         ]
     }
 }
@@ -137,21 +138,26 @@ fn policy_words(p: PolicyRt) -> (u32, u32) {
     }
 }
 
-/// Zone, PSU and PSU-zone-list records of `plan` (`zones · ZONE_WORDS`, `psus · PSU_WORDS`,
-/// one word per list entry).
+/// Power records of `plan`: the zone buffer (`zones · ZONE_WORDS` zone records, then
+/// `fuses · FUSE_WORDS` port fuse records), the PSU records (`psus · PSU_WORDS`) and the
+/// index lists (the PSU zone lists, then the zone fuse lists; a zone record's fuse range
+/// indexes this buffer directly).
+///
+/// Zone record: psu, limit, quiescent, mode (0 estimate-only, 1 zone-only, 2 full), policy,
+/// floor, first fuse list entry, fuse count. PSU record: first zone list entry, zone count,
+/// limit, policy, floor, enabled. Fuse record: zone, class, limit, quiescent, applied.
+/// Infinite limits are stored as `f32::MAX` (no comparison with infinity on the GPU).
 #[must_use]
 pub fn power_words(plan: &PowerPlan) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-    let mut zones = Vec::with_capacity(plan.zones.len() * ZONE_WORDS);
+    let finite = |x: f32| if x.is_finite() { x } else { f32::MAX };
+    let fuse_list = u32::try_from(plan.psu_zones.len()).unwrap_or(NO_INDEX);
+    let mut zones =
+        Vec::with_capacity(plan.zones.len() * ZONE_WORDS + plan.fuses.len() * FUSE_WORDS);
     for z in &plan.zones {
         let (policy, floor) = policy_words(z.policy);
-        let limit = if z.limit_ma.is_finite() {
-            z.limit_ma
-        } else {
-            f32::MAX
-        };
         zones.extend([
             z.psu,
-            limit.to_bits(),
+            finite(z.limit_ma).to_bits(),
             z.quiescent_ma.to_bits(),
             match z.mode {
                 ZoneMode::EstimateOnly => 0,
@@ -160,6 +166,18 @@ pub fn power_words(plan: &PowerPlan) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
             },
             policy,
             floor,
+            fuse_list.saturating_add(z.fuses.start),
+            z.fuses.end.saturating_sub(z.fuses.start),
+        ]);
+    }
+    for f in &plan.fuses {
+        zones.extend([
+            f.zone,
+            u32::from(f.class),
+            finite(f.limit_ma).to_bits(),
+            f.quiescent_ma.to_bits(),
+            u32::from(f.applied),
+            0,
             0,
             0,
         ]);
@@ -170,7 +188,7 @@ pub fn power_words(plan: &PowerPlan) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         psus.extend([
             p.zones.start,
             p.zones.end.saturating_sub(p.zones.start),
-            p.limit_ma.to_bits(),
+            finite(p.limit_ma).to_bits(),
             policy,
             floor,
             u32::from(p.enabled),
@@ -178,7 +196,9 @@ pub fn power_words(plan: &PowerPlan) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
             0,
         ]);
     }
-    (zones, psus, plan.psu_zones.to_vec())
+    let mut lists = plan.psu_zones.to_vec();
+    lists.extend_from_slice(&plan.zone_fuses);
+    (zones, psus, lists)
 }
 
 /// The `Params` uniform.
@@ -194,14 +214,18 @@ pub struct ColorParams {
     pub n_zones: u32,
     /// PSUs.
     pub n_psus: u32,
+    /// Port fuses.
+    pub n_fuses: u32,
     /// Workgroups per row of the 2-D pass dispatch.
     pub groups_x: u32,
-    /// The plan limits power.
+    /// The plan limits power (pass B applies gains).
     pub limit: bool,
     /// Global cap in mA.
     pub cap_ma: Option<f32>,
     /// Frame interval (s).
     pub dt: f32,
+    /// Attack time of estimate-only gains (s).
+    pub attack_s: f32,
     /// Release time (s).
     pub release_s: f32,
 }
@@ -222,6 +246,10 @@ impl ColorParams {
             self.dt.to_bits(),
             self.release_s.to_bits(),
             self.cap_ma.unwrap_or(0.0).to_bits(),
+            self.n_fuses,
+            self.attack_s.to_bits(),
+            0,
+            0,
             0,
         ]
     }
@@ -255,6 +283,7 @@ mod tests {
             ("SEG_WORDS", SEGMENT_WORDS),
             ("ZONE_WORDS", ZONE_WORDS),
             ("PSU_WORDS", PSU_WORDS),
+            ("FUSE_WORDS", FUSE_WORDS),
         ] {
             assert!(
                 COLOR_WGSL.contains(&format!("const {name}: u32 = {v}u;")),
