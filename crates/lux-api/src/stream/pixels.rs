@@ -885,10 +885,10 @@ mod tests {
         assert!(lut.windows(2).all(|w| w[0] <= w[1]));
         let t = srgb8_thresholds();
         assert_eq!(t[0], 0.0);
-        for k in 1..=255usize {
+        for (k, &tk) in t.iter().enumerate().skip(1) {
             // t[k] is the first float with code ≥ k: it has it, its predecessor does not.
-            assert!(usize::from(linear_to_srgb8(t[k])) >= k, "t[{k}]");
-            let below = f32::from_bits(t[k].to_bits() - 1);
+            assert!(usize::from(linear_to_srgb8(tk)) >= k, "t[{k}]");
+            let below = f32::from_bits(tk.to_bits() - 1);
             assert!(usize::from(linear_to_srgb8(below)) < k, "below t[{k}]");
         }
         // Spot checks over and around [0, 1], and non-finite / out-of-range values.
@@ -897,7 +897,7 @@ mod tests {
             assert_eq!(srgb8_by_thresholds(v), linear_to_srgb8(v), "{v}");
             v += 1.0 / 65_537.0;
         }
-        for &k in t.iter() {
+        for &k in t {
             for b in [k.to_bits().saturating_sub(1), k.to_bits(), k.to_bits() + 1] {
                 let x = f32::from_bits(b);
                 assert_eq!(srgb8_by_thresholds(x), linear_to_srgb8(x), "{x}");
