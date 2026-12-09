@@ -286,6 +286,25 @@ impl Client {
         }
     }
 
+    /// The next pixels frame, or `None` once the connection closed (the engine stopped).
+    pub(crate) async fn pixels_or_closed(&mut self) -> Option<Pixels> {
+        loop {
+            match self.next(Duration::from_secs(30)).await {
+                Some(Message::Binary(b)) => {
+                    if let Some(p) = self.feed_pixels(&b) {
+                        return Some(p);
+                    }
+                }
+                Some(Message::Text(t)) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    self.notes.push(v);
+                }
+                Some(Message::Close(_)) | None => return None,
+                Some(_) => {}
+            }
+        }
+    }
+
     /// Feeds one binary message to the pixels decoder (which keeps delta state, so pixels
     /// frames are decoded even while waiting for other kinds); a complete frame is returned.
     fn feed_pixels(&mut self, b: &[u8]) -> Option<Pixels> {

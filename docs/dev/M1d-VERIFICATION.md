@@ -1,6 +1,8 @@
 # M1d verification (render + mixer runtime)
 
-Three independent audits. **§B (2026-12-08, later)** audits M1c-B1 (row 02-21, WGSL shader
+Three independent audits, and the GPU real-time evidence of §C. **§C (2026-12-09)** records
+what the GPU benchmarks measured on the CI runners (branch `claude/gpu-60fps-evidence`).
+**§B (2026-12-08, later)** audits M1c-B1 (row 02-21, WGSL shader
 nodes and the GPU texture path) on branch `claude/m1c-shaders`. **§A (2026-12-08)** re-audits the M1d completion on branch
 `claude/m1d-complete` (after M1d PR #7), row by row. **§1–§7** are the original 2026-12-07 audit
 of branch `claude/m1d-render`, kept as history (its rows were later annotated by the completion
@@ -10,6 +12,86 @@ so.
 
 Status key: **PASS** = done and tested; **PARTIAL** = the core is in place and tested, but part of
 the item is missing or not reachable from the running engine; **FAIL** = missing.
+
+## C. GPU real-time evidence on the CI runners (2026-12-09)
+
+Branch `claude/gpu-60fps-evidence` (PR #20), commit `988309a`, workflow
+`.github/workflows/gpu-perf.yml` run 48251292563, artifacts `engine-bench-macos-15`,
+`engine-bench-windows-latest` and `studio-gpu-perf-macos-15`. Method, budgets and report
+fields: docs/dev/PERF.md. Release build, 20 s measured per scenario after 3 s of warm-up,
+node timing on. The 3D-preview half of this evidence is in M1c-C1-VERIFICATION §7.
+
+### C.1 Adapters
+
+| Runner | Adapter | Class | Measured |
+|---|---|---|---|
+| `macos-15` (arm64, 3 CPUs) | **Apple Paravirtual device**: Metal, `IntegratedGpu`, vendor/device `0x0000`, no driver string, **no timestamp queries** | `Virtual` | yes (budgets of the virtual column) |
+| `windows-latest` (4 CPUs, Hyper-V video) | **Microsoft Basic Render Driver** (WARP): DX12, type `Cpu` | `Software` | probe only (2 s first-light, passes); the full bench is skipped by design |
+| Linux | none | — | not used |
+
+**No dedicated GPU hardware was available.** The hardware budget column has never run.
+
+### C.2 Engine bench, macOS (Apple Paravirtual device)
+
+| Scenario | Pixels | Deadlines | Missed | Held | GPU behind | Fresh fps | Tick p50 / p95 / p99 / max (ms) | Result |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| first-light | 812 | 1198 | 1 | 9 (0.8 %) | 3 | 59.5 | 0.59 / 1.05 / 1.51 / **17.97** | FAIL (tick max only) |
+| neon-garden | 812 | 1203 | 4 | **222 (18.5 %)** | 85 | 48.9 | 1.71 / 5.16 / **10.48** / **22.65** | FAIL |
+| rig 100 k | 100 000 | 1199 | 17 | **79 (6.6 %)** | 32 | 56.0 | 6.41 / 11.92 / **16.53** / **34.57** | FAIL |
+| rig 250 k | 250 000 | 1198 | **1049** | 42 | 11 | 49.4 | **18.30** / 27.58 / 31.79 / 40.40 | FAIL |
+| rig 1 M | 1 000 000 | 1196 | **1196** | 0 | 0 | 16.7 | **57.08** / 78.18 / 87.96 / 117.87 | FAIL |
+
+Budgets (virtual): missed ≤ 2 %, held ≤ 2 %, tick p99 ≤ 8.33 ms, tick max ≤ 16.67 ms. GPU
+frame time: n/a (the adapter has no timestamp queries).
+
+Where the tick goes (p50 / p99 ms) and when the GPU finished each frame:
+
+| Scenario | Dispatches / passes | Done after 1 / 2 / 3 / ≥ 4 ticks | controls | record | submit | colour |
+|---|---|---|---|---|---|---|
+| first-light | 14 / 6 | 1170 / 15 / 3 / 5 | 0.02 / 0.06 | 0.04 / 0.12 | 0.38 / 1.10 | 0.04 / 0.10 |
+| neon-garden | 61 / 16 | 558 / 203 / 63 / 160 | 0.07 / 0.63 | 0.28 / 3.35 | 1.02 / 6.89 | 0.02 / 0.15 |
+| rig 100 k | 61 / 16 | 835 / 198 / 29 / 46 | 0.87 / 2.96 | 1.35 / 6.83 | 0.71 / 3.58 | 2.46 / 5.75 |
+| rig 250 k | 61 / 16 | 112 / 796 / 29 / 21 | 3.00 / 8.33 | 4.28 / 12.54 | 1.11 / 3.92 | 7.17 / 13.28 |
+| rig 1 M | 61 / 16 | 129 / 203 / 0 / 0 | 16.82 / 34.09 | 10.75 / 27.33 | 1.39 / 3.56 | 21.35 / 34.00 |
+
+What the numbers say:
+
+1. **first-light runs at 60 Hz on a real Metal GPU.** 59.5 fresh frames/s, 1 missed deadline
+   in 1198, 0.8 % held, tick p99 1.51 ms. It fails one check: one tick of 17.97 ms. Earlier
+   runs of this branch passed outright (held 0 at `dc7f9b1`), and this run's 2 s probe passed.
+2. **neon-garden and rig 100 k hold frames because the GPU finishes late.** The readback
+   latency stayed at 2 frames for every tick (`gpu_latency_2` = 1203 of 1203), so it did not
+   relax too early. Yet 160 of neon-garden's downloads completed only 4 or more ticks after
+   their submit, and 63 after 3. A frame that is not done after 2 ticks cannot be presented,
+   whatever the engine does. GPU-behind ticks (85) submit nothing and are held by
+   construction. The submit itself took up to 6.9 ms at p99: the driver blocks while its
+   queue is full. On this adapter the cause cannot be split further: without timestamp
+   queries the GPU time per frame is not observable.
+3. **rig 250 k and rig 1 M are CPU-bound on the Render thread**, not GPU-bound: the median
+   tick (18.3 and 57.1 ms) is longer than the 16.7 ms period, and it is spent in CPU
+   sections. `controls` includes neon-garden's `gen.fire`, which has no GPU lowering on this
+   branch and runs on the CPU (`I01-GPU-FALLBACK`). With `record` (host-side encoding) and
+   the CPU colour pass plus output encode (21.4 ms p50 at 1 M), that is where the tick goes. PR #22 (fire kernel on the GPU) and
+   PR #21 (GPU colour path) move this work. They are not merged into this branch, so the
+   rigs have not been re-measured with them.
+
+### C.3 What is proven and what is not
+
+Proven on the macOS runner's virtualised Metal GPU:
+
+* The live engine (real Render thread, pacer, pipelined readback with backpressure) renders
+  a small project entirely on the GPU at 60 Hz with fresh frames (C.2 item 1).
+* The Studio 3D preview meets every per-frame app budget with a 1 M-pixel engine stream
+  (M1c-C1-VERIFICATION §7).
+
+Not proven:
+
+* **Anything on dedicated GPU hardware.** No runner has one and the reference laptop was not
+  available. The hardware budgets (0 missed, 0 held) have never run.
+* **Show scale at 60 Hz.** It fails on this runner: the 100 k rig holds 6.6 % of frames and
+  the 250 k and 1 M rigs are CPU-bound (C.2 items 2 and 3).
+* **GPU frame time on Metal.** The paravirtual device exposes no timestamp queries.
+* **Windows on a GPU.** The runner offers WARP only.
 
 ## B. Audit of M1c-B1: WGSL shader nodes and the GPU texture path (2026-12-08)
 
@@ -374,6 +456,9 @@ One 84 ms `render stalled` at the first GPU frames (lavapipe JIT on first dispat
    Done in M1c-B1: texel kernels on the GPU, `gen.fire` in a CPU partition, node taps read back.
 3. Hardware validation (Metal, WARP, discrete GPUs) is still not done here; confidence for those
    rests on the division-conformance test (now covering quantize).
+   **2026-12-09:** the engine and the Studio preview have now run on Metal, but only on the
+   macOS runner's virtualised "Apple Paravirtual device" (§C). Windows offered WARP only.
+   Dedicated GPU hardware is still not measured.
 
 ---
 
@@ -682,6 +767,8 @@ caught (zeros and other lanes' texels at `lod = 1`).
     (only lavapipe here). The macOS adapter name is matched as "paravirtual"
     (`GpuContext::looks_virtual`); that is unverified, and if wrong the Mac VM is held to the
     hardware rule (zero driver stalls).
+    **2026-12-09: verified.** The `macos-15` runner reports "Apple Paravirtual device"
+    (`IntegratedGpu`, vendor 0), and the bench classes it `Virtual` (§C.1).
   * CPU-fallback instance frames (`GpuFrame::upload`) and `Fill` steps still use
     `Queue::write_buffer` (one driver staging buffer per call). The interpreted pure-GPU path
     does not.

@@ -576,7 +576,7 @@ pub struct GpuTickStats {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GpuTickTiming {
     /// ns per section, in [`GpuTickTiming::SECTIONS`] order.
-    pub phase_ns: [u32; 5],
+    pub phase_ns: [u32; 8],
     /// Compute dispatches recorded into the tick's command buffer.
     pub dispatches: u32,
     /// The GPU was behind: nothing was recorded or submitted this tick.
@@ -594,8 +594,19 @@ pub struct GpuTickTiming {
 impl GpuTickTiming {
     /// Section names: CPU controls and instance setup; command-encoder creation; recording
     /// (graphs, mixer, readback copies); queue submit (plus the wait when synchronous);
-    /// download consume, unpack, meters and taps.
-    pub const SECTIONS: [&'static str; 5] = ["controls", "encoder", "record", "submit", "consume"];
+    /// download consume, unpack, meters and taps. Then three parts of `consume`: the master
+    /// download's copy out of its mapped staging buffer, that buffer's unmap, and the unpack
+    /// into the CPU master (zero on a tick that delivered no download).
+    pub const SECTIONS: [&'static str; 8] = [
+        "controls",
+        "encoder",
+        "record",
+        "submit",
+        "consume",
+        "consume.copy",
+        "consume.unmap",
+        "consume.unpack",
+    ];
 }
 
 /// Master downloads that completed since the last call (seen after this tick's poll), by
@@ -626,6 +637,10 @@ fn observe_completions(
         }
     }
     ages
+}
+
+fn ns_since(t: std::time::Instant) -> u32 {
+    u32::try_from(t.elapsed().as_nanos()).unwrap_or(u32::MAX)
 }
 
 /// The GPU half of one epoch (see the module docs).
@@ -1419,12 +1434,24 @@ impl GpuShow {
                 tries += 1;
             }
         }
+        // Host time of this tick's deliveries out of the mapped staging buffers, `[copy,
+        // unmap]`: the master and, on the GPU colour path, the arena (which needs no unpack).
+        // Both rings are consumed every tick, so neither reports a stale delivery.
+        let mut copy_unmap = self.ring.last_consume_ns();
+        if let Some(c) = self.color.as_ref() {
+            let [copy, unmap] = c.ring.last_consume_ns();
+            copy_unmap[0] = copy_unmap[0].saturating_add(copy);
+            copy_unmap[1] = copy_unmap[1].saturating_add(unmap);
+        }
+        let t_unpack = std::time::Instant::now();
+        let mut unpack_ns = 0;
         if consumed {
             unpack_frame(
                 &self.scratch,
                 self.pixels as usize,
                 &mut self.master.view_mut(),
             );
+            unpack_ns = ns_since(t_unpack);
             self.have_master = true;
         }
         if arena && let Some(c) = self.color.as_mut() {
@@ -1492,6 +1519,9 @@ impl GpuShow {
                 ns(t_encoder, t_record),
                 ns(t_record, t_submit),
                 ns(t_submit, t_end),
+                copy_unmap[0],
+                copy_unmap[1],
+                unpack_ns,
             ],
             dispatches,
             passes,
