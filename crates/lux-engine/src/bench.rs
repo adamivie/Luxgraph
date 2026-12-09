@@ -1112,7 +1112,7 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
     let period_ns = period_ms * 1.0e6;
     let (mut tick, mut late, mut gpu, mut graphs, mut color) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut sections: [Vec<f64>; 8] = Default::default();
+    let mut sections: [Vec<f64>; lux_core::rt::stats::GPU_SECTIONS] = Default::default();
     let mut dispatches = Vec::new();
     let mut passes = Vec::new();
     let mut prev: Option<u64> = None;

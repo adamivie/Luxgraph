@@ -6,6 +6,9 @@ use crate::time::{Epoch, FrameIndex};
 /// Number of per-node timings carried per frame.
 pub const MAX_NODE_TIMINGS: usize = 64;
 
+/// Sections of [`FrameStats::gpu_section_ns`].
+pub const GPU_SECTIONS: usize = 9;
+
 /// Indices into [`FrameStats::phase_ns`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -87,10 +90,10 @@ pub struct FrameStats {
     pub other_nodes_ns: u32,
     /// Flags.
     pub flags: FrameFlags,
-    /// GPU backend: host wall time of the GPU tick's sections (controls, encoder, record,
-    /// submit, consume, then consume's copy, unmap and unpack; diagnostics, not on the
+    /// GPU backend: host wall time of the GPU tick's sections (controls, poll, encoder,
+    /// record, submit, consume, then consume's copy, unmap and unpack; diagnostics, not on the
     /// telemetry wire). Zero on the CPU backend.
-    pub gpu_section_ns: [u32; 8],
+    pub gpu_section_ns: [u32; GPU_SECTIONS],
     /// GPU backend: compute dispatches recorded this tick (0 on the CPU backend).
     pub gpu_dispatches: u32,
     /// GPU backend: frames of readback latency the presented master had (1 or 2 live; 0 on
@@ -126,7 +129,7 @@ impl FrameStats {
             }; MAX_NODE_TIMINGS],
             other_nodes_ns: 0,
             flags: FrameFlags::empty(),
-            gpu_section_ns: [0; 8],
+            gpu_section_ns: [0; GPU_SECTIONS],
             gpu_dispatches: 0,
             gpu_latency_frames: 0,
             gpu_passes: 0,

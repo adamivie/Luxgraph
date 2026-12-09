@@ -582,7 +582,7 @@ pub struct GpuTickStats {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GpuTickTiming {
     /// ns per section, in [`GpuTickTiming::SECTIONS`] order.
-    pub phase_ns: [u32; 8],
+    pub phase_ns: [u32; lux_core::rt::stats::GPU_SECTIONS],
     /// Compute dispatches recorded into the tick's command buffer.
     pub dispatches: u32,
     /// The GPU was behind: nothing was recorded or submitted this tick.
@@ -598,14 +598,17 @@ pub struct GpuTickTiming {
 }
 
 impl GpuTickTiming {
-    /// Section names: CPU controls and instance setup; command-encoder creation; recording
+    /// Section names: CPU controls and instance setup; the non-blocking device poll (map
+    /// callbacks, completed submissions retired) with the backpressure and completion
+    /// checks; command-encoder creation; recording
     /// (graphs, mixer, readback copies); queue submit (plus the wait when synchronous);
     /// download consume, unpack, meters and taps. Then three parts of `consume`: the copies
     /// out of the mapped staging buffers (the master, the GPU colour path's arena and the
     /// GPU-packed master preview, whichever were delivered), their unmaps, and the master's
     /// unpack into the CPU master (zero on a tick that delivered no master).
-    pub const SECTIONS: [&'static str; 8] = [
+    pub const SECTIONS: [&'static str; lux_core::rt::stats::GPU_SECTIONS] = [
         "controls",
+        "poll",
         "encoder",
         "record",
         "submit",
@@ -1263,7 +1266,8 @@ impl GpuShow {
         } else {
             [0; 4]
         };
-        let (mut dispatches, mut passes, mut t_encoder, mut t_record) = (0, 0, t_cpu, t_cpu);
+        let t_polled = std::time::Instant::now();
+        let (mut dispatches, mut passes, mut t_encoder, mut t_record) = (0, 0, t_polled, t_polled);
         if behind {
             self.stats.behind += 1;
         } else {
@@ -1552,7 +1556,8 @@ impl GpuShow {
         self.tick_timing = GpuTickTiming {
             phase_ns: [
                 ns(t_start, t_cpu),
-                ns(t_cpu, t_encoder),
+                ns(t_cpu, t_polled),
+                ns(t_polled, t_encoder),
                 ns(t_encoder, t_record),
                 ns(t_record, t_submit),
                 ns(t_submit, t_end),
