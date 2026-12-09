@@ -348,6 +348,15 @@ it (and this workflow's queued jobs, which are later waiters), so two waiting ru
 wait for each other. On timeout it measures anyway, with the same budgets, and records
 that it timed out. After the step, `overlap` lists every macOS job of this repository that
 ran during the measurement window (`quiet.md`, `quiet-*.json` in the report and job summary).
+A run blocked by its concurrency group has status `pending`, not `queued`, and counts as
+queued: the 3D preview run of 3710830 started measuring while the CI run of a newer push was
+pending, and that run's four macOS jobs then overlapped the whole measurement (bloom p95 / p50
+1.83, bloom and composite maxima of 20–21 ms). The wait cannot see a run created after its
+last poll either, so every other macOS job of this repository (CI's clippy, test,
+zero-alloc, studio and desktop, the desktop bundle) starts with `macos_quiet.py yield`: it
+waits, for at most 30 min, while a gpu-perf job is measuring (in progress, its quiet wait
+completed). A measuring job never waits for a yielding one and a yielding job never waits for
+one still in its quiet wait, so neither can wait for the other.
 There is no repository-wide concurrency group instead: GitHub cancels a pending job when a
 newer one joins the same group, which would cancel other branches' runs. Neither lever retries
 a measurement or picks the best of several; load from other tenants of the host stays

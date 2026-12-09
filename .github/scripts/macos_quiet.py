@@ -12,6 +12,13 @@ job's GITHUB_TOKEN (`actions: read`):
            gpu-perf jobs waiting at the same time are ordered by start time (then job id):
            a waiting job ignores waiters that started after it and waits for every other job,
            so two waiters never wait for each other.
+  yield    At the start of every other macOS job of this repository (CI, desktop bundles):
+           wait while a gpu-perf job is measuring (past its quiet wait, still running), for
+           at most --timeout seconds. `wait` only sees the jobs that exist when it last polls;
+           a run created or unblocked after that (a push during the measurement) would start
+           its macOS jobs inside the measurement window. Measuring jobs never wait for
+           yielding ones, and yielding jobs never wait for jobs still in their quiet wait,
+           so neither side can wait for the other.
   overlap  After a measurement: the other macOS jobs of this repository that ran at any time
            in [--since, now].
 
@@ -118,7 +125,9 @@ def busy(me_started):
     Queued jobs of this workflow are later gpu-perf waiters: they wait for us."""
     out = []
     seen = set()
-    for status in ("in_progress", "queued"):
+    # A run blocked by its concurrency group is `pending` (not `queued`): it starts its macOS
+    # jobs as soon as the group frees, so it counts like a queued one.
+    for status in ("in_progress", "queued", "pending", "waiting", "requested"):
         for run, j in jobs_of_runs(runs(status=status)):
             if j["id"] in seen or not macos(j) or is_me(run, j):
                 continue
@@ -127,7 +136,9 @@ def busy(me_started):
                 if waiting(j) and (ts(j["started_at"]), j["id"]) > me_started:
                     continue  # a later waiter waits for us, not the other way round
                 out.append(describe(run, j))
-            elif j.get("status") in ("queued", "waiting", "pending") and run.get("workflow_id") != my_workflow_id():
+            elif j.get("status") in ("queued", "waiting", "pending", "requested") and run.get(
+                "workflow_id"
+            ) != my_workflow_id():
                 out.append(describe(run, j))
     return out
 
@@ -202,6 +213,59 @@ def wait(args):
     write(args, record, md)
 
 
+def measuring():
+    """gpu-perf jobs of this repository measuring right now: on a macOS runner, in progress,
+    their quiet wait completed (they no longer wait for anyone)."""
+    out = []
+    for run, j in jobs_of_runs(runs(status="in_progress")):
+        if "gpu-perf.yml" not in run.get("path", "") or is_me(run, j) or not macos(j):
+            continue
+        if j.get("status") != "in_progress":
+            continue
+        if any(s.get("name") == WAIT_STEP and s.get("status") == "completed" for s in j.get("steps", [])):
+            out.append(describe(run, j))
+    return out
+
+
+def yield_(args):
+    t0 = now()
+    # The Actions API reports step changes with a delay: a measurement that began just now
+    # may still show its quiet wait in progress. Look after that delay has passed.
+    time.sleep(args.settle)
+    first, others, timed_out, errors = None, [], False, 0
+    while True:
+        try:
+            others = measuring()
+        except Exception as e:  # the API is a courtesy here: never fail the job on it
+            errors += 1
+            print(f"Actions API error ({e}); retrying", file=sys.stderr)
+            others = None
+        if first is None and others is not None:
+            first = others
+        if others == []:
+            break
+        if (now() - t0).total_seconds() >= args.timeout:
+            timed_out = True
+            break
+        time.sleep(30)
+    waited = round((now() - t0).total_seconds())
+    record = {
+        "label": args.label,
+        "waited_s": waited,
+        "timed_out": timed_out,
+        "measuring_at_start": first or [],
+        "measuring_at_end": others or [],
+        "api_errors": errors,
+    }
+    names = lambda js: ", ".join(f"{j['job']} ({j['branch']} {j['sha']})" for j in js) or "none"
+    md = f"**{args.label} yielded to GPU measurements:** " + (
+        f"waited {waited} s (measuring at the start: {names(first or [])})."
+        if not timed_out
+        else f"**timed out** after {waited} s; started anyway. Still measuring: {names(others or [])}."
+    )
+    write(args, record, md)
+
+
 def overlap(args):
     since = ts(args.since) or now()
     until = now()
@@ -242,9 +306,13 @@ def main():
     # A commit's CI and bundle macOS jobs take 30-70 min from push to the last one finishing
     # (queueing included; measured Dec 2026), so the default cap covers a whole CI run.
     w.add_argument("--timeout", type=float, default=5400)
+    y = sub.add_parser("yield")
+    # A measurement (engine bench, adapter profile, a 3D preview spec) takes 2-10 min.
+    y.add_argument("--timeout", type=float, default=1800)
+    y.add_argument("--settle", type=float, default=20)
     o = sub.add_parser("overlap")
     o.add_argument("--since", required=True, help="ISO-8601 UTC start of the measurement")
-    for q in (w, o):
+    for q in (w, y, o):
         q.add_argument("--label", required=True)
         q.add_argument("--out", required=True)
         q.add_argument("--markdown")
@@ -252,7 +320,7 @@ def main():
     if not REPO or not RUN_ID or "GITHUB_TOKEN" not in os.environ:
         print("not on GitHub Actions (GITHUB_REPOSITORY / GITHUB_RUN_ID / GITHUB_TOKEN unset)", file=sys.stderr)
         return 2
-    (wait if args.cmd == "wait" else overlap)(args)
+    {"wait": wait, "yield": yield_, "overlap": overlap}[args.cmd](args)
     return 0
 
 

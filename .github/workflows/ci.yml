@@ -17,6 +17,8 @@ env:
 
 permissions:
   contents: read
+  # macos_quiet.py yield reads the Actions API.
+  actions: read
 
 jobs:
   fmt:
@@ -38,6 +40,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Self-contention (docs/dev/PERF.md): wait while a gpu-perf job of this repository is
+      # measuring on the shared macOS host (at most 30 min).
+      - name: Yield to GPU measurements
+        if: runner.os == 'macOS'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py yield --label "${{ github.job }} (${{ runner.os }})" --out "$RUNNER_TEMP/yield.json" --markdown "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
         with:
           components: clippy
@@ -53,6 +62,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Self-contention (docs/dev/PERF.md): wait while a gpu-perf job of this repository is
+      # measuring on the shared macOS host (at most 30 min).
+      - name: Yield to GPU measurements
+        if: runner.os == 'macOS'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py yield --label "${{ github.job }} (${{ runner.os }})" --out "$RUNNER_TEMP/yield.json" --markdown "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
       # GPU tests (M1d): software Vulkan (lavapipe) on Linux so every GPU test really runs;
@@ -80,6 +96,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Self-contention (docs/dev/PERF.md): wait while a gpu-perf job of this repository is
+      # measuring on the shared macOS host (at most 30 min).
+      - name: Yield to GPU measurements
+        if: runner.os == 'macOS'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py yield --label "${{ github.job }} (${{ runner.os }})" --out "$RUNNER_TEMP/yield.json" --markdown "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p lux-engine --test zero_alloc --locked
@@ -134,6 +157,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Self-contention (docs/dev/PERF.md): wait while a gpu-perf job of this repository is
+      # measuring on the shared macOS host (at most 30 min).
+      - name: Yield to GPU measurements
+        if: runner.os == 'macOS'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py yield --label "${{ github.job }} (${{ runner.os }})" --out "$RUNNER_TEMP/yield.json" --markdown "$GITHUB_STEP_SUMMARY"
       - uses: pnpm/action-setup@v4  # version from package.json "packageManager"
       - uses: actions/setup-node@v4
         with:
@@ -264,6 +294,13 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
+      # Self-contention (docs/dev/PERF.md): wait while a gpu-perf job of this repository is
+      # measuring on the shared macOS host (at most 30 min).
+      - name: Yield to GPU measurements
+        if: runner.os == 'macOS'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py yield --label "${{ github.job }} (${{ runner.os }})" --out "$RUNNER_TEMP/yield.json" --markdown "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
         with:
           components: rustfmt, clippy
