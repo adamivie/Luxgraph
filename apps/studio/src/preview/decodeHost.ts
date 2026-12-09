@@ -91,6 +91,11 @@ export interface DecodedFrameMsg {
   readonly decimate: number;
   /** Decode time of this frame (07 §27.8 telemetry; the perf harness reports it). */
   readonly decodeMs: number;
+  /**
+   * When this frame's decode began, as `performance.timeOrigin + performance.now()` ms (comparable
+   * across workers): the GPU perf spec measures decode → draw from it.
+   */
+  readonly decodeStartedAt: number;
   /** Pixel bytes are `new Uint8Array(buffer, 0, length)`; post the buffer back with `release`. */
   readonly buffer: ArrayBuffer;
   readonly length: number;
@@ -339,6 +344,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
         tap: r.tap,
         decimate: r.decimate,
         decodeMs: now() - startedAt,
+        decodeStartedAt: performance.timeOrigin + startedAt,
         buffer,
         length: r.pixels.length,
       },

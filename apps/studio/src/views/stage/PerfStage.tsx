@@ -75,6 +75,12 @@ interface PerfReport {
   readonly presentLatencies: readonly number[];
   /** Age of each colour frame superseded before it was drawn, ms (newest {@link MAX_INTERVALS}). */
   readonly supersededAges: readonly number[];
+  /** Viewport frame-callback duration per drawn frame, ms (newest {@link MAX_INTERVALS}). */
+  readonly frameWork: readonly number[];
+  /** GPU time per measured frame, ms (newest {@link MAX_INTERVALS}; empty without timer queries). */
+  readonly gpuFrames: readonly number[];
+  /** Decode start → draw (excluding the wait for the display frame) per drawn frame, ms. */
+  readonly decodeToDraw: readonly number[];
   readonly backend: string | null;
   readonly source: 'local' | 'engine';
   readonly decode: DecodeReport | null;
@@ -142,6 +148,9 @@ export default function PerfStage(): React.JSX.Element {
     framesReceived: 0,
     presentLatencies: [],
     supersededAges: [],
+    frameWork: [],
+    gpuFrames: [],
+    decodeToDraw: [],
     backend: null,
     source: engine === null ? 'local' : 'engine',
     decode: null,
@@ -160,6 +169,9 @@ export default function PerfStage(): React.JSX.Element {
         framesReceived: r.framesReceived + stats.framesReceived,
         presentLatencies: [...r.presentLatencies, ...stats.presentLatencyMs].slice(-MAX_INTERVALS),
         supersededAges: [...r.supersededAges, ...stats.supersededAgesMs].slice(-MAX_INTERVALS),
+        frameWork: [...r.frameWork, ...stats.frameWorkMs].slice(-MAX_INTERVALS),
+        gpuFrames: [...r.gpuFrames, ...stats.gpuFrameMs].slice(-MAX_INTERVALS),
+        decodeToDraw: [...r.decodeToDraw, ...stats.decodeToDrawMs].slice(-MAX_INTERVALS),
       }));
     } else if (msg.t === 'ready') {
       const backend = msg.backend;
@@ -337,6 +349,7 @@ function streamFromEngine(
         decimate: msg.decimate,
         data: msg.buffer,
         stale: msg.frozen,
+        decodeStartedAt: msg.decodeStartedAt,
       },
       [msg.buffer],
     );

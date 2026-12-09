@@ -120,7 +120,13 @@ export function createViewportRuntime(
    * viewport draws are coalesced: only the latest is uploaded, once per drawn
    * frame, and superseded buffers go straight back to the decode pool.
    */
-  let pending: { readonly frame: ColourFrame; readonly buffer: ArrayBuffer; readonly at: number } | null = null;
+  let pending: {
+    readonly frame: ColourFrame;
+    readonly buffer: ArrayBuffer;
+    readonly at: number;
+    /** Decode start → arrival here, ms (null without `decodeStartedAt`). */
+    readonly handoff: number | null;
+  } | null = null;
   let mode: { colour: ColourMode; exposure: number; showUnlit: boolean; bulbScale: number; showScenery: boolean } = {
     colour: 'design',
     exposure: 1,
@@ -152,6 +158,8 @@ export function createViewportRuntime(
   let received = 0;
   let latencies: number[] = [];
   let supersededAges: number[] = [];
+  let frameWork: number[] = [];
+  let decodeToDraw: number[] = [];
   let points = 0;
 
   const releaseHeld = (): void => {
@@ -232,9 +240,11 @@ export function createViewportRuntime(
       cameraDirty = false;
       post({ t: 'camera', cam: camera }, []);
     }
+    let drawnHandoff: number | null = null;
     if (dirty && backend !== null) {
       dirty = false;
       if (pending !== null) {
+        drawnHandoff = pending.handoff;
         const upStart = now();
         backend.uploadColours(pending.frame);
         uploadAcc += now() - upStart;
@@ -263,6 +273,9 @@ export function createViewportRuntime(
         dropped += Math.floor((t - lastFrameAt) / (1000 / 60)) - 1;
       lastFrameAt = t;
       maybeGlassCopy(t);
+      const work = now() - t;
+      frameWork.push(work);
+      if (drawnHandoff !== null) decodeToDraw.push(drawnHandoff + work);
     }
     if (t - statsStart >= STATS_MS) {
       const secs = (t - statsStart) / 1000;
@@ -280,6 +293,9 @@ export function createViewportRuntime(
             framesReceived: received,
             presentLatencyMs: latencies,
             supersededAgesMs: supersededAges,
+            frameWorkMs: frameWork,
+            gpuFrameMs: backend?.takeGpuSamplesMs?.() ?? [],
+            decodeToDrawMs: decodeToDraw,
           },
         },
         [],
@@ -288,6 +304,8 @@ export function createViewportRuntime(
       received = 0;
       latencies = [];
       supersededAges = [];
+      frameWork = [];
+      decodeToDraw = [];
       frames = 0;
       cpuAcc = 0;
       uploadAcc = 0;
@@ -449,6 +467,7 @@ export function createViewportRuntime(
         }
         pending = {
           at,
+          handoff: msg.decodeStartedAt === undefined ? null : performance.timeOrigin + at - msg.decodeStartedAt,
           frame: {
             format: msg.format,
             first: msg.first,
