@@ -128,6 +128,18 @@ impl ReadbackRing {
             .count()
     }
 
+    /// Entries whose map has not completed yet (issued, callback not yet run). On a device
+    /// shared between threads, another thread's `poll` may still be running a map callback
+    /// when this thread's `poll(Wait)` returns; tests wait for this to reach 0 before
+    /// asserting on what [`try_consume`](Self::try_consume) delivers. Never waits.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.state.load(Ordering::Acquire) & STATE_MASK == PENDING)
+            .count()
+    }
+
     fn free_entry(&self) -> Option<usize> {
         self.entries
             .iter()

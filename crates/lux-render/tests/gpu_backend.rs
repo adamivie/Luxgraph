@@ -328,6 +328,33 @@ fn frame_upload_download_roundtrip() {
 // ---------------------------------------------------------------------------------------------
 // Readback ring
 
+/// Waits until the GPU has finished every submission **and** every map callback of `ring` has
+/// run. The device is shared by the tests of this binary, which run in parallel: when this
+/// thread's `poll(Wait)` returns, another thread's `poll` may still be running our map
+/// callback (wgpu fires callbacks outside its lock), so the entry still reads pending for a
+/// moment. Bounded: a callback that never runs is a failure, not a hang.
+#[allow(
+    clippy::expect_used,
+    reason = "test helper: a failed poll fails the test"
+)]
+fn settle(gpu: &lux_render::gpu::GpuContext, ring: &ReadbackRing) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        if ring.pending() == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} readback map callback(s) never ran",
+            ring.pending()
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn readback_ring_never_waits_and_drops_stale_epochs() {
     let Some(gpu) = gpu_or_skip("readback_ring_never_waits_and_drops_stale_epochs") else {
@@ -362,9 +389,7 @@ fn readback_ring_never_waits_and_drops_stale_epochs() {
     for v in [2.0, 3.0] {
         tick(v, Epoch(1), &mut ring);
     }
-    gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll");
+    settle(&gpu, &ring);
     assert!(ring.try_consume(Epoch(1), &mut out));
     let mut f = Frame::new(n as usize);
     unpack_frame(&out, n as usize, &mut f.view_mut());
@@ -373,9 +398,7 @@ fn readback_ring_never_waits_and_drops_stale_epochs() {
 
     // An entry of an older epoch is discarded, never delivered.
     tick(5.0, Epoch(1), &mut ring);
-    gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll");
+    settle(&gpu, &ring);
     assert!(!ring.try_consume(Epoch(2), &mut out));
     assert!(ring.stats().discarded >= 1);
     assert_eq!(ring.in_flight(), 0);
@@ -386,9 +409,7 @@ fn readback_ring_never_waits_and_drops_stale_epochs() {
     }
     assert!(!tick(8.0, Epoch(3), &mut ring));
     assert_eq!(ring.stats().skipped_busy, 1);
-    gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll");
+    settle(&gpu, &ring);
     assert!(ring.try_consume(Epoch(3), &mut out));
     unpack_frame(&out, n as usize, &mut f.view_mut());
     assert_eq!(f.view().r[0], 7.0);
