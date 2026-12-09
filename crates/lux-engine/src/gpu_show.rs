@@ -585,7 +585,8 @@ pub struct GpuTickTiming {
     pub latency_frames: u8,
     /// Compute passes recorded into the tick's command buffer.
     pub passes: u32,
-    /// Master downloads first seen complete this tick, by ticks since their submit
+    /// Downloads of the presented frame's ring (the arena while the GPU colour path encodes,
+    /// else the master) first seen complete this tick, by ticks since their submit
     /// (`[1, 2, 3, ≥4]`; pipelined only). Observed at the tick's poll, before its submit.
     pub done_age: [u8; 4],
 }
@@ -716,6 +717,11 @@ struct ColorPath {
     /// Issue number of the newest arena download delivered (fixed latency, see
     /// [`deliver_at_latency`]).
     delivered_seq: u64,
+    /// Tick of each arena download's submit, by issue number modulo the array length
+    /// ([`GpuTickTiming::done_age`]).
+    submit_tick: [u64; 16],
+    /// Newest arena issue number seen complete (or already consumed).
+    observed_seq: u64,
 }
 
 /// Outcome of [`deliver_at_latency`] for one ring and tick.
@@ -1199,13 +1205,27 @@ impl GpuShow {
                 || (issue_color && self.color.as_ref().is_some_and(|c| c.ring.all_pending()))
         };
         let done_age = if self.latency == Latency::Pipelined {
-            observe_completions(
+            let master = observe_completions(
                 &self.ring,
                 &mut self.observed_seq,
                 self.delivered_seq,
                 &self.submit_tick,
                 self.tick_no,
-            )
+            );
+            let arena = self.color.as_mut().map(|c| {
+                observe_completions(
+                    &c.ring,
+                    &mut c.observed_seq,
+                    c.delivered_seq,
+                    &c.submit_tick,
+                    self.tick_no,
+                )
+            });
+            match arena {
+                // The ring that feeds the presented frame (as for the readback latency).
+                Some(a) if issue_color && color_on => a,
+                _ => master,
+            }
         } else {
             [0; 4]
         };
@@ -1286,6 +1306,10 @@ impl GpuShow {
                         );
                     } else {
                         c.ring.issue(enc.encoder(), arena, tag);
+                    }
+                    let seq = c.ring.last_seq();
+                    if let Some(slot) = c.submit_tick.get_mut((seq % 16) as usize) {
+                        *slot = self.tick_no;
                     }
                 }
             }
@@ -2316,6 +2340,8 @@ fn build_color(
                 issuing: true,
                 ok: false,
                 delivered_seq: 0,
+                submit_tick: [0; 16],
+                observed_seq: 0,
             }))
         }
         Err(e) => {
