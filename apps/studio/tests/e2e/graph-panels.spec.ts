@@ -225,6 +225,57 @@ test('a diagnostic that opens the gutter does not resize the canvas or move the 
   expect(errors).toEqual([]);
 });
 
+test('the minimap never covers a card or a port: Fit keeps clear of it, a card under it moves it aside (C1)', async ({
+  page,
+  engine,
+}) => {
+  const errors = trackErrors(page);
+  await connect(page, engine);
+  const canvas = await openGraph(page, 'Twelve');
+  // Every port on screen is the topmost element at its own centre (nothing floats over it).
+  const covered = (): Promise<string[]> =>
+    page.evaluate(() => {
+      const c = document.querySelector('[role="application"]')?.getBoundingClientRect();
+      if (c === undefined) return ['no canvas'];
+      return [...document.querySelectorAll<HTMLElement>('[data-port]')]
+        .filter((el) => {
+          const r = el.getBoundingClientRect();
+          const x = r.x + r.width / 2;
+          const y = r.y + r.height / 2;
+          // Off the canvas (panned away) or under its toolbar row: not on screen.
+          if (x < c.x || x > c.right || y < c.y + 48 || y > c.bottom) return false;
+          const top = document.elementFromPoint(x, y);
+          return (
+            top !== null &&
+            !el.contains(top) &&
+            !top.contains(el) &&
+            top.closest('[aria-roledescription="node"]') === null
+          );
+        })
+        .map((el) => el.dataset['port'] ?? '');
+    });
+  await canvas.getByRole('toolbar', { name: 'Canvas view' }).getByRole('button', { name: 'Fit', exact: true }).click();
+  await page.waitForTimeout(400);
+  expect(await covered()).toEqual([]);
+  // Fitted clear of its corner, the minimap is shown and usable.
+  await expect(page.getByRole('img', { name: /^Minimap/ })).toBeVisible();
+
+  // Pan a card into the bottom-right corner: the minimap steps aside, the card's ports stay reachable.
+  const box = await canvas.boundingBox();
+  const t01 = await page.locator('[aria-roledescription="node"][data-node="t01"]').boundingBox();
+  if (box === null || t01 === null) throw new Error('no layout box');
+  await canvas.focus();
+  await page.keyboard.down('Space');
+  await page.mouse.move(t01.x + 10, t01.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width - 120, box.y + box.height - 60, { steps: 8 });
+  await page.mouse.up();
+  await page.keyboard.up('Space');
+  await expect(page.getByRole('img', { name: /^Minimap/ })).toBeHidden();
+  expect(await covered()).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
 test('07 §27.6 test 8: 12 visible nodes hold ≤ 8 taps; the set never changes during a pan and follows the selection after settle', async ({
   page,
   engine,

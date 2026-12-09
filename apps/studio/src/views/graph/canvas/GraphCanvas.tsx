@@ -70,7 +70,7 @@ import { useNodeTaps } from '../thumbnails/useNodeTaps';
 import * as css from './canvas.css';
 import { ConverterGlyphOverlay, type WorldGlyph } from './ConverterGlyphs';
 import { type CanvasEvent, type Effect, type HitTarget, step, type StepContext } from './interaction';
-import { Minimap } from './Minimap';
+import { Minimap, MINIMAP_CORNER, minimapCovers } from './Minimap';
 import { anchorWorld, findAnchor, type NodeGeometry } from './nodeGeometry';
 import { NodeLayer } from './NodeLayer';
 import { EMPTY_PERF_VIEW, perfBadges } from '../perf/perfModel';
@@ -83,7 +83,7 @@ import { buildScene, type Scene } from './scene';
 import { freeSpot, NEW_NODE_SIZE } from './placement';
 import { SpatialIndex } from './spatialIndex';
 import {
-  fitBounds,
+  fitBoundsClear,
   intersects,
   nodeLayerTransform,
   type Rect,
@@ -651,14 +651,27 @@ export function GraphCanvas({
     };
   });
 
+  // Framing keeps the graph clear of the minimap's corner when it is shown (Minimap.tsx).
   const frameRect = useCallback(
     (rect: Rect | null): void => {
       const { size: sz } = latest.current;
       if (rect === null || sz.w === 0) return;
-      store.getState().setViewport(fitBounds(rect, sz.w, sz.h), performance.now());
+      const st = store.getState();
+      st.setViewport(fitBoundsClear(rect, sz.w, sz.h, st.showMinimap ? MINIMAP_CORNER : null), performance.now());
     },
     [store],
   );
+
+  // The minimap steps aside while a card is under it (re-checked on pan/zoom, resize and edits).
+  const [minimapYields, setMinimapYields] = useState(false);
+  useEffect(() => {
+    if (!showMinimap || !hasSize) return;
+    const check = (v: Viewport): void => {
+      setMinimapYields(minimapCovers(v, size, (r) => indexed.index.query(r)));
+    };
+    check(viewportSource.get());
+    return viewportSource.subscribe(check);
+  }, [showMinimap, hasSize, size, indexed, viewportSource]);
 
   // Initial view per target: the stored `Graph.ui` viewport, else fit everything.
   const fitted = useRef<string | null>(null);
@@ -1461,6 +1474,7 @@ export function GraphCanvas({
           }}
         >
           <Minimap
+            yielded={minimapYields}
             blocks={blocks}
             bounds={index.bounds()}
             viewport={viewportSource}
