@@ -227,8 +227,8 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
    * copies the texture to rename it.
    */
   const colTexes: [WebGLTexture | null, WebGLTexture | null] = [null, null];
-  const colKeys = ['', ''];
-  let colNext = 0;
+  const colKeys: [string, string] = ['', ''];
+  let colNext: 0 | 1 = 0;
   /** The newest colour frame; `bits`: of each sRGB code (5: rgb565, 8: rgb8 / rgbw8), 0: linear. */
   let colFrame: { first: number; count: number; decimate: number; bits: 0 | 5 | 8; white: boolean } | null = null;
   /** Bytes per pixel of the colours in `colBuf` (0: none there: only rgbw8 goes there). */
@@ -403,7 +403,7 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     }
     const usable = Math.min(count, Math.floor(data.length / comps));
     const slot = colNext;
-    colNext = 1 - colNext;
+    colNext = slot === 0 ? 1 : 0;
     let tex = colTexes[slot];
     if (tex === null || key !== colKeys[slot]) {
       if (tex !== null) gl.deleteTexture(tex);
