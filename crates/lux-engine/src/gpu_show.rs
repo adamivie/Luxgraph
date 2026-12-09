@@ -80,7 +80,9 @@ use lux_graph::caps::{EngineCaps, GpuCaps};
 use lux_graph::feedback::{FEEDBACK_PLANES, SLOT_FEEDBACK};
 use lux_graph::fusion::{Domain, FusionPlan};
 use lux_graph::node::GpuLowering;
-use lux_graph::plan::{KernelArg, KernelOut, Lifetime, PlanInput, RenderPlan, ResourceDesc};
+use lux_graph::plan::{
+    KernelArg, KernelId, KernelOut, Lifetime, PlanInput, RenderPlan, ResourceDesc,
+};
 use lux_graph::program::{Step, ValueRef};
 use lux_graph::registry::BuiltinOp;
 use lux_graph::state::StateKey;
@@ -2057,7 +2059,6 @@ fn gpu_ineligible(program: &GraphProgram, effect_inputs: bool) -> Option<String>
             | Step::Kernel { .. }
             | Step::FusedKernel { .. }
             | Step::Fill { .. }
-            | Step::Rasterize { .. }
             | Step::Clear { .. }
             | Step::Sanitize { .. }
             // Feedback pairs are frame copies into / out of the executor's persistent stores
@@ -2182,6 +2183,9 @@ fn instance_kernels(
     }
     // Texel tables uploaded once per texture register.
     let mut texel_sets: Vec<Option<PixelColumns>> = vec![None; program.textures.len()];
+    // The engine runs every graph over all pixels (no partial domain), so the kernel that
+    // writes the program output right before its sanitize stores it sanitized instead.
+    let sanitizing: Vec<KernelId> = plan.sanitizing_kernels().collect();
     for (ki, vm) in program.kernels.iter().enumerate() {
         let io = plan
             .kernel_io
@@ -2191,6 +2195,9 @@ fn instance_kernels(
             domain: emit_domain(io.domain, gpu_caps).map_err(|e| format!("kernel {ki}: {e}"))?,
             caps: gpu_caps,
             canvas,
+            sanitize_out: sanitizing
+                .iter()
+                .any(|&k| usize::try_from(k).ok() == Some(ki)),
         };
         let wk = emit_program(vm, &[], &emit).map_err(|e| format!("kernel {ki}: {e}"))?;
         let compiled = cx
@@ -2295,6 +2302,7 @@ fn instance_kernels(
             io: wk.io.clone(),
             refs: refs.into_boxed_slice(),
             columns,
+            sanitizes_output: wk.sanitizes_output,
         });
     }
 

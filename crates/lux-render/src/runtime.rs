@@ -1267,14 +1267,6 @@ impl GraphRuntime {
                         _ => out_f.clear(),
                     }
                 }
-                Step::Rasterize { src, dst } => {
-                    if let Some((out_f, others)) = split_frames(frames, usize::from(*dst)) {
-                        match others.get(*src) {
-                            Some(s) => blend::copy(&mut out_f.view_mut(), s),
-                            None => out_f.clear(),
-                        }
-                    }
-                }
                 Step::Fill { src, dst } => {
                     let v = read_ctl(controls, Some(*src));
                     if let Some(f) = frames.get_mut(usize::from(*dst)) {

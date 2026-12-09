@@ -1416,10 +1416,6 @@ enum VStep {
         inputs: SmallVec<[Option<u32>; 2]>,
         output: u32,
     },
-    Rasterize {
-        src: u32,
-        dst: u32,
-    },
     Fill {
         src: ValueRef,
         dst: u32,
@@ -1507,7 +1503,6 @@ struct Builder<'a> {
     selections: Vec<PixelSet>,
     /// Selection values evaluated at compile rate (fold report).
     folded_selections: u32,
-    raster_cache: HashMap<u32, u32>,
     fill_cache: HashMap<ValueRef, u32>,
     n_frames: u32,
     n_controls: usize,
@@ -1558,7 +1553,6 @@ impl<'a> Builder<'a> {
             values: HashMap::new(),
             selections: Vec::new(),
             folded_selections: 0,
-            raster_cache: HashMap::new(),
             fill_cache: HashMap::new(),
             n_frames: 0,
             n_controls: 0,
@@ -1660,24 +1654,15 @@ impl<'a> Builder<'a> {
         self.diags.append(&mut std::mem::take(&mut a.diags));
     }
 
-    /// Resolves a pointwise input edge to a virtual frame value (inserting Rasterize / Fill
+    /// Resolves a pointwise input edge to a virtual frame value (inserting Fill
     /// steps as needed). `materialize` forces a frame for control sources (non-kernel
     /// consumers).
     fn frame_input(&mut self, e: InEdge, conv: Conv, materialize: bool) -> Option<u32> {
         match self.values.get(&(e.src, e.port)).copied()? {
-            Value::Frame(f) => {
-                if conv == Conv::Rasterize {
-                    if let Some(&r) = self.raster_cache.get(&f) {
-                        return Some(r);
-                    }
-                    let dst = self.new_frame()?;
-                    self.render_steps.push(VStep::Rasterize { src: f, dst });
-                    self.raster_cache.insert(f, dst);
-                    Some(dst)
-                } else {
-                    Some(f)
-                }
-            }
+            // A materialized Field / PixelSignal already is a frame, bit for bit what a Rasterize
+            // copy of it would hold: the consumer reads it in place, as over a Direct edge (the
+            // allocator keeps it alive for every reader).
+            Value::Frame(f) => Some(f),
             Value::Control(c) if materialize => {
                 let src = if conv == Conv::Gray {
                     ValueRef::ControlGray(c)
@@ -2297,7 +2282,6 @@ impl<'a> Builder<'a> {
                     }
                 }
                 VStep::Builtin { inputs, .. } => inputs.iter().flatten().for_each(|f| ext(*f)),
-                VStep::Rasterize { src, .. } => ext(*src),
                 VStep::FbWrite { src: Some(f), .. } => {
                     external.insert(*f, MaterializeReason::Output);
                 }
@@ -2685,10 +2669,6 @@ impl<'a> Builder<'a> {
                     }
                     touch(*output, s, true, &mut def, &mut last);
                 }
-                VStep::Rasterize { src, dst } => {
-                    touch(*src, s, false, &mut def, &mut last);
-                    touch(*dst, s, true, &mut def, &mut last);
-                }
                 VStep::Fill { dst, .. } => touch(*dst, s, true, &mut def, &mut last),
                 VStep::Clear { frame } => touch(*frame, s, true, &mut def, &mut last),
                 VStep::FbRead { dst, .. } => touch(*dst, s, true, &mut def, &mut last),
@@ -2822,10 +2802,6 @@ impl<'a> Builder<'a> {
                         op,
                         inputs: inputs.into_iter().map(|i| i.map(fr)).collect(),
                         output: fr(output),
-                    },
-                    VStep::Rasterize { src, dst } => Step::Rasterize {
-                        src: fr(src),
-                        dst: fr(dst),
                     },
                     VStep::Fill { src, dst } => Step::Fill { src, dst: fr(dst) },
                     VStep::Clear { frame } => Step::Clear { frame: fr(frame) },

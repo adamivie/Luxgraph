@@ -408,6 +408,33 @@ pub struct PlanInput<'a> {
 }
 
 impl RenderPlan {
+    /// The kernel that can store the program output already sanitized (02 §3.8) in place of
+    /// the `Sanitize` at step `i`: a Pixels-domain GPU kernel recorded right before it, that
+    /// writes the sanitized frame and is dispatched by no other step. Nothing runs between the
+    /// two, so no reader sees the frame unsanitized either way.
+    #[must_use]
+    pub fn sanitize_writer(&self, i: usize) -> Option<KernelId> {
+        let PlanStep::Sanitize { res } = *self.steps.get(i)? else {
+            return None;
+        };
+        let PlanStep::GpuKernel { kernel } = *self.steps.get(i.checked_sub(1)?)? else {
+            return None;
+        };
+        let io = self.kernel_io.get(usize::try_from(kernel).ok()?)?;
+        let once = self
+            .steps
+            .iter()
+            .filter(|s| matches!(**s, PlanStep::GpuKernel { kernel: k } if k == kernel))
+            .count()
+            == 1;
+        (once && io.domain == Domain::Pixels && io.out == KernelOut::Frame(res)).then_some(kernel)
+    }
+
+    /// Every kernel [`sanitize_writer`](Self::sanitize_writer) names.
+    pub fn sanitizing_kernels(&self) -> impl Iterator<Item = KernelId> + '_ {
+        (0..self.steps.len()).filter_map(|i| self.sanitize_writer(i))
+    }
+
     /// Builds the plan of a compiled program for `backend` (02 §6.12 order: control →
     /// compose → CPU → upload → kernels → readback issue → feedback).
     #[must_use]
@@ -640,13 +667,6 @@ impl RenderPlan {
                     } else {
                         PlanStep::Cpu { node }
                     });
-                }
-                Step::Rasterize { src, dst } => {
-                    touch(*src, at, &mut first, &mut last);
-                    touch(*dst, at, &mut first, &mut last);
-                    if let (Some(src), Some(dst)) = (fres(*src), fres(*dst)) {
-                        steps.push(PlanStep::Copy { src, dst });
-                    }
                 }
                 Step::Fill { src, dst } => {
                     touch(*dst, at, &mut first, &mut last);

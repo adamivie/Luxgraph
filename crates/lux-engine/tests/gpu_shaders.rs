@@ -704,6 +704,7 @@ fn directive_only_edit_hits_the_pipeline_cache() {
                     domain: EmitDomain::Pixels,
                     caps: &gpu_caps,
                     canvas: None,
+                    sanitize_out: false,
                 },
             )
             .unwrap();

@@ -49,6 +49,7 @@ fn kernel(body: &str, io: &[IoBinding], tag: &str) -> WgslKernel {
         io_ports: vec![u16::MAX; io.len()].into(),
         workgroup: [WORKGROUP_PIXELS, 1, 1],
         source_map: vec![(0..lines + 1, lux_core::id::NodeId::from_u128(0x5eed))].into(),
+        sanitizes_output: false,
     }
 }
 
@@ -341,6 +342,7 @@ pub fn bind(kernel: Arc<CompiledKernel>, src: &WgslKernel, refs: &[IoRef]) -> Ke
         io: src.io.clone(),
         refs: refs.into(),
         columns: None,
+        sanitizes_output: src.sanitizes_output,
     }
 }
 

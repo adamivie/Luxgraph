@@ -94,14 +94,6 @@ pub enum Step {
         /// Output frame register.
         output: u16,
     },
-    /// Auto-inserted `Rasterize` converter: materialised Field/PixelSignal → Frame over the
-    /// graph domain (M0: all pixels, so a plane copy).
-    Rasterize {
-        /// Source frame register.
-        src: u16,
-        /// Destination frame register.
-        dst: u16,
-    },
     /// Broadcast a control colour into a frame register (Color/Scalar promoted to a field for
     /// a non-kernel consumer).
     Fill {

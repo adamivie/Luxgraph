@@ -390,6 +390,9 @@ pub struct KernelBinding {
     /// Bind group 1 override (Texels-domain kernels bind their texel table's
     /// [`super::texture::TexelSet`] instead of the stage columns).
     pub columns: Option<PixelColumns>,
+    /// The kernel stores its output already sanitized (`WgslKernel::sanitizes_output`). Only
+    /// valid when the graph runs over every pixel (no `GpuGraphDesc::domain`).
+    pub sanitizes_output: bool,
 }
 
 /// CPU-side data staged for a `PlanStep::Upload`.
@@ -760,6 +763,8 @@ pub struct GpuGraphRuntime {
     /// Sanitize bind groups per resource slot and parity (frames used by `Sanitize`).
     sanitize: Box<[Option<[wgpu::BindGroup; 2]>]>,
     sanitize_pipeline: wgpu::ComputePipeline,
+    /// Per plan step: a `Sanitize` its kernel already applied (recorded as nothing).
+    sanitized: Box<[bool]>,
     staging: Box<[Option<CpuStaging>]>,
     rings: Box<[Option<ReadbackRing>]>,
     readback_scratch: Box<[u8]>,
@@ -1163,14 +1168,26 @@ impl GpuGraphRuntime {
             }
         }
 
+        // Sanitize steps the kernel right before them already applied when storing (02 §3.8;
+        // only over every pixel: a partial domain leaves the rest of the frame to the pass).
+        let sanitized: Box<[bool]> = (0..plan.steps.len())
+            .map(|i| {
+                domain.is_none()
+                    && plan
+                        .sanitize_writer(i)
+                        .and_then(|k| kernels.get(usize::try_from(k).ok()?))
+                        .is_some_and(|k| k.sanitizes_output)
+            })
+            .collect();
+
         // Sanitize bind groups.
         let mut sanitize = Vec::with_capacity(plan.resources.len());
         for (i, t) in targets.iter().enumerate() {
             let slot = ResSlot::try_from(i).unwrap_or(ResSlot::MAX);
-            let wanted = plan
-                .steps
-                .iter()
-                .any(|s| matches!(*s, PlanStep::Sanitize { res } if res == slot));
+            let wanted = plan.steps.iter().enumerate().any(|(si, s)| {
+                matches!(*s, PlanStep::Sanitize { res } if res == slot)
+                    && !sanitized.get(si).copied().unwrap_or(false)
+            });
             if !wanted {
                 sanitize.push(None);
                 continue;
@@ -1423,6 +1440,7 @@ impl GpuGraphRuntime {
             targets: targets.into_boxed_slice(),
             sanitize: sanitize.into_boxed_slice(),
             sanitize_pipeline: system.sanitize.clone(),
+            sanitized,
             staging: staging.into_boxed_slice(),
             rings,
             readback_scratch: vec![0u8; scratch as usize].into_boxed_slice(),
@@ -1770,7 +1788,7 @@ impl GpuRecorder for GpuGraphRuntime {
     fn record(&mut self, enc: &mut FrameEncoder<'_>) {
         let plan = Arc::clone(&self.plan);
         let mut swapped = false;
-        for step in &plan.steps {
+        for (si, step) in plan.steps.iter().enumerate() {
             match *step {
                 PlanStep::ReadbackConsume { ring, dst } => {
                     let Some(Some(r)) = self.rings.get_mut(usize::from(ring)) else {
@@ -1903,6 +1921,7 @@ impl GpuRecorder for GpuGraphRuntime {
                         copy_frame(enc, input, self.target(dst));
                     }
                 }
+                PlanStep::Sanitize { .. } if self.sanitized.get(si).copied().unwrap_or(false) => {}
                 PlanStep::Sanitize { res } => {
                     if let (Some(Some(bgs)), Target::Frame { len, .. }) =
                         (self.sanitize.get(res as usize), self.target(res))

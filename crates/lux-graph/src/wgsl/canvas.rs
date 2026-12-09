@@ -198,6 +198,7 @@ pub fn emit_projection_kernel(
         workgroup: [wg, 1, 1],
         source_map: Box::default(),
         io_ports: vec![u16::MAX; 2].into_boxed_slice(),
+        sanitizes_output: false,
     })
 }
 
@@ -287,6 +288,7 @@ mod tests {
             domain: crate::wgsl::EmitDomain::Pixels,
             caps: &caps,
             canvas: Some(&s),
+            sanitize_out: false,
         };
         for k in 0..s.slot_count() {
             let p = emit_projection_kernel(&cx, k, ProjectionDir::Project).unwrap();
@@ -303,6 +305,7 @@ mod tests {
             domain: crate::wgsl::EmitDomain::Pixels,
             caps: &caps,
             canvas: None,
+            sanitize_out: false,
         };
         assert!(emit_projection_kernel(&none, 0, ProjectionDir::Project).is_err());
         let empty = CanvasSlots::default();
