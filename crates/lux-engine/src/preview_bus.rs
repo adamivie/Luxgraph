@@ -17,14 +17,14 @@
 //! [`PreviewCmd::Geometry`]) or sends scalar taps as one `RgbaF32` texel, as kind-3 LXB1
 //! keyframes.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use lux_api::StreamFrame;
 use lux_api::control::StreamSink;
-use lux_api::proto::PixelsStreamParams;
+use lux_api::proto::{NodeTapStall, NodeTapStallCause, PixelsStreamParams};
 use lux_api::stream::pixels::{
     PixelEncoder, PixelEncoderConfig, PixelFormat, PixelTap, PixelsSubHeader, convert,
     convert_layout,
@@ -118,6 +118,86 @@ pub struct PreviewTaps {
     /// writes, Render reads).
     pack: PackCell,
     tracks: [TrackCell; TRACK_SLOTS as usize],
+    /// Per node slot: frames Render copied with no value ([`PreviewInput::note_empty`]).
+    node_empty: [AtomicU64; NODE_SLOTS as usize],
+    /// Per `node_tap` stream: what it sent and why it did not (Preview thread writes, Control
+    /// reads; Render never takes this lock).
+    node_health: Mutex<Vec<NodeStreamHealth>>,
+}
+
+/// How long a `node_tap` stream may send nothing before it is reported as stalled.
+pub const NODE_STALL: Duration = Duration::from_secs(1);
+
+/// Frames a `node_tap` stream did not send, by cause (01-10). Each is a fault: a stream whose
+/// frames are all dropped is a frozen preview.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeTapDrops {
+    /// The slot held frames of another binding generation.
+    pub generation: u64,
+    /// Render copied no value (`len` 0).
+    pub empty: u64,
+    /// No thumbnail geometry with the frame's pixel count.
+    pub no_geometry: u64,
+    /// The value did not fit the view or did not encode.
+    pub encode: u64,
+}
+
+impl NodeTapDrops {
+    /// Sum of every cause.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.generation + self.empty + self.no_geometry + self.encode
+    }
+
+    fn add(&mut self, cause: NodeTapStallCause) {
+        match cause {
+            NodeTapStallCause::Generation => self.generation += 1,
+            NodeTapStallCause::Empty => self.empty += 1,
+            NodeTapStallCause::NoGeometry => self.no_geometry += 1,
+            NodeTapStallCause::Encode => self.encode += 1,
+            NodeTapStallCause::Stale => {}
+        }
+    }
+}
+
+/// One `node_tap` stream as the Preview thread served it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeStreamHealth {
+    /// Client.
+    pub client: ClientId,
+    /// Stream id.
+    pub stream_id: u16,
+    /// Preview slot.
+    pub slot: u16,
+    /// Frames sent.
+    pub sent: u64,
+    /// Frames not sent, by cause.
+    pub drops: NodeTapDrops,
+    /// Sending nothing for [`NODE_STALL`] or longer: why, and since when.
+    pub stall: Option<NodeTapStall>,
+}
+
+/// The `node_tap` side of the preview bus ([`PreviewTaps::health`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewHealth {
+    /// Open `node_tap` streams.
+    pub streams: Vec<NodeStreamHealth>,
+    /// Per node slot, frames Render copied with no value.
+    pub empty_writes: Vec<u64>,
+}
+
+impl PreviewHealth {
+    /// Frames lost to any cause: Render's empty copies and every stream's drops.
+    #[must_use]
+    pub fn faults(&self) -> u64 {
+        self.empty_writes.iter().sum::<u64>()
+            + self.streams.iter().map(|s| s.drops.total()).sum::<u64>()
+    }
+
+    /// The streams stalled right now.
+    pub fn stalls(&self) -> impl Iterator<Item = &NodeTapStall> {
+        self.streams.iter().filter_map(|s| s.stall.as_ref())
+    }
 }
 
 /// The wire layout every `Master` pixels stream asks for, when they all ask for the same one
@@ -241,6 +321,32 @@ impl PreviewTaps {
     #[must_use]
     pub fn wants(&self, tap: PreviewTap) -> bool {
         self.load() & tap.bit() != 0
+    }
+
+    /// What the `node_tap` streams sent and why they did not (Control, run reports). Not for
+    /// Render (takes a lock).
+    #[must_use]
+    pub fn health(&self) -> PreviewHealth {
+        let streams = self
+            .node_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        PreviewHealth {
+            streams,
+            empty_writes: self
+                .node_empty
+                .iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .collect(),
+        }
+    }
+
+    fn set_node_health(&self, streams: Vec<NodeStreamHealth>) {
+        *self
+            .node_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = streams;
     }
 
     /// Records what the `Master` streams want packed (Preview thread only: single writer).
@@ -480,6 +586,14 @@ impl PreviewInput {
         wrote && fits
     }
 
+    /// Counts a frame of node slot `slot` that Render copied with no value (the source
+    /// instance had none for the tapped port). Real-time safe: one atomic add.
+    pub fn note_empty(&self, slot: u16) {
+        if let Some(c) = self.taps.node_empty.get(usize::from(slot)) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// The track bound to track slot `slot` ([`PreviewTaps::track`]). Real-time safe.
     #[must_use]
     pub fn track_binding(&self, slot: u16) -> Option<TrackBinding> {
@@ -717,11 +831,71 @@ struct NodeStream {
     seq: u32,
     last: Option<(Epoch, FrameIndex)>,
     thumbs: Thumbnailer,
+    /// Frames sent / dropped, the last send (or the open) and the stall being reported.
+    sent: u64,
+    drops: NodeTapDrops,
+    last_sent: Instant,
+    last_drop: Option<NodeTapStallCause>,
+    stall: Option<NodeTapStall>,
 }
 
 impl NodeStream {
     const fn tap(&self) -> PreviewTap {
         PreviewTap::Node(self.slot)
+    }
+
+    /// A frame was not sent for `cause`.
+    fn dropped(&mut self, cause: NodeTapStallCause) {
+        self.drops.add(cause);
+        self.last_drop = Some(cause);
+    }
+
+    /// A frame was sent: any stall is over.
+    fn served(&mut self, now: Instant) {
+        self.sent += 1;
+        self.last_sent = now;
+        self.last_drop = None;
+        if self.stall.take().is_some() {
+            tracing::info!(stream = self.id, client = self.client.0, "node_tap stream resumed");
+        }
+    }
+
+    /// Reports the stream as stalled once it has sent nothing for [`NODE_STALL`]: the cause of
+    /// its last dropped frame, else `Stale` (Render published nothing new for its slot).
+    fn check_stall(&mut self, now: Instant) {
+        if self.stall.is_some() || now.saturating_duration_since(self.last_sent) < NODE_STALL {
+            return;
+        }
+        let cause = self.last_drop.unwrap_or(NodeTapStallCause::Stale);
+        let since = std::time::SystemTime::now()
+            .checked_sub(now.saturating_duration_since(self.last_sent))
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        tracing::warn!(
+            stream = self.id,
+            client = self.client.0,
+            slot = self.slot,
+            ?cause,
+            "node_tap stream has sent nothing for {} ms",
+            now.saturating_duration_since(self.last_sent).as_millis()
+        );
+        self.stall = Some(NodeTapStall {
+            client: self.client.0,
+            stream_id: self.id,
+            cause,
+            since_ms: since,
+        });
+    }
+
+    fn health(&self) -> NodeStreamHealth {
+        NodeStreamHealth {
+            client: self.client,
+            stream_id: self.id,
+            slot: self.slot,
+            sent: self.sent,
+            drops: self.drops,
+            stall: self.stall.clone(),
+        }
     }
 }
 
@@ -742,6 +916,8 @@ struct Streams {
     pixels: Vec<Stream>,
     nodes: Vec<NodeStream>,
     geometries: Vec<Arc<ThumbGeometry>>,
+    /// The node stream set changed (opened, retargeted, closed): republish its health.
+    node_health_stale: bool,
 }
 
 impl Streams {
@@ -802,13 +978,28 @@ impl Streams {
     }
 }
 
-/// Encode the latest frame of a node tap and push it. Returns `false` if the sink is gone.
+/// What became of one node tap frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NodeServed {
+    /// Handed to the connection (a full connection drops it there, like any stream frame).
+    Sent,
+    /// Not sent, for this cause.
+    Dropped(NodeTapStallCause),
+    /// The connection is gone.
+    Gone,
+}
+
+/// Encode the latest frame of a node tap and push it.
 fn serve_node(
     stream: &mut NodeStream,
     frame: &PreviewFrame,
     geometries: &[Arc<ThumbGeometry>],
     scratch: &mut Scratch,
-) -> bool {
+) -> NodeServed {
+    if frame.pixels().is_empty() {
+        // Render had no value to copy (counted there too, `PreviewInput::note_empty`).
+        return NodeServed::Dropped(NodeTapStallCause::Empty);
+    }
     let geom = geometry_for(geometries, frame.epoch, frame.pixels().len());
     if !encode_node_payload(
         stream.view,
@@ -817,7 +1008,12 @@ fn serve_node(
         &mut stream.thumbs,
         &mut scratch.pixels,
     ) {
-        return true;
+        let thumb_of_frame = matches!(stream.view, NodeTapView::Thumb { .. }) && !frame.node_scalar;
+        return NodeServed::Dropped(if thumb_of_frame && geom.is_none() {
+            NodeTapStallCause::NoGeometry
+        } else {
+            NodeTapStallCause::Encode
+        });
     }
     scratch.msgs.clear();
     if let Err(e) = encode_node_frame(
@@ -828,7 +1024,7 @@ fn serve_node(
         &mut scratch.msgs,
     ) {
         tracing::warn!(stream = stream.id, error = %e, "node_tap frame not encoded");
-        return true;
+        return NodeServed::Dropped(NodeTapStallCause::Encode);
     }
     stream.seq = stream.seq.wrapping_add(1);
     for m in scratch.msgs.drain(..) {
@@ -838,11 +1034,11 @@ fn serve_node(
         }) {
             Ok(()) => {}
             // Slow connection: drop the rest of this frame (every node frame is a keyframe).
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return true,
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return NodeServed::Sent,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return NodeServed::Gone,
         }
     }
-    true
+    NodeServed::Sent
 }
 
 /// Encode the latest frame for one stream and push it. Returns `false` if the sink is gone.
@@ -1008,29 +1204,45 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
         let Streams {
             nodes, geometries, ..
         } = &mut streams;
+        let mut health_changed = false;
         for (i, s) in nodes.iter_mut().enumerate() {
             if s.due > now {
                 continue;
             }
             s.due = (s.due + s.period).max(now);
-            let Some(frame) = outputs.latest(s.tap()) else {
-                continue;
-            };
-            // A reused slot: frames of the previous binding until the recompile lands.
-            if frame.node_generation != s.generation {
-                continue;
+            let before = (s.sent, s.drops, s.stall.is_some());
+            match outputs.latest(s.tap()) {
+                None => {}
+                // A reused slot: frames of the previous binding until the recompile lands.
+                Some(frame) if frame.node_generation != s.generation => {
+                    let key = (frame.epoch, frame.frame);
+                    if s.last != Some(key) {
+                        s.last = Some(key);
+                        s.dropped(NodeTapStallCause::Generation);
+                    }
+                }
+                Some(frame) => {
+                    let key = (frame.epoch, frame.frame);
+                    if s.last != Some(key) {
+                        s.last = Some(key);
+                        match serve_node(s, frame, geometries, &mut scratch) {
+                            NodeServed::Sent => s.served(now),
+                            NodeServed::Dropped(cause) => s.dropped(cause),
+                            NodeServed::Gone => gone.push(i),
+                        }
+                    }
+                }
             }
-            let key = (frame.epoch, frame.frame);
-            if s.last == Some(key) {
-                continue;
-            }
-            s.last = Some(key);
-            if !serve_node(s, frame, geometries, &mut scratch) {
-                gone.push(i);
-            }
+            s.check_stall(now);
+            health_changed |= before != (s.sent, s.drops, s.stall.is_some());
         }
+        let closed = !gone.is_empty();
         for i in gone.into_iter().rev() {
             streams.nodes.swap_remove(i);
+        }
+        if health_changed || closed || streams.node_health_stale {
+            streams.node_health_stale = false;
+            taps.set_node_health(streams.nodes.iter().map(NodeStream::health).collect());
         }
         streams.publish(taps);
         if streams.is_empty() {
@@ -1083,7 +1295,13 @@ fn apply(
                 seq: 0,
                 last: None,
                 thumbs: Thumbnailer::default(),
+                sent: 0,
+                drops: NodeTapDrops::default(),
+                last_sent: Instant::now(),
+                last_drop: None,
+                stall: None,
             });
+            streams.node_health_stale = true;
         }
         PreviewCmd::RetargetNodeTap {
             client,
@@ -1101,7 +1319,12 @@ fn apply(
                 s.generation = generation;
                 s.view = view;
                 s.last = None;
+                // The new target gets its own second before it counts as stalled.
+                s.last_sent = Instant::now();
+                s.last_drop = None;
+                s.stall = None;
             }
+            streams.node_health_stale = true;
         }
         PreviewCmd::Geometry(g) => {
             streams.geometries.push(g);
@@ -1147,10 +1370,14 @@ fn apply(
                 }
             }
         }
-        PreviewCmd::Close { client, stream_id } => close_stream(streams, client, stream_id),
+        PreviewCmd::Close { client, stream_id } => {
+            close_stream(streams, client, stream_id);
+            streams.node_health_stale = true;
+        }
         PreviewCmd::CloseClient { client } => {
             streams.pixels.retain(|s| s.client != client);
             streams.nodes.retain(|s| s.client != client);
+            streams.node_health_stale = true;
         }
         PreviewCmd::ReplaceOutputs(new) => {
             // The old outputs are dropped here, on the Preview thread (non-RT).
@@ -1268,6 +1495,90 @@ mod tests {
         assert!(input.write_packed((Epoch(1), FrameIndex(4), MonoNs(9)), 40, other, &[0; 64]));
         std::thread::sleep(Duration::from_millis(120));
         assert!(rx.try_recv().is_err());
+        preview.shutdown();
+    }
+
+    /// 01-10: a `node_tap` stream never freezes silently. Every frame it cannot send is
+    /// counted by cause (Render's empty copies on its side too), and a stream that sends
+    /// nothing for `NODE_STALL` is reported with the cause until a frame goes out again.
+    #[test]
+    fn node_tap_frames_that_cannot_be_sent_are_counted_and_a_stall_is_reported() {
+        const SLOT: u16 = 2;
+        const GEN: u32 = 7;
+        let (mut input, outputs, taps) = preview_bus(16);
+        let preview = PreviewThread::spawn(outputs, taps.clone()).unwrap();
+        let (sink, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = preview.sender();
+        tx.send(PreviewCmd::OpenNodeTap {
+            client: ClientId(4),
+            stream_id: 9,
+            slot: SLOT,
+            generation: GEN,
+            view: NodeTapView::Thumb { w: 4, h: 2 },
+            rate_hz: 200.0,
+            sink,
+        })
+        .unwrap();
+        let wait = |what: &str, ok: &dyn Fn(&PreviewHealth) -> bool| {
+            let t0 = Instant::now();
+            loop {
+                let h = taps.health();
+                if ok(&h) {
+                    return h;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(10), "{what}: {h:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait("subscribed", &|_| taps.wants(PreviewTap::Node(SLOT)));
+        let mut frame_no = 0u64;
+        let mut write = |input: &mut PreviewInput, generation: u32, len: u32| {
+            frame_no += 1;
+            assert!(input.write(PreviewTap::Node(SLOT), |f| {
+                f.epoch = Epoch(3);
+                f.frame = FrameIndex(frame_no);
+                f.node_generation = generation;
+                f.node_scalar = false;
+                f.len = len;
+                for p in f.rgba.iter_mut().take(len as usize) {
+                    *p = [0.5, 0.25, 0.0, 0.0];
+                }
+            }));
+            if len == 0 {
+                input.note_empty(SLOT);
+            }
+        };
+        let drops = |h: &PreviewHealth| h.streams.first().map(|s| s.drops).unwrap_or_default();
+        // Render copied nothing.
+        write(&mut input, GEN, 0);
+        let h = wait("empty", &|h| drops(h).empty == 1);
+        assert_eq!(h.empty_writes[usize::from(SLOT)], 1);
+        // A frame of 4 pixels, but no stage geometry of 4 pixels yet.
+        write(&mut input, GEN, 4);
+        wait("no geometry", &|h| drops(h).no_geometry == 1);
+        // A frame of another binding (a slot reused before the recompile landed).
+        write(&mut input, GEN + 1, 4);
+        wait("generation", &|h| drops(h).generation == 1);
+        // Nothing has gone out for a second: stalled, with the last cause.
+        let h = wait("stall", &|h| h.stalls().count() == 1);
+        let stall = h.stalls().next().unwrap();
+        assert_eq!((stall.client, stall.stream_id), (4, 9));
+        assert_eq!(stall.cause, NodeTapStallCause::Generation);
+        assert!(rx.try_recv().is_err(), "nothing was sent");
+        // The geometry arrives and a good frame goes out: the stall is over.
+        tx.send(PreviewCmd::Geometry(Arc::new(ThumbGeometry {
+            epoch: Epoch(3),
+            xy: vec![[0.0, 0.0], [1.0, 0.0], [2.0, 1.0], [3.0, 1.0]].into(),
+            min: [0.0, 0.0],
+            max: [3.0, 1.0],
+        })))
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        write(&mut input, GEN, 4);
+        let h = wait("resumed", &|h| h.streams.first().is_some_and(|s| s.sent == 1));
+        assert_eq!(h.stalls().count(), 0);
+        assert_eq!(h.faults(), 4, "3 drops + 1 empty copy: {h:?}");
+        assert_eq!(rx.blocking_recv().unwrap().stream_id, 9);
         preview.shutdown();
     }
 

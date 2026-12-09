@@ -532,7 +532,7 @@ struct Grave {
 }
 
 /// Summary of a finished run.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunReport {
     /// Telemetry totals.
     pub totals: Totals,
@@ -544,6 +544,9 @@ pub struct RunReport {
     pub output_rt_violations: u64,
     /// Epoch active at the end.
     pub epoch: Epoch,
+    /// `node_tap` streams: what they sent and every frame lost, by cause (empty without a
+    /// preview bus).
+    pub preview: crate::preview_bus::PreviewHealth,
 }
 
 /// One incarnation of the Render thread (a restart creates a new one, 01 §16.4).
@@ -1431,6 +1434,17 @@ impl Engine {
         Some((outputs, Arc::clone(&p.taps)))
     }
 
+    /// The `node_tap` streams as the Preview thread served them, and Render's empty copies
+    /// (default without a preview bus).
+    #[must_use]
+    pub fn preview_health(&self) -> crate::preview_bus::PreviewHealth {
+        self.preview
+            .as_ref()
+            .map(|p| p.taps.health())
+            .unwrap_or_default()
+    }
+
+
     /// Connects the running Preview thread: replacement buses (show growth, Render
     /// replacement) are sent to it.
     pub fn set_preview_sender(&mut self, tx: crossbeam_channel::Sender<PreviewCmd>) {
@@ -2174,6 +2188,7 @@ impl Engine {
             render_rt_violations: self.render_violations.load(Ordering::Relaxed),
             output_rt_violations: self.output_violations.load(Ordering::Relaxed),
             epoch: self.acked_epoch(),
+            preview: self.preview_health(),
         };
         if let Some(req) = self.restart_request.take() {
             return Err(EngineError::RestartRequested(req));

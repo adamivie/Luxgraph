@@ -466,6 +466,11 @@ export type EngineStatus = {
 	overlays?: ActiveOverlay[],
 	/**  Show lock (01 §14.4, 07 §14), set by the API from `sys.config.set`; absent when off. */
 	show_lock?: ShowLockInfo | null,
+	/**
+	 *  `node_tap` streams that have sent nothing for a second or more, and why (01-10);
+	 *  absent when every node preview is flowing.
+	 */
+	node_tap_stalls?: NodeTapStall[],
 };
 
 /**  Mirror of `lux_commands::GestureBegin` (`gesture.begin` params). */
@@ -972,6 +977,37 @@ export type NodeTapPreview =
 thumb: [number, number] } | 
 /**  `"scalar"`: the port's control value. */
 string;
+
+/**  A `node_tap` stream that has sent nothing since `since_ms` (`engine.status`). */
+export type NodeTapStall = {
+	/**  Client owning the stream. */
+	client: number,
+	/**  Stream id on that connection. */
+	stream_id: number,
+	/**  Why its frames are not sent. */
+	cause: NodeTapStallCause,
+	/**  Last frame sent (or the stream opened), in milliseconds since the Unix epoch. */
+	since_ms: number,
+};
+
+/**  Why a `node_tap` stream sends nothing (01-10). */
+export type NodeTapStallCause = 
+/**
+ *  The slot holds frames of another binding (a reopened or retargeted stream whose
+ *  recompile has not landed).
+ */
+"generation" | 
+/**  Render copied no value: the instance it read has none for the tapped port. */
+"empty" | 
+/**  No thumbnail geometry with the frame's pixel count. */
+"no_geometry" | 
+/**  The value does not fit the view (a frame previewed as a scalar) or did not encode. */
+"encode" | 
+/**
+ *  Render published no new frame for the stream's slot (the tap is not bound in the
+ *  running epoch, or Render is not running).
+ */
+"stale";
 
 /**  `output.blackout` / `output.freeze` params (absent `on` = on). */
 export type OnOffParams = {

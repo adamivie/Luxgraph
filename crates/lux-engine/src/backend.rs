@@ -620,6 +620,8 @@ impl Core {
             self.engine.show().as_deref(),
         ));
         base.overlays = self.patch.active();
+        // A frozen node preview is never silent (01-10).
+        base.node_tap_stalls = self.engine.preview_health().stalls().cloned().collect();
         base
     }
 

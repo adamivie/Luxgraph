@@ -810,6 +810,7 @@ impl ControlService {
             backend: None,
             overlays: Vec::new(),
             show_lock: None,
+            node_tap_stalls: Vec::new(),
         })
     }
 

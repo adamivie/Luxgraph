@@ -679,6 +679,8 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
          {pixel_waits:?}; {report:?}"
     );
     assert!(report.totals.frames > 20, "{report:?}");
+    // No tap frame was lost on the way: no empty copy on Render, no drop on Preview.
+    assert_eq!(report.preview.faults(), 0, "{:?}", report.preview);
     assert_eq!(report.render_rt_violations, 0, "render thread allocated");
     assert_eq!(report.output_rt_violations, 0, "output thread allocated");
 }
@@ -762,6 +764,8 @@ fn edit_storm_with_node_taps_open_is_allocation_free() {
     );
     assert!(report.totals.frames > 20, "{report:?}");
     assert_eq!(report.output.leaked_retirements, 0, "{report:?}");
+    // No tap frame was lost on the way through any swap (01-10).
+    assert_eq!(report.preview.faults(), 0, "{:?}", report.preview);
     assert_eq!(report.render_rt_violations, 0, "render thread allocated");
     assert_eq!(report.output_rt_violations, 0, "output thread allocated");
 }

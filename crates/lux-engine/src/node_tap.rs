@@ -620,18 +620,24 @@ impl<'a> TapPlan<'a> {
             if r.slot >= NODE_SLOTS || out.iter().any(|b| b.slot == r.slot) {
                 continue;
             }
-            let primary = index_of(self.primary[i]);
-            let preview = index_of(self.preview[i]);
-            let value = [primary, preview]
-                .into_iter()
-                .filter_map(program_of)
-                .find_map(|p| p.tap(r.node, &r.port))
-                .and_then(|t| match t.value {
+            // Each instance is resolved on its own program: Render copies the value from the
+            // runtime of the instance it reads (`copy_tap`), so an instance whose program does
+            // not hold the tap as the same kind of value is never a source (a copy from it
+            // would be empty, and the stream would send nothing).
+            let value_in = |index: Option<u32>| -> Option<TapValue> {
+                match program_of(index)?.tap(r.node, &r.port)?.value {
                     ValueRef::Frame(_) => Some(TapValue::Frame),
                     ValueRef::Control(_) | ValueRef::ControlGray(_) => Some(TapValue::Control),
                     _ => None,
-                });
-            let Some(value) = value else {
+                }
+            };
+            let primary = index_of(self.primary[i]);
+            let preview = index_of(self.preview[i]);
+            let resolved = tap_sources(
+                (primary, value_in(primary)),
+                (preview, value_in(preview)),
+            );
+            let Some((value, primary, preview)) = resolved else {
                 diags.push(
                     Diagnostic::warning(
                         codes::NODE_TAP,
@@ -659,6 +665,18 @@ impl<'a> TapPlan<'a> {
         }
         (out.into(), diags)
     }
+}
+
+/// The kind of a tap's value and the instances Render may copy it from, given what each
+/// candidate's own program holds for the tap: the primary's kind wins, and an instance holding
+/// none, or another kind, is not a source. `None`: neither holds a previewable value.
+fn tap_sources(
+    primary: (Option<u32>, Option<TapValue>),
+    preview: (Option<u32>, Option<TapValue>),
+) -> Option<(TapValue, Option<u32>, Option<u32>)> {
+    let value = primary.1.or(preview.1)?;
+    let source = |(index, v): (Option<u32>, Option<TapValue>)| index.filter(|_| v == Some(value));
+    Some((value, source(primary), source(preview)))
 }
 
 /// The preview owner of a request.
@@ -774,6 +792,7 @@ pub fn fill_node_taps(
         let Some(rt) = source.and_then(|s| runtimes.get(s as usize)) else {
             continue;
         };
+        let mut empty = false;
         let written = preview.write(tap, |f| {
             f.epoch = epoch;
             f.frame = frame;
@@ -781,9 +800,15 @@ pub fn fill_node_taps(
             f.frozen = false;
             f.node_generation = b.generation;
             copy_tap(b, rt, f);
+            empty = f.len == 0;
         });
         if written {
             published += 1;
+            if empty {
+                // Never silent: the Preview thread reports the stream as stalled, and the run
+                // report and `engine.status` carry the count.
+                preview.note_empty(b.slot);
+            }
         }
     }
     published
@@ -1437,6 +1462,33 @@ mod tests {
         assert_eq!(plan.instance_taps(clip(c2), g).len(), 1);
         assert_eq!(plan.instance_taps(prev, g).len(), 1);
         assert!(plan.instance_taps(clip(c1), other).is_empty());
+    }
+
+    /// Render copies a tap from the runtime of the instance it reads, so a binding only ever
+    /// names instances whose own program holds the tap as the binding's kind of value (a copy
+    /// from any other would be empty and the stream would send nothing).
+    #[test]
+    fn a_tap_is_only_copied_from_an_instance_whose_program_holds_it() {
+        use TapValue::{Control, Frame};
+        assert_eq!(
+            tap_sources((Some(1), Some(Frame)), (Some(4), Some(Frame))),
+            Some((Frame, Some(1), Some(4)))
+        );
+        // The primary's program lacks the tap: only the preview instance is a source.
+        assert_eq!(
+            tap_sources((Some(1), None), (Some(4), Some(Frame))),
+            Some((Frame, None, Some(4)))
+        );
+        assert_eq!(
+            tap_sources((Some(1), Some(Control)), (Some(4), None)),
+            Some((Control, Some(1), None))
+        );
+        // Different kinds: the primary's wins, the other is never read as it.
+        assert_eq!(
+            tap_sources((Some(1), Some(Control)), (Some(4), Some(Frame))),
+            Some((Control, Some(1), None))
+        );
+        assert_eq!(tap_sources((Some(1), None), (None, None)), None);
     }
 
     #[test]

@@ -308,6 +308,44 @@ pub struct EngineStatus {
     /// Show lock (01 §14.4, 07 §14), set by the API from `sys.config.set`; absent when off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_lock: Option<ShowLockInfo>,
+    /// `node_tap` streams that have sent nothing for a second or more, and why (01-10);
+    /// absent when every node preview is flowing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_tap_stalls: Vec<NodeTapStall>,
+}
+
+/// Why a `node_tap` stream sends nothing (01-10).
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeTapStallCause {
+    /// The slot holds frames of another binding (a reopened or retargeted stream whose
+    /// recompile has not landed).
+    Generation,
+    /// Render copied no value: the instance it read has none for the tapped port.
+    Empty,
+    /// No thumbnail geometry with the frame's pixel count.
+    NoGeometry,
+    /// The value does not fit the view (a frame previewed as a scalar) or did not encode.
+    Encode,
+    /// Render published no new frame for the stream's slot (the tap is not bound in the
+    /// running epoch, or Render is not running).
+    Stale,
+}
+
+/// A `node_tap` stream that has sent nothing since `since_ms` (`engine.status`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct NodeTapStall {
+    /// Client owning the stream.
+    pub client: u32,
+    /// Stream id on that connection.
+    pub stream_id: u16,
+    /// Why its frames are not sent.
+    pub cause: NodeTapStallCause,
+    /// Last frame sent (or the stream opened), in milliseconds since the Unix epoch.
+    #[specta(type = Number)]
+    pub since_ms: u64,
 }
 
 /// An engaged show lock: document edits are refused (`ShowLocked`) for clients without the
