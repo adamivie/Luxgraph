@@ -148,7 +148,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/macos_quiet.py wait --timeout 1800 --label "the engine bench" --out bench/quiet-wait.json --markdown bench/quiet.md
+        run: python3 .github/scripts/macos_quiet.py wait --timeout 5400 --label "the engine bench" --out bench/quiet-wait.json --markdown bench/quiet.md
       - name: Bench (60 Hz, projects and 100 k / 250 k / 1 M-pixel rigs)
         if: matrix.require || (steps.probe.outputs.class == 'hardware' || steps.probe.outputs.class == 'virtual')
         shell: bash
@@ -228,7 +228,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/macos_quiet.py wait --timeout 1800 --label "the 3D preview" --out studio-gpu-perf/quiet-wait.json --markdown studio-gpu-perf/quiet.md
+        run: python3 .github/scripts/macos_quiet.py wait --timeout 5400 --label "the 3D preview" --out studio-gpu-perf/quiet-wait.json --markdown studio-gpu-perf/quiet.md
       - name: 3D preview at 1 M pixels (Playwright config gpu-perf)
         env:
           LUX_GPU_PERF_HEADED: '1'
@@ -294,7 +294,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/macos_quiet.py wait --timeout 1800 --label "the combined run" --out studio-gpu-perf-live/quiet-wait.json --markdown studio-gpu-perf-live/quiet.md
+        run: python3 .github/scripts/macos_quiet.py wait --timeout 5400 --label "the combined run" --out studio-gpu-perf-live/quiet-wait.json --markdown studio-gpu-perf-live/quiet.md
       - name: 3D preview + engine at 1 M pixels (Playwright config gpu-perf, live scenario)
         env:
           LUX_GPU_PERF_LIVE: '1'

@@ -127,9 +127,30 @@ export async function startPerfStreamServer(pixels = 1_000_000): Promise<PerfStr
       seq += 1;
       sent += 1;
     };
-    const timer = setInterval(push, 1000 / HZ);
+    // Paced on a fixed grid like the engine's stream (01 §4: frame k is due at start + k·P), not
+    // with `setInterval`, whose period restarts after each late callback: under host load that
+    // drifted to ~55 frames/s, so the page could not decode 60 frames it was never sent. A tick
+    // that comes late sends one frame and skips the ticks it missed (no catch-up bursts).
+    const period = 1000 / HZ;
+    const start = performance.now();
+    let tick = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = (): void => {
+      tick += 1;
+      const now = performance.now();
+      const behind = Math.floor((now - start) / period);
+      if (behind >= tick) tick = behind + 1;
+      timer = setTimeout(
+        () => {
+          push();
+          schedule();
+        },
+        Math.max(0, start + tick * period - now),
+      );
+    };
+    schedule();
     ws.on('close', () => {
-      clearInterval(timer);
+      clearTimeout(timer);
     });
     ws.on('message', (data: Buffer, isBinary: boolean) => {
       if (isBinary) return;

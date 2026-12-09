@@ -111,15 +111,34 @@ def describe(run, j, since=None, until=None):
 
 
 def busy(me_started):
-    """Other in-progress macOS jobs of this repository that a waiter must wait for."""
+    """Other macOS jobs of this repository that a waiter must wait for: every one in progress,
+    and every one still queued in another workflow (CI and the desktop bundles of this commit
+    or a newer one: their macOS jobs start minutes after their run, so a host that is quiet
+    only because they have not started yet is not quiet for the length of a measurement).
+    Queued jobs of this workflow are later gpu-perf waiters: they wait for us."""
     out = []
-    for run, j in jobs_of_runs(runs(status="in_progress")):
-        if j.get("status") != "in_progress" or not macos(j) or is_me(run, j) or not j.get("runner_name"):
-            continue
-        if waiting(j) and (ts(j["started_at"]), j["id"]) > me_started:
-            continue  # a later waiter waits for us, not the other way round
-        out.append(describe(run, j))
+    seen = set()
+    for status in ("in_progress", "queued"):
+        for run, j in jobs_of_runs(runs(status=status)):
+            if j["id"] in seen or not macos(j) or is_me(run, j):
+                continue
+            seen.add(j["id"])
+            if j.get("status") == "in_progress" and j.get("runner_name"):
+                if waiting(j) and (ts(j["started_at"]), j["id"]) > me_started:
+                    continue  # a later waiter waits for us, not the other way round
+                out.append(describe(run, j))
+            elif j.get("status") in ("queued", "waiting", "pending") and run.get("workflow_id") != my_workflow_id():
+                out.append(describe(run, j))
     return out
+
+
+_WORKFLOW_ID = []
+
+
+def my_workflow_id():
+    if not _WORKFLOW_ID:
+        _WORKFLOW_ID.append(get(f"actions/runs/{RUN_ID}").get("workflow_id"))
+    return _WORKFLOW_ID[0]
 
 
 def my_job():
@@ -174,7 +193,7 @@ def wait(args):
         f"**Quiet macOS host before {args.label}:** "
         + (
             f"waited {waited} s for this repository's other macOS jobs to finish "
-            f"(running at the start: {names(first or [])})."
+            f"(running or queued at the start: {names(first or [])})."
             if not timed_out
             else f"**timed out** after {waited} s; measured anyway, budgets unchanged. Still "
             f"running: {names(others or [])}."
@@ -220,7 +239,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     w = sub.add_parser("wait")
-    w.add_argument("--timeout", type=float, default=1800)
+    # A commit's CI and bundle macOS jobs take 30-70 min from push to the last one finishing
+    # (queueing included; measured Dec 2026), so the default cap covers a whole CI run.
+    w.add_argument("--timeout", type=float, default=5400)
     o = sub.add_parser("overlap")
     o.add_argument("--since", required=True, help="ISO-8601 UTC start of the measurement")
     for q in (w, o):

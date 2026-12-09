@@ -72,7 +72,7 @@ Per scenario, for the measured window (and separately for the warm-up):
 | `held` | ticks that presented the previous GPU frame (`FrameFlags::GPU_HELD`): the newest master download had not completed. Render never waits for the GPU (01 §8.4), so this is how a GPU slower than 60 Hz shows up |
 | `gpu_behind` | ticks that submitted no GPU work because every master download was still in flight (backpressure, `FrameFlags::GPU_BEHIND`). Such a tick has nothing new to present, so it is also held |
 | `fresh_fps` | `(ticks − held) / seconds`: the rate of new frames reaching the colour pass |
-| `gpu_section_ms` | host wall time of the GPU tick's sections: `controls` (control parts, including those of GPU-lowered CPU nodes such as `gen.fire`; CPU partitions and CPU-fallback instances with their uploads), `encoder` (command-encoder creation), `record` (graphs, mixer, readback copies), `submit`, `consume` (download consume and unpack, meters, taps), then three parts of `consume`: `consume.copy` (the master download's copy out of its mapped staging buffer), `consume.unmap`, `consume.unpack` (into the CPU master); the parts are zero on a tick that delivered no download |
+| `gpu_section_ms` | host wall time of the GPU tick's sections: `controls` (control parts, including those of GPU-lowered CPU nodes such as `gen.fire`; CPU partitions and CPU-fallback instances with their uploads), `encoder` (command-encoder creation), `record` (graphs, mixer, readback copies), `submit`, `consume` (download consume and unpack, meters, taps), then three parts of `consume`: `consume.copy` (the copies out of the mapped staging buffers delivered that tick: the master, the GPU colour path's arena, the GPU-packed master preview), `consume.unmap`, `consume.unpack` (the master into the CPU master; master downloads only); the parts are zero on a tick that delivered no download |
 | `slowest` | the window's five slowest ticks, each with its wake lateness, graphs and colour phases and GPU sections, and held / behind flags: a stall that sits in one section is a wait; one spread over every section of the tick (with a late wake before it) is the Render thread descheduled. The markdown lists them for scenarios whose tick exceeded the period |
 | `gpu_dispatches`, `gpu_passes` | compute dispatches and passes recorded per tick (one compute pass holds every untimed dispatch; copies, clears and render passes add the rest) |
 | `gpu_latency_2` | ticks that presented at 2 frames of readback latency (the rest at 1). The latency adapts: it rises to 2 when the frame of 1 tick ago had not completed, and relaxes to 1 after a streak of early completions |
@@ -162,6 +162,22 @@ kernels after the mixer, and Render downloads the encoded arena instead of the f
 longer unpacks the master (it is downloaded only for master preview subscribers, overlays and
 offline renders). The rigs: 100 k stays on the CPU colour pass; 250 k and 1 M use the GPU path.
 
+**Master preview packed on the GPU.** On the GPU backend the master `pixels` preview is
+packed by a compute kernel in the streams' wire layout (`preview_pack`: sRGB `rgb8` or
+`rgb565`, window and decimation, bit-exact against the CPU encoder) on the ticks a stream is
+due, and Render downloads those 2–3 bytes per pixel instead of the f16 master (8 bytes per
+pixel) that it would then unpack and the Preview thread convert. The Preview thread forwards
+the bytes as is. With the GPU colour path on as well, a 1 M-pixel show with a Studio
+attached then downloads only the arena (3–4 bytes per pixel for RGB / RGBW fixtures) and,
+on the ticks a stream is due, the packed preview (2 bytes per pixel for the Studio's
+`rgb565`): `consume.unpack` is 0 and `consume.copy` moves those bytes, not the master. The f32 master feeds the preview
+instead (and is downloaded for it) when: the backend is the CPU; the device rejected the
+kernel at compile; the open master streams do not all ask for the same layout, or ask for a
+format the kernel does not produce (`rgbw8`, `rgb16f`). The run report counts which path
+served each master frame (`preview.master_packed`, `preview.master_converted`); the
+zero-alloc and `preview_pack_ws` tests assert the packed path serves an `rgb8` stream alone,
+with no conversion and no allocation on Render or Output, and that mixed layouts fall back.
+
 Local lavapipe, same container as above but under other load (absolute numbers are higher
 than the reference table), release builds of the base commit (`ed94ee6`) and of this change,
 two runs each, 20 s per scenario. p50 / p99 in ms:
@@ -239,7 +255,8 @@ decoded frames/s, decode ms), `viewport` (CPU, GPU timer-query and upload ms of 
 window), `app` (per-frame distributions of viewport frame work, GPU time and decode → draw;
 `gpuPhasesMs`, the GPU time split into the bulbs pass, bloom, and composite + grid +
 overlays, each from its own timer query; `bulbDraws`, how many frames drew the bulbs as
-point sprites and how many as instanced quads; `bulbSplitMs`, measured after the window
+point sprites and how many as instanced quads (and how many of the sprite frames read
+position / colour as vertex attributes); `bulbSplitMs`, measured after the window
 and not gated: the bulb pass with every bulb drawn as a 1-pixel sprite, which leaves its
 vertex work and primitive setup, against the normal pass, in alternating 1.5 s legs so a
 change of host load hits both alike, which locates the pass's cost in vertices or
@@ -260,9 +277,15 @@ this repository, so repository overlap alone does not explain a failure (M1c-C1-
 **Quiet-host wait.** Our own macOS jobs still add to that load, so each measuring step of
 `gpu-perf.yml` (the engine bench, the 3D preview, the combined live run) is preceded by
 `.github/scripts/macos_quiet.py wait`. With `actions: read` it polls the Actions API until no
-other in-progress job of this repository runs on a macOS runner, for at most 30 min. Waiters
-are ordered by start time: a job ignores waiters that started after it, so two waiting runs
-do not wait for each other. On timeout it measures anyway, with the same budgets, and records
+other job of this repository runs on a macOS runner, and none is queued in another workflow
+(CI and the desktop bundles queue their macOS jobs minutes after a push: a host that is quiet
+only because they have not started is not quiet for a measurement), for at most 90 min. The
+first cap, 30 min, timed out on a busy branch with CI's `test (macos-latest)` and the
+universal bundle of a newer commit still running: a commit's macOS CI and bundle jobs take
+30–70 min from push to the last one finishing, queueing included, so the cap now covers a
+whole CI run. Waiters are ordered by start time: a job ignores waiters that started after
+it (and this workflow's queued jobs, which are later waiters), so two waiting runs do not
+wait for each other. On timeout it measures anyway, with the same budgets, and records
 that it timed out. After the step, `overlap` lists every macOS job of this repository that
 ran during the measurement window (`quiet.md`, `quiet-*.json` in the report and job summary).
 There is no repository-wide concurrency group instead: GitHub cancels a pending job when a
@@ -288,6 +311,13 @@ about LuxGraph. So the spec separates what the app controls from what the displa
 | main-thread lag p95 | ≤ 12 ms (07 §23.2) |
 | decode per frame | ≤ 8 ms (07 §27.8) |
 | colour upload per frame | ≤ 4 ms |
+
+Decoded frames/s can only reach what the stream sends: the report puts the wire rate next to
+it. The fixture sends on a fixed 60 Hz grid like the engine (frame k due at start + k·P; a late
+tick sends one frame and skips the missed ones). It used `setInterval`, whose period restarts
+after each late callback; on a loaded macOS runner (c53aa0e) that sent 54.9 frames/s, and
+the page decoded 54.7 of them at 3.1 ms each — decode was not the limit (~19 % of one core
+at 60 frames/s against the 8 ms budget), the sender was.
 
 Frame work is CPU time in the callback. WebGL work that a driver defers past the callback is
 counted by the GPU timer or, when it blocks the worker, by decode → draw: a frame that arrives
@@ -332,6 +362,18 @@ against the projected centre, so they render identical pixels. `bulbDraws` in th
 says which path ran. On the macOS runner's Apple Paravirtual device this took the 1 M-pixel
 stream's GPU time per frame from p95 15.2 / p99 23.2 ms (quads) to p95 10.9 / p99 13.3 ms
 (M1c-C1-VERIFICATION §7).
+
+Sprites read their inputs as vertex attributes, not texel fetches. The bulb's world position
+comes from a static buffer, uploaded once with the geometry. Its colour comes from a streamed
+buffer that holds the decoded frame's bytes as the wire carries them: 2 bytes per pixel for
+rgb565, 3 for rgb8, 4 for rgbw8. Those are the formats the engine's GPU packer produces, so
+JS never repacks them. The vertex stage decodes them through 5-, 6- and 8-bit sRGB → linear
+tables held as uniforms, and the bulb radius is one uniform. The vertex therefore fetches
+14–16 bytes and runs no pow(). The table path, with emitter, position and transform lookups,
+is kept for three cases: the quad fallback, rgb16f colour, and emitters that have a live
+transform. Positions there move per frame, so a static buffer cannot hold them. The path
+also needs a stride of at most 255 bytes (WebGL's limit), so heavy decimation falls back as
+well. `bulbDraws.attrPos` / `attrCol` count the frames that took the attribute path.
 
 Locally in this container Chrome 158 renders with SwiftShader (correctly reported as
 software): 1 M points draw at 0.7–0.8 fps, decoded frames still arrive, nothing fails.

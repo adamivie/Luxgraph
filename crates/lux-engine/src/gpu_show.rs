@@ -75,7 +75,7 @@ use std::sync::Arc;
 use lux_color::LimiterState;
 use lux_core::Diagnostic;
 use lux_core::rt::SlotState;
-use lux_core::time::Epoch;
+use lux_core::time::{Epoch, FrameIndex, MonoNs};
 use lux_graph::caps::{EngineCaps, GpuCaps};
 use lux_graph::feedback::{FEEDBACK_PLANES, SLOT_FEEDBACK};
 use lux_graph::fusion::{Domain, FusionPlan};
@@ -115,6 +115,7 @@ use lux_stage::PixelRemap;
 use crate::gpu_color::{GpuColor, adopt_power, encoded_pixels};
 use crate::node_tap::NodeTapBinding;
 use crate::preview_bus::TRACK_SLOTS;
+use crate::preview_pack::{PackLayout, Packed, PreviewPack};
 use crate::show::CompiledShow;
 use crate::track_tap::TrackTapWriter;
 
@@ -597,9 +598,10 @@ pub struct GpuTickTiming {
 impl GpuTickTiming {
     /// Section names: CPU controls and instance setup; command-encoder creation; recording
     /// (graphs, mixer, readback copies); queue submit (plus the wait when synchronous);
-    /// download consume, unpack, meters and taps. Then three parts of `consume`: the master
-    /// download's copy out of its mapped staging buffer, that buffer's unmap, and the unpack
-    /// into the CPU master (zero on a tick that delivered no download).
+    /// download consume, unpack, meters and taps. Then three parts of `consume`: the copies
+    /// out of the mapped staging buffers (the master, the GPU colour path's arena and the
+    /// GPU-packed master preview, whichever were delivered), their unmaps, and the master's
+    /// unpack into the CPU master (zero on a tick that delivered no master).
     pub const SECTIONS: [&'static str; 8] = [
         "controls",
         "encoder",
@@ -700,6 +702,9 @@ pub struct GpuShow {
     /// The GPU colour path (04 §5.10; `None` below `color.gpu_threshold` or when the plan
     /// keeps the CPU colour pass).
     color: Option<Box<ColorPath>>,
+    /// The GPU-packed master preview (`None` when the device rejected it: the f32 master
+    /// then feeds the preview).
+    pack: Option<PreviewPack>,
     /// Master readback tag: bumped whenever master downloads restart after a pause, so a
     /// download older than the arenas presented meanwhile is never presented.
     master_gen: u64,
@@ -866,6 +871,10 @@ pub struct GpuTick<'a, 'f> {
     pub timed: Option<u64>,
     /// The GPU colour path inputs (04 §5.10).
     pub color: ColorTick<'a>,
+    /// The master preview packed on the GPU this tick ([`crate::preview_pack`]): the layout
+    /// the master `pixels` streams want, and the frame and time to tag it with. `None`: not
+    /// due, or no stream the packer serves.
+    pub preview_pack: Option<(PackLayout, FrameIndex, MonoNs)>,
 }
 
 impl std::fmt::Debug for GpuTick<'_, '_> {
@@ -1093,6 +1102,7 @@ impl GpuShow {
             taps_wanted,
             timed,
             color: ctick,
+            preview_pack,
         } = t;
 
         // Mixer control step: which instances play this tick, and the mixer uniforms.
@@ -1330,6 +1340,10 @@ impl GpuShow {
                         *slot = self.tick_no;
                     }
                 }
+                if let (Some((layout, frame, time)), Some(p)) = (preview_pack, self.pack.as_mut()) {
+                    // The master preview in its wire format, from the final master.
+                    p.record(&mut enc, queue, layout, frame, time);
+                }
             }
             if let (Some(ring), Some(buf)) = (self.meter_ring.as_mut(), self.mixer.meter_buffer()) {
                 ring.issue(enc.encoder(), buf, self.epoch);
@@ -1446,6 +1460,12 @@ impl GpuShow {
             copy_unmap[0] = copy_unmap[0].saturating_add(copy);
             copy_unmap[1] = copy_unmap[1].saturating_add(unmap);
         }
+        // The packed master preview (taken by Render after the tick, `take_packed`).
+        if let Some(p) = self.pack.as_mut() {
+            let [copy, unmap] = p.poll();
+            copy_unmap[0] = copy_unmap[0].saturating_add(copy);
+            copy_unmap[1] = copy_unmap[1].saturating_add(unmap);
+        }
         let t_unpack = std::time::Instant::now();
         let mut unpack_ns = 0;
         if consumed {
@@ -1537,6 +1557,24 @@ impl GpuShow {
             },
         };
         self.output()
+    }
+
+    /// The newest master preview packed on the GPU that completed since the last call
+    /// ([`crate::preview_pack`]). Never waits. RT-safe.
+    pub fn take_packed(&mut self) -> Option<Packed<'_>> {
+        self.pack.as_mut()?.take()
+    }
+
+    /// `true` when the GPU packs the master preview (else the f32 master feeds it).
+    #[must_use]
+    pub fn packs_preview(&self) -> bool {
+        self.pack.is_some()
+    }
+
+    /// Pixels of the epoch's master frame.
+    #[must_use]
+    pub const fn pixels(&self) -> u32 {
+        self.pixels
     }
 
     /// The GPU times of the newest completed timed frame (once per completed frame): each
@@ -2706,6 +2744,15 @@ pub fn build(
         .count();
     let taps = TrackTaps::new(&cx.ctx.device, pixels, content);
     let color = build_color(cx, show, &mixer, &mut diags);
+    let pack = mixer
+        .output()
+        .and_then(|out| match PreviewPack::new(cx.ctx, out, pixels) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!(error = %e, "GPU preview packer unavailable; the f32 master feeds the preview");
+                None
+            }
+        });
     let n = instances.len();
     Ok((
         GpuShow {
@@ -2741,6 +2788,7 @@ pub fn build(
             gathers: gathers.into_boxed_slice(),
             timer: GpuTimer::new(&cx.ctx.device, &cx.ctx.queue, show.epoch),
             color,
+            pack,
             master_gen: 0,
             master_issuing: true,
             master_wanted: false,

@@ -87,8 +87,16 @@ interface PerfReport {
     readonly bloom: readonly number[];
     readonly composite: readonly number[];
   };
-  /** Bulb-pass draws by primitive since mount (point sprites or the quad fallback). */
-  readonly bulbDraws: { readonly points: number; readonly quads: number };
+  /**
+   * Bulb-pass draws by primitive since mount (point sprites or the quad fallback), and how
+   * many sprite draws read position / colour as vertex attributes rather than from tables.
+   */
+  readonly bulbDraws: {
+    readonly points: number;
+    readonly quads: number;
+    readonly attrPos: number;
+    readonly attrCol: number;
+  };
   readonly backend: string | null;
   readonly source: 'local' | 'engine';
   readonly decode: DecodeReport | null;
@@ -162,7 +170,7 @@ export default function PerfStage(): React.JSX.Element {
     gpuFrames: [],
     decodeToDraw: [],
     gpuPhases: { bulbs: [], bloom: [], composite: [] },
-    bulbDraws: { points: 0, quads: 0 },
+    bulbDraws: { points: 0, quads: 0, attrPos: 0, attrCol: 0 },
     backend: null,
     source: engine === null ? 'local' : 'engine',
     decode: null,
@@ -192,6 +200,8 @@ export default function PerfStage(): React.JSX.Element {
         bulbDraws: {
           points: r.bulbDraws.points + stats.bulbDraws.points,
           quads: r.bulbDraws.quads + stats.bulbDraws.quads,
+          attrPos: r.bulbDraws.attrPos + stats.bulbDraws.attrPos,
+          attrCol: r.bulbDraws.attrCol + stats.bulbDraws.attrCol,
         },
       }));
     } else if (msg.t === 'ready') {

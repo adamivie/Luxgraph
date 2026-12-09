@@ -58,6 +58,7 @@ import {
   type TransportSnap,
   type UndoResult,
 } from '@/net';
+import { type NodeTapStall, type NodeTapStallCause } from '@/gen/proto';
 
 import { convertLive, type DocBinding, docBindingOf, demoDocument, emptyDocument, liveSlotsOf } from './demoProject';
 import { encodeMessage, encodeValuesPayload, KIND, type ValuesEntry } from './lxb1Encoder';
@@ -516,6 +517,30 @@ export class MockEngine {
     let n = 0;
     for (const s of this.sessions.values()) for (const st of s.streams.values()) if (st.kind === 'node_tap') n += 1;
     return n;
+  }
+
+  /**
+   * Reports every open `node_tap` stream of `node` as stalled for `cause` in `engine.status.node_tap_stalls`
+   * (what the engine publishes after a second without a sent frame; 01-10), or clears them (`null`).
+   */
+  stallNodeTap(node: string, cause: NodeTapStallCause | null): void {
+    const others = (this.status.node_tap_stalls ?? []).filter((s) => !this.isTapOf(s, node));
+    const mine: NodeTapStall[] = [];
+    if (cause !== null)
+      for (const s of this.sessions.values())
+        for (const [id, st] of s.streams)
+          if (st.kind === 'node_tap' && (st.params as { node?: unknown } | null)?.node === node)
+            mine.push({ client: s.clientId, stream_id: id, cause, since_ms: this.wall() });
+    this.setStatus({ node_tap_stalls: [...others, ...mine] });
+  }
+
+  private isTapOf(stall: NodeTapStall, node: string): boolean {
+    for (const s of this.sessions.values())
+      if (s.clientId === stall.client) {
+        const st = s.streams.get(stall.stream_id);
+        return st?.kind === 'node_tap' && (st.params as { node?: unknown } | null)?.node === node;
+      }
+    return false;
   }
 
   /** Emits frame `seq` on every open `telemetry_frames` stream (or only `only`): synthetic per-node costs (X5). */

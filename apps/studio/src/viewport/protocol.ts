@@ -182,7 +182,12 @@ export interface ViewportStats {
     readonly composite: readonly number[];
   };
   /** Bulb-pass draws in this window by primitive (point sprites or the quad fallback; WebGL2). */
-  readonly bulbDraws: { readonly points: number; readonly quads: number };
+  readonly bulbDraws: {
+    readonly points: number;
+    readonly quads: number;
+    readonly attrPos: number;
+    readonly attrCol: number;
+  };
 }
 
 export type ViewportToMain =

@@ -712,6 +712,24 @@ export const thumbBusy = style({
   pointerEvents: 'none',
 });
 
+/** "preview stalled: <cause>" (01-10): the engine reports the node's tap sends nothing. */
+export const thumbStalled = style({
+  position: 'absolute',
+  left: '4px',
+  bottom: '4px',
+  maxWidth: 'calc(100% - 8px)',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+  padding: '0 5px',
+  borderRadius: vars.radius.pill,
+  ...mono,
+  color: vars.color.state.warn,
+  border: `1px solid ${vars.color.state.warn}`,
+  backgroundColor: vars.color.glass.fillStrong,
+  pointerEvents: 'none',
+});
+
 const breathe = keyframes({ '0%, 100%': { opacity: 0.35 }, '50%': { opacity: 0.6 } });
 
 export const thumbEmpty = style({

@@ -123,6 +123,10 @@ pub struct PreviewTaps {
     /// Per `node_tap` stream: what it sent and why it did not (Preview thread writes, Control
     /// reads; Render never takes this lock).
     node_health: Mutex<Vec<NodeStreamHealth>>,
+    /// `Master` frames the Preview thread sent as packed on the GPU, forwarded as is.
+    master_packed: AtomicU64,
+    /// `Master` frames the Preview thread converted from the f32 master itself.
+    master_converted: AtomicU64,
 }
 
 /// How long a `node_tap` stream may send nothing before it is reported as stalled.
@@ -184,6 +188,10 @@ pub struct PreviewHealth {
     pub streams: Vec<NodeStreamHealth>,
     /// Per node slot, frames Render copied with no value.
     pub empty_writes: Vec<u64>,
+    /// `Master` pixels frames sent as packed on the GPU (forwarded as is).
+    pub master_packed: u64,
+    /// `Master` pixels frames the Preview thread converted from the f32 master.
+    pub master_converted: u64,
 }
 
 impl PreviewHealth {
@@ -339,6 +347,8 @@ impl PreviewTaps {
                 .iter()
                 .map(|c| c.load(Ordering::Relaxed))
                 .collect(),
+            master_packed: self.master_packed.load(Ordering::Relaxed),
+            master_converted: self.master_converted.load(Ordering::Relaxed),
         }
     }
 
@@ -1045,8 +1055,14 @@ fn serve_node(
     NodeServed::Sent
 }
 
-/// Encode the latest frame for one stream and push it. Returns `false` if the sink is gone.
-fn serve(stream: &mut Stream, frame: &PreviewFrame, scratch: &mut Scratch) -> bool {
+/// Encode the latest frame for one stream and push it (counting `Master` frames by path in
+/// `taps`). Returns `false` if the sink is gone.
+fn serve(
+    stream: &mut Stream,
+    frame: &PreviewFrame,
+    scratch: &mut Scratch,
+    taps: &PreviewTaps,
+) -> bool {
     let px = frame.pixels();
     let tap = stream.tap.wire_tap();
     let (sub, data): (PixelsSubHeader, &[u8]) = if let Some(packed) = frame.packed_sub {
@@ -1092,6 +1108,14 @@ fn serve(stream: &mut Stream, frame: &PreviewFrame, scratch: &mut Scratch) -> bo
     ) {
         tracing::warn!(stream = stream.id, error = %e, "preview frame not encoded");
         return true;
+    }
+    if stream.tap == PreviewTap::Master {
+        let by = if frame.packed_sub.is_some() {
+            &taps.master_packed
+        } else {
+            &taps.master_converted
+        };
+        by.fetch_add(1, Ordering::Relaxed);
     }
     for m in scratch.msgs.drain(..) {
         match stream.sink.try_send(StreamFrame {
@@ -1198,7 +1222,7 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
                 continue;
             }
             s.last = Some(key);
-            if !serve(s, frame, &mut scratch) {
+            if !serve(s, frame, &mut scratch, taps) {
                 gone.push(i);
             }
         }

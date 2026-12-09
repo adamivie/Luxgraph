@@ -41,6 +41,9 @@ export const pill = styleVariants({
 
 export const gpuNote = style({ color: vars.color.text.muted });
 
+/** The node preview is stalled (01-10). */
+export const stallNote = style({ color: vars.color.state.warn });
+
 /**
  * The edge variant (C1 §6.8): a smaller pill right of a converter glyph
  * (positioned at the glyph's curve midpoint like the glyph, shifted past it),

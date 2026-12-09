@@ -75,7 +75,12 @@ interface PerfWindow {
       readonly bloom: readonly number[];
       readonly composite: readonly number[];
     };
-    readonly bulbDraws: { readonly points: number; readonly quads: number };
+    readonly bulbDraws: {
+      readonly points: number;
+      readonly quads: number;
+      readonly attrPos: number;
+      readonly attrCol: number;
+    };
     readonly backend: string | null;
     readonly stats: {
       readonly fps: number;
@@ -397,6 +402,8 @@ async function scenario(page: Page, browserVersion: string, mode: Mode): Promise
     const bulbDraws = {
       points: after.bulbDraws.points - before.bulbDraws.points,
       quads: after.bulbDraws.quads - before.bulbDraws.quads,
+      attrPos: after.bulbDraws.attrPos - before.bulbDraws.attrPos,
+      attrCol: after.bulbDraws.attrCol - before.bulbDraws.attrCol,
     };
     const decode = after.decode;
     const decodedFrames = (decode?.framesDecoded ?? 0) - decodedBefore;
@@ -690,7 +697,12 @@ function markdown(r: {
     readonly gpuFrameMs: Dist;
     readonly gpuPhasesMs: { readonly bulbs: Dist; readonly bloom: Dist; readonly composite: Dist };
     /** Bulb-pass draws in the window by primitive (point sprites or the quad fallback). */
-    readonly bulbDraws: { readonly points: number; readonly quads: number };
+    readonly bulbDraws: {
+      readonly points: number;
+      readonly quads: number;
+      readonly attrPos: number;
+      readonly attrCol: number;
+    };
     readonly decodeToDrawMs: Dist;
     readonly bulbSplitMs: BulbSplit | null;
   };
@@ -727,7 +739,7 @@ function markdown(r: {
     row('… composite + grid + overlays', r.app.gpuPhasesMs.composite),
     row('decode → draw (display wait excluded)', r.app.decodeToDrawMs),
     '',
-    `Bulb pass primitive: ${String(r.app.bulbDraws.points)} draws as point sprites, ${String(r.app.bulbDraws.quads)} as instanced quads (fallback when a sprite could exceed the device point size).`,
+    `Bulb pass primitive: ${String(r.app.bulbDraws.points)} draws as point sprites, ${String(r.app.bulbDraws.quads)} as instanced quads (fallback when a sprite could exceed the device point size); ${String(r.app.bulbDraws.attrPos)} with positions and ${String(r.app.bulbDraws.attrCol)} with colours as vertex attributes (static positions, the wire's colour bytes), the rest from the tables.`,
     '',
     contention(r.app),
     '',
