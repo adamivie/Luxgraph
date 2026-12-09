@@ -14,6 +14,7 @@
 //! | [`texture`] | GPU texture path: [`texture::TexelSet`] (bind group 1 of Texels-domain kernels), [`texture::MipChain`] (`GenerateMips`), level clears |
 //! | [`raster`] | fullscreen render passes: shared pipeline helper, [`raster::ImagePass`] (the `Image` shader seam) |
 //! | [`blend_pass`] | `comp.blend` as a GPU pass ([`blend_pass::BlendPass`]) |
+//! | [`fire_pass`] | `gen.fire` as a GPU pass ([`fire_pass::FirePass`]: per-strand simulation, heat in the node's per-pixel state buffer) |
 //! | [`stage`] | [`StageGpu`]: M1e stage buffers (bind group 1) resident on the device, full / geometry-only uploads through the belt |
 //! | [`remap`] | [`StateGather`]: swap-time gather of GPU per-pixel state through the M1e `PixelRemap` |
 //! | [`timer`] | [`GpuTimer`]: timestamp queries per compute pass for the per-node perf telemetry (M1c-C1 X5) |
@@ -29,6 +30,7 @@ pub mod blend_pass;
 pub mod device;
 pub mod encoder;
 pub mod executor;
+pub mod fire_pass;
 pub mod frame;
 pub mod pipeline;
 pub mod raster;

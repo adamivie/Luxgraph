@@ -596,8 +596,9 @@ impl GraphRuntime {
 
     /// The control part of one frame for a program whose pixel work runs on the GPU
     /// (`GpuGraphRuntime`): runs the control nodes, composes the param block and runs every
-    /// kernel's `prepare` (derived values), with the same fault isolation as [`eval`]. Pixel
-    /// steps (kernel bodies, CPU nodes, fills, clears, sanitize) are skipped; read the results
+    /// kernel's `prepare` and the `prepare` of every GPU-lowered CPU node (derived values),
+    /// with the same fault isolation as [`eval`]. Pixel steps (kernel bodies, CPU nodes, fills,
+    /// clears, sanitize) are skipped; read the results
     /// with [`param_block`](Self::param_block), [`derived`](Self::derived),
     /// [`controls`](Self::controls) and [`kernel_ok`](Self::kernel_ok). RT-safe.
     ///
@@ -608,7 +609,7 @@ impl GraphRuntime {
 
     /// [`eval_controls`](Self::eval_controls) plus the CPU partition of a program whose other
     /// pixel work runs on the GPU (M1c-B1 §4.6): every program step `i` with `cpu[i]` set
-    /// (CPU nodes such as `gen.fire`, CPU-closed kernels; `RenderPlan::cpu_steps`) runs in
+    /// (CPU nodes without a GPU lowering, CPU-closed kernels; `RenderPlan::cpu_steps`) runs in
     /// full over the CPU frame registers. Their frame inputs produced on the GPU are what the
     /// last [`frame_mut`](Self::frame_mut) writes left there (the executor's
     /// `ReadbackFrameConsume`); their outputs are read with [`frame`](Self::frame) and uploaded.
@@ -785,6 +786,50 @@ impl GraphRuntime {
                 RunMode::Full => false,
                 RunMode::Gpu(cpu) => !cpu.get(si).copied().unwrap_or(false),
             };
+            // A GPU-lowered CPU node (`gen.fire`): its control part writes the derived
+            // values its GPU pass reads; a failed or quarantined control part zeroes them (the
+            // pass then renders transparent black, like the cleared CPU output).
+            if control_only
+                && let Step::Cpu {
+                    node, gpu: Some(_), ..
+                } = step
+            {
+                let ni = usize::from(*node);
+                if let (Some(spec), Some(imp)) = (program.nodes.get(ni), impls.get_mut(ni)) {
+                    compose(program, param_block, controls, fx.slots, spec);
+                    let block = param_block
+                        .get(spec.block.0 as usize..spec.block.1 as usize)
+                        .unwrap_or(&[]);
+                    let cx = EvalCtx {
+                        fx,
+                        params: ParamView::new(block),
+                        seed: spec.seed,
+                        domain,
+                    };
+                    let state = custom_state(store, base, spec.custom_state);
+                    let d = derived
+                        .get_mut(spec.derived.0 as usize..spec.derived.1 as usize)
+                        .unwrap_or(&mut []);
+                    let ok = !faulted[ni]
+                        && match catch_unwind(AssertUnwindSafe(|| match imp {
+                            NodeImpl::Cpu(c) => c.prepare(&cx, d, state),
+                            _ => Ok(()),
+                        })) {
+                            Ok(r) => r.is_ok(),
+                            Err(_) => {
+                                mark_fault(faulted, fault_pending, ni);
+                                false
+                            }
+                        };
+                    if !ok
+                        && let Some(d) =
+                            derived.get_mut(spec.derived.0 as usize..spec.derived.1 as usize)
+                    {
+                        d.fill(0.0);
+                    }
+                }
+                continue;
+            }
             if control_only
                 && !matches!(
                     step,
@@ -1076,6 +1121,7 @@ impl GraphRuntime {
                     inputs,
                     frame_out,
                     controls_out,
+                    ..
                 } => {
                     let ni = usize::from(*node);
                     let n_out = controls_out.len().min(MAX_CTL);
@@ -1094,7 +1140,23 @@ impl GraphRuntime {
                             seed: spec.seed,
                             domain,
                         };
-                        let state = custom_state(store, base, spec.custom_state);
+                        // Custom state and per-pixel buffer (carried, remapped like kernel
+                        // state, 02 §8.5).
+                        let (custom, pix) = store.pair_mut(
+                            spec.custom_state.and_then(|i| base.checked_add(i)),
+                            spec.pixel_state.and_then(|i| base.checked_add(i)),
+                        );
+                        let state = match custom {
+                            Some(StateObj::Custom(b)) => Some(b.as_mut() as &mut dyn NodeState),
+                            _ => None,
+                        };
+                        let want = *pixels * spec.pixel_state_elems as usize;
+                        let pixel_state = match pix {
+                            Some(StateObj::CpuBuf(b)) if want > 0 && b.len() >= want => {
+                                Some(&mut b[..want])
+                            }
+                            _ => None,
+                        };
                         let mut ctl_in = [[0.0f32; 4]; MAX_CTL];
                         for (k, r) in inputs.iter().enumerate().take(MAX_CTL) {
                             ctl_in[k] = read_ctl(controls, *r);
@@ -1110,6 +1172,7 @@ impl GraphRuntime {
                                         controls_in: &ctl_in[..n_in],
                                         frame_out,
                                         controls_out: outs,
+                                        pixel_state,
                                     },
                                     &cx,
                                     state,

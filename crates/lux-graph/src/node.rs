@@ -27,6 +27,21 @@ pub struct CpuIo<'a> {
     pub frame_out: Option<FrameMut<'a>>,
     /// Control outputs.
     pub controls_out: &'a mut [ControlValue],
+    /// The node's per-pixel state buffer (`StateDesc::per_pixel_elems` floats per pixel,
+    /// slot `SLOT_PIXELS`; `None` when the node declares none). Like kernel state it is carried
+    /// across recompiles and follows its pixels through a `PixelRemap` (02 §8.5).
+    pub pixel_state: Option<&'a mut [f32]>,
+}
+
+/// GPU lowering of an explicit CPU node (02 §15.0 `G/C`): the data a built-in GPU pass of the
+/// engine needs to run the node's pixel work on the device instead of in the CPU partition of
+/// a GPU instance (`I01-GPU-FALLBACK`). Produced once at build ([`CpuNode::gpu_lowering`]); the
+/// per-frame control part runs on the CPU ([`CpuNode::prepare`], derived values).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum GpuLowering {
+    /// `gen.fire`: per-strand heat diffusion ([`crate::nodes::fire::FireGpu`]).
+    Fire(crate::nodes::fire::FireGpu),
 }
 
 /// Inputs/outputs of a control node.
@@ -123,6 +138,35 @@ pub trait CpuNode: Send + 'static {
     /// Lifecycle notification.
     fn on_event(&mut self, ev: NodeEvent, state: Option<&mut dyn NodeState>) {
         let _ = (ev, state);
+    }
+
+    /// The node's GPU lowering (compile thread; may allocate). `None` (the default): on the
+    /// GPU backend the node runs in the CPU partition of its instance and is uploaded.
+    fn gpu_lowering(&self) -> Option<GpuLowering> {
+        None
+    }
+
+    /// Number of derived uniform slots written by [`prepare`](Self::prepare) (nodes with a
+    /// [`gpu_lowering`](Self::gpu_lowering)).
+    fn derived_len(&self) -> u32 {
+        0
+    }
+
+    /// Per-frame control part of a GPU-lowered node: on the GPU backend it runs instead of
+    /// [`process`](Self::process) and writes `derived` (length
+    /// [`derived_len`](Self::derived_len)), which the node's GPU pass reads. RT: see module
+    /// docs.
+    ///
+    /// # Errors
+    /// [`NodeError`]; the runtime zeroes `derived` (the pass then renders black).
+    fn prepare(
+        &mut self,
+        cx: &EvalCtx<'_>,
+        derived: &mut [f32],
+        state: Option<&mut dyn NodeState>,
+    ) -> Result<(), NodeError> {
+        let _ = (cx, derived, state);
+        Ok(())
     }
 }
 

@@ -1408,6 +1408,7 @@ enum VStep {
         inputs: SmallVec<[Option<VRef>; 4]>,
         frame_out: Option<u32>,
         controls_out: SmallVec<[u16; 2]>,
+        gpu: Option<Arc<crate::node::GpuLowering>>,
     },
     Builtin {
         node: u16,
@@ -2124,6 +2125,15 @@ impl<'a> Builder<'a> {
                         self.values.insert((v, port), Value::Control(r));
                     }
                 }
+                // A GPU-lowered CPU node (02 §15.0 `G/C`) keeps its CPU arm for the CPU
+                // backend; its per-frame control part writes derived values for the GPU pass.
+                let gpu = c.gpu_lowering().map(Arc::new);
+                let derived = if gpu.is_some() { c.derived_len() } else { 0 };
+                if derived > 0 {
+                    let d_start = self.derived_len;
+                    self.derived_len += derived;
+                    spec.derived = (d_start, d_start + derived);
+                }
                 spec.kind = NodeKind::Cpu;
                 imp = NodeImpl::Cpu(c);
                 self.render_steps.push(VStep::Cpu {
@@ -2131,6 +2141,7 @@ impl<'a> Builder<'a> {
                     inputs,
                     frame_out,
                     controls_out,
+                    gpu,
                 });
             }
             Some(BuiltNode::Shader(crate::shader::ShaderBuilt::Image(mut img))) => {
@@ -2793,11 +2804,13 @@ impl<'a> Builder<'a> {
                         inputs,
                         frame_out,
                         controls_out,
+                        gpu,
                     } => Step::Cpu {
                         node,
                         inputs: inputs.into_iter().map(|i| i.map(vref)).collect(),
                         frame_out: frame_out.map(fr),
                         controls_out,
+                        gpu,
                     },
                     VStep::Builtin {
                         node,

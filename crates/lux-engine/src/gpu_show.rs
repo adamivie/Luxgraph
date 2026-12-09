@@ -12,7 +12,8 @@
 //! | Texel kernels, mip chains, texture sampling (M1c-B1 §4) | GPU: kernels in the plan's Texels domain into `rgba16float` textures (or packed texels + copy), `GenerateMips` passes |
 //! | `comp.blend` | GPU `BlendPass` |
 //! | WGSL shader nodes (02 §10) | GPU: Field / Pixel shaders inside the fused kernels, Image shaders as `ImagePass`es ([`crate::gpu_shader`]) |
-//! | CPU-only nodes (`gen.fire`) | CPU partition of the instance ([`GraphRuntime::eval_partition`]), uploaded in the same tick (no latency); a GPU frame such a node reads is read back with one frame of latency (`W0502`) |
+//! | GPU-lowered CPU nodes (`gen.fire`) | GPU: a node pass ([`lux_render::gpu::fire_pass`]) over the node's per-pixel state (carried and remapped like kernel state); the control part (`CpuNode::prepare`) runs with the other control parts |
+//! | CPU-only nodes (none built in) | CPU partition of the instance ([`GraphRuntime::eval_partition`]), uploaded in the same tick (no latency); a GPU frame such a node reads is read back with one frame of latency (`W0502`) |
 //! | `node_tap` values (01-10) | read back from the device (pinned registers; one frame of latency), so a tap never moves an instance off the GPU; a tap whose primary instance does not play runs its preview instance in the same encoder |
 //! | Programs with no GPU lowering (no output, an effect input outside an insert chain, a failed build) | CPU ([`GraphRuntime::eval`]), output uploaded into the instance's exported frame |
 //! | Mixer control (solo, launches, fade) | CPU ([`MixerRt::update`]) |
@@ -76,6 +77,7 @@ use lux_core::time::Epoch;
 use lux_graph::caps::{EngineCaps, GpuCaps};
 use lux_graph::feedback::{FEEDBACK_PLANES, SLOT_FEEDBACK};
 use lux_graph::fusion::{Domain, FusionPlan};
+use lux_graph::node::GpuLowering;
 use lux_graph::plan::{KernelArg, KernelOut, Lifetime, PlanInput, RenderPlan, ResourceDesc};
 use lux_graph::program::{Step, ValueRef};
 use lux_graph::registry::BuiltinOp;
@@ -93,6 +95,7 @@ use lux_render::gpu::blend_pass::{self, BlendPass, BlendPassDesc};
 use lux_render::gpu::executor::{
     FrameUniform, GpuGraphDesc, GpuGraphRuntime, IoRef, KernelBinding, PixelColumns,
 };
+use lux_render::gpu::fire_pass::FirePassDesc;
 use lux_render::gpu::frame::{GpuFrame, unpack_frame};
 use lux_render::gpu::readback::READBACK_DEPTH;
 use lux_render::gpu::remap::{StateGather, frame_gathers, upload_remap_table};
@@ -1490,7 +1493,8 @@ fn gpu_ineligible(program: &GraphProgram, effect_inputs: bool) -> Option<String>
             | Step::FeedbackWrite { .. }
             // Textures (M1c-B1 §4): texel kernels into rgba16float textures + mip chains.
             | Step::TexelKernel { .. }
-            // CPU nodes run in the CPU partition, uploaded in the same tick (§4.6).
+            // GPU-lowered CPU nodes (`gen.fire`) are node passes; other CPU nodes run in the
+            // CPU partition, uploaded in the same tick (§4.6).
             | Step::Cpu { .. }
             // `comp.blend` is a GPU `BlendPass`.
             | Step::Builtin { .. }
@@ -1669,29 +1673,9 @@ fn instance_kernels(
                         .and_then(|s| state_keys.get(s as usize))
                         .copied()
                         .ok_or_else(|| format!("kernel {ki}: state node has no pixel state"))?;
-                    let bytes = u64::from(pixels) * u64::from(vm.state_elems) * 4;
-                    if !carried.iter().any(|(k, _)| *k == key) {
-                        let job = cx
-                            .remap
-                            .and_then(|r| r.jobs.get(&key))
-                            .filter(|j| j.planes == 1 && j.elems == u32::from(vm.state_elems));
-                        let buf = match job {
-                            Some(job) => {
-                                let (dst, src) = cx.states.get_remapped(device, key, bytes, job);
-                                if let Some(src) = src {
-                                    gathers.push(GatherSpec::Buffer {
-                                        src,
-                                        dst: dst.clone(),
-                                        elems: job.elems,
-                                        src_len: job.old_len,
-                                    });
-                                }
-                                dst
-                            }
-                            None => cx.states.get(device, key, bytes),
-                        };
-                        carried.push((key, GpuResource::Buffer(buf)));
-                    }
+                    let elems = u32::from(vm.state_elems);
+                    let bytes = u64::from(pixels) * u64::from(elems) * 4;
+                    let _ = pixel_state_buffer(cx, &mut carried, &mut gathers, key, elems, pixels);
                     IoRef::State { key, bytes }
                 }
                 IoBinding::FrameOut => match io.out {
@@ -1781,6 +1765,48 @@ fn instance_kernels(
                     }),
                 ));
             }
+            // A GPU-lowered CPU node (`gen.fire`): its pass over the node's per-pixel state
+            // (carried by key and gathered through a remap like kernel state).
+            Step::Cpu {
+                node,
+                frame_out,
+                gpu: Some(lowering),
+                ..
+            } => {
+                let spec = program
+                    .nodes
+                    .get(usize::from(*node))
+                    .ok_or_else(|| format!("CPU node #{node} out of range"))?;
+                let out = frame_out
+                    .and_then(fres)
+                    .ok_or_else(|| format!("node #{node}: no frame output"))?;
+                let key = spec
+                    .pixel_state
+                    .and_then(|s| state_keys.get(s as usize))
+                    .copied()
+                    .ok_or_else(|| format!("node #{node}: no per-pixel state"))?;
+                let heat = pixel_state_buffer(
+                    cx,
+                    &mut carried,
+                    &mut gathers,
+                    key,
+                    spec.pixel_state_elems,
+                    pixels,
+                );
+                match &**lowering {
+                    GpuLowering::Fire(fire) => pass_builders.push((
+                        u32::from(*node),
+                        FirePassDesc {
+                            fire: fire.clone(),
+                            heat,
+                            out,
+                            derived_offset: spec.derived.0,
+                        }
+                        .builder(),
+                    )),
+                    _ => return Err(format!("node #{node}: GPU lowering not supported")),
+                }
+            }
             Step::Cpu { node, .. } => cpu_nodes.push(*node),
             _ => {}
         }
@@ -1805,6 +1831,47 @@ fn instance_kernels(
         pass_builders,
         cpu_nodes,
     })
+}
+
+/// The per-pixel state buffer of `key` (`elems` floats per pixel) for this build (kernel
+/// state, GPU-lowered CPU nodes): the carried buffer of an unchanged key, or — on a stage
+/// topology change whose remap has a job for `key` — a fresh buffer that a gather fills from
+/// the previous epoch's through the remap table before the first tick (02 §8.5). Requested
+/// once per key and build; later requests return the same buffer.
+fn pixel_state_buffer(
+    cx: &mut KernelCx<'_>,
+    carried: &mut Vec<(StateKey, GpuResource)>,
+    gathers: &mut Vec<GatherSpec>,
+    key: StateKey,
+    elems: u32,
+    pixels: u32,
+) -> wgpu::Buffer {
+    if let Some((_, GpuResource::Buffer(b))) = carried.iter().find(|(k, _)| *k == key) {
+        return b.clone();
+    }
+    let device = &cx.ctx.device;
+    let bytes = u64::from(pixels) * u64::from(elems) * 4;
+    let job = cx
+        .remap
+        .and_then(|r| r.jobs.get(&key))
+        .filter(|j| j.planes == 1 && j.elems == elems);
+    let buf = match job {
+        Some(job) => {
+            let (dst, src) = cx.states.get_remapped(device, key, bytes, job);
+            if let Some(src) = src {
+                gathers.push(GatherSpec::Buffer {
+                    src,
+                    dst: dst.clone(),
+                    elems: job.elems,
+                    src_len: job.old_len,
+                });
+            }
+            dst
+        }
+        None => cx.states.get(device, key, bytes),
+    };
+    carried.push((key, GpuResource::Buffer(buf.clone())));
+    buf
 }
 
 /// A read-only storage buffer holding `data` (compile side).

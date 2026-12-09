@@ -49,12 +49,14 @@ open: the numbers include its overhead, and GPU frame times come from timestamp 
 
 **The rigs.** `--rig N` copies `--rig-content` (default neon-garden: plasma, hue shift,
 a linked subgraph, `fx.trails` feedback, blur, field→texture projection, two WGSL shader
-nodes, an insert chain, a return bus with an insert, scoped tracks, and the CPU-only
-`gen.fire`) onto a generated stage: 128 × 128 matrices tagged `matrix` and 1 000-pixel lines
+nodes, an insert chain, a return bus with an insert, scoped tracks, and `gen.fire`) onto a generated stage: 128 × 128 matrices tagged `matrix` and 1 000-pixel lines
 tagged `roofline` (about 1/16 of the pixels), exactly N pixels, every pixel patched to DDP so
-the colour pass and output encode run for all of them. neon-garden's `gen.fire` has no GPU
-lowering: its instance runs on the CPU and is uploaded each tick (the report lists this
-`I01-GPU-FALLBACK`); it is part of the content on purpose (a real show mixes both).
+the colour pass and output encode run for all of them. neon-garden's `gen.fire` is a CPU
+node with a GPU lowering (`gpu/fire_pass.rs`: one invocation per strand and step, its heat in a
+per-pixel state buffer); only its few control scalars are computed on the CPU, so the content
+runs wholly on the GPU and the report lists no `I01-GPU-FALLBACK`. Before that lowering the
+fire instance ran its whole frame on the CPU and uploaded it each tick (about 20 B/px, which
+cost ~19 / 42 ms p50 / p99 of `controls` at 1 M px on macOS 15).
 
 ### Reading the report
 
