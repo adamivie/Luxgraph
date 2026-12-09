@@ -165,3 +165,51 @@ test('the first visit asks to name this Studio; the name reaches the engine and 
   await expect(dialog.getByRole('button', { name: 'Not now' })).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test('the top bar degrades by priority at narrow widths: nothing clipped, safety always on screen (C1 §6.4)', async ({
+  page,
+  engine,
+  browser,
+}) => {
+  const errors = trackErrors(page);
+  await connect(page, engine);
+  // A second client: the presence stack is in the bar too (the walkthrough's overflow trigger).
+  const other = await (await browser.newContext()).newPage();
+  await connect(other, engine);
+  await expect(page.getByRole('group', { name: /Also connected/ })).toBeVisible();
+  const bar = page.locator('header').first();
+  for (const width of [1440, 1280, 1024, 900, 800]) {
+    await page.setViewportSize({ width, height: 800 });
+    // Nothing overflows the bar or any of its groups (2 px: the hold button's ring).
+    const overflow = await bar.evaluate((h) =>
+      [h, ...h.children]
+        .filter((el) => el.scrollWidth > el.clientWidth + 2 && getComputedStyle(el).display !== 'none')
+        .map(
+          (el) =>
+            `${el.tagName} ${el.getAttribute('aria-label') ?? ''} ${String(el.scrollWidth)}>${String(el.clientWidth)}`,
+        ),
+    );
+    expect(overflow, `at ${String(width)} px`).toEqual([]);
+    // The safety cluster is fully on screen.
+    for (const name of [/^(Arm|Disarm) outputs$/, /^BLACKOUT$/, /^Panic \(hold\)$/]) {
+      const b = await page.getByRole('button', { name }).boundingBox();
+      expect(b, `${String(name)} at ${String(width)} px`).not.toBeNull();
+      expect((b?.x ?? 0) + (b?.width ?? 0), `${String(name)} at ${String(width)} px`).toBeLessThanOrEqual(width);
+    }
+    // The render rate is never cut: shown in full, or in the chip's tooltip once the bar hides it.
+    const render = page.getByRole('status', { name: 'Engine status' }).locator('[title^="Render"]');
+    await expect(render).toHaveAttribute('title', /Render \d+ Hz/);
+  }
+  // At 1440 everything is spelled out; at 900 the modes are one menu that still switches modes.
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await expect(page.getByRole('status', { name: 'Engine status' })).toContainText(/Render\s*\d+ Hz/);
+  await expect(page.getByRole('tab', { name: 'Perform' })).toBeVisible();
+  await page.setViewportSize({ width: 900, height: 800 });
+  await expect(page.getByRole('tab', { name: 'Perform' })).toBeHidden();
+  await page.getByRole('button', { name: 'Workspace mode: Stage' }).click();
+  await page.getByRole('menuitemradio', { name: /Perform/ }).click();
+  await expect(page).toHaveURL(/\/perform$/);
+  await expect(page.getByRole('button', { name: 'Workspace mode: Perform' })).toBeVisible();
+  await other.context().close();
+  expect(errors).toEqual([]);
+});
