@@ -26,6 +26,7 @@
     "tauri:stage-engine": "node src-tauri/scripts/stage-engine.mjs",
     "tauri:dev": "node src-tauri/scripts/stage-engine.mjs && tauri dev",
     "tauri:build": "node src-tauri/scripts/stage-engine.mjs --release && tauri build",
+    "tauri:bundle-check": "node src-tauri/scripts/bundle-check.mjs",
     "tauri:smoke": "pnpm build && node src-tauri/scripts/stage-engine.mjs && node src-tauri/scripts/smoke.mjs"
   },
   "dependencies": {
