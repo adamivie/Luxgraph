@@ -54,6 +54,8 @@ export interface RendererBackend {
   readonly kind: RendererBackendKind;
   readonly setTheme: (theme: ViewportTheme) => void;
   readonly setQuality: (quality: ViewportQuality) => void;
+  /** Diagnostics probe (protocol `probe`); backends without it ignore the message. */
+  readonly setProbe?: (probe: 'vertex' | null) => void;
   /** Uploads geometry once per (topo, geom); keeps a CPU copy for context-loss restore. */
   readonly setGeometry: (geometry: PixelGeometry) => void;
   readonly uploadColours: (frame: ColourFrame) => void;

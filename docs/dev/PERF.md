@@ -204,9 +204,22 @@ decoded frames/s, decode ms), `viewport` (CPU, GPU timer-query and upload ms of 
 window), `app` (per-frame distributions of viewport frame work, GPU time and decode → draw;
 `gpuPhasesMs`, the GPU time split into the bulbs pass, bloom, and composite + grid +
 overlays, each from its own timer query; `bulbDraws`, how many frames drew the bulbs as
-point sprites and how many as instanced quads),
+point sprites and how many as instanced quads; `bulbSplitMs`, measured after the window
+and not gated: the bulb pass with every bulb drawn as a 1-pixel sprite, which leaves its
+vertex work and primitive setup, against the normal pass, in alternating 1.5 s legs so a
+change of host load hits both alike, which locates the pass's cost in vertices or
+fragments),
 `mainThreadLagMs` (16 ms timer lateness over the window), `checks` (blocking), `presentation`
 (`status` gated / skipped, `environmentCappedHz`, the idle baseline, its checks).
+
+**Host contention.** The markdown states it for every window, not gated: bloom is the same
+few draws every frame and the viewport's frame work the same CPU work, so their spread
+shows load from outside the app. On the macOS runner the quiet runs measured a bloom p95 /
+p50 of 1.3–1.4 and a frame-work p50 of 0.22–0.24 ms; the runs that failed the GPU-time
+budget on unchanged renderer code measured 4.5–12 and 0.29–0.38 ms, with bloom maxima of
+31–60 ms on a 0.45 ms pass: timer queries on the paravirtual GPU include time it spends on
+other work. Every one of those runs, passing or failing, overlapped 4–5 other macOS jobs of
+this repository, so the load is the host's, not ours to schedule (M1c-C1-VERIFICATION §7).
 
 **Two groups of checks.** A browser can only show frames as fast as the display it presents
 to. On a hosted CI VM that display is virtual. The macOS runner's idle-page baseline (an

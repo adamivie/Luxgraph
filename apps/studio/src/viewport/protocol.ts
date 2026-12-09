@@ -119,6 +119,11 @@ export type MainToViewport =
       readonly showScenery: boolean;
     }
   | { readonly t: 'quality'; readonly quality: ViewportQuality }
+  /**
+   * Diagnostics (the GPU perf page only): `vertex` draws every bulb as a 1-pixel sprite, so the
+   * bulb pass costs its vertex work and primitive setup without its fragments.
+   */
+  | { readonly t: 'probe'; readonly probe: 'vertex' | null }
   | { readonly t: 'resize'; readonly width: number; readonly height: number; readonly dpr: number }
   | { readonly t: 'pick'; readonly id: number; readonly x: number; readonly y: number }
   | {

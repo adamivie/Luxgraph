@@ -99,6 +99,8 @@ declare global {
     __luxgraphPerf?: PerfReport;
     /** Frames fed so far, updated on every send. */
     __luxgraphFramesSent?: number;
+    /** Diagnostics probe of the viewport (protocol `probe`; the GPU perf spec's bulb-pass split). */
+    __luxgraphProbe?: (probe: 'vertex' | null) => void;
   }
 }
 
@@ -209,6 +211,16 @@ export default function PerfStage(): React.JSX.Element {
   useEffect(() => {
     window.__luxgraphPerf = report;
   }, [report]);
+
+  useEffect(() => {
+    if (host === null) return;
+    window.__luxgraphProbe = (probe) => {
+      host.send({ t: 'probe', probe });
+    };
+    return () => {
+      delete window.__luxgraphProbe;
+    };
+  }, [host]);
 
   useEffect(() => {
     if (host === null || !orbit) return;

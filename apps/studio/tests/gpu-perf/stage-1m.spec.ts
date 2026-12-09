@@ -58,6 +58,7 @@ const PIXELS = 1_000_000;
 const TARGET_FPS = 60;
 
 interface PerfWindow {
+  readonly __luxgraphProbe?: (probe: 'vertex' | null) => void;
   readonly __luxgraphPerf?: {
     readonly pixels: number;
     readonly framesSent: number;
@@ -402,6 +403,10 @@ async function scenario(page: Page, browserVersion: string, mode: Mode): Promise
     const decodedFps = decodedFrames / elapsedS;
     const wireFps = (wireAfter - wireBefore) / elapsedS;
     const windows = after.samples.slice(-Math.max(1, Math.floor(seconds * 2)));
+    // Diagnostics after the measured window (not gated): the bulb pass split into vertex work
+    // and fragments. Alternating windows of 1-pixel sprites (vertex work and primitive setup
+    // only) and the normal pass, so a change of host load hits both alike.
+    const bulbSplit = bench === null && gpuFrame.n > 0 ? await bulbPassSplit(page) : null;
 
     const checks: Check[] = [];
     const check = (name: string, value: string, limit: string, pass: boolean): void => {
@@ -564,6 +569,7 @@ async function scenario(page: Page, browserVersion: string, mode: Mode): Promise
         gpuPhasesMs: gpuPhases,
         decodeToDrawMs: decodeToDraw,
         bulbDraws,
+        bulbSplitMs: bulbSplit,
       },
       mainThreadLagMs: lag,
       checks,
@@ -594,6 +600,48 @@ async function scenario(page: Page, browserVersion: string, mode: Mode): Promise
       await bench.close();
     }
   }
+}
+
+/** Bulb pass with 1-pixel sprites vs. the normal pass, alternating (diagnostics). */
+interface BulbSplit {
+  /** Normal bulb pass, ms. */
+  readonly full: Dist;
+  /** Every bulb a 1-pixel sprite: vertex work and primitive setup, ms. */
+  readonly vertex: Dist;
+}
+
+async function bulbPassSplit(page: Page): Promise<BulbSplit> {
+  const full: number[] = [];
+  const vertex: number[] = [];
+  const legMs = 1500;
+  for (let i = 0; i < 6; i += 1) {
+    const probe: 'vertex' | null = i % 2 === 0 ? 'vertex' : null;
+    await page.evaluate((p) => {
+      (window as PerfWindow).__luxgraphProbe?.(p);
+    }, probe);
+    // Results lag the draw by a few frames: skip the switch-over.
+    await page.waitForTimeout(250);
+    const a = await report(page);
+    await page.waitForTimeout(legMs);
+    const b = await report(page);
+    const added = b.gpuPhases.bulbs.slice(
+      b.gpuPhases.bulbs.length - Math.max(0, b.gpuPhases.bulbs.length - a.gpuPhases.bulbs.length),
+    );
+    (probe === null ? full : vertex).push(...added);
+  }
+  await page.evaluate(() => {
+    (window as PerfWindow).__luxgraphProbe?.(null);
+  });
+  return { full: dist(full), vertex: dist(vertex) };
+}
+
+/** Host contention of the window, from work whose cost never changes (diagnostics). */
+function contention(app: { readonly frameWorkMs: Dist; readonly gpuPhasesMs: { readonly bloom: Dist } }): string {
+  const bloom = app.gpuPhasesMs.bloom;
+  if (bloom.n === 0)
+    return `Host contention (not gated): no GPU timer queries; viewport frame work, the same CPU work every frame, p50 ${app.frameWorkMs.p50.toFixed(2)} ms.`;
+  const ratio = bloom.p50 > 0 ? bloom.p95 / bloom.p50 : 0;
+  return `Host contention (not gated): bloom, the same few draws every frame, p95 / p50 ${ratio.toFixed(2)} (p50 ${bloom.p50.toFixed(2)} ms, p95 ${bloom.p95.toFixed(2)} ms, max ${bloom.max.toFixed(2)} ms); viewport frame work, the same CPU work every frame, p50 ${app.frameWorkMs.p50.toFixed(2)} ms. On the macOS runner's paravirtual GPU quiet runs measured a bloom p95 / p50 of 1.3–1.4 and a frame-work p50 of 0.22–0.24 ms; a ratio above 3 means GPU time spent on other work inside the timer queries (docs/dev/PERF.md).`;
 }
 
 async function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
@@ -644,6 +692,7 @@ function markdown(r: {
     /** Bulb-pass draws in the window by primitive (point sprites or the quad fallback). */
     readonly bulbDraws: { readonly points: number; readonly quads: number };
     readonly decodeToDrawMs: Dist;
+    readonly bulbSplitMs: BulbSplit | null;
   };
   readonly checks: readonly Check[];
   readonly presentation: {
@@ -680,6 +729,14 @@ function markdown(r: {
     '',
     `Bulb pass primitive: ${String(r.app.bulbDraws.points)} draws as point sprites, ${String(r.app.bulbDraws.quads)} as instanced quads (fallback when a sprite could exceed the device point size).`,
     '',
+    contention(r.app),
+    '',
+    ...(r.app.bulbSplitMs === null
+      ? []
+      : [
+          `Bulb pass split (after the window, not gated; alternating 1.5 s legs): normal p50 / p95 ${r.app.bulbSplitMs.full.p50.toFixed(2)} / ${r.app.bulbSplitMs.full.p95.toFixed(2)} ms (n ${String(r.app.bulbSplitMs.full.n)}); 1-pixel sprites (vertex work and primitive setup) p50 / p95 ${r.app.bulbSplitMs.vertex.p50.toFixed(2)} / ${r.app.bulbSplitMs.vertex.p95.toFixed(2)} ms (n ${String(r.app.bulbSplitMs.vertex.n)}); fragments ≈ ${(r.app.bulbSplitMs.full.p50 - r.app.bulbSplitMs.vertex.p50).toFixed(2)} ms at p50.`,
+          '',
+        ]),
     ...engineLines(r.engine),
     ...r.checks.map((c) => `- ${c.pass ? 'pass' : '**FAIL**'}: ${c.name}: ${c.value} (limit ${c.limit})`),
     '',
