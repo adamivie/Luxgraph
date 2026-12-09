@@ -31,7 +31,7 @@ import {
   WIRE_VS,
   XFORM_W,
 } from './shaders';
-import { emitterBoxes, minClipW, spriteFrame, type SpriteLimits, srgbTable, unionBox } from './bulbSprites';
+import { emitterBoxes, minClipW, spriteFrame, type SpriteLimits, unionBox } from './bulbSprites';
 import {
   type BackendFactory,
   type ColourFrame,
@@ -183,11 +183,6 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   // The colour attribute is integer: while its array is disabled (the table path) the generic
   // value must be integer too, or WebGL rejects the draw (a type mismatch).
   gl.vertexAttribI4ui(3, 0, 0, 0, 0);
-  // sRGB → linear of every 5-, 6- and 8-bit code, set once (the program keeps them).
-  gl.useProgram(bulb.prog);
-  gl.uniform4fv(bulb.u('u_lut8'), srgbTable(255));
-  gl.uniform4fv(bulb.u('u_lut5'), srgbTable(31));
-  gl.uniform4fv(bulb.u('u_lut6'), srgbTable(63));
 
   const newTex = (): WebGLTexture => {
     const t = gl.createTexture();
@@ -224,8 +219,16 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   };
   /** Bulb draws per primitive since the last stats read (sprites vs the quad fallback). */
   const bulbDraws = { points: 0, quads: 0, attrPos: 0, attrCol: 0 };
+  /** The colour table the draws read (the newest upload). */
   let colTex: WebGLTexture | null = null;
-  let colKey = '';
+  /**
+   * Two colour tables, written alternately: an upload never targets the texture the previous
+   * frame's draw may still be reading on the GPU, so the driver neither waits for that draw nor
+   * copies the texture to rename it.
+   */
+  const colTexes: [WebGLTexture | null, WebGLTexture | null] = [null, null];
+  const colKeys = ['', ''];
+  let colNext = 0;
   /** The newest colour frame; `bits`: of each sRGB code (5: rgb565, 8: rgb8 / rgbw8), 0: linear. */
   let colFrame: { first: number; count: number; decimate: number; bits: 0 | 5 | 8; white: boolean } | null = null;
   /** Bytes per pixel of the colours in `colBuf` (0: none there: only rgbw8 goes there). */
@@ -399,15 +402,19 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       data = new Uint16Array(frame.data.buffer, frame.data.byteOffset, Math.floor(frame.data.byteLength / 2));
     }
     const usable = Math.min(count, Math.floor(data.length / comps));
-    const allocate = colTex === null || key !== colKey;
-    if (allocate) {
-      if (colTex !== null) gl.deleteTexture(colTex);
-      colTex = newTex();
-      colKey = key;
-      gl.bindTexture(gl.TEXTURE_2D, colTex);
+    const slot = colNext;
+    colNext = 1 - colNext;
+    let tex = colTexes[slot];
+    if (tex === null || key !== colKeys[slot]) {
+      if (tex !== null) gl.deleteTexture(tex);
+      tex = newTex();
+      colTexes[slot] = tex;
+      colKeys[slot] = key;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texStorage2D(gl.TEXTURE_2D, 1, internal, TABLE_W, rows);
     }
-    if (colTex !== null) uploadTable(colTex, internal, format, type, data, usable, comps, false);
+    uploadTable(tex, internal, format, type, data, usable, comps, false);
+    colTex = tex;
   };
 
   /**
@@ -537,7 +544,7 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     gl.uniform1i(bulb.u('u_attrPos'), attrPos ? 1 : 0);
     gl.uniform1i(bulb.u('u_colSrc'), attrCol ? 1 : 0);
     gl.uniform1f(bulb.u('u_bulbR'), bulbR);
-    gl.uniform1i(bulb.u('u_colBits'), colFrame?.bits ?? 8);
+    gl.uniform1i(bulb.u('u_srgb'), colFrame?.bits === 0 ? 0 : 1);
     gl.uniform1i(bulb.u('u_white'), colFrame?.white === true ? 1 : 0);
     gl.uniform1i(bulb.u('u_mode'), params.colour === 'wire' ? 2 : params.colour === 'output' ? 1 : 0);
     gl.uniform1f(bulb.u('u_bulbM'), bulbM);
@@ -868,7 +875,7 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       dropTarget(hdr);
       bloomChain.forEach(dropTarget);
       dropTarget(pickTarget);
-      for (const t of [posTex, emitTex, xformTex, colTex]) if (t !== null) gl.deleteTexture(t);
+      for (const t of [posTex, emitTex, xformTex, ...colTexes]) if (t !== null) gl.deleteTexture(t);
       for (const p of [bulb, ring, wire, grid, down, up, composite]) gl.deleteProgram(p.prog);
       for (const qs of queries) for (const q of qs) gl.deleteQuery(q);
       gl.deleteBuffer(quadBuf);

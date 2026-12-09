@@ -147,13 +147,3 @@ export function spriteFrame(
   if (vw > limits.maxViewport[0] || vh > limits.maxViewport[1]) return null;
   return { guard, scaleX: width / vw, scaleY: height / vh };
 }
-
-/** sRGB → linear of every code 0..=max (`max` 31, 63 or 255), padded to whole vec4s. */
-export function srgbTable(max: number): Float32Array {
-  const t = new Float32Array(Math.ceil((max + 1) / 4) * 4);
-  for (let i = 0; i <= max; i += 1) {
-    const c = i / max;
-    t[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-  }
-  return t;
-}

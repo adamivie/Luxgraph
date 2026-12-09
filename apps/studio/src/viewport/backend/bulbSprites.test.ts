@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { cameraMatrices, type CameraState } from '../camera';
-import { emitterBoxes, minClipW, spriteFrame, type SpriteLimits, srgbTable, unionBox } from './bulbSprites';
+import { emitterBoxes, minClipW, spriteFrame, type SpriteLimits, unionBox } from './bulbSprites';
 
 const LIMITS: SpriteLimits = { maxPointSize: 511, maxViewport: [16384, 16384] };
 
@@ -133,19 +133,5 @@ describe('bulb point sprites', () => {
     // Orthographic: one radius everywhere, minW ignored.
     expect(spriteFrame(LIMITS, 1440, 900, 1 / 3, true, 0.01, 2.6, 1.1, Number.NaN)).not.toBeNull();
     expect(spriteFrame(LIMITS, 1440, 900, 1000, true, 0.01, 2.6, 1.1, Number.NaN)).toBeNull();
-  });
-});
-
-describe('sRGB tables of the bulb vertex stage', () => {
-  it('decode every 5-, 6- and 8-bit code exactly as the per-vertex formula did', () => {
-    const toLinear = (c: number): number => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
-    for (const max of [31, 63, 255]) {
-      const t = srgbTable(max);
-      expect(t.length % 4).toBe(0);
-      expect(t.length).toBeGreaterThanOrEqual(max + 1);
-      for (let i = 0; i <= max; i += 1) expect(t[i]).toBeCloseTo(Math.fround(toLinear(i / max)), 7);
-      expect(t[0]).toBe(0);
-      expect(t[max]).toBeCloseTo(1, 6);
-    }
   });
 });

@@ -173,6 +173,15 @@ pass. The rig runs 7 of them per frame. On a real GPU the serial loop leaves alm
 idle, so the gap is much wider. A strip that does not run also no longer clears its 12 MB frame
 every tick, only once.
 
+The metering is also fused into the passes that already read the pixels: a strip meter is
+computed inside the composite that adds the strip to the mix (`composite_metered`, grid-strided
+over the same 256 workgroups, then the one-workgroup finish), and the master pre / post meters
+inside the epilogue (`epilogue_metered`: one pass reads the mix, meters it, applies the master
+stage, meters the result through the f16 pack and writes it). A meter only runs alone when
+nothing composites its candidate. At 1 M that removes 7 full-frame reads per tick. The frame
+sanitize after each graph writes only the words it changes (in a clean frame, none), so it is a
+read pass instead of a read-and-write pass.
+
 **Master preview packed on the GPU.** On the GPU backend the master `pixels` preview is
 packed by a compute kernel in the streams' wire layout (`preview_pack`: sRGB `rgb8` or
 `rgb565`, window and decimation, bit-exact against the CPU encoder) on the ticks a stream is
@@ -382,10 +391,18 @@ once with the geometry, instead of a texel fetch. The radius is one uniform. Col
   so a 2- or 3-byte colour attribute costs more than it saves. 3a14dfd used them, and its split
   on the macOS runner showed no gain.
 
-Either way the vertex stage decodes sRGB through exact 5-, 6- and 8-bit lookup tables held as
-uniforms, never pow(). Emitters with a live transform and the quad fallback read positions from
-the tables, and so do strides above WebGL's 255 bytes (heavy decimation). `bulbDraws.attrPos` /
-`attrCol` count the frames that took each attribute.
+The vertex stage decodes sRGB with the closed-form curve (pow()). cd48be1 tried exact 5-, 6-
+and 8-bit lookup tables held as uniforms instead; indexing a uniform array by a per-vertex value
+is divergent constant-memory access, which Apple GPUs serialise, and the runner's split got
+slower (normal p50 / p95 8.21 / 10.26 ms orbit, 9.24 / 12.77 ms stream, against 7.09 / 8.03 and
+7.45 / 10.82 on 3a14dfd), so the tables are gone. Emitters with a live transform and the quad
+fallback read positions from the tables, and so do strides above WebGL's 255 bytes (heavy
+decimation). `bulbDraws.attrPos` / `attrCol` count the frames that took each attribute.
+
+The colour table is a pair of textures written alternately (immutable storage, `texSubImage2D`
+of the wire bytes in their native format, `RGB565` / `RGB8` / `RGBA8`, so no conversion on the
+way in). An upload therefore never targets the texture the previous frame's draw may still be
+reading, and the driver neither stalls on that draw nor copies the texture to rename it.
 
 Locally in this container Chrome 158 renders with SwiftShader (correctly reported as
 software): 1 M points draw at 0.7–0.8 fps, decoded frames still arrive, nothing fails.
