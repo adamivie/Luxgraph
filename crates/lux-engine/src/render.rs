@@ -519,7 +519,12 @@ impl Renderer {
                 master
             }
         };
-        if let Some(preview) = self.io.preview.as_mut() {
+        // The master preview at the fastest stream's rate, not every tick: a 30 Hz Studio
+        // stream of a 60 Hz show needs every other master (a 1 M-pixel copy each).
+        let hz = self.nominal_hz;
+        if let Some(preview) = self.io.preview.as_mut()
+            && preview.master_due(frame, hz)
+        {
             publish_master_preview(preview, &master, show.epoch, frame, frame_time);
         }
         let t_mix = self.clock.now();

@@ -110,6 +110,9 @@ impl PreviewTap {
 #[derive(Debug, Default)]
 pub struct PreviewTaps {
     mask: AtomicU64,
+    /// Fastest rate of the `Master` pixel streams, mHz (0: none). Render copies the master
+    /// into the bus only as often as the fastest stream sends ([`PreviewTaps::master_due`]).
+    master_mhz: AtomicU32,
     tracks: [TrackCell; TRACK_SLOTS as usize],
 }
 
@@ -188,6 +191,47 @@ impl PreviewTaps {
     pub fn wants(&self, tap: PreviewTap) -> bool {
         self.load() & tap.bit() != 0
     }
+
+    /// Records the fastest `Master` stream rate (Preview thread; 0 or less: none).
+    pub fn store_master_rate(&self, hz: f32) {
+        let mhz = if hz.is_finite() && hz > 0.0 {
+            // Bounded by the stream rate limit (240 Hz); the cast cannot truncate.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let v = (f64::from(hz) * 1000.0).round().min(f64::from(u32::MAX)) as u32;
+            v
+        } else {
+            0
+        };
+        self.master_mhz.store(mhz, Ordering::Relaxed);
+    }
+
+    /// Render ticks per `Master` preview frame at `render_hz`: the largest whole number of
+    /// ticks that is no longer than the fastest stream's period (never fewer frames than a
+    /// stream sends; 1 when no rate is known). Real-time safe.
+    #[must_use]
+    pub fn master_every(&self, render_hz: f32) -> u64 {
+        let mhz = self.master_mhz.load(Ordering::Relaxed);
+        if mhz == 0 || !(render_hz.is_finite() && render_hz > 0.0) {
+            return 1;
+        }
+        let ratio = f64::from(render_hz) * 1000.0 / f64::from(mhz);
+        // Within 1 % of a whole number counts as it (59.94 Hz render, 30 Hz stream: 2).
+        let ticks = (ratio * 1.01).floor();
+        // `ticks` is a small positive whole number (≤ 240 Hz / 0.1 Hz).
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let every = ticks.clamp(1.0, 4096.0) as u64;
+        every
+    }
+
+    /// `true` if the master has subscribers and frame `frame` is one whose master the
+    /// fastest `Master` stream can send at `render_hz` (every [`master_every`] ticks): Render
+    /// copies (and, on the GPU colour path, downloads) the master only then. Real-time safe.
+    ///
+    /// [`master_every`]: Self::master_every
+    #[must_use]
+    pub fn master_due(&self, frame: FrameIndex, render_hz: f32) -> bool {
+        self.wants(PreviewTap::Master) && frame.0.is_multiple_of(self.master_every(render_hz))
+    }
 }
 
 /// One preview frame, preallocated at max pixel count for the epoch.
@@ -265,6 +309,13 @@ impl PreviewInput {
     #[must_use]
     pub fn wants(&self, tap: PreviewTap) -> bool {
         self.taps.wants(tap)
+    }
+
+    /// [`PreviewTaps::master_due`]: the master preview is copied on frame `frame` at
+    /// `render_hz`. Real-time safe.
+    #[must_use]
+    pub fn master_due(&self, frame: FrameIndex, render_hz: f32) -> bool {
+        self.taps.master_due(frame, render_hz)
     }
 
     /// The track bound to track slot `slot` ([`PreviewTaps::track`]). Real-time safe.
@@ -539,6 +590,24 @@ impl Streams {
         self.pixels.is_empty() && self.nodes.is_empty()
     }
 
+    /// Fastest `Master` stream rate, Hz (0: none).
+    fn master_hz(&self) -> f32 {
+        self.pixels
+            .iter()
+            .filter(|s| s.tap == PreviewTap::Master)
+            .map(|s| s.period.as_secs_f32())
+            .filter(|p| *p > 0.0)
+            .map(|p| 1.0 / p)
+            .fold(0.0, f32::max)
+    }
+
+    /// Publishes the subscriber mask and the master rate to Render.
+    fn publish(&self, taps: &PreviewTaps) {
+        // Rate first: a new master subscriber is never paced by a stale (slower) rate.
+        taps.store_master_rate(self.master_hz());
+        taps.store(self.mask());
+    }
+
     fn next_due(&self) -> Option<Instant> {
         let px = self.pixels.iter().map(|s| s.due);
         px.chain(self.nodes.iter().map(|s| s.due)).min()
@@ -693,7 +762,7 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
                         return;
                     }
                 }
-                taps.store(streams.mask());
+                streams.publish(taps);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -714,6 +783,11 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
             }
             let key = (frame.epoch, frame.frame);
             if s.last == Some(key) {
+                // No newer frame yet (Render publishes the master only as often as the
+                // fastest stream sends, `PreviewTaps::master_due`, so a send can fall just
+                // before a publish): retry shortly rather than wait a whole period, which also
+                // settles the stream's phase just after Render's publishes.
+                s.due = now + s.period / 8;
                 continue;
             }
             s.last = Some(key);
@@ -751,7 +825,7 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
         for i in gone.into_iter().rev() {
             streams.nodes.swap_remove(i);
         }
-        taps.store(streams.mask());
+        streams.publish(taps);
         if streams.is_empty() {
             taps.store(0);
         }
@@ -904,6 +978,32 @@ mod tests {
     use lux_api::stream::pixels::PixelDecoder;
 
     use super::*;
+
+    #[test]
+    fn master_preview_is_paced_to_the_fastest_master_stream() {
+        let taps = PreviewTaps::default();
+        // No rate known: every tick.
+        assert_eq!(taps.master_every(60.0), 1);
+        taps.store_master_rate(30.0);
+        assert_eq!(taps.master_every(60.0), 2);
+        assert_eq!(taps.master_every(59.94), 2);
+        assert_eq!(taps.master_every(120.0), 4);
+        // Never fewer masters than the stream sends.
+        assert_eq!(taps.master_every(50.0), 1);
+        assert_eq!(taps.master_every(30.0), 1);
+        taps.store_master_rate(15.0);
+        assert_eq!(taps.master_every(60.0), 4);
+        taps.store_master_rate(60.0);
+        assert_eq!(taps.master_every(60.0), 1);
+        taps.store_master_rate(0.0);
+        assert_eq!(taps.master_every(60.0), 1);
+        // Due only with subscribers, on every `master_every`-th frame.
+        taps.store_master_rate(30.0);
+        assert!(!taps.master_due(FrameIndex(4), 60.0));
+        taps.store(PreviewTap::Master.bit());
+        assert!(taps.master_due(FrameIndex(4), 60.0));
+        assert!(!taps.master_due(FrameIndex(5), 60.0));
+    }
 
     #[test]
     fn render_publishes_only_wanted_taps_and_preview_streams_them() {

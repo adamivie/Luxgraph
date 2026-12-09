@@ -341,5 +341,11 @@ LUX_GPU_PERF_LIVE=1 LUX_GPU_PERF_HEADED=1 LUX_GPU_PERF_REQUIRE_HARDWARE=1 \
 * **Not gated.** Presentation, as §2. The markdown has the engine's numbers next to the
   preview's (deadlines, held, GPU behind, tick distribution, colour pass, completion ages).
 
+Render copies the master into the preview bus only as often as the fastest master
+`pixels` stream sends (`PreviewTaps::master_due`): every other tick for the app's 30 Hz
+stream of a 60 Hz show, every 4th at 15 Hz. The `live` page streams at 60 Hz, so it takes
+every master: the gate measures the heaviest preview the API allows at the show rate, not
+the app's default.
+
 `lux-engine bench --serve` works with any one scenario: `--port`, `--studio-dir` and
 `--viewer-timeout` (default 180 s; without a viewer the scenario fails).
