@@ -1589,7 +1589,9 @@ impl<'a> Builder<'a> {
         if let Some(&i) = self.feedback.get(&of) {
             return Some(i);
         }
-        let len = u32::try_from(u64::from(self.pixels) * 5).ok()?;
+        let len =
+            u32::try_from(u64::from(self.pixels) * u64::from(crate::feedback::FEEDBACK_PLANES))
+                .ok()?;
         let i = self.state.len() as u32;
         self.state.push(StateDecl {
             node: of,
