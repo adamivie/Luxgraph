@@ -430,3 +430,15 @@ export function perfBadges(
   }
   return out;
 }
+
+/**
+ * The converter-edge badges of a view (C1 §6.8): the cost of the hidden
+ * auto-converter nodes the compiler inserted on each wire, drawn next to the
+ * wire's converter glyph. A wire whose conversion is only a register binding
+ * has no node and so no entry.
+ */
+export function perfEdgeBadges(view: PerfView): ReadonlyMap<EntityId, PerfBadgeModel> {
+  const out = new Map<EntityId, PerfBadgeModel>();
+  for (const [id, p] of view.byEdge) out.set(id, badgeOf(p, view, false));
+  return out;
+}
