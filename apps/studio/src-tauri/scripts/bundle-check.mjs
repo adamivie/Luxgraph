@@ -43,7 +43,7 @@
 // Owner: desktop agent.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { accessSync, constants, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { accessSync, constants, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -414,10 +414,21 @@ const CHECKS = {
     const dir = scratch('rpm');
     try {
       if (have('rpm2archive')) {
-        // rpm2archive (librpm) turns the payload into a tarball; tar puts it in place.
-        const tgz = execFileSync('rpm2archive', [], { input: readFileSync(rpm), maxBuffer: 1 << 30 });
-        const r = spawnSync('tar', ['-xzf', '-'], { cwd: dir, input: tgz, stdio: ['pipe', 'inherit', 'inherit'] });
+        // rpm2archive (librpm) turns the payload into a gzipped tarball; tar puts it in place.
+        // Given a file, rpm 4.17 (Ubuntu 22.04) writes `<file>.tgz` beside it, while rpm 4.18+
+        // writes the tarball to stdout whenever stdout is not a terminal: run it on a copy in
+        // the scratch directory and take whichever of the two it produced.
+        const copy = join(dir, 'payload.rpm');
+        const tgz = `${copy}.tgz`;
+        copyFileSync(rpm, copy);
+        const conv = spawnSync('rpm2archive', [copy], { maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'inherit'] });
+        if (conv.status !== 0) throw new Error(`rpm2archive exited with ${String(conv.status)}`);
+        if (conv.stdout.length > 0) writeFileSync(tgz, conv.stdout);
+        if (!existsSync(tgz)) throw new Error('rpm2archive produced no tarball (neither on stdout nor beside the file)');
+        const r = spawnSync('tar', ['-xzf', tgz], { cwd: dir, stdio: ['ignore', 'inherit', 'inherit'] });
         if (r.status !== 0) throw new Error(`tar exited with ${String(r.status)}`);
+        rmSync(copy);
+        rmSync(tgz);
       } else {
         // rpm2cpio exits 1 on the payloads the Tauri bundler writes (it checks a payload size
         // tag they do not carry) although the archive is complete (`rpm -K` checked the
