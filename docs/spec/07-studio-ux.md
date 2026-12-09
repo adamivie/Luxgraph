@@ -478,7 +478,8 @@ export class TransportModel {
 }
 ```
 
-* Ping every 2 s (`sys.ping`), RTT shown in the status bar; `rtt > 100 ms` shows an amber "high latency" chip.
+* Ping every 2 s (`sys.ping`), RTT shown in the top bar's Engine chip in a fixed 5-character slot ("1 ms" … "99 ms"); `rtt ≥ 100 ms` reads "99+ms" in the warn (amber) state, the exact value in the tooltip. A changing RTT never changes the chip's width.
+* **Top bar layout:** the safety cluster (Safe/Armed, ARM, BLACKOUT, PANIC) is anchored to the bar's right edge outside the flexible row, so its position depends on the viewport width only, never on chip values, the project name, presence or the bar's fit level. The row degrades by measured levels (values → mode menu → compact transport → LED only → minimal); a level is taken as soon as the row overflows and given back only with ≥ 24 px to spare (hysteresis), so a value at the edge cannot make the row flap.
 * **Blink phase-locking:** a queued clip blinks at its quantization grid using `beatNow()`, so blinking in the Studio, on a tablet and on the controller LEDs (05 §13.7, which uses readback beat) agree within one display frame on LAN.
 * **Countdown:** pending launch "in 3 beats" text uses `pending.at_beat − beatNow()` (05 §9.3, which computes launch beats from 06's `snapshot.beat_at()` and `snapshot.time_sig`).
 * **Transport controls** send 06's `TransportOp` (06 §7.3; 01 §5.4 references it) through `transport.*`; tap, nudge, Link and MIDI-clock input semantics are 05's (05 §8), the tempo source shown in the top bar is 06's `TransportSource` {Internal, AudioFollow, AudioRef, Link, MidiClock, Timecode(kind)}. The stop button's behaviour follows the single stop-semantics table in 06 §7.4 (session clips keep running unless `stop_stops_clips`; arrangement tracks per `arrangement_stop`), and the Studio shows the resulting state from the snapshot rather than predicting it.

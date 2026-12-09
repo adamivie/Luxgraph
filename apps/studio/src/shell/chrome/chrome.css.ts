@@ -26,6 +26,7 @@ export type TopBarLevel = (typeof TOP_BAR_LEVELS)[number];
 const hiddenText = {
   position: 'absolute',
   width: '1px',
+  minWidth: 0,
   height: '1px',
   margin: '-1px',
   padding: 0,
@@ -41,12 +42,27 @@ export const topBar = style([
     position: 'relative',
     display: 'flex',
     alignItems: 'center',
-    gap: '8px',
+    gap: '6px',
     minWidth: 0,
     padding: '6px 10px',
     zIndex: vars.z.safety,
   },
 ]);
+
+/**
+ * Everything in the bar but the safety cluster: takes the width the cluster leaves and is the
+ * row `useFitLevel` measures. What it holds (chip values, project name, presence) can never
+ * move the cluster.
+ */
+export const topRow = style({
+  display: 'flex',
+  alignItems: 'center',
+  // 6 px (was 8 with one flat row): the 1440 px bar keeps more than useFitLevel's 24 px
+  // hysteresis slack, so a level taken transiently (fonts loading, a resize) is given back.
+  gap: '6px',
+  flex: '1 1 0',
+  minWidth: 0,
+});
 
 /** Selector for an element inside the bar while `level` is in effect. */
 const when = (level: TopBarLevel): string => `${topBar}[data-collapse~="${level}"] &`;
@@ -117,10 +133,13 @@ export const beat = style({
 
 export const bpm = style({ width: '72px' });
 
+/** Anchored to the bar's right edge, outside the flexible row (`topRow`), packed right. */
 export const safety = style({
   position: 'relative',
   display: 'flex',
   alignItems: 'center',
+  justifyContent: 'flex-end',
+  marginLeft: 'auto',
   gap: '6px',
   flexShrink: 0,
   zIndex: vars.z.safety,
@@ -133,6 +152,14 @@ globalStyle(
   `${whenG('ledOnly')} ${cluster} [data-part="label"], ${whenG('ledOnly')} ${safety} [data-part="label"]`,
   hiddenText,
 );
+
+/**
+ * The Engine chip: its round-trip time sits in a fixed 5-character slot ("1 ms" … "99 ms",
+ * then "99+ms"; mono, tabular digits, right-aligned), so a changing RTT never changes the
+ * chip's width or the bar's fit level.
+ */
+export const rttChip = style({});
+globalStyle(`${rttChip} [data-part="value"]`, { display: 'inline-block', width: '5ch', textAlign: 'right' });
 
 export const spacer = style({ flex: '1 1 0', minWidth: 0 });
 

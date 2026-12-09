@@ -41,10 +41,36 @@ import * as css from './chrome.css';
 import { useFitLevel } from './useFitLevel';
 import { useBeatReadout, useTransportView } from './useTransport';
 
-function connChip(s: ConnState): { readonly state: StateColor; readonly label: string; readonly value?: string } {
+/** RTT at or above this reads as "99+ms" (exact in the tooltip) and turns the chip to warn. */
+export const RTT_WARN_MS = 100;
+
+/**
+ * The live Engine chip: the RTT in a fixed 5-character slot (chrome.css.ts `rttChip`), so the
+ * chip's width never depends on the measured value; ≥ {@link RTT_WARN_MS} it is shown as
+ * "99+ms" in the warn state, the exact value in the tooltip.
+ */
+export function rttChip(rttMs: number): {
+  readonly state: StateColor;
+  readonly label: string;
+  readonly value: string;
+  readonly title: string;
+} {
+  const ms = Math.round(rttMs);
+  const exact = `Engine ${String(ms)} ms`;
+  return ms >= RTT_WARN_MS
+    ? { state: 'warn', label: 'Engine', value: '99+ms', title: exact }
+    : { state: 'ok', label: 'Engine', value: `${String(ms)} ms`, title: exact };
+}
+
+function connChip(s: ConnState): {
+  readonly state: StateColor;
+  readonly label: string;
+  readonly value?: string;
+  readonly title?: string;
+} {
   switch (s.kind) {
     case 'live':
-      return { state: 'ok', label: 'Engine', value: `${String(Math.round(s.rttMs))} ms` };
+      return rttChip(s.rttMs);
     case 'syncing':
     case 'resyncing':
       return { state: 'info', label: 'Syncing' };
@@ -285,9 +311,10 @@ function StatusChips() {
       <StatusChip
         state={chip.state}
         label={chip.label}
-        title={chip.value === undefined ? chip.label : `${chip.label} ${chip.value}`}
+        title={chip.title ?? (chip.value === undefined ? chip.label : `${chip.label} ${chip.value}`)}
         lit={live}
         source={live ? engineGlow : null}
+        className={css.rttChip}
         {...(chip.value === undefined ? {} : { value: chip.value })}
         onClick={() => {
           services.ui.getState().setConnectionOpen(true);
@@ -420,33 +447,38 @@ export function TopBar({ mode }: { mode: WorkspaceMode }) {
   // Gives things up in priority order, measured (chrome.css.ts): nothing is clipped and the
   // safety cluster always stays on screen.
   const bar = useRef<HTMLElement>(null);
-  useFitLevel(bar, css.TOP_BAR_LEVELS);
+  // The flexible part: everything but the safety cluster, which is anchored to the bar's right
+  // edge outside it, so its position depends on the viewport width alone.
+  const row = useRef<HTMLDivElement>(null);
+  useFitLevel(bar, css.TOP_BAR_LEVELS, {}, row);
   return (
     <header ref={bar} className={css.topBar}>
-      <span className={css.brand}>LuxGraph</span>
-      <ProjectMenu />
-      <nav aria-label="Workspace modes">
-        <ModeMenu mode={mode} reason={reason} />
-        <Tabs
-          className={css.modeTabs}
-          label="Workspace modes"
-          idPrefix="mode"
-          items={TAB_MODES.map((m) => ({
-            id: m,
-            label: MODES[m].label,
-            ...(reason !== undefined && m !== 'show' ? { disabled: true, reason } : {}),
-          }))}
-          value={mode}
-          panelId={() => 'workspace-main'}
-          onChange={(m) => {
-            run(`mode.${m}`);
-          }}
-        />
-      </nav>
-      <Transport />
-      <span className={css.spacer} />
-      <PresenceStack />
-      <StatusChips />
+      <div ref={row} className={css.topRow}>
+        <span className={css.brand}>LuxGraph</span>
+        <ProjectMenu />
+        <nav aria-label="Workspace modes">
+          <ModeMenu mode={mode} reason={reason} />
+          <Tabs
+            className={css.modeTabs}
+            label="Workspace modes"
+            idPrefix="mode"
+            items={TAB_MODES.map((m) => ({
+              id: m,
+              label: MODES[m].label,
+              ...(reason !== undefined && m !== 'show' ? { disabled: true, reason } : {}),
+            }))}
+            value={mode}
+            panelId={() => 'workspace-main'}
+            onChange={(m) => {
+              run(`mode.${m}`);
+            }}
+          />
+        </nav>
+        <Transport />
+        <span className={css.spacer} />
+        <PresenceStack />
+        <StatusChips />
+      </div>
       <SafetyCluster />
     </header>
   );

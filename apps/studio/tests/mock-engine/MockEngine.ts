@@ -343,6 +343,8 @@ export class MockEngine {
   readonly overrides = new Map<string, MethodHandler>();
   /** Methods whose responses are held until {@link releaseHeld}. */
   readonly hold = new Set<string>();
+  /** `sys.ping` replies are sent this many ms late (0: at once), so a test can set the RTT. */
+  pingDelayMs = 0;
   refuseConnections = false;
   token: string | null;
   /** Live overrides by parameter path. */
@@ -769,6 +771,10 @@ export class MockEngine {
       this.held.push(() => {
         this.reply(c, id, run);
       });
+    else if (method === 'sys.ping' && this.pingDelayMs > 0)
+      setTimeout(() => {
+        this.reply(c, id, run);
+      }, this.pingDelayMs);
     else this.reply(c, id, run);
   }
 

@@ -24,7 +24,11 @@
 import { type RefObject, useLayoutEffect } from 'react';
 
 export interface FitLevelOptions {
-  /** Spare width a lower level must leave before it is taken (hysteresis). Default 12 px. */
+  /**
+   * Spare width a lower level must leave before it is taken (hysteresis). Default 24 px: a
+   * level is added as soon as the row overflows, but given back only with this much to spare,
+   * so a value hovering at the edge (an RTT gaining a digit) cannot make the row flap.
+   */
   readonly slackPx?: number;
   /** Overflow tolerated (focus rings drawn outside a button). Default 2 px. */
   readonly tolerancePx?: number;
@@ -63,16 +67,18 @@ export function spareWidth(el: HTMLElement): number | null {
 
 /**
  * Picks the fewest levels (from `current`) that make `el` fit, applying each candidate to
- * `data-collapse` and measuring it. Returns the level count it settled on.
+ * `target`'s `data-collapse` (default `el`) and measuring `el`. Returns the level count it
+ * settled on.
  */
 export function fitLevel(
   el: HTMLElement,
   levels: readonly string[],
   current: number,
-  { slackPx = 12, tolerancePx = 2 }: FitLevelOptions = {},
+  { slackPx = 24, tolerancePx = 2 }: FitLevelOptions = {},
+  target: HTMLElement = el,
 ): number {
   const apply = (n: number): void => {
-    el.setAttribute('data-collapse', collapseValue(levels, n));
+    target.setAttribute('data-collapse', collapseValue(levels, n));
   };
   let n = Math.max(0, Math.min(current, levels.length));
   apply(n);
@@ -94,17 +100,23 @@ export function fitLevel(
   return n;
 }
 
-/** Keeps `ref`'s `data-collapse` at the fewest of `levels` that make it fit (see the module doc). */
+/**
+ * Keeps `ref`'s `data-collapse` at the fewest of `levels` that make `row` fit (see the module
+ * doc). `row` is the flexible part of the bar (default: `ref` itself); a part kept outside it
+ * (the top bar's safety cluster) is never moved by what the row holds.
+ */
 export function useFitLevel(
   ref: RefObject<HTMLElement | null>,
   levels: readonly string[],
   options: FitLevelOptions = {},
+  row?: RefObject<HTMLElement | null>,
 ): void {
-  const { slackPx = 12, tolerancePx = 2 } = options;
+  const { slackPx = 24, tolerancePx = 2 } = options;
   const key = levels.join(' ');
   useLayoutEffect(() => {
-    const el = ref.current;
-    if (el === null) return undefined;
+    const target = ref.current;
+    const el = row === undefined ? target : row.current;
+    if (el === null || target === null) return undefined;
     const list = key === '' ? [] : key.split(' ');
     let level = 0;
     let fitting = false;
@@ -113,7 +125,7 @@ export function useFitLevel(
       if (fitting) return;
       fitting = true;
       try {
-        level = fitLevel(el, list, level, { slackPx, tolerancePx });
+        level = fitLevel(el, list, level, { slackPx, tolerancePx }, target);
       } finally {
         fitting = false;
       }
@@ -129,6 +141,8 @@ export function useFitLevel(
       if (!disposed) refit();
     });
     rowResized.observe(el);
+    // The bar too: the row's own box changes with the parts outside it.
+    if (target !== el) rowResized.observe(target);
     // A child resized: its content changed width (a chip value, the project name, presence
     // avatars), or a child appeared or went (the flexible spacer takes up the difference).
     // Re-fitting here would resize observed children within their own delivery (a
@@ -171,5 +185,5 @@ export function useFitLevel(
       childResized.disconnect();
       fonts?.removeEventListener('loadingdone', fontsLoaded);
     };
-  }, [ref, key, slackPx, tolerancePx]);
+  }, [ref, row, key, slackPx, tolerancePx]);
 }

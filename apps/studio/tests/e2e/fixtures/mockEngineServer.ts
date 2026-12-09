@@ -28,6 +28,8 @@ export interface ReceivedMessage {
 export interface EngineControls {
   socketFactory(url: string): BridgedSocket;
   refuseConnections: boolean;
+  /** `sys.ping` replies are sent this many ms late (sets the RTT the top bar shows). */
+  pingDelayMs: number;
   dropAll(code?: number): void;
   allReceived(method?: string): ReceivedMessage[];
   getAt(pointer: string): unknown;
