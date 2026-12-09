@@ -476,6 +476,64 @@ fn serving_engine_with_api_client_and_pixels_stream_is_allocation_free() {
     assert_rt_clean(&report);
 }
 
+/// The master preview packed on the GPU (`preview_pack`): Render records the pack pass on
+/// due ticks, takes the completed download and copies its wire bytes into the bus; the
+/// Preview thread forwards them as is. Render and Output stay allocation free, and the
+/// stream is served by the packer only (never converted from an f32 master).
+#[test]
+fn serving_engine_with_a_gpu_packed_preview_is_allocation_free() {
+    if lux_render::gpu::testenv::gpu_or_skip(
+        "serving_engine_with_a_gpu_packed_preview_is_allocation_free",
+    )
+    .is_none()
+    {
+        return;
+    }
+    trace_rt();
+    use common::ws::{Client, Served, backend_options};
+    let cap = Capture::start();
+    let home = TempDir::new("za-pack");
+    let project = golden_project(home.path(), cap.ports, true);
+    let mut opts = backend_options(&project, home.path());
+    opts.engine.gpu = lux_engine::GpuMode::Require;
+    opts.engine.arm = true;
+    opts.engine.play = true;
+    opts.engine.threads = 2;
+    let served = Served::start(opts);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut c = Client::connect(served.addr, &served.token).await;
+        c.ok(
+            "stream.open",
+            serde_json::json!({"kind": "pixels", "rate_hz": 60, "params": {"format": "rgb8"}}),
+        )
+        .await;
+        let first = c.pixels().await;
+        assert_eq!(first.rgb.len(), 18);
+        for i in 0..60 {
+            let v = f64::from(i % 10) / 10.0;
+            c.ok(
+                "live.set",
+                serde_json::json!({"path": "/master/intensity", "value": v}),
+            )
+            .await;
+            let p = c.pixels().await;
+            assert_eq!(p.epoch, first.epoch, "steady state: no recompile");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let report = served.stop();
+    drop(cap);
+    assert!(report.totals.frames > 20, "{report:?}");
+    assert!(report.preview.master_packed > 20, "{:?}", report.preview);
+    assert_eq!(report.preview.master_converted, 0, "{:?}", report.preview);
+    assert_rt_clean(&report);
+}
+
 /// M1c-C1 X5: a `telemetry_frames` subscriber turns per-node timing on (graph steps on the
 /// CPU, kernels with timestamp queries on the GPU) and Control streams the frame stats; Render
 /// and Output still do not allocate, and the records carry node timings.

@@ -72,7 +72,7 @@ Per scenario, for the measured window (and separately for the warm-up):
 | `held` | ticks that presented the previous GPU frame (`FrameFlags::GPU_HELD`): the newest master download had not completed. Render never waits for the GPU (01 §8.4), so this is how a GPU slower than 60 Hz shows up |
 | `gpu_behind` | ticks that submitted no GPU work because every master download was still in flight (backpressure, `FrameFlags::GPU_BEHIND`). Such a tick has nothing new to present, so it is also held |
 | `fresh_fps` | `(ticks − held) / seconds`: the rate of new frames reaching the colour pass |
-| `gpu_section_ms` | host wall time of the GPU tick's sections: `controls` (control parts, including those of GPU-lowered CPU nodes such as `gen.fire`; CPU partitions and CPU-fallback instances with their uploads), `encoder` (command-encoder creation), `record` (graphs, mixer, readback copies), `submit`, `consume` (download consume and unpack, meters, taps), then three parts of `consume`: `consume.copy` (the master download's copy out of its mapped staging buffer), `consume.unmap`, `consume.unpack` (into the CPU master); the parts are zero on a tick that delivered no download |
+| `gpu_section_ms` | host wall time of the GPU tick's sections: `controls` (control parts, including those of GPU-lowered CPU nodes such as `gen.fire`; CPU partitions and CPU-fallback instances with their uploads), `encoder` (command-encoder creation), `record` (graphs, mixer, readback copies), `submit`, `consume` (download consume and unpack, meters, taps), then three parts of `consume`: `consume.copy` (the copies out of the mapped staging buffers delivered that tick: the master, the GPU colour path's arena, the GPU-packed master preview), `consume.unmap`, `consume.unpack` (the master into the CPU master; master downloads only); the parts are zero on a tick that delivered no download |
 | `slowest` | the window's five slowest ticks, each with its wake lateness, graphs and colour phases and GPU sections, and held / behind flags: a stall that sits in one section is a wait; one spread over every section of the tick (with a late wake before it) is the Render thread descheduled. The markdown lists them for scenarios whose tick exceeded the period |
 | `gpu_dispatches`, `gpu_passes` | compute dispatches and passes recorded per tick (one compute pass holds every untimed dispatch; copies, clears and render passes add the rest) |
 | `gpu_latency_2` | ticks that presented at 2 frames of readback latency (the rest at 1). The latency adapts: it rises to 2 when the frame of 1 tick ago had not completed, and relaxes to 1 after a streak of early completions |
@@ -161,6 +161,22 @@ kernels after the mixer, and Render downloads the encoded arena instead of the f
 `colour` column then only copies the downloaded arena into the frame bus, and `consume` no
 longer unpacks the master (it is downloaded only for master preview subscribers, overlays and
 offline renders). The rigs: 100 k stays on the CPU colour pass; 250 k and 1 M use the GPU path.
+
+**Master preview packed on the GPU.** On the GPU backend the master `pixels` preview is
+packed by a compute kernel in the streams' wire layout (`preview_pack`: sRGB `rgb8` or
+`rgb565`, window and decimation, bit-exact against the CPU encoder) on the ticks a stream is
+due, and Render downloads those 2–3 bytes per pixel instead of the f16 master (8 bytes per
+pixel) that it would then unpack and the Preview thread convert. The Preview thread forwards
+the bytes as is. With the GPU colour path on as well, a 1 M-pixel show with a Studio
+attached then downloads only the arena (3–4 bytes per pixel for RGB / RGBW fixtures) and,
+on the ticks a stream is due, the packed preview (2 bytes per pixel for the Studio's
+`rgb565`): `consume.unpack` is 0 and `consume.copy` moves those bytes, not the master. The f32 master feeds the preview
+instead (and is downloaded for it) when: the backend is the CPU; the device rejected the
+kernel at compile; the open master streams do not all ask for the same layout, or ask for a
+format the kernel does not produce (`rgbw8`, `rgb16f`). The run report counts which path
+served each master frame (`preview.master_packed`, `preview.master_converted`); the
+zero-alloc and `preview_pack_ws` tests assert the packed path serves an `rgb8` stream alone,
+with no conversion and no allocation on Render or Output, and that mixed layouts fall back.
 
 Local lavapipe, same container as above but under other load (absolute numbers are higher
 than the reference table), release builds of the base commit (`ed94ee6`) and of this change,

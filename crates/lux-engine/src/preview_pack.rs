@@ -271,6 +271,8 @@ pub struct PreviewPack {
     groups: [u32; 2],
     meta: [(u64, PackLayout, FrameIndex, MonoNs); META],
     delivered: u64,
+    /// Delivered by [`PreviewPack::poll`], not taken yet.
+    ready: Option<(PackLayout, FrameIndex, MonoNs)>,
     max_x: u32,
     capacity: usize,
 }
@@ -349,6 +351,7 @@ impl PreviewPack {
             groups: [0, 0],
             meta: [(0, zero, FrameIndex(0), MonoNs(0)); META],
             delivered: 0,
+            ready: None,
             max_x: ctx.caps.max_workgroups_per_dimension.max(1),
             capacity,
         })
@@ -425,25 +428,40 @@ impl PreviewPack {
         true
     }
 
-    /// The newest completed pack not delivered yet (older ones are discarded). Never waits.
-    /// RT-safe.
-    pub fn take(&mut self) -> Option<Packed<'_>> {
-        let layout = self.layout?;
+    /// Copies the newest completed pack not delivered yet out of its staging buffer (older
+    /// ones are discarded); [`take`](Self::take) then returns it. Never waits. Returns the
+    /// host time of the copy and the unmap, `[copy, unmap]` ns (zero when nothing was
+    /// delivered). RT-safe.
+    pub fn poll(&mut self) -> [u32; 2] {
+        let Some(layout) = self.layout else {
+            return [0, 0];
+        };
         let n = layout.bytes().min(self.scratch.len());
         let copy = n.next_multiple_of(4).min(self.scratch.len());
-        let seq = self.ring.try_consume_upto(
-            Epoch(self.generation),
-            u64::MAX,
-            &mut self.scratch[..copy],
-        )?;
+        let Some(seq) =
+            self.ring
+                .try_consume_upto(Epoch(self.generation), u64::MAX, &mut self.scratch[..copy])
+        else {
+            return [0, 0];
+        };
+        let spent = self.ring.last_consume_ns();
         if seq <= self.delivered {
-            return None;
+            return spent;
         }
         self.delivered = seq;
-        let (s, l, frame, frame_time) = *self.meta.get((seq % META as u64) as usize)?;
-        if s != seq || l != layout {
-            return None;
-        }
+        self.ready = match self.meta.get((seq % META as u64) as usize) {
+            Some(&(s, l, frame, frame_time)) if s == seq && l == layout => {
+                Some((layout, frame, frame_time))
+            }
+            _ => None,
+        };
+        spent
+    }
+
+    /// The pack [`poll`](Self::poll) delivered, once. RT-safe.
+    pub fn take(&mut self) -> Option<Packed<'_>> {
+        let (layout, frame, frame_time) = self.ready.take()?;
+        let n = layout.bytes().min(self.scratch.len());
         Some(Packed {
             layout,
             frame,

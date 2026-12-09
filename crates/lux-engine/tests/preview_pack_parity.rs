@@ -111,6 +111,7 @@ fn gpu_packed_preview_matches_the_cpu_encoder_bit_for_bit() {
             let mut got = None;
             for _ in 0..1000 {
                 let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+                let _ = pack.poll();
                 if let Some(p) = pack.take() {
                     got = Some((p.layout, p.frame, p.frame_time, p.bytes.to_vec()));
                     break;

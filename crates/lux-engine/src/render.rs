@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use lux_api::stream::pixels::{PixelTap, PixelsSubHeader};
 use lux_color::LinearPlanes;
 use lux_core::clock::{FrameGrid, GridPacer};
 use lux_core::rt::OutputOverrides;
@@ -44,6 +45,7 @@ use lux_show::TransportState;
 use crate::gpu_show::{ColorTick, GpuOut, GpuShow, GpuTick};
 use crate::node_tap::{NodeTapBinding, TapTick, binding_bit, fill_node_taps, primary_marks};
 use crate::preview_bus::{PreviewInput, PreviewTap};
+use crate::preview_pack::PackLayout;
 use crate::readback::ReadbackInput;
 use crate::show::{CompiledShow, ShowSwap};
 use crate::track_tap::TrackTapWriter;
@@ -471,13 +473,33 @@ impl Renderer {
         };
         // Held-frame count of the GPU half before this tick (see `FrameFlags::GPU_HELD`).
         let mut gpu_held_before = 0u64;
-        // The GPU colour path (04 §5.10) encodes unless an overlay must be applied to the
-        // master planes; the master is downloaded too while its preview has subscribers.
-        let want_master = self
+        // The master preview (paced to its fastest stream, `master_due`): on the GPU backend
+        // packed on the GPU in the streams' wire layout when they all want one the packer
+        // serves (`preview_pack`); else the f32 master is downloaded for it. The GPU colour
+        // path (04 §5.10) encodes unless an overlay must be applied to the master planes.
+        let hz = self.nominal_hz;
+        let master_due = self
             .io
             .preview
             .as_ref()
-            .is_some_and(|p| p.wants(PreviewTap::Master));
+            .is_some_and(|p| p.master_due(frame, hz));
+        let (pack_request, pack_pixels) = match (self.io.preview.as_ref(), gpu.as_ref()) {
+            (Some(p), Some(g)) if g.packs_preview() => (p.pack_request(), g.pixels()),
+            _ => (None, 0),
+        };
+        let preview_pack = pack_request.and_then(|r| {
+            let sub = r.layout(pack_pixels);
+            PackLayout::of(&sub).map(|l| (l, frame, frame_time))
+        });
+        // The f32 master is downloaded every tick while it feeds the preview (a download
+        // every other tick would restart the master generation each time); not when the GPU
+        // packer serves every master stream.
+        let want_master = preview_pack.is_none()
+            && self
+                .io
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.wants(PreviewTap::Master));
         let color_on = self.overlay.current().is_none();
         let cpu_master = match gpu.as_mut() {
             // GPU backend (D7): one encoder, one submit; the master comes back through the
@@ -509,7 +531,23 @@ impl Renderer {
                         limiter: &mut self.color.limiter,
                         dt,
                     },
+                    preview_pack: preview_pack.filter(|_| master_due),
                 });
+                if let (Some(packed), Some(preview)) = (g.take_packed(), self.io.preview.as_mut()) {
+                    let sub = PixelsSubHeader {
+                        first_pixel: packed.layout.first,
+                        count: packed.layout.count,
+                        format: packed.layout.format,
+                        tap: PixelTap::Master,
+                        decimate: packed.layout.decimate,
+                    };
+                    preview.write_packed(
+                        (show.epoch, packed.frame, packed.frame_time),
+                        pack_pixels,
+                        sub,
+                        packed.bytes,
+                    );
+                }
                 None
             }
             None => {
@@ -553,11 +591,12 @@ impl Renderer {
             Some(g) => g.output(),
             None => GpuOut::Master(master),
         };
-        // The master preview at the fastest stream's rate, not every tick: a 30 Hz Studio
-        // stream of a 60 Hz show needs every other master (a 1 M-pixel copy each).
-        let hz = self.nominal_hz;
+        // The f32 master preview at the fastest stream's rate, not every tick: a 30 Hz Studio
+        // stream of a 60 Hz show needs every other master (a 1 M-pixel copy each). Not when
+        // the GPU packs it.
         if let Some(preview) = self.io.preview.as_mut()
-            && preview.master_due(frame, hz)
+            && master_due
+            && preview_pack.is_none()
         {
             publish_master_preview(preview, &master, show.epoch, frame, frame_time);
         }

@@ -115,6 +115,8 @@ pub(crate) struct Client {
     /// Complete `node_tap` frames received per stream, including those passed over while
     /// waiting for something else.
     pub(crate) node_frames: std::collections::BTreeMap<u16, u32>,
+    /// Decode only this `pixels` stream (`None`: every one; a test with one stream open).
+    pub(crate) pixels_stream: Option<u16>,
 }
 
 /// One decoded `node_tap` frame (LXB1 kind 3).
@@ -155,6 +157,7 @@ impl Client {
             values_re: Reassembler::new(),
             tele_re: Reassembler::new(),
             node_frames: std::collections::BTreeMap::new(),
+            pixels_stream: None,
         };
         let h = c.call("session.hello", params).await;
         (c, h)
@@ -320,7 +323,7 @@ impl Client {
             }
             return None;
         }
-        if h.kind != StreamKind::Pixels {
+        if h.kind != StreamKind::Pixels || self.pixels_stream.is_some_and(|id| id != h.stream_id) {
             return None;
         }
         let f = self.re.push(b).unwrap()?;
