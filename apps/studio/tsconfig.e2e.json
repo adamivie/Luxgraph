@@ -8,9 +8,11 @@
   },
   "include": [
     "playwright.config.ts",
+    "playwright.gpu-perf.config.ts",
     "tests/e2e",
     "tests/visual",
     "tests/real",
+    "tests/gpu-perf",
     "src/preview/lxb1.ts",
     "src/preview/lz4.ts",
     "src/preview/pixelDecoder.ts"

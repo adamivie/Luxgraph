@@ -19,6 +19,7 @@
     "test:watch": "vitest",
     "e2e": "playwright test --project=e2e --project=visual",
     "e2e:real": "playwright test --project=real",
+    "e2e:gpu-perf": "playwright test --config=playwright.gpu-perf.config.ts",
     "e2e:update": "playwright test --update-snapshots",
     "e2e:docker": "scripts/playwright-docker.sh",
     "e2e:docker:update": "scripts/playwright-docker.sh --project=visual --update-snapshots",

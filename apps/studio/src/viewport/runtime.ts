@@ -148,6 +148,7 @@ export function createViewportRuntime(
   let statsStart = now();
   let lastFrameAt = 0;
   let dropped = 0;
+  let intervals: number[] = [];
   let points = 0;
 
   const releaseHeld = (): void => {
@@ -253,6 +254,7 @@ export function createViewportRuntime(
       const cpu = now() - start;
       cpuAcc += cpu;
       frames += 1;
+      if (lastFrameAt > 0) intervals.push(t - lastFrameAt);
       if (lastFrameAt > 0 && t - lastFrameAt > 1000 / 60 + 8)
         dropped += Math.floor((t - lastFrameAt) / (1000 / 60)) - 1;
       lastFrameAt = t;
@@ -270,10 +272,12 @@ export function createViewportRuntime(
             uploadMs: frames > 0 ? uploadAcc / frames : 0,
             points,
             framesDropped: dropped,
+            frameIntervalsMs: intervals,
           },
         },
         [],
       );
+      intervals = [];
       frames = 0;
       cpuAcc = 0;
       uploadAcc = 0;

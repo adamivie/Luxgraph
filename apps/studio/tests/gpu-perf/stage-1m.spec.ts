@@ -1,0 +1,367 @@
+/**
+ * GPU perf of the 3D preview (docs/dev/PERF.md; M1c exit "3D preview holds
+ * 60 fps with a 1 M-pixel stream"): the `/__perf/stage` harness mounts the
+ * real viewport worker and receives 1 M pixels of a synthetic stage at 60 Hz
+ * as LXB1 frames (rgb565, delta + LZ4) from the WebSocket fixture through the
+ * app's real path (net worker → decode worker → viewport worker), as in
+ * `tests/e2e/perf.spec.ts`. Two scenarios:
+ *
+ * - `stream`: the viewport draws when a new frame arrives (what an operator
+ *   watching the preview sees);
+ * - `orbit`: the camera orbits continuously as well, so the viewport draws on
+ *   every display frame (the renderer's own rate at 1 M pixels, independent of
+ *   the stream's delivery jitter).
+ *
+ * Each scenario warms up, then measures for `LUX_GPU_PERF_SECONDS` (20 s) and
+ * writes JSON + Markdown to `LUX_GPU_PERF_OUT` (`test-results/gpu-perf`): the
+ * browser, the WebGL renderer string, the WebGPU adapter, the viewport
+ * backend, the display rate, the draw-to-draw interval distribution, decoded
+ * frames per second, main-thread lag and the viewport's own timings.
+ *
+ * Budgets apply on a hardware GPU (the renderer string is not SwiftShader,
+ * llvmpipe, WARP or "software"): 60 fps needs a display of at least 59 Hz, a
+ * mean draw rate ≥ 57 fps with draw intervals p95 ≤ 20 ms (orbit), the stream
+ * decoded at ≥ 55 frames/s and drawn at ≥ 55 fps (stream), main-thread lag
+ * p95 ≤ 12 ms (07 §23.2), decode ≤ 8 ms and colour upload ≤ 4 ms per frame.
+ * Under a software renderer only the path is checked (1 M points, frames
+ * decoded, no decode errors) and the numbers are reported.
+ * `LUX_GPU_PERF_REQUIRE_HARDWARE=1` fails a run that did not get a hardware
+ * GPU (CI on GPU runners).
+ */
+
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { expect, type Page, test } from '@playwright/test';
+
+import { type PerfStreamServer, startPerfStreamServer } from '../e2e/fixtures/perfStreamServer';
+
+const PIXELS = 1_000_000;
+const TARGET_FPS = 60;
+
+interface PerfWindow {
+  readonly __luxgraphPerf?: {
+    readonly pixels: number;
+    readonly framesSent: number;
+    readonly samples: readonly number[];
+    readonly intervals: readonly number[];
+    readonly backend: string | null;
+    readonly stats: {
+      readonly fps: number;
+      readonly points: number;
+      readonly uploadMs: number;
+      readonly cpuMs: number;
+      readonly gpuMs: number | null;
+      readonly framesDropped: number;
+    } | null;
+    readonly source: 'local' | 'engine';
+    readonly decode: {
+      readonly fps: readonly number[];
+      readonly decodeMs: number;
+      readonly framesDecoded: number;
+      readonly keyframeRequests: number;
+      readonly decodeErrors: number;
+    } | null;
+  };
+}
+
+interface GpuInfo {
+  readonly webglVendor: string;
+  readonly webglRenderer: string;
+  readonly webgpu: {
+    readonly available: boolean;
+    readonly vendor: string;
+    readonly architecture: string;
+    readonly device: string;
+    readonly description: string;
+    readonly isFallbackAdapter: boolean;
+  } | null;
+  readonly userAgent: string;
+  readonly devicePixelRatio: number;
+}
+
+interface Dist {
+  readonly n: number;
+  readonly mean: number;
+  readonly p50: number;
+  readonly p95: number;
+  readonly p99: number;
+  readonly max: number;
+}
+
+interface Check {
+  readonly name: string;
+  readonly value: string;
+  readonly limit: string;
+  readonly pass: boolean;
+}
+
+function envNumber(name: string, fallback: number): number {
+  const raw = process.env[name];
+  const n = raw === undefined ? Number.NaN : Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/** Nearest-rank percentiles, as in `lux-engine bench`. */
+function dist(values: readonly number[]): Dist {
+  if (values.length === 0) return { n: 0, mean: 0, p50: 0, p95: 0, p99: 0, max: 0 };
+  const v = [...values].sort((a, b) => a - b);
+  const rank = (p: number): number => v[Math.min(v.length, Math.max(1, Math.ceil(p * v.length))) - 1] ?? 0;
+  return {
+    n: v.length,
+    mean: v.reduce((a, b) => a + b, 0) / v.length,
+    p50: rank(0.5),
+    p95: rank(0.95),
+    p99: rank(0.99),
+    max: v[v.length - 1] ?? 0,
+  };
+}
+
+function isSoftware(info: GpuInfo): boolean {
+  const s = `${info.webglRenderer} ${info.webglVendor}`;
+  return info.webglRenderer === '' || /swiftshader|llvmpipe|lavapipe|softpipe|software|warp|basic render/i.test(s);
+}
+
+async function gpuInfo(page: Page): Promise<GpuInfo> {
+  return page.evaluate(async () => {
+    const gl: WebGL2RenderingContext | null = document.createElement('canvas').getContext('webgl2');
+    const ext: WEBGL_debug_renderer_info | null = gl === null ? null : gl.getExtension('WEBGL_debug_renderer_info');
+    const webglVendor = gl === null || ext === null ? '' : String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL));
+    const webglRenderer = gl === null || ext === null ? '' : String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL));
+    interface AdapterLike {
+      readonly info?: { vendor?: string; architecture?: string; device?: string; description?: string };
+      readonly isFallbackAdapter?: boolean;
+    }
+    const gpu = (navigator as { gpu?: { requestAdapter(): Promise<AdapterLike | null> } }).gpu;
+    let webgpu: GpuInfo['webgpu'] = null;
+    if (gpu !== undefined) {
+      const adapter = await gpu.requestAdapter().catch(() => null);
+      webgpu =
+        adapter === null
+          ? { available: false, vendor: '', architecture: '', device: '', description: '', isFallbackAdapter: false }
+          : {
+              available: true,
+              vendor: adapter.info?.vendor ?? '',
+              architecture: adapter.info?.architecture ?? '',
+              device: adapter.info?.device ?? '',
+              description: adapter.info?.description ?? '',
+              isFallbackAdapter: adapter.isFallbackAdapter ?? false,
+            };
+    }
+    return { webglVendor, webglRenderer, webgpu, userAgent: navigator.userAgent, devicePixelRatio };
+  });
+}
+
+/** The display (compositor) frame rate seen by main-thread rAF over `ms`: median interval → Hz. */
+async function displayHz(page: Page, ms: number): Promise<{ readonly hz: number; readonly intervals: Dist }> {
+  const intervals = await page.evaluate(
+    (dur) =>
+      new Promise<number[]>((resolve) => {
+        const out: number[] = [];
+        let last = -1;
+        const start = performance.now();
+        const step = (t: number): void => {
+          if (last >= 0) out.push(t - last);
+          last = t;
+          if (t - start < dur) requestAnimationFrame(step);
+          else resolve(out);
+        };
+        requestAnimationFrame(step);
+      }),
+    ms,
+  );
+  const d = dist(intervals);
+  return { hz: d.p50 > 0 ? 1000 / d.p50 : 0, intervals: d };
+}
+
+/** Main-thread lag: how late a 16 ms timer fires over `ms` (07 §23.2), as in perf.spec.ts. */
+async function mainThreadLag(page: Page, ms: number): Promise<Dist> {
+  const lags = await page.evaluate(
+    (dur) =>
+      new Promise<number[]>((resolve) => {
+        const out: number[] = [];
+        const start = performance.now();
+        let due = start + 16;
+        const probe = (): void => {
+          const now = performance.now();
+          out.push(Math.max(0, now - due));
+          if (now - start < dur) {
+            due = now + 16;
+            setTimeout(probe, 16);
+          } else resolve(out);
+        };
+        setTimeout(probe, 16);
+      }),
+    ms,
+  );
+  return dist(lags);
+}
+
+async function report(page: Page): Promise<NonNullable<PerfWindow['__luxgraphPerf']>> {
+  const r = await page.evaluate(() => (window as PerfWindow).__luxgraphPerf ?? null);
+  if (r === null) throw new Error('the perf harness published no report');
+  return r;
+}
+
+function outDir(): string {
+  const dir = process.env['LUX_GPU_PERF_OUT'] ?? join('test-results', 'gpu-perf');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'orbit'): Promise<void> {
+  const seconds = envNumber('LUX_GPU_PERF_SECONDS', 20);
+  const warmupS = envNumber('LUX_GPU_PERF_WARMUP', 5);
+  const requireHardware = process.env['LUX_GPU_PERF_REQUIRE_HARDWARE'] === '1';
+  const engine: PerfStreamServer = await startPerfStreamServer(PIXELS);
+  try {
+    const q = `engine=${encodeURIComponent(engine.url)}&token=perf${mode === 'orbit' ? '&orbit=1' : ''}`;
+    await page.goto(`/__perf/stage?${q}`);
+    const readout = page.getByTestId('perf-readout');
+    await expect(readout).toHaveAttribute('data-backend', /webgl2|webgpu/, { timeout: 60_000 });
+    const info = await gpuInfo(page);
+    const software = isSoftware(info);
+    // Warm-up: shader compile, first uploads, the first keyframe.
+    await expect
+      .poll(async () => (await report(page)).samples.length, { timeout: 120_000 })
+      .toBeGreaterThan(software ? 0 : 4);
+    await page.waitForTimeout(warmupS * 1000);
+    const display = await displayHz(page, 2000);
+
+    const before = await report(page);
+    const wireBefore = engine.framesSent();
+    const decodedBefore = before.decode?.framesDecoded ?? 0;
+    const t0 = Date.now();
+    // The main-thread probe runs for the whole measured window.
+    const lag = await mainThreadLag(page, seconds * 1000);
+    const after = await report(page);
+    const elapsedS = (Date.now() - t0) / 1000;
+    const wireAfter = engine.framesSent();
+
+    // Draw intervals of the window: the report keeps the newest 8 192; the window adds to the end.
+    const added = Math.max(0, after.intervals.length - before.intervals.length);
+    const intervals = after.intervals.slice(after.intervals.length - added);
+    const draws = dist(intervals);
+    const drawSpanS = intervals.reduce((a, b) => a + b, 0) / 1000;
+    const drawFps = drawSpanS > 0 ? intervals.length / drawSpanS : 0;
+    const decode = after.decode;
+    const decodedFrames = (decode?.framesDecoded ?? 0) - decodedBefore;
+    const decodedFps = decodedFrames / elapsedS;
+    const wireFps = (wireAfter - wireBefore) / elapsedS;
+    const windows = after.samples.slice(-Math.max(1, Math.floor(seconds * 2)));
+
+    const checks: Check[] = [];
+    const check = (name: string, value: string, limit: string, pass: boolean): void => {
+      checks.push({ name, value, limit, pass });
+    };
+    check('points drawn', String(after.stats?.points ?? 0), String(PIXELS), (after.stats?.points ?? 0) === PIXELS);
+    check('stream source', after.source, 'engine', after.source === 'engine');
+    check('decode errors', String(decode?.decodeErrors ?? -1), '0', (decode?.decodeErrors ?? -1) === 0);
+    check('frames decoded in the window', String(decodedFrames), '≥ 3', decodedFrames >= 3);
+    if (requireHardware)
+      check('hardware GPU', software ? `no (${info.webglRenderer || 'no WebGL'})` : 'yes', 'yes', !software);
+    if (!software) {
+      check('display rate', `${display.hz.toFixed(1)} Hz`, '≥ 59 Hz (60 fps needs a 60 Hz display)', display.hz >= 59);
+      if (mode === 'orbit') {
+        check(
+          'draw rate',
+          `${drawFps.toFixed(2)} fps`,
+          `≥ ${String(TARGET_FPS * 0.95)} fps`,
+          drawFps >= TARGET_FPS * 0.95,
+        );
+        check('draw interval p95', `${draws.p95.toFixed(2)} ms`, '≤ 20 ms', draws.p95 <= 20);
+      } else {
+        check('draw rate', `${drawFps.toFixed(2)} fps`, '≥ 55 fps', drawFps >= 55);
+      }
+      check('decoded frames/s', decodedFps.toFixed(2), '≥ 55', decodedFps >= 55);
+      check('main-thread lag p95', `${lag.p95.toFixed(2)} ms`, '≤ 12 ms', lag.p95 <= 12);
+      check('decode per frame', `${(decode?.decodeMs ?? 0).toFixed(2)} ms`, '≤ 8 ms', (decode?.decodeMs ?? 99) <= 8);
+      check(
+        'colour upload per frame',
+        `${(after.stats?.uploadMs ?? 0).toFixed(2)} ms`,
+        '≤ 4 ms',
+        (after.stats?.uploadMs ?? 99) <= 4,
+      );
+    }
+    const pass = checks.every((c) => c.pass);
+    const result = {
+      schema: 'luxgraph/studio-gpu-perf@1',
+      scenario: `stage-1m-${mode}`,
+      pass,
+      software,
+      platform: process.platform,
+      arch: process.arch,
+      ci: process.env['CI'] !== undefined,
+      browser: { name: 'chromium', version: browserVersion, headed: process.env['LUX_GPU_PERF_HEADED'] === '1' },
+      gpu: info,
+      viewportBackend: after.backend,
+      pixels: PIXELS,
+      warmupS,
+      measuredS: elapsedS,
+      display: { hz: display.hz, rafIntervalsMs: display.intervals },
+      draws: { count: intervals.length, fps: drawFps, intervalsMs: draws },
+      statsWindowsFps: windows,
+      stream: { wireFps, decodedFps, decodeMs: decode?.decodeMs ?? null, keyframeRequests: decode?.keyframeRequests },
+      viewport: {
+        cpuMs: after.stats?.cpuMs ?? null,
+        gpuMs: after.stats?.gpuMs ?? null,
+        uploadMs: after.stats?.uploadMs ?? null,
+        framesDroppedLastWindow: after.stats?.framesDropped ?? null,
+      },
+      mainThreadLagMs: lag,
+      checks,
+    };
+    const dir = outDir();
+    writeFileSync(join(dir, `stage-1m-${mode}.json`), `${JSON.stringify(result, null, 2)}\n`);
+    writeFileSync(join(dir, `stage-1m-${mode}.md`), markdown(result));
+    test.info().annotations.push({
+      type: 'perf',
+      description: `${mode}: ${drawFps.toFixed(1)} fps (interval p50/p95/p99/max ${draws.p50.toFixed(1)}/${draws.p95.toFixed(1)}/${draws.p99.toFixed(1)}/${draws.max.toFixed(1)} ms), decoded ${decodedFps.toFixed(1)}/s, display ${display.hz.toFixed(1)} Hz, ${info.webglRenderer || 'no WebGL renderer'} (${after.backend ?? '?'})${software ? ' [software]' : ''}`,
+    });
+    for (const c of checks) expect.soft(c.pass, `${c.name}: ${c.value} (limit ${c.limit})`).toBe(true);
+  } finally {
+    await engine.close();
+  }
+}
+
+function markdown(r: {
+  readonly scenario: string;
+  readonly pass: boolean;
+  readonly software: boolean;
+  readonly platform: string;
+  readonly browser: { readonly version: string; readonly headed: boolean };
+  readonly gpu: GpuInfo;
+  readonly viewportBackend: string | null;
+  readonly display: { readonly hz: number };
+  readonly draws: { readonly count: number; readonly fps: number; readonly intervalsMs: Dist };
+  readonly stream: { readonly wireFps: number; readonly decodedFps: number };
+  readonly viewport: { readonly gpuMs: number | null; readonly uploadMs: number | null };
+  readonly mainThreadLagMs: Dist;
+  readonly checks: readonly Check[];
+}): string {
+  const d = r.draws.intervalsMs;
+  const lines = [
+    `## Studio 3D preview, 1 M pixels: ${r.scenario} — ${r.pass ? 'PASS' : 'FAIL'}${r.software ? ' (software renderer: reported only)' : ''}`,
+    '',
+    `Chromium ${r.browser.version} (${r.browser.headed ? 'headed' : 'headless'}) on ${r.platform}; WebGL renderer **${r.gpu.webglRenderer || 'n/a'}** (${r.gpu.webglVendor || 'n/a'}); WebGPU ${r.gpu.webgpu === null ? 'not exposed' : r.gpu.webgpu.available ? `${r.gpu.webgpu.vendor} ${r.gpu.webgpu.architecture} ${r.gpu.webgpu.description}`.trim() + (r.gpu.webgpu.isFallbackAdapter ? ' (fallback adapter)' : '') : 'no adapter'}; viewport backend \`${r.viewportBackend ?? 'n/a'}\`; display ${r.display.hz.toFixed(1)} Hz`,
+    '',
+    '| Draws | Draw fps | Interval p50 / p95 / p99 / max (ms) | Decoded/s | Wire/s | Viewport GPU ms | Upload ms | Main lag p95 (ms) |',
+    '|---:|---:|---|---:|---:|---:|---:|---:|',
+    `| ${String(r.draws.count)} | ${r.draws.fps.toFixed(2)} | ${d.p50.toFixed(2)} / ${d.p95.toFixed(2)} / ${d.p99.toFixed(2)} / ${d.max.toFixed(2)} | ${r.stream.decodedFps.toFixed(1)} | ${r.stream.wireFps.toFixed(1)} | ${r.viewport.gpuMs === null ? 'n/a' : r.viewport.gpuMs.toFixed(2)} | ${(r.viewport.uploadMs ?? 0).toFixed(2)} | ${r.mainThreadLagMs.p95.toFixed(2)} |`,
+    '',
+    ...r.checks.map((c) => `- ${c.pass ? 'pass' : '**FAIL**'}: ${c.name}: ${c.value} (limit ${c.limit})`),
+    '',
+  ];
+  return lines.join('\n');
+}
+
+// Trace snapshots would run on the page's main thread and be measured too.
+test.use({ trace: 'off' });
+
+test('3D preview at 1 M pixels: stream', async ({ page, browser }) => {
+  await scenario(page, browser.version(), 'stream');
+});
+
+test('3D preview at 1 M pixels: orbiting camera', async ({ page, browser }) => {
+  await scenario(page, browser.version(), 'orbit');
+});

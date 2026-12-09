@@ -59,11 +59,16 @@ interface DecodeReport {
   readonly decodeErrors: number;
 }
 
+/** Draw intervals kept for the report (about two minutes at 60 fps). */
+const MAX_INTERVALS = 8192;
+
 interface PerfReport {
   readonly pixels: number;
   readonly framesSent: number;
   readonly stats: ViewportStats | null;
   readonly samples: readonly number[];
+  /** The viewport's draw-to-draw intervals, ms, oldest first (newest {@link MAX_INTERVALS}). */
+  readonly intervals: readonly number[];
   readonly backend: string | null;
   readonly source: 'local' | 'engine';
   readonly decode: DecodeReport | null;
@@ -90,6 +95,25 @@ function engineSource(): { readonly url: string; readonly token: string } | null
   return url === null || !/^wss?:\/\//.test(url) ? null : { url, token: q.get('token') ?? '' };
 }
 
+/**
+ * `?orbit=1` (GPU perf spec, docs/dev/PERF.md): the camera orbits the rig
+ * continuously while the stream plays, so the viewport draws on every display
+ * frame, not only when a new stream frame arrives — the renderer's own rate at
+ * 1 M pixels, independent of the stream's delivery jitter.
+ */
+function orbitCamera(): boolean {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('orbit') === '1';
+}
+
+/** One leg of the orbit, ms (each leg animates to the next of {@link ORBIT_EYES}). */
+const ORBIT_LEG_MS = 4000;
+const ORBIT_EYES: readonly (readonly [number, number, number])[] = [
+  [24, 8, 6],
+  [6, 10, -24],
+  [-24, 8, -6],
+  [-6, 6, 24],
+];
+
 function pixelCount(): number {
   if (typeof window === 'undefined') return DEFAULT_PIXELS;
   const raw = new URLSearchParams(window.location.search).get('pixels');
@@ -102,11 +126,13 @@ export default function PerfStage(): React.JSX.Element {
   const [pixels] = useState(pixelCount);
   const [gradient] = useState(staticGradient);
   const [engine] = useState(engineSource);
+  const [orbit] = useState(orbitCamera);
   const [report, setReport] = useState<PerfReport>({
     pixels,
     framesSent: 0,
     stats: null,
     samples: [],
+    intervals: [],
     backend: null,
     source: engine === null ? 'local' : 'engine',
     decode: null,
@@ -116,7 +142,13 @@ export default function PerfStage(): React.JSX.Element {
   const onMessage = useCallback((msg: ViewportToMain) => {
     if (msg.t === 'stats') {
       const stats = msg.stats;
-      setReport((r) => ({ ...r, stats, framesSent: sent.current, samples: [...r.samples, stats.fps].slice(-120) }));
+      setReport((r) => ({
+        ...r,
+        stats,
+        framesSent: sent.current,
+        samples: [...r.samples, stats.fps].slice(-120),
+        intervals: [...r.intervals, ...stats.frameIntervalsMs].slice(-MAX_INTERVALS),
+      }));
     } else if (msg.t === 'ready') {
       const backend = msg.backend;
       setReport((r) => ({ ...r, backend }));
@@ -134,6 +166,21 @@ export default function PerfStage(): React.JSX.Element {
   useEffect(() => {
     window.__luxgraphPerf = report;
   }, [report]);
+
+  useEffect(() => {
+    if (host === null || !orbit) return;
+    let leg = 0;
+    const next = (): void => {
+      const eye = ORBIT_EYES[leg % ORBIT_EYES.length] ?? PERF_CAMERA.eye;
+      host.send({ t: 'camera', cam: { ...PERF_CAMERA, eye: [eye[0], eye[1], eye[2]] }, animateMs: ORBIT_LEG_MS });
+      leg += 1;
+    };
+    next();
+    const timer = setInterval(next, ORBIT_LEG_MS);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [host, orbit]);
 
   useEffect(() => {
     if (host === null) return;

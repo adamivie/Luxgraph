@@ -133,6 +133,12 @@ export interface ViewportStats {
   readonly uploadMs: number;
   readonly points: number;
   readonly framesDropped: number;
+  /**
+   * Draw-to-draw intervals of this window, ms (one per drawn frame after the
+   * first): the frame-time distribution the GPU perf spec records
+   * (docs/dev/PERF.md). Bounded by the draws in one window.
+   */
+  readonly frameIntervalsMs: readonly number[];
 }
 
 export type ViewportToMain =

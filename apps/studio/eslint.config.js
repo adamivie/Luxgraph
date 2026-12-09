@@ -153,6 +153,7 @@ export default defineConfig(
       'tests/e2e/**/*.ts',
       'tests/real/**/*.ts',
       'tests/visual/**/*.ts',
+      'tests/gpu-perf/**/*.ts',
       'src-tauri/scripts/**/*.mjs',
     ],
     languageOptions: { globals: { ...globals.node } },
