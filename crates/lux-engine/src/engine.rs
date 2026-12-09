@@ -603,13 +603,17 @@ struct LiveRestore {
     /// resolved for (A2 deviation 14): Render discards an event of another epoch, so a value
     /// sent around a swap can be lost; these are re-resolved and re-sent once Render runs the
     /// new epoch.
-    unconfirmed: Vec<(String, Epoch)>,
+    /// `None`: a re-send that did not fit the event ring (retried every Control poll).
+    /// An entry leaves only once Render is known to have applied it (see
+    /// [`Engine::resend_raced_live`]); a re-sent value stays here, since another swap may
+    /// overtake it too.
+    unconfirmed: Vec<(String, Option<Epoch>)>,
     /// The acknowledged epoch `unconfirmed` is relative to.
     acked: Epoch,
 }
 
 impl LiveRestore {
-    fn note_sent(&mut self, path: &str, epoch: Epoch) {
+    fn note_sent(&mut self, path: &str, epoch: Option<Epoch>) {
         if let Some(e) = self.unconfirmed.iter_mut().find(|(p, _)| p == path) {
             e.1 = epoch;
         } else {
@@ -1290,7 +1294,7 @@ impl Engine {
             value: value.clone(),
         });
         if let Some(show) = self.current.load().as_ref() {
-            self.live.note_sent(path, show.epoch);
+            self.live.note_sent(path, Some(show.epoch));
         }
     }
 
@@ -1306,9 +1310,17 @@ impl Engine {
     /// with its epoch. A value that arrived in time is applied twice, which is idempotent. A
     /// path the new show no longer has is dropped with a log line naming it. While a newer
     /// show is still on its way to Render the values wait for its acknowledgement.
+    ///
+    /// A re-sent value can itself be overtaken by a further swap (two epochs in quick
+    /// succession), so it stays unconfirmed under the epoch it was re-sent for. A value leaves
+    /// the list only once Render is known to have applied it: sent with the epoch Render had
+    /// already acknowledged, the event ring then seen drained, and the acknowledgement read
+    /// unchanged after that. Render applies a tick's swaps before its events and epochs only
+    /// grow, so the event was popped under that epoch and applied.
     fn resend_raced_live(&mut self) {
         let acked = self.acked_epoch();
         if acked == self.live.acked {
+            self.confirm_live(acked);
             return;
         }
         let Some(show) = self.show() else { return };
@@ -1316,20 +1328,61 @@ impl Engine {
             return;
         }
         self.live.acked = acked;
-        for (path, _) in std::mem::take(&mut self.live.unconfirmed) {
-            let Some(set) = self.live.sets.iter().find(|s| s.path == path).cloned() else {
-                continue;
+        self.push_unconfirmed(&show, |_| true);
+    }
+
+    /// Pushes the unconfirmed values `which` selects, resolved against `show` (its epoch
+    /// acknowledged), and keeps them unconfirmed under that epoch (`None` when the ring is
+    /// full: retried next poll).
+    fn push_unconfirmed(
+        &mut self,
+        show: &Arc<CompiledShow>,
+        which: impl Fn(Option<Epoch>) -> bool,
+    ) {
+        let mut entries = std::mem::take(&mut self.live.unconfirmed);
+        entries.retain_mut(|(path, sent)| {
+            if !which(*sent) {
+                return true;
+            }
+            let Some(set) = self.live.sets.iter().find(|s| s.path == *path) else {
+                return false;
             };
-            match resolve_set(&show, &set) {
+            match resolve_set(show, set) {
                 Ok((slot, value)) => {
-                    if self.events.push(set_event(&show, slot, value)).is_err() {
-                        tracing::warn!(path = %path, "live value not re-sent: the event ring is full");
+                    if self.events.push(set_event(show, slot, value)).is_ok() {
+                        *sent = Some(show.epoch);
+                    } else {
+                        tracing::warn!(path = %path, "live value not re-sent yet: the event ring is full");
+                        *sent = None;
                     }
+                    true
                 }
                 Err(e) => {
                     tracing::info!(path = %path, error = %e, "live value dropped: the recompiled show has no such parameter");
+                    false
                 }
             }
+        });
+        // Values noted meanwhile cannot exist (Control thread), but keep any defensively.
+        entries.append(&mut self.live.unconfirmed);
+        self.live.unconfirmed = entries;
+    }
+
+    /// No new epoch since the last poll: retries re-sends that did not fit the ring, and
+    /// confirms values sent for `acked` once the event ring has drained under it.
+    fn confirm_live(&mut self, acked: Epoch) {
+        if self.live.unconfirmed.is_empty() {
+            return;
+        }
+        if self.live.unconfirmed.iter().any(|(_, e)| e.is_none())
+            && let Some(show) = self.show()
+            && show.epoch == acked
+        {
+            self.push_unconfirmed(&show, |e| e.is_none());
+        }
+        let drained = self.events.slots() == self.events.buffer().capacity();
+        if drained && self.acked_epoch() == acked {
+            self.live.unconfirmed.retain(|(_, e)| *e != Some(acked));
         }
     }
 
