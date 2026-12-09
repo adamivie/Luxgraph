@@ -260,9 +260,15 @@ this repository, so repository overlap alone does not explain a failure (M1c-C1-
 **Quiet-host wait.** Our own macOS jobs still add to that load, so each measuring step of
 `gpu-perf.yml` (the engine bench, the 3D preview, the combined live run) is preceded by
 `.github/scripts/macos_quiet.py wait`. With `actions: read` it polls the Actions API until no
-other in-progress job of this repository runs on a macOS runner, for at most 30 min. Waiters
-are ordered by start time: a job ignores waiters that started after it, so two waiting runs
-do not wait for each other. On timeout it measures anyway, with the same budgets, and records
+other job of this repository runs on a macOS runner, and none is queued in another workflow
+(CI and the desktop bundles queue their macOS jobs minutes after a push: a host that is quiet
+only because they have not started is not quiet for a measurement), for at most 90 min. The
+first cap, 30 min, timed out on a busy branch with CI's `test (macos-latest)` and the
+universal bundle of a newer commit still running: a commit's macOS CI and bundle jobs take
+30–70 min from push to the last one finishing, queueing included, so the cap now covers a
+whole CI run. Waiters are ordered by start time: a job ignores waiters that started after
+it (and this workflow's queued jobs, which are later waiters), so two waiting runs do not
+wait for each other. On timeout it measures anyway, with the same budgets, and records
 that it timed out. After the step, `overlap` lists every macOS job of this repository that
 ran during the measurement window (`quiet.md`, `quiet-*.json` in the report and job summary).
 There is no repository-wide concurrency group instead: GitHub cancels a pending job when a
@@ -288,6 +294,13 @@ about LuxGraph. So the spec separates what the app controls from what the displa
 | main-thread lag p95 | ≤ 12 ms (07 §23.2) |
 | decode per frame | ≤ 8 ms (07 §27.8) |
 | colour upload per frame | ≤ 4 ms |
+
+Decoded frames/s can only reach what the stream sends: the report puts the wire rate next to
+it. The fixture sends on a fixed 60 Hz grid like the engine (frame k due at start + k·P; a late
+tick sends one frame and skips the missed ones). It used `setInterval`, whose period restarts
+after each late callback; on a loaded macOS runner (c53aa0e) that sent 54.9 frames/s, and
+the page decoded 54.7 of them at 3.1 ms each — decode was not the limit (~19 % of one core
+at 60 frames/s against the 8 ms budget), the sender was.
 
 Frame work is CPU time in the callback. WebGL work that a driver defers past the callback is
 counted by the GPU timer or, when it blocks the worker, by decode → draw: a frame that arrives
