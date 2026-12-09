@@ -33,7 +33,17 @@ function isState(v: unknown): v is ShaderBuildState {
 export function parseNodeStatus(v: unknown): ShaderNodeStatus | null {
   const r = rec(v);
   if (r === null || typeof r['node'] !== 'string' || typeof r['ty'] !== 'string' || !isState(r['state'])) return null;
-  return { node: r['node'], ty: r['ty'], state: r['state'], diagnostics: parseShaderDiagnostics(r['diagnostics']) };
+  const rawAt = r['at'];
+  // The host chain of a node inside an inline subgraph (omitted at the top level); a malformed chain drops the entry.
+  if (rawAt !== undefined && !(Array.isArray(rawAt) && rawAt.every((h) => typeof h === 'string'))) return null;
+  const at = rawAt ?? [];
+  return {
+    node: r['node'],
+    ...(at.length > 0 ? { at } : {}),
+    ty: r['ty'],
+    state: r['state'],
+    diagnostics: parseShaderDiagnostics(r['diagnostics']),
+  };
 }
 
 /** Narrows an untrusted `shader.status` result. */

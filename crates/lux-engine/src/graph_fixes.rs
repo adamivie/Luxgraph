@@ -325,8 +325,28 @@ pub fn shader_reflect(p: &ShaderReflectParams) -> Result<Value, LuxError> {
     .map_err(LuxError::internal)
 }
 
-/// `shader.status` (M1c-B3): how each top-level shader node of `p.graph` runs, from its
-/// stored source (does it reflect), the engine's `backend`, the shader guard's suspect set
+/// The shader nodes of `graph` and of the inline graphs inside it, depth first in node order,
+/// each with the host chain (`at`) that reaches it.
+fn collect_shader_nodes<'g>(
+    graph: &'g Graph,
+    at: &mut Vec<NodeId>,
+    out: &mut Vec<(Vec<NodeId>, &'g lux_graph::model::NodeInstance)>,
+) {
+    for n in graph.nodes.values() {
+        if n.ty.0.starts_with(lux_graph::model::SHADER_TYPE_PREFIX) {
+            out.push((at.clone(), n));
+        }
+        if let Some(inner) = n.subgraph.as_ref().and_then(|s| s.inline()) {
+            at.push(n.id);
+            collect_shader_nodes(inner, at, out);
+            at.pop();
+        }
+    }
+}
+
+/// `shader.status` (M1c-B3): how each shader node of `p.graph` runs, those inside its inline
+/// subgraphs included (with their `at`, M1c-C1 §6.6), from its stored source (does it
+/// reflect), the engine's `backend`, the shader guard's suspect set
 /// (`W0704`) and `build`: the diagnostics the installed show and the hot-reload watcher hold
 /// for the graph's nodes (GPU rejections, whose message ends in
 /// [`crate::gpu_show::codes::SHADER_LAST_GOOD_SUFFIX`] when the last good version runs,
@@ -346,13 +366,14 @@ pub fn shader_status(
         .graphs
         .get(&gid)
         .ok_or_else(|| LuxError::invalid_params(format!("unknown graph {gid}")))?;
+    // Shader nodes of the graph and of its inline subgraphs (M1c-C1 §6.6: the palette creates
+    // them there with `at`), depth first; build diagnostics target their nested doc paths
+    // (the compile nests them, `crate::origins::nest_compile_diagnostics`).
+    let mut found: Vec<(Vec<NodeId>, &lux_graph::model::NodeInstance)> = Vec::new();
+    collect_shader_nodes(graph, &mut Vec::new(), &mut found);
     let mut nodes = Vec::new();
-    for n in graph
-        .nodes
-        .values()
-        .filter(|n| n.ty.0.starts_with(lux_graph::model::SHADER_TYPE_PREFIX))
-    {
-        let target = format!("/graphs/{gid}/nodes/{}", n.id);
+    for (at, n) in found {
+        let target = crate::origins::node_path(gid, &at, n.id);
         let mut diags: Vec<lux_core::Diagnostic> = build
             .iter()
             .filter(|d| d.target.as_deref() == Some(target.as_str()))
@@ -402,6 +423,7 @@ pub fn shader_status(
         };
         nodes.push(ShaderNodeStatus {
             node: n.id.to_string(),
+            at: at.iter().map(ToString::to_string).collect(),
             ty: n.ty.0.to_string(),
             state,
             diagnostics: wire_diagnostics(&diags)?,
@@ -788,6 +810,75 @@ fn field(ctx: LuxCtx) -> vec4<f32> {
         );
         // Only shader nodes are listed, in node order.
         assert_eq!(r.nodes.len(), 4);
+    }
+
+    /// M1c-C1 §6.6: shader nodes inside inline subgraphs are reported with their host chain,
+    /// and a GPU rejection at their nested path (as the compile nests it) is theirs.
+    #[test]
+    fn shader_status_reports_shader_nodes_inside_inline_subgraphs() {
+        use crate::gpu_show::codes;
+        let gid: GraphId = G1.parse().unwrap();
+        let inner_src = PIXEL.replace("0.5 range", "0.375 range");
+        let deep_src = PIXEL.replace("0.5 range", "0.4375 range");
+        let host = |id: u128, inner_id: u128, nodes: Vec<lux_graph::model::NodeInstance>| {
+            let mut g: Graph = serde_json::from_value(json!({
+                "schema": "luxgraph/graph@1.0.0",
+                "id": GraphId::from_u128(inner_id).to_string(),
+                "kind": "Library",
+            }))
+            .unwrap();
+            for n in nodes {
+                g.nodes.insert(n.id, n);
+            }
+            let mut h: lux_graph::model::NodeInstance = serde_json::from_value(json!({
+                "id": NodeId::from_u128(id).to_string(),
+                "ty": "lux.struct.subgraph@1",
+            }))
+            .unwrap();
+            h.subgraph = Some(lux_graph::model::SubgraphRef::Inline(Box::new(g)));
+            h
+        };
+        let deep = host(942, 943, vec![shader_node(944, &deep_src)]);
+        let outer = host(940, 941, vec![shader_node(945, &inner_src), deep]);
+        let (h1, h2) = (NodeId::from_u128(940), NodeId::from_u128(942));
+        let build = [lux_core::Diagnostic::error(
+            "E0701",
+            format!(
+                "{}: driver said no; {}",
+                codes::SHADER_GPU_REJECTED_MSG,
+                codes::SHADER_BLACK_SUFFIX
+            ),
+        )
+        .with_target(crate::origins::node_path(
+            gid,
+            &[h1, h2],
+            NodeId::from_u128(944),
+        ))];
+        let r = status_of(
+            vec![shader_node(946, PIXEL), outer],
+            BackendKind::Gpu,
+            &build,
+        );
+        let of = |id: u128| {
+            r.nodes
+                .iter()
+                .find(|n| n.node == NodeId::from_u128(id).to_string())
+                .unwrap_or_else(|| panic!("node {id} in {:?}", r.nodes))
+        };
+        assert!(of(946).at.is_empty());
+        assert_eq!(of(946).state, ShaderBuildState::Ok);
+        assert_eq!(of(945).at, vec![h1.to_string()]);
+        assert_eq!(of(945).state, ShaderBuildState::Ok);
+        assert_eq!(
+            of(945).ty,
+            lux_graph::shader_node::shader_type_ref(&inner_src)
+        );
+        assert_eq!(of(944).at, vec![h1.to_string(), h2.to_string()]);
+        assert_eq!(of(944).state, ShaderBuildState::RejectedBlack);
+        assert_eq!(r.nodes.len(), 3);
+        // The wire form omits an empty chain.
+        let wire = serde_json::to_value(of(946)).unwrap();
+        assert!(wire.get("at").is_none(), "{wire}");
     }
 
     #[test]

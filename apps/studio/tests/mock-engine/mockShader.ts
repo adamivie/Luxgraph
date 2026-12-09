@@ -433,11 +433,22 @@ function graphOf(doc: Readonly<Record<string, unknown>>, id: unknown): Rec | nul
   return isRec(g) ? g : null;
 }
 
-function shaderNodes(graph: Rec): [string, Rec][] {
+/** The shader nodes of `graph` and of its inline subgraphs, depth first, each with its host chain (as the engine lists them, M1c-C1 §6.6). */
+function shaderNodes(graph: Rec, at: readonly string[] = []): [string, Rec, readonly string[]][] {
   const nodes = isRec(graph['nodes']) ? graph['nodes'] : {};
-  return Object.entries(nodes).filter(
-    (e): e is [string, Rec] => isRec(e[1]) && typeof e[1]['ty'] === 'string' && e[1]['ty'].startsWith(SHADER_PREFIX),
-  );
+  const out: [string, Rec, readonly string[]][] = [];
+  for (const [id, n] of Object.entries(nodes)) {
+    if (!isRec(n)) continue;
+    if (typeof n['ty'] === 'string' && n['ty'].startsWith(SHADER_PREFIX)) out.push([id, n, at]);
+    const sub = isRec(n['subgraph']) ? n['subgraph']['Inline'] : undefined;
+    if (isRec(sub)) out.push(...shaderNodes(sub, [...at, id]));
+  }
+  return out;
+}
+
+/** The doc path of `node` at the host chain `at` of graph `graph`. */
+function nodePath(graph: string, at: readonly string[], node: string): string {
+  return `/graphs/${graph}${at.map((h) => `/nodes/${h}/subgraph/Inline`).join('')}/nodes/${node}`;
 }
 
 function sourceOf(node: Rec): string {
@@ -483,12 +494,12 @@ export class MockShaders {
   status(doc: Readonly<Record<string, unknown>>, params: Rec): Json {
     const graph = graphOf(doc, params['graph']);
     if (graph === null) throw new Error(`unknown graph ${String(params['graph'])}`);
-    const nodes = shaderNodes(graph).map(([id, n]) => {
+    const nodes = shaderNodes(graph).map(([id, n, at]) => {
       const scripted = this.scripted.get(id);
       const errors = reflectErrors(sourceOf(n));
       const state: MockShaderState = errors.length > 0 ? 'invalid' : (scripted?.state ?? 'ok');
       const diagnostics = state === 'invalid' ? (errors as unknown as Json[]) : [...(scripted?.diagnostics ?? [])];
-      return { node: id, ty: n['ty'] as string, state, diagnostics };
+      return { node: id, ...(at.length > 0 ? { at: [...at] } : {}), ty: n['ty'] as string, state, diagnostics };
     });
     const cpu = nodes.some((n) => n.state === 'cpu_backend');
     return { backend: cpu ? 'cpu' : 'gpu', nodes: nodes as unknown as Json };
@@ -509,7 +520,7 @@ export class MockShaders {
         out.push({
           diagnostic: {
             ...(d as Record<string, Json>),
-            target: `/graphs/${graphId}/nodes/${String(raw['node'])}`,
+            target: nodePath(graphId, Array.isArray(raw['at']) ? raw['at'].map(String) : [], String(raw['node'])),
             epoch,
           },
           fixes: [],

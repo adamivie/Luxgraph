@@ -152,6 +152,8 @@ export function graphDiagnostics(doc: Readonly<Record<string, unknown>>, params:
   if (graph === null || typeof id !== 'string') throw new Error(`unknown graph ${String(id)}`);
   const edges = edgesOf(graph);
   const diagnostics: Json[] = [];
+  const nodeLabel = (node: Record<string, unknown>, desc: { readonly label: string }): string =>
+    typeof node['label'] === 'string' && node['label'].trim() !== '' ? node['label'] : desc.label;
   for (const [nodeId, node] of nodesOf(graph)) {
     if (node['bypass'] === true) continue;
     const desc = typeof node['ty'] === 'string' ? DESCRIPTORS.get(node['ty']) : undefined;
@@ -162,7 +164,8 @@ export function graphDiagnostics(doc: Readonly<Record<string, unknown>>, params:
         diagnostic: {
           severity: 'Error',
           code: 'E0103',
-          message: `required input "${p.key}" is not connected; node outputs black`,
+          // The engine's text (lux-graph compile.rs): the input, then the node by label or type.
+          message: `required input "${p.key}" of "${nodeLabel(node, desc)}" (${desc.ty}) is not connected; node outputs black`,
           target: `/graphs/${id}/nodes/${nodeId}`,
           related: [],
           epoch,

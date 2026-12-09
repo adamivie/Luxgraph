@@ -106,6 +106,11 @@ export interface ThumbFrameMsg {
   readonly frozen: boolean;
   /** Pixels that landed on the image. */
   readonly landed: number;
+  /**
+   * Lit pixels of this frame (any channel above `LIT_THRESHOLD`): 0 for a dark frame, such as
+   * the off phase of a strobe. Lets the Studio keep a lit frame for the clip's poster.
+   */
+  readonly lit: number;
   /** How much of the stage the image frames (1: all of it; smaller: zoomed to the lit pixels). */
   readonly zoom: number;
   /** Decode + raster time of this frame (07 §27.8 telemetry). */
@@ -156,7 +161,23 @@ interface StreamState {
   allocated: number;
   delivered: number;
   poolStarved: number;
+  /**
+   * The latest of the stream's first {@link EARLY_FRAMES} decoded frames, kept (copied) until
+   * the stream is registered as a thumbnail stream. A stream's frames come straight from the
+   * net worker while its `thumb_stream` registration goes through the main thread after the
+   * `stream.open` reply, so the first frames can arrive before it: the registration (or the
+   * layout, if it comes later) draws this frame instead of losing it. It also survives the
+   * `reset_stream` that the same reply triggers.
+   */
+  early: DecodedFrame | null;
+  /** Frames decoded so far (bounded: only counts up to {@link EARLY_FRAMES}). */
+  decodedEarly: number;
 }
+
+type DecodedFrame = ReturnType<PixelStreamDecoder['decode']>;
+
+/** How many of a stream's first frames are kept for a late thumbnail registration. */
+const EARLY_FRAMES = 4;
 
 export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
   const poolSize = opts.poolSize ?? 3;
@@ -194,6 +215,8 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
         allocated: 0,
         delivered: 0,
         poolStarved: 0,
+        early: null,
+        decodedEarly: 0,
       };
       streams.set(streamId, s);
     }
@@ -256,6 +279,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
         height: t.height,
         frozen: r.frozen,
         landed,
+        lit: s.thumbScratch.view.lastLit,
         zoom: thumbZoom(s.thumbScratch.view, t.geom),
         decodeMs: now() - startedAt,
         buffer,
@@ -263,6 +287,26 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
       },
       [buffer],
     );
+  };
+
+  /** Keeps a copy of one of the stream's first frames while it is not a thumbnail stream yet. */
+  const keepEarly = (s: StreamState, r: DecodedFrame): void => {
+    if (s.thumbKey !== null || s.decodedEarly >= EARLY_FRAMES) {
+      s.early = null;
+      return;
+    }
+    s.decodedEarly += 1;
+    s.early = { ...r, pixels: r.pixels.slice() };
+  };
+
+  /** Draws the kept early frame once the stream is a thumbnail stream with its layout. */
+  const flushEarly = (s: StreamState): void => {
+    if (s.early === null || s.thumbKey === null) return;
+    const t = thumbLayouts.get(s.thumbKey);
+    if (t === undefined) return;
+    const r = s.early;
+    s.early = null;
+    deliverThumb(s, r, t, now());
   };
 
   const deliver = (s: StreamState, r: ReturnType<PixelStreamDecoder['decode']>, startedAt = now()): void => {
@@ -325,6 +369,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
           const r = s.decoder.decode(frame);
           switch (r.status) {
             case 'ok':
+              keepEarly(s, r);
               deliver(s, r, startedAt);
               return;
             case 'error':
@@ -350,6 +395,8 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
         }
         case 'reset_stream': {
           const s = streams.get(msg.streamId);
+          // The early frame survives: `reset_stream` is posted when the stream's id becomes
+          // known (`stream.open` replied), which is after its first frames may have arrived.
           s?.decoder.reset();
           if (s !== undefined && s.thumbScratch !== null) resetThumbView(s.thumbScratch.view);
           return;
@@ -372,6 +419,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
           for (const k of [...thumbLayouts.keys()]) {
             if (k !== msg.key && ![...streams.values()].some((st) => st.thumbKey === k)) thumbLayouts.delete(k);
           }
+          for (const st of streams.values()) if (st.thumbKey === msg.key) flushEarly(st);
           return;
         case 'thumb_stream': {
           const s = stream(msg.streamId);
@@ -382,6 +430,7 @@ export function createDecodeHost(opts: DecodeHostOptions): DecodeHost {
             s.allocated = 0;
             if (s.thumbScratch !== null) resetThumbView(s.thumbScratch.view);
           }
+          flushEarly(s);
           return;
         }
       }

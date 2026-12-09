@@ -22,6 +22,7 @@ import {
   parsePerfLayout,
   PerfAggregator,
   perfBadges,
+  perfEdgeBadges,
   type PerfScope,
   scopeInstances,
 } from './perfModel';
@@ -153,6 +154,9 @@ describe('perf model (07 §8.8 R9)', () => {
     expect(v.byNode.get('h')).toMatchObject({ cpuNs: 300, nested: true });
     expect(v.byEdge.get('e1')?.cpuNs).toBe(200);
     expect(v.byNode.has('conv')).toBe(false);
+    // The converter's cost is drawn on its edge (C1 §6.8).
+    expect([...perfEdgeBadges(v).keys()]).toEqual(['e1']);
+    expect(perfEdgeBadges(v).get('e1')?.text).toBe('200 ns · <1 %');
     // Inside the host the inner node is its own.
     const inner = agg.view({ ...ROOT, chain: ['h'] });
     expect(inner.byNode.get('inner')).toMatchObject({ cpuNs: 300, nested: false });

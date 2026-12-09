@@ -3,6 +3,11 @@
  * blocks coloured by their primary output type and the viewport rectangle on
  * a small canvas; click/drag recentres the viewport. Hidden with `M`.
  *
+ * It never covers interactive content (C1 verification §6.3): "Fit" keeps the
+ * fitted graph clear of its corner (`fitBoundsClear`), and whenever a card
+ * reaches under it (a pan, a short canvas) it steps aside — transparent, inert,
+ * out of the tab order — until the corner is clear again (`minimapCovers`).
+ *
  * Pan/zoom redraws imperatively from a viewport subscription (no React
  * render), and the blocks are drawn once into a cached bitmap per graph
  * change / minimap scale: a viewport frame costs one bitmap copy and the
@@ -18,7 +23,32 @@ import { type EntityId } from '@/model';
 
 import { type Viewport } from '../graphEditorStore';
 import * as css from './canvas.css';
-import { type Rect, type ViewportSource } from './viewportMath';
+import { MINIMAP_BOX } from './metrics';
+import { type Rect, screenToWorld, type ViewportSource } from './viewportMath';
+
+export { MINIMAP_BOX };
+/** Clearance kept between the panel and a card before it steps aside (px). */
+export const MINIMAP_CLEARANCE = 8;
+
+/** The corner the minimap takes, inset included (for `fitBoundsClear`). */
+export const MINIMAP_CORNER = { w: MINIMAP_BOX.w + MINIMAP_BOX.inset, h: MINIMAP_BOX.h + MINIMAP_BOX.inset } as const;
+
+/**
+ * Whether any card is under (or within {@link MINIMAP_CLEARANCE} of) the minimap panel of a
+ * `size` canvas at `viewport`: `query` lists the cards intersecting a world rectangle.
+ */
+export function minimapCovers(
+  viewport: Viewport,
+  size: { readonly w: number; readonly h: number },
+  query: (area: Rect) => readonly unknown[],
+): boolean {
+  const m = MINIMAP_CLEARANCE;
+  const sx = size.w - MINIMAP_BOX.inset - MINIMAP_BOX.w - m;
+  const sy = size.h - MINIMAP_BOX.inset - MINIMAP_BOX.h - m;
+  const [x0, y0] = screenToWorld(viewport, sx, sy);
+  const [x1, y1] = screenToWorld(viewport, sx + MINIMAP_BOX.w + 2 * m, sy + MINIMAP_BOX.h + 2 * m);
+  return query({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }).length > 0;
+}
 
 export interface MinimapProps {
   readonly blocks: readonly {
@@ -31,6 +61,8 @@ export interface MinimapProps {
   readonly viewport: ViewportSource;
   readonly viewportSize: { readonly w: number; readonly h: number };
   readonly onNavigate: (worldX: number, worldY: number) => void;
+  /** A card is under the panel: it steps aside (transparent, inert) until the corner is clear. */
+  readonly yielded?: boolean;
 }
 
 const W = 188;
@@ -66,7 +98,14 @@ interface BlockCache {
   dpr: number;
 }
 
-export function Minimap({ blocks, bounds, viewport, viewportSize, onNavigate }: MinimapProps): ReactElement {
+export function Minimap({
+  blocks,
+  bounds,
+  viewport,
+  viewportSize,
+  onNavigate,
+  yielded = false,
+}: MinimapProps): ReactElement {
   const ref = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef<Frame>(minimapFrame(bounds, viewport.get(), viewportSize));
   const cacheRef = useRef<BlockCache | null>(null);
@@ -144,7 +183,7 @@ export function Minimap({ blocks, bounds, viewport, viewportSize, onNavigate }: 
     );
   };
   return (
-    <div className={css.minimap}>
+    <div className={css.minimap} data-yielded={yielded || undefined} inert={yielded} aria-hidden={yielded || undefined}>
       <canvas
         ref={ref}
         className={css.minimapCanvas}

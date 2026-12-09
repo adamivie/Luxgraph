@@ -193,10 +193,13 @@ describe('engine sync (EngineClient + MockEngine + store)', () => {
     await tick();
     expect(doc().rev).toBe(1);
     expect(store.getState().history.canUndo).toBe(true);
+    expect(store.getState().docGeneration).toBe(0);
 
     await h.client.request('project.open', { path: '/shows/Club Night', opts: {} });
     await tick();
     await tick();
+    // Another document: per-document UI state (canvas selection) follows the generation.
+    expect(store.getState().docGeneration).toBe(1);
     // Revs restart at 0 with the new document; the client re-snapshotted instead of seeing a gap.
     expect(h.engine.allReceived('doc.snapshot')).toHaveLength(2);
     expect(doc().rev).toBe(0);

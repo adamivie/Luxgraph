@@ -275,6 +275,56 @@ fn field_shader_matches_its_twin_fused_and_unfused() {
     }
 }
 
+/// M1c-C1 §6.6: a shader node inside an inline subgraph (as the palette creates it with
+/// `add_shader_node` + `at`) is typed from its source after the expansion, builds on the
+/// GPU and renders exactly what it renders at the top level.
+#[test]
+fn field_shader_inside_an_inline_subgraph_matches_its_twin() {
+    let Some(ctx) = gpu_or_skip("field_shader_inside_an_inline_subgraph_matches_its_twin") else {
+        return;
+    };
+    let dir = TempDir::new("shader-field-inline");
+    let ty = shader_type_ref(FIELD);
+    let inner = json!({
+        "schema": "luxgraph/graph@1.0.0",
+        "id": "01JSH00000000000000GR00901",
+        "name": "Fill",
+        "kind": "Library",
+        "nodes": {
+            nid(11): { "id": nid(11), "ty": ty, "params": sp(FIELD, json!({ "gain": 1.5 })) },
+            nid(12): { "id": nid(12), "ty": "lux.struct.graph_output@1", "params": { "key": "out" } }
+        },
+        "edges": {
+            "01JSH00000000000000ED00901": { "id": "01JSH00000000000000ED00901",
+                "from": { "node": nid(11), "port": { "Out": "out" } },
+                "to": { "node": nid(12), "port": { "In": "in" } } }
+        }
+    });
+    let p = project(
+        dir.path(),
+        "field-inline",
+        &[
+            (1, "lux.struct.subgraph@1", json!({})),
+            (2, "lux.struct.graph_output@1", json!({})),
+        ],
+        &[(1, "out", 2, "in")],
+    );
+    // The host carries its content inline (02 §4.3).
+    let file = p.join("content/graphs/01JFG000000000000000GR0001.json");
+    let mut graph: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    graph["nodes"][nid(1)]["subgraph"] = json!({ "Inline": inner });
+    std::fs::write(&file, serde_json::to_string_pretty(&graph).unwrap()).unwrap();
+
+    let on = prepared("field inline", &p, FusionMode::On, Some(&ctx));
+    let want = field_twin(&table(&on), 1.5, 1);
+    let got = render(on, FRAMES, |_, _| {});
+    for frame in &got {
+        assert_close("field (inline subgraph)", &want, frame, |_, _, v| {
+            f16_bound(v)
+        });
+    }
+}
+
 /// Two instances of one shader with different params, fused into one kernel by a
 /// crossfade (mix 0.5: `fma(b, 0.5, a · 0.5)` — both products exact, one rounding on both
 /// sides).

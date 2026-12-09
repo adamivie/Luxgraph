@@ -4,7 +4,7 @@
  * Blackout, Panic) which stays above every popover and modal.
  */
 
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useStore } from 'zustand';
 
 import {
@@ -37,6 +37,7 @@ import { MenuButton } from '../menus/Menu';
 import { MODES, TAB_MODES } from '../modes/modes';
 import { useEngine, useServices } from '../services';
 import * as css from './chrome.css';
+import { useFitLevel } from './useFitLevel';
 import { useBeatReadout, useTransportView } from './useTransport';
 
 function connChip(s: ConnState): { readonly state: StateColor; readonly label: string; readonly value?: string } {
@@ -190,6 +191,7 @@ function Transport() {
       />
       <Button
         size="compact"
+        className={css.tap}
         disabled={!enabled}
         onClick={() => {
           run('transport.tap');
@@ -212,11 +214,19 @@ function StatusChips() {
   const current = live ? status : null;
   const renderState: StateColor =
     current === null ? 'ghost' : current.render_stalled ? 'error' : current.compiling ? 'info' : 'ok';
+  const renderLabel =
+    current?.render_stalled === true ? 'Render stalled' : current?.compiling === true ? 'Compiling' : 'Render';
+  const renderValue =
+    current?.render_hz === undefined || current.render_hz === null
+      ? '—'
+      : `${String(Math.round(current.render_hz))} Hz`;
+  // A narrow bar hides the values, then the labels (chrome.css.ts): the tooltip keeps both.
   return (
     <div className={css.cluster} role="status" aria-label="Engine status">
       <StatusChip
         state={chip.state}
         label={chip.label}
+        title={chip.value === undefined ? chip.label : `${chip.label} ${chip.value}`}
         lit={live}
         source={live ? engineGlow : null}
         {...(chip.value === undefined ? {} : { value: chip.value })}
@@ -226,15 +236,10 @@ function StatusChips() {
       />
       <StatusChip
         state={renderState}
-        label={
-          current?.render_stalled === true ? 'Render stalled' : current?.compiling === true ? 'Compiling' : 'Render'
-        }
+        label={renderLabel}
+        title={`${renderLabel} ${renderValue}`}
         lit={renderState === 'ok'}
-        value={
-          current?.render_hz === undefined || current.render_hz === null
-            ? '—'
-            : `${String(Math.round(current.render_hz))} Hz`
-        }
+        value={renderValue}
       />
     </div>
   );
@@ -251,7 +256,13 @@ function SafetyCluster() {
   const can = (id: string): boolean => services.registry.isEnabled(id, ctx);
   return (
     <div className={css.safety} role="group" aria-label="Safety">
-      <StatusChip state={armed ? 'armed' : 'ghost'} label={armed ? 'Armed' : 'Safe'} lit={armed} source={armedGlow} />
+      <StatusChip
+        state={armed ? 'armed' : 'ghost'}
+        label={armed ? 'Armed' : 'Safe'}
+        title={armed ? 'Armed: outputs are live' : 'Safe: outputs are not armed'}
+        lit={armed}
+        source={armedGlow}
+      />
       <Toggle
         size="compact"
         pressed={armed}
@@ -298,16 +309,47 @@ function PresenceStack() {
   if (others.length === 0) return null;
   const shown = others.slice(0, 5);
   return (
-    <div className={css.presence} role="group" aria-label={`Also connected: ${String(others.length)}`}>
-      {shown.map((c) => (
-        <span key={c.client} title={`${c.name} · ${c.mode}`} data-testid="presence-avatar">
-          <Avatar name={c.name} clientId={c.client} label={`${c.name}, in ${c.mode}`} />
-        </span>
-      ))}
-      {others.length > shown.length && (
-        <span className={css.presenceMore}>+{String(others.length - shown.length)}</span>
-      )}
+    <div
+      className={css.presence}
+      role="group"
+      aria-label={`Also connected: ${String(others.length)}`}
+      title={others.map((c) => `${c.name} · ${c.mode}`).join('\n')}
+    >
+      <span className={css.presenceAvatars}>
+        {shown.map((c) => (
+          <span key={c.client} title={`${c.name} · ${c.mode}`} data-testid="presence-avatar">
+            <Avatar name={c.name} clientId={c.client} label={`${c.name}, in ${c.mode}`} />
+          </span>
+        ))}
+        {others.length > shown.length && (
+          <span className={css.presenceMore}>+{String(others.length - shown.length)}</span>
+        )}
+      </span>
+      {/* A narrow bar shows a count instead (chrome.css.ts, `compactTransport`). */}
+      <span className={css.presenceCount} aria-hidden="true">
+        +{String(others.length)}
+      </span>
     </div>
+  );
+}
+
+/** The mode tabs as one menu button, for a narrow bar (chrome.css.ts, `modeMenu`). */
+function ModeMenu({ mode, reason }: { mode: WorkspaceMode; reason: string | undefined }) {
+  return (
+    <MenuButton
+      size="compact"
+      className={css.modeMenu}
+      label="Workspace modes"
+      aria-label={`Workspace mode: ${MODES[mode].label}`}
+      items={TAB_MODES.map((m) => ({
+        label: MODES[m].label,
+        actionId: `mode.${m}`,
+        checked: m === mode,
+        ...(reason !== undefined && m !== 'show' ? { disabled: true } : {}),
+      }))}
+    >
+      {MODES[mode].label} ▾
+    </MenuButton>
   );
 }
 
@@ -315,12 +357,18 @@ export function TopBar({ mode }: { mode: WorkspaceMode }) {
   const run = useRunAction();
   const lock = useShowLockState();
   const reason = lock.lockedOut ? `Show locked by ${lock.by ?? 'an admin'}` : undefined;
+  // Gives things up in priority order, measured (chrome.css.ts): nothing is clipped and the
+  // safety cluster always stays on screen.
+  const bar = useRef<HTMLElement>(null);
+  useFitLevel(bar, css.TOP_BAR_LEVELS);
   return (
-    <header className={css.topBar}>
+    <header ref={bar} className={css.topBar}>
       <span className={css.brand}>LuxGraph</span>
       <ProjectMenu />
       <nav aria-label="Workspace modes">
+        <ModeMenu mode={mode} reason={reason} />
         <Tabs
+          className={css.modeTabs}
           label="Workspace modes"
           idPrefix="mode"
           items={TAB_MODES.map((m) => ({

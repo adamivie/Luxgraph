@@ -13,6 +13,12 @@
  * most 8 track streams are open at once; tracks that stop playing release
  * theirs.
  *
+ * The poster is the most lit frame of the last {@link POSTER_WINDOW_MS}, not whatever the live
+ * canvas shows at the 2 s mark: a strobing clip (Neon Garden's "Strobe bars", 4 Hz at 50 % duty)
+ * is dark half the time, and a snapshot of its off phase left a black poster (C1 verification
+ * §6.1, where the live tile was also caught in its off phase). A clip that stayed dark leaves no
+ * poster.
+ *
  * Owner: design agent (C1: framing, busy and ended previews by the polish agent).
  */
 
@@ -28,6 +34,36 @@ export const MAX_THUMB_STREAMS = 8;
 /** A clip that played this long leaves a poster. */
 export const POSTER_AFTER_MS = 2000;
 const RATE_HZ = 15;
+/** The poster is the most lit frame of this trailing window. */
+export const POSTER_WINDOW_MS = 1000;
+
+/**
+ * The poster candidate of each track: the most lit thumbnail frame seen in the last
+ * {@link POSTER_WINDOW_MS} (a candidate older than that gives way to the next frame, so a clip
+ * that changes look leaves a recent poster). Frames are copied only when they become the
+ * candidate.
+ */
+export class PosterFrames {
+  readonly #best = new Map<string, { data: Uint8ClampedArray; lit: number; at: number }>();
+
+  /** Offers a frame (`lit`: its lit pixel count; `copy` is called only when it is kept). */
+  offer(track: string, lit: number, nowMs: number, copy: () => Uint8ClampedArray): void {
+    const cur = this.#best.get(track);
+    if (cur !== undefined && nowMs - cur.at <= POSTER_WINDOW_MS && lit < cur.lit) return;
+    this.#best.set(track, { data: copy(), lit, at: nowMs });
+  }
+
+  /** The poster frame of a track, or null when it has none or it was dark. */
+  take(track: string): Uint8ClampedArray | null {
+    const cur = this.#best.get(track);
+    return cur === undefined || cur.lit === 0 ? null : cur.data;
+  }
+
+  /** Forgets a track (it stopped streaming). */
+  forget(track: string): void {
+    this.#best.delete(track);
+  }
+}
 
 /** Decimation so one frame carries ≤ ~60 k pixels (clamped 4…16). */
 export function thumbDecimate(len: number): number {
@@ -81,6 +117,7 @@ export interface ClipThumbnails {
 export function useClipThumbnails(playing: ReadonlyMap<string, number>): ClipThumbnails {
   const connection = useEngine().connection;
   const canvases = useRef(new Map<string, HTMLCanvasElement>());
+  const posterFrames = useRef(new PosterFrames());
   const [posters, setPosters] = useState<ReadonlyMap<string, ImageBitmap>>(() => new Map());
   const [geom, setGeom] = useState<{ readonly key: string; readonly len: number } | null>(null);
   const [statuses, setStatuses] = useState<ReadonlyMap<string, ThumbStatus>>(() => new Map());
@@ -143,6 +180,7 @@ export function useClipThumbnails(playing: ReadonlyMap<string, number>): ClipThu
     const decoder = connection?.decoder ?? null;
     if (connection === null || decoder === null || geom === null || liveKey === '') return;
     const client = connection.client;
+    const frames = posterFrames.current;
     const decimate = thumbDecimate(geom.len);
     const leases = new Map<string, ManagedStreamLease>();
     const specKeys = new Map<string, string>();
@@ -190,10 +228,13 @@ export function useClipThumbnails(playing: ReadonlyMap<string, number>): ClipThu
     const unsubDecoder = decoder.subscribe((msg) => {
       if (msg.t !== 'thumb') return;
       const track = trackOfStream(msg.streamId);
-      const canvas = track === null ? undefined : canvases.current.get(track);
-      const ctx = canvas?.getContext('2d') ?? null;
-      if (ctx !== null && msg.width === THUMB_WIDTH && msg.height === THUMB_HEIGHT) {
-        ctx.putImageData(new ImageData(new Uint8ClampedArray(msg.buffer, 0, msg.length), msg.width, msg.height), 0, 0);
+      if (track !== null && msg.width === THUMB_WIDTH && msg.height === THUMB_HEIGHT) {
+        const pixels = new Uint8ClampedArray(msg.buffer, 0, msg.length);
+        canvases.current
+          .get(track)
+          ?.getContext('2d')
+          ?.putImageData(new ImageData(pixels, msg.width, msg.height), 0, 0);
+        frames.offer(track, msg.lit, performance.now(), () => pixels.slice());
       }
       decoder.post({ t: 'release', streamId: msg.streamId, buffer: msg.buffer }, [msg.buffer]);
     });
@@ -203,19 +244,22 @@ export function useClipThumbnails(playing: ReadonlyMap<string, number>): ClipThu
       for (const u of unsubEnded) u();
       unsubDecoder();
       for (const lease of leases.values()) lease.release();
+      for (const track of tracks) frames.forget(track);
     };
   }, [connection, geom, liveKey]);
 
-  // Posters: a clip that keeps playing for 2 s leaves a snapshot of its live canvas.
+  // Posters: a clip that keeps playing for 2 s leaves its most lit recent frame (PosterFrames).
   const playingKey = [...playing].map(([t, s]) => `${t}:${String(s)}`).join('\u0000');
   useEffect(() => {
     if (playingKey === '' || typeof createImageBitmap !== 'function') return;
+    const frames = posterFrames.current;
     const timer = setTimeout(() => {
       for (const entry of playingKey.split('\u0000')) {
         const track = entry.slice(0, entry.lastIndexOf(':'));
-        const canvas = canvases.current.get(track);
-        if (canvas === undefined) continue;
-        createImageBitmap(canvas).then(
+        const data = frames.take(track);
+        // No lit frame yet (a dark clip, or no frame at all) leaves no poster.
+        if (data === null) continue;
+        createImageBitmap(new ImageData(new Uint8ClampedArray(data), THUMB_WIDTH, THUMB_HEIGHT)).then(
           (bmp) => {
             setPosters((prev) => {
               const next = new Map(prev);
@@ -225,7 +269,7 @@ export function useClipThumbnails(playing: ReadonlyMap<string, number>): ClipThu
             });
           },
           () => {
-            // A canvas that never drew (no frame yet) leaves no poster.
+            // The bitmap could not be made: the tile keeps its plain fill.
           },
         );
       }

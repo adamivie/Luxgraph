@@ -4,7 +4,8 @@
  * code and message; click = select + frame the target node/edge; each
  * quick-fix is a button that applies its command batch as one envelope.
  * Collapsible: open by itself while there are errors or warnings, collapsed
- * to its counts otherwise (a click pins either state). Inside an inline
+ * to its counts otherwise (a click pins either state). Open or collapsed, the gutter keeps one
+ * width, so a new error never resizes the canvas under the user. Inside an inline
  * subgraph it lists the diagnostics under that subgraph (M1c-C1 X1), and
  * their quick-fixes apply when the engine negotiated `graph.at.v1`.
  *
@@ -46,7 +47,7 @@ export function DiagnosticsGutter({ target, diagnostics }: DiagnosticsGutterProp
   const mixerView = useStore(services.store, (s) => s.doc.view['mixer']);
   const names = useMemo(() => entityNames({ graphs: graphsView, mixer: mixerView }), [graphsView, mixerView]);
   // `null`: automatic — open while the graph has errors or warnings, collapsed when only
-  // infos (or nothing) remain, so the canvas keeps its width; a click pins the choice.
+  // infos (or nothing) remain; a click pins the choice. Either way the gutter keeps its width.
   const [pinned, setPinned] = useState<boolean | null>(null);
   const listId = useId();
   const errors = diagnostics.all.filter((d) => d.diagnostic.severity === 'Error').length;
