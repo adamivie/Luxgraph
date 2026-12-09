@@ -58,9 +58,12 @@ on:
       - 'pnpm-lock.yaml'
       - '.github/workflows/gpu-perf.yml'
 
+# Queue, never cancel: a measurement that is cut off by the next push proves nothing, and
+# every push cancelling the last left no complete run to judge. A newer push waits for the
+# running one; only a pending run is replaced by a newer pending run.
 concurrency:
   group: gpu-perf-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
