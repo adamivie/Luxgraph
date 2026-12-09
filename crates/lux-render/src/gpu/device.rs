@@ -25,7 +25,7 @@
 )]
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -180,6 +180,49 @@ pub struct GpuContext {
     pipelines: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
 }
 
+/// Mapped views open across the process ([`with_mapped_view`]).
+static MAPPED_VIEWS: AtomicU32 = AtomicU32::new(0);
+/// Closers waiting for or holding the gate ([`MappedViews::close`]).
+static MAPPED_VIEWS_CLOSED: AtomicU32 = AtomicU32::new(0);
+
+/// Runs `f`, which opens a mapped view of a buffer (`get_mapped_range*`) and drops it before
+/// returning, unless a device is being destroyed ([`GpuContext::simulate_loss`]): then `None`,
+/// as for a failed map. Lock-free and allocation-free (RT-safe): two atomic increments.
+pub(crate) fn with_mapped_view<T>(f: impl FnOnce() -> T) -> Option<T> {
+    struct Open;
+    impl Drop for Open {
+        fn drop(&mut self) {
+            MAPPED_VIEWS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    // Dekker-style with `MappedViews::close` (both sides SeqCst): either this view sees the
+    // closer and backs out, or the closer sees this view and waits for it.
+    MAPPED_VIEWS.fetch_add(1, Ordering::SeqCst);
+    let _open = Open;
+    (MAPPED_VIEWS_CLOSED.load(Ordering::SeqCst) == 0).then(f)
+}
+
+/// The closed mapped-view gate: no view is open while it lives.
+struct MappedViews;
+
+impl MappedViews {
+    /// Closes the gate and waits until the views already open are dropped (each is one
+    /// bounded copy).
+    fn close() -> Self {
+        MAPPED_VIEWS_CLOSED.fetch_add(1, Ordering::SeqCst);
+        while MAPPED_VIEWS.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+        Self
+    }
+}
+
+impl Drop for MappedViews {
+    fn drop(&mut self) {
+        MAPPED_VIEWS_CLOSED.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Counters of the pipeline warm-up ([`super::warm`]) of one device.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WarmStats {
@@ -220,21 +263,66 @@ static INSTANCES: Mutex<Vec<(wgpu::Backends, wgpu::Instance)>> = Mutex::new(Vec:
 /// (A second backend set would create a second `VkInstance`; nothing in the engine asks for
 /// one, and it would still be created under this lock.) It also spares a device-loss
 /// recovery reloading every driver.
-fn shared_instance_adapters(backends: wgpu::Backends) -> Vec<wgpu::Adapter> {
+fn with_shared_instance_adapters<R>(
+    backends: wgpu::Backends,
+    pick: impl FnOnce(Vec<wgpu::Adapter>) -> R,
+) -> R {
     let mut instances = INSTANCES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Enumerate and pick under the lock: the loader's enumeration state of an instance is
+    // never touched by two of our threads at once, and the adapters `pick` does not keep are
+    // dropped here too. Dropping a GLES adapter makes its EGL context current, which fails
+    // (`BadAccess`, a panic inside wgpu-hal) while another thread enumerates or drops one, e.g.
+    // a GPU re-creation worker next to a second device's creation.
     if let Some((_, instance)) = instances.iter().find(|(b, _)| *b == backends) {
-        // Enumerate under the lock too: the loader's enumeration state of an instance is
-        // never touched by two of our threads at once.
-        return pollster::block_on(instance.enumerate_adapters(backends));
+        return pick(pollster::block_on(instance.enumerate_adapters(backends)));
     }
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
     let instance = wgpu::Instance::new(desc);
     let adapters = pollster::block_on(instance.enumerate_adapters(backends));
     instances.push((backends, instance));
-    adapters
+    pick(adapters)
+}
+
+/// The best adapter of `adapters` (rank, adapter) and the reasons the others were rejected.
+/// The adapters not returned are dropped here (under the instance lock, see
+/// [`with_shared_instance_adapters`]).
+fn pick_adapter(
+    adapters: Vec<wgpu::Adapter>,
+    allow_software: bool,
+) -> (Option<((u8, u8), wgpu::Adapter)>, Vec<String>) {
+    let mut rejected = Vec::new();
+    let mut best: Option<((u8, u8), wgpu::Adapter)> = None;
+    for adapter in adapters {
+        let info = adapter.get_info();
+        let label = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
+        if !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        {
+            rejected.push(format!("{label}: no compute shaders"));
+            continue;
+        }
+        let software = looks_software(info.device_type, &info.name, &info.driver);
+        let Some(mut rank) = adapter_rank(info.device_type, info.backend, allow_software) else {
+            rejected.push(format!("{label}: software adapter not allowed"));
+            continue;
+        };
+        if software {
+            if !allow_software {
+                rejected.push(format!("{label}: software adapter not allowed"));
+                continue;
+            }
+            rank.0 = 4;
+        }
+        if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+            best = Some((rank, adapter));
+        }
+    }
+    (best, rejected)
 }
 
 /// Rank of an adapter: lower is better. `None` = unusable.
@@ -316,38 +404,9 @@ impl GpuContext {
         if opts.disabled {
             return Err(GpuInitError::Disabled);
         }
-        let adapters = shared_instance_adapters(opts.backends);
-
-        let mut rejected = Vec::new();
-        let mut best: Option<((u8, u8), wgpu::Adapter)> = None;
-        for adapter in adapters {
-            let info = adapter.get_info();
-            let label = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
-            if !adapter
-                .get_downlevel_capabilities()
-                .flags
-                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-            {
-                rejected.push(format!("{label}: no compute shaders"));
-                continue;
-            }
-            let software = looks_software(info.device_type, &info.name, &info.driver);
-            let Some(mut rank) = adapter_rank(info.device_type, info.backend, opts.allow_software)
-            else {
-                rejected.push(format!("{label}: software adapter not allowed"));
-                continue;
-            };
-            if software {
-                if !opts.allow_software {
-                    rejected.push(format!("{label}: software adapter not allowed"));
-                    continue;
-                }
-                rank.0 = 4;
-            }
-            if best.as_ref().is_none_or(|(r, _)| rank < *r) {
-                best = Some((rank, adapter));
-            }
-        }
+        let (best, rejected) = with_shared_instance_adapters(opts.backends, |adapters| {
+            pick_adapter(adapters, opts.allow_software)
+        });
         let Some((_, adapter)) = best else {
             let detail = if rejected.is_empty() {
                 format!("no adapters found for backends {:?}", opts.backends)
@@ -510,6 +569,11 @@ impl GpuContext {
     /// Destroys the device as a loss simulation (tests, `doctor --simulate-gpu-loss`). The
     /// lost callback fires; every later GPU call is a no-op.
     pub fn simulate_loss(&self) {
+        // `destroy` unmaps every mapped buffer and panics on one whose mapped view another
+        // thread (Render copying a readback or staging an upload) holds at that moment: wait
+        // those views out and keep new ones from opening until the device is gone (their
+        // buffers are unmapped then, so a later view fails like any lost-device map).
+        let _closed = MappedViews::close();
         self.device.destroy();
         // Destroy reports the loss on the next maintenance; poll once so it is observed now.
         let _ = self.device.poll(wgpu::PollType::Poll);

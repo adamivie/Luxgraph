@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lux_core::Epoch;
 
+use super::device::with_mapped_view;
 use super::frame::{ALPHA_BYTES_PER_PIXEL, GpuFrame, RGBW_BYTES_PER_PIXEL};
 use super::rt::driver;
 
@@ -351,13 +352,16 @@ impl ReadbackRing {
         }
         let entry = &self.entries[b];
         let n = dst.len().min(self.bytes as usize);
-        let ok = driver(|| match entry.buffer.get_mapped_range(..) {
-            Ok(view) => {
-                dst[..n].copy_from_slice(&view[..n]);
-                true
-            }
-            Err(_) => false,
-        });
+        let ok = with_mapped_view(|| {
+            driver(|| match entry.buffer.get_mapped_range(..) {
+                Ok(view) => {
+                    dst[..n].copy_from_slice(&view[..n]);
+                    true
+                }
+                Err(_) => false,
+            })
+        })
+        .unwrap_or(false);
         Self::release(entry, true);
         if ok {
             self.stats.consumed += 1;
