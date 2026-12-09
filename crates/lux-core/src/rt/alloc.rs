@@ -29,6 +29,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 thread_local! {
@@ -53,7 +54,27 @@ pub enum ViolationPolicy {
     Count = 0,
     /// Count, then abort the process (`LUX_RT_ABORT=1`; CI and debugging).
     Abort = 1,
+    /// Count, and keep the backtrace of the first [`MAX_TRACES`] violations with the name of
+    /// the thread (`LUX_RT_ABORT=trace`; tests). A violation that happens rarely (scheduling,
+    /// first-time paths) then names its call site in the failing test's message instead of
+    /// only a count. Capturing allocates; the section is suspended meanwhile, so it is not
+    /// counted again.
+    Trace = 2,
 }
+
+/// Backtraces kept under [`ViolationPolicy::Trace`].
+pub const MAX_TRACES: usize = 8;
+
+/// One violation kept under [`ViolationPolicy::Trace`].
+#[derive(Debug)]
+pub struct ViolationTrace {
+    /// Name of the violating thread (`?` if unnamed).
+    pub thread: String,
+    /// Where it allocated, reallocated or freed.
+    pub backtrace: std::backtrace::Backtrace,
+}
+
+static TRACES: Mutex<Vec<ViolationTrace>> = Mutex::new(Vec::new());
 
 /// Sets the process-wide violation policy.
 pub fn set_violation_policy(policy: ViolationPolicy) {
@@ -63,18 +84,27 @@ pub fn set_violation_policy(policy: ViolationPolicy) {
 /// Current violation policy.
 #[must_use]
 pub fn violation_policy() -> ViolationPolicy {
-    if POLICY.load(Ordering::Relaxed) == ViolationPolicy::Abort as u8 {
-        ViolationPolicy::Abort
-    } else {
-        ViolationPolicy::Count
+    match POLICY.load(Ordering::Relaxed) {
+        1 => ViolationPolicy::Abort,
+        2 => ViolationPolicy::Trace,
+        _ => ViolationPolicy::Count,
     }
 }
 
-/// Applies `LUX_RT_ABORT=1` from the environment. Call once at startup (it allocates).
+/// Applies `LUX_RT_ABORT=1` (abort) or `LUX_RT_ABORT=trace` from the environment. Call once at
+/// startup (it allocates).
 pub fn configure_from_env() {
-    if std::env::var_os("LUX_RT_ABORT").is_some_and(|v| v == "1") {
-        set_violation_policy(ViolationPolicy::Abort);
+    match std::env::var_os("LUX_RT_ABORT") {
+        Some(v) if v == "1" => set_violation_policy(ViolationPolicy::Abort),
+        Some(v) if v == "trace" => set_violation_policy(ViolationPolicy::Trace),
+        _ => {}
     }
+}
+
+/// Takes the violations kept under [`ViolationPolicy::Trace`] so far (oldest first), making
+/// room for new ones.
+pub fn take_violation_traces() -> Vec<ViolationTrace> {
+    std::mem::take(&mut *TRACES.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
 /// Total violations recorded by all threads since process start.
@@ -143,10 +173,38 @@ impl<A> RtGuardAlloc<A> {
 fn on_violation() {
     VIOLATIONS.fetch_add(1, Ordering::Relaxed);
     let _ = THREAD_VIOLATIONS.try_with(|c| c.set(c.get().wrapping_add(1)));
-    if violation_policy() == ViolationPolicy::Abort {
+    match violation_policy() {
         // No formatting / allocation here: abort straight away.
-        std::process::abort();
+        ViolationPolicy::Abort => std::process::abort(),
+        ViolationPolicy::Trace => trace_violation(),
+        ViolationPolicy::Count => {}
     }
+}
+
+/// Keeps a backtrace of this violation ([`ViolationPolicy::Trace`]). Runs inside the allocator
+/// call, before the inner allocator: the RT section is suspended so the capture's own
+/// allocations are not violations (nor recursive traces). Skipped while the thread panics
+/// (the panic machinery may hold the backtrace lock).
+#[cold]
+#[inline(never)]
+fn trace_violation() {
+    if std::thread::panicking() {
+        return;
+    }
+    // RT-AUDIT: diagnostic capture of a violation (Trace policy, tests); never in a release
+    // configuration's default policy.
+    let _unchecked = RtUnchecked::enter();
+    // Never re-entered on this thread (the section is suspended), so this only waits for
+    // another thread's capture.
+    let mut traces = TRACES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if traces.len() >= MAX_TRACES {
+        return;
+    }
+    let thread = std::thread::current().name().unwrap_or("?").to_owned();
+    let backtrace = std::backtrace::Backtrace::force_capture();
+    traces.push(ViolationTrace { thread, backtrace });
 }
 
 // SAFETY: every method forwards to `inner` with the caller's arguments unchanged; the guard only
