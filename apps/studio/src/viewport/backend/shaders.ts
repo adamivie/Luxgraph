@@ -68,7 +68,6 @@ uniform int u_first;
 uniform int u_decimate;
 uniform int u_step;
 uniform int u_colCount;
-uniform int u_srgb;
 uniform int u_white;
 uniform int u_mode;
 uniform float u_bulbM;
@@ -85,11 +84,14 @@ uniform int u_probe;
 /** 1: the bulb's world position is the a_pos attribute (static, no emitter transform). */
 uniform int u_attrPos;
 /**
- * Where the colour comes from: 0 the u_col table (texelFetch); 1 the a_c565 attribute (the
- * wire's rgb565, as decoded); 2 the a_c8 attribute (rgb8 / rgbw8 bytes). sRGB decodes through
- * the tables below (exact for the 5-, 6- and 8-bit codes) instead of pow per vertex.
+ * Where the colour comes from: 0 the u_col table (texelFetch); 1 the a_c8 attribute (the
+ * wire's rgbw8 bytes: a 4-byte stride, which Metal reads natively; ANGLE converts 2- and
+ * 3-byte strides on every upload, so rgb565 and rgb8 stay in their native textures). sRGB
+ * decodes through the tables below (exact for the 5-, 6- and 8-bit codes), not pow per vertex.
  */
 uniform int u_colSrc;
+/** Bits per channel of the table's sRGB codes: 5 (rgb565, green 6) or 8; 0: linear (rgb16f). */
+uniform int u_colBits;
 /** sRGB → linear of code i: u_lut8 for 8-bit, u_lut5 / u_lut6 for 565 (4 codes per vec4). */
 uniform vec4 u_lut8[64];
 uniform vec4 u_lut5[8];
@@ -98,14 +100,12 @@ uniform vec4 u_lut6[16];
 uniform float u_bulbR;
 layout(location = 0) in vec2 a_corner;
 layout(location = 1) in vec3 a_pos;
-layout(location = 2) in uint a_c565;
 layout(location = 3) in uvec4 a_c8;
 out vec3 v_col;
 flat out int v_pixel;
 /** The bulb's centre in framebuffer pixels and the half-size of its square (quad or sprite). */
 flat out vec3 v_sprite;
 
-vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
 float lut8(uint i) { return u_lut8[i >> 2u][i & 3u]; }
 float lut5(uint i) { return u_lut5[i >> 2u][i & 3u]; }
 float lut6(uint i) { return u_lut6[i >> 2u][i & 3u]; }
@@ -123,15 +123,20 @@ void main() {
   vec3 col = vec3(0.0);
   if (k < u_colCount) {
     if (u_colSrc == 1) {
-      uint v = a_c565;
-      col = vec3(lut5((v >> 11u) & 31u), lut6((v >> 5u) & 63u), lut5(v & 31u));
-    } else if (u_colSrc == 2) {
       col = vec3(lut8(a_c8.r), lut8(a_c8.g), lut8(a_c8.b));
       if (u_white == 1) col += vec3(float(a_c8.a) / 255.0);
     } else {
       vec4 c = texelFetch(u_col, tc(k), 0);
-      col = c.rgb;
-      if (u_srgb == 1) col = toLinear(col);
+      // Normalized texels are code / (2^bits − 1) exactly: recover the code, then its table.
+      if (u_colBits == 5) {
+        uvec3 q = uvec3(round(c.rgb * vec3(31.0, 63.0, 31.0)));
+        col = vec3(lut5(q.r), lut6(q.g), lut5(q.b));
+      } else if (u_colBits == 8) {
+        uvec3 q = uvec3(round(c.rgb * 255.0));
+        col = vec3(lut8(q.r), lut8(q.g), lut8(q.b));
+      } else {
+        col = c.rgb;
+      }
       if (u_white == 1) col += vec3(c.a);
     }
   }

@@ -175,14 +175,13 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   const gridVertexCount = gridLines.length / 3;
   const emptyVao = gl.createVertexArray();
   // Bulb sprites from vertex attributes (the fast path, `drawBulbs`): the static world
-  // positions and the streamed colours as the wire carries them.
+  // positions, and rgbw8 colours as the wire carries them.
   const attrVao = gl.createVertexArray();
   const posBuf = gl.createBuffer();
   const colBuf = gl.createBuffer();
   gl.bindVertexArray(null);
-  // The colour attributes are integer: while their arrays are disabled (the table path) the
-  // generic value must be integer too, or WebGL rejects the draw (a type mismatch).
-  gl.vertexAttribI4ui(2, 0, 0, 0, 0);
+  // The colour attribute is integer: while its array is disabled (the table path) the generic
+  // value must be integer too, or WebGL rejects the draw (a type mismatch).
   gl.vertexAttribI4ui(3, 0, 0, 0, 0);
   // sRGB → linear of every 5-, 6- and 8-bit code, set once (the program keeps them).
   gl.useProgram(bulb.prog);
@@ -227,8 +226,9 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   const bulbDraws = { points: 0, quads: 0, attrPos: 0, attrCol: 0 };
   let colTex: WebGLTexture | null = null;
   let colKey = '';
-  let colFrame: { first: number; count: number; decimate: number; srgb: boolean; white: boolean } | null = null;
-  /** Bytes per pixel of the colours in `colBuf` (0: none there: rgb16f, or not uploaded). */
+  /** The newest colour frame; `bits`: of each sRGB code (5: rgb565, 8: rgb8 / rgbw8), 0: linear. */
+  let colFrame: { first: number; count: number; decimate: number; bits: 0 | 5 | 8; white: boolean } | null = null;
+  /** Bytes per pixel of the colours in `colBuf` (0: none there: only rgbw8 goes there). */
   let colAttrBytes = 0;
   let colBufBytes = 0;
   /** The newest frame not yet in `colTex` (uploaded there only when a draw needs the table). */
@@ -411,15 +411,17 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   };
 
   /**
-   * A new colour frame. The bytes go as decoded (no repacking) into `colBuf` for the attribute
-   * path (rgb565: 2 bytes, rgb8: 3, rgbw8: 4 per pixel); the table texture is filled only
-   * when a draw needs it (quad fallback, transformed emitters, rgb16f).
+   * A new colour frame. rgbw8 bytes go as decoded (no repacking) into `colBuf` for the
+   * attribute path: 4 bytes per pixel, a stride Metal reads natively. ANGLE's Metal backend
+   * converts a vertex buffer whose stride is not a multiple of 4 on every upload, so rgb565
+   * (2 bytes) and rgb8 (3) stay in their native textures. The table texture is filled only
+   * when a draw needs it (`flushColourTable`).
    */
   const uploadColours = (frame: ColourFrame): void => {
     const bytes = BYTES_PER_PIXEL[frame.format];
     const usable = Math.min(Math.max(0, frame.count), Math.floor(frame.data.byteLength / bytes));
     colAttrBytes = 0;
-    if (frame.format !== 'rgb16f' && usable > 0) {
+    if (frame.format === 'rgbw8' && usable > 0) {
       const n = usable * bytes;
       gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
       if (n > colBufBytes) {
@@ -436,7 +438,7 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       first: frame.first,
       count: usable,
       decimate: Math.max(1, frame.decimate),
-      srgb: frame.format !== 'rgb16f',
+      bits: frame.format === 'rgb16f' ? 0 : frame.format === 'rgb565' ? 5 : 8,
       white: frame.format === 'rgbw8',
     };
   };
@@ -510,9 +512,10 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       1.1,
       ortho ? Infinity : bulbMinW(cam.viewProj),
     );
-    // Sprites read the bulb's static world position, and its colour as the wire carries it,
-    // as vertex attributes (strided by decimation × step; WebGL caps a stride at 255 bytes).
-    // Transformed emitters, the quad fallback and rgb16f use the tables (texelFetch).
+    // Sprites read the bulb's static world position as a vertex attribute, and an rgbw8
+    // colour as the wire carries it (strided by decimation × step; WebGL caps a stride at
+    // 255 bytes). Transformed emitters and the quad fallback read positions from the tables;
+    // rgb565, rgb8 and rgb16f colours come from their native textures (texelFetch).
     const len = geometry?.len ?? 0;
     const posStride = d * step * 12;
     const attrPos = sprite !== null && posAttr && xformActive === 0 && posStride <= 255 && first < len;
@@ -532,9 +535,9 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     gl.uniform1i(bulb.u('u_step'), step);
     gl.uniform1i(bulb.u('u_colCount'), attrCol ? cols : colTex === null ? 0 : cols);
     gl.uniform1i(bulb.u('u_attrPos'), attrPos ? 1 : 0);
-    gl.uniform1i(bulb.u('u_colSrc'), attrCol ? (colAttrBytes === 2 ? 1 : 2) : 0);
+    gl.uniform1i(bulb.u('u_colSrc'), attrCol ? 1 : 0);
     gl.uniform1f(bulb.u('u_bulbR'), bulbR);
-    gl.uniform1i(bulb.u('u_srgb'), colFrame?.srgb === false ? 0 : 1);
+    gl.uniform1i(bulb.u('u_colBits'), colFrame?.bits ?? 8);
     gl.uniform1i(bulb.u('u_white'), colFrame?.white === true ? 1 : 0);
     gl.uniform1i(bulb.u('u_mode'), params.colour === 'wire' ? 2 : params.colour === 'output' ? 1 : 0);
     gl.uniform1f(bulb.u('u_bulbM'), bulbM);
@@ -561,18 +564,12 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
       gl.enableVertexAttribArray(1);
       gl.vertexAttribPointer(1, 3, gl.FLOAT, false, posStride, first * 12);
-      gl.disableVertexAttribArray(2);
       gl.disableVertexAttribArray(3);
       if (attrCol) {
         bulbDraws.attrCol += 1;
         gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
-        if (colAttrBytes === 2) {
-          gl.enableVertexAttribArray(2);
-          gl.vertexAttribIPointer(2, 1, gl.UNSIGNED_SHORT, colStride, 0);
-        } else {
-          gl.enableVertexAttribArray(3);
-          gl.vertexAttribIPointer(3, colAttrBytes, gl.UNSIGNED_BYTE, colStride, 0);
-        }
+        gl.enableVertexAttribArray(3);
+        gl.vertexAttribIPointer(3, 4, gl.UNSIGNED_BYTE, colStride, 0);
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
     } else gl.bindVertexArray(emptyVao);

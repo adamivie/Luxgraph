@@ -155,12 +155,23 @@ CPU, so show scale on hardware depends on the host CPU too, not only the GPU.
 
 ### GPU colour path (04 §5.10)
 
-Above `color.gpu_threshold` encoded pixels (default 200 000; `LUX_COLOR_GPU_THRESHOLD`,
+Above `color.gpu_threshold` encoded pixels (default 20 000; `LUX_COLOR_GPU_THRESHOLD`,
 `max` disables) the colour pass, the power limiter and the per-IC byte packing run as compute
 kernels after the mixer, and Render downloads the encoded arena instead of the f16 master. The
 `colour` column then only copies the downloaded arena into the frame bus, and `consume` no
 longer unpacks the master (it is downloaded only for master preview subscribers, overlays and
-offline renders). The rigs: 100 k stays on the CPU colour pass; 250 k and 1 M use the GPU path.
+offline renders). All three rigs (100 k, 250 k, 1 M) use the GPU path. The default was 200 000 until the macOS runner's 100 k rig spent 2.75 / 5.41 ms (p50 / p99) of its tick in the CPU colour pass, against 0.02 ms at 250 k on the GPU path. On the GPU backend both paths download through the same ring, so the GPU path adds no latency.
+
+**Mixer meters on the GPU.** Each strip meter, and the master pre/post meters, is a
+two-stage reduction:
+1. 256 workgroups each sum a strided share of the pixels.
+2. One workgroup adds their partial sums.
+
+Until this change each meter was one workgroup looping over every pixel, which runs on a
+single GPU core. At 1 M pixels on lavapipe each such meter took about 8 ms, twice a full-frame
+pass. The rig runs 7 of them per frame. On a real GPU the serial loop leaves almost every core
+idle, so the gap is much wider. A strip that does not run also no longer clears its 12 MB frame
+every tick, only once.
 
 **Master preview packed on the GPU.** On the GPU backend the master `pixels` preview is
 packed by a compute kernel in the streams' wire layout (`preview_pack`: sRGB `rgb8` or
@@ -363,17 +374,18 @@ says which path ran. On the macOS runner's Apple Paravirtual device this took th
 stream's GPU time per frame from p95 15.2 / p99 23.2 ms (quads) to p95 10.9 / p99 13.3 ms
 (M1c-C1-VERIFICATION §7).
 
-Sprites read their inputs as vertex attributes, not texel fetches. The bulb's world position
-comes from a static buffer, uploaded once with the geometry. Its colour comes from a streamed
-buffer that holds the decoded frame's bytes as the wire carries them: 2 bytes per pixel for
-rgb565, 3 for rgb8, 4 for rgbw8. Those are the formats the engine's GPU packer produces, so
-JS never repacks them. The vertex stage decodes them through 5-, 6- and 8-bit sRGB → linear
-tables held as uniforms, and the bulb radius is one uniform. The vertex therefore fetches
-14–16 bytes and runs no pow(). The table path, with emitter, position and transform lookups,
-is kept for three cases: the quad fallback, rgb16f colour, and emitters that have a live
-transform. Positions there move per frame, so a static buffer cannot hold them. The path
-also needs a stride of at most 255 bytes (WebGL's limit), so heavy decimation falls back as
-well. `bulbDraws.attrPos` / `attrCol` count the frames that took the attribute path.
+Sprites read the bulb's world position as a vertex attribute, from a static buffer uploaded
+once with the geometry, instead of a texel fetch. The radius is one uniform. Colour comes:
+- **rgbw8:** as a vertex attribute, as the wire's bytes (4 per pixel, no repacking in JS);
+- **rgb565 and rgb8:** from their native textures (the wire's bytes again). ANGLE's Metal
+  backend converts any vertex buffer whose stride is not a multiple of 4 bytes on every upload,
+  so a 2- or 3-byte colour attribute costs more than it saves. 3a14dfd used them, and its split
+  on the macOS runner showed no gain.
+
+Either way the vertex stage decodes sRGB through exact 5-, 6- and 8-bit lookup tables held as
+uniforms, never pow(). Emitters with a live transform and the quad fallback read positions from
+the tables, and so do strides above WebGL's 255 bytes (heavy decimation). `bulbDraws.attrPos` /
+`attrCol` count the frames that took each attribute.
 
 Locally in this container Chrome 158 renders with SwiftShader (correctly reported as
 software): 1 M points draw at 0.7–0.8 fps, decoded frames still arrive, nothing fails.
