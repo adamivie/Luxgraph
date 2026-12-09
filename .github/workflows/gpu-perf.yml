@@ -165,6 +165,15 @@ jobs:
           name: engine-bench-${{ matrix.os }}
           path: bench/
           retention-days: 90
+      # The live job runs this binary instead of building its own (a build beside a
+      # measurement skews it, see the studio job).
+      - name: Keep the engine binary for the live job
+        if: ${{ !cancelled() && matrix.os == 'macos-15' && hashFiles('target/release/lux-engine') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lux-engine-release-macos-15
+          path: target/release/lux-engine
+          retention-days: 1
 
   # The Studio's 3D preview with a 1 M-pixel stream in Chromium on the macOS runner's GPU
   # (headed: composited and vsynced like a real window). The spec checks the WebGL renderer
@@ -215,6 +224,55 @@ jobs:
           name: studio-gpu-perf-macos-15
           path: |
             studio-gpu-perf/
+            apps/studio/test-results/gpu-perf-run/
+          retention-days: 90
+
+  # The app as a user runs it: the engine renders the 1 M-pixel rig on the GPU (`lux-engine
+  # bench --serve --rig 1000000`, serving this Studio build) while the Studio's 3D preview
+  # streams from it in Chromium on the same machine and GPU. Blocking on both sides over the
+  # same window: the preview's app budgets (as the studio job) and the engine's own budgets
+  # (missed deadlines, held GPU frames, Render tick p99 / max; docs/dev/PERF.md §4). After
+  # the studio job and with the bench job's binary, so no build runs beside it.
+  live:
+    name: studio 3D preview + engine, 1 M-pixel rig (macos-15)
+    needs: [engine, studio]
+    if: ${{ !cancelled() }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lux-engine-release-macos-15
+          path: engine-bin
+      - run: chmod +x engine-bin/lux-engine
+      - uses: pnpm/action-setup@v4  # version from package.json "packageManager"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Chromium for Playwright
+        run: pnpm -C apps/studio exec playwright install chromium
+      - name: 3D preview + engine at 1 M pixels (Playwright config gpu-perf, live scenario)
+        env:
+          LUX_GPU_PERF_LIVE: '1'
+          LUX_ENGINE_BIN: ${{ github.workspace }}/engine-bin/lux-engine
+          LUX_GPU_PERF_HEADED: '1'
+          LUX_GPU_PERF_REQUIRE_HARDWARE: '1'
+          LUX_GPU_PERF_SECONDS: '20'
+          LUX_GPU_PERF_PRESENTATION: report
+          LUX_GPU_PERF_OUT: ${{ github.workspace }}/studio-gpu-perf-live
+        run: pnpm -C apps/studio e2e:gpu-perf
+      - name: Job summary
+        if: always()
+        run: cat studio-gpu-perf-live/*.md >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-gpu-perf-live-macos-15
+          path: |
+            studio-gpu-perf-live/
             apps/studio/test-results/gpu-perf-run/
           retention-days: 90
 

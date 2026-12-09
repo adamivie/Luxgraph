@@ -295,5 +295,50 @@ render, stage, output, examples or the Studio's preview path.
   the repository variable `LUX_GPU_DISPLAY_RUNNER` is `true` and is skipped otherwise.
   No such runner exists yet.
 
-Artifacts: `engine-bench-<os>/` (`host.md`, `probe.json`, `bench.json`, `bench.md`) and
-`studio-gpu-perf-macos-15/` (`stage-1m-*.json`, `stage-1m-*.md`).
+* `studio 3D preview + engine, 1 M-pixel rig (macos-15)`: the `live` scenario (§4). It runs
+  after the studio job, with the bench job's release binary, so nothing builds beside it.
+  Blocking.
+
+Artifacts: `engine-bench-<os>/` (`host.md`, `probe.json`, `bench.json`, `bench.md`),
+`studio-gpu-perf-macos-15/` (`stage-1m-*.json`, `stage-1m-*.md`) and
+`studio-gpu-perf-live-macos-15/` (`stage-1m-live.json`, `stage-1m-live.md`).
+
+## 4. The app on one machine: engine and 3D preview together (`live`)
+
+The two benchmarks above each run alone. In the app, the engine and the Studio share one
+machine and one GPU. The engine renders the show, with the colour pass on the GPU once #21
+lands; the browser draws the 1 M-point preview; both submit to the same queue. The `live`
+scenario measures that configuration and gates it on both sides' budgets:
+
+```sh
+cargo build --release -p lux-engine
+pnpm -C apps/studio build
+LUX_GPU_PERF_LIVE=1 LUX_GPU_PERF_HEADED=1 LUX_GPU_PERF_REQUIRE_HARDWARE=1 \
+  pnpm -C apps/studio e2e:gpu-perf
+```
+
+* The spec starts `lux-engine bench --serve --rig 1000000` (`LUX_ENGINE_BIN`, default
+  `target/release/lux-engine`). The bench generates the 1 M-pixel rig (§1, neon-garden's
+  content), renders it at 60 Hz with `--gpu require`, and serves the API and this Studio
+  build on loopback. It mints a viewer token in a token file of its own and prints
+  `LUX-BENCH {"event":"serving",…}` with the URL, the token and the pixel count.
+* The page is `/__perf/stage` on the engine's origin. It streams the engine's master
+  `pixels` tap through the app's real path (net worker, decode worker, viewport worker),
+  rgb565, delta + LZ4, at 60 Hz, onto a synthetic stage with the engine's pixel count.
+* The bench's warm-up starts when the preview streams. It announces `measuring` when its
+  window starts; the spec measures the browser inside that window, and the bench prints
+  `done` at the end.
+* **Blocking.**
+  * The preview's app checks, as §2.
+  * Every check of the engine's scenario, prefixed `engine:`: missed deadlines, held GPU
+    frames, Render tick p99 and max under the adapter class's budget (§1), RT allocations,
+    node faults, device loss, whole show on the GPU.
+  * The engine's adapter class must be hardware or virtual.
+  * The preview must have been attached for the whole window ("Studio preview streaming
+    through the window").
+  * The stage has exactly 1 M pixels.
+* **Not gated.** Presentation, as §2. The markdown has the engine's numbers next to the
+  preview's (deadlines, held, GPU behind, tick distribution, colour pass, completion ages).
+
+`lux-engine bench --serve` works with any one scenario: `--port`, `--studio-dir` and
+`--viewer-timeout` (default 180 s; without a viewer the scenario fails).

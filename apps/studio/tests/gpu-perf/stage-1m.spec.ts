@@ -52,6 +52,7 @@ import { join } from 'node:path';
 import { expect, type Page, test } from '@playwright/test';
 
 import { type PerfStreamServer, startPerfStreamServer } from '../e2e/fixtures/perfStreamServer';
+import { type BenchScenario, type BenchServe, startBenchServe } from './benchServe';
 
 const PIXELS = 1_000_000;
 const TARGET_FPS = 60;
@@ -290,40 +291,85 @@ function outDir(): string {
   return dir;
 }
 
-async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'orbit'): Promise<void> {
+/**
+ * The scenarios. `stream` and `orbit` take the stream from the WebSocket fixture; `live` from
+ * the real engine rendering a 1 M-pixel rig on the same machine and GPU (`lux-engine bench
+ * --serve`), whose own Render-tick and held-frame budgets are judged over the same window.
+ */
+type Mode = 'stream' | 'orbit' | 'live';
+
+/** `live`: the rig the engine renders (pixels). */
+const LIVE_RIG = 1_000_000;
+
+async function scenario(page: Page, browserVersion: string, mode: Mode): Promise<void> {
   const seconds = envNumber('LUX_GPU_PERF_SECONDS', 20);
   const warmupS = envNumber('LUX_GPU_PERF_WARMUP', 5);
   const requireHardware = process.env['LUX_GPU_PERF_REQUIRE_HARDWARE'] === '1';
   const gatePresentation = process.env['LUX_GPU_PERF_PRESENTATION'] === 'gate';
-  const engine: PerfStreamServer = await startPerfStreamServer(PIXELS);
+  const fixture: PerfStreamServer | null = mode === 'live' ? null : await startPerfStreamServer(PIXELS);
+  let bench: BenchServe | null = null;
   try {
     // The display rate, measured on an idle page before the harness loads: under the 1 M-pixel
     // load the main thread's own rAF misses frames, which says nothing about the display. The
     // loaded main-thread rAF rate is recorded too (not judged).
     await page.setContent('<!doctype html><title>display</title>');
     const display = await displayHz(page, envNumber('LUX_GPU_PERF_DISPLAY_MS', 10_000));
-    const q = `engine=${encodeURIComponent(engine.url)}&token=perf${mode === 'orbit' ? '&orbit=1' : ''}`;
-    await page.goto(`/__perf/stage?${q}`);
+    if (fixture !== null) {
+      const q = `engine=${encodeURIComponent(fixture.url)}&token=perf${mode === 'orbit' ? '&orbit=1' : ''}`;
+      await page.goto(`/__perf/stage?${q}`);
+    } else {
+      // The engine serves this Studio build on its own origin; its warm-up starts once the
+      // page streams, so the browser's warm-up (shader compile, first keyframe) falls into it.
+      bench = await startBenchServe({
+        rig: LIVE_RIG,
+        seconds,
+        warmupS: Math.max(warmupS, 10),
+        requireAdapter: requireHardware ? ['hardware', 'virtual'] : [],
+      });
+      const q = `engine=${encodeURIComponent(bench.ws)}&token=${encodeURIComponent(bench.token)}&pixels=${String(bench.pixels)}`;
+      await page.goto(`${bench.url}__perf/stage?${q}`);
+    }
     const readout = page.getByTestId('perf-readout');
     await expect(readout).toHaveAttribute('data-backend', /webgl2|webgpu/, { timeout: 60_000 });
     const info = await gpuInfo(page);
     const software = isSoftware(info);
     // Warm-up: shader compile, first uploads, the first keyframe.
     await expect
-      .poll(async () => (await report(page)).samples.length, { timeout: 120_000 })
+      .poll(async () => (await report(page)).samples.length, { timeout: 180_000 })
       .toBeGreaterThan(software ? 0 : 4);
-    await page.waitForTimeout(warmupS * 1000);
-    const loadedRaf = await displayHz(page, 2000);
+    let loadedRaf: DisplayRate;
+    if (bench === null) {
+      await page.waitForTimeout(warmupS * 1000);
+      loadedRaf = await displayHz(page, 2000);
+    } else {
+      // `live`: the loaded rAF rate during the engine's warm-up, then the browser is measured
+      // inside the engine's window (it ends 1 s early: the engine stops at the window's end).
+      loadedRaf = await displayHz(page, 2000);
+      await withTimeout(bench.measuring, 240_000, 'the engine never started its measured window');
+    }
 
     const before = await report(page);
-    const wireBefore = engine.framesSent();
+    const wireBefore = fixture?.framesSent() ?? 0;
     const decodedBefore = before.decode?.framesDecoded ?? 0;
     const t0 = Date.now();
     // The main-thread probe runs for the whole measured window.
-    const lag = await mainThreadLag(page, seconds * 1000);
+    const lag = await mainThreadLag(page, (seconds - (bench === null ? 0 : 1)) * 1000);
     const after = await report(page);
     const elapsedS = (Date.now() - t0) / 1000;
-    const wireAfter = engine.framesSent();
+    const wireAfter = fixture?.framesSent() ?? 0;
+    // `live`: the engine's own verdict over the same window.
+    let engineScenario: BenchScenario | null = null;
+    let engineRequirementHeld = true;
+    if (bench !== null) {
+      const code = await withTimeout(bench.exited, 120_000, 'the engine bench did not finish');
+      const r = bench.report();
+      engineScenario = r.scenarios[0] ?? null;
+      engineRequirementHeld = r.scenarios.every(
+        (sc) => r.require_adapter.length === 0 || r.require_adapter.includes(sc.class),
+      );
+      if (engineScenario === null)
+        throw new Error(`the engine bench reported no scenario (exit ${String(code)}):\n${bench.log()}`);
+    }
 
     // Draw intervals of the window: the report keeps the newest 8 192; the window adds to the end.
     const added = Math.max(0, after.intervals.length - before.intervals.length);
@@ -362,6 +408,17 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
       checks.push({ name, value, limit, pass });
     };
     check('points drawn', String(after.stats?.points ?? 0), String(PIXELS), (after.stats?.points ?? 0) === PIXELS);
+    if (engineScenario !== null) {
+      const sc = engineScenario;
+      check(
+        'engine: adapter class',
+        `${sc.class} (${sc.adapter?.name ?? 'CPU backend'})`,
+        requireHardware ? 'hardware or virtual' : 'any',
+        engineRequirementHeld,
+      );
+      check('engine: stage pixels', String(sc.show.pixels), String(PIXELS), sc.show.pixels === PIXELS);
+      for (const c of sc.checks) check(`engine: ${c.name}`, c.value, c.limit, c.pass);
+    }
     check('stream source', after.source, 'engine', after.source === 'engine');
     check('decode errors', String(decode?.decodeErrors ?? -1), '0', (decode?.decodeErrors ?? -1) === 0);
     check('frames decoded in the window', String(decodedFrames), '≥ 3', decodedFrames >= 3);
@@ -454,6 +511,7 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
       schema: 'luxgraph/studio-gpu-perf@1',
       scenario: `stage-1m-${mode}`,
       pass,
+      engine: engineScenario,
       software,
       gpuClass: gpuClass(info),
       platform: process.platform,
@@ -488,7 +546,12 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
         supersededAgeMs: dist(supersededAges),
       },
       statsWindowsFps: windows,
-      stream: { wireFps, decodedFps, decodeMs: decode?.decodeMs ?? null, keyframeRequests: decode?.keyframeRequests },
+      stream: {
+        wireFps: fixture === null ? null : wireFps,
+        decodedFps,
+        decodeMs: decode?.decodeMs ?? null,
+        keyframeRequests: decode?.keyframeRequests,
+      },
       viewport: {
         cpuMs: after.stats?.cpuMs ?? null,
         gpuMs: after.stats?.gpuMs ?? null,
@@ -525,13 +588,32 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
     });
     for (const c of checks) expect.soft(c.pass, `${c.name}: ${c.value} (limit ${c.limit})`).toBe(true);
   } finally {
-    await engine.close();
+    await fixture?.close();
+    if (bench !== null) {
+      if (test.info().status !== 'passed') console.error(bench.log().slice(-20_000));
+      await bench.close();
+    }
+  }
+}
+
+async function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const t = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${what} within ${String(ms / 1000)} s`));
+    }, ms);
+  });
+  try {
+    return await Promise.race([p, t]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 function markdown(r: {
   readonly scenario: string;
   readonly pass: boolean;
+  readonly engine: BenchScenario | null;
   readonly software: boolean;
   readonly gpuClass: GpuClass;
   readonly platform: string;
@@ -552,7 +634,7 @@ function markdown(r: {
     readonly supersededLate: number;
     readonly latencyMs: Dist;
   };
-  readonly stream: { readonly wireFps: number; readonly decodedFps: number };
+  readonly stream: { readonly wireFps: number | null; readonly decodedFps: number };
   readonly viewport: { readonly gpuMs: number | null; readonly uploadMs: number | null };
   readonly mainThreadLagMs: Dist;
   readonly app: {
@@ -581,7 +663,7 @@ function markdown(r: {
     '',
     '| Draws | Draw fps | Interval p50 / p95 / p99 / max (ms) | Decoded/s | Wire/s | Viewport GPU ms | Upload ms | Main lag p95 (ms) |',
     '|---:|---:|---|---:|---:|---:|---:|---:|',
-    `| ${String(r.draws.count)} | ${r.draws.fps.toFixed(2)} | ${d.p50.toFixed(2)} / ${d.p95.toFixed(2)} / ${d.p99.toFixed(2)} / ${d.max.toFixed(2)} | ${r.stream.decodedFps.toFixed(1)} | ${r.stream.wireFps.toFixed(1)} | ${r.viewport.gpuMs === null ? 'n/a' : r.viewport.gpuMs.toFixed(2)} | ${(r.viewport.uploadMs ?? 0).toFixed(2)} | ${r.mainThreadLagMs.p95.toFixed(2)} |`,
+    `| ${String(r.draws.count)} | ${r.draws.fps.toFixed(2)} | ${d.p50.toFixed(2)} / ${d.p95.toFixed(2)} / ${d.p99.toFixed(2)} / ${d.max.toFixed(2)} | ${r.stream.decodedFps.toFixed(1)} | ${r.stream.wireFps === null ? 'n/a' : r.stream.wireFps.toFixed(1)} | ${r.viewport.gpuMs === null ? 'n/a' : r.viewport.gpuMs.toFixed(2)} | ${(r.viewport.uploadMs ?? 0).toFixed(2)} | ${r.mainThreadLagMs.p95.toFixed(2)} |`,
     '',
     `Present: ${String(r.present.received)} frames received, ${String(r.present.drawn)} drawn, ${String(r.present.superseded)} coalesced (${String(r.present.supersededLate)} after waiting > 1.25 display periods); arrival-to-draw latency p50 / p95 / p99 / max ${r.present.latencyMs.p50.toFixed(2)} / ${r.present.latencyMs.p95.toFixed(2)} / ${r.present.latencyMs.p99.toFixed(2)} / ${r.present.latencyMs.max.toFixed(2)} ms.`,
     '',
@@ -598,6 +680,7 @@ function markdown(r: {
     '',
     `Bulb pass primitive: ${String(r.app.bulbDraws.points)} draws as point sprites, ${String(r.app.bulbDraws.quads)} as instanced quads (fallback when a sprite could exceed the device point size).`,
     '',
+    ...engineLines(r.engine),
     ...r.checks.map((c) => `- ${c.pass ? 'pass' : '**FAIL**'}: ${c.name}: ${c.value} (limit ${c.limit})`),
     '',
     p.status === 'gated'
@@ -615,13 +698,41 @@ function markdown(r: {
   return lines.join('\n');
 }
 
+/** `live`: the engine's own measurement over the same window (`lux-engine bench --serve`). */
+function engineLines(e: BenchScenario | null): string[] {
+  if (e === null) return [];
+  const m = e.measured;
+  const age = m.gpu_done_age.map(String).join(' / ');
+  return [
+    `Engine (same machine and GPU, \`lux-engine bench --serve\`): ${e.name}, adapter **${e.adapter?.name ?? 'CPU backend'}** (class \`${e.class}\`).`,
+    '',
+    '| Deadlines | Missed | Held | GPU behind | Fresh fps | Tick p50 / p95 / p99 / max (ms) | Colour p50 / p99 (ms) | Done after 1 / 2 / 3 / ≥4 ticks |',
+    '|---:|---:|---:|---:|---:|---|---|---|',
+    `| ${String(m.deadlines)} | ${String(m.missed)} | ${String(m.held)} | ${String(m.gpu_behind)} | ${m.fresh_fps.toFixed(1)} | ${m.tick_ms.p50.toFixed(2)} / ${m.tick_ms.p95.toFixed(2)} / ${m.tick_ms.p99.toFixed(2)} / ${m.tick_ms.max.toFixed(2)} | ${m.color_ms.p50.toFixed(2)} / ${m.color_ms.p99.toFixed(2)} | ${age} |`,
+    '',
+    ...e.show.gpu_diagnostics.map((d) => `- engine diagnostic: ${d}`),
+    ...(e.show.gpu_diagnostics.length > 0 ? [''] : []),
+  ];
+}
+
+/** `LUX_GPU_PERF_LIVE=1` runs the `live` scenario only (it needs a release engine); else the fixture ones. */
+const LIVE = process.env['LUX_GPU_PERF_LIVE'] === '1';
+
 // Trace snapshots would run on the page's main thread and be measured too.
 test.use({ trace: 'off' });
 
 test('3D preview at 1 M pixels: stream', async ({ page, browser }) => {
+  test.skip(LIVE, 'LUX_GPU_PERF_LIVE=1 runs the live scenario only');
   await scenario(page, browser.version(), 'stream');
 });
 
 test('3D preview at 1 M pixels: orbiting camera', async ({ page, browser }) => {
+  test.skip(LIVE, 'LUX_GPU_PERF_LIVE=1 runs the live scenario only');
   await scenario(page, browser.version(), 'orbit');
+});
+
+test('3D preview with the engine rendering a 1 M-pixel rig on the same GPU', async ({ page, browser }) => {
+  test.skip(!LIVE, 'needs a release engine: LUX_GPU_PERF_LIVE=1 (docs/dev/PERF.md §4)');
+  test.setTimeout(600_000);
+  await scenario(page, browser.version(), 'live');
 });
