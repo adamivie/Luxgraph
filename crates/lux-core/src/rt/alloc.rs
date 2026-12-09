@@ -104,7 +104,11 @@ pub fn configure_from_env() {
 /// Takes the violations kept under [`ViolationPolicy::Trace`] so far (oldest first), making
 /// room for new ones.
 pub fn take_violation_traces() -> Vec<ViolationTrace> {
-    std::mem::take(&mut *TRACES.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    std::mem::take(
+        &mut *TRACES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
 }
 
 /// Total violations recorded by all threads since process start.
