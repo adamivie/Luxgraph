@@ -19,9 +19,33 @@ package=${2:?usage: distro-check.sh <image> <package>}
 dir=$(cd "$(dirname "$package")" && pwd)
 name=$(basename "$package")
 
+# .deb: a mirror caught mid-publish (index and pool out of sync) answers 404 for a package the
+# fresh index names. Fetch errors, and only those, are retried: up to 3 attempts, 30 s apart,
+# each after a fresh `apt-get update`. Anything else (a dependency that does not resolve) fails
+# at once.
+# shellcheck disable=SC2016 # expanded in the container
+deb_install='
+  export DEBIAN_FRONTEND=noninteractive
+  for attempt in 1 2 3; do
+    echo "distro-check: apt attempt $attempt of 3"
+    if apt-get -o Acquire::Retries=5 update -qq 2>&1 | tee /tmp/apt.log &&
+      apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends "/pkg/$PKG" 2>&1 | tee /tmp/apt.log; then
+      break
+    fi
+    if ! grep -qE "Failed to fetch|Unable to fetch some archives|Hash Sum mismatch|Temporary failure resolving|Could not connect" /tmp/apt.log; then
+      echo "distro-check: apt-get install failed (not a fetch error)" >&2; exit 1
+    fi
+    if [[ $attempt == 3 ]]; then
+      echo "distro-check: apt-get install failed to fetch 3 times" >&2; exit 1
+    fi
+    echo "distro-check: fetch error on attempt $attempt; retrying in 30 s" >&2
+    sleep 30
+  done'
+
+# shellcheck disable=SC2016 # expanded in the container
 case $name in
-  *.deb) install='export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends "/pkg/$PKG"' ;;
-  *.rpm) install='dnf install -y -q "/pkg/$PKG"' ;;
+  *.deb) install=$deb_install ;;
+  *.rpm) install='dnf install -y -q --setopt=retries=5 "/pkg/$PKG"' ;;
   *) echo "not a .deb or .rpm: $name" >&2; exit 1 ;;
 esac
 
