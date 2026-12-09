@@ -17,7 +17,7 @@
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "e2e": "playwright test --project=e2e --project=visual",
+    "e2e": "playwright test --project=e2e --project=visual --project=perf",
     "e2e:real": "playwright test --project=real",
     "e2e:update": "playwright test --update-snapshots",
     "e2e:docker": "scripts/playwright-docker.sh",
