@@ -172,6 +172,59 @@ test('07 §27.6 test 2: palette → ghost → solid; Field<Color> → Frame wire
   expect(errors).toEqual([]);
 });
 
+test('a diagnostic that opens the gutter does not resize the canvas or move the cards (C1)', async ({
+  page,
+  engine,
+}) => {
+  const errors = trackErrors(page);
+  await connect(page, engine);
+  const canvas = await openGraph(page, 'Source');
+  const gutter = page.getByRole('region', { name: 'Graph diagnostics' });
+  const toggle = gutter.getByRole('button', { name: /Diagnostics/ });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  const plasma = card(page, 'Plasma');
+  await expect(plasma).toBeVisible();
+  const box = async (l: Locator): Promise<{ x: number; y: number; width: number; height: number }> => {
+    const b = await l.boundingBox();
+    if (b === null) throw new Error('no layout box');
+    return b;
+  };
+  const before = await box(canvas);
+
+  // An unwired Blur: its required input is reported (E0103) and the gutter opens by itself.
+  await canvas.focus();
+  await page.keyboard.press('Tab');
+  const palette = page.getByRole('dialog', { name: 'Add node' });
+  await palette.getByRole('combobox', { name: 'Search nodes' }).fill('blur');
+  await expect(page.locator('[data-ghost="lux.fx.blur@1"]')).toBeVisible();
+  await page.keyboard.press('Enter');
+  await expect(card(page, 'Blur')).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(gutter.getByText(/required input "in" is not connected/)).toBeVisible();
+  const plasmaThen = await box(plasma);
+  // Give a late layout or reveal a few frames to show up: nothing moves any more.
+  await page.waitForTimeout(300);
+  const after = await box(canvas);
+  expect(after.width).toBe(before.width);
+  expect(after.x).toBe(before.x);
+  const plasmaLater = await box(plasma);
+  expect(plasmaLater.x).toBe(plasmaThen.x);
+  expect(plasmaLater.y).toBe(plasmaThen.y);
+  // Wired, the error clears and the gutter collapses: still the same canvas.
+  const from = page.locator('[data-port="n1|out|out"]');
+  const to = card(page, 'Blur').locator('[data-port$="|in|in"]');
+  const a = await box(from);
+  const b = await box(to);
+  await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+  await page.mouse.down();
+  for (let i = 1; i <= 10; i += 1)
+    await page.mouse.move(a.x + ((b.x - a.x) * i) / 10 + a.width / 2, a.y + ((b.y - a.y) * i) / 10 + a.height / 2);
+  await page.mouse.up();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  expect((await box(canvas)).width).toBe(before.width);
+  expect(errors).toEqual([]);
+});
+
 test('07 §27.6 test 8: 12 visible nodes hold ≤ 8 taps; the set never changes during a pan and follows the selection after settle', async ({
   page,
   engine,

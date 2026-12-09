@@ -583,8 +583,10 @@ export const gutter = style({
   gap: '4px',
   minHeight: 0,
   flex: '0 0 auto',
+  // One width open or collapsed: a diagnostic that opens the gutter by itself (an unwired node's
+  // E0103) must not narrow the canvas under the user, which re-revealed the new node and shifted
+  // the cards mid-gesture (C1 verification: the graph view re-centring).
   width: 'clamp(200px, 28%, 300px)',
-  selectors: { '&[data-open="false"]': { width: 'auto' } },
 });
 
 export const gutterHeader = style({ display: 'flex', alignItems: 'center', gap: '8px' });
