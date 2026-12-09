@@ -7,6 +7,7 @@
 //! pass objects and the submission are wgpu heap objects, counted separately from our code by
 //! the GPU allocation measurement (M1d-interfaces §9).
 
+use super::buffer_ops::BufferOps;
 use super::pipeline::CompiledKernel;
 use super::rt::driver;
 use super::timer::{GpuTimer, UNTRACKED};
@@ -45,6 +46,9 @@ pub struct FrameEncoder<'a> {
     pub instance: u32,
     /// Owner (node slot or `KERNEL_BIT | kernel`) of the next kernel dispatch.
     pub owner: u32,
+    /// Clears and copies of storage buffers as dispatches in the shared compute pass
+    /// ([`with_buffer_ops`](Self::with_buffer_ops)); `None`: blit encoder commands.
+    ops: Option<&'a mut BufferOps>,
 }
 
 /// Workgroups needed for `invocations` threads with groups of `size`.
@@ -79,7 +83,17 @@ impl<'a> FrameEncoder<'a> {
             timer,
             instance: UNTRACKED,
             owner: UNTRACKED,
+            ops: None,
         }
+    }
+
+    /// Records [`clear_buffer`](Self::clear_buffer) and [`copy_buffer`](Self::copy_buffer)
+    /// of storage buffers as compute dispatches in the shared pass, through `ops` (one per
+    /// show: it caches their bind groups), instead of blit commands that end the pass.
+    #[must_use]
+    pub fn with_buffer_ops(mut self, ops: &'a mut BufferOps) -> Self {
+        self.ops = Some(ops);
+        self
     }
 
     /// The command encoder, for work outside compute dispatches (copies, clears, readback
@@ -192,6 +206,20 @@ impl<'a> FrameEncoder<'a> {
 
     /// Clears a whole buffer to zero (`PlanStep::Clear`, transparent black for frames).
     pub fn clear_buffer(&mut self, buffer: &wgpu::Buffer) {
+        if let Some(ops) = self.ops.take() {
+            let device = self.device;
+            let done = match ops.clear(device, buffer) {
+                Some((pipeline, group, n)) => {
+                    self.dispatch_groups(pipeline, &[group], [n, 1, 1], None);
+                    true
+                }
+                None => false,
+            };
+            self.ops = Some(ops);
+            if done {
+                return;
+            }
+        }
         let raw = self.encoder();
         driver(|| raw.clear_buffer(buffer, 0, None));
     }
@@ -201,6 +229,20 @@ impl<'a> FrameEncoder<'a> {
         let bytes = bytes.min(src.size()).min(dst.size()) / wgpu::COPY_BUFFER_ALIGNMENT
             * wgpu::COPY_BUFFER_ALIGNMENT;
         if bytes > 0 {
+            if let Some(ops) = self.ops.take() {
+                let device = self.device;
+                let done = match ops.copy(device, src, dst, bytes) {
+                    Some((pipeline, group, n)) => {
+                        self.dispatch_groups(pipeline, &[group], [n, 1, 1], None);
+                        true
+                    }
+                    None => false,
+                };
+                self.ops = Some(ops);
+                if done {
+                    return;
+                }
+            }
             let raw = self.encoder();
             driver(|| raw.copy_buffer_to_buffer(src, 0, dst, 0, bytes));
         }

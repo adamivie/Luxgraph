@@ -708,6 +708,9 @@ pub struct GpuShow {
     gathers_pending: bool,
     /// Timestamp queries of this epoch (`None` without `TIMESTAMP_QUERY`; M1c-C1 X5).
     timer: Option<GpuTimer>,
+    /// The tick's storage-buffer clears and copies as dispatches in its shared compute pass,
+    /// not blit encoders (`None` when the device rejected the kernels: blit commands).
+    buffer_ops: Option<lux_render::gpu::buffer_ops::BufferOps>,
     /// The GPU colour path (04 §5.10; `None` below `color.gpu_threshold` or when the plan
     /// keeps the CPU colour pass).
     color: Option<Box<ColorPath>>,
@@ -1282,6 +1285,9 @@ impl GpuShow {
                 _ => None,
             };
             let mut enc = FrameEncoder::timed(&self.ctx.device, timer);
+            if let Some(ops) = self.buffer_ops.as_mut() {
+                enc = enc.with_buffer_ops(ops);
+            }
             t_encoder = std::time::Instant::now();
             if self.gathers_pending {
                 for g in &self.gathers {
@@ -2813,6 +2819,13 @@ pub fn build(
             gathers_pending: !gathers.is_empty(),
             gathers: gathers.into_boxed_slice(),
             timer: GpuTimer::new(&cx.ctx.device, &cx.ctx.queue, show.epoch),
+            buffer_ops: match lux_render::gpu::buffer_ops::BufferPipelines::shared(cx.ctx) {
+                Ok(pipes) => Some(lux_render::gpu::buffer_ops::BufferOps::new(pipes)),
+                Err(e) => {
+                    tracing::warn!("GPU buffer clear/copy kernels rejected ({e}); blit commands");
+                    None
+                }
+            },
             color,
             pack,
             master_gen: 0,

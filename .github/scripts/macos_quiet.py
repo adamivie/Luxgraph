@@ -264,6 +264,10 @@ def yield_(args):
         else f"**timed out** after {waited} s; started anyway. Still measuring: {names(others or [])}."
     )
     write(args, record, md)
+    if timed_out:
+        # A workflow annotation as well: shown on the run page, not only in the job summary.
+        print(f"::warning title=Yield to GPU measurements timed out::{args.label} waited {waited} s and "
+              f"started while still measuring: {names(others or [])}")
 
 
 def overlap(args):

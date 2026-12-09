@@ -9,6 +9,7 @@
 //! | [`upload`] | [`UploadBelt`]: preallocated per-frame upload staging (no `write_buffer` allocation per frame) |
 //! | [`frame`] | [`GpuFrame`] (packed rgbw + α storage buffers), f16 packing, upload/download |
 //! | [`arena`] | [`TransientArena`] (show-level pooled resources from `RenderPlan::transient`) |
+//! | [`buffer_ops`] | [`buffer_ops::BufferOps`]: storage-buffer clears and copies as dispatches in the shared compute pass |
 //! | [`encoder`] | [`FrameEncoder`]: the one `CommandEncoder` per tick shared by graphs and mixer |
 //! | [`executor`] | [`GpuGraphRuntime`]: runs a `lux_graph::RenderPlan` on the GPU |
 //! | [`texture`] | GPU texture path: [`texture::TexelSet`] (bind group 1 of Texels-domain kernels), [`texture::MipChain`] (`GenerateMips`), level clears |
@@ -27,6 +28,7 @@
 
 pub mod arena;
 pub mod blend_pass;
+pub mod buffer_ops;
 pub mod device;
 pub mod encoder;
 pub mod executor;
