@@ -248,3 +248,59 @@ test('a shader node opens the inspector 420 px wide; Dock moves the editor below
   await bottom.getByTestId('shader-dock').click();
   await expect(right.getByTestId('shader-editor')).toBeVisible();
 });
+
+test('inside an inline subgraph the palette offers the templates; the shader node is created there, editable, with its build state (C1 §6.6)', async ({
+  page,
+  engine,
+}) => {
+  const errors = trackErrors(page);
+  await connect(page, engine);
+  const canvas = await openGraph(page, 'Shaders');
+  await page.locator('[aria-roledescription="node"][aria-label*="Plasma"]').click();
+  await page.keyboard.press('Control+g');
+  const hostOf = (): Rec | undefined =>
+    Object.values(rec(engine.m1a.engine.getAt('/graphs/gsh/nodes')))
+      .map(rec)
+      .find((n) => n['ty'] === 'lux.struct.subgraph@1');
+  await expect.poll(() => hostOf() !== undefined).toBe(true);
+  const host = String(hostOf()?.['id']);
+  await page.locator('[aria-roledescription="node"][aria-label*="Group"]').click();
+  await canvas.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('navigation', { name: 'Graph path' })).toContainText('Group');
+
+  await page.getByRole('application', { name: /^Graph / }).focus();
+  await page.keyboard.press('Tab');
+  const palette = page.getByRole('dialog', { name: 'Add node' });
+  await palette.getByRole('combobox', { name: 'Search nodes' }).fill('field shader');
+  await expect(palette.getByRole('option', { name: /Field shader/ }).first()).toBeVisible();
+  await page.keyboard.press('Enter');
+
+  // Created inside the host's inline graph (one undo step), not at the top level.
+  const innerShaders = (): string[] => {
+    const nodes = rec(rec(rec(hostOf()?.['subgraph'])['Inline'])['nodes']);
+    return Object.keys(nodes).filter((id) => String(rec(nodes[id])['ty']).startsWith('user.shader:'));
+  };
+  await expect.poll(innerShaders, { timeout: 5000 }).toHaveLength(1);
+  expect(shaderNodes(engine)).toEqual([]);
+  expect(engine.m1a.undoLabels().at(-1)).toBe('Add Field shader');
+  const node = innerShaders()[0] ?? '';
+  const adds = engine.m1a.engine
+    .allReceived('cmd.apply')
+    .flatMap((m) => (rec(rec(m)['params'])['commands'] as unknown[] | undefined) ?? [])
+    .map((c) => rec(rec(c)['args']))
+    .filter((a) => a['op'] === 'add_shader_node');
+  expect(adds.at(-1)?.['at']).toEqual([host]);
+
+  // Its editor is editable (not the read-only inline reason) and follows its build state.
+  const source = page.getByRole('textbox', { name: /^WGSL source of / });
+  await expect(source).toBeFocused({ timeout: 5000 });
+  await expect(source).not.toHaveAttribute('aria-readonly', 'true');
+  const panel = page.getByTestId('shader-editor');
+  await expect(panel.getByTestId('shader-apply-state')).toHaveText('Running');
+  engine.m1a.engine.setShaderState(node, 'rejected_last_good');
+  await expect(panel.getByText('Last good version running — the GPU rejected this version')).toBeVisible({
+    timeout: 5000,
+  });
+  expect(errors).toEqual([]);
+});

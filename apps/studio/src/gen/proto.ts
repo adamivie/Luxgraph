@@ -1885,6 +1885,11 @@ export type ShaderEnableResult = {
 export type ShaderNodeStatus = {
 	/**  Node id. */
 	node: string,
+	/**
+	 *  Host chain of the inline subgraph holding the node (M1c-C1 X1, the `at` of its
+	 *  graph commands); empty (omitted) for a top-level node of the graph.
+	 */
+	at?: string[],
 	/**  The node's type ref (`user.shader:<sha256>`), the `ty` of `shader.enable`. */
 	ty: string,
 	/**
@@ -1920,7 +1925,7 @@ export type ShaderReflectResult = {
  *  shader code editor (07 §8.11, 02 §10.4 F3).
  */
 export type ShaderStatusParams = {
-	/**  Graph id (its top-level shader nodes are reported). */
+	/**  Graph id (its shader nodes are reported, those inside its inline subgraphs included). */
 	graph: string,
 };
 
@@ -1928,7 +1933,10 @@ export type ShaderStatusParams = {
 export type ShaderStatusResult = {
 	/**  The installed epoch's backend. */
 	backend: RenderBackendKind,
-	/**  Every top-level shader node of the graph, in node order. */
+	/**
+	 *  Every shader node of the graph and of its inline subgraphs, in node order, depth first
+	 *  (an inline host's shader nodes follow the host's place in that order).
+	 */
 	nodes: ShaderNodeStatus[],
 };
 

@@ -276,6 +276,34 @@ fn valid_graph_compiles_cleanly() {
     assert!(ci.program.params.slot_ids.iter().any(Option::is_some));
 }
 
+/// E0103 names the node as well as its input (C1 verification §6.7): the user's label when
+/// it has one, else the node type's label, plus the type id.
+#[test]
+fn e0103_names_the_node_and_its_input() {
+    let (doc, st) = stage();
+    let reg = NodeRegistry::builtin();
+    let message = |g: &Graph| -> String {
+        let ci = compile(g, &reg, &doc, &st);
+        ci.program
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "E0103")
+            .map(|d| d.message.to_string())
+            .expect("E0103")
+    };
+    let mut g = graph(&[(1, "lux.fx.brightness@1", json!({}))], &[]);
+    assert_eq!(
+        message(&g),
+        "required input \"in\" of \"Brightness\" (lux.fx.brightness@1) is not connected; node outputs black"
+    );
+    let n = g.nodes.values_mut().next().expect("node");
+    n.label = Some("Dim wash".to_owned());
+    assert_eq!(
+        message(&g),
+        "required input \"in\" of \"Dim wash\" (lux.fx.brightness@1) is not connected; node outputs black"
+    );
+}
+
 #[test]
 fn diagnostics_for_invalid_graphs() {
     let (doc, st) = stage();

@@ -21,7 +21,7 @@ import {
   visuallyHidden,
 } from '@/design';
 
-import { NODE_METRICS, REROUTE_SIZE } from './metrics';
+import { MINIMAP_BOX, NODE_METRICS, REROUTE_SIZE } from './metrics';
 
 /** Category accent of a card (set inline from `categoryLook`). */
 export const accentVar = createVar('node-accent');
@@ -422,14 +422,23 @@ export const minimap = style([
   glassFloating,
   {
     position: 'absolute',
-    right: '12px',
-    bottom: '12px',
-    width: '200px',
-    height: '132px',
+    right: `${String(MINIMAP_BOX.inset)}px`,
+    bottom: `${String(MINIMAP_BOX.inset)}px`,
+    width: `${String(MINIMAP_BOX.w)}px`,
+    height: `${String(MINIMAP_BOX.h)}px`,
     padding: '6px',
     boxSizing: 'border-box',
     borderRadius: vars.radius.lg,
     animation: 'none',
+    transitionProperty: 'opacity, visibility',
+    transitionDuration: vars.motion.duration.base,
+    transitionTimingFunction: vars.motion.easing.release,
+    selectors: {
+      // A card is under it: step aside so the card and its ports stay reachable (C1 §6.3).
+      '&[data-yielded]': { opacity: 0, visibility: 'hidden', pointerEvents: 'none' },
+      [reducedMotionSetting]: { transitionDuration: '0s' },
+    },
+    '@media': { [reducedMotionQuery]: { transitionDuration: '0s' } },
   },
 ]);
 

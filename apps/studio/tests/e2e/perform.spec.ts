@@ -392,6 +392,39 @@ test('the clip thumbnail of a scoped track is framed on its lit pixels (C1)', as
   }
 });
 
+test('a strobing clip leaves a lit poster, not its off phase (C1 §6.1)', async ({ page }) => {
+  // t1's track tap is lit on its first frame only, then black (a strobe's off phase), so the live
+  // canvas is dark when the 2 s poster mark comes: the poster keeps the lit frame.
+  const engine = await startMockEngineServer({ clipSlots: true, trackStrobe: { period: 4, on: 1 } });
+  try {
+    const errors = trackErrors(page);
+    await connect(page, engine);
+    await page.getByRole('radio', { name: 'Clips' }).click();
+    const grid = page.getByRole('table', { name: 'Clip grid' });
+    await grid.getByRole('button', { name: /Drop/ }).click();
+    await expect(page.getByTestId('clip-thumb-t1')).toBeAttached();
+    const litSum = (id: string): Promise<number> =>
+      page.getByTestId(id).evaluate((el) => {
+        if (!(el instanceof HTMLCanvasElement)) return -1;
+        const { data } = el.getContext('2d')?.getImageData(0, 0, el.width, el.height) ?? { data: [] };
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 4) sum += (data[i] ?? 0) + (data[i + 1] ?? 0) + (data[i + 2] ?? 0);
+        return sum;
+      });
+    // The live canvas ends dark (frames 1 and 2 are black).
+    await expect.poll(() => litSum('clip-thumb-t1'), { message: 'the live tile shows the off phase' }).toBe(0);
+    await page.waitForTimeout(2300);
+    await page.keyboard.press('Shift+Escape');
+    await expect(grid.locator('button[data-state="playing"]')).toHaveCount(0);
+    const poster = page.getByTestId('clip-poster-t1-1');
+    await expect(poster).toBeAttached();
+    await expect.poll(() => litSum('clip-poster-t1-1'), { message: 'the poster is the lit frame' }).toBeGreaterThan(0);
+    expect(errors).toEqual([]);
+  } finally {
+    await engine.close();
+  }
+});
+
 test('the floating stage preview collapses with Alt+P per mode', async ({ page, engine }) => {
   await connect(page, engine);
   const pip = page.getByRole('region', { name: 'Stage preview' });

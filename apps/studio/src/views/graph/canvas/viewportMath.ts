@@ -6,7 +6,7 @@
  * Owner: canvas agent.
  */
 
-import { MAX_ZOOM, MIN_ZOOM, type Viewport } from '../graphEditorStore';
+import { LOD_THRESHOLDS, MAX_ZOOM, MIN_ZOOM, type Viewport } from '../graphEditorStore';
 
 export interface Rect {
   readonly x: number;
@@ -51,6 +51,42 @@ export function fitBounds(bounds: Rect, w: number, h: number): Viewport {
   const cx = bounds.x + bounds.w / 2;
   const cy = bounds.y + bounds.h / 2;
   return { x: cx - w / 2 / zoom, y: cy - h / 2 / zoom, zoom };
+}
+
+/** A fitted view may cost at most this much zoom to keep the content clear of a corner overlay. */
+export const CORNER_FIT_MIN_RATIO = 0.6;
+
+/**
+ * {@link fitBounds} that keeps the fitted content clear of an overlay in the canvas's
+ * bottom-right corner (`corner`: its size including its inset from the edges; the minimap).
+ * When the plain fit would put the content's box under the corner, the content is fitted into
+ * the larger of the two clear areas (left of the corner, or above it), unless that costs more
+ * than {@link CORNER_FIT_MIN_RATIO} of the zoom or drops the cards to a coarser level of detail
+ * (full cards to compact, compact to blocks); then the plain fit stands (and the overlay steps
+ * aside instead, `minimapCovers`).
+ */
+export function fitBoundsClear(
+  bounds: Rect,
+  w: number,
+  h: number,
+  corner: { readonly w: number; readonly h: number } | null,
+): Viewport {
+  const full = fitBounds(bounds, w, h);
+  if (corner === null) return full;
+  const [sx0, sy0] = worldToScreen(full, bounds.x, bounds.y);
+  const [sx1, sy1] = worldToScreen(full, bounds.x + bounds.w, bounds.y + bounds.h);
+  const clear = sx1 <= w - corner.w || sy1 <= h - corner.h || sx0 >= w || sy0 >= h;
+  if (clear) return full;
+  const left = fitBounds(bounds, Math.max(1, w - corner.w), h);
+  const above = fitBounds(bounds, w, Math.max(1, h - corner.h));
+  const best = left.zoom >= above.zoom ? left : above;
+  return best.zoom >= full.zoom * CORNER_FIT_MIN_RATIO && lodBand(best.zoom) >= lodBand(full.zoom) ? best : full;
+}
+
+/** Level-of-detail band of a fitted zoom (with the LOD hysteresis margin, so a fit never flaps). */
+function lodBand(zoom: number): number {
+  const margin = 1.05;
+  return zoom >= LOD_THRESHOLDS.full * margin ? 2 : zoom >= LOD_THRESHOLDS.compact * margin ? 1 : 0;
 }
 
 /** The world rectangle visible in a `w × h` canvas, grown by `marginPx` screen pixels. */

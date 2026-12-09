@@ -214,8 +214,7 @@ test('X1: add and wire a node inside an inline subgraph; its thumbnail is live; 
   const src = (await edgeInto(hue)) ? chase : hue;
   const dragged = (): Promise<boolean> => edgeInto(src);
   expect(await dragged()).toBe(false);
-  // Fit with the minimap hidden, so both ports are on screen and not under the minimap.
-  await page.getByRole('button', { name: 'Map', exact: true }).click();
+  // Fit, so both ports are on screen (Fit keeps the graph clear of the minimap).
   await page.getByRole('button', { name: 'Fit', exact: true }).click();
   await dragWire(page, page.locator(`[data-port="${src}|out|out"]`), page.locator(`[data-port="${inv}|in|in"]`));
   await expect.poll(dragged, { message: 'the pointer wire lands inside the subgraph' }).toBe(true);

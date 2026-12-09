@@ -22,3 +22,6 @@ export const SCALAR_STRIP_H = 28;
 
 /** Diameter of a reroute dot. */
 export const REROUTE_SIZE = 12;
+
+/** The minimap's floating panel and its inset from the canvas's right and bottom edges (px). */
+export const MINIMAP_BOX = { w: 200, h: 132, inset: 12 } as const;

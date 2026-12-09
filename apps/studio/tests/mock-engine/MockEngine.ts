@@ -200,6 +200,11 @@ export interface MockEngineOptions {
    * only the frames they emit.
    */
   readonly valuesOnOpen?: boolean;
+  /**
+   * Track taps strobe (clip posters, C1 §6.1): frame `seq` of a track tap is lit only when
+   * `seq % period < on`, the rest are black, like the off phase of a strobing clip.
+   */
+  readonly trackStrobe?: { readonly period: number; readonly on: number };
   /** Patch history ring size in revs (01 §10.9: 2 000). */
   readonly ringSize?: number;
   readonly serverMinor?: number;
@@ -541,7 +546,9 @@ export class MockEngine {
     for (const c of this.conns) {
       for (const [id, st] of c.session?.streams ?? []) {
         if (st.kind !== 'pixels' || (only !== undefined && id !== only)) continue;
-        for (const m of trackTapMessages(this.doc, st.params, id, seq, this.epoch) ?? []) this.sendBinary(m, c);
+        const strobe = this.o.trackStrobe;
+        const dark = strobe !== undefined && seq % strobe.period >= strobe.on;
+        for (const m of trackTapMessages(this.doc, st.params, id, seq, this.epoch, dark) ?? []) this.sendBinary(m, c);
       }
     }
   }

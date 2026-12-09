@@ -83,7 +83,9 @@ describe('node editor panels', () => {
     const toggle = within(gutter).getByRole('button', { name: /Diagnostics/ });
     if (toggle.getAttribute('aria-expanded') !== 'true') fireEvent.click(toggle);
     await waitFor(() => {
-      expect(within(gutter).getByText(/required input "in" is not connected/)).toBeInTheDocument();
+      expect(
+        within(gutter).getByText(/required input "in" of "Brightness" \(lux\.fx\.brightness@1\) is not connected/),
+      ).toBeInTheDocument();
     });
     // Wire n4 (Solid) into n5 through the engine: the diagnostic refetch clears the entry.
     const sync = h.services.host.connection?.sync;
@@ -105,7 +107,9 @@ describe('node editor panels', () => {
     });
     await waitFor(
       () => {
-        expect(within(gutter).queryByText(/required input "in" is not connected/)).toBeNull();
+        expect(
+          within(gutter).queryByText(/required input "in" of "Brightness" \(lux\.fx\.brightness@1\) is not connected/),
+        ).toBeNull();
       },
       { timeout: 3000 },
     );

@@ -21,6 +21,8 @@ export interface StatusChipProps {
   /** Makes the chip a button (click → details panel). */
   readonly onClick?: () => void;
   readonly disabled?: boolean;
+  /** Tooltip (e.g. the full "label value" where a narrow layout hides part of it). */
+  readonly title?: string;
   readonly demoState?: DemoState;
   readonly className?: string;
 }
@@ -34,6 +36,7 @@ export function StatusChip({
   source,
   onClick,
   disabled = false,
+  title,
   demoState,
   className,
 }: StatusChipProps) {
@@ -50,8 +53,12 @@ export function StatusChip({
       <span className={css.glyph} aria-hidden="true">
         {STATE_GLYPHS[state]}
       </span>
-      <span>{label}</span>
-      {value !== undefined && <span className={css.value}>{value}</span>}
+      <span data-part="label">{label}</span>
+      {value !== undefined && (
+        <span className={css.value} data-part="value">
+          {value}
+        </span>
+      )}
     </>
   );
   const common = {
@@ -59,6 +66,7 @@ export function StatusChip({
     'data-state': state,
     'data-demo-state': demoState,
     'data-disabled': flag(disabled),
+    ...(title === undefined ? {} : { title }),
   };
   return onClick === undefined ? (
     <span {...common}>{content}</span>
