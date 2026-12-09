@@ -248,6 +248,33 @@ impl<'a> FrameEncoder<'a> {
         }
     }
 
+    /// Diagnostics (`LUX_GPU_SPLIT_PROFILE`): submits everything recorded so far as its own
+    /// command buffer, waits until the GPU has finished it, and continues in a fresh command
+    /// encoder. Returns the host time from that submit to its completion (`None` in a timed
+    /// tick, whose timestamp queries span the one command buffer: nothing is split). Blocks:
+    /// never on a measured tick.
+    pub fn split(&mut self, queue: &wgpu::Queue) -> Option<std::time::Duration> {
+        if self.timer.is_some() {
+            return None;
+        }
+        if let Some(pass) = self.pass.take() {
+            driver(|| drop(pass));
+        }
+        let device = self.device;
+        let fresh = driver(|| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lux.frame.split"),
+            })
+        });
+        let done = std::mem::replace(&mut self.raw, fresh);
+        Some(driver(|| {
+            let t = std::time::Instant::now();
+            queue.submit(Some(done.finish()));
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            t.elapsed()
+        }))
+    }
+
     /// Finish and submit; pending `map_buffer_on_submit` readbacks start now; non-blocking
     /// `poll` drives callbacks of earlier ticks. Never waits.
     pub fn submit(mut self, queue: &wgpu::Queue) {

@@ -149,6 +149,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/macos_quiet.py wait --timeout 5400 --label "the engine bench" --out bench/quiet-wait.json --markdown bench/quiet.md
+      # Host-speed reference (diagnostic, never a gate; docs/dev/PERF.md): the adapter's
+      # bandwidth and round trip right before and after the bench, next to its results.
+      - name: Host-speed reference before the bench
+        if: ${{ !cancelled() && runner.os == 'macOS' && (matrix.require || steps.probe.outputs.class == 'hardware' || steps.probe.outputs.class == 'virtual') }}
+        run: .github/scripts/host_speed.sh ./target/release/lux-engine bench before
       - name: Bench (60 Hz, projects and 100 k / 250 k / 1 M-pixel rigs)
         if: matrix.require || (steps.probe.outputs.class == 'hardware' || steps.probe.outputs.class == 'virtual')
         shell: bash
@@ -169,6 +174,26 @@ jobs:
         run: |
           ./target/release/lux-engine --log warn bench --adapter-profile --gpu auto \
             --json bench/adapter-profile.json --markdown bench/adapter-profile.md
+      - name: Host-speed reference after the bench
+        if: ${{ !cancelled() && runner.os == 'macOS' && (matrix.require || steps.probe.outputs.class == 'hardware' || steps.probe.outputs.class == 'virtual') }}
+        run: .github/scripts/host_speed.sh ./target/release/lux-engine bench after
+      # Diagnostic, never a gate: where the GPU frame goes on an adapter without timestamp
+      # queries. Every tick is split into one waited submit per graph instance, the mixer and
+      # the colour path (LUX_GPU_SPLIT_PROFILE, docs/dev/PERF.md); its scenarios are not
+      # measurements and their verdicts are discarded.
+      - name: GPU frame split profile (diagnostic)
+        if: ${{ !cancelled() && runner.os == 'macOS' && (matrix.require || steps.probe.outputs.class == 'hardware' || steps.probe.outputs.class == 'virtual') }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          LUX_GPU_SPLIT_PROFILE=1 ./target/release/lux-engine --log info bench \
+            --rig 100000 --rig 1000000 --seconds 25 --warmup 2 \
+            --json bench/split-bench.json --markdown bench/split-bench.md > bench/split.log 2>&1 || true
+          {
+            echo '**GPU frame split profile** (diagnostic, not a gate; one waited submit per segment, host-timed median / p90; subtract `empty`):'
+            echo
+            sed -e 's/\x1b\[[0-9;]*m//g' bench/split.log | grep -o 'gpu split profile.*' | sed 's/^/- /'
+          } > bench/split.md
       - name: Other macOS jobs during the measurement
         if: ${{ always() && runner.os == 'macOS' && hashFiles('bench/quiet-wait.json') != '' }}
         env:
@@ -188,7 +213,10 @@ jobs:
           cat bench/quiet.md >> "$GITHUB_STEP_SUMMARY" || true
           cat bench/bench.md >> "$GITHUB_STEP_SUMMARY" || true
           echo >> "$GITHUB_STEP_SUMMARY"
+          cat bench/host-speed.md >> "$GITHUB_STEP_SUMMARY" || true
           cat bench/adapter-profile.md >> "$GITHUB_STEP_SUMMARY" || true
+          echo >> "$GITHUB_STEP_SUMMARY"
+          cat bench/split.md >> "$GITHUB_STEP_SUMMARY" || true
       - name: Upload the report
         if: always()
         uses: actions/upload-artifact@v4
@@ -233,6 +261,12 @@ jobs:
       - name: Install Chromium for Playwright
         run: pnpm -C apps/studio exec playwright install chromium
       - run: mkdir -p studio-gpu-perf
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: lux-engine-release-macos-15
+          path: engine-bin
+      - run: chmod +x engine-bin/lux-engine || true
       # Self-contention (docs/dev/PERF.md): every earlier run overlapped 4-10 of this
       # repository's own macOS jobs, which share the VM host and its GPU. Wait (at most 30 min)
       # until none is running; on timeout measure anyway and record it. Budgets unchanged.
@@ -241,6 +275,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/macos_quiet.py wait --timeout 5400 --label "the 3D preview" --out studio-gpu-perf/quiet-wait.json --markdown studio-gpu-perf/quiet.md
+      - name: Host-speed reference before the 3D preview
+        if: ${{ !cancelled() && hashFiles('engine-bin/lux-engine') != '' }}
+        run: .github/scripts/host_speed.sh engine-bin/lux-engine studio-gpu-perf before
       - name: 3D preview at 1 M pixels (Playwright config gpu-perf)
         env:
           LUX_GPU_PERF_HEADED: '1'
@@ -257,6 +294,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/macos_quiet.py overlap --since "$(jq -r .measurement_started_at studio-gpu-perf/quiet-wait.json)" --label "the 3D preview" --out studio-gpu-perf/quiet-overlap.json --markdown studio-gpu-perf/quiet.md
+      - name: Host-speed reference after the 3D preview
+        if: ${{ !cancelled() && hashFiles('engine-bin/lux-engine') != '' }}
+        run: .github/scripts/host_speed.sh engine-bin/lux-engine studio-gpu-perf after
       - name: Job summary
         if: always()
         run: |
@@ -307,6 +347,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/macos_quiet.py wait --timeout 5400 --label "the combined run" --out studio-gpu-perf-live/quiet-wait.json --markdown studio-gpu-perf-live/quiet.md
+      - name: Host-speed reference before the combined run
+        if: ${{ !cancelled() }}
+        run: .github/scripts/host_speed.sh engine-bin/lux-engine studio-gpu-perf-live before
       - name: 3D preview + engine at 1 M pixels (Playwright config gpu-perf, live scenario)
         env:
           LUX_GPU_PERF_LIVE: '1'
@@ -322,6 +365,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/macos_quiet.py overlap --since "$(jq -r .measurement_started_at studio-gpu-perf-live/quiet-wait.json)" --label "the combined run" --out studio-gpu-perf-live/quiet-overlap.json --markdown studio-gpu-perf-live/quiet.md
+      - name: Host-speed reference after the combined run
+        if: ${{ !cancelled() }}
+        run: .github/scripts/host_speed.sh engine-bin/lux-engine studio-gpu-perf-live after
       - name: Job summary
         if: always()
         run: cat studio-gpu-perf-live/*.md >> "$GITHUB_STEP_SUMMARY" || true

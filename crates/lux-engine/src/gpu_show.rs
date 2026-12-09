@@ -619,6 +619,73 @@ impl GpuTickTiming {
     ];
 }
 
+/// `LUX_GPU_SPLIT_PROFILE=1` (diagnostics, never a measured run): where a tick's GPU time
+/// goes on an adapter without timestamp queries. Each tick submits an empty command buffer
+/// (the round-trip floor), then every graph instance, the mixer (with its inserts and the
+/// master epilogue) and the GPU colour path as separate command buffers, waiting for each;
+/// the host times from submit to completion are logged every [`SplitProfile::EVERY`] ticks
+/// as median / p90 per segment, with its dispatches. Subtract the empty round trip.
+#[derive(Debug)]
+struct SplitProfile {
+    /// Segment names: `empty`, `instance <i>`…, `mixer`, `colour`.
+    names: Vec<String>,
+    /// Per segment: (ms, dispatches) samples since the last log.
+    samples: Vec<Vec<(f64, u32)>>,
+    ticks: u32,
+}
+
+impl SplitProfile {
+    const EVERY: u32 = 240;
+
+    fn from_env(instances: usize) -> Option<Self> {
+        if std::env::var("LUX_GPU_SPLIT_PROFILE").ok().as_deref() != Some("1") {
+            return None;
+        }
+        let mut names = vec!["empty".to_owned()];
+        names.extend((0..instances).map(|i| format!("instance {i}")));
+        names.push("mixer".to_owned());
+        names.push("colour".to_owned());
+        let samples = vec![Vec::new(); names.len()];
+        tracing::warn!(
+            "LUX_GPU_SPLIT_PROFILE=1: every GPU tick is split and waited on (diagnostics)"
+        );
+        Some(Self {
+            names,
+            samples,
+            ticks: 0,
+        })
+    }
+
+    fn add(&mut self, segment: usize, t: Option<std::time::Duration>, dispatches: u32) {
+        if let (Some(t), Some(v)) = (t, self.samples.get_mut(segment)) {
+            v.push((t.as_secs_f64() * 1e3, dispatches));
+        }
+    }
+
+    fn tick(&mut self, pixels: u32) {
+        self.ticks += 1;
+        if !self.ticks.is_multiple_of(Self::EVERY) {
+            return;
+        }
+        let mut line = format!("gpu split profile ({pixels} px, {} ticks):", Self::EVERY);
+        for (name, v) in self.names.iter().zip(&mut self.samples) {
+            if v.is_empty() {
+                continue;
+            }
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize].0;
+            let d = v[v.len() / 2].1;
+            line.push_str(&format!(
+                " | {name}: {:.3} / {:.3} ms, {d} disp",
+                q(0.5),
+                q(0.9)
+            ));
+            v.clear();
+        }
+        tracing::info!("{line}");
+    }
+}
+
 /// Master downloads that completed since the last call (seen after this tick's poll), by
 /// ticks since their submit: `[1, 2, 3, ≥4]` ([`GpuTickTiming::done_age`]). Downloads complete
 /// in issue order; `observed` is the newest issue number seen complete or already consumed.
@@ -711,6 +778,9 @@ pub struct GpuShow {
     /// The tick's storage-buffer clears and copies as dispatches in its shared compute pass,
     /// not blit encoders (`None` when the device rejected the kernels: blit commands).
     buffer_ops: Option<lux_render::gpu::buffer_ops::BufferOps>,
+    /// Diagnostics only (`LUX_GPU_SPLIT_PROFILE=1`): every tick is split into one blocking
+    /// submit per segment, timed (see [`SplitProfile`]). Never set by a measured run.
+    split: Option<SplitProfile>,
     /// The GPU colour path (04 §5.10; `None` below `color.gpu_threshold` or when the plan
     /// keeps the CPU colour pass).
     color: Option<Box<ColorPath>>,
@@ -1277,7 +1347,8 @@ impl GpuShow {
             // One encoder: state gathers (first tick only), graphs, mixer (with its inserts) +
             // epilogue, downloads (D7).
             let timer = match (timed, self.timer.as_mut()) {
-                (Some(frame), Some(t)) => {
+                // A split tick is never timed (its timestamps would span command buffers).
+                (Some(frame), Some(t)) if self.split.is_none() => {
                     t.poll();
                     t.begin(frame);
                     Some(t)
@@ -1287,6 +1358,9 @@ impl GpuShow {
             let mut enc = FrameEncoder::timed(&self.ctx.device, timer);
             if let Some(ops) = self.buffer_ops.as_mut() {
                 enc = enc.with_buffer_ops(ops);
+            }
+            if let Some(sp) = self.split.as_mut() {
+                sp.add(0, enc.split(queue), 0);
             }
             t_encoder = std::time::Instant::now();
             if self.gathers_pending {
@@ -1306,8 +1380,13 @@ impl GpuShow {
                 enc.instance = u32::try_from(i).unwrap_or(UNTRACKED);
                 match inst {
                     GpuInstance::Kernels(g) if needed => {
+                        let d0 = enc.dispatches;
                         g.record(&mut enc);
                         *blank = false;
+                        if let Some(sp) = self.split.as_mut() {
+                            let d = enc.dispatches - d0;
+                            sp.add(1 + i, enc.split(queue), d);
+                        }
                     }
                     GpuInstance::Upload if needed => *blank = false,
                     _ if *blank => {}
@@ -1324,6 +1403,7 @@ impl GpuShow {
             if let Some(w) = track_taps.as_deref() {
                 self.taps.assign(w, fx.time.dt);
             }
+            let d0 = enc.dispatches;
             self.mixer.record_tapped(
                 &mut enc,
                 &mut InsertKernels {
@@ -1332,6 +1412,10 @@ impl GpuShow {
                 },
                 &mut self.taps.recorder(),
             );
+            if let Some(sp) = self.split.as_mut() {
+                let d = enc.dispatches - d0;
+                sp.add(1 + self.instances.len(), enc.split(queue), d);
+            }
             if let Some(out) = self.mixer.output() {
                 if issue_master {
                     self.ring
@@ -1345,8 +1429,13 @@ impl GpuShow {
                     // 04 §5.10: pass A, limiter, pass B after the master is final, then the
                     // arena (and the limiter state) download.
                     ctick.limiter.adopt(&c.color.plan().power);
+                    let d0 = enc.dispatches;
                     c.color
                         .record(&mut enc, queue, slots, ctick.dt, ctick.limiter);
+                    if let Some(sp) = self.split.as_mut() {
+                        let d = enc.dispatches - d0;
+                        sp.add(2 + self.instances.len(), enc.split(queue), d);
+                    }
                     let (arena, gains) = c.color.readback_sources();
                     let tag = Epoch(c.tag);
                     if c.color.estimates() {
@@ -1374,6 +1463,9 @@ impl GpuShow {
             }
             dispatches = enc.dispatches;
             passes = enc.passes;
+            if let Some(sp) = self.split.as_mut() {
+                sp.tick(self.pixels);
+            }
             t_record = std::time::Instant::now();
             enc.submit(queue);
             self.stats.submitted += 1;
@@ -2826,6 +2918,7 @@ pub fn build(
                     None
                 }
             },
+            split: SplitProfile::from_env(n),
             color,
             pack,
             master_gen: 0,

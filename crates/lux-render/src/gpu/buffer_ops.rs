@@ -336,10 +336,12 @@ mod tests {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         enc.copy_buffer_to_buffer(b, 0, &staging, 0, b.size());
         ctx.queue.submit(Some(enc.finish()));
-        map_read_blocking(&ctx.device, &staging)
-            .expect("map")
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        let bytes = map_read_blocking(&ctx.device, &staging).expect("map");
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect()
     }
 

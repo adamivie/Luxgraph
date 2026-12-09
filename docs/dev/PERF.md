@@ -357,6 +357,25 @@ zero-alloc, studio and desktop, the desktop bundle) starts with `macos_quiet.py 
 waits, for at most 30 min, while a gpu-perf job is measuring (in progress, its quiet wait
 completed). A measuring job never waits for a yielding one and a yielding job never waits for
 one still in its quiet wait, so neither can wait for the other.
+`overlap` counts a job from the end of its yield step: a job that yielded through the whole
+window was idle, polling the API, and is not listed.
+
+**Host-speed reference.** Repository jobs are not the only load: the 3D preview of a320cb1
+had no repository job active in its window and still measured bloom p95 / p50 of 3.4–4.6,
+while the engine bench of the same run found 812-pixel frames completing 2–4 ticks late.
+Every measuring job therefore runs `.github/scripts/host_speed.sh` (the adapter profile's
+kernel and copy GB/s, empty submit round trip, per-pass and per-submit cost) right before
+and right after its measurement and prints it next to the results (`host-speed.md`). It is
+evidence of the host's speed for that run, never an input: no budget is normalised, scaled
+or relaxed with it.
+
+**GPU frame split profile.** `LUX_GPU_SPLIT_PROFILE=1` makes every GPU tick submit an empty
+command buffer, then each graph instance, the mixer (inserts and master epilogue included)
+and the GPU colour path as separate command buffers, waiting for each, and logs the median
+/ p90 host time per segment with its dispatch count every 240 ticks (`gpu split profile`).
+It attributes the GPU frame on adapters without timestamp queries; subtract `empty`. The
+engine job runs it after the bench as a diagnostic step (`split.md`); its scenarios are not
+measurements.
 There is no repository-wide concurrency group instead: GitHub cancels a pending job when a
 newer one joins the same group, which would cancel other branches' runs. Neither lever retries
 a measurement or picks the best of several; load from other tenants of the host stays

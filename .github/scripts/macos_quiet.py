@@ -100,6 +100,19 @@ def waiting(j):
     return any(s.get("name") == WAIT_STEP and s.get("status") == "in_progress" for s in j.get("steps", []))
 
 
+YIELD_STEP = "Yield to GPU measurements"
+
+
+def active_from(j, until):
+    """When the job started working: after its yield step (idle, polling the API) if it has
+    one, else when it started."""
+    s = ts(j["started_at"])
+    for st in j.get("steps", []):
+        if st.get("name") == YIELD_STEP:
+            return max(s, ts(st.get("completed_at")) or until)
+    return s
+
+
 def describe(run, j, since=None, until=None):
     d = {
         "job": j["name"],
@@ -112,7 +125,7 @@ def describe(run, j, since=None, until=None):
         "runner": j.get("runner_name"),
     }
     if since is not None:
-        s, e = ts(j["started_at"]), ts(j.get("completed_at")) or until
+        s, e = active_from(j, until), ts(j.get("completed_at")) or until
         d["overlap_s"] = round(max(0.0, (min(e, until) - max(s, since)).total_seconds()))
     return d
 
@@ -281,7 +294,7 @@ def overlap(args):
         for run, j in jobs_of_runs(runs(created=">=" + day_before.strftime("%Y-%m-%dT%H:%M:%SZ"))):
             if not macos(j) or is_me(run, j) or not j.get("runner_name") or not j.get("started_at"):
                 continue
-            s, e = ts(j["started_at"]), ts(j.get("completed_at")) or until
+            s, e = active_from(j, until), ts(j.get("completed_at")) or until
             if s < until and e > since:
                 found.append(describe(run, j, since, until))
         error = None
