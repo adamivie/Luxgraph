@@ -460,8 +460,12 @@ mod tests {
         assert_eq!(pixel_units([0.001, 0.0, 0.0, 0.0], 20.0), 1);
         assert_eq!(pixel_units([1.0; 4], 2000.0), MAX_PIXEL_UNITS);
         assert_eq!(pixel_units([f32::NAN, 0.0, 0.0, 0.0], 20.0), 0);
-        assert_eq!(sum_ma(320), 20.0);
-        assert_eq!(sum_ma((3u64 << 32) | 16), 3.0 * HI_WORD_MA + 1.0);
+        // Exact by construction (multiples of 1/16 mA and of 2²⁸ mA): compare bit patterns.
+        assert_eq!(sum_ma(320).to_bits(), 20.0f32.to_bits());
+        assert_eq!(
+            sum_ma((3u64 << 32) | 16).to_bits(),
+            (3.0 * HI_WORD_MA + 1.0).to_bits()
+        );
     }
 
     #[test]
