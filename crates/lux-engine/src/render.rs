@@ -599,6 +599,11 @@ impl Renderer {
         {
             flags |= FrameFlags::GPU_HELD;
         }
+        if let Some(g) = gpu.as_ref() {
+            let t = g.tick_timing();
+            stats.gpu_section_ns = t.phase_ns;
+            stats.gpu_dispatches = t.dispatches;
+        }
 
         // 7½. `node_tap` previews (01-10): subscribed taps only, after the master's last use.
         if !show.node_taps.is_empty()

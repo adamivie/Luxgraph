@@ -87,6 +87,11 @@ pub struct FrameStats {
     pub other_nodes_ns: u32,
     /// Flags.
     pub flags: FrameFlags,
+    /// GPU backend: host wall time of the GPU tick's sections (controls, encoder, record,
+    /// submit, consume; diagnostics, not on the telemetry wire). Zero on the CPU backend.
+    pub gpu_section_ns: [u32; 5],
+    /// GPU backend: compute dispatches recorded this tick (0 on the CPU backend).
+    pub gpu_dispatches: u32,
 }
 
 impl FrameStats {
@@ -112,6 +117,8 @@ impl FrameStats {
             }; MAX_NODE_TIMINGS],
             other_nodes_ns: 0,
             flags: FrameFlags::empty(),
+            gpu_section_ns: [0; 5],
+            gpu_dispatches: 0,
         }
     }
 

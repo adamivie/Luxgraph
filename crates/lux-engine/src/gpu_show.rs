@@ -492,6 +492,23 @@ pub struct GpuTickStats {
     pub lost: u64,
 }
 
+/// Host-side wall time of the last [`GpuShow::render`] call, split by section
+/// (diagnostics; the bench reports it to locate where a slow tick spends its time).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuTickTiming {
+    /// ns per section, in [`GpuTickTiming::SECTIONS`] order.
+    pub phase_ns: [u32; 5],
+    /// Compute dispatches recorded into the tick's command buffer.
+    pub dispatches: u32,
+}
+
+impl GpuTickTiming {
+    /// Section names: CPU controls and instance setup; command-encoder creation; recording
+    /// (graphs, mixer, readback copies); queue submit (plus the wait when synchronous);
+    /// download consume, unpack, meters and taps.
+    pub const SECTIONS: [&'static str; 5] = ["controls", "encoder", "record", "submit", "consume"];
+}
+
 /// The GPU half of one epoch (see the module docs).
 #[derive(Debug)]
 pub struct GpuShow {
@@ -522,6 +539,7 @@ pub struct GpuShow {
     /// Track preview taps (M1c A2 E7): strip outputs downloaded for `tap: "track"` streams.
     taps: TrackTaps,
     stats: GpuTickStats,
+    tick_timing: GpuTickTiming,
     /// Per-pixel state gathers of a topology change, recorded once at the start of the
     /// first tick (see the module docs).
     gathers: Box<[StateGather]>,
@@ -625,6 +643,12 @@ impl GpuShow {
         self.stats
     }
 
+    /// Host-side section timing of the last tick.
+    #[must_use]
+    pub fn tick_timing(&self) -> GpuTickTiming {
+        self.tick_timing
+    }
+
     /// Per-pixel state gathers this half carries (`0` unless it was built for a topology
     /// change with remapped GPU state), and whether they are still to be recorded.
     #[must_use]
@@ -684,8 +708,10 @@ impl GpuShow {
             // Hold the last good frame; Control recompiles for the CPU (01 §8.4).
             self.stats.lost += 1;
             self.stats.held += 1;
+            self.tick_timing = GpuTickTiming::default();
             return self.master.view();
         }
+        let t_start = std::time::Instant::now();
         let GpuTick {
             runtimes,
             store,
@@ -786,6 +812,7 @@ impl GpuShow {
 
         // One encoder: state gathers (first tick only), graphs, mixer (with its inserts) +
         // epilogue, downloads (D7).
+        let t_cpu = std::time::Instant::now();
         let timer = match (timed, self.timer.as_mut()) {
             (Some(frame), Some(t)) => {
                 t.poll();
@@ -795,6 +822,7 @@ impl GpuShow {
             _ => None,
         };
         let mut enc = FrameEncoder::timed(&self.ctx.device, timer);
+        let t_encoder = std::time::Instant::now();
         if self.gathers_pending {
             for g in &self.gathers {
                 g.record(&mut enc);
@@ -836,6 +864,8 @@ impl GpuShow {
         if let (Some(ring), Some(buf)) = (self.meter_ring.as_mut(), self.mixer.meter_buffer()) {
             ring.issue(&mut enc.encoder, buf, self.epoch);
         }
+        let dispatches = enc.dispatches;
+        let t_record = std::time::Instant::now();
         enc.submit(queue);
         self.stats.submitted += 1;
         if self.latency == Latency::Synchronous {
@@ -846,6 +876,7 @@ impl GpuShow {
             });
         }
 
+        let t_submit = std::time::Instant::now();
         // Newest completed download → CPU master (else hold).
         let mut consumed = self.ring.try_consume(self.epoch, &mut self.scratch);
         if self.latency == Latency::Synchronous {
@@ -883,6 +914,20 @@ impl GpuShow {
         if let Some(w) = track_taps {
             self.taps.publish(w, mixer);
         }
+        let t_end = std::time::Instant::now();
+        let ns = |a: std::time::Instant, b: std::time::Instant| {
+            u32::try_from(b.saturating_duration_since(a).as_nanos()).unwrap_or(u32::MAX)
+        };
+        self.tick_timing = GpuTickTiming {
+            phase_ns: [
+                ns(t_start, t_cpu),
+                ns(t_cpu, t_encoder),
+                ns(t_encoder, t_record),
+                ns(t_record, t_submit),
+                ns(t_submit, t_end),
+            ],
+            dispatches,
+        };
         self.master.view()
     }
 
@@ -1941,6 +1986,7 @@ pub fn build(
             have_meters: false,
             taps,
             stats: GpuTickStats::default(),
+            tick_timing: GpuTickTiming::default(),
             gathers_pending: !gathers.is_empty(),
             gathers: gathers.into_boxed_slice(),
             timer: GpuTimer::new(&cx.ctx.device, &cx.ctx.queue, show.epoch),

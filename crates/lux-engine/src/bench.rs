@@ -282,6 +282,11 @@ pub struct Window {
     pub graphs_ms: Dist,
     /// Colour pass and output encode, ms.
     pub color_ms: Dist,
+    /// GPU backend: host wall time of each section of the GPU tick, ms, keyed by section
+    /// (`controls`, `encoder`, `record`, `submit`, `consume`; empty on the CPU backend).
+    pub gpu_section_ms: std::collections::BTreeMap<String, Dist>,
+    /// GPU backend: compute dispatches per tick.
+    pub gpu_dispatches: Dist,
     /// Seconds covered (deadlines × period).
     pub seconds: f64,
 }
@@ -753,6 +758,8 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
     let period_ns = period_ms * 1.0e6;
     let (mut tick, mut late, mut gpu, mut graphs, mut color) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut sections: [Vec<f64>; 5] = Default::default();
+    let mut dispatches = Vec::new();
     let mut prev: Option<u64> = None;
     for s in frames {
         let k = s.frame.0;
@@ -784,6 +791,12 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
         }
         graphs.push(f64::from(s.phase_ns[lux_core::rt::stats::Phase::Graphs as usize]) / 1.0e6);
         color.push(f64::from(s.phase_ns[lux_core::rt::stats::Phase::Color as usize]) / 1.0e6);
+        if s.gpu_dispatches > 0 {
+            for (v, ns) in sections.iter_mut().zip(s.gpu_section_ns) {
+                v.push(f64::from(ns) / 1.0e6);
+            }
+            dispatches.push(f64::from(s.gpu_dispatches));
+        }
     }
     w.deadlines = w.ticks + w.skipped;
     w.missed = w.skipped + w.missed_slow_tick + w.missed_late_wake;
@@ -802,6 +815,15 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
     w.gpu_ms = Dist::of(gpu);
     w.graphs_ms = Dist::of(graphs);
     w.color_ms = Dist::of(color);
+    if !dispatches.is_empty() {
+        for (name, v) in crate::gpu_show::GpuTickTiming::SECTIONS
+            .iter()
+            .zip(sections)
+        {
+            w.gpu_section_ms.insert((*name).to_owned(), Dist::of(v));
+        }
+    }
+    w.gpu_dispatches = Dist::of(dispatches);
     w
 }
 
@@ -922,6 +944,37 @@ pub fn markdown(r: &BenchReport) -> String {
         );
     }
     let _ = writeln!(s);
+    if r.scenarios
+        .iter()
+        .any(|sc| sc.measured.gpu_dispatches.n > 0)
+    {
+        let names = crate::gpu_show::GpuTickTiming::SECTIONS;
+        let _ = writeln!(
+            s,
+            "Where the tick goes (p50 / p99 ms; host wall time of the GPU tick's sections, then \
+             the colour pass):\n"
+        );
+        let mut head = String::from("| Scenario | Dispatches |");
+        for n in names {
+            let _ = write!(head, " {n} |");
+        }
+        let _ = writeln!(s, "{head} colour |");
+        let _ = writeln!(s, "|---|---:|{}---:|", "---:|".repeat(names.len()));
+        for sc in &r.scenarios {
+            let m = &sc.measured;
+            if m.gpu_dispatches.n == 0 {
+                continue;
+            }
+            let mut row = format!("| {} | {:.0} |", sc.name, m.gpu_dispatches.p50);
+            for n in names {
+                if let Some(d) = m.gpu_section_ms.get(n) {
+                    let _ = write!(row, " {:.2} / {:.2} |", d.p50, d.p99);
+                }
+            }
+            let _ = writeln!(s, "{row} {:.2} / {:.2} |", m.color_ms.p50, m.color_ms.p99);
+        }
+        let _ = writeln!(s);
+    }
     for sc in &r.scenarios {
         let failed: Vec<&Check> = sc.checks.iter().filter(|c| !c.pass).collect();
         if !failed.is_empty() {
