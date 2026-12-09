@@ -272,10 +272,13 @@ pub fn map_read_blocking(
         Ok(Ok(())) => {}
         _ => return Err(GpuValidationError::DeviceLost),
     }
-    let out = buffer
-        .get_mapped_range(..)
-        .map_err(|e| GpuValidationError::Internal(e.to_string()))?
-        .to_vec();
+    let out = super::device::with_mapped_view(|| {
+        buffer
+            .get_mapped_range(..)
+            .map(|v| v.to_vec())
+            .map_err(|e| GpuValidationError::Internal(e.to_string()))
+    })
+    .ok_or(GpuValidationError::DeviceLost)??;
     buffer.unmap();
     Ok(out)
 }

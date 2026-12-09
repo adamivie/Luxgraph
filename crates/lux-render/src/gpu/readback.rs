@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lux_core::Epoch;
 
+use super::device::with_mapped_view;
 use super::frame::{ALPHA_BYTES_PER_PIXEL, GpuFrame, RGBW_BYTES_PER_PIXEL};
 use super::rt::driver;
 
@@ -256,6 +257,24 @@ impl ReadbackRing {
         self.issue_parts(enc, &[(src, len)], epoch);
     }
 
+    /// [`issue`](Self::issue) of the first `len` bytes of `src` (a frame smaller than its
+    /// buffer). Returns `false` if skipped (ring busy).
+    pub fn issue_len(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::Buffer,
+        len: u64,
+        epoch: Epoch,
+    ) -> bool {
+        self.issue_parts(enc, &[(src, len)], epoch)
+    }
+
+    /// `true` if an entry is free, so the next issue is recorded.
+    #[must_use]
+    pub fn has_free(&self) -> bool {
+        self.free_entry().is_some()
+    }
+
     /// Records copies of two buffers packed back to back (`(buffer, bytes)` each; the
     /// timestamp readback's tags and resolved queries). Returns `false` if skipped (ring busy).
     pub fn issue_two(
@@ -368,13 +387,16 @@ impl ReadbackRing {
         let entry = &self.entries[b];
         let n = dst.len().min(self.bytes as usize);
         let t_copy = std::time::Instant::now();
-        let ok = driver(|| match entry.buffer.get_mapped_range(..) {
-            Ok(view) => {
-                dst[..n].copy_from_slice(&view[..n]);
-                true
-            }
-            Err(_) => false,
-        });
+        let ok = with_mapped_view(|| {
+            driver(|| match entry.buffer.get_mapped_range(..) {
+                Ok(view) => {
+                    dst[..n].copy_from_slice(&view[..n]);
+                    true
+                }
+                Err(_) => false,
+            })
+        })
+        .unwrap_or(false);
         let t_unmap = std::time::Instant::now();
         Self::release(entry, true);
         let t_done = std::time::Instant::now();

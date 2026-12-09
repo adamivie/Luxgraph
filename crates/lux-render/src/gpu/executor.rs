@@ -20,7 +20,7 @@
 //! | `Control`, `Cpu`, `CpuKernel` | run by the CPU runtime before `record`; nothing to encode |
 //! | `ComposeParams` | upload of the staged uniform block ([`uniforms_mut`](GpuGraphRuntime::uniforms_mut)) and [`FrameUniform`] |
 //! | `Upload` | staged CPU frame/field ([`staging_mut`](GpuGraphRuntime::staging_mut)) → GPU resource |
-//! | `GpuPass` | the node's [`GpuPass`] recorder |
+//! | `GpuPass` | the node's [`GpuPass`] recorder ([`GpuPass::stage`] sees this tick's derived values first) |
 //! | `GpuKernel` | one dispatch with prebuilt bind groups |
 //! | `Clear` | whole-resource clear (the plan orders it before every write of the resource, so clearing the domain complement and clearing everything give the same frame) |
 //! | `Fill` | control register ([`controls_mut`](GpuGraphRuntime::controls_mut)) broadcast into a frame, α = 1 (CPU `fill`) |
@@ -253,6 +253,14 @@ pub trait GpuPass: Send + std::fmt::Debug {
     fn record_with(&mut self, enc: &mut FrameEncoder<'_>, parity: usize) {
         let _ = parity;
         self.record(enc);
+    }
+
+    /// Called right before this frame's [`record_with`](Self::record_with) with the
+    /// instance's staged derived values (what the nodes' CPU control parts wrote this tick),
+    /// for passes whose recorded work depends on them (e.g. how many simulation steps
+    /// `gen.fire` dispatches). RT: must not allocate. Default: nothing.
+    fn stage(&mut self, derived: &[f32]) {
+        let _ = derived;
     }
 }
 
@@ -1802,6 +1810,7 @@ impl GpuRecorder for GpuGraphRuntime {
                     enc.owner = node;
                     let parity = self.parity;
                     if let Some((_, pass)) = self.passes.iter_mut().find(|(n, _)| *n == node) {
+                        pass.stage(&self.derived);
                         pass.record_with(enc, parity);
                     }
                 }

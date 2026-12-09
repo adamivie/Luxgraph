@@ -49,12 +49,14 @@ open: the numbers include its overhead, and GPU frame times come from timestamp 
 
 **The rigs.** `--rig N` copies `--rig-content` (default neon-garden: plasma, hue shift,
 a linked subgraph, `fx.trails` feedback, blur, field→texture projection, two WGSL shader
-nodes, an insert chain, a return bus with an insert, scoped tracks, and the CPU-only
-`gen.fire`) onto a generated stage: 128 × 128 matrices tagged `matrix` and 1 000-pixel lines
+nodes, an insert chain, a return bus with an insert, scoped tracks, and `gen.fire`) onto a generated stage: 128 × 128 matrices tagged `matrix` and 1 000-pixel lines
 tagged `roofline` (about 1/16 of the pixels), exactly N pixels, every pixel patched to DDP so
-the colour pass and output encode run for all of them. neon-garden's `gen.fire` has no GPU
-lowering: its instance runs on the CPU and is uploaded each tick (the report lists this
-`I01-GPU-FALLBACK`); it is part of the content on purpose (a real show mixes both).
+the colour pass and output encode run for all of them. neon-garden's `gen.fire` is a CPU
+node with a GPU lowering (`gpu/fire_pass.rs`: one invocation per strand and step, its heat in a
+per-pixel state buffer); only its few control scalars are computed on the CPU, so the content
+runs wholly on the GPU and the report lists no `I01-GPU-FALLBACK`. Before that lowering the
+fire instance ran its whole frame on the CPU and uploaded it each tick (about 20 B/px, which
+cost ~19 / 42 ms p50 / p99 of `controls` at 1 M px on macOS 15).
 
 ### Reading the report
 
@@ -70,7 +72,7 @@ Per scenario, for the measured window (and separately for the warm-up):
 | `held` | ticks that presented the previous GPU frame (`FrameFlags::GPU_HELD`): the newest master download had not completed. Render never waits for the GPU (01 §8.4), so this is how a GPU slower than 60 Hz shows up |
 | `gpu_behind` | ticks that submitted no GPU work because every master download was still in flight (backpressure, `FrameFlags::GPU_BEHIND`). Such a tick has nothing new to present, so it is also held |
 | `fresh_fps` | `(ticks − held) / seconds`: the rate of new frames reaching the colour pass |
-| `gpu_section_ms` | host wall time of the GPU tick's sections: `controls` (control parts, CPU partitions such as `gen.fire` and CPU-fallback instances with their uploads), `encoder` (command-encoder creation), `record` (graphs, mixer, readback copies), `submit`, `consume` (download consume and unpack, meters, taps), then three parts of `consume`: `consume.copy` (the master download's copy out of its mapped staging buffer), `consume.unmap`, `consume.unpack` (into the CPU master); the parts are zero on a tick that delivered no download |
+| `gpu_section_ms` | host wall time of the GPU tick's sections: `controls` (control parts, including those of GPU-lowered CPU nodes such as `gen.fire`; CPU partitions and CPU-fallback instances with their uploads), `encoder` (command-encoder creation), `record` (graphs, mixer, readback copies), `submit`, `consume` (download consume and unpack, meters, taps), then three parts of `consume`: `consume.copy` (the master download's copy out of its mapped staging buffer), `consume.unmap`, `consume.unpack` (into the CPU master); the parts are zero on a tick that delivered no download |
 | `slowest` | the window's five slowest ticks, each with its wake lateness, graphs and colour phases and GPU sections, and held / behind flags: a stall that sits in one section is a wait; one spread over every section of the tick (with a late wake before it) is the Render thread descheduled. The markdown lists them for scenarios whose tick exceeded the period |
 | `gpu_dispatches`, `gpu_passes` | compute dispatches and passes recorded per tick (one compute pass holds every untimed dispatch; copies, clears and render passes add the rest) |
 | `gpu_latency_2` | ticks that presented at 2 frames of readback latency (the rest at 1). The latency adapts: it rises to 2 when the frame of 1 tick ago had not completed, and relaxes to 1 after a streak of early completions |
@@ -78,6 +80,7 @@ Per scenario, for the measured window (and separately for the warm-up):
 | `tick_ms` | the whole Render tick on the CPU (swap, events, controls, GPU encoder recording + submit, colour pass, output encode, publish). `graphs_ms` and `color_ms` split out the graph/GPU and colour+encode phases |
 | `wake_late_ms` | how late the pacer woke the thread |
 | `gpu_ms` | timestamp-query span of a GPU frame (from a frame a few ticks back) |
+| `gpu_nodes` | GPU time per node from the same timestamp queries, every pass of a node summed per frame (a node pass such as `gen.fire`'s sim / wind / colour dispatches; a kernel under its owner node), the eight costliest by p99 with their node type. The markdown lists them under "GPU time by node". Empty without timestamp queries or with `--no-node-timing` |
 | `rt_violations` | allocations inside Render/Output RT sections |
 | `frame_log_dropped` | frame stats lost before the bench collected them (must be 0, or a gap would be miscounted as a skip) |
 | `checks` | every check with value, limit and verdict |
@@ -236,9 +239,36 @@ decoded frames/s, decode ms), `viewport` (CPU, GPU timer-query and upload ms of 
 window), `app` (per-frame distributions of viewport frame work, GPU time and decode → draw;
 `gpuPhasesMs`, the GPU time split into the bulbs pass, bloom, and composite + grid +
 overlays, each from its own timer query; `bulbDraws`, how many frames drew the bulbs as
-point sprites and how many as instanced quads),
+point sprites and how many as instanced quads; `bulbSplitMs`, measured after the window
+and not gated: the bulb pass with every bulb drawn as a 1-pixel sprite, which leaves its
+vertex work and primitive setup, against the normal pass, in alternating 1.5 s legs so a
+change of host load hits both alike, which locates the pass's cost in vertices or
+fragments),
 `mainThreadLagMs` (16 ms timer lateness over the window), `checks` (blocking), `presentation`
 (`status` gated / skipped, `environmentCappedHz`, the idle baseline, its checks).
+
+**Host contention.** The markdown states it for every window, not gated: bloom is the same
+few draws every frame and the viewport's frame work the same CPU work, so their spread
+shows load from outside the app. On the macOS runner the quiet runs measured a bloom p95 /
+p50 of 1.3–1.4 and a frame-work p50 of 0.22–0.24 ms; the runs that failed the GPU-time
+budget on unchanged renderer code measured 4.5–12 and 0.29–0.38 ms, with bloom maxima of
+31–60 ms on a 0.45 ms pass: timer queries on the paravirtual GPU include time it spends on
+other work. Every one of those runs, passing or failing, overlapped 4–5 other macOS jobs of
+this repository, so repository overlap alone does not explain a failure (M1c-C1-VERIFICATION
+§7). The indicator is diagnostic only: it never excuses, skips or retries a failed check.
+
+**Quiet-host wait.** Our own macOS jobs still add to that load, so each measuring step of
+`gpu-perf.yml` (the engine bench, the 3D preview, the combined live run) is preceded by
+`.github/scripts/macos_quiet.py wait`. With `actions: read` it polls the Actions API until no
+other in-progress job of this repository runs on a macOS runner, for at most 30 min. Waiters
+are ordered by start time: a job ignores waiters that started after it, so two waiting runs
+do not wait for each other. On timeout it measures anyway, with the same budgets, and records
+that it timed out. After the step, `overlap` lists every macOS job of this repository that
+ran during the measurement window (`quiet.md`, `quiet-*.json` in the report and job summary).
+There is no repository-wide concurrency group instead: GitHub cancels a pending job when a
+newer one joins the same group, which would cancel other branches' runs. Neither lever retries
+a measurement or picks the best of several; load from other tenants of the host stays
+visible through the contention indicator.
 
 **Two groups of checks.** A browser can only show frames as fast as the display it presents
 to. On a hosted CI VM that display is virtual. The macOS runner's idle-page baseline (an
@@ -372,6 +402,12 @@ LUX_GPU_PERF_LIVE=1 LUX_GPU_PERF_HEADED=1 LUX_GPU_PERF_REQUIRE_HARDWARE=1 \
   * The stage has exactly 1 M pixels.
 * **Not gated.** Presentation, as §2. The markdown has the engine's numbers next to the
   preview's (deadlines, held, GPU behind, tick distribution, colour pass, completion ages).
+
+Render copies the master into the preview bus only as often as the fastest master
+`pixels` stream sends (`PreviewTaps::master_due`): every other tick for the app's 30 Hz
+stream of a 60 Hz show, every 4th at 15 Hz. The `live` page streams at 60 Hz, so it takes
+every master: the gate measures the heaviest preview the API allows at the show rate, not
+the app's default.
 
 `lux-engine bench --serve` works with any one scenario: `--port`, `--studio-dir` and
 `--viewer-timeout` (default 180 s; without a viewer the scenario fails).

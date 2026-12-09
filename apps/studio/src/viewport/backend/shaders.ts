@@ -78,6 +78,8 @@ uniform int u_pick;
 uniform int u_points;
 /** Sprites: clip x/y scale of the guard-band viewport (bulbSprites.ts). */
 uniform vec2 u_guard;
+/** Diagnostics: 1 draws every bulb as a 1-pixel sprite (vertex work without fragments). */
+uniform int u_probe;
 layout(location = 0) in vec2 a_corner;
 out vec3 v_col;
 flat out int v_pixel;
@@ -111,6 +113,7 @@ void main() {
   // Keep the energy of sub-pixel bulbs roughly constant when clamped up.
   col *= max(0.2, min(1.0, (trueR * trueR) / (r * r)) );
   float quad = u_pick == 1 ? r : r * 2.6;
+  if (u_probe == 1) quad = 0.5;
   v_col = col;
   v_sprite = vec3((clip.xy / clip.w * 0.5 + 0.5) * u_viewport, quad);
   if (u_points == 1) {

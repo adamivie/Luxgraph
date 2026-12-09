@@ -26,7 +26,8 @@ use lux_api::StreamFrame;
 use lux_api::control::StreamSink;
 use lux_api::proto::PixelsStreamParams;
 use lux_api::stream::pixels::{
-    PixelEncoder, PixelEncoderConfig, PixelTap, PixelsSubHeader, convert,
+    PixelEncoder, PixelEncoderConfig, PixelFormat, PixelTap, PixelsSubHeader, convert,
+    convert_layout,
 };
 use lux_commands::ClientId;
 use lux_core::id::TrackId;
@@ -110,7 +111,60 @@ impl PreviewTap {
 #[derive(Debug, Default)]
 pub struct PreviewTaps {
     mask: AtomicU64,
+    /// Fastest rate of the `Master` pixel streams, mHz (0: none). Render copies the master
+    /// into the bus only as often as the fastest stream sends ([`PreviewTaps::master_due`]).
+    master_mhz: AtomicU32,
+    /// What the `Master` streams want packed on the GPU ([`PackRequest`]; Preview thread
+    /// writes, Render reads).
+    pack: PackCell,
     tracks: [TrackCell; TRACK_SLOTS as usize],
+}
+
+/// The wire layout every `Master` pixels stream asks for, when they all ask for the same one
+/// in a format the GPU packs (`rgb8` / `rgb565`): Render then packs the master on the GPU in
+/// that layout ([`crate::preview_pack`]) instead of copying the f32 master into the bus.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PackRequest {
+    /// Format (`Rgb8` or `Rgb565`).
+    pub format: PixelFormat,
+    /// `[first, end)` PixelTable window as the stream asked (`[0, u32::MAX)`: all).
+    pub range: [u32; 2],
+    /// Every `decimate`-th pixel.
+    pub decimate: u16,
+}
+
+impl PackRequest {
+    /// The sub-header of a master of `pixels` pixels packed as requested (what the CPU
+    /// encoder's [`convert`] produces for the same stream).
+    #[must_use]
+    pub fn layout(&self, pixels: u32) -> PixelsSubHeader {
+        let [first, end] = window(pixels, Some(self.range));
+        convert_layout(
+            pixels,
+            first,
+            end,
+            self.decimate,
+            self.format,
+            PixelTap::Master,
+        )
+    }
+}
+
+/// A stream's `[first, end)` window of `n` pixels (`range` clamped as the Preview thread
+/// always has).
+fn window(n: u32, range: Option<[u32; 2]>) -> [u32; 2] {
+    range.map_or([0, n], |[a, b]| [a.min(n), b.min(n).max(a.min(n))])
+}
+
+/// Seqlock over a [`PackRequest`] (single writer: the Preview thread).
+#[derive(Debug, Default)]
+struct PackCell {
+    seq: AtomicU32,
+    /// 0: none; else the format byte.
+    format: AtomicU32,
+    first: AtomicU32,
+    end: AtomicU32,
+    decimate: AtomicU32,
 }
 
 /// One `Track(i)` binding: a seqlock over the track id (ULID halves) and the binding
@@ -188,6 +242,90 @@ impl PreviewTaps {
     pub fn wants(&self, tap: PreviewTap) -> bool {
         self.load() & tap.bit() != 0
     }
+
+    /// Records what the `Master` streams want packed (Preview thread only: single writer).
+    pub fn store_pack(&self, req: Option<PackRequest>) {
+        let c = &self.pack;
+        let s = c.seq.load(Ordering::Relaxed);
+        c.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        match req {
+            Some(r) => {
+                c.format.store(u32::from(r.format as u8), Ordering::Relaxed);
+                c.first.store(r.range[0], Ordering::Relaxed);
+                c.end.store(r.range[1], Ordering::Relaxed);
+                c.decimate.store(u32::from(r.decimate), Ordering::Relaxed);
+            }
+            None => c.format.store(0, Ordering::Relaxed),
+        }
+        c.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// What the `Master` streams want packed (`None`: nothing, or being rewritten right now).
+    /// Real-time safe: a few atomic loads.
+    #[must_use]
+    pub fn pack(&self) -> Option<PackRequest> {
+        let c = &self.pack;
+        let s1 = c.seq.load(Ordering::Acquire);
+        if s1 % 2 == 1 {
+            return None;
+        }
+        let format = c.format.load(Ordering::Relaxed);
+        let first = c.first.load(Ordering::Relaxed);
+        let end = c.end.load(Ordering::Relaxed);
+        let decimate = c.decimate.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        if c.seq.load(Ordering::Relaxed) != s1 {
+            return None;
+        }
+        let format = PixelFormat::from_u8(u8::try_from(format).ok()?)?;
+        Some(PackRequest {
+            format,
+            range: [first, end],
+            decimate: u16::try_from(decimate).unwrap_or(u16::MAX).max(1),
+        })
+    }
+
+    /// Records the fastest `Master` stream rate (Preview thread; 0 or less: none).
+    pub fn store_master_rate(&self, hz: f32) {
+        let mhz = if hz.is_finite() && hz > 0.0 {
+            // Bounded by the stream rate limit (240 Hz); the cast cannot truncate.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let v = (f64::from(hz) * 1000.0).round().min(f64::from(u32::MAX)) as u32;
+            v
+        } else {
+            0
+        };
+        self.master_mhz.store(mhz, Ordering::Relaxed);
+    }
+
+    /// Render ticks per `Master` preview frame at `render_hz`: the largest whole number of
+    /// ticks that is no longer than the fastest stream's period (never fewer frames than a
+    /// stream sends; 1 when no rate is known). Real-time safe.
+    #[must_use]
+    pub fn master_every(&self, render_hz: f32) -> u64 {
+        let mhz = self.master_mhz.load(Ordering::Relaxed);
+        if mhz == 0 || !(render_hz.is_finite() && render_hz > 0.0) {
+            return 1;
+        }
+        let ratio = f64::from(render_hz) * 1000.0 / f64::from(mhz);
+        // Within 1 % of a whole number counts as it (59.94 Hz render, 30 Hz stream: 2).
+        let ticks = (ratio * 1.01).floor();
+        // `ticks` is a small positive whole number (≤ 240 Hz / 0.1 Hz).
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let every = ticks.clamp(1.0, 4096.0) as u64;
+        every
+    }
+
+    /// `true` if the master has subscribers and frame `frame` is one whose master the
+    /// fastest `Master` stream can send at `render_hz` (every [`master_every`] ticks): Render
+    /// copies (and, on the GPU colour path, downloads) the master only then. Real-time safe.
+    ///
+    /// [`master_every`]: Self::master_every
+    #[must_use]
+    pub fn master_due(&self, frame: FrameIndex, render_hz: f32) -> bool {
+        self.wants(PreviewTap::Master) && frame.0.is_multiple_of(self.master_every(render_hz))
+    }
 }
 
 /// One preview frame, preallocated at max pixel count for the epoch.
@@ -213,6 +351,14 @@ pub struct PreviewFrame {
     pub node_scalar: bool,
     /// Linear RGBW per pixel (PixelTable order).
     pub rgba: Box<[[f32; 4]]>,
+    /// `Master` on the GPU backend: wire bytes packed on the GPU ([`crate::preview_pack`]),
+    /// described by this sub-header (`None`: `rgba` holds the frame). The Preview thread
+    /// forwards them to the streams whose layout they match, without converting.
+    pub packed_sub: Option<PixelsSubHeader>,
+    /// Pixel count of the master that `packed` was packed from.
+    pub packed_of: u32,
+    /// Packed bytes (`packed_sub.data_len()` valid); preallocated for the `Master` tap only.
+    pub packed: Box<[u8]>,
 }
 
 impl PreviewFrame {
@@ -229,7 +375,23 @@ impl PreviewFrame {
             node_generation: 0,
             node_scalar: false,
             rgba: vec![[0.0; 4]; capacity].into_boxed_slice(),
+            packed_sub: None,
+            packed_of: 0,
+            // rgb8, the widest packed format.
+            packed: if tap == PreviewTap::Master {
+                vec![0u8; capacity.saturating_mul(3)].into_boxed_slice()
+            } else {
+                Box::default()
+            },
         }
+    }
+
+    /// The packed bytes (empty when `rgba` holds the frame).
+    #[must_use]
+    pub fn packed_bytes(&self) -> &[u8] {
+        self.packed_sub.map_or(&[][..], |s| {
+            &self.packed[..s.data_len().min(self.packed.len())]
+        })
     }
 
     /// The valid pixels.
@@ -267,6 +429,57 @@ impl PreviewInput {
         self.taps.wants(tap)
     }
 
+    /// [`PreviewTaps::master_due`]: the master preview is copied on frame `frame` at
+    /// `render_hz`. Real-time safe.
+    #[must_use]
+    pub fn master_due(&self, frame: FrameIndex, render_hz: f32) -> bool {
+        self.taps.master_due(frame, render_hz)
+    }
+
+    /// [`PreviewTaps::pack`]. Real-time safe.
+    #[must_use]
+    pub fn pack_request(&self) -> Option<PackRequest> {
+        self.taps.pack()
+    }
+
+    /// Publishes a `Master` frame packed on the GPU (`sub` describes `bytes`, packed from a
+    /// master of `pixels` pixels) if the master has subscribers. Real-time safe: a bounded
+    /// copy into the preallocated frame. Returns `false` when skipped (no subscriber, or
+    /// larger than the frame's capacity).
+    pub fn write_packed(
+        &mut self,
+        stamp: (Epoch, FrameIndex, MonoNs),
+        pixels: u32,
+        sub: PixelsSubHeader,
+        bytes: &[u8],
+    ) -> bool {
+        let n = sub.data_len();
+        if bytes.len() < n {
+            return false;
+        }
+        let mut fits = true;
+        let wrote = self.write(PreviewTap::Master, |f| {
+            let (epoch, frame, frame_time) = stamp;
+            f.epoch = epoch;
+            f.frame = frame;
+            f.frame_time = frame_time;
+            f.frozen = false;
+            f.len = 0;
+            match f.packed.get_mut(..n) {
+                Some(dst) => {
+                    dst.copy_from_slice(&bytes[..n]);
+                    f.packed_sub = Some(sub);
+                    f.packed_of = pixels;
+                }
+                None => {
+                    fits = false;
+                    f.packed_sub = None;
+                }
+            }
+        });
+        wrote && fits
+    }
+
     /// The track bound to track slot `slot` ([`PreviewTaps::track`]). Real-time safe.
     #[must_use]
     pub fn track_binding(&self, slot: u16) -> Option<TrackBinding> {
@@ -284,6 +497,8 @@ impl PreviewInput {
             return false;
         };
         let f = input.input_buffer_mut();
+        // A frame written through `fill` holds `rgba` unless `fill` packs it.
+        f.packed_sub = None;
         fill(f);
         f.tap = tap;
         f.len = f.len.min(u32::try_from(f.rgba.len()).unwrap_or(u32::MAX));
@@ -539,6 +754,48 @@ impl Streams {
         self.pixels.is_empty() && self.nodes.is_empty()
     }
 
+    /// Fastest `Master` stream rate, Hz (0: none).
+    fn master_hz(&self) -> f32 {
+        self.pixels
+            .iter()
+            .filter(|s| s.tap == PreviewTap::Master)
+            .map(|s| s.period.as_secs_f32())
+            .filter(|p| *p > 0.0)
+            .map(|p| 1.0 / p)
+            .fold(0.0, f32::max)
+    }
+
+    /// The layout every `Master` stream wants, if they agree and the GPU packs its format.
+    fn pack_request(&self) -> Option<PackRequest> {
+        let mut req = None;
+        for s in self.pixels.iter().filter(|s| s.tap == PreviewTap::Master) {
+            let p = &s.params;
+            if !matches!(p.format, PixelFormat::Rgb8 | PixelFormat::Rgb565) {
+                return None;
+            }
+            let r = PackRequest {
+                format: p.format,
+                range: p.range.unwrap_or([0, u32::MAX]),
+                decimate: p.decimate.max(1),
+            };
+            match req {
+                None => req = Some(r),
+                Some(q) if q == r => {}
+                Some(_) => return None,
+            }
+        }
+        req
+    }
+
+    /// Publishes the subscriber mask, the master rate and the pack request to Render.
+    fn publish(&self, taps: &PreviewTaps) {
+        // Rate and layout first: a new master subscriber is never paced by a stale (slower)
+        // rate, nor served a stale layout (the Preview thread converts `rgba` meanwhile).
+        taps.store_master_rate(self.master_hz());
+        taps.store_pack(self.pack_request());
+        taps.store(self.mask());
+    }
+
     fn next_due(&self) -> Option<Instant> {
         let px = self.pixels.iter().map(|s| s.due);
         px.chain(self.nodes.iter().map(|s| s.due)).min()
@@ -591,24 +848,43 @@ fn serve_node(
 /// Encode the latest frame for one stream and push it. Returns `false` if the sink is gone.
 fn serve(stream: &mut Stream, frame: &PreviewFrame, scratch: &mut Scratch) -> bool {
     let px = frame.pixels();
-    let n = u32::try_from(px.len()).unwrap_or(u32::MAX);
-    let (first, end) = stream
-        .params
-        .range
-        .map_or((0, n), |[a, b]| (a.min(n), b.min(n).max(a.min(n))));
-    let sub: PixelsSubHeader = convert(
-        px,
-        first,
-        end,
-        stream.params.decimate,
-        stream.params.format,
-        stream.tap.wire_tap(),
-        &mut scratch.pixels,
-    );
+    let tap = stream.tap.wire_tap();
+    let (sub, data): (PixelsSubHeader, &[u8]) = if let Some(packed) = frame.packed_sub {
+        // Packed on the GPU: forwarded as is when it is exactly what `convert` would have
+        // produced for this stream; otherwise this frame has nothing for it (the request
+        // follows the streams, so only a stream that just opened or changed sees this).
+        let n = frame.packed_of;
+        let [first, end] = window(n, stream.params.range);
+        let want = convert_layout(
+            n,
+            first,
+            end,
+            stream.params.decimate,
+            stream.params.format,
+            tap,
+        );
+        if want != packed {
+            return true;
+        }
+        (packed, frame.packed_bytes())
+    } else {
+        let n = u32::try_from(px.len()).unwrap_or(u32::MAX);
+        let [first, end] = window(n, stream.params.range);
+        let sub = convert(
+            px,
+            first,
+            end,
+            stream.params.decimate,
+            stream.params.format,
+            tap,
+            &mut scratch.pixels,
+        );
+        (sub, &scratch.pixels[..])
+    };
     scratch.msgs.clear();
     if let Err(e) = stream.encoder.encode(
         &sub,
-        &scratch.pixels,
+        data,
         frame.epoch.0,
         frame.frame_time.0,
         frame.frozen,
@@ -693,7 +969,7 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
                         return;
                     }
                 }
-                taps.store(streams.mask());
+                streams.publish(taps);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -714,6 +990,11 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
             }
             let key = (frame.epoch, frame.frame);
             if s.last == Some(key) {
+                // No newer frame yet (Render publishes the master only as often as the
+                // fastest stream sends, `PreviewTaps::master_due`, so a send can fall just
+                // before a publish): retry shortly rather than wait a whole period, which also
+                // settles the stream's phase just after Render's publishes.
+                s.due = now + s.period / 8;
                 continue;
             }
             s.last = Some(key);
@@ -751,7 +1032,7 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
         for i in gone.into_iter().rev() {
             streams.nodes.swap_remove(i);
         }
-        taps.store(streams.mask());
+        streams.publish(taps);
         if streams.is_empty() {
             taps.store(0);
         }
@@ -904,6 +1185,91 @@ mod tests {
     use lux_api::stream::pixels::PixelDecoder;
 
     use super::*;
+
+    #[test]
+    fn master_preview_is_paced_to_the_fastest_master_stream() {
+        let taps = PreviewTaps::default();
+        // No rate known: every tick.
+        assert_eq!(taps.master_every(60.0), 1);
+        taps.store_master_rate(30.0);
+        assert_eq!(taps.master_every(60.0), 2);
+        assert_eq!(taps.master_every(59.94), 2);
+        assert_eq!(taps.master_every(120.0), 4);
+        // Never fewer masters than the stream sends.
+        assert_eq!(taps.master_every(50.0), 1);
+        assert_eq!(taps.master_every(30.0), 1);
+        taps.store_master_rate(15.0);
+        assert_eq!(taps.master_every(60.0), 4);
+        taps.store_master_rate(60.0);
+        assert_eq!(taps.master_every(60.0), 1);
+        taps.store_master_rate(0.0);
+        assert_eq!(taps.master_every(60.0), 1);
+        // Due only with subscribers, on every `master_every`-th frame.
+        taps.store_master_rate(30.0);
+        assert!(!taps.master_due(FrameIndex(4), 60.0));
+        taps.store(PreviewTap::Master.bit());
+        assert!(taps.master_due(FrameIndex(4), 60.0));
+        assert!(!taps.master_due(FrameIndex(5), 60.0));
+    }
+
+    #[test]
+    fn gpu_packed_master_frames_are_forwarded_as_the_cpu_encoder_would_send_them() {
+        let (mut input, outputs, taps) = preview_bus(64);
+        let preview = PreviewThread::spawn(outputs, taps.clone()).unwrap();
+        let (sink, mut rx) = tokio::sync::mpsc::channel(64);
+        let params = PixelsStreamParams {
+            format: PixelFormat::Rgb565,
+            range: Some([3, 50]),
+            decimate: 4,
+            encoding: lux_api::stream::pixels::PixelEncoding::Raw,
+            ..PixelsStreamParams::default()
+        };
+        preview
+            .sender()
+            .send(PreviewCmd::Open {
+                client: ClientId(5),
+                stream_id: 9,
+                params,
+                rate_hz: 30.0,
+                sink,
+            })
+            .unwrap();
+        let t0 = Instant::now();
+        while !taps.wants(PreviewTap::Master) {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        // The request follows the stream, and Render paces the master to its rate.
+        let req = input.pack_request().unwrap();
+        assert_eq!(
+            req,
+            PackRequest {
+                format: PixelFormat::Rgb565,
+                range: [3, 50],
+                decimate: 4
+            }
+        );
+        assert_eq!(taps.master_every(60.0), 2);
+        // A 40-pixel master: [3, 40) every 4th pixel = 10 pixels, 20 bytes.
+        let sub = req.layout(40);
+        assert_eq!((sub.first_pixel, sub.count, sub.decimate), (3, 10, 4));
+        let bytes: Vec<u8> = (0..20u8).map(|b| b.wrapping_mul(37)).collect();
+        assert!(input.write_packed((Epoch(1), FrameIndex(2), MonoNs(5)), 40, sub, &bytes));
+        let mut re = Reassembler::new();
+        let mut dec = PixelDecoder::new();
+        let msg = rx.blocking_recv().unwrap();
+        let a = re.push(&msg.bytes).unwrap().unwrap();
+        let h = a.header;
+        let payload = a.payload.to_vec();
+        let got = dec.decode(&h, &payload).unwrap();
+        assert_eq!(got.data, &bytes[..]);
+        // A layout the stream did not ask for is not sent to it.
+        let other = PackRequest { decimate: 2, ..req }.layout(40);
+        assert!(input.write_packed((Epoch(1), FrameIndex(4), MonoNs(9)), 40, other, &[0; 64]));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(rx.try_recv().is_err());
+        preview.shutdown();
+    }
 
     #[test]
     fn render_publishes_only_wanted_taps_and_preview_streams_them() {

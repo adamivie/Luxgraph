@@ -184,6 +184,8 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   };
 
   let theme: ViewportTheme | null = null;
+  /** Diagnostics probe (`setProbe`): 1 = bulbs as 1-pixel sprites. */
+  let probe = 0;
   let quality: ViewportQuality = { bloom: true, bloomScale: 0.5, bloomLevels: 5, msaa: 0, maxPoints: 1_000_000 };
   let geometry: PixelGeometry | null = null;
   let bulbM = DEFAULT_BULB_M;
@@ -466,6 +468,7 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     const k = 0.035;
     gl.uniform3f(bulb.u('u_unlit'), unlit[0] * k, unlit[1] * k, unlit[2] * k);
     gl.uniform1i(bulb.u('u_pick'), pick ? 1 : 0);
+    gl.uniform1i(bulb.u('u_probe'), pick ? 0 : probe);
     gl.uniform1i(bulb.u('u_points'), sprite === null ? 0 : 1);
     if (sprite === null) {
       bulbDraws.quads += 1;
@@ -727,6 +730,9 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
         q.bloom !== quality.bloom || q.bloomScale !== quality.bloomScale || q.bloomLevels !== quality.bloomLevels;
       quality = q;
       if (changed && hdr !== null) rebuildTargets();
+    },
+    setProbe: (p) => {
+      probe = p === 'vertex' ? 1 : 0;
     },
     setGeometry,
     uploadColours,

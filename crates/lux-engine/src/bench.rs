@@ -309,10 +309,31 @@ pub struct Window {
     pub gpu_done_age: [u64; 4],
     /// Seconds covered (deadlines × period).
     pub seconds: f64,
+    /// GPU time per node from timestamp queries (every timed pass of a node summed per frame:
+    /// a node pass such as `gen.fire`'s, a fused kernel under its owner), the
+    /// [`GPU_NODES`] costliest by p99, costliest first (empty without timestamps or node
+    /// timing). Filled by the judge, which knows the show's node types.
+    pub gpu_nodes: Vec<NodeGpu>,
     /// The window's slowest ticks (by tick time, slowest first, at most
     /// [`SLOWEST_TICKS`]), each with where its time went: whether a stall sits in one
     /// section (a wait) or spreads over every section of the tick (the thread descheduled).
     pub slowest: Vec<SlowTick>,
+}
+
+/// Nodes kept in [`Window::gpu_nodes`].
+pub const GPU_NODES: usize = 8;
+
+/// GPU time of one node of the show over a window.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct NodeGpu {
+    /// Graph instance index in the show.
+    pub instance: u32,
+    /// Node index in the instance's program.
+    pub node: u32,
+    /// Node type (`lux.gen.fire@1`), or a kernel owner's label.
+    pub label: String,
+    /// GPU time per frame, ms (frames with a measured time for this node).
+    pub ms: Dist,
 }
 
 /// Ticks kept in [`Window::slowest`].
@@ -931,7 +952,8 @@ fn judge(
     let split = warm_split.unwrap_or(frames.len()).min(frames.len());
     let (warm_frames, measured_frames) = frames.split_at(split);
     let warmup = window(warm_frames, period_ms);
-    let measured = window(measured_frames, period_ms);
+    let mut measured = window(measured_frames, period_ms);
+    measured.gpu_nodes = gpu_nodes(measured_frames, show);
     let rt_violations = report.render_rt_violations + report.output_rt_violations;
 
     let mut checks = Vec::new();
@@ -1169,6 +1191,47 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
     w
 }
 
+/// Per-node GPU time of `frames` (timestamp queries, [`FrameStats::nodes`]), the
+/// [`GPU_NODES`] costliest by p99, labelled with the node types of `show`.
+fn gpu_nodes(frames: &[FrameStats], show: &CompiledShow) -> Vec<NodeGpu> {
+    let mut per: std::collections::BTreeMap<(u32, u32), Vec<f64>> =
+        std::collections::BTreeMap::new();
+    for s in frames {
+        for t in s.nodes() {
+            if t.gpu_ns != GPU_NONE && t.gpu_ns > 0 {
+                per.entry((t.instance, t.node))
+                    .or_default()
+                    .push(f64::from(t.gpu_ns) / 1.0e6);
+            }
+        }
+    }
+    let mut out: Vec<NodeGpu> = per
+        .into_iter()
+        .map(|((instance, node), ms)| NodeGpu {
+            instance,
+            node,
+            label: node_label(show, instance, node),
+            ms: Dist::of(ms),
+        })
+        .collect();
+    out.sort_by(|a, b| b.ms.p99.total_cmp(&a.ms.p99));
+    out.truncate(GPU_NODES);
+    out
+}
+
+/// `type@version` of node `node` of instance `instance` (a kernel owner beyond the program's
+/// nodes reads `kernel …`).
+fn node_label(show: &CompiledShow, instance: u32, node: u32) -> String {
+    if node & lux_render::runtime::KERNEL_BIT != 0 {
+        return format!("kernel {}", node & !lux_render::runtime::KERNEL_BIT);
+    }
+    show.instances
+        .get(instance as usize)
+        .and_then(|i| show.graphs.get(i.program as usize))
+        .and_then(|g| g.nodes.get(node as usize))
+        .map_or_else(|| format!("node {node}"), |n| n.ty.0.to_string())
+}
+
 /// The [`SLOWEST_TICKS`] slowest of `frames`, slowest first.
 fn slowest(frames: &[FrameStats]) -> Vec<SlowTick> {
     let mut idx: Vec<usize> = (0..frames.len()).collect();
@@ -1372,6 +1435,36 @@ pub fn markdown(r: &BenchReport) -> String {
             let _ = writeln!(s, "{row} {:.2} / {:.2} |", m.color_ms.p50, m.color_ms.p99);
         }
         let _ = writeln!(s);
+        if r.scenarios
+            .iter()
+            .any(|sc| !sc.measured.gpu_nodes.is_empty())
+        {
+            let _ = writeln!(
+                s,
+                "GPU time by node (timestamp queries, every pass of a node summed per frame; \
+                 p50 / p99 / max ms, costliest {GPU_NODES} by p99):\n"
+            );
+            let _ = writeln!(
+                s,
+                "| Scenario | Instance | Node | Type | Frames | p50 | p99 | max |"
+            );
+            let _ = writeln!(s, "|---|---:|---:|---|---:|---:|---:|---:|");
+            for sc in &r.scenarios {
+                for g in &sc.measured.gpu_nodes {
+                    let node = if g.node & lux_render::runtime::KERNEL_BIT == 0 {
+                        g.node.to_string()
+                    } else {
+                        "–".to_owned()
+                    };
+                    let _ = writeln!(
+                        s,
+                        "| {} | {} | {} | {} | {} | {:.3} | {:.3} | {:.3} |",
+                        sc.name, g.instance, node, g.label, g.ms.n, g.ms.p50, g.ms.p99, g.ms.max
+                    );
+                }
+            }
+            let _ = writeln!(s);
+        }
         let over: Vec<&ScenarioReport> = r
             .scenarios
             .iter()

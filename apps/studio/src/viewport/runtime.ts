@@ -532,6 +532,10 @@ export function createViewportRuntime(
         backend?.setQuality(msg.quality);
         request();
         return;
+      case 'probe':
+        backend?.setProbe?.(msg.probe);
+        request();
+        return;
       case 'resize':
         width = Math.max(1, Math.round(msg.width * msg.dpr));
         height = Math.max(1, Math.round(msg.height * msg.dpr));

@@ -564,6 +564,25 @@ impl RenderPlan {
                         steps.push(PlanStep::GenerateMips { tex });
                     }
                 }
+                // A GPU-lowered CPU node (`gen.fire`) is a node-encoded GPU pass on the GPU
+                // backend: its control part runs with the other control parts, no upload.
+                Step::Cpu {
+                    node,
+                    inputs,
+                    frame_out,
+                    gpu: Some(_),
+                    ..
+                } if gpu => {
+                    for f in frames_of(inputs) {
+                        touch(f, at, &mut first, &mut last);
+                    }
+                    if let Some(o) = frame_out {
+                        touch(*o, at, &mut first, &mut last);
+                    }
+                    steps.push(PlanStep::GpuPass {
+                        node: u32::from(*node),
+                    });
+                }
                 Step::Cpu {
                     node,
                     inputs,
@@ -906,6 +925,19 @@ mod tests {
             inputs: input.map(ValueRef::Frame).into_iter().map(Some).collect(),
             frame_out: Some(out),
             controls_out: SmallVec::new(),
+            gpu: None,
+        }
+    }
+
+    /// A CPU node with a GPU lowering (`gen.fire`).
+    fn lowered_step(node: u16, out: u16) -> Step {
+        let fire = crate::nodes::fire::FireGpu::default();
+        Step::Cpu {
+            node,
+            inputs: SmallVec::new(),
+            frame_out: Some(out),
+            controls_out: SmallVec::new(),
+            gpu: Some(std::sync::Arc::new(crate::node::GpuLowering::Fire(fire))),
         }
     }
 
@@ -945,6 +977,42 @@ mod tests {
         let c = build(&steps, 2, &[], false);
         assert_eq!(&*c.cpu_steps, &[true, true]);
         assert!(!c.steps.iter().any(|s| matches!(s, PlanStep::Upload { .. })));
+    }
+
+    /// A GPU-lowered CPU node (`gen.fire`) is a node-encoded GPU pass on the GPU backend: no
+    /// CPU-partition step, no upload, no pinned register; the CPU backend runs it as a CPU
+    /// step.
+    #[test]
+    fn lowered_cpu_node_is_a_gpu_pass() {
+        let steps = [lowered_step(0, 0), kernel(1, 0, Some(0), 1)];
+        let p = build(&steps, 2, &[], true);
+        assert_eq!(&*p.cpu_steps, &[false, false]);
+        let pass = p
+            .steps
+            .iter()
+            .position(|s| matches!(s, PlanStep::GpuPass { node: 0 }))
+            .expect("GPU pass");
+        let k = p
+            .steps
+            .iter()
+            .position(|s| matches!(s, PlanStep::GpuKernel { kernel: 0 }))
+            .expect("kernel");
+        assert!(pass < k, "{:?}", p.steps);
+        assert!(
+            !p.steps
+                .iter()
+                .any(|s| matches!(s, PlanStep::Upload { .. } | PlanStep::Cpu { .. })),
+            "{:?}",
+            p.steps
+        );
+        assert_ne!(p.resources[0].lifetime, Lifetime::Pinned);
+        let c = build(&steps, 2, &[], false);
+        assert_eq!(&*c.cpu_steps, &[true, true]);
+        assert!(
+            c.steps
+                .iter()
+                .any(|s| matches!(s, PlanStep::Cpu { node: 0 }))
+        );
     }
 
     /// M1c-B1 §4.6: a GPU-produced frame read by a CPU node is read back with one frame of
