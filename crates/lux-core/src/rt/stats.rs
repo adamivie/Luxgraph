@@ -97,6 +97,9 @@ pub struct FrameStats {
     pub gpu_latency_frames: u8,
     /// GPU backend: compute passes recorded this tick (untimed dispatches share passes).
     pub gpu_passes: u32,
+    /// GPU backend, pipelined: master downloads first seen complete this tick, by ticks since
+    /// their submit (`[1, 2, 3, ≥4]`).
+    pub gpu_done_age: [u8; 4],
 }
 
 impl FrameStats {
@@ -126,6 +129,7 @@ impl FrameStats {
             gpu_dispatches: 0,
             gpu_latency_frames: 0,
             gpu_passes: 0,
+            gpu_done_age: [0; 4],
         }
     }
 

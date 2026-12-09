@@ -605,6 +605,7 @@ impl Renderer {
             stats.gpu_dispatches = t.dispatches;
             stats.gpu_latency_frames = t.latency_frames;
             stats.gpu_passes = t.passes;
+            stats.gpu_done_age = t.done_age;
             if t.behind {
                 flags |= FrameFlags::GPU_BEHIND;
             }
