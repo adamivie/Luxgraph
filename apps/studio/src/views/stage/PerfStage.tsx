@@ -87,6 +87,8 @@ interface PerfReport {
     readonly bloom: readonly number[];
     readonly composite: readonly number[];
   };
+  /** Bulb-pass draws by primitive since mount (point sprites or the quad fallback). */
+  readonly bulbDraws: { readonly points: number; readonly quads: number };
   readonly backend: string | null;
   readonly source: 'local' | 'engine';
   readonly decode: DecodeReport | null;
@@ -158,6 +160,7 @@ export default function PerfStage(): React.JSX.Element {
     gpuFrames: [],
     decodeToDraw: [],
     gpuPhases: { bulbs: [], bloom: [], composite: [] },
+    bulbDraws: { points: 0, quads: 0 },
     backend: null,
     source: engine === null ? 'local' : 'engine',
     decode: null,
@@ -183,6 +186,10 @@ export default function PerfStage(): React.JSX.Element {
           bulbs: [...r.gpuPhases.bulbs, ...stats.gpuPhaseMs.bulbs].slice(-MAX_INTERVALS),
           bloom: [...r.gpuPhases.bloom, ...stats.gpuPhaseMs.bloom].slice(-MAX_INTERVALS),
           composite: [...r.gpuPhases.composite, ...stats.gpuPhaseMs.composite].slice(-MAX_INTERVALS),
+        },
+        bulbDraws: {
+          points: r.bulbDraws.points + stats.bulbDraws.points,
+          quads: r.bulbDraws.quads + stats.bulbDraws.quads,
         },
       }));
     } else if (msg.t === 'ready') {

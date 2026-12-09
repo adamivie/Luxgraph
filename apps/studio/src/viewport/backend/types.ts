@@ -81,6 +81,8 @@ export interface RendererBackend {
     readonly bloom: number[];
     readonly composite: number[];
   };
+  /** Bulb-pass draws since the last call, by primitive (point sprites or the quad fallback). */
+  readonly takeBulbDraws?: () => { readonly points: number; readonly quads: number };
   readonly dispose: () => void;
 }
 

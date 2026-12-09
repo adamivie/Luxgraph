@@ -73,6 +73,7 @@ interface PerfWindow {
       readonly bloom: readonly number[];
       readonly composite: readonly number[];
     };
+    readonly bulbDraws: { readonly points: number; readonly quads: number };
     readonly backend: string | null;
     readonly stats: {
       readonly fps: number;
@@ -333,6 +334,10 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
       bloom: dist(tail(before.gpuPhases.bloom, after.gpuPhases.bloom)),
       composite: dist(tail(before.gpuPhases.composite, after.gpuPhases.composite)),
     };
+    const bulbDraws = {
+      points: after.bulbDraws.points - before.bulbDraws.points,
+      quads: after.bulbDraws.quads - before.bulbDraws.quads,
+    };
     const decode = after.decode;
     const decodedFrames = (decode?.framesDecoded ?? 0) - decodedBefore;
     const decodedFps = decodedFrames / elapsedS;
@@ -471,7 +476,13 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
         uploadMs: after.stats?.uploadMs ?? null,
         framesDroppedLastWindow: after.stats?.framesDropped ?? null,
       },
-      app: { frameWorkMs: frameWork, gpuFrameMs: gpuFrame, gpuPhasesMs: gpuPhases, decodeToDrawMs: decodeToDraw },
+      app: {
+        frameWorkMs: frameWork,
+        gpuFrameMs: gpuFrame,
+        gpuPhasesMs: gpuPhases,
+        decodeToDrawMs: decodeToDraw,
+        bulbDraws,
+      },
       mainThreadLagMs: lag,
       checks,
       presentation: {
@@ -528,6 +539,8 @@ function markdown(r: {
     readonly frameWorkMs: Dist;
     readonly gpuFrameMs: Dist;
     readonly gpuPhasesMs: { readonly bulbs: Dist; readonly bloom: Dist; readonly composite: Dist };
+    /** Bulb-pass draws in the window by primitive (point sprites or the quad fallback). */
+    readonly bulbDraws: { readonly points: number; readonly quads: number };
     readonly decodeToDrawMs: Dist;
   };
   readonly checks: readonly Check[];
@@ -562,6 +575,8 @@ function markdown(r: {
     row('… bloom', r.app.gpuPhasesMs.bloom),
     row('… composite + grid + overlays', r.app.gpuPhasesMs.composite),
     row('decode → draw (display wait excluded)', r.app.decodeToDrawMs),
+    '',
+    `Bulb pass primitive: ${String(r.app.bulbDraws.points)} draws as point sprites, ${String(r.app.bulbDraws.quads)} as instanced quads (fallback when a sprite could exceed the device point size).`,
     '',
     ...r.checks.map((c) => `- ${c.pass ? 'pass' : '**FAIL**'}: ${c.name}: ${c.value} (limit ${c.limit})`),
     '',
