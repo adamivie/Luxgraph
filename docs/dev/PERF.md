@@ -182,6 +182,22 @@ nothing composites its candidate. At 1 M that removes 7 full-frame reads per tic
 sanitize after each graph writes only the words it changes (in a clean frame, none), so it is a
 read pass instead of a read-and-write pass.
 
+Two more full-frame passes per graph are gone. A Field or PixelSignal that is already
+materialized as a frame no longer goes through a `Rasterize` copy (24 MB at 1 M) before a
+frame consumer or the graph output: the consumer reads it in place, as over a Direct edge. The
+kernel that writes the program output right before its sanitize stores sanitized words itself
+(`EmitCx::sanitize_out`; op for op the standalone pass, which the executor then skips). It
+applies to 5 of the rig's 8 instances. Generated kernels saturate finite magnitudes above the
+f16 range to ±65504 before packing, because WGSL leaves `pack2x16float` of them indeterminate.
+On lavapipe the same value packed to inf in one shader and saturated in another, so without
+this the fused and standalone sanitize disagreed, and both could differ from the CPU.
+`tests/gpu_sanitize.rs` checks fused against standalone bit for bit on NaN, ±inf, values above
+`FRAME_MAX` and the f16 range, negatives, ±0 and f16 subnormals.
+
+At 1 M one tick moved about 1.04 GB before these changes (traced on lavapipe, 73 dispatches).
+That matches the runner's ~70 ms frame at its ~15 GB/s effective bandwidth. Removing the meter
+reads, the three Rasterize copies and five sanitize passes takes about 260 MB off.
+
 **Master preview packed on the GPU.** On the GPU backend the master `pixels` preview is
 packed by a compute kernel in the streams' wire layout (`preview_pack`: sRGB `rgb8` or
 `rgb565`, window and decimation, bit-exact against the CPU encoder) on the ticks a stream is
@@ -399,10 +415,13 @@ slower (normal p50 / p95 8.21 / 10.26 ms orbit, 9.24 / 12.77 ms stream, against 
 fallback read positions from the tables, and so do strides above WebGL's 255 bytes (heavy
 decimation). `bulbDraws.attrPos` / `attrCol` count the frames that took each attribute.
 
-The colour table is a pair of textures written alternately (immutable storage, `texSubImage2D`
-of the wire bytes in their native format, `RGB565` / `RGB8` / `RGBA8`, so no conversion on the
-way in). An upload therefore never targets the texture the previous frame's draw may still be
-reading, and the driver neither stalls on that draw nor copies the texture to rename it.
+The colour table is one texture with immutable storage. Each frame rewrites it in place with
+`texSubImage2D` of the wire bytes in their native format (`RGB565` / `RGB8` / `RGBA8`), so
+nothing is converted on the way in. d7388fa tried a pair of textures written alternately, so
+that an upload never targets a texture a draw may still read. On the runner that made streamed
+frames slower: GPU p95 / p99 21.80 / 34.48 ms against 13.26 / 21.41 on cd48be1, with spikes in
+every pass. Orbit, which uploads nothing, was unaffected, and the CPU upload stayed at 0.00 ms.
+It was reverted.
 
 Locally in this container Chrome 158 renders with SwiftShader (correctly reported as
 software): 1 M points draw at 0.7–0.8 fps, decoded frames still arrive, nothing fails.

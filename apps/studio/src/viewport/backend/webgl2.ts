@@ -219,16 +219,14 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   };
   /** Bulb draws per primitive since the last stats read (sprites vs the quad fallback). */
   const bulbDraws = { points: 0, quads: 0, attrPos: 0, attrCol: 0 };
-  /** The colour table the draws read (the newest upload). */
-  let colTex: WebGLTexture | null = null;
   /**
-   * Two colour tables, written alternately: an upload never targets the texture the previous
-   * frame's draw may still be reading on the GPU, so the driver neither waits for that draw nor
-   * copies the texture to rename it.
+   * The colour table: one texture, rewritten in place by every upload. A ping-pong pair
+   * (d7388fa) made the macOS runner's streamed frames slower (GPU p95 21.8 ms against 13.3 ms,
+   * spikes in every pass, orbit unaffected): ANGLE's Metal backend handles a write to a texture
+   * the GPU may still read itself, and alternating two of them cost more than it saved.
    */
-  const colTexes: [WebGLTexture | null, WebGLTexture | null] = [null, null];
-  const colKeys: [string, string] = ['', ''];
-  let colNext: 0 | 1 = 0;
+  let colTex: WebGLTexture | null = null;
+  let colKey = '';
   /** The newest colour frame; `bits`: of each sRGB code (5: rgb565, 8: rgb8 / rgbw8), 0: linear. */
   let colFrame: { first: number; count: number; decimate: number; bits: 0 | 5 | 8; white: boolean } | null = null;
   /** Bytes per pixel of the colours in `colBuf` (0: none there: only rgbw8 goes there). */
@@ -402,19 +400,14 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       data = new Uint16Array(frame.data.buffer, frame.data.byteOffset, Math.floor(frame.data.byteLength / 2));
     }
     const usable = Math.min(count, Math.floor(data.length / comps));
-    const slot = colNext;
-    colNext = slot === 0 ? 1 : 0;
-    let tex = colTexes[slot];
-    if (tex === null || key !== colKeys[slot]) {
-      if (tex !== null) gl.deleteTexture(tex);
-      tex = newTex();
-      colTexes[slot] = tex;
-      colKeys[slot] = key;
-      gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (colTex === null || key !== colKey) {
+      if (colTex !== null) gl.deleteTexture(colTex);
+      colTex = newTex();
+      colKey = key;
+      gl.bindTexture(gl.TEXTURE_2D, colTex);
       gl.texStorage2D(gl.TEXTURE_2D, 1, internal, TABLE_W, rows);
     }
-    uploadTable(tex, internal, format, type, data, usable, comps, false);
-    colTex = tex;
+    uploadTable(colTex, internal, format, type, data, usable, comps, false);
   };
 
   /**
@@ -875,7 +868,7 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       dropTarget(hdr);
       bloomChain.forEach(dropTarget);
       dropTarget(pickTarget);
-      for (const t of [posTex, emitTex, xformTex, ...colTexes]) if (t !== null) gl.deleteTexture(t);
+      for (const t of [posTex, emitTex, xformTex, colTex]) if (t !== null) gl.deleteTexture(t);
       for (const p of [bulb, ring, wire, grid, down, up, composite]) gl.deleteProgram(p.prog);
       for (const qs of queries) for (const q of qs) gl.deleteQuery(q);
       gl.deleteBuffer(quadBuf);
