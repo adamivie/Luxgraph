@@ -637,7 +637,9 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(async {
+    // Which iterations saw a tap frame, and how long each waited for its pixels frame: a
+    // failure says whether the taps stopped, or the whole engine / client was stalled.
+    let (frames, seen, pixel_waits) = rt.block_on(async {
         let mut c = Client::connect(served.addr, &served.token).await;
         c.ok(
             "stream.open",
@@ -647,6 +649,8 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
         let taps = open_node_taps(&mut c).await;
         let first = c.pixels().await;
         let mut frames = 0;
+        let mut seen = String::with_capacity(60);
+        let mut pixel_waits = Vec::with_capacity(60);
         for i in 0..60 {
             let v = f64::from(i % 10) / 10.0;
             c.ok(
@@ -654,19 +658,26 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
                 serde_json::json!({"path": "/master/intensity", "value": v}),
             )
             .await;
+            let t = std::time::Instant::now();
             let p = c.pixels().await;
+            pixel_waits.push(t.elapsed().as_millis());
             assert_eq!(p.epoch, first.epoch, "steady state: no recompile");
-            if c.node_frame_within(Duration::from_millis(100))
+            let hit = c
+                .node_frame_within(Duration::from_millis(100))
                 .await
-                .is_some_and(|f| taps.contains(&f.stream_id))
-            {
-                frames += 1;
-            }
+                .is_some_and(|f| taps.contains(&f.stream_id));
+            frames += usize::from(hit);
+            seen.push(if hit { '+' } else { '.' });
         }
-        assert!(frames > 10, "node_tap frames keep flowing ({frames})");
+        (frames, seen, pixel_waits)
     });
     let report = served.stop();
     drop(cap);
+    assert!(
+        frames > 10,
+        "node_tap frames keep flowing ({frames}); per iteration {seen}; pixels waits (ms) \
+         {pixel_waits:?}; {report:?}"
+    );
     assert!(report.totals.frames > 20, "{report:?}");
     assert_eq!(report.render_rt_violations, 0, "render thread allocated");
     assert_eq!(report.output_rt_violations, 0, "output thread allocated");

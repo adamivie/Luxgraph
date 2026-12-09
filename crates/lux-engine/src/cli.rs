@@ -102,6 +102,22 @@ pub struct BenchArgs {
     /// Keep the generated rig projects (their paths are logged).
     #[arg(long)]
     pub keep_rigs: bool,
+    /// Serve the engine (API and Studio build, loopback) while the one scenario runs, and
+    /// measure it with the Studio's 3D preview attached, as the app runs (docs/dev/PERF.md
+    /// §4). Prints `LUX-BENCH {json}` lines on stdout: `serving` (URL and a viewer token),
+    /// `measuring` (the window starts), `done`. The warm-up starts once a client streams the
+    /// master `pixels` tap.
+    #[arg(long)]
+    pub serve: bool,
+    /// `--serve`: loopback port (0 = any free port).
+    #[arg(long, default_value_t = 0, requires = "serve")]
+    pub port: u16,
+    /// `--serve`: the Studio build to serve (default: found like `lux-engine studio` does).
+    #[arg(long, value_name = "DIR", requires = "serve")]
+    pub studio_dir: Option<PathBuf>,
+    /// `--serve`: seconds to wait for the preview stream before the scenario fails.
+    #[arg(long, default_value_t = 180.0, requires = "serve")]
+    pub viewer_timeout: f64,
 }
 
 /// `export-points` options.

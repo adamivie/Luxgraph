@@ -78,6 +78,13 @@ pub struct ReadbackRing {
     seq: u64,
     polls: u64,
     stats: ReadbackStats,
+    /// Host wall time of the last [`try_consume_upto`](Self::try_consume_upto)'s delivery:
+    /// `[copy out of the mapped range, unmap]` ns (zero when it delivered nothing).
+    last_consume_ns: [u32; 2],
+}
+
+fn elapsed_ns(a: std::time::Instant, b: std::time::Instant) -> u32 {
+    u32::try_from(b.saturating_duration_since(a).as_nanos()).unwrap_or(u32::MAX)
 }
 
 impl ReadbackRing {
@@ -113,6 +120,7 @@ impl ReadbackRing {
             seq: 0,
             polls: 0,
             stats: ReadbackStats::default(),
+            last_consume_ns: [0; 2],
         }
     }
 
@@ -126,6 +134,13 @@ impl ReadbackRing {
     #[must_use]
     pub fn stats(&self) -> ReadbackStats {
         self.stats
+    }
+
+    /// Host wall time of the last consume call's delivery, `[copy, unmap]` ns: the copy out of
+    /// the mapped staging buffer and its unmap (diagnostics; zero when nothing was delivered).
+    #[must_use]
+    pub fn last_consume_ns(&self) -> [u32; 2] {
+        self.last_consume_ns
     }
 
     /// Entries currently in flight (pending or mapped, not yet consumed).
@@ -306,6 +321,7 @@ impl ReadbackRing {
     /// are kept for a later call. Returns the issue number delivered. Never waits.
     pub fn try_consume_upto(&mut self, epoch: Epoch, max_seq: u64, dst: &mut [u8]) -> Option<u64> {
         self.polls += 1;
+        self.last_consume_ns = [0; 2];
         let mut best: Option<usize> = None;
         for i in 0..self.entries.len() {
             let entry = &self.entries[i];
@@ -352,6 +368,7 @@ impl ReadbackRing {
         }
         let entry = &self.entries[b];
         let n = dst.len().min(self.bytes as usize);
+        let t_copy = std::time::Instant::now();
         let ok = with_mapped_view(|| {
             driver(|| match entry.buffer.get_mapped_range(..) {
                 Ok(view) => {
@@ -362,7 +379,10 @@ impl ReadbackRing {
             })
         })
         .unwrap_or(false);
+        let t_unmap = std::time::Instant::now();
         Self::release(entry, true);
+        let t_done = std::time::Instant::now();
+        self.last_consume_ns = [elapsed_ns(t_copy, t_unmap), elapsed_ns(t_unmap, t_done)];
         if ok {
             self.stats.consumed += 1;
             Some(best_seq)

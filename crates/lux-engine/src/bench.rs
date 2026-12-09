@@ -40,9 +40,18 @@ use lux_core::{Severity, SystemClock};
 use lux_graph::caps::BackendKind;
 use serde::Serialize;
 
+use lux_core::Diagnostic;
+use lux_persist::StoreConfig;
+
+use crate::backend::{Backend, BackendOptions};
 use crate::cli::BenchArgs;
-use crate::engine::{Engine, EngineError, EngineOptions, prepare};
+use crate::engine::{Engine, EngineError, EngineOptions, RunReport, prepare};
 use crate::gpu_show::codes::{GPU_BUILD, GPU_FALLBACK};
+use crate::preview_bus::PreviewTap;
+use crate::serve::ServeOptions;
+use crate::show::CompiledShow;
+use crate::studio::{NO_STUDIO_HINT, discover_studio};
+use crate::tokens::TokenStore;
 
 /// How long the first epoch may take to reach Render.
 const FIRST_EPOCH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -193,8 +202,8 @@ pub struct ShowReport {
     pub backend: String,
     /// Graph instances.
     pub instances: usize,
-    /// Instances with GPU kernels (the rest upload a CPU frame).
-    pub gpu_instances: usize,
+    /// Instances with GPU kernels (the rest upload a CPU frame; `None`: not known, `--serve`).
+    pub gpu_instances: Option<usize>,
     /// Output devices in the plan (rendered and encoded every tick; sent only when armed).
     pub output_devices: usize,
     /// Encoded output bytes per frame.
@@ -286,7 +295,8 @@ pub struct Window {
     /// Colour pass and output encode, ms.
     pub color_ms: Dist,
     /// GPU backend: host wall time of each section of the GPU tick, ms, keyed by section
-    /// (`controls`, `encoder`, `record`, `submit`, `consume`; empty on the CPU backend).
+    /// (`controls`, `encoder`, `record`, `submit`, `consume`, and consume's parts
+    /// `consume.copy`, `consume.unmap`, `consume.unpack`; empty on the CPU backend).
     pub gpu_section_ms: std::collections::BTreeMap<String, Dist>,
     /// GPU backend: compute dispatches per tick.
     pub gpu_dispatches: Dist,
@@ -299,6 +309,35 @@ pub struct Window {
     pub gpu_done_age: [u64; 4],
     /// Seconds covered (deadlines × period).
     pub seconds: f64,
+    /// The window's slowest ticks (by tick time, slowest first, at most
+    /// [`SLOWEST_TICKS`]), each with where its time went: whether a stall sits in one
+    /// section (a wait) or spreads over every section of the tick (the thread descheduled).
+    pub slowest: Vec<SlowTick>,
+}
+
+/// Ticks kept in [`Window::slowest`].
+pub const SLOWEST_TICKS: usize = 5;
+
+/// One slow tick of a window, broken down.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SlowTick {
+    /// Frame index.
+    pub frame: u64,
+    /// Render tick time, ms.
+    pub tick_ms: f64,
+    /// Wake lateness (positive part) before this tick, ms.
+    pub wake_late_ms: f64,
+    /// Graph phase, ms.
+    pub graphs_ms: f64,
+    /// Colour pass and output encode, ms.
+    pub color_ms: f64,
+    /// GPU backend: host wall time of each section of the GPU tick, ms (empty on the CPU
+    /// backend).
+    pub gpu_section_ms: std::collections::BTreeMap<String, f64>,
+    /// The tick presented a held frame.
+    pub held: bool,
+    /// The GPU was behind: nothing recorded or submitted.
+    pub behind: bool,
 }
 
 /// One budget check.
@@ -351,6 +390,8 @@ pub struct ScenarioReport {
     pub frames_collected: u64,
     /// The GPU device was lost during the run.
     pub device_lost: bool,
+    /// `--serve`: the Studio preview attached during the run.
+    pub viewer: Option<ViewerReport>,
     /// Every check, timing ones only when the budget judges timing.
     pub checks: Vec<Check>,
     /// All checks passed.
@@ -561,6 +602,9 @@ fn run_scenario(
     name: String,
     project: &Path,
 ) -> Result<ScenarioReport, EngineError> {
+    if args.serve {
+        return run_served(args, name, project);
+    }
     let mut opts = EngineOptions::new(project);
     opts.hz = Some(args.hz);
     opts.play = true;
@@ -569,38 +613,11 @@ fn run_scenario(
     opts.gpu = args.gpu;
     let prepared = prepare(&opts)?;
     let show = Arc::clone(prepared.show());
-    let mut gpu_diagnostics = Vec::new();
-    let mut errors = Vec::new();
-    for d in prepared.diagnostics() {
-        let code: &str = &d.code;
-        if code == GPU_FALLBACK || code == GPU_BUILD {
-            gpu_diagnostics.push(format!("{code}: {}", d.message));
-        }
-        if d.severity == Severity::Error {
-            errors.push(format!("{code}: {}", d.message));
-        }
-    }
-    let gpu_instances = prepared.swap.gpu.as_ref().map_or(0, |g| g.gpu_instances());
-    let adapter = prepared.backend.gpu().map(|c| adapter_report(c));
+    let diagnostics: Vec<Diagnostic> = prepared.diagnostics().cloned().collect();
+    let gpu_instances = prepared.swap.gpu.as_ref().map(|g| g.gpu_instances());
     let ctx = prepared.backend.gpu().cloned();
-    let hz = show.render_hz;
-    let period_ms = 1000.0 / f64::from(hz);
-    let show_report = ShowReport {
-        pixels: show.pixel_count(),
-        backend: format!("{:?}", show.backend).to_ascii_lowercase(),
-        instances: show.instances.len(),
-        gpu_instances,
-        output_devices: show.output_plan.devices.len(),
-        output_bytes: u64::from(show.output_plan.arena_bytes),
-        gpu_diagnostics,
-        errors,
-    };
-    let class = match (&adapter, show.backend) {
-        (Some(a), BackendKind::Gpu) => a.class,
-        _ => AdapterClass::CpuBackend,
-    };
-    let budget = Budget::of(class);
     let epoch = show.epoch;
+    let setup = Setup::new(&show, &diagnostics, gpu_instances, ctx);
 
     let clock = Arc::new(SystemClock::new());
     let mut engine = Engine::start(prepared, &opts, clock)?;
@@ -608,8 +625,7 @@ fn run_scenario(
     if !engine.wait_for_epoch(epoch, FIRST_EPOCH_TIMEOUT) {
         tracing::warn!("render has not acknowledged the first show yet");
     }
-    let mut frames: Vec<FrameStats> =
-        Vec::with_capacity(((args.warmup + args.seconds + 2.0) * f64::from(hz)).ceil() as usize);
+    let mut frames: Vec<FrameStats> = Vec::with_capacity(frame_capacity(args, show.render_hz));
     let started = Instant::now();
     let total = Duration::from_secs_f64(args.warmup + args.seconds);
     let mut warm_split: Option<usize> = None;
@@ -626,8 +642,292 @@ fn run_scenario(
     });
     engine.drain_frame_stats(&mut frames);
     let log_dropped = engine.frame_log_dropped();
-    let lost = lost || ctx.as_ref().is_some_and(|g| g.is_lost());
+    let lost = lost || setup.ctx.as_ref().is_some_and(|g| g.is_lost());
     let report = engine.shutdown()?;
+    Ok(judge(
+        args,
+        name,
+        project,
+        &show,
+        setup,
+        Collected {
+            frames,
+            warm_split,
+            lost,
+            log_dropped,
+            report,
+            viewer: None,
+        },
+    ))
+}
+
+/// Frames to reserve for a scenario.
+fn frame_capacity(args: &BenchArgs, hz: f32) -> usize {
+    ((args.warmup + args.seconds + 2.0) * f64::from(hz)).ceil() as usize
+}
+
+/// What a scenario's show is, before it runs.
+struct Setup {
+    show_report: ShowReport,
+    adapter: Option<AdapterReport>,
+    class: AdapterClass,
+    ctx: Option<Arc<lux_render::gpu::GpuContext>>,
+}
+
+impl Setup {
+    fn new(
+        show: &CompiledShow,
+        diagnostics: &[Diagnostic],
+        gpu_instances: Option<usize>,
+        ctx: Option<Arc<lux_render::gpu::GpuContext>>,
+    ) -> Self {
+        let mut gpu_diagnostics = Vec::new();
+        let mut errors = Vec::new();
+        for d in diagnostics {
+            let code: &str = &d.code;
+            if code == GPU_FALLBACK || code == GPU_BUILD {
+                gpu_diagnostics.push(format!("{code}: {}", d.message));
+            }
+            if d.severity == Severity::Error {
+                errors.push(format!("{code}: {}", d.message));
+            }
+        }
+        let adapter = ctx.as_deref().map(adapter_report);
+        let show_report = ShowReport {
+            pixels: show.pixel_count(),
+            backend: format!("{:?}", show.backend).to_ascii_lowercase(),
+            instances: show.instances.len(),
+            gpu_instances,
+            output_devices: show.output_plan.devices.len(),
+            output_bytes: u64::from(show.output_plan.arena_bytes),
+            gpu_diagnostics,
+            errors,
+        };
+        let class = match (&adapter, show.backend) {
+            (Some(a), BackendKind::Gpu) => a.class,
+            _ => AdapterClass::CpuBackend,
+        };
+        Self {
+            show_report,
+            adapter,
+            class,
+            ctx,
+        }
+    }
+}
+
+/// What a run collected.
+struct Collected {
+    /// Frame stats from the start of the warm-up, oldest first.
+    frames: Vec<FrameStats>,
+    /// Index of the first measured frame.
+    warm_split: Option<usize>,
+    lost: bool,
+    log_dropped: u64,
+    report: RunReport,
+    viewer: Option<ViewerReport>,
+}
+
+/// `--serve`: the Studio's 3D preview attached to the engine during the run.
+#[derive(Clone, Debug, Serialize)]
+pub struct ViewerReport {
+    /// Seconds from serving until a client streamed the master `pixels` tap (`None`: never).
+    pub connected_after_s: Option<f64>,
+    /// Control polls in the measured window.
+    pub window_polls: u64,
+    /// Of those, polls without a client streaming the master tap.
+    pub polls_without_viewer: u64,
+}
+
+/// One `LUX-BENCH {json}` line on stdout (`--serve`), flushed at once.
+fn announce(event: &serde_json::Value) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "LUX-BENCH {event}");
+    let _ = out.flush();
+}
+
+/// `--serve`: the scenario on the serving engine (API + Studio on loopback), measured while a
+/// client streams the master preview (docs/dev/PERF.md §4).
+fn run_served(
+    args: &BenchArgs,
+    name: String,
+    project: &Path,
+) -> Result<ScenarioReport, EngineError> {
+    let tmp = std::env::temp_dir().join(format!("lux-bench-serve-{}", std::process::id()));
+    let io = |what: &'static str| move |e: std::io::Error| EngineError::io(what, e);
+    for sub in ["run", "data", "cache"] {
+        std::fs::create_dir_all(tmp.join(sub)).map_err(io("creating the bench directories"))?;
+    }
+    let result = serve_in(args, name, project, &tmp);
+    if let Err(e) = std::fs::remove_dir_all(&tmp) {
+        tracing::warn!(dir = %tmp.display(), error = %e, "bench: serve directory not removed");
+    }
+    result
+}
+
+fn serve_in(
+    args: &BenchArgs,
+    name: String,
+    project: &Path,
+    tmp: &Path,
+) -> Result<ScenarioReport, EngineError> {
+    // A viewer token in a token file of our own: the page authenticates like a paired device
+    // and the user's token file is never touched.
+    let tokens = tmp.join("tokens.json");
+    let token_err = |e: crate::tokens::TokenError| {
+        EngineError::io("bench token file", std::io::Error::other(e))
+    };
+    let mut store = TokenStore::load(&tokens).map_err(token_err)?;
+    let secret = store
+        .create("bench-viewer", "viewer", Some(1))
+        .map_err(token_err)?;
+    store.store(&tokens).map_err(token_err)?;
+    let (studio, _) = discover_studio(args.studio_dir.as_deref())?
+        .ok_or_else(|| EngineError::Usage(NO_STUDIO_HINT.into()))?;
+
+    let mut engine = EngineOptions::new(project);
+    engine.hz = Some(args.hz);
+    engine.play = true;
+    engine.arm = args.arm;
+    engine.threads = args.threads;
+    engine.gpu = args.gpu;
+    let mut serve = ServeOptions::loopback(args.port);
+    serve.tokens = Some(tokens);
+    serve.runtime_dir = Some(tmp.join("run"));
+    serve.studio = Some(studio);
+    let mut opts = BackendOptions::new(engine, serve);
+    opts.store = StoreConfig {
+        data_dir: tmp.join("data"),
+        cache_dir: tmp.join("cache"),
+        ..StoreConfig::default()
+    };
+    let mut backend = Backend::start(&opts)?;
+    let show = backend.show().ok_or_else(|| {
+        EngineError::io("bench --serve", std::io::Error::other("no show installed"))
+    })?;
+    let setup = Setup::new(&show, &show.diagnostics, None, backend.gpu_context());
+    let taps = backend.preview_taps();
+    let streaming = || taps.as_ref().is_some_and(|t| t.wants(PreviewTap::Master));
+    let addr = backend
+        .addr()
+        .ok_or_else(|| EngineError::io("bench --serve", std::io::Error::other("not serving")))?;
+    announce(&serde_json::json!({
+        "event": "serving",
+        "scenario": name,
+        "pixels": show.pixel_count(),
+        "url": format!("http://{addr}/"),
+        "ws": format!("ws://{addr}/ws"),
+        "token": secret,
+    }));
+    backend.with_engine(|e| e.set_frame_log(true, !args.no_node_timing));
+
+    // Until the preview streams: Control serves, frames are discarded.
+    let serving_at = Instant::now();
+    let viewer_timeout = Duration::from_secs_f64(args.viewer_timeout.max(0.0));
+    let mut frames: Vec<FrameStats> = Vec::with_capacity(frame_capacity(args, show.render_hz));
+    let mut lost = false;
+    while !streaming() && serving_at.elapsed() < viewer_timeout {
+        backend.run_with(Some(Duration::from_millis(50)), |e| {
+            e.drain_frame_stats(&mut frames);
+            frames.clear();
+        });
+        if backend
+            .stop_flag()
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            break;
+        }
+    }
+    let connected_after_s = streaming().then(|| serving_at.elapsed().as_secs_f64());
+    if connected_after_s.is_none() {
+        tracing::error!(
+            timeout_s = args.viewer_timeout,
+            "bench --serve: no client streamed the master preview"
+        );
+    }
+
+    // Warm-up, then the measured window (announced so the viewer measures the same seconds).
+    let dropped_before = backend.with_engine(|e| {
+        e.drain_frame_stats(&mut frames);
+        e.frame_log_dropped()
+    });
+    frames.clear();
+    let started = Instant::now();
+    let warm = Duration::from_secs_f64(args.warmup);
+    let total = Duration::from_secs_f64(args.warmup + args.seconds);
+    let mut warm_split: Option<usize> = None;
+    let (mut window_polls, mut polls_without_viewer) = (0u64, 0u64);
+    backend.run_with(Some(total), |e| {
+        e.drain_frame_stats(&mut frames);
+        if warm_split.is_none() && started.elapsed() >= warm {
+            warm_split = Some(frames.len());
+            announce(&serde_json::json!({"event": "measuring", "seconds": args.seconds}));
+        }
+        if warm_split.is_some() {
+            window_polls += 1;
+            if !streaming() {
+                polls_without_viewer += 1;
+            }
+        }
+        if e.backend().gpu().is_some_and(|g| g.is_lost()) {
+            lost = true;
+        }
+    });
+    let log_dropped = backend.with_engine(|e| {
+        e.drain_frame_stats(&mut frames);
+        e.frame_log_dropped() - dropped_before
+    });
+    announce(&serde_json::json!({"event": "done"}));
+    let lost = lost || setup.ctx.as_ref().is_some_and(|g| g.is_lost());
+    let report = backend.shutdown()?;
+    Ok(judge(
+        args,
+        name,
+        project,
+        &show,
+        setup,
+        Collected {
+            frames,
+            warm_split,
+            lost,
+            log_dropped,
+            report,
+            viewer: Some(ViewerReport {
+                connected_after_s,
+                window_polls,
+                polls_without_viewer,
+            }),
+        },
+    ))
+}
+
+/// Judges a run against the budget of its adapter class.
+fn judge(
+    args: &BenchArgs,
+    name: String,
+    project: &Path,
+    show: &CompiledShow,
+    setup: Setup,
+    run: Collected,
+) -> ScenarioReport {
+    let Setup {
+        show_report,
+        adapter,
+        class,
+        ..
+    } = setup;
+    let Collected {
+        frames,
+        warm_split,
+        lost,
+        log_dropped,
+        report,
+        viewer,
+    } = run;
+    let hz = show.render_hz;
+    let period_ms = 1000.0 / f64::from(hz);
+    let budget = Budget::of(class);
     let split = warm_split.unwrap_or(frames.len()).min(frames.len());
     let (warm_frames, measured_frames) = frames.split_at(split);
     let warmup = window(warm_frames, period_ms);
@@ -738,8 +1038,26 @@ fn run_scenario(
             );
         }
     }
+    if let Some(v) = &viewer {
+        check(
+            "Studio preview attached",
+            v.connected_after_s
+                .map_or_else(|| "never".to_owned(), |s| format!("after {s:.1} s")),
+            format!("within {:.0} s of serving", args.viewer_timeout),
+            v.connected_after_s.is_some(),
+        );
+        check(
+            "Studio preview streaming through the window",
+            format!(
+                "{} of {} Control polls without it",
+                v.polls_without_viewer, v.window_polls
+            ),
+            "0".into(),
+            v.window_polls > 0 && v.polls_without_viewer == 0,
+        );
+    }
     let pass = checks.iter().all(|c| c.pass);
-    Ok(ScenarioReport {
+    ScenarioReport {
         name,
         project: project.display().to_string(),
         hz,
@@ -757,9 +1075,10 @@ fn run_scenario(
         frame_log_dropped: log_dropped,
         frames_collected: frames.len() as u64,
         device_lost: lost,
+        viewer,
         checks,
         pass,
-    })
+    }
 }
 
 /// Frame accounting of `frames` (consecutive, oldest first) at `period_ms`.
@@ -768,7 +1087,7 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
     let period_ns = period_ms * 1.0e6;
     let (mut tick, mut late, mut gpu, mut graphs, mut color) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut sections: [Vec<f64>; 5] = Default::default();
+    let mut sections: [Vec<f64>; 8] = Default::default();
     let mut dispatches = Vec::new();
     let mut passes = Vec::new();
     let mut prev: Option<u64> = None;
@@ -846,7 +1165,41 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
     }
     w.gpu_dispatches = Dist::of(dispatches);
     w.gpu_passes = Dist::of(passes);
+    w.slowest = slowest(frames);
     w
+}
+
+/// The [`SLOWEST_TICKS`] slowest of `frames`, slowest first.
+fn slowest(frames: &[FrameStats]) -> Vec<SlowTick> {
+    let mut idx: Vec<usize> = (0..frames.len()).collect();
+    idx.sort_by_key(|&i| std::cmp::Reverse(frames[i].cpu_render_ns));
+    idx.truncate(SLOWEST_TICKS);
+    let ms = |ns: u32| f64::from(ns) / 1.0e6;
+    idx.into_iter()
+        .map(|i| {
+            let s = &frames[i];
+            let gpu_section_ms = if s.gpu_dispatches > 0 || s.gpu_section_ns.iter().any(|&n| n > 0)
+            {
+                crate::gpu_show::GpuTickTiming::SECTIONS
+                    .iter()
+                    .zip(s.gpu_section_ns)
+                    .map(|(n, ns)| ((*n).to_owned(), ms(ns)))
+                    .collect()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            SlowTick {
+                frame: s.frame.0,
+                tick_ms: ms(s.cpu_render_ns),
+                wake_late_ms: f64::from(s.wake_lateness_ns.max(0)) / 1.0e6,
+                graphs_ms: ms(s.phase_ns[lux_core::rt::stats::Phase::Graphs as usize]),
+                color_ms: ms(s.phase_ns[lux_core::rt::stats::Phase::Color as usize]),
+                gpu_section_ms,
+                held: s.flags.contains(FrameFlags::GPU_HELD),
+                behind: s.flags.contains(FrameFlags::GPU_BEHIND),
+            }
+        })
+        .collect()
 }
 
 fn one_line(r: &ScenarioReport) -> String {
@@ -948,7 +1301,9 @@ pub fn markdown(r: &BenchReport) -> String {
             "| {} | {} | {}/{} | {:?}{} | {} | {} | {} | {} | {:.1} | {:.2} / {:.2} / {:.2} / {:.2} | {} | {} |",
             sc.name,
             sc.show.pixels,
-            sc.show.gpu_instances,
+            sc.show
+                .gpu_instances
+                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
             sc.show.instances,
             sc.class,
             if sc.budget.timing {
@@ -1017,6 +1372,52 @@ pub fn markdown(r: &BenchReport) -> String {
             let _ = writeln!(s, "{row} {:.2} / {:.2} |", m.color_ms.p50, m.color_ms.p99);
         }
         let _ = writeln!(s);
+        let over: Vec<&ScenarioReport> = r
+            .scenarios
+            .iter()
+            .filter(|sc| sc.measured.gpu_dispatches.n > 0 && sc.measured.tick_ms.max > sc.period_ms)
+            .collect();
+        if !over.is_empty() {
+            let _ = writeln!(
+                s,
+                "Slowest ticks of scenarios whose tick exceeded the period (ms; held / behind \
+                 flags):\n"
+            );
+            let mut head =
+                String::from("| Scenario | Frame | Tick | Wake late | Graphs | Colour |");
+            for n in names {
+                let _ = write!(head, " {n} |");
+            }
+            let _ = writeln!(s, "{head} Flags |");
+            let _ = writeln!(
+                s,
+                "|---|---:|---:|---:|---:|---:|{}---|",
+                "---:|".repeat(names.len())
+            );
+            for sc in over {
+                for t in &sc.measured.slowest {
+                    let mut row = format!(
+                        "| {} | {} | {:.2} | {:.2} | {:.2} | {:.2} |",
+                        sc.name, t.frame, t.tick_ms, t.wake_late_ms, t.graphs_ms, t.color_ms
+                    );
+                    for n in names {
+                        let _ = write!(
+                            row,
+                            " {:.2} |",
+                            t.gpu_section_ms.get(n).copied().unwrap_or(0.0)
+                        );
+                    }
+                    let flags = match (t.held, t.behind) {
+                        (true, true) => "held, behind",
+                        (true, false) => "held",
+                        (false, true) => "behind",
+                        (false, false) => "",
+                    };
+                    let _ = writeln!(s, "{row} {flags} |");
+                }
+            }
+            let _ = writeln!(s);
+        }
     }
     for sc in &r.scenarios {
         let failed: Vec<&Check> = sc.checks.iter().filter(|c| !c.pass).collect();
