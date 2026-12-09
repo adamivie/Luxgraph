@@ -7,10 +7,10 @@
 //!
 //! | `MixOp` | GPU |
 //! |---|---|
-//! | `Clear` | lazy: the accumulator is cleared on its first write (as on the CPU) |
+//! | `Clear` | lazy: the accumulator's first composite reads it as transparent black (the `fresh` kernel variants: no clear, no read); cleared only when nothing composites into it |
 //! | `EvalTrack { out: Live }` | aliases the playing instance's exported frame (zero-copy) |
-//! | `EvalTrack { out: Frame }` | buffer copy into the mixer-owned frame |
-//! | `Scope` | mask kernel (all five planes × weight) |
+//! | `EvalTrack { out: Frame }` | buffer copy into the mixer-owned frame; folded away with the scope mask when only the strip's sends, meter and composite read the frame |
+//! | `Scope` | mask kernel (all five planes × weight); folded: the readers apply it at load (the `masked` kernel variants, bit-identical) |
 //! | `SendsPre` | composite kernel per pre send (`kernel(accum)`, amount, gain 1) |
 //! | `Composite` | composite kernel per post send (`o·amount`, `i`), then the strip's blend |
 //! | `Inserts` | per insert: the effect instance's kernels (recorded by the caller through an [`InsertRecorder`], reading the strip frame as its effect input), then the dry/wet lerp kernel |
@@ -266,6 +266,52 @@ fn main(
 }
 ";
 
+/// A zero the shader compiler cannot see through: the pixel count is below 2³¹, but only at
+/// run time. Variants use it where the base kernel read a value back from memory, so the
+/// arithmetic that follows is the same (no constant folding, no contraction across it).
+const OPAQUE_ZERO: &str = "(u.n >> 31u)";
+
+/// Kernel variants of the composite, metered composite and meter kernels (bit-exact with the
+/// base kernel and the ops they replace):
+///
+/// * `masked` (binding `weights`): the source is the strip's playing instance with the scope
+///   mask applied at load, exactly as the mask kernel wrote it into the strip frame (colour
+///   through the f16 planes, α as stored) and the next kernel read it back. Replaces the
+///   strip frame's copy and its mask pass (≈ 52 bytes per pixel per scoped strip).
+/// * `fresh`: the destination is empty this tick (not written yet): it is read as transparent
+///   black instead of being cleared and read back (≈ 24 bytes per pixel per accumulator).
+fn kernel_variant(main: &str, masked: Option<u32>, fresh: bool) -> String {
+    let mut s = main.to_owned();
+    if fresh {
+        s = s.replace(
+            "lux_load(d_rgbw[i], d_a[i])",
+            &format!("lux_load(vec2<u32>({OPAQUE_ZERO}), bitcast<f32>({OPAQUE_ZERO}))"),
+        );
+    }
+    if let Some(b) = masked {
+        s = s.replace(
+            "lux_load(s_rgbw[i], s_a[i])",
+            &format!("lux_masked(i, {OPAQUE_ZERO})"),
+        );
+        s.push_str(&format!(
+            r"
+@group(0) @binding({b}) var<storage, read> weights: array<f32>;
+
+// The scope mask kernel's output, as the next kernel read it back from the strip frame.
+fn lux_masked(i: u32, z: u32) -> LuxPx {{
+    let k = weights[i];
+    let p = lux_load(s_rgbw[i], s_a[i]);
+    // Through memory in the base path; the opaque zero keeps the compiler from folding the
+    // f16 round trip (or the α product) into the arithmetic that follows.
+    let q = lux_pack(p.c * k) ^ vec2<u32>(z);
+    return lux_load(q, bitcast<f32>(bitcast<u32>(p.a * k) ^ z));
+}}
+"
+        ));
+    }
+    s
+}
+
 /// The master epilogue of one pixel: grand master × fade to black, the flash layer, then
 /// sanitize.
 const EPILOGUE_PX: &str = r"
@@ -515,6 +561,21 @@ fn pipeline(
     wgpu::BindGroupLayout,
     Option<wgpu::ComputePipeline>,
 ) {
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries,
+    });
+    let (main, finish) = pipeline_on(device, label, main, &layout);
+    (main, layout, finish)
+}
+
+/// [`pipeline`] on an existing bind group layout (a kernel variant binding the same groups).
+fn pipeline_on(
+    device: &wgpu::Device,
+    label: &str,
+    main: &str,
+    layout: &wgpu::BindGroupLayout,
+) -> (wgpu::ComputePipeline, Option<wgpu::ComputePipeline>) {
     let source = format!(
         "{}\n{}\n{PRELUDE}\n{}",
         lux_graph::wgsl::pack::PACK_WGSL,
@@ -524,13 +585,9 @@ fn pipeline(
             .replace("METER_PARTSu", &format!("{METER_PARTS}u"))
             .replace("FRAME_MAX", &format!("{:.1}", crate::exec::FRAME_MAX))
     );
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries,
-    });
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &[Some(&layout)],
+        bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
     let has_finish = source.contains("fn finish(");
@@ -548,7 +605,7 @@ fn pipeline(
             cache: None,
         })
     };
-    (entry("main"), layout, has_finish.then(|| entry("finish")))
+    (entry("main"), has_finish.then(|| entry("finish")))
 }
 
 fn whole(buffer: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
@@ -581,6 +638,11 @@ struct Draw {
     meter: Option<u32>,
     /// Bind group per candidate source of the metered composite (with `meter`).
     metered: Box<[Option<wgpu::BindGroup>]>,
+    /// The source is a strip frame whose copy and scope mask may be folded into this draw
+    /// (see [`MixerGpu::fold_scopes`]): the masked composite's bind group per candidate of the
+    /// strip's playing instances, then the masked metered composite's.
+    masked: Box<[Option<wgpu::BindGroup>]>,
+    masked_metered: Box<[Option<wgpu::BindGroup>]>,
 }
 
 /// One strip meter reduction (fused next to the strip's composite).
@@ -592,6 +654,8 @@ struct MeterDraw {
     uniform: u32,
     /// Bind group per candidate source.
     groups: Box<[Option<wgpu::BindGroup>]>,
+    /// The masked meter's bind group per candidate (as [`Draw::masked`]).
+    masked: Box<[Option<wgpu::BindGroup>]>,
 }
 
 /// One insert of an `Inserts` op: the effect instance, then the dry/wet lerp.
@@ -631,11 +695,16 @@ enum GpuOp {
         strip: u16,
         frame: FrameSlot,
         instances: Box<[Option<u32>]>,
+        /// The copy and the following mask may be folded into the frame's readers (every
+        /// one of them has masked bind groups, [`MixerGpu::fold_scopes`]).
+        fold: bool,
     },
     Mask {
         strip: u16,
         io: FrameSlot,
         group: wgpu::BindGroup,
+        /// The scope's weights.
+        weights: Option<wgpu::Buffer>,
     },
     Draw(u32),
     /// Index into `MixerGpu::meter_draws`.
@@ -696,13 +765,11 @@ pub struct MixerGpu {
     frames: Box<[GpuFrame]>,
     empty: Box<[bool]>,
     sources: Box<[Option<SourcePlanes>]>,
-    composite: wgpu::ComputePipeline,
     mask: wgpu::ComputePipeline,
     epilogue: wgpu::ComputePipeline,
     lerp: wgpu::ComputePipeline,
     meter: wgpu::ComputePipeline,
     meter_finish: wgpu::ComputePipeline,
-    composite_metered: wgpu::ComputePipeline,
     epilogue_metered: wgpu::ComputePipeline,
     uniforms: wgpu::Buffer,
     /// Meter sums, [`METER_FLOATS`] per slot: strips, then master pre and post (`None`: meters
@@ -723,6 +790,22 @@ pub struct MixerGpu {
     live: Box<[Option<usize>]>,
     /// Strips active this tick (solo/mute).
     active: Box<[bool]>,
+    variants: Variants,
+    /// Per mixer frame: this tick its copy and scope mask are folded into its readers, which
+    /// read candidate `c` of the strip's playing instances through the masked variants.
+    folded: Box<[Option<usize>]>,
+    /// Folded scope masks and fresh accumulators on (default); off records the reference
+    /// path (copy, mask, clear) they must match bit for bit ([`MixerGpu::set_kernel_variants`]).
+    variants_on: bool,
+}
+
+/// Resources [`MixerGpu::fold_scopes`] binds.
+#[derive(Clone, Copy)]
+struct Folding<'a> {
+    frames: &'a [GpuFrame],
+    uniforms: &'a wgpu::Buffer,
+    meter_buf: Option<&'a wgpu::Buffer>,
+    parts: Option<&'a wgpu::Buffer>,
 }
 
 /// Resources and op lists produced by [`MixerGpu::build`].
@@ -733,14 +816,13 @@ struct Built {
     insert_draws: Vec<InsertDraw>,
     uniforms: wgpu::Buffer,
     meter_buf: Option<wgpu::Buffer>,
-    composite: wgpu::ComputePipeline,
     mask: wgpu::ComputePipeline,
     epilogue: wgpu::ComputePipeline,
     lerp: wgpu::ComputePipeline,
     meter: wgpu::ComputePipeline,
     meter_finish: wgpu::ComputePipeline,
-    composite_metered: wgpu::ComputePipeline,
     epilogue_metered: wgpu::ComputePipeline,
+    variants: Variants,
 }
 
 /// The mixer's kernels on one device: the sources are fixed, so they are created and executed
@@ -752,7 +834,22 @@ pub struct MixerPipelines {
     /// master meters' stage 1, meter (stage 2: `finish`).
     pipes: [wgpu::ComputePipeline; 8],
     layouts: Layouts,
+    variants: Variants,
 }
+
+/// The [`kernel_variant`]s of the composite, metered composite and meter kernels.
+#[derive(Clone, Debug)]
+struct Variants {
+    /// Composite by `[masked][fresh]` (`[0][0]` is the base kernel).
+    composite: [[wgpu::ComputePipeline; 2]; 2],
+    /// Metered composite by `[masked][fresh]` (`[0][0]` is the base kernel).
+    composite_metered: [[wgpu::ComputePipeline; 2]; 2],
+    /// Meter stage 1 on a masked source.
+    meter_masked: wgpu::ComputePipeline,
+}
+
+/// Binding of the scope weights in the masked composite, metered composite and meter.
+const MASKED_BINDING: [u32; 3] = [5, 7, 5];
 
 impl MixerPipelines {
     /// `(label, main, layout entries)` of composite, lerp, mask, epilogue, meter, metered
@@ -862,6 +959,67 @@ impl MixerPipelines {
         let Some(meter_finish) = meter_finish else {
             unreachable!("the meter source has a `finish` entry point")
         };
+        // Kernel variants: fresh ones on the base layouts; masked ones with the weights.
+        let with_weights = |i: usize| {
+            let mut e = specs[[0, 5, 4][i]].2.clone();
+            e.push(storage(MASKED_BINDING[i], true));
+            e
+        };
+        let masked_entries = [with_weights(0), with_weights(1), with_weights(2)];
+        let made = capture(device, || {
+            let masked_l = masked_entries.each_ref().map(|e| {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("lux.mixer.masked"),
+                    entries: e,
+                })
+            });
+            let v =
+                |main: &str, i: usize, masked: bool, fresh: bool, base: &wgpu::BindGroupLayout| {
+                    let (layout, m) = if masked {
+                        (&masked_l[i], Some(MASKED_BINDING[i]))
+                    } else {
+                        (base, None)
+                    };
+                    pipeline_on(
+                        device,
+                        "lux.mixer.variant",
+                        &kernel_variant(main, m, fresh),
+                        layout,
+                    )
+                    .0
+                };
+            let comp =
+                |masked: bool, fresh: bool| v(COMPOSITE_MAIN, 0, masked, fresh, &composite_l);
+            let metered = |masked: bool, fresh: bool| {
+                v(
+                    COMPOSITE_METERED_MAIN,
+                    1,
+                    masked,
+                    fresh,
+                    &composite_metered_l,
+                )
+            };
+            let variants = Variants {
+                composite: [
+                    [composite.clone(), comp(false, true)],
+                    [comp(true, false), comp(true, true)],
+                ],
+                composite_metered: [
+                    [composite_metered.clone(), metered(false, true)],
+                    [metered(true, false), metered(true, true)],
+                ],
+                meter_masked: v(METER_MAIN, 2, true, false, &meter_l),
+            };
+            (variants, masked_l)
+        })?;
+        let (
+            variants,
+            [
+                composite_masked_l,
+                composite_metered_masked_l,
+                meter_masked_l,
+            ],
+        ) = made;
         let set = Self {
             pipes: [
                 composite,
@@ -881,7 +1039,11 @@ impl MixerPipelines {
                 meter: meter_l,
                 composite_metered: composite_metered_l,
                 epilogue_metered: epilogue_metered_l,
+                composite_masked: composite_masked_l,
+                composite_metered_masked: composite_metered_masked_l,
+                meter_masked: meter_masked_l,
             },
+            variants,
         };
         // Executed once here with scratch bindings; a failed warm-up is counted on the context
         // (`warm_stats`) and leaves the pipelines valid.
@@ -905,6 +1067,36 @@ impl MixerPipelines {
             .try_for_each(|((p, layout), (_, _, entries))| {
                 w.compute(p, &[WarmGroup::scratch(layout, entries)])
             });
+        // The variants, on scratch bindings of their layouts.
+        let v = &set.variants;
+        let l = &set.layouts;
+        let recorded = recorded.and_then(|()| {
+            [
+                (&v.composite[0][1], &l.composite, &specs[0].2),
+                (&v.composite[1][0], &l.composite_masked, &masked_entries[0]),
+                (&v.composite[1][1], &l.composite_masked, &masked_entries[0]),
+                (
+                    &v.composite_metered[0][1],
+                    &l.composite_metered,
+                    &specs[5].2,
+                ),
+                (
+                    &v.composite_metered[1][0],
+                    &l.composite_metered_masked,
+                    &masked_entries[1],
+                ),
+                (
+                    &v.composite_metered[1][1],
+                    &l.composite_metered_masked,
+                    &masked_entries[1],
+                ),
+                (&v.meter_masked, &l.meter_masked, &masked_entries[2]),
+            ]
+            .into_iter()
+            .try_for_each(|(p, layout, entries)| {
+                w.compute(p, &[WarmGroup::scratch(layout, entries)])
+            })
+        });
         if recorded.is_ok() {
             let _ = w.run();
         }
@@ -922,6 +1114,10 @@ struct Layouts {
     meter: wgpu::BindGroupLayout,
     composite_metered: wgpu::BindGroupLayout,
     epilogue_metered: wgpu::BindGroupLayout,
+    /// The masked variants' layouts (the base layout and the scope weights).
+    composite_masked: wgpu::BindGroupLayout,
+    composite_metered_masked: wgpu::BindGroupLayout,
+    meter_masked: wgpu::BindGroupLayout,
 }
 
 /// A uniform binding of `size` bytes at uniform slot `slot`.
@@ -1025,13 +1221,11 @@ impl MixerGpu {
             empty: vec![true; n_frames].into_boxed_slice(),
             frames,
             sources: sources.into_boxed_slice(),
-            composite: built.composite,
             mask: built.mask,
             epilogue: built.epilogue,
             lerp: built.lerp,
             meter: built.meter,
             meter_finish: built.meter_finish,
-            composite_metered: built.composite_metered,
             epilogue_metered: built.epilogue_metered,
             belt: UploadBelt::new(device, UploadBelt::footprint(built.uniforms.size()), 1),
             staging: staging.into_boxed_slice(),
@@ -1046,6 +1240,9 @@ impl MixerGpu {
             insert_draws: built.insert_draws.into_boxed_slice(),
             live: vec![None; strips].into_boxed_slice(),
             active: vec![false; strips].into_boxed_slice(),
+            variants: built.variants,
+            folded: vec![None; n_frames].into_boxed_slice(),
+            variants_on: true,
             program,
         })
     }
@@ -1062,12 +1259,12 @@ impl MixerGpu {
         frames: &[GpuFrame],
     ) -> Built {
         let [
-            composite,
+            _composite,
             lerp,
             mask,
             epilogue,
             meter,
-            composite_metered,
+            _composite_metered,
             epilogue_metered,
             meter_finish,
         ] = pipelines.pipes.clone();
@@ -1110,6 +1307,7 @@ impl MixerGpu {
                             strip,
                             frame,
                             instances: instances_of(strip),
+                            fold: false,
                         });
                     }
                 },
@@ -1139,6 +1337,10 @@ impl MixerGpu {
                         strip,
                         io,
                         group: Self::mask_group(device, &layouts.mask, frames, io, &scope_bufs, si),
+                        weights: scope_bufs
+                            .iter()
+                            .find(|(i, _)| *i == si)
+                            .map(|(_, b)| b.clone()),
                     });
                 }
                 MixOp::Inserts { strip, io, .. } => {
@@ -1210,6 +1412,8 @@ impl MixerGpu {
                                 groups: Box::new([]),
                                 meter: None,
                                 metered: Box::new([]),
+                                masked: Box::new([]),
+                                masked_metered: Box::new([]),
                             });
                             ops.push(GpuOp::Draw(k));
                         }
@@ -1229,6 +1433,7 @@ impl MixerGpu {
                                 src: ds.clone(),
                                 uniform: alloc_uniform(),
                                 groups: Box::new([]),
+                                masked: Box::new([]),
                             });
                             ops.push(GpuOp::Meter(m));
                             meter = Some(m);
@@ -1241,6 +1446,8 @@ impl MixerGpu {
                             groups: Box::new([]),
                             meter,
                             metered: Box::new([]),
+                            masked: Box::new([]),
+                            masked_metered: Box::new([]),
                         });
                         ops.push(GpuOp::Draw(k));
                     }
@@ -1461,6 +1668,21 @@ impl MixerGpu {
                 ],
             );
         }
+        Self::fold_scopes(
+            device,
+            layouts,
+            &mut ops,
+            &mut draws,
+            &mut meter_draws,
+            &insert_draws,
+            sources,
+            Folding {
+                frames,
+                uniforms: &uniforms,
+                meter_buf: meter_buf.as_ref(),
+                parts: parts.as_ref(),
+            },
+        );
         Built {
             ops,
             draws,
@@ -1468,14 +1690,174 @@ impl MixerGpu {
             insert_draws,
             uniforms,
             meter_buf,
-            composite,
             mask,
             epilogue,
             lerp,
             meter,
             meter_finish,
-            composite_metered,
             epilogue_metered,
+            variants: pipelines.variants.clone(),
+        }
+    }
+
+    /// Scoped strips whose frame only feeds the strip's own sends, meter and composite (no
+    /// insert after the scope, nothing else writes it before it is recycled): their
+    /// `Copy` + `Mask` may be folded into those readers, which then read the playing instance
+    /// through the masked kernel variants. Builds the masked bind groups and marks the copy.
+    /// Recording decides per tick ([`MixerGpu::record_tapped`]); the result is bit-identical.
+    #[allow(clippy::too_many_arguments, reason = "the build's parts it fills in")]
+    fn fold_scopes(
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        ops: &mut [GpuOp],
+        draws: &mut [Draw],
+        meter_draws: &mut [MeterDraw],
+        insert_draws: &[InsertDraw],
+        sources: &[Option<SourcePlanes>],
+        f: Folding<'_>,
+    ) {
+        for j in 0..ops.len() {
+            let (strip, io, instances) = match ops.get(j) {
+                Some(GpuOp::Copy {
+                    strip,
+                    frame,
+                    instances,
+                    ..
+                }) => (*strip, *frame, instances.clone()),
+                _ => continue,
+            };
+            let weights = match ops.get(j + 1) {
+                Some(GpuOp::Mask {
+                    strip: s,
+                    io: m,
+                    weights: Some(w),
+                    ..
+                }) if *s == strip && *m == io => w.clone(),
+                _ => continue,
+            };
+            // The frame's life after the mask: until it is copied into or cleared again.
+            let mut readers: (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+            let mut ok = true;
+            for op in ops.iter().skip(j + 2) {
+                match op {
+                    GpuOp::Copy { frame, .. } | GpuOp::Clear(frame) if *frame == io => break,
+                    GpuOp::Insert(k) => {
+                        ok &= insert_draws.get(*k as usize).is_none_or(|d| d.io != io);
+                    }
+                    GpuOp::Master { acc, .. } => ok &= *acc != io,
+                    GpuOp::Draw(k) => {
+                        if let Some(d) = draws.get(*k as usize) {
+                            ok &= d.dst != io;
+                            if matches!(d.src, DrawSrc::Frame(x) if x == io) {
+                                readers.0.push(*k as usize);
+                            }
+                        }
+                    }
+                    GpuOp::Meter(k) => {
+                        if let Some(m) = meter_draws.get(*k as usize)
+                            && matches!(m.src, DrawSrc::Frame(x) if x == io)
+                        {
+                            readers.1.push(*k as usize);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let planes: Vec<Option<&SourcePlanes>> = instances
+                .iter()
+                .map(|i| i.and_then(|i| sources.get(i as usize)?.as_ref()))
+                .collect();
+            let per_candidate = |make: &dyn Fn(&SourcePlanes) -> Option<wgpu::BindGroup>| {
+                planes
+                    .iter()
+                    .map(|p| make((*p)?))
+                    .collect::<Box<[Option<wgpu::BindGroup>]>>()
+            };
+            for &k in &readers.0 {
+                let Some(d) = draws.get(k) else { continue };
+                let Some(dst) = f.frames.get(d.dst.index()) else {
+                    ok = false;
+                    break;
+                };
+                fn base<'a>(
+                    dst: &'a GpuFrame,
+                    p: &'a SourcePlanes,
+                    u: &'a wgpu::Buffer,
+                    slot: u32,
+                ) -> Vec<wgpu::BindingResource<'a>> {
+                    vec![
+                        whole(&dst.rgbw),
+                        whole(&dst.alpha),
+                        whole(&p.rgbw),
+                        whole(&p.alpha),
+                        uniform_at(u, slot, COMPOSITE_UNIFORM),
+                    ]
+                }
+                let masked = per_candidate(&|p| {
+                    let mut e = base(dst, p, f.uniforms, d.uniform);
+                    e.push(whole(&weights));
+                    Some(bind_group(
+                        device,
+                        "lux.mixer.composite_masked",
+                        &layouts.composite_masked,
+                        &e,
+                    ))
+                });
+                let meter_uniform = d
+                    .meter
+                    .and_then(|m| meter_draws.get(m as usize))
+                    .map(|m| m.uniform);
+                let masked_metered = match (meter_uniform, f.parts) {
+                    (Some(mu), Some(parts)) => per_candidate(&|p| {
+                        let mut e = base(dst, p, f.uniforms, d.uniform);
+                        e.push(whole(parts));
+                        e.push(uniform_at(f.uniforms, mu, METER_UNIFORM));
+                        e.push(whole(&weights));
+                        Some(bind_group(
+                            device,
+                            "lux.mixer.composite_metered_masked",
+                            &layouts.composite_metered_masked,
+                            &e,
+                        ))
+                    }),
+                    _ => Box::new([]),
+                };
+                if let Some(d) = draws.get_mut(k) {
+                    d.masked = masked;
+                    d.masked_metered = masked_metered;
+                }
+            }
+            for &k in &readers.1 {
+                let (Some(m), Some(mb), Some(parts)) = (meter_draws.get(k), f.meter_buf, f.parts)
+                else {
+                    ok = false;
+                    break;
+                };
+                let masked = per_candidate(&|p| {
+                    Some(bind_group(
+                        device,
+                        "lux.mixer.meter_masked",
+                        &layouts.meter_masked,
+                        &[
+                            whole(&p.rgbw),
+                            whole(&p.alpha),
+                            whole(mb),
+                            uniform_at(f.uniforms, m.uniform, METER_UNIFORM),
+                            whole(parts),
+                            whole(&weights),
+                        ],
+                    ))
+                });
+                if let Some(m) = meter_draws.get_mut(k) {
+                    m.masked = masked;
+                }
+            }
+            if ok && let Some(GpuOp::Copy { fold, .. }) = ops.get_mut(j) {
+                *fold = true;
+            }
         }
     }
 
@@ -1779,16 +2161,41 @@ impl MixerGpu {
     /// Strip meter `m` on its own (its composite did not run): the partial sums over every
     /// pixel of candidate `c`, then their reduction into the slot.
     fn meter_alone(&self, enc: &mut FrameEncoder<'_>, m: usize, c: usize) {
-        if let Some(Some(g)) = self.meter_draws.get(m).and_then(|d| d.groups.get(c)) {
+        let Some(d) = self.meter_draws.get(m) else {
+            return;
+        };
+        if self.is_folded(&d.src) {
+            // Stage 2 binds no source: the frame's own group serves it.
+            if let (Some(Some(g)), Some(Some(finish))) = (d.masked.get(c), d.groups.first()) {
+                Self::dispatch(enc, &self.variants.meter_masked, g, METER_PARTS);
+                Self::dispatch(enc, &self.meter_finish, finish, 1);
+            }
+        } else if let Some(Some(g)) = d.groups.get(c) {
             Self::dispatch(enc, &self.meter, g, METER_PARTS);
             Self::dispatch(enc, &self.meter_finish, g, 1);
         }
     }
 
-    /// Composite `k` from candidate `cand`, carrying strip meter `meter` when it is this
-    /// draw's (one read of the source for both). Returns whether anything was dispatched.
+    /// Records the reference path (strip frame copy + scope mask kernel, accumulator clears)
+    /// instead of the folded / fresh kernel variants, which must produce the same bits
+    /// (tests; default on).
+    #[doc(hidden)]
+    pub fn set_kernel_variants(&mut self, on: bool) {
+        self.variants_on = on;
+    }
+
+    /// Whether `src` is a strip frame folded this tick (read through the masked variants).
+    fn is_folded(&self, src: &DrawSrc) -> bool {
+        matches!(src, DrawSrc::Frame(f) if self.folded.get(f.index()).copied().flatten().is_some())
+    }
+
+    /// Composite `k` from candidate `cand` into its destination, carrying strip meter `meter`
+    /// when it is this draw's (one read of the source for both). An empty destination is read
+    /// as transparent black (the `fresh` variants) instead of being cleared first; with no
+    /// bind group for `cand` the destination is only cleared, as before. Returns whether
+    /// anything was dispatched.
     fn composite_with(
-        &self,
+        &mut self,
         enc: &mut FrameEncoder<'_>,
         k: usize,
         cand: usize,
@@ -1797,26 +2204,55 @@ impl MixerGpu {
         let Some(d) = self.draws.get(k) else {
             return false;
         };
-        let groups = self.pixels.div_ceil(WORKGROUP);
+        let Some(mut fresh) = self.empty.get(d.dst.index()).copied() else {
+            return false;
+        };
+        if fresh && !self.variants_on {
+            // The reference path: clear, then composite onto the cleared frame.
+            let dst = d.dst;
+            self.touch(enc, dst);
+            fresh = false;
+        }
+        let Some(d) = self.draws.get(k) else {
+            return false;
+        };
+        let masked = self.is_folded(&d.src);
+        let (groups, metered) = if masked {
+            (&d.masked, &d.masked_metered)
+        } else {
+            (&d.groups, &d.metered)
+        };
+        let v = &self.variants;
+        let (mi, fi) = (usize::from(masked), usize::from(fresh));
         let fused = meter.filter(|&(m, c)| c == cand && d.meter == u32::try_from(m).ok());
-        if let Some((m, c)) = fused
-            && let Some(Some(g)) = d.metered.get(cand)
-            && let Some(Some(finish)) = self.meter_draws.get(m).and_then(|x| x.groups.get(c))
-        {
-            Self::dispatch(enc, &self.composite_metered, g, METER_PARTS);
+        let finish = fused.and_then(|(m, c)| {
+            let x = self.meter_draws.get(m)?;
+            // Stage 2 binds no source: a folded frame's own group serves it.
+            x.groups.get(if masked { 0 } else { c })?.as_ref()
+        });
+        let dispatched = if let (Some(Some(g)), Some(finish)) = (metered.get(cand), finish) {
+            Self::dispatch(enc, &v.composite_metered[mi][fi], g, METER_PARTS);
             Self::dispatch(enc, &self.meter_finish, finish, 1);
-            return true;
-        }
-        match d.groups.get(cand) {
-            Some(Some(g)) => {
-                Self::dispatch(enc, &self.composite, g, groups);
-                if let Some((m, c)) = meter {
-                    self.meter_alone(enc, m, c);
-                }
-                true
+            true
+        } else if let Some(Some(g)) = groups.get(cand) {
+            let groups_x = self.pixels.div_ceil(WORKGROUP);
+            Self::dispatch(enc, &v.composite[mi][fi], g, groups_x);
+            if let Some((m, c)) = meter {
+                self.meter_alone(enc, m, c);
             }
-            _ => false,
+            true
+        } else {
+            false
+        };
+        let dst = d.dst;
+        if dispatched {
+            if let Some(e) = self.empty.get_mut(dst.index()) {
+                *e = false;
+            }
+        } else {
+            self.touch(enc, dst);
         }
+        dispatched
     }
 
     fn dispatch(
@@ -1864,7 +2300,10 @@ impl MixerGpu {
     /// The candidate bind group of a source this tick (`None`: no source).
     fn candidate(&self, src: &DrawSrc, live_ok: bool) -> Option<usize> {
         match src {
-            DrawSrc::Frame(f) => (!self.is_empty(*f)).then_some(0),
+            DrawSrc::Frame(f) => match self.folded.get(f.index()).copied().flatten() {
+                Some(c) => Some(c),
+                None => (!self.is_empty(*f)).then_some(0),
+            },
             DrawSrc::Live { strip, .. } => self
                 .live
                 .get(usize::from(*strip))
@@ -1899,6 +2338,7 @@ impl MixerGpu {
         let pixels = self.pixels;
         let px_groups = pixels.div_ceil(WORKGROUP);
         self.empty.fill(true);
+        self.folded.fill(None);
         if let Some(mb) = self.meter_buf.as_ref() {
             enc.clear_buffer(mb);
         }
@@ -1918,6 +2358,9 @@ impl MixerGpu {
                     if let Some(e) = self.empty.get_mut(acc.index()) {
                         *e = true;
                     }
+                    if let Some(f) = self.folded.get_mut(acc.index()) {
+                        *f = None;
+                    }
                 }
                 GpuOp::Live { strip } => {
                     live_ok = self
@@ -1931,17 +2374,30 @@ impl MixerGpu {
                     strip,
                     frame,
                     instances,
+                    fold,
                 } => {
                     live_ok = false;
                     if let Some(e) = self.empty.get_mut(frame.index()) {
                         *e = true;
                     }
-                    let inst = self
-                        .live
-                        .get(usize::from(*strip))
-                        .copied()
-                        .flatten()
-                        .and_then(|c| instances.get(c).copied().flatten());
+                    if let Some(f) = self.folded.get_mut(frame.index()) {
+                        *f = None;
+                    }
+                    let cand = self.live.get(usize::from(*strip)).copied().flatten();
+                    let inst = cand.and_then(|c| instances.get(c).copied().flatten());
+                    let has_src = inst
+                        .and_then(|i| self.sources.get(i as usize))
+                        .is_some_and(Option::is_some);
+                    // Folded: the readers apply the mask (the frame stays empty, so the mask
+                    // op skips). Not while the strip's tap reads the masked frame, nor when
+                    // the mask would not run (inactive strip).
+                    let active = self.active.get(usize::from(*strip)).copied() == Some(true);
+                    if *fold && self.variants_on && has_src && active && !taps.wants(*strip) {
+                        if let Some(f) = self.folded.get_mut(frame.index()) {
+                            *f = cand;
+                        }
+                        continue;
+                    }
                     let (Some(src), Some(dst)) = (
                         inst.and_then(|i| self.sources.get(i as usize))
                             .and_then(Option::as_ref),
@@ -1955,7 +2411,9 @@ impl MixerGpu {
                         *e = false;
                     }
                 }
-                GpuOp::Mask { strip, io, group } => {
+                GpuOp::Mask {
+                    strip, io, group, ..
+                } => {
                     let active = self
                         .active
                         .get(usize::from(*strip))
@@ -2013,11 +2471,9 @@ impl MixerGpu {
                         continue;
                     };
                     let meter = pending.take();
-                    let (cand, dst) = (self.candidate(&d.src, live_ok), d.dst);
-                    let dispatched = st.run
-                        && cand.is_some_and(|cand| {
-                            self.touch(enc, dst) && self.composite_with(enc, k, cand, meter)
-                        });
+                    let cand = self.candidate(&d.src, live_ok);
+                    let dispatched =
+                        st.run && cand.is_some_and(|cand| self.composite_with(enc, k, cand, meter));
                     if !dispatched && let Some((m, c)) = meter {
                         self.meter_alone(enc, m, c);
                     }
