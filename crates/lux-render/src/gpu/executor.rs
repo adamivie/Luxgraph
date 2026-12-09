@@ -100,13 +100,22 @@ fn clean2(v: u32, hi: f32) -> u32 {
     return pack2x16float(c);
 }
 
+// Writes only the words that change: a clean frame (the usual case) costs one read of it,
+// not a read and a write of every pixel.
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= arrayLength(&alpha)) { return; }
     let p = rgbw[i];
-    rgbw[i] = vec2<u32>(clean2(p.x, FRAME_MAX), clean2(p.y, FRAME_MAX));
-    alpha[i] = clamp(finite_or_zero(alpha[i]), 0.0, 1.0);
+    let c = vec2<u32>(clean2(p.x, FRAME_MAX), clean2(p.y, FRAME_MAX));
+    if (any(c != p)) {
+        rgbw[i] = c;
+    }
+    let a = alpha[i];
+    let ca = clamp(finite_or_zero(a), 0.0, 1.0);
+    if (bitcast<u32>(ca) != bitcast<u32>(a)) {
+        alpha[i] = ca;
+    }
 }
 ";
 
