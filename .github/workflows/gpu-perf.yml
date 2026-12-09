@@ -72,6 +72,8 @@ env:
 
 permissions:
   contents: read
+  # .github/scripts/macos_quiet.py reads which of this repository's jobs run on macOS.
+  actions: read
 
 jobs:
   # `lux-engine bench` on the live engine: first-light and neon-garden, then neon-garden's
@@ -139,6 +141,14 @@ jobs:
             jq '.scenarios[0].adapter' bench/probe.json
             echo '```'
           } >> bench/host.md
+      # Self-contention (docs/dev/PERF.md): every earlier run overlapped 4-10 of this
+      # repository's own macOS jobs, which share the VM host and its GPU. Wait (at most 30 min)
+      # until none is running; on timeout measure anyway and record it. Budgets unchanged.
+      - name: Wait for a quiet macOS host
+        if: runner.os == 'macOS'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py wait --timeout 1800 --label "the engine bench" --out bench/quiet-wait.json --markdown bench/quiet.md
       - name: Bench (60 Hz, projects and 100 k / 250 k / 1 M-pixel rigs)
         if: matrix.require || (steps.probe.outputs.class == 'hardware' || steps.probe.outputs.class == 'virtual')
         shell: bash
@@ -149,6 +159,11 @@ jobs:
             --seconds 20 --warmup 3 \
             --require-adapter hardware --require-adapter virtual \
             --json bench/bench.json --markdown bench/bench.md
+      - name: Other macOS jobs during the measurement
+        if: ${{ always() && runner.os == 'macOS' && hashFiles('bench/quiet-wait.json') != '' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py overlap --since "$(jq -r .measurement_started_at bench/quiet-wait.json)" --label "the engine bench" --out bench/quiet-overlap.json --markdown bench/quiet.md
       - name: No GPU on this runner
         if: ${{ !matrix.require && steps.probe.outputs.class != 'hardware' && steps.probe.outputs.class != 'virtual' }}
         shell: bash
@@ -160,6 +175,7 @@ jobs:
         run: |
           cat bench/host.md >> "$GITHUB_STEP_SUMMARY" || true
           echo >> "$GITHUB_STEP_SUMMARY"
+          cat bench/quiet.md >> "$GITHUB_STEP_SUMMARY" || true
           cat bench/bench.md >> "$GITHUB_STEP_SUMMARY" || true
       - name: Upload the report
         if: always()
@@ -204,6 +220,15 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Install Chromium for Playwright
         run: pnpm -C apps/studio exec playwright install chromium
+      - run: mkdir -p studio-gpu-perf
+      # Self-contention (docs/dev/PERF.md): every earlier run overlapped 4-10 of this
+      # repository's own macOS jobs, which share the VM host and its GPU. Wait (at most 30 min)
+      # until none is running; on timeout measure anyway and record it. Budgets unchanged.
+      - name: Wait for a quiet macOS host
+        if: runner.os == 'macOS'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py wait --timeout 1800 --label "the 3D preview" --out studio-gpu-perf/quiet-wait.json --markdown studio-gpu-perf/quiet.md
       - name: 3D preview at 1 M pixels (Playwright config gpu-perf)
         env:
           LUX_GPU_PERF_HEADED: '1'
@@ -215,6 +240,11 @@ jobs:
           LUX_GPU_PERF_PRESENTATION: report
           LUX_GPU_PERF_OUT: ${{ github.workspace }}/studio-gpu-perf
         run: pnpm -C apps/studio e2e:gpu-perf
+      - name: Other macOS jobs during the measurement
+        if: ${{ always() && runner.os == 'macOS' && hashFiles('studio-gpu-perf/quiet-wait.json') != '' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py overlap --since "$(jq -r .measurement_started_at studio-gpu-perf/quiet-wait.json)" --label "the 3D preview" --out studio-gpu-perf/quiet-overlap.json --markdown studio-gpu-perf/quiet.md
       - name: Job summary
         if: always()
         run: |
@@ -256,6 +286,15 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Install Chromium for Playwright
         run: pnpm -C apps/studio exec playwright install chromium
+      - run: mkdir -p studio-gpu-perf-live
+      # Self-contention (docs/dev/PERF.md): every earlier run overlapped 4-10 of this
+      # repository's own macOS jobs, which share the VM host and its GPU. Wait (at most 30 min)
+      # until none is running; on timeout measure anyway and record it. Budgets unchanged.
+      - name: Wait for a quiet macOS host
+        if: runner.os == 'macOS'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py wait --timeout 1800 --label "the combined run" --out studio-gpu-perf-live/quiet-wait.json --markdown studio-gpu-perf-live/quiet.md
       - name: 3D preview + engine at 1 M pixels (Playwright config gpu-perf, live scenario)
         env:
           LUX_GPU_PERF_LIVE: '1'
@@ -266,6 +305,11 @@ jobs:
           LUX_GPU_PERF_PRESENTATION: report
           LUX_GPU_PERF_OUT: ${{ github.workspace }}/studio-gpu-perf-live
         run: pnpm -C apps/studio e2e:gpu-perf
+      - name: Other macOS jobs during the measurement
+        if: ${{ always() && runner.os == 'macOS' && hashFiles('studio-gpu-perf-live/quiet-wait.json') != '' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py overlap --since "$(jq -r .measurement_started_at studio-gpu-perf-live/quiet-wait.json)" --label "the combined run" --out studio-gpu-perf-live/quiet-overlap.json --markdown studio-gpu-perf-live/quiet.md
       - name: Job summary
         if: always()
         run: cat studio-gpu-perf-live/*.md >> "$GITHUB_STEP_SUMMARY" || true

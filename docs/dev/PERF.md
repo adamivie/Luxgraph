@@ -219,7 +219,21 @@ p50 of 1.3–1.4 and a frame-work p50 of 0.22–0.24 ms; the runs that failed th
 budget on unchanged renderer code measured 4.5–12 and 0.29–0.38 ms, with bloom maxima of
 31–60 ms on a 0.45 ms pass: timer queries on the paravirtual GPU include time it spends on
 other work. Every one of those runs, passing or failing, overlapped 4–5 other macOS jobs of
-this repository, so the load is the host's, not ours to schedule (M1c-C1-VERIFICATION §7).
+this repository, so repository overlap alone does not explain a failure (M1c-C1-VERIFICATION
+§7). The indicator is diagnostic only: it never excuses, skips or retries a failed check.
+
+**Quiet-host wait.** Our own macOS jobs still add to that load, so each measuring step of
+`gpu-perf.yml` (the engine bench, the 3D preview, the combined live run) is preceded by
+`.github/scripts/macos_quiet.py wait`. With `actions: read` it polls the Actions API until no
+other in-progress job of this repository runs on a macOS runner, for at most 30 min. Waiters
+are ordered by start time: a job ignores waiters that started after it, so two waiting runs
+do not wait for each other. On timeout it measures anyway, with the same budgets, and records
+that it timed out. After the step, `overlap` lists every macOS job of this repository that
+ran during the measurement window (`quiet.md`, `quiet-*.json` in the report and job summary).
+There is no repository-wide concurrency group instead: GitHub cancels a pending job when a
+newer one joins the same group, which would cancel other branches' runs. Neither lever retries
+a measurement or picks the best of several; load from other tenants of the host stays
+visible through the contention indicator.
 
 **Two groups of checks.** A browser can only show frames as fast as the display it presents
 to. On a hosted CI VM that display is virtual. The macOS runner's idle-page baseline (an
