@@ -92,6 +92,11 @@ pub struct FrameStats {
     pub gpu_section_ns: [u32; 5],
     /// GPU backend: compute dispatches recorded this tick (0 on the CPU backend).
     pub gpu_dispatches: u32,
+    /// GPU backend: frames of readback latency the presented master had (1 or 2 live; 0 on
+    /// the CPU backend or when synchronous).
+    pub gpu_latency_frames: u8,
+    /// GPU backend: compute passes recorded this tick (untimed dispatches share passes).
+    pub gpu_passes: u32,
 }
 
 impl FrameStats {
@@ -119,6 +124,8 @@ impl FrameStats {
             flags: FrameFlags::empty(),
             gpu_section_ns: [0; 5],
             gpu_dispatches: 0,
+            gpu_latency_frames: 0,
+            gpu_passes: 0,
         }
     }
 

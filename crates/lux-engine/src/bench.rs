@@ -290,6 +290,10 @@ pub struct Window {
     pub gpu_section_ms: std::collections::BTreeMap<String, Dist>,
     /// GPU backend: compute dispatches per tick.
     pub gpu_dispatches: Dist,
+    /// GPU backend: compute passes per tick.
+    pub gpu_passes: Dist,
+    /// GPU backend: ticks presenting at 2 frames of readback latency (the rest at 1).
+    pub gpu_latency_2: u64,
     /// Seconds covered (deadlines × period).
     pub seconds: f64,
 }
@@ -763,6 +767,7 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut sections: [Vec<f64>; 5] = Default::default();
     let mut dispatches = Vec::new();
+    let mut passes = Vec::new();
     let mut prev: Option<u64> = None;
     for s in frames {
         let k = s.frame.0;
@@ -787,6 +792,9 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
         if s.flags.contains(FrameFlags::GPU_BEHIND) {
             w.gpu_behind += 1;
         }
+        if s.gpu_latency_frames >= 2 {
+            w.gpu_latency_2 += 1;
+        }
         if s.flags.contains(FrameFlags::DEGRADED) {
             w.degraded += 1;
         }
@@ -802,6 +810,7 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
                 v.push(f64::from(ns) / 1.0e6);
             }
             dispatches.push(f64::from(s.gpu_dispatches));
+            passes.push(f64::from(s.gpu_passes));
         }
     }
     w.deadlines = w.ticks + w.skipped;
@@ -830,6 +839,7 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
         }
     }
     w.gpu_dispatches = Dist::of(dispatches);
+    w.gpu_passes = Dist::of(passes);
     w
 }
 
@@ -964,18 +974,25 @@ pub fn markdown(r: &BenchReport) -> String {
             "Where the tick goes (p50 / p99 ms; host wall time of the GPU tick's sections, then \
              the colour pass):\n"
         );
-        let mut head = String::from("| Scenario | Dispatches |");
+        let mut head = String::from("| Scenario | Dispatches | Passes | 2-frame latency ticks |");
         for n in names {
             let _ = write!(head, " {n} |");
         }
         let _ = writeln!(s, "{head} colour |");
-        let _ = writeln!(s, "|---|---:|{}---:|", "---:|".repeat(names.len()));
+        let _ = writeln!(
+            s,
+            "|---|---:|---:|---:|{}---:|",
+            "---:|".repeat(names.len())
+        );
         for sc in &r.scenarios {
             let m = &sc.measured;
             if m.gpu_dispatches.n == 0 {
                 continue;
             }
-            let mut row = format!("| {} | {:.0} |", sc.name, m.gpu_dispatches.p50);
+            let mut row = format!(
+                "| {} | {:.0} | {:.0} | {} |",
+                sc.name, m.gpu_dispatches.p50, m.gpu_passes.p50, m.gpu_latency_2
+            );
             for n in names {
                 if let Some(d) = m.gpu_section_ms.get(n) {
                     let _ = write!(row, " {:.2} / {:.2} |", d.p50, d.p99);
