@@ -22,6 +22,9 @@ bitflags! {
         const BLACK = 1 << 2;
         /// Output is frozen on this frame.
         const FROZEN = 1 << 3;
+        /// GPU backend: no newer master download had completed, so the tick presented the
+        /// held (previous) frame (01 §8.4; device lost, or the GPU behind the 60 Hz grid).
+        const GPU_HELD = 1 << 4;
     }
 }
 

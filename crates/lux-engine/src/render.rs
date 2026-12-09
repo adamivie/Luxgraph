@@ -465,10 +465,13 @@ impl Renderer {
                 .fold(0, |m, (i, _)| m | binding_bit(i)),
             _ => 0,
         };
+        // Held-frame count of the GPU half before this tick (see `FrameFlags::GPU_HELD`).
+        let mut gpu_held_before = 0u64;
         let master = match gpu.as_mut() {
             // GPU backend (D7): one encoder, one submit; the master comes back through the
             // readback ring (held while none is ready or the device is lost).
             Some(g) => {
+                gpu_held_before = g.stats().held;
                 if timing {
                     record_gpu_timings(&mut stats, g);
                 }
@@ -588,6 +591,14 @@ impl Renderer {
         }
         let t_color = self.clock.now();
         stats.add_phase(Phase::Color, ns_between(t_mix, t_color));
+        // The GPU half presented its held frame: no newer download had completed (the GPU is
+        // behind the grid, or the device is lost). `lux-engine bench` counts these.
+        if gpu
+            .as_ref()
+            .is_some_and(|g| g.stats().held > gpu_held_before)
+        {
+            flags |= FrameFlags::GPU_HELD;
+        }
 
         // 7½. `node_tap` previews (01-10): subscribed taps only, after the master's last use.
         if !show.node_taps.is_empty()

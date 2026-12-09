@@ -1101,7 +1101,7 @@ pub struct FrameOut {
     pub show: Option<Arc<CompiledShow>>, // clone of that epoch's show (refcount bump only; no alloc) — Output uses it for plan lookups only
     pub encoded: EncodedBuffers,  // 04-defined: per output, post-colour-pipeline wire bytes (u8/u16), preallocated to plan max
     pub surfaces: SurfaceFrames,  // GPU texture handles for video outputs (03/04)
-    pub flags: FrameFlags,        // LATE, DEGRADED, BLACK, FROZEN
+    pub flags: FrameFlags,        // LATE, DEGRADED, BLACK, FROZEN, GPU_HELD
 }
 ```
 

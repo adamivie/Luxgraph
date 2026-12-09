@@ -383,12 +383,22 @@ fn device_loss_holds_the_last_frame_and_recompiles_for_the_cpu() {
     }
     let before: Vec<f32> = off.master().unwrap().r.to_vec();
     assert!(before.iter().any(|v| *v > 1.0e-3));
+    // Every synchronous tick presents its own download: no held frame is flagged.
+    let held = |off: &Offline| {
+        off.last_stats()
+            .expect("frame stats")
+            .flags
+            .contains(lux_core::rt::FrameFlags::GPU_HELD)
+    };
+    assert!(!held(&off), "a fresh GPU frame is not flagged held");
     ctx.simulate_loss();
     for _ in 0..4 {
         off.step();
     }
     let stats = off.gpu_stats().expect("still the GPU epoch");
     assert!(stats.lost >= 4, "{stats:?}");
+    // The held frame is flagged (`lux-engine bench` counts these).
+    assert!(held(&off), "a held GPU frame is flagged GPU_HELD");
     assert_eq!(off.master().unwrap().r, &before[..], "held frame");
     // Control's recompile after the loss targets the CPU.
     let swap = compiler.compile(&compiler_doc, hz).unwrap();
@@ -398,6 +408,7 @@ fn device_loss_holds_the_last_frame_and_recompiles_for_the_cpu() {
     off.send_swap(swap).unwrap();
     off.step();
     assert!(off.gpu_stats().is_none(), "the CPU epoch is live");
+    assert!(!held(&off), "CPU frames are never flagged GPU_HELD");
     assert!(off.master().unwrap().r.iter().any(|v| *v > 1.0e-3));
 }
 
