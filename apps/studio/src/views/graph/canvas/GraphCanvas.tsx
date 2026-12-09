@@ -73,7 +73,7 @@ import { type CanvasEvent, type Effect, type HitTarget, step, type StepContext }
 import { Minimap, MINIMAP_CORNER, minimapCovers } from './Minimap';
 import { anchorWorld, findAnchor, type NodeGeometry } from './nodeGeometry';
 import { NodeLayer } from './NodeLayer';
-import { EMPTY_PERF_VIEW, perfBadges } from '../perf/perfModel';
+import { EMPTY_PERF_VIEW, perfBadges, perfEdgeBadges } from '../perf/perfModel';
 import { usePerfTelemetry } from '../perf/perfStore';
 import { portId, shownType } from './NodeCard';
 import { globalFrameSource } from './frameCoalescer';
@@ -362,6 +362,8 @@ export function GraphCanvas({
   const perfState = usePerfTelemetry(target);
   const perfView = perfState.enabled ? perfState.view : EMPTY_PERF_VIEW;
   const perf = useMemo(() => perfBadges(perfView, diagnostics.byNode), [perfView, diagnostics.byNode]);
+  // Hidden converter nodes add up on the wire they convert, drawn by its glyph (C1 §6.8).
+  const edgePerf = useMemo(() => perfEdgeBadges(perfView), [perfView]);
 
   // Wires.
   const anchor = useCallback(
@@ -1331,6 +1333,7 @@ export function GraphCanvas({
         preview={previewGlyph}
         onOpen={setInspecting}
         menu={glyphMenu}
+        perf={edgePerf}
       />
       <div className={css.overlay} aria-hidden="true">
         {marquee !== null && (

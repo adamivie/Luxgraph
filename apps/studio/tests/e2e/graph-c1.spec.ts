@@ -58,7 +58,11 @@ const test = base.extend<{ engine: MockEngineServer }>({
   // eslint-disable-next-line no-empty-pattern -- Playwright fixtures take their dependencies as a destructured object.
   engine: async ({}, use) => {
     // Chain is g1, the graph of the clip slots: it has running instances to time.
-    const server = await startMockEngineServer({ graphs: { g1: CHAIN, gv: CONVERT }, clipSlots: true });
+    const server = await startMockEngineServer({
+      graphs: { g1: CHAIN, gv: CONVERT },
+      clipSlots: true,
+      playGraph: 'gv',
+    });
     await use(server);
     await server.close();
   },
@@ -107,6 +111,32 @@ test('P and the Perf chip toggle per-node cost badges from telemetry_frames', as
   await chip.click();
   await expect(chip).toHaveAttribute('aria-pressed', 'false');
   await expect(page.locator('[data-perf-badge]')).toHaveCount(0);
+});
+
+test("the perf overlay draws the cost of a wire's hidden converter by its glyph (C1 §6.8)", async ({
+  page,
+  engine,
+}) => {
+  // Track t3's clip plays Convert (fixture `playGraph`), so its hidden Field-to-texture node is timed.
+  await connect(page, engine);
+  const canvas = await openGraph(page, 'Convert');
+  await expect(page.getByRole('button', { name: /^Converter Field to texture on wire / })).toBeVisible();
+  await expect(page.locator('[data-perf-edge]')).toHaveCount(0);
+  await canvas.focus();
+  await page.keyboard.press('p');
+  const cost = page.locator('[data-perf-edge="ve1"]');
+  await expect(cost).toBeVisible();
+  await expect(cost).toHaveAttribute('aria-label', /^Converter Field to texture on wire .* cost .*(µs|ms) · .*%/);
+  // The cost is the converter's, not folded into a card: the end nodes keep their own badges.
+  await expect(card(page, 'Gradient').locator('[data-perf-badge]')).toBeVisible();
+  // Beside the glyph, not over it.
+  const glyphBox = await page.getByRole('button', { name: /^Converter Field to texture on wire / }).boundingBox();
+  const costBox = await cost.boundingBox();
+  expect(glyphBox).not.toBeNull();
+  expect(costBox).not.toBeNull();
+  if (glyphBox !== null && costBox !== null) expect(costBox.x).toBeGreaterThanOrEqual(glyphBox.x + glyphBox.width);
+  await page.keyboard.press('p');
+  await expect(page.locator('[data-perf-edge]')).toHaveCount(0);
 });
 
 test('Materialize on a converter glyph sends one materialize_converter and is one undo entry', async ({

@@ -2159,6 +2159,89 @@ mod tests {
         );
     }
 
+    /// M1c-C1 §6.8: the hidden converter node the compiler inserts on a wire is a node of the
+    /// telemetry layout (so `telemetry_frames` times it) whose origin names that wire.
+    #[test]
+    fn telemetry_origins_name_converter_edges() {
+        let g1: lux_core::id::GraphId = "01JFG000000000000000GR0001".parse().unwrap();
+        let gradient = lux_core::id::NodeId::from_u128(0x6701);
+        let project = lux_core::id::NodeId::from_u128(0x6702);
+        let wire = lux_core::id::EdgeId::from_u128(0x6703);
+        let out = "01JFG000000000000000ND0004";
+        let graph = |args: Value| -> Command {
+            let mut a = args;
+            a["graph"] = json!(g1);
+            serde_json::from_value(json!({"kind": "graph", "args": a})).unwrap()
+        };
+        // Gradient (a colour field) → Project (a texture input) → Out: a Field-to-texture node
+        // goes on the first wire.
+        let commands = vec![
+            graph(json!({"op": "add_node", "node": {"id": gradient, "ty": "lux.gen.gradient@1"}})),
+            graph(json!({"op": "add_node", "node": {"id": project, "ty": "lux.conv.project@1"}})),
+            graph(json!({"op": "disconnect", "edge": "01JFG000000000000000ED0003"})),
+            graph(json!({"op": "connect", "edge": {"id": wire,
+                "from": {"node": gradient, "port": {"Out": "out"}},
+                "to": {"node": project, "port": {"In": "in"}}}})),
+            graph(
+                json!({"op": "connect", "edge": {"id": lux_core::id::EdgeId::from_u128(0x6704),
+                "from": {"node": project, "port": {"Out": "out"}},
+                "to": {"node": out, "port": {"In": "in"}}}}),
+            ),
+        ];
+        let mut p = processor(example());
+        let catalog = RegistryCatalog(Arc::new(NodeRegistry::builtin()));
+        p.apply(
+            CommandEnvelope {
+                client: ClientId(7),
+                seq: 1,
+                commands,
+                label: None,
+                undo: UndoPolicy::Record,
+                group: None,
+                base_rev: None,
+                dry_run: false,
+                force: false,
+            },
+            &Origin::system(),
+            &catalog,
+            false,
+            Instant::now(),
+        )
+        .unwrap();
+        let doc = p.doc().clone();
+        let prepared = prepare_document(
+            &EngineOptions::new("examples/first-light"),
+            doc.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        let info = show_info_for(prepared.show(), DocRev(1), Some(&doc));
+        let inst = info
+            .telemetry
+            .instances
+            .iter()
+            .find(|i| i.graph == g1.to_string())
+            .expect("instance of graph 1");
+        assert_eq!(inst.origins.len(), inst.nodes.len());
+        let converters: Vec<_> = inst
+            .origins
+            .iter()
+            .zip(&inst.nodes)
+            .filter(|(o, _)| o.edge.is_some())
+            .collect();
+        assert_eq!(converters.len(), 1, "{:?}", inst.origins);
+        let (o, runtime) = converters[0];
+        assert_eq!(o.edge.as_deref(), Some(wire.to_string().as_str()));
+        assert!(o.at.is_empty());
+        // A compiler node, not a document one.
+        assert!(
+            !doc.graphs[&g1]
+                .nodes
+                .keys()
+                .any(|n| n.to_string() == **runtime)
+        );
+    }
+
     #[test]
     fn transport_ops_map_to_rt_events() {
         let ev = transport_event(
