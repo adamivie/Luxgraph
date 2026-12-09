@@ -8,8 +8,18 @@
 //! terminates the spawned engine (SIGTERM → clean shutdown) since the page cannot send
 //! `sys.shutdown`. An engine this shell did not spawn is never stopped by quitting.
 //!
-//! [`QuitFlow`] is the pure state machine (unit-tested); [`request`], [`decide`] and the
-//! timeout / native-dialog callbacks drive it with the app.
+//! **System quits.** Quit requests from outside the app (macOS: Dock → Quit, the `quit` Apple
+//! Event any process sends, a logout / restart / shutdown) come in through [`system_quit`]
+//! (installed by `crate::macos`). An ordinary one runs exactly the flow above, like Cmd+Q. A
+//! session ending ([`SystemQuit::SessionEnding`]) cannot wait for a user who may be gone and
+//! cannot keep anything running past the session (the OS ends the user's processes, the engine
+//! included): the shell stops its spawned engine at once (SIGTERM, the engine's clean shutdown,
+//! bounded by the terminate grace) and exits, whatever dialog is up. An engine that is not ours
+//! is still never touched. A cancelled flow reports [`QuitEffect::Cancelled`], so the sender of
+//! a waiting request learns that the user cancelled (macOS: `userCanceledErr`).
+//!
+//! [`QuitFlow`] is the pure state machine (unit-tested); [`request`], [`system_quit`],
+//! [`decide`] and the timeout / native-dialog callbacks drive it with the app.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -61,8 +71,10 @@ pub enum EngineOwner {
 /// What happened.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum QuitEvent {
-    /// Window close, Cmd/Ctrl+Q, menu Quit.
+    /// Window close, Cmd/Ctrl+Q, menu Quit, an ordinary system quit request.
     Requested(EngineOwner),
+    /// The user's session is ending (logout, restart, shutdown): exit without asking.
+    SessionEnding(EngineOwner),
     /// The webview's `quit_decision`.
     Decision(QuitChoice),
     /// [`DECISION_TIMEOUT`] passed without a decision.
@@ -90,6 +102,8 @@ pub enum QuitEffect {
     },
     /// Exit the app (the engine keeps running unless it was stopped).
     Exit,
+    /// The user cancelled: answer the senders of waiting system quit requests "cancelled".
+    Cancelled,
 }
 
 /// The quit state machine.
@@ -118,7 +132,7 @@ impl QuitFlow {
             QuitChoice::Asking => Vec::new(),
             QuitChoice::Cancel => {
                 self.phase = QuitPhase::Idle;
-                Vec::new()
+                vec![QuitEffect::Cancelled]
             }
             QuitChoice::KeepEngine => {
                 self.phase = QuitPhase::Exiting;
@@ -172,6 +186,27 @@ impl QuitFlow {
             // The page is hung, so no `sys.shutdown` was sent: terminate at once (SIGTERM is
             // the engine's clean shutdown).
             (QuitPhase::NativeDialog, QuitEvent::NativeChoice(c)) => self.choose(c, Duration::ZERO),
+            // The session ends: nobody may be there to answer and nothing outlives the session,
+            // so whatever is in progress (even an open dialog) gives way to stop-and-exit. A
+            // stop already under way finishes on its own (bounded); exiting is exiting.
+            (
+                QuitPhase::Idle
+                | QuitPhase::AwaitingDecision
+                | QuitPhase::UserDeciding
+                | QuitPhase::NativeDialog,
+                QuitEvent::SessionEnding(owner),
+            ) => match owner {
+                EngineOwner::OursAttached | EngineOwner::OursStarting => {
+                    self.phase = QuitPhase::StoppingEngine;
+                    vec![QuitEffect::StopEngine {
+                        wait_exit: Duration::ZERO,
+                    }]
+                }
+                EngineOwner::NotOurs => {
+                    self.phase = QuitPhase::Exiting;
+                    vec![QuitEffect::Exit]
+                }
+            },
             (QuitPhase::StoppingEngine, QuitEvent::EngineStopped) => {
                 self.phase = QuitPhase::Exiting;
                 vec![QuitEffect::Exit]
@@ -249,6 +284,44 @@ fn owner(app: &AppHandle) -> EngineOwner {
 /// The user asked to quit.
 pub fn request(app: &AppHandle) {
     let ev = QuitEvent::Requested(owner(app));
+    drive(app, ev);
+}
+
+/// What kind of quit request came from outside the app.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SystemQuit {
+    /// Dock → Quit, a script, another app: the same flow as Cmd+Q.
+    Ordinary,
+    /// Logout, restart or shutdown.
+    SessionEnding,
+}
+
+impl SystemQuit {
+    /// Classifies a macOS `quit` Apple Event by its `keyAEQuitReason` (`why?`) attribute:
+    /// loginwindow sets it to the session-ending reason (`kAELogOut`, `kAEReallyLogOut`,
+    /// `kAEShowRestartDialog`, `kAERestart`, `kAEShowShutdownDialog`, `kAEShutDown`); a quit
+    /// from the Dock or a script carries none.
+    #[must_use]
+    pub fn from_quit_reason(reason: Option<u32>) -> Self {
+        const SESSION_ENDING: [[u8; 4]; 6] =
+            [*b"logo", *b"rlgo", *b"rrst", *b"rest", *b"rsdn", *b"shut"];
+        let ends_session = reason.is_some_and(|code| SESSION_ENDING.contains(&code.to_be_bytes()));
+        if ends_session {
+            Self::SessionEnding
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
+/// A quit request from outside the app (see the module docs).
+pub fn system_quit(app: &AppHandle, kind: SystemQuit) {
+    let owner = owner(app);
+    tracing::info!(?kind, ?owner, "the system asks the Studio to quit");
+    let ev = match kind {
+        SystemQuit::Ordinary => QuitEvent::Requested(owner),
+        SystemQuit::SessionEnding => QuitEvent::SessionEnding(owner),
+    };
     drive(app, ev);
 }
 
@@ -333,6 +406,12 @@ fn perform(app: &AppHandle, effect: QuitEffect, generation: u64) {
             }
         }
         QuitEffect::Exit => crate::exit_now(app, 0),
+        QuitEffect::Cancelled => {
+            #[cfg(target_os = "macos")]
+            if let Err(e) = app.run_on_main_thread(|| crate::macos::answer_pending(true)) {
+                tracing::warn!(error = %e, "cannot answer the waiting quit requests");
+            }
+        }
     }
 }
 
@@ -404,7 +483,10 @@ mod tests {
     fn cancel_returns_to_idle_and_a_new_request_asks_again() {
         let mut f = QuitFlow::default();
         f.on(QuitEvent::Requested(EngineOwner::OursAttached));
-        assert!(f.on(QuitEvent::Decision(QuitChoice::Cancel)).is_empty());
+        assert_eq!(
+            f.on(QuitEvent::Decision(QuitChoice::Cancel)),
+            [QuitEffect::Cancelled]
+        );
         assert_eq!(f.phase(), QuitPhase::Idle);
         // A stale timeout after cancel does nothing.
         assert!(f.on(QuitEvent::Timeout).is_empty());
@@ -495,6 +577,111 @@ mod tests {
             [stop(0)]
         );
         assert_eq!(f.on(QuitEvent::EngineStopped), [QuitEffect::Exit]);
+    }
+
+    #[test]
+    fn a_session_end_stops_our_engine_and_exits_without_asking() {
+        // From idle: no dialog, terminate at once.
+        let mut f = QuitFlow::default();
+        assert_eq!(
+            f.on(QuitEvent::SessionEnding(EngineOwner::OursAttached)),
+            [stop(0)]
+        );
+        assert_eq!(f.phase(), QuitPhase::StoppingEngine);
+        // A repeated session-end request or a late answer changes nothing.
+        assert!(
+            f.on(QuitEvent::SessionEnding(EngineOwner::OursAttached))
+                .is_empty()
+        );
+        assert!(f.on(QuitEvent::Decision(QuitChoice::KeepEngine)).is_empty());
+        assert_eq!(f.on(QuitEvent::EngineStopped), [QuitEffect::Exit]);
+        assert!(
+            f.on(QuitEvent::SessionEnding(EngineOwner::OursAttached))
+                .is_empty()
+        );
+
+        // Over any open dialog (the page's, the native one, or one still being asked for).
+        for prelude in [
+            vec![],
+            vec![QuitEvent::Decision(QuitChoice::Asking)],
+            vec![QuitEvent::Timeout],
+        ] {
+            let mut f = QuitFlow::default();
+            f.on(QuitEvent::Requested(EngineOwner::OursAttached));
+            for ev in prelude {
+                f.on(ev);
+            }
+            assert_eq!(
+                f.on(QuitEvent::SessionEnding(EngineOwner::OursAttached)),
+                [stop(0)]
+            );
+            // The dialog's answer comes too late.
+            assert!(f.on(QuitEvent::NativeChoice(QuitChoice::Cancel)).is_empty());
+            assert!(f.on(QuitEvent::Decision(QuitChoice::Cancel)).is_empty());
+            assert_eq!(f.phase(), QuitPhase::StoppingEngine);
+        }
+
+        // An engine that is not ours is left alone; a starting one of ours is stopped.
+        let mut f = QuitFlow::default();
+        assert_eq!(
+            f.on(QuitEvent::SessionEnding(EngineOwner::NotOurs)),
+            [QuitEffect::Exit]
+        );
+        let mut f = QuitFlow::default();
+        assert_eq!(
+            f.on(QuitEvent::SessionEnding(EngineOwner::OursStarting)),
+            [stop(0)]
+        );
+        // A stop the user chose keeps its grace.
+        let mut f = QuitFlow::default();
+        f.on(QuitEvent::Requested(EngineOwner::OursAttached));
+        assert_eq!(
+            f.on(QuitEvent::Decision(QuitChoice::StopEngine)),
+            [stop(10_000)]
+        );
+        assert!(
+            f.on(QuitEvent::SessionEnding(EngineOwner::OursAttached))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn only_cancelling_answers_cancelled() {
+        // From the page's dialog and from the native one.
+        let mut f = QuitFlow::default();
+        f.on(QuitEvent::Requested(EngineOwner::OursAttached));
+        f.on(QuitEvent::Decision(QuitChoice::Asking));
+        assert_eq!(
+            f.on(QuitEvent::Decision(QuitChoice::Cancel)),
+            [QuitEffect::Cancelled]
+        );
+        let mut f = QuitFlow::default();
+        f.on(QuitEvent::Requested(EngineOwner::OursAttached));
+        f.on(QuitEvent::Timeout);
+        assert_eq!(
+            f.on(QuitEvent::NativeChoice(QuitChoice::Cancel)),
+            [QuitEffect::Cancelled]
+        );
+        // A cancel nobody asked for (no flow running) answers nothing.
+        let mut f = QuitFlow::default();
+        assert!(f.on(QuitEvent::Decision(QuitChoice::Cancel)).is_empty());
+    }
+
+    #[test]
+    fn quit_reasons_tell_a_session_end_from_an_ordinary_quit() {
+        let code = |s: &[u8; 4]| Some(u32::from_be_bytes(*s));
+        for r in [b"logo", b"rlgo", b"rrst", b"rest", b"rsdn", b"shut"] {
+            assert_eq!(
+                SystemQuit::from_quit_reason(code(r)),
+                SystemQuit::SessionEnding
+            );
+        }
+        assert_eq!(SystemQuit::from_quit_reason(None), SystemQuit::Ordinary);
+        assert_eq!(SystemQuit::from_quit_reason(Some(0)), SystemQuit::Ordinary);
+        assert_eq!(
+            SystemQuit::from_quit_reason(code(b"quit")),
+            SystemQuit::Ordinary
+        );
     }
 
     #[test]

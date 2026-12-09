@@ -17,7 +17,7 @@
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "e2e": "playwright test --project=e2e --project=visual",
+    "e2e": "playwright test --project=e2e --project=visual --project=perf",
     "e2e:real": "playwright test --project=real",
     "e2e:gpu-perf": "playwright test --config=playwright.gpu-perf.config.ts",
     "e2e:update": "playwright test --update-snapshots",
@@ -27,6 +27,7 @@
     "tauri:stage-engine": "node src-tauri/scripts/stage-engine.mjs",
     "tauri:dev": "node src-tauri/scripts/stage-engine.mjs && tauri dev",
     "tauri:build": "node src-tauri/scripts/stage-engine.mjs --release && tauri build",
+    "tauri:bundle-check": "node src-tauri/scripts/bundle-check.mjs",
     "tauri:smoke": "pnpm build && node src-tauri/scripts/stage-engine.mjs && node src-tauri/scripts/smoke.mjs"
   },
   "dependencies": {

@@ -12,8 +12,8 @@ import { defineConfig, devices } from '@playwright/test';
  * (`pnpm e2e:docker` / `pnpm e2e:docker:update`; the CI `studio-e2e` job runs
  * in the same image). Update them only together with a token/recipe change.
  *
- * Projects: `e2e` and `visual` (`pnpm e2e`) run against `vite preview` and a
- * mock engine; `real` (`pnpm e2e:real`) runs against the real engine binary
+ * Projects: `e2e`, `visual` and `perf` (`pnpm e2e`) run against `vite preview`
+ * and a mock engine (`perf`, the timing budgets, alone after the other two); `real` (`pnpm e2e:real`) runs against the real engine binary
  * (`cargo build -p lux-engine -p lux-recv` first, or `LUX_ENGINE_BIN` /
  * `LUX_RECV_BIN`), which serves the same `dist/` build.
  *
@@ -25,6 +25,8 @@ const PORT = 4173;
 const BASE_URL = `http://127.0.0.1:${String(PORT)}`;
 const isCI = process.env['CI'] !== undefined && process.env['CI'] !== '';
 const chromiumPath = process.env['PW_CHROMIUM_PATH'];
+/** Specs that assert timing budgets: run by the `perf` project only. */
+const PERF_SPECS = /(^|[\\/])(graph-)?perf\.spec\.ts$/;
 
 const chromium = {
   ...devices['Desktop Chrome'],
@@ -60,8 +62,20 @@ export default defineConfig({
   },
   projects: [
     // Mock engine only.
-    { name: 'e2e', testDir: './tests/e2e', use: chromium },
+    { name: 'e2e', testDir: './tests/e2e', testIgnore: PERF_SPECS, use: chromium },
     { name: 'visual', testDir: './tests/visual', use: chromium },
+    // Timing budgets (main-thread lag p95, frame counts): measured alone, after `e2e` and
+    // `visual` have finished and one test at a time, so a second worker's page never shares
+    // the CPU with the page being measured (the CI image renders in software, where that
+    // contention alone moved the 500-node pan/zoom p95 across its 50 ms budget).
+    {
+      name: 'perf',
+      testDir: './tests/e2e',
+      testMatch: PERF_SPECS,
+      use: chromium,
+      workers: 1,
+      dependencies: ['e2e', 'visual'],
+    },
     // The real app (`pnpm e2e:real`): each test starts the real `lux-engine studio` serving this
     // build on its own origin (tests/real/fixtures/engine.ts). Functional, not pixel-golden.
     // One test at a time: the engines bind the Art-Net source port and lux-recv binds the

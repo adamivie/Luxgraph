@@ -8,11 +8,14 @@
 //! * [`commands`]: the IPC commands (each granted explicitly in `capabilities/main.json`).
 //! * [`menu`]: native menus; items emit `menu://command` with a Studio command id.
 //! * [`quit`]: quit-with-show-running (the webview decides, the shell enforces a timeout).
+//! * `macos`: the macOS `quit` Apple Event (Dock, scripts, logout) routed into [`quit`].
 //! * [`events`]: event names and payloads shared with `src/platform/events.ts`.
 //! * [`theme`]: dark native chrome (window theme, GTK menu bar).
 
 pub mod commands;
 pub mod events;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod menu;
 pub mod quit;
 #[cfg(feature = "smoke")]
@@ -148,6 +151,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bar);
 
+    // Dock → Quit, scripts and logout send the `quit` Apple Event, which AppKit would turn
+    // into a termination that skips the quit flow (and orphans the engine).
+    #[cfg(target_os = "macos")]
+    macos::install(&handle);
+
     #[cfg(feature = "smoke")]
     if smoke::enabled() {
         smoke::install(&handle)?;
@@ -226,8 +234,9 @@ pub fn run() -> ExitCode {
         }
     };
     let code = app.run_return(|app, event| match event {
-        // Cmd+Q / the OS asking to quit (no code): through the quit flow. `app.exit(code)`
-        // from the flow carries a code and passes.
+        // The runtime asking to exit without a code (e.g. the last window went away): through
+        // the quit flow. `app.exit(code)` from the flow carries a code and passes. (Cmd+Q is
+        // the menu's Quit item; macOS system quits come through `macos`.)
         RunEvent::ExitRequested {
             code: None, api, ..
         } => {
@@ -239,8 +248,17 @@ pub fn run() -> ExitCode {
             }
         }
         RunEvent::Exit => {
+            // The senders of system quit requests learn that the app quit.
+            #[cfg(target_os = "macos")]
+            macos::answer_pending(false);
             // The engine keeps running unless the quit decision stopped it.
             if let Some(shell) = app.try_state::<Shell>() {
+                if !shell.quit.exiting() {
+                    // Every exit of ours goes through `exit_now`: this one bypassed the quit
+                    // flow (a termination path that is not routed into it), so nobody chose
+                    // whether the engine keeps running.
+                    tracing::warn!("exiting without a quit decision; the engine is left as it is");
+                }
                 shell.manager.shutdown();
             }
         }
