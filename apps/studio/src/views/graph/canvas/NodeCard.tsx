@@ -39,7 +39,7 @@ import * as css from './canvas.css';
 import { inlineVars } from './inlineVars';
 import { type NodeGeometry, type PortAnchor } from './nodeGeometry';
 import { PortHandle } from './PortHandle';
-import { PerfBadge, samePerfBadge } from '../perf/PerfBadge';
+import { NodePerfBadge, samePerfBadge } from '../perf/PerfBadge';
 import { type PerfBadgeModel } from '../perf/perfModel';
 
 export interface NodeCardProps {
@@ -226,7 +226,7 @@ function NodeCardImpl(props: NodeCardProps): ReactElement {
           </button>
         )}
       </div>
-      {props.perf !== null && <PerfBadge model={props.perf} nodeLabel={name} />}
+      {props.perf !== null && <NodePerfBadge node={node.id} model={props.perf} nodeLabel={name} />}
       {diagnostics.length > 0 && (
         <div className={css.badgeSlot}>
           <NodeDiagnosticBadge nodeLabel={name} diagnostics={diagnostics} />

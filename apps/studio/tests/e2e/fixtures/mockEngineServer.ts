@@ -39,6 +39,8 @@ export interface EngineControls {
   setShaderState(node: string, state: string, diagnostics?: readonly unknown[]): void;
   /** Open `node_tap` streams across every session (node editor e2e, test 8). */
   openNodeTaps(): number;
+  /** Reports `node`'s open `node_tap` streams as stalled for `cause` (`engine.status.node_tap_stalls`), or clears them. */
+  stallNodeTap(node: string, cause: string | null): void;
   /** The engine's live override on a doc path (Show mode controls), else undefined. */
   liveValueOf(path: string): unknown;
   /** The document revision. */

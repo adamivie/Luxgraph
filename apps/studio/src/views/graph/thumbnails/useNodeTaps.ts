@@ -294,6 +294,11 @@ export class TapHub {
     return thumbKey(this.instanceKey(), node, port);
   }
 
+  /** The engine stream id of `node`'s open tap (null when closed or not open yet). */
+  streamIdOf(node: EntityId): number | null {
+    return this.open.get(node)?.lease.streamId() ?? null;
+  }
+
   /** The cache key of a node's preview port as last scheduled or restored (null before either). */
   nodeKey(node: EntityId): string | null {
     const port = this.ports.get(node);

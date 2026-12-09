@@ -21,6 +21,7 @@ import { useServices } from '@/shell';
 
 import * as css from '../panels/graphPanels.css';
 import { type ThumbnailEntry } from './thumbnailCache';
+import { stallDetail, stallText, useTapStall } from './tapStall';
 import { BUSY_FALLBACK, tapHubFor } from './useNodeTaps';
 
 export interface NodeThumbnailProps {
@@ -129,6 +130,7 @@ export function NodeThumbnail({ node, label, w, h, kind }: NodeThumbnailProps): 
   const live = state.open.has(node);
   const busy = state.busy.has(node);
   const busyReason = state.busyReason.get(node) ?? BUSY_FALLBACK;
+  const stall = useTapStall(node);
   const entry = key === null ? undefined : state.cache.get(key);
   const paused = entry !== undefined && (!live || !entry.live);
   const dpr = typeof window === 'undefined' ? 1 : Math.min(2, window.devicePixelRatio || 1);
@@ -144,7 +146,9 @@ export function NodeThumbnail({ node, label, w, h, kind }: NodeThumbnailProps): 
     return state.cache.subscribe(key, redraw);
   }, [state.cache, key, kind, live, hasEntry]);
 
-  const name = `${label} preview${paused ? ', paused' : ''}${busy ? `, engine busy: ${busyReason}` : ''}`;
+  const name = `${label} preview${paused ? ', paused' : ''}${busy ? `, engine busy: ${busyReason}` : ''}${
+    stall === null ? '' : `, ${stallDetail(stall)}`
+  }`;
   return (
     <span
       className={css.thumb}
@@ -152,6 +156,7 @@ export function NodeThumbnail({ node, label, w, h, kind }: NodeThumbnailProps): 
       role="img"
       aria-label={name}
       data-thumb-state={live ? 'live' : paused ? 'paused' : 'empty'}
+      data-thumb-stall={stall ?? undefined}
     >
       {hasEntry ? (
         <canvas
@@ -167,6 +172,11 @@ export function NodeThumbnail({ node, label, w, h, kind }: NodeThumbnailProps): 
       {paused && (
         <span className={css.thumbPaused} aria-hidden="true">
           {PAUSED_GLYPH}
+        </span>
+      )}
+      {stall !== null && (
+        <span className={css.thumbStalled} aria-hidden="true" title={stallDetail(stall)}>
+          {stallText(stall)}
         </span>
       )}
       {busy && (
