@@ -521,6 +521,10 @@ The mode is 03's `Port.grouping: Grouping` (type defined in `output_doc`, §3); 
 | W0424 | warn | Socket send buffer smaller than the largest burst (§11.3) |
 | W0430 | warn | Pixels with no power zone while power limiting is enabled |
 | W0431 | warn | PSU rated current < estimated full-white current × 0.5 (limiter will be very active) |
+| E0432 | error | Invalid power-model value (non-finite or negative rating, derate, zone limit, global cap, policy floor): that PSU is estimate-only, that zone limit / cap is ignored *(local refinement, M3 power limiter)* |
+| E0433 | error | A zone names an unknown PSU (only the zone's own limit applies), or a port an unknown zone (its pixels are not limited) *(local refinement)* |
+| W0434 | warn | More zones (> 4096) or PSUs (> 1024) than the limiter holds: the excess is estimated but not limited *(local refinement)* |
+| W0435 | warn | An IC's current model exceeds the per-pixel fixed-point range (§6.3 notes): the estimate is clamped *(local refinement)* |
 | I0440 | info | Unused pixels in the PixelTable not mapped to any output |
 
 ### 4.8 Incremental behaviour
@@ -751,6 +755,7 @@ emit q
 * `BitDepthSel::Auto` uses the IC's native depth (UCS8903/8904, SM16825, WS2816, HD108 → 16). On DMX-like protocols 16-bit channels are two slots, MSB first (coarse, fine). DDP uses its 16-bit data type (§8.3b).
 * A 16-bit IC on an 8-bit-only path is a compile warning, and the pipeline sends `code16 >> 8` into the low/high slots per the controller's expectation (`IcOverride::wire_depth`).
 * Internal precision: f32 throughout. The encode LUT outputs 16-bit codes, so 16-bit outputs are exact to within LUT interpolation (4096 points with linear interpolation; max error < 0.5 LSB16 for smooth curves, VERIFY numerically in tests).
+* *Implementation notes (M3, GPU colour path branch):* the depth of a port resolves as `port.bit_depth`, else the colour profile's `bit_depth`, else the IC's native depth. 16-bit codes are computed directly (`⌊code · 65535 + 0.5⌋`, no LUT: `EncodeCurve::Lut` is still rejected) and written MSB first on every protocol; a `Fixed(v)` wire slot sends `v · 257` (0xVVVV, so 8-bit fixed levels keep their meaning). DDP `Auto` uses the 16-bit element size when every port of the device is 16-bit, else 8 bits.
 
 ### 5.10 Kernels
 
@@ -761,6 +766,18 @@ emit q
 Below the threshold on the GPU backend, Render reads back the linear Frame (8 B/px) and runs the CPU kernels. This is simpler and matches CPU semantics bit for bit.
 
 **Parity:** the CPU and GPU kernels must produce identical bytes for 8-bit outputs. Small float differences are absorbed by quantization, except at rounding edges. The tolerance test allows ±1 code on ≤ 0.1 % of channels.
+
+*Implementation notes (M3 GPU colour path; resolves the open points of this section):*
+
+* **Threshold.** `pixels` is the number of pixels the colour pass encodes (Σ segment pixels of the output plan), decided per epoch on the Compiler thread. `color.gpu_threshold` defaults to 200 000 and is set with `LUX_COLOR_GPU_THRESHOLD` (`max` keeps the CPU colour pass everywhere, `0` uses the GPU path for every GPU epoch). Below it, and on the CPU backend, nothing changes.
+* **Kernels** (`lux_color::gpu`, WGSL `color.wgsl`; host side `lux_engine::gpu_color`): one module, three entry points — `pass_a` (only when the plan limits power), `limiter` (one workgroup) and `pass_b` — recorded after the mixer into the tick's single command buffer. Workgroups of 256 invocations each handle 256 consecutive pixels of the flattened segment list. Pass B recomputes the duties instead of storing them between passes (no per-pixel scratch).
+* **Arena initialisation.** Instead of a zero-cleared arena, each frame starts from a copy of a per-epoch *template*: the black templates of every device with every byte pass B writes cleared. Pass B ORs whole bytes into it (`atomicOr` per u32 word). The published arena is therefore byte-identical to the CPU's, gaps and headers included.
+* **Fixed point.** The per-pixel current is quantized as `⌈Σ duty · mA · 16⌉` (unit 1/16 mA, at most 65 535 per pixel, W0435) on both paths, and zone/class sums are exact 64-bit integers (on the GPU two u32 words with an explicit carry). The limiter therefore sees identical inputs on both paths, not just inputs within float tolerance.
+* **Limiter state.** The GPU gains live in a storage buffer. The CPU limiter state (carried across epochs by zone id, see §6.3 notes) is uploaded when the GPU path starts encoding, and the gains read back with every arena become the CPU state while the GPU arena is presented, so either path can take over mid-release.
+* **When the CPU colour pass runs anyway.** A plan whose wire layout has more than 16 slots, whose segments share bytes (the CPU's overwrite order cannot be expressed with `atomicOr`), or that the device rejects, keeps the CPU colour pass for the epoch (info `I01-GPU-FALLBACK`). Render overlays (test patterns, identify) are applied to the master planes, so while one is active the master is downloaded and the CPU colour pass encodes it.
+* **Downloads.** While the GPU arena is presented the master frame (8 B/px + f16 unpack) is not downloaded, unless the master preview has subscribers or the render is offline. When the source switches (overlay on/off), downloads of the new source start while the old one keeps being downloaded and presented until the first new frame arrives; each restart bumps a readback tag, so a download older than the frames presented meanwhile is never presented. Backpressure (01 §8.4) counts only the rings in use.
+* **Epoch consistency.** Readback rings belong to the epoch's GPU half, so a ring never holds another epoch's bytes. Across a swap, the new epoch presents the previous epoch's newest arena — published with the previous `OutputPlan` and epoch — until its own first download completes (the master is inherited the same way on the CPU colour path).
+* **Measured parity (lavapipe).** See `docs/dev/PERF.md` (GPU colour path): the exhaustive parity suite `lux-engine/tests/gpu_color_parity.rs` covers every layout, depth, profile and limiter configuration; 16-bit channels use the same ±1 code (16-bit) tolerance.
 
 ### 5.11 Per-frame inputs read by the colour pass
 
@@ -859,6 +876,13 @@ fn solve(Priority{floor}, I[c], Iq, L):
 **Invariant P2:** the limiter only scales duties down (gain ∈ [0,1]). It never changes hue: all channels of a pixel get the same scale.
 
 Smoothing prevents "pumping" on strobing content: release is linear over `release_ms` (default 500 ms) and attack is 0 ms. An optional `attack_ms > 0` is offered only for estimate-only PSUs, where it is not a safety function.
+
+*Implementation notes (M3, CPU and GPU limiter):*
+
+* Release is `g = min(t, g + dt / release_s)` (a full release from 0 to 1 takes `release_ms`); `attack_ms` is ignored (estimate-only PSUs need no smoothing). `solve` returns 1 when there is no variable current.
+* Zone stage first (zone limit `max_a`, the zone's PSU policy), then the PSU stage over the zone-limited currents of the PSU's zones, then the global cap as a uniform scale over the enabled PSUs (summed in PSU order). A zone of a disabled PSU is estimate-only; a zone naming an unknown PSU gets its own limit only (E0433); an invalid PSU value makes that PSU estimate-only (E0432). Classes are `PortOutput.priority_class` clamped to 0..7.
+* Limiter state is carried across epochs by zone id (zones are sorted by id; a zone that disappears drops its gains, a new one starts at 1), not through the `StateStore` objects of §5.11 (local refinement of Q-04-16: the state is Render-owned and preallocated for 4096 zones).
+* Port `max_current_a` is not enforced yet (W0425); meters (`MeterBlock.power`, §6.5) and `HealthIssue::PowerLimiting` are not implemented yet.
 
 ### 6.4 Where in the frame
 

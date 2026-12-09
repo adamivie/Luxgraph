@@ -20,6 +20,7 @@ pub mod devices;
 pub mod doctor;
 pub mod engine;
 pub mod gpu_backend;
+pub mod gpu_color;
 pub mod gpu_recovery;
 pub mod gpu_shader;
 pub mod gpu_show;

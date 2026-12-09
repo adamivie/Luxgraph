@@ -15,6 +15,7 @@ lux-model.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+naga.workspace = true
 proptest.workspace = true
 smallvec.workspace = true
 

@@ -4,8 +4,8 @@
 //! M0 supports (errata "Unified M0 scope", 04 §19 M0): `Calibration::Native` with a D65 (or
 //! native) white point, `GamutMode::{Preserve, Clip}`, identity look curve, explicit-W merge
 //! and greedy W extraction (`ExtractMode::{Off, Accurate}`, uncalibrated W = (1,1,1)),
-//! `EncodeCurve::{Linear, ReceiverGamma}`, 8-bit wire depth, no dithering and default safety
-//! caps. M1e adds `Calibration::Gains` (diagonal white balance, stage 3) and
+//! `EncodeCurve::{Linear, ReceiverGamma}`, no dithering and default safety caps. 8- and
+//! 16-bit wire depths (04 §5.9, M3) are both encoded. M1e adds `Calibration::Gains` (diagonal white balance, stage 3) and
 //! `LookCurve::Gamma` (stage 2). Anything else is reported as
 //! [`ColorCompileError::Unsupported`]; the plan compiler then falls back to the default
 //! profile and emits a diagnostic.
@@ -66,7 +66,7 @@ pub struct ColorProgram {
     pub extract: ExtractPlan,
     /// Stage 10.
     pub encode: EncodeRt,
-    /// Wire depth (M0: 8-bit).
+    /// Wire depth (8- or 16-bit, MSB first).
     pub depth: BitDepth,
     /// Wire layout (emitter order, bytes per pixel).
     pub layout: ChannelLayout,
@@ -126,10 +126,7 @@ fn build(
 ) -> Result<ColorProgram, ColorCompileError> {
     use ColorCompileError::{Invalid, Unsupported};
 
-    // Layout: R, G, B, optional single W and constant bytes; 8-bit only.
-    if layout.depth != BitDepth::B8 {
-        return Err(Unsupported("16-bit output (M3)"));
-    }
+    // Layout: R, G, B, optional single W and constant bytes; 8- or 16-bit (04 §5.9).
     let mut has_w = false;
     for e in &layout.emitters {
         match e {
@@ -221,12 +218,8 @@ fn build(
     if profile.caps != SafetyCaps::default() {
         return Err(Unsupported("safety caps (M3)"));
     }
-    match profile.bit_depth {
-        lux_model::doc::output::BitDepthSel::B16 => {
-            return Err(Unsupported("16-bit output (M3)"));
-        }
-        lux_model::doc::output::BitDepthSel::Auto | lux_model::doc::output::BitDepthSel::B8 => {}
-    }
+    // `profile.bit_depth` is resolved into the layout by the plan compiler (port depth, else
+    // profile depth, else the IC's native depth); the layout's depth is what is encoded.
 
     Ok(ColorProgram {
         look_gamma,
@@ -354,6 +347,11 @@ mod tests {
             Err(ColorCompileError::Invalid(_))
         ));
         let l16 = rgbw.layout(None, Some(BitDepth::B16)).unwrap();
-        assert!(compile_color_program(&ColorProfile::default(), &rgbw, &l16).is_err());
+        assert_eq!(
+            compile_color_program(&ColorProfile::default(), &rgbw, &l16)
+                .unwrap()
+                .depth,
+            BitDepth::B16
+        );
     }
 }

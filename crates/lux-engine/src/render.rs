@@ -36,12 +36,12 @@ use lux_core::{Clock, rt_log};
 use lux_graph::{FrameCtx, FrameMut, FrameRef};
 use lux_mixer::{MixCx, MixerRt, TrackSource, TransportCx};
 use lux_output::render_overlay::{OverlayInstall, RenderOverlayCmd, RenderOverlayState};
-use lux_output::{EncodedBuffers, FrameBusWriter, install_black, run_color_pass};
+use lux_output::{ColorState, EncodedBuffers, FrameBusWriter, install_black, run_color_pass_with};
 use lux_render::gpu::timer::UNTRACKED;
 use lux_render::{GraphRuntime, StateStore};
 use lux_show::TransportState;
 
-use crate::gpu_show::{GpuShow, GpuTick};
+use crate::gpu_show::{ColorTick, GpuOut, GpuShow, GpuTick};
 use crate::node_tap::{NodeTapBinding, TapTick, binding_bit, fill_node_taps, primary_marks};
 use crate::preview_bus::{PreviewInput, PreviewTap};
 use crate::readback::ReadbackInput;
@@ -249,6 +249,9 @@ pub struct Renderer {
     overlay: RenderOverlayState,
     /// A Panic event was applied this tick (clears the overlay).
     panic_seen: bool,
+    /// Colour pass state carried from frame to frame (the power limiter, 04 §6.3), shared by
+    /// the CPU colour pass and the GPU colour path.
+    color: ColorState,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -279,6 +282,7 @@ impl Renderer {
             counters: RenderCounters::default(),
             overlay: RenderOverlayState::default(),
             panic_seen: false,
+            color: ColorState::new(),
         }
     }
 
@@ -467,7 +471,15 @@ impl Renderer {
         };
         // Held-frame count of the GPU half before this tick (see `FrameFlags::GPU_HELD`).
         let mut gpu_held_before = 0u64;
-        let master = match gpu.as_mut() {
+        // The GPU colour path (04 §5.10) encodes unless an overlay must be applied to the
+        // master planes; the master is downloaded too while its preview has subscribers.
+        let want_master = self
+            .io
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.wants(PreviewTap::Master));
+        let color_on = self.overlay.current().is_none();
+        let cpu_master = match gpu.as_mut() {
             // GPU backend (D7): one encoder, one submit; the master comes back through the
             // readback ring (held while none is ready or the device is lost).
             Some(g) => {
@@ -491,7 +503,14 @@ impl Renderer {
                     taps: &show.node_taps,
                     taps_wanted,
                     timed: timing.then_some(frame.0),
-                })
+                    color: ColorTick {
+                        on: color_on,
+                        want_master,
+                        limiter: &mut self.color.limiter,
+                        dt,
+                    },
+                });
+                None
             }
             None => {
                 let mut tracks = Tracks {
@@ -516,8 +535,23 @@ impl Renderer {
                     None => mixer.run_with(&mix, slots.as_slice(), &mut tracks),
                 };
                 tap_marks = tracks.tap_marks;
-                master
+                Some(master)
             }
+        };
+        let master = match (cpu_master, gpu.as_ref()) {
+            (Some(m), _) => m,
+            (None, Some(g)) => g.master(),
+            (None, None) => FrameRef {
+                r: &[],
+                g: &[],
+                b: &[],
+                w: &[],
+                a: &[],
+            },
+        };
+        let out = match gpu.as_ref() {
+            Some(g) => g.output(),
+            None => GpuOut::Master(master),
         };
         if let Some(preview) = self.io.preview.as_mut() {
             publish_master_preview(preview, &master, show.epoch, frame, frame_time);
@@ -556,8 +590,13 @@ impl Renderer {
             flags |= FrameFlags::DEGRADED;
         }
 
-        // 7. Colour pass into the back buffer.
-        let plan = &show.output_plan;
+        // 7. Colour pass into the back buffer: the CPU colour pass over the master planes, or
+        // the arena the GPU colour path encoded (04 §5.10), published with the plan and epoch
+        // it was encoded for (ERRATA E7: an arena inherited across a swap keeps the old ones).
+        let (plan, out_epoch) = match out {
+            GpuOut::Arena(a) => (a.plan, a.epoch),
+            GpuOut::Master(_) => (&show.output_plan, show.epoch),
+        };
         let back = self.io.frame_bus.back();
         let need = (plan.arena_bytes as usize, plan.devices.len());
         if back.encoded.capacity() < need.0 || back.encoded.written.len() < need.1 {
@@ -565,21 +604,43 @@ impl Renderer {
         }
         let fits = back.encoded.capacity() >= need.0 && back.encoded.written.len() >= need.1;
         if fits {
-            if back.encoded.plan_epoch != plan.epoch {
-                // First use of this buffer with this plan's layout: gaps carry its black
-                // template (bounded copy, once per buffer per epoch).
-                install_black(plan, &mut back.encoded);
+            match out {
+                GpuOut::Arena(a) => {
+                    // Every byte of the plan's arena comes from the GPU (gaps carry the black
+                    // template there): a bounded copy, no `install_black`.
+                    if let Some(dst) = back.encoded.arena.get_mut(..a.bytes.len()) {
+                        dst.copy_from_slice(a.bytes);
+                    }
+                    for (i, w) in back.encoded.written.iter_mut().enumerate() {
+                        *w = a.written.get(i).copied().unwrap_or(false);
+                    }
+                    back.encoded.plan_epoch = a.plan.epoch;
+                }
+                GpuOut::Master(master) => {
+                    if back.encoded.plan_epoch != plan.epoch {
+                        // First use of this buffer with this plan's layout: gaps carry its
+                        // black template (bounded copy, once per buffer per epoch).
+                        install_black(plan, &mut back.encoded);
+                    }
+                    let planes = self.overlay.apply_planes(
+                        frame_time,
+                        LinearPlanes {
+                            r: master.r,
+                            g: master.g,
+                            b: master.b,
+                            w: master.w,
+                        },
+                    );
+                    run_color_pass_with(
+                        plan,
+                        planes,
+                        slots.as_slice(),
+                        &mut self.color,
+                        dt,
+                        &mut back.encoded,
+                    );
+                }
             }
-            let planes = self.overlay.apply_planes(
-                frame_time,
-                LinearPlanes {
-                    r: master.r,
-                    g: master.g,
-                    b: master.b,
-                    w: master.w,
-                },
-            );
-            run_color_pass(plan, planes, slots.as_slice(), &mut back.encoded);
         } else {
             rt_log!(
                 Error,
@@ -635,14 +696,10 @@ impl Renderer {
         // 8. Publish.
         back.frame = frame;
         back.frame_time = frame_time;
-        back.epoch = show.epoch;
-        if !back
-            .plan
-            .as_ref()
-            .is_some_and(|p| Arc::ptr_eq(p, &show.output_plan))
-        {
+        back.epoch = out_epoch;
+        if !back.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, plan)) {
             // Refcount bump only; the old plan's last reference is held by Control (01 S3).
-            back.plan = Some(Arc::clone(&show.output_plan));
+            back.plan = Some(Arc::clone(plan));
         }
         back.flags = flags;
         let node_count = u16::try_from(show.graphs.iter().map(|g| g.nodes.len()).sum::<usize>())
@@ -733,8 +790,9 @@ impl Renderer {
         mem::swap(&mut self.state.runtimes, &mut sw.runtimes);
         mem::swap(&mut self.state.mixer, &mut sw.mixer);
         mem::swap(&mut self.state.gpu, &mut sw.gpu);
-        if let (Some(new), Some(old)) = (self.state.gpu.as_mut(), sw.gpu.as_ref()) {
-            // Hold the previous master until the new epoch's first download (no black flash).
+        if let (Some(new), Some(old)) = (self.state.gpu.as_mut(), sw.gpu.as_mut()) {
+            // Hold the previous master (or GPU-encoded arena) until the new epoch's first
+            // download (no black flash).
             new.inherit_master(old);
         }
         let old_show = self.state.show.replace(Arc::clone(&sw.show));

@@ -67,6 +67,7 @@ use lux_stage::{PatchController, PatchPort, PatchRun, PatchSegment, PatchTable, 
 use crate::encode::{
     ArtNetEncoder, DdpEncoder, EncodeError, EncoderKind, SacnEncoder, artnet, ddp, sacn,
 };
+use crate::power::PowerCx;
 
 /// Compiled plan of one epoch. Immutable; `Arc`-shared in `CompiledShow.output_plan` and in each
 /// `FrameOut` of that epoch.
@@ -84,6 +85,10 @@ pub struct OutputPlan {
     pub layouts: Arc<[ChannelLayout]>,
     /// Brightness sources (index = `Segment.bright`).
     pub brightness: Arc<[BrightnessRt]>,
+    /// Power sources (index = `Segment.power`).
+    pub power_src: Arc<[PowerSrc]>,
+    /// Compiled power model (04 §6): zones, PSUs, global cap, release.
+    pub power: Arc<lux_color::PowerPlan>,
     /// All segments, sorted by `(device, dst)`.
     pub segments: Arc<[Segment]>,
     /// Encoded arena size.
@@ -471,6 +476,23 @@ pub struct Segment {
     pub bright: u16,
     /// Device index.
     pub device: u16,
+    /// Power source index (`OutputPlan::power_src`: zone, class and current model).
+    pub power: u16,
+}
+
+/// Power inputs of a segment (04 §6.2): its injection zone and priority class, and the IC's
+/// current model.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PowerSrc {
+    /// Zone index in `OutputPlan::power.zones` ([`lux_color::power::NO_INDEX`]: no zone,
+    /// neither estimated nor limited).
+    pub zone: u32,
+    /// Priority class `0..8` (class 0 is reduced first).
+    pub class: u8,
+    /// Current per colour channel at duty 1, in mA (IC or port override).
+    pub ma: f32,
+    /// Quiescent current per pixel, in mA.
+    pub quiescent_ma: f32,
 }
 
 /// Plan compile context.
@@ -561,6 +583,15 @@ struct LocalBright {
     white: Option<(ParamPath, f32)>,
 }
 
+/// Power inputs of one port before zone resolution (see [`PowerSrc`]).
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct LocalPower {
+    zone: Option<lux_model::doc::output::InjectionZoneId>,
+    class: u8,
+    ma: f32,
+    quiescent_ma: f32,
+}
+
 /// One device compiled in isolation (04 §4.1 per `PatchController`): everything needed to place
 /// it into a plan. Indices in `segments` (`layout`, `color`, `bright`) are local to the unit;
 /// `dst` is relative to the device's arena region; `plan.payload` starts at 0.
@@ -570,6 +601,7 @@ struct DeviceUnit {
     programs: Vec<(ProgramKey, Arc<ColorProgram>)>,
     layouts: Vec<ChannelLayout>,
     brightness: Vec<LocalBright>,
+    powers: Vec<LocalPower>,
     segments: Vec<Segment>,
     stats: PlanStats,
 }
@@ -703,6 +735,7 @@ impl OutputPlanner {
                 programs: Vec::new(),
                 layouts: Vec::new(),
                 brightness: Vec::new(),
+                powers: Vec::new(),
                 profiles: Vec::new(),
             };
             let unit = b.compile_device(pc).map(Arc::new);
@@ -745,6 +778,8 @@ impl OutputPlanner {
             program_index: HashMap::new(),
             layouts: Vec::new(),
             brightness: Vec::new(),
+            power: PowerCx::new(&stage.power, cx.epoch),
+            power_src: Vec::new(),
             segments: Vec::new(),
             arena: 0,
             stats: PlanStats::default(),
@@ -797,6 +832,7 @@ struct UnitBuilder<'a, 'c> {
     programs: Vec<(ProgramKey, Arc<ColorProgram>)>,
     layouts: Vec<ChannelLayout>,
     brightness: Vec<LocalBright>,
+    powers: Vec<LocalPower>,
     profiles: Vec<(ColorProfileId, Option<ColorProfile>)>,
 }
 
@@ -810,6 +846,8 @@ struct Assembler<'a, 'c> {
     program_index: HashMap<ProgramKey, u16>,
     layouts: Vec<ChannelLayout>,
     brightness: Vec<BrightnessRt>,
+    power: PowerCx,
+    power_src: Vec<PowerSrc>,
     segments: Vec<Segment>,
     arena: u32,
     stats: PlanStats,
@@ -841,6 +879,7 @@ struct Piece {
     layout: u16,
     color: u16,
     bright: u16,
+    power: u16,
 }
 
 /// Per-port resolved output config.
@@ -849,6 +888,7 @@ struct PortCfg {
     layout_idx: u16,
     color: u16,
     bright: u16,
+    power: u16,
     ic: IcSpec,
 }
 
@@ -1238,19 +1278,14 @@ impl UnitBuilder<'_, '_> {
             return None;
         }
         let order = pp.params.color_order.clone().or(ov.color_order);
-        let mut depth = pp.params.output.bit_depth.resolve(ic.wire_depth);
-        if depth != BitDepth::B8 {
-            self.warn(
-                "W0425",
-                format!(
-                    "controller {:?} port {}: 16-bit output is not supported yet; 8-bit is sent",
-                    c.name,
-                    one_based(pp.index)
-                ),
-                target.clone(),
-            );
-            depth = BitDepth::B8;
-        }
+        // Colour program (deduplicated by profile × layout). Wire depth (04 §5.9): the port's
+        // `bit_depth`, else the profile's, else the IC's native depth; 16-bit is MSB first.
+        let profile = self.resolve_profile(c, pp);
+        let depth = pp
+            .params
+            .output
+            .bit_depth
+            .resolve(profile.bit_depth.resolve(ic.wire_depth));
         let layout = match ic.layout(order.as_ref(), Some(depth)) {
             Ok(l) => l,
             Err(e) => {
@@ -1275,8 +1310,6 @@ impl UnitBuilder<'_, '_> {
                 target.clone(),
             );
         }
-        // Colour program (deduplicated by profile × layout).
-        let profile = self.resolve_profile(c, pp);
         let key = (
             serde_json::to_string(&profile).unwrap_or_default(),
             layout.clone(),
@@ -1373,11 +1406,62 @@ impl UnitBuilder<'_, '_> {
             self.error("E0400", "too many brightness entries".into(), target);
             return None;
         };
+        // Power (04 §6.2): zone, class and the IC's current model; ids resolve at assembly.
+        if pp.params.output.max_current_a.is_some() {
+            self.warn(
+                "W0425",
+                format!(
+                    "controller {:?} port {}: the port fuse current is not enforced yet; limit \
+                     the port's injection zone instead",
+                    c.name,
+                    one_based(pp.index)
+                ),
+                target.clone(),
+            );
+        }
+        let colour_slots = layout
+            .emitters
+            .iter()
+            .filter(|e| !matches!(e, Emitter::Fixed(_)))
+            .count();
+        let full_units = ic.ma_per_channel * colour_slots as f32 * lux_color::power::MA_FIXED_SCALE;
+        if pp.params.output.zone.is_some() && full_units > lux_color::power::MAX_PIXEL_UNITS as f32
+        {
+            self.warn(
+                "W0435",
+                format!(
+                    "controller {:?} port {}: {} mA per channel exceeds the power model's \
+                     per-pixel range ({:.1} mA per pixel); the estimate is clamped",
+                    c.name,
+                    one_based(pp.index),
+                    ic.ma_per_channel,
+                    lux_color::power::MAX_PIXEL_UNITS as f32 / lux_color::power::MA_FIXED_SCALE
+                ),
+                target.clone(),
+            );
+        }
+        let lp = LocalPower {
+            zone: pp.params.output.zone,
+            class: pp.params.output.priority_class,
+            ma: ic.ma_per_channel,
+            quiescent_ma: ic.quiescent_ma,
+        };
+        let power = if let Some(i) = self.powers.iter().position(|b| *b == lp) {
+            i
+        } else {
+            self.powers.push(lp);
+            self.powers.len() - 1
+        };
+        let Ok(power) = u16::try_from(power) else {
+            self.error("E0400", "too many power entries".into(), target);
+            return None;
+        };
         Some(PortCfg {
             layout,
             layout_idx,
             color,
             bright,
+            power,
             ic,
         })
     }
@@ -1488,6 +1572,23 @@ impl Assembler<'_, '_> {
             };
             bright_map.push(u16::try_from(i).unwrap_or(u16::MAX));
         }
+        let mut power_map: Vec<u16> = Vec::with_capacity(unit.powers.len());
+        for lp in &unit.powers {
+            let zone = self.power.zone_of(lp.zone, &target);
+            let src = PowerSrc {
+                zone,
+                class: lp.class.min(7),
+                ma: lp.ma,
+                quiescent_ma: lp.quiescent_ma,
+            };
+            let i = if let Some(i) = self.power_src.iter().position(|b| *b == src) {
+                i
+            } else {
+                self.power_src.push(src);
+                self.power_src.len() - 1
+            };
+            power_map.push(u16::try_from(i).unwrap_or(u16::MAX));
+        }
         for seg in &unit.segments {
             let map = |m: &[u16], i: u16| m.get(usize::from(i)).copied().unwrap_or(u16::MAX);
             self.segments.push(Segment {
@@ -1496,6 +1597,7 @@ impl Assembler<'_, '_> {
                 color: map(&color_map, seg.color),
                 bright: map(&bright_map, seg.bright),
                 device: dev_idx,
+                power: map(&power_map, seg.power),
                 ..*seg
             });
             for k in 0..seg.count {
@@ -1545,6 +1647,12 @@ impl Assembler<'_, '_> {
             );
         }
         self.segments.sort_by_key(|s| (s.device, s.dst));
+        let power = self.power.finish(
+            &self.segments,
+            &self.power_src,
+            &self.layouts,
+            &mut self.diags,
+        );
         OutputPlan {
             epoch: self.cx.epoch,
             render_hz: self.cx.render_hz,
@@ -1552,6 +1660,8 @@ impl Assembler<'_, '_> {
             color_programs: self.programs.into(),
             layouts: self.layouts.into(),
             brightness: self.brightness.into(),
+            power_src: self.power_src.into(),
+            power: Arc::new(power),
             segments: self.segments.into(),
             arena_bytes: self.arena.div_ceil(ARENA_ALIGN) * ARENA_ALIGN,
             diagnostics: self.diags.into(),
@@ -1802,7 +1912,7 @@ impl UnitBuilder<'_, '_> {
         let mut hi: Option<(u32, u32)> = None;
         let mut cursor_b: u64 = 0;
         let mut bpp_lcm = 1u32;
-        let mut colour_counts: Vec<usize> = Vec::new();
+        let mut colour_counts: Vec<(usize, BitDepth)> = Vec::new();
         let split = proto.layout.split_pixels && self.split_supported(c, &proto);
 
         for pp in &pc.ports {
@@ -1831,6 +1941,7 @@ impl UnitBuilder<'_, '_> {
                     layout: cfg.layout_idx,
                     color: cfg.color,
                     bright: cfg.bright,
+                    power: cfg.power,
                 })
             };
             let chunks = port_chunks(pp);
@@ -2119,7 +2230,7 @@ impl UnitBuilder<'_, '_> {
                     }
                     cursor_b = b;
                     bpp_lcm = lcm(bpp_lcm, bpp);
-                    colour_counts.push(colour);
+                    colour_counts.push((colour, cfg.layout.depth));
                     let origin = PortOrigin::Bytes { offset: start32 };
                     let end32 = u32::try_from(b).unwrap_or(u32::MAX);
                     let spans = vec![ChannelInterval {
@@ -2227,15 +2338,23 @@ impl UnitBuilder<'_, '_> {
                         DdpTypeSel::Legacy0x01 => ddp::DATA_TYPE_LEGACY_RGB,
                         DdpTypeSel::Explicit(t) => t,
                         DdpTypeSel::Auto => {
+                            // Element size: 16 bits when every port sends 16-bit (04 §5.9,
+                            // §8.3b), else 8.
+                            let bits = match colour_counts.first() {
+                                Some(&(_, d)) if colour_counts.iter().all(|&(_, e)| e == d) => {
+                                    8 * d.bytes()
+                                }
+                                _ => 8,
+                            };
                             let ty = match colour_counts.first() {
-                                Some(&n) if colour_counts.iter().all(|&m| m == n) => match n {
+                                Some(&n) if colour_counts.iter().all(|&m| m == n) => match n.0 {
                                     3 => ddp::PixelType::Rgb,
                                     4 => ddp::PixelType::Rgbw,
                                     _ => ddp::PixelType::Undefined,
                                 },
                                 _ => ddp::PixelType::Undefined,
                             };
-                            ddp::data_type(ty, 8).unwrap_or(ddp::DATA_TYPE_LEGACY_RGB)
+                            ddp::data_type(ty, bits).unwrap_or(ddp::DATA_TYPE_LEGACY_RGB)
                         }
                     };
                     let unit = u16::try_from(bpp_lcm).unwrap_or(u16::MAX);
@@ -2353,6 +2472,7 @@ impl UnitBuilder<'_, '_> {
                 color: p.color,
                 bright: p.bright,
                 device: 0,
+                power: p.power,
             });
         }
 
@@ -2404,6 +2524,7 @@ impl UnitBuilder<'_, '_> {
             programs: std::mem::take(&mut self.programs),
             layouts: std::mem::take(&mut self.layouts),
             brightness: std::mem::take(&mut self.brightness),
+            powers: std::mem::take(&mut self.powers),
             segments,
             stats,
         })
