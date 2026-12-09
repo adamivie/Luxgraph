@@ -454,6 +454,8 @@ the root workspace with the shared target dir and copies it there (`binaries/` i
 At runtime `process::bundled_engine` resolves the engine next to `current_exe()`, or
 `LUX_ENGINE_BIN` (dev and tests). Bundles: `.deb`/`.AppImage`/`.rpm` (Linux), `.app`/`.dmg`
 (macOS), NSIS/MSI (Windows); updater, signing and notarization are later (M5 packaging).
+Installable bundles, their install-and-launch verification in CI, releases and the optional
+signing are in [`PACKAGING.md`](PACKAGING.md).
 
 ### 4.7 Front-end integration
 
