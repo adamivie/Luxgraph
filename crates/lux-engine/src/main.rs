@@ -42,6 +42,11 @@ fn main() -> ExitCode {
         Command::Token(args) => lux_engine::control::token(args),
         Command::Project(args) => lux_engine::control::project(args),
         Command::ExportPoints(args) => lux_engine::control::export_points(args),
+        Command::Bench(args) => {
+            // Measured like `run`: process-wide RT measures before any RT thread exists.
+            let rt = lux_core::rt::process_rt_setup();
+            lux_engine::bench::bench(args, format!("{rt:?}"))
+        }
     };
     match result {
         Ok(()) => ExitCode::from(exit::OK),

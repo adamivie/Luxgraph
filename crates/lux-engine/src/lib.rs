@@ -10,6 +10,7 @@
 //! `lux-engine run`; [`Offline`] drives the same Render tick from the calling thread.
 
 pub mod backend;
+pub mod bench;
 pub mod cli;
 pub mod compile;
 pub mod compiler;

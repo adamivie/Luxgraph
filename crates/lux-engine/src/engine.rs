@@ -192,6 +192,14 @@ pub enum EngineError {
     /// Persistence failed at startup (project open, autosave setup).
     #[error(transparent)]
     Persist(#[from] lux_persist::LoadError),
+    /// `lux-engine bench`: a budget was missed (or the adapter was not of a required class).
+    #[error("benchmark failed: {failed} of {total} scenario(s) missed a budget (see the report)")]
+    BenchBudget {
+        /// Scenarios that failed.
+        failed: usize,
+        /// Scenarios run.
+        total: usize,
+    },
 }
 
 /// Process exit codes (01 §18.3).
@@ -782,6 +790,8 @@ pub struct Engine {
     /// Frame stats kept for `telemetry_frames` streams while any is open (bounded to
     /// [`FRAME_LOG`]; the oldest are dropped first).
     frame_log: Option<VecDeque<FrameStats>>,
+    /// Frame stats dropped from a full [`Self::frame_log`] (not drained in time).
+    frame_log_dropped: u64,
 }
 
 /// Frame stats [`Engine::drain_frame_stats`] keeps between drains (≈ 2 s at 120 Hz).
@@ -801,12 +811,27 @@ impl Engine {
     /// X5): Render times every graph step (and GPU kernels with timestamp queries) and Control
     /// keeps the frame stats until [`drain_frame_stats`](Self::drain_frame_stats).
     pub fn set_frame_telemetry(&mut self, on: bool) {
-        self.node_timing.store(on, Ordering::Relaxed);
+        self.set_frame_log(on, on);
+    }
+
+    /// Keeps frame stats for [`drain_frame_stats`](Self::drain_frame_stats) while `on`, with
+    /// per-node CPU timing and GPU timestamp queries only when `node_timing` (`lux-engine
+    /// bench --no-node-timing` measures the tick without them).
+    pub fn set_frame_log(&mut self, on: bool, node_timing: bool) {
+        self.node_timing.store(on && node_timing, Ordering::Relaxed);
         match (on, self.frame_log.is_some()) {
             (true, false) => self.frame_log = Some(VecDeque::with_capacity(FRAME_LOG)),
             (false, true) => self.frame_log = None,
             _ => {}
         }
+    }
+
+    /// Frame stats dropped from the frame log because it was not drained in time (a gap in
+    /// [`drain_frame_stats`](Self::drain_frame_stats)'s frame indices is then not a skipped
+    /// deadline).
+    #[must_use]
+    pub fn frame_log_dropped(&self) -> u64 {
+        self.frame_log_dropped
     }
 
     /// Moves the frame stats kept since the last call into `out` (oldest first). Nothing
@@ -1085,6 +1110,7 @@ impl Engine {
             fresh_requests: Vec::new(),
             node_timing,
             frame_log: None,
+            frame_log_dropped: 0,
         })
     }
 
@@ -1560,6 +1586,7 @@ impl Engine {
             if let Some(log) = self.frame_log.as_mut() {
                 if log.len() >= FRAME_LOG {
                     log.pop_front();
+                    self.frame_log_dropped += 1;
                 }
                 log.push_back(s);
             }
