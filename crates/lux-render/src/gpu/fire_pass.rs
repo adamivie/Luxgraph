@@ -8,8 +8,11 @@
 //!
 //! 1. when the control part asks for it (`derived::CLEAR`, after a reset), the heat buffer is
 //!    cleared;
-//! 2. for each step `j < steps`: `sim` (one invocation per strand: cool, drift up, spark, from
-//!    the heat into the strand's scratch row) then `wind` (one invocation per strand: blend
+//! 2. for each step `j < steps`: `sim` (one invocation per strand pixel: cool, drift up,
+//!    spark, from the heat into the strand's scratch row; a pixel recomputes its two
+//!    predecessors' cooled heat instead of walking the strand serially, which ran a 100 k-pixel
+//!    rig's long strands on a handful of GPU threads: 7.6 ms per step on the macOS runner)
+//!    then `wind` (one invocation per strand pixel: blend
 //!    with the neighbouring strand, store into the heat), the step index `j` bound through
 //!    group 2;
 //! 3. `colour` (one invocation per pixel): heat → palette ramp into the output frame.
@@ -34,8 +37,8 @@ use super::executor::{GpuBuildError, GpuPass, GpuPassBuilder, PassBuildCx};
 use super::scope;
 use super::warm::{WarmGroup, Warmup};
 
-/// Workgroup size of `sim` and `wind` (strands).
-const STRAND_WORKGROUP: u32 = 64;
+/// Workgroup size of `sim` and `wind` (one invocation per strand pixel).
+const STRAND_WORKGROUP: u32 = 256;
 /// Workgroup size of `colour` (pixels).
 const PIXEL_WORKGROUP: u32 = 256;
 /// Bytes of one strand table entry (the WGSL `Strand`).
@@ -334,7 +337,10 @@ impl GpuPassBuilder for FirePassDesc {
             io: [even, odd],
             steps_bg: steps_bg.into_boxed_slice(),
             heat: d.heat,
-            strand_groups: workgroups(n_strands, STRAND_WORKGROUP),
+            strand_groups: workgroups(
+                u32::try_from(layout.list.len()).unwrap_or(u32::MAX),
+                STRAND_WORKGROUP,
+            ),
             pixel_groups: workgroups(pixels, PIXEL_WORKGROUP),
             derived_offset: d.derived_offset as usize,
             steps: 0,

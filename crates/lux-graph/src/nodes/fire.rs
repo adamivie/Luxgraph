@@ -725,59 +725,81 @@ fn strand_key(seed: u32, counter: u32, salt: u32) -> u32 {
     return pcg(pcg(seed ^ pcg(counter)) ^ salt);
 }
 
-@compute @workgroup_size(64)
+/// The strand holding entry `e` of the strand-ordered pixel list, or NONE past the end.
+/// Strands are stored in list order (`off` ascending, empty ones included): the last strand
+/// whose `off` is at most `e`.
+fn strand_of(e: u32) -> u32 {
+    let n = cfg.n_strands;
+    if (n == 0u) { return NONE; }
+    let last = strands[n - 1u];
+    if (e >= last.off + last.len) { return NONE; }
+    var lo = 0u;
+    var hi = n - 1u;
+    while (lo < hi) {
+        let mid = (lo + hi + 1u) / 2u;
+        if (strands[mid].off <= e) { lo = mid; } else { hi = mid - 1u; }
+    }
+    return lo;
+}
+
+/// Pixel `k` of strand `st` after this step's cooling.
+fn cooled(st: Strand, key: u32, max_cool: f32, k: u32) -> f32 {
+    let r = unit(pcg(key + k));
+    return max(heat[list[st.off + k]] - r * max_cool, 0.0);
+}
+
+// One invocation per strand pixel (the strand's serial loop of the CPU arm, element by
+// element: each pixel's drift reads its two predecessors' cooled heat, recomputed here).
+@compute @workgroup_size(256)
 fn sim(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let s = gid.x;
-    if (s >= cfg.n_strands) { return; }
+    let e = gid.x;
+    let s = strand_of(e);
+    if (s == NONE) { return; }
     let st = strands[s];
     let n = st.len;
-    if (n == 0u) { return; }
+    if (e >= st.off + n) { return; }
+    let k = e - st.off;
     let key = strand_key(halves(D_SEED_LO, D_SEED_HI), halves(D_STEP_LO, D_STEP_HI) + stepix.index, st.salt);
     let max_cool = dv(D_COOLING) * st.cool_k + 0.008;
-    var c1 = 0.0;
-    var c2 = 0.0;
-    for (var k = 0u; k < n; k = k + 1u) {
-        let r = unit(pcg(key + k));
-        let c = max(heat[list[st.off + k]] - r * max_cool, 0.0);
-        var v = c;
-        if (k >= 2u) { v = (c1 + 2.0 * c2) * (1.0 / 3.0); }
-        scratch[st.off + k] = v;
-        c2 = c1;
-        c1 = c;
+    var v = cooled(st, key, max_cool, k);
+    if (k >= 2u) {
+        let c1 = cooled(st, key, max_cool, k - 1u);
+        let c2 = cooled(st, key, max_cool, k - 2u);
+        v = (c1 + 2.0 * c2) * (1.0 / 3.0);
     }
     let sk = pcg(key ^ SPARK_SALT);
     if (unit(pcg(sk)) < dv(D_SPARKING)) {
         let y = min(((pcg(sk + 1u) >> 8u) * 7u) >> 24u, n - 1u);
-        let add = 0.63 + 0.37 * unit(pcg(sk + 2u));
-        let j = st.off + y;
-        scratch[j] = min(scratch[j] + add, 1.0);
+        if (k == y) {
+            let add = 0.63 + 0.37 * unit(pcg(sk + 2u));
+            v = min(v + add, 1.0);
+        }
     }
+    scratch[e] = v;
 }
 
-@compute @workgroup_size(64)
+// One invocation per strand pixel: blend with the neighbouring strand, store into the heat.
+@compute @workgroup_size(256)
 fn wind(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let s = gid.x;
-    if (s >= cfg.n_strands) { return; }
+    let e = gid.x;
+    let s = strand_of(e);
+    if (s == NONE) { return; }
     let st = strands[s];
+    if (e >= st.off + st.len) { return; }
+    let k = e - st.off;
     let wnd = dv(D_WIND);
     var nb = NONE;
     if (wnd > 0.0) { nb = st.prev; } else if (wnd < 0.0) { nb = st.next; }
     let w = abs(wnd) * 0.5;
-    var m = 0u;
-    var t_off = 0u;
+    var v = scratch[e];
     if (nb < cfg.n_strands) {
         let t = strands[nb];
-        m = min(st.len, t.len);
-        t_off = t.off;
-    }
-    for (var k = 0u; k < st.len; k = k + 1u) {
-        var v = scratch[st.off + k];
-        if (k < m) {
-            let b = scratch[t_off + k];
+        if (k < min(st.len, t.len)) {
+            let b = scratch[t.off + k];
             v = v + (b - v) * w;
         }
-        heat[list[st.off + k]] = v;
     }
+    heat[list[e]] = v;
 }
 
 fn col(i: u32) -> vec4<f32> {
