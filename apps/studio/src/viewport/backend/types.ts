@@ -69,6 +69,12 @@ export interface RendererBackend {
   readonly resize: (width: number, height: number, dpr: number) => void;
   /** Last measured GPU time in ms (timestamp queries / `EXT_disjoint_timer_query_webgl2`), if available. */
   readonly gpuTimeMs: () => number | null;
+  /**
+   * GPU times of the frames measured since the last call, ms, oldest first (empty without
+   * timer queries; not every frame is measured while results are outstanding). The GPU perf
+   * spec budgets their distribution (docs/dev/PERF.md).
+   */
+  readonly takeGpuSamplesMs?: () => number[];
   readonly dispose: () => void;
 }
 

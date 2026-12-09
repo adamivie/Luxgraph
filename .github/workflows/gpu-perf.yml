@@ -187,6 +187,52 @@ jobs:
           LUX_GPU_PERF_HEADED: '1'
           LUX_GPU_PERF_REQUIRE_HARDWARE: '1'
           LUX_GPU_PERF_SECONDS: '20'
+          # The hosted VM's virtual display cannot present 60 Hz (idle-page baseline in the
+          # report): presentation is measured and reported as environment-capped, gated only
+          # by the studio-presentation job below (docs/dev/PERF.md §2).
+          LUX_GPU_PERF_PRESENTATION: report
+          LUX_GPU_PERF_OUT: ${{ github.workspace }}/studio-gpu-perf
+        run: pnpm -C apps/studio e2e:gpu-perf
+      - name: Job summary
+        if: always()
+        run: |
+          cat studio-gpu-perf/*.md >> "$GITHUB_STEP_SUMMARY" || true
+          echo "::notice title=Presentation gate skipped::The macos-15 runner's virtual display is environment-capped (idle-page baseline in the job summary); the 59 Hz presentation gate runs only in the studio-presentation job on a hardware-display runner."
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-gpu-perf-macos-15
+          path: |
+            studio-gpu-perf/
+            apps/studio/test-results/gpu-perf-run/
+          retention-days: 90
+
+  # The presentation gate (display refresh >= 59 Hz, orbit >= 57 fps, stream latency in display
+  # periods) needs a display that can present 60 Hz, which hosted runners do not have. It runs
+  # on a self-hosted runner labelled `gpu-display` once the repository variable
+  # LUX_GPU_DISPLAY_RUNNER is 'true'; until then this job is skipped (shown as skipped, not
+  # passed). The reference-laptop procedure is in docs/dev/PERF.md.
+  studio-presentation:
+    name: studio 3D preview presentation (hardware display)
+    if: vars.LUX_GPU_DISPLAY_RUNNER == 'true'
+    runs-on: [self-hosted, gpu-display]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Chromium for Playwright
+        run: pnpm -C apps/studio exec playwright install chromium
+      - name: 3D preview at 1 M pixels, presentation gated
+        env:
+          LUX_GPU_PERF_HEADED: '1'
+          LUX_GPU_PERF_REQUIRE_HARDWARE: '1'
+          LUX_GPU_PERF_SECONDS: '20'
+          LUX_GPU_PERF_PRESENTATION: gate
           LUX_GPU_PERF_OUT: ${{ github.workspace }}/studio-gpu-perf
         run: pnpm -C apps/studio e2e:gpu-perf
       - name: Job summary
@@ -196,8 +242,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: studio-gpu-perf-macos-15
-          path: |
-            studio-gpu-perf/
-            apps/studio/test-results/gpu-perf-run/
+          name: studio-gpu-perf-presentation
+          path: studio-gpu-perf/
           retention-days: 90

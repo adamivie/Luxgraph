@@ -204,6 +204,7 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   let pickTarget: Target | null = null;
   let lastParams: FrameParams | null = null;
   let gpuMs: number | null = null;
+  let gpuSamples: number[] = [];
   const queries: WebGLQuery[] = [];
 
   const makeTarget = (w: number, h: number, hdrFormat: boolean, linear: boolean): Target => {
@@ -557,7 +558,10 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       const q = queries[0];
       if (q === undefined || gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE) !== true) break;
       const ns = gl.getQueryParameter(q, gl.QUERY_RESULT) as number;
-      if (!disjoint) gpuMs = ns / 1e6;
+      if (!disjoint) {
+        gpuMs = ns / 1e6;
+        if (gpuSamples.length < 1024) gpuSamples.push(gpuMs);
+      }
       gl.deleteQuery(q);
       queries.shift();
     }
@@ -671,6 +675,11 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       if (hdr !== null) rebuildTargets();
     },
     gpuTimeMs: () => gpuMs,
+    takeGpuSamplesMs: () => {
+      const out = gpuSamples;
+      gpuSamples = [];
+      return out;
+    },
     dispose: () => {
       dropTarget(hdr);
       bloomChain.forEach(dropTarget);

@@ -92,6 +92,11 @@ export type MainToViewport =
       readonly decimate: number;
       readonly data: ArrayBuffer;
       readonly stale: boolean;
+      /**
+       * When the frame's decode began, `performance.timeOrigin + performance.now()` ms (perf
+       * telemetry: decode → draw; absent outside the perf harness).
+       */
+      readonly decodeStartedAt?: number;
     }
   | { readonly t: 'camera'; readonly cam: CameraState; readonly animateMs: number }
   | { readonly t: 'view'; readonly kind: ViewKind }
@@ -152,6 +157,19 @@ export interface ViewportStats {
    * an older one waited for a draw that did not come.
    */
   readonly supersededAgesMs: readonly number[];
+  /**
+   * Per frame callback of this window that drew: its whole duration, ms (colour upload,
+   * camera, draw submission — the viewport worker's own CPU work for the frame).
+   */
+  readonly frameWorkMs: readonly number[];
+  /** GPU time of the frames measured in this window, ms (empty without timer queries). */
+  readonly gpuFrameMs: readonly number[];
+  /**
+   * Per drawn frame that carried `decodeStartedAt`: decode start → its arrival in the viewport,
+   * plus the frame callback that drew it, ms. The wait between arrival and that callback (the
+   * display's next frame) is excluded: it is in `presentLatencyMs`.
+   */
+  readonly decodeToDrawMs: readonly number[];
 }
 
 export type ViewportToMain =

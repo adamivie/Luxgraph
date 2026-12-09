@@ -157,6 +157,8 @@ Environment:
 | `LUX_GPU_PERF_HEADED` | headless | `1` runs headed (composited and vsynced like a real window). Headless uses the full Chromium in new headless mode (`channel: 'chromium'`), never the SwiftShader headless shell |
 | `LUX_GPU_PERF_SECONDS` / `LUX_GPU_PERF_WARMUP` | 20 / 5 | measured window / warm-up |
 | `LUX_GPU_PERF_REQUIRE_HARDWARE` | off | `1` fails unless the WebGL renderer is a hardware GPU |
+| `LUX_GPU_PERF_PRESENTATION` | `report` | `gate` makes the presentation checks blocking (only on a display that can present 60 Hz) |
+| `LUX_GPU_PERF_DISPLAY_MS` | 10000 | idle-page display baseline window |
 | `LUX_GPU_PERF_OUT` | `apps/studio/test-results/gpu-perf` | where `stage-1m-{stream,orbit}.{json,md}` go |
 | `PW_CHROMIUM_PATH` | | use a preinstalled Chromium/Chrome |
 
@@ -177,32 +179,59 @@ bias it; `medianHz`; `missedFraction`, the intervals spanning more than one vsyn
 (colour frames received by the viewport, drawn, coalesced; the arrival-to-draw latency
 distribution; frames superseded after waiting longer than 1.25 display periods), `stream` (fixture wire rate,
 decoded frames/s, decode ms), `viewport` (CPU, GPU timer-query and upload ms of the last
-window), `mainThreadLagMs` (16 ms timer lateness over the window), `checks`.
+window), `app` (per-frame distributions of viewport frame work, GPU time and decode → draw),
+`mainThreadLagMs` (16 ms timer lateness over the window), `checks` (blocking), `presentation`
+(`status` gated / skipped, `environmentCappedHz`, the idle baseline, its checks).
 
-**Budgets** (hardware GPU only; software runs check only that 1 M points are drawn, frames are
-decoded and nothing fails to decode):
+**Two groups of checks.** A browser can only show frames as fast as the display it presents
+to. On a hosted CI VM that display is virtual. The macOS runner's idle-page baseline (an
+empty page, nothing of LuxGraph loaded) has been measured at 58.1–60.0 Hz (vsync-count fit),
+with a median as low as 52.9 Hz and 24–31 % of rAF intervals spanning more than one vsync.
+A presentation-rate gate there can never be reliably green, and its result says nothing
+about LuxGraph. So the spec separates what the app controls from what the display allows:
+
+*App* — blocking on a hardware GPU, against the 16.7 ms frame of 60 Hz:
 
 | Check | Limit |
 |---|---|
-| display refresh (vsync-count fit of idle-page rAF, 10 s, before the harness loads) | ≥ 59 Hz (60 fps cannot be shown on a slower display; the run then fails rather than claims). Missed vsyncs and jitter are reported, not judged: they describe the runner's compositor, which the orbit and stream checks then measure under load |
-| orbit: draw rate | ≥ 57 fps (95 % of 60) |
-| orbit: draw interval p95 | ≤ 20 ms (1.2 frames) |
-| stream: present latency (arrival in the viewport → the draw that uploads it) | p95 ≤ 1.25 display periods, p99 ≤ 2 display periods |
-| stream: frames superseded after waiting > 1.25 display periods | ≤ 1 % of frames received |
+| viewport frame work (the worker's rAF callback: colour upload, camera, draw submission) | p95 ≤ 8.3 ms (½ frame), p99 ≤ 16.7 ms |
+| GPU time per frame (`EXT_disjoint_timer_query_webgl2`, WebGPU timestamp queries; every frame whose query resolves) | p95 ≤ 12.5 ms (¾ frame, the engine's GPU rule), p99 ≤ 16.7 ms; failing when the timer is unavailable |
+| decode → draw (decode start → arrival in the viewport worker, plus the callback that draws it; the wait for the display's next frame is excluded) | p95 and p99 ≤ 16.7 ms |
 | decoded frames/s | ≥ 55 |
 | main-thread lag p95 | ≤ 12 ms (07 §23.2) |
 | decode per frame | ≤ 8 ms (07 §27.8) |
 | colour upload per frame | ≤ 4 ms |
 
-Why the stream is judged by latency, not by draw count: the viewport draws a newly arrived
-frame at the next display frame, and two frames arriving within one display frame are
-coalesced (only the newest can be shown). With the fixture's delivery jitter (57 frames/s
-over the wire on the macOS runner) that makes the number of draws a property of the arrival
-pattern: the first CI run drew 54.3 fps from 57.2 decoded/s while the orbit run, which draws
-every display frame with the same stream, held 59.7 fps. What the renderer controls is how
-long an arrived frame waits — at most one display period when it keeps up — and whether a
-frame is ever dropped after waiting longer than that, which is what the stream checks
-measure. The renderer's own sustained rate at 1 M points is the orbit check.
+Frame work is CPU time in the callback. WebGL work that a driver defers past the callback is
+counted by the GPU timer or, when it blocks the worker, by decode → draw: a frame that arrives
+while the worker is busy waits in its message queue, and that wait is part of the hand-off.
+
+*Presentation* — always measured and reported. Blocking only with
+`LUX_GPU_PERF_PRESENTATION=gate`, on a display that can present 60 Hz:
+
+| Check | Limit |
+|---|---|
+| display refresh (vsync-count fit of idle-page rAF, 10 s, before the harness loads) | ≥ 59 Hz |
+| orbit: draw rate | ≥ 57 fps (95 % of 60) |
+| orbit: draw interval p95 | ≤ 20 ms (1.2 frames) |
+| stream: arrival → draw latency | p95 ≤ 1.25 display periods, p99 ≤ 2 display periods |
+| stream: frames superseded after waiting > 1.25 display periods | ≤ 1 % of frames received |
+
+Without the gate, the report says "environment-capped at X Hz" next to the idle-page
+baseline (refresh fit, median, fraction of skipped vsyncs, timestamp jitter). It lists each
+presentation check as "would pass" or "below the gate", and marks the gate **skipped**,
+never passed. In CI the gate is the `studio-presentation` job. It runs on a self-hosted
+runner labelled `gpu-display` once the repository variable `LUX_GPU_DISPLAY_RUNNER` is
+`true`; until then the job is skipped. On the reference laptop (or any machine with a real
+60 Hz display), close other applications, keep the window visible on the built-in display,
+and run:
+
+```sh
+LUX_GPU_PERF_HEADED=1 LUX_GPU_PERF_REQUIRE_HARDWARE=1 LUX_GPU_PERF_PRESENTATION=gate \
+  LUX_GPU_PERF_OUT=gpu-perf-laptop pnpm -C apps/studio e2e:gpu-perf
+```
+
+Then attach `gpu-perf-laptop/` to the verification record.
 
 Locally in this container Chrome 158 renders with SwiftShader (correctly reported as
 software): 1 M points draw at 0.7–0.8 fps, decoded frames still arrive, nothing fails.
@@ -218,7 +247,13 @@ render, stage, output, examples or the Studio's preview path.
 * `engine bench (windows-latest)`: probes the adapter with a 2 s first-light run and runs the
   full bench only if the adapter is hardware or virtual; otherwise the summary records what
   the runner exposed. Linux runners have no GPU and are not used.
-* `studio 3D preview (macos-15)`: headed Chromium, `LUX_GPU_PERF_REQUIRE_HARDWARE=1`.
+* `studio 3D preview (macos-15)`: headed Chromium, `LUX_GPU_PERF_REQUIRE_HARDWARE=1`. The
+  app checks are blocking. Presentation is reported as environment-capped, with a notice
+  that its gate was skipped.
+* `studio 3D preview presentation (hardware display)`: the same spec with
+  `LUX_GPU_PERF_PRESENTATION=gate`, on a self-hosted `gpu-display` runner. It runs only when
+  the repository variable `LUX_GPU_DISPLAY_RUNNER` is `true` and is skipped otherwise.
+  No such runner exists yet.
 
 Artifacts: `engine-bench-<os>/` (`host.md`, `probe.json`, `bench.json`, `bench.md`) and
 `studio-gpu-perf-macos-15/` (`stage-1m-*.json`, `stage-1m-*.md`).
