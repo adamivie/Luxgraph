@@ -284,7 +284,10 @@ render, stage, output, examples or the Studio's preview path.
 * `engine bench (windows-latest)`: probes the adapter with a 2 s first-light run and runs the
   full bench only if the adapter is hardware or virtual; otherwise the summary records what
   the runner exposed. Linux runners have no GPU and are not used.
-* `studio 3D preview (macos-15)`: headed Chromium, `LUX_GPU_PERF_REQUIRE_HARDWARE=1`. The
+* `studio 3D preview (macos-15)`: headed Chromium, `LUX_GPU_PERF_REQUIRE_HARDWARE=1`. It runs
+  after the engine bench, never beside it. Hosted macOS VMs share a host and its GPU, and
+  measurements taken during the bench's release build were 30–40 % slower on the CPU side
+  and had inflated GPU timer spans (M1c-C1-VERIFICATION §7). The
   app checks are blocking. Presentation is reported as environment-capped, with a notice
   that its gate was skipped.
 * `studio 3D preview presentation (hardware display)`: the same spec with

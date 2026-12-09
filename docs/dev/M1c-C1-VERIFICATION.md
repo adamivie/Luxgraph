@@ -248,6 +248,37 @@ quad per bulb. On the same runner the stream's GPU time was p95 15.18 / p99 23.1
 Both paths render identical pixels: the gradient golden is unchanged, and a local sprite-vs-quad
 comparison differs in 0 pixels.
 
+**Run-to-run variance on the hosted runner.** The same renderer code (point sprites in every
+frame) was measured six times, in four runs of this branch and of #21 (#21's `f6dc1ef` and
+`d2bba17` merge this branch and change nothing in the Studio):
+
+| Run (commit) | Overlaps the bench's release build | stream GPU p50 / p95 | orbit GPU p50 / p95 | frame work p50 | decode p50 | bloom p50 / p95 (stream) |
+|---|---|---|---|---|---|---|
+| `4125177` | no (bench done) | 7.95 / 11.14 | 7.36 / 8.88 | 0.22 | 2.66 | 0.45 / 0.60 |
+| `988309a` | no (bench measuring) | 8.05 / 10.89 | 7.38 / 9.17 | 0.23 | 2.71 | 0.44 / 0.61 |
+| `f6dc1ef` (#21) | yes | 8.46 / **12.99** | 7.76 / 9.99 | 0.29 | 3.82 | 0.40 / 2.09 |
+| `d2bba17` (#21) | yes | 8.61 / **14.63** | 8.07 / **16.21** | 0.32 | 3.18 | 0.40 / 3.48 |
+
+All values are in ms.
+
+* **Not the engine sharing the GPU.** The studio job runs no engine: the 1 M-pixel stream
+  comes from the Node fixture (`perfStreamServer.ts`). The engine bench is another job on
+  another VM, and in both slow runs it was still compiling, not rendering, during the
+  Studio's measurement. The GPU colour pass of #21 cannot have run beside it.
+* **The VM itself was slower.** In the slow runs the CPU-side numbers rose by 30–40 % too,
+  with the same code: viewport frame work, decode, colour upload. And passes whose own work
+  is 0.4 ms (bloom) read 2–5 ms at p95. A timer span on this device measures elapsed GPU
+  time, so it includes work from other clients of the host GPU. Both point to load on the
+  shared host, not to the preview's own work.
+* **Fix.** `gpu-perf.yml` now runs the studio job after the engine bench (`needs: engine`).
+  The benchmark no longer competes with this workflow's own 8–10 min release build. Load
+  from other workflows and other tenants on the host remains outside the repository's
+  control. The budget is unchanged.
+* **The real app.** Engine and Studio on one machine do share one GPU. Once #21 moves the
+  colour pass to the GPU, that is real contention. These runs have not measured it, because
+  the studio spec uses the fixture stream. It needs a combined run: the Studio against
+  `lux-engine studio` on a 1 M-pixel rig.
+
 **Not proven.** No dedicated GPU, and no reference laptop. 60 fps presentation on a real
 60 Hz display has not been run: the gated job needs a self-hosted `gpu-display` runner,
 which does not exist yet.
