@@ -32,6 +32,7 @@ pub mod origins;
 pub mod output_thread;
 pub mod params;
 pub mod patch_service;
+pub mod power_health;
 pub mod preview;
 pub mod preview_bus;
 pub mod preview_pack;

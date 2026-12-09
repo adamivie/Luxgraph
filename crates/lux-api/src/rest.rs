@@ -803,9 +803,25 @@ async fn metrics(State(ctx): State<Arc<Ctx>>, headers: HeaderMap) -> ApiResult {
             ctx.started.elapsed().as_secs_f64(),
         ),
     ];
-    Ok((
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        ctx.metrics.render(&extra),
-    )
-        .into_response())
+    let mut text = ctx.metrics.render(&extra);
+    // 04 §6.5: the estimated current per PSU of the latest readback.
+    let power: Vec<(String, f64)> = ctx
+        .engine
+        .readback()
+        .and_then(|rb| rb.meters.clone())
+        .map(|m| {
+            m.power
+                .iter()
+                .map(|p| (p.psu.clone(), f64::from(p.est_a)))
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::metrics::render_gauge_family(
+        &mut text,
+        "lux_power_estimate_amps",
+        "Estimated current per PSU before limiting (04 §6.5)",
+        "psu",
+        &power,
+    );
+    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response())
 }

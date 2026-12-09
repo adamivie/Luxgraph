@@ -718,6 +718,10 @@ impl Renderer {
             buf.fill(show.epoch, frame, frame_time, slots.as_slice(), snap);
             // Meters of the backend that rendered (05-11): the GPU's newest download, or the
             // CPU mixer's reduction.
+            // Power meters (04 §6.5) of the plan just encoded: the limiter state of the CPU
+            // colour pass, or the GPU's it adopted with the presented arena. (Before the strip
+            // meters: `plan` may borrow the mixer's master.)
+            buf.fill_power(&self.color.limiter, &plan.power);
             buf.fill_meters(match gpu.as_ref() {
                 Some(g) => g.meters(),
                 None => Some(mixer.meters()),

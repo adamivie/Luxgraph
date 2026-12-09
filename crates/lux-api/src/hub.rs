@@ -716,6 +716,7 @@ impl Hub {
                     HealthStatus::Ok
                 },
                 uptime_s: self.started.elapsed().as_secs(),
+                issues: Vec::new(),
             },
             |s| self.health(s),
         )
@@ -732,6 +733,7 @@ impl Hub {
         Health {
             status,
             uptime_s: self.started.elapsed().as_secs(),
+            issues: s.health_issues.clone(),
         }
     }
 
@@ -1252,6 +1254,31 @@ mod tests {
         assert_eq!(t[0]["method"], "engine.status");
         assert!(hub.status().unwrap().armed);
         assert_eq!(hub.current_health().status, HealthStatus::Ok);
+    }
+
+    #[test]
+    fn health_lists_power_limiting_as_a_warning() {
+        let hub = hub();
+        let issue = crate::proto::HealthIssue::PowerLimiting {
+            psu: "psu1".into(),
+            since_ms: 42,
+        };
+        hub.publish(Outbound::Status(Arc::new(EngineStatus {
+            health_issues: vec![issue.clone()],
+            ..EngineStatus::default()
+        })));
+        let health = hub.current_health();
+        assert_eq!(health.status, HealthStatus::Ok, "a warning, not degraded");
+        assert_eq!(health.issues, vec![issue]);
+        let json = serde_json::to_value(&health).unwrap();
+        assert_eq!(
+            json["issues"][0],
+            serde_json::json!({ "kind": "power_limiting", "psu": "psu1", "since_ms": 42 })
+        );
+        // Without issues the field is absent.
+        hub.publish(Outbound::Status(Arc::new(EngineStatus::default())));
+        let json = serde_json::to_value(hub.current_health()).unwrap();
+        assert!(json.get("issues").is_none());
     }
 
     #[test]
