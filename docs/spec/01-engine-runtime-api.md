@@ -1889,8 +1889,11 @@ pub enum HealthIssue {
     GpuLost, CompileSlow { ms: u32 }, AutosaveFailing, ClockUnlocked { source: String },
     PromotionDegraded { thread: &'static str }, MemoryHigh { rss_mb: u32 },
     EventsDropped { ring: &'static str, count: u64 },
+    PowerLimiting { psu: PsuId },          // 04 §6.5: sustained power limiting (warning)
 }
 ```
+
+*Implementation note (M3, power):* `PowerLimiting{psu}` is the first issue the engine reports. It is a warning: the API lists it in `engine.status.health_issues` and `health.issues` as `{ "kind": "power_limiting", "psu": "<id>", "since_ms": <unix ms> }` without changing `HealthStatus`; raise and clear hysteresis in 04 §6.5 notes.
 
 ### 17.4 Metrics (Prometheus names)
 
