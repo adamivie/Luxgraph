@@ -18,14 +18,28 @@
  * backend, the display rate, the draw-to-draw interval distribution, decoded
  * frames per second, main-thread lag and the viewport's own timings.
  *
- * Budgets apply on a hardware GPU (the renderer string is not SwiftShader,
- * llvmpipe, WARP or "software"): 60 fps needs a display refresh of at least 59 Hz (a vsync-count fit of 10 s of idle-page rAF), a
- * mean draw rate ≥ 57 fps with draw intervals p95 ≤ 20 ms (orbit), the stream
- * decoded at ≥ 55 frames/s, every arriving frame drawn at the next display
- * frame (stream: arrival-to-draw latency p95 ≤ 1.25 and p99 ≤ 2 display
- * periods; ≤ 1 % of frames superseded after waiting longer than 1.25 periods —
- * frames superseded sooner were coalesced into one display frame), main-thread lag
- * p95 ≤ 12 ms (07 §23.2), decode ≤ 8 ms and colour upload ≤ 4 ms per frame.
+ * Two groups of checks (docs/dev/PERF.md §2 explains why):
+ *
+ * - **App** (blocking on a hardware GPU — the renderer string is not
+ *   SwiftShader, llvmpipe, WARP or "software"): what LuxGraph itself spends
+ *   per frame, against the 16.7 ms frame of 60 Hz. Viewport frame work (the
+ *   worker's rAF callback that uploads and draws) p95 ≤ 8.3 ms and p99 ≤
+ *   16.7 ms; GPU time per frame (EXT_disjoint_timer_query_webgl2 / WebGPU
+ *   timestamps) p95 ≤ 12.5 ms and p99 ≤ 16.7 ms; decode → draw (decode start
+ *   → arrival in the viewport + the callback that draws it, the wait for the
+ *   display's next frame excluded) p95 and p99 ≤ 16.7 ms; main-thread lag
+ *   p95 ≤ 12 ms (07 §23.2); decode ≤ 8 ms and colour upload ≤ 4 ms per frame;
+ *   ≥ 55 frames/s decoded.
+ * - **Presentation** (depends on the display the browser presents to): the
+ *   idle-page display refresh (≥ 59 Hz, vsync-count fit over 10 s), the
+ *   orbit's draw rate (≥ 57 fps, intervals p95 ≤ 20 ms) and the stream's
+ *   arrival → draw latency (p95 ≤ 1.25 and p99 ≤ 2 display periods; ≤ 1 % of
+ *   frames dropped after waiting > 1.25 periods). Always measured and
+ *   reported; blocking only with `LUX_GPU_PERF_PRESENTATION=gate`, for runs on
+ *   a display that can present 60 Hz (a hardware runner, or the reference
+ *   laptop). Otherwise reported as environment-capped and marked skipped,
+ *   never passed.
+ *
  * Under a software renderer only the path is checked (1 M points, frames
  * decoded, no decode errors) and the numbers are reported.
  * `LUX_GPU_PERF_REQUIRE_HARDWARE=1` fails a run that did not get a hardware
@@ -51,6 +65,9 @@ interface PerfWindow {
     readonly framesReceived: number;
     readonly presentLatencies: readonly number[];
     readonly supersededAges: readonly number[];
+    readonly frameWork: readonly number[];
+    readonly gpuFrames: readonly number[];
+    readonly decodeToDraw: readonly number[];
     readonly backend: string | null;
     readonly stats: {
       readonly fps: number;
@@ -101,6 +118,9 @@ interface Check {
   readonly limit: string;
   readonly pass: boolean;
 }
+
+/** The 60 Hz frame the app budgets are set against. */
+const FRAME_MS = 1000 / 60;
 
 function envNumber(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -255,6 +275,7 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
   const seconds = envNumber('LUX_GPU_PERF_SECONDS', 20);
   const warmupS = envNumber('LUX_GPU_PERF_WARMUP', 5);
   const requireHardware = process.env['LUX_GPU_PERF_REQUIRE_HARDWARE'] === '1';
+  const gatePresentation = process.env['LUX_GPU_PERF_PRESENTATION'] === 'gate';
   const engine: PerfStreamServer = await startPerfStreamServer(PIXELS);
   try {
     // The display rate, measured on an idle page before the harness loads: under the 1 M-pixel
@@ -299,6 +320,9 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
     const received = after.framesReceived - before.framesReceived;
     const period = display.periodMs;
     const lateSuperseded = supersededAges.filter((a) => a > 1.25 * period).length;
+    const frameWork = dist(tail(before.frameWork, after.frameWork));
+    const gpuFrame = dist(tail(before.gpuFrames, after.gpuFrames));
+    const decodeToDraw = dist(tail(before.decodeToDraw, after.decodeToDraw));
     const decode = after.decode;
     const decodedFrames = (decode?.framesDecoded ?? 0) - decodedBefore;
     const decodedFps = decodedFrames / elapsedS;
@@ -315,46 +339,32 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
     check('frames decoded in the window', String(decodedFrames), '≥ 3', decodedFrames >= 3);
     if (requireHardware)
       check('hardware GPU', software ? `no (${info.webglRenderer || 'no WebGL'})` : 'yes', 'yes', !software);
+    const presentation: Check[] = [];
+    const show = (name: string, value: string, limit: string, pass: boolean): void => {
+      presentation.push({ name, value, limit, pass });
+    };
     if (!software) {
+      // App: LuxGraph's own per-frame cost, against the 16.7 ms frame (blocking).
+      const ms = (d: Dist): string =>
+        d.n > 0 ? `p95 ${d.p95.toFixed(2)} / p99 ${d.p99.toFixed(2)} ms (n ${String(d.n)})` : 'not measured';
       check(
-        'display refresh (idle page, vsync-count fit)',
-        `${display.hz.toFixed(2)} Hz (median ${display.medianHz.toFixed(1)} Hz, ${(100 * display.missedFraction).toFixed(1)} % of intervals span > 1 vsync, jitter p95 ${display.jitterMs.p95.toFixed(2)} ms)`,
-        '≥ 59 Hz (60 fps needs a 60 Hz display)',
-        display.hz >= 59,
+        'viewport frame work (rAF callback: upload + draw)',
+        ms(frameWork),
+        `p95 ≤ ${(FRAME_MS / 2).toFixed(1)} ms, p99 ≤ ${FRAME_MS.toFixed(1)} ms`,
+        frameWork.n > 0 && frameWork.p95 <= FRAME_MS / 2 && frameWork.p99 <= FRAME_MS,
       );
-      if (mode === 'orbit') {
-        check(
-          'draw rate',
-          `${drawFps.toFixed(2)} fps`,
-          `≥ ${String(TARGET_FPS * 0.95)} fps`,
-          drawFps >= TARGET_FPS * 0.95,
-        );
-        check('draw interval p95', `${draws.p95.toFixed(2)} ms`, '≤ 20 ms', draws.p95 <= 20);
-      } else {
-        // The viewport draws each arriving frame at the next display frame: it waits at most one
-        // period. Two frames landing in one display frame are coalesced (only the newest can be
-        // shown), so the draw count follows the stream's arrival jitter, not the renderer; the
-        // renderer is judged by how long frames wait, and by frames dropped after waiting longer
-        // than a display frame.
-        check(
-          'present latency p95',
-          `${latency.p95.toFixed(2)} ms`,
-          `≤ 1.25 display periods (${(1.25 * period).toFixed(2)} ms)`,
-          latency.n > 0 && latency.p95 <= 1.25 * period,
-        );
-        check(
-          'present latency p99',
-          `${latency.p99.toFixed(2)} ms`,
-          `≤ 2 display periods (${(2 * period).toFixed(2)} ms)`,
-          latency.n > 0 && latency.p99 <= 2 * period,
-        );
-        check(
-          'frames dropped after waiting > 1.25 display periods',
-          `${String(lateSuperseded)} of ${String(received)} received`,
-          '≤ 1 %',
-          received > 0 && lateSuperseded <= 0.01 * received,
-        );
-      }
+      check(
+        'GPU time per frame (timer queries)',
+        ms(gpuFrame),
+        `p95 ≤ ${(0.75 * FRAME_MS).toFixed(1)} ms, p99 ≤ ${FRAME_MS.toFixed(1)} ms`,
+        gpuFrame.n > 0 && gpuFrame.p95 <= 0.75 * FRAME_MS && gpuFrame.p99 <= FRAME_MS,
+      );
+      check(
+        'decode → draw (display wait excluded)',
+        ms(decodeToDraw),
+        `p95 and p99 ≤ ${FRAME_MS.toFixed(1)} ms`,
+        decodeToDraw.n > 0 && decodeToDraw.p99 <= FRAME_MS,
+      );
       check('decoded frames/s', decodedFps.toFixed(2), '≥ 55', decodedFps >= 55);
       check('main-thread lag p95', `${lag.p95.toFixed(2)} ms`, '≤ 12 ms', lag.p95 <= 12);
       check('decode per frame', `${(decode?.decodeMs ?? 0).toFixed(2)} ms`, '≤ 8 ms', (decode?.decodeMs ?? 99) <= 8);
@@ -364,6 +374,47 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
         '≤ 4 ms',
         (after.stats?.uploadMs ?? 99) <= 4,
       );
+
+      // Presentation: bounded by the display the browser presents to (gated only where it can do
+      // 60 Hz).
+      show(
+        'display refresh (idle page, vsync-count fit)',
+        `${display.hz.toFixed(2)} Hz (median ${display.medianHz.toFixed(1)} Hz, ${(100 * display.missedFraction).toFixed(1)} % of intervals span > 1 vsync, jitter p95 ${display.jitterMs.p95.toFixed(2)} ms)`,
+        '≥ 59 Hz (60 fps needs a 60 Hz display)',
+        display.hz >= 59,
+      );
+      if (mode === 'orbit') {
+        show(
+          'draw rate',
+          `${drawFps.toFixed(2)} fps`,
+          `≥ ${String(TARGET_FPS * 0.95)} fps`,
+          drawFps >= TARGET_FPS * 0.95,
+        );
+        show('draw interval p95', `${draws.p95.toFixed(2)} ms`, '≤ 20 ms', draws.p95 <= 20);
+      } else {
+        // Each arriving frame is drawn at the display's next frame; two frames landing in one
+        // display frame are coalesced, so the draw count follows the stream's arrival jitter. The
+        // wait is bounded by the display's cadence.
+        show(
+          'arrival → draw latency p95',
+          `${latency.p95.toFixed(2)} ms`,
+          `≤ 1.25 display periods (${(1.25 * period).toFixed(2)} ms)`,
+          latency.n > 0 && latency.p95 <= 1.25 * period,
+        );
+        show(
+          'arrival → draw latency p99',
+          `${latency.p99.toFixed(2)} ms`,
+          `≤ 2 display periods (${(2 * period).toFixed(2)} ms)`,
+          latency.n > 0 && latency.p99 <= 2 * period,
+        );
+        show(
+          'frames dropped after waiting > 1.25 display periods',
+          `${String(lateSuperseded)} of ${String(received)} received`,
+          '≤ 1 %',
+          received > 0 && lateSuperseded <= 0.01 * received,
+        );
+      }
+      if (gatePresentation) for (const c of presentation) checks.push({ ...c, name: `presentation: ${c.name}` });
     }
     const pass = checks.every((c) => c.pass);
     const result = {
@@ -410,8 +461,20 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
         uploadMs: after.stats?.uploadMs ?? null,
         framesDroppedLastWindow: after.stats?.framesDropped ?? null,
       },
+      app: { frameWorkMs: frameWork, gpuFrameMs: gpuFrame, decodeToDrawMs: decodeToDraw },
       mainThreadLagMs: lag,
       checks,
+      presentation: {
+        status: software ? 'not measured (software renderer)' : gatePresentation ? 'gated' : 'skipped',
+        environmentCappedHz: display.hz,
+        idleBaseline: {
+          hz: display.hz,
+          medianHz: display.medianHz,
+          missedFraction: display.missedFraction,
+          jitterP95Ms: display.jitterMs.p95,
+        },
+        checks: presentation,
+      },
     };
     const dir = outDir();
     writeFileSync(join(dir, `stage-1m-${mode}.json`), `${JSON.stringify(result, null, 2)}\n`);
@@ -451,8 +514,17 @@ function markdown(r: {
   readonly stream: { readonly wireFps: number; readonly decodedFps: number };
   readonly viewport: { readonly gpuMs: number | null; readonly uploadMs: number | null };
   readonly mainThreadLagMs: Dist;
+  readonly app: { readonly frameWorkMs: Dist; readonly gpuFrameMs: Dist; readonly decodeToDrawMs: Dist };
   readonly checks: readonly Check[];
+  readonly presentation: {
+    readonly status: string;
+    readonly environmentCappedHz: number;
+    readonly checks: readonly Check[];
+  };
 }): string {
+  const row = (name: string, x: Dist): string =>
+    `| ${name} | ${String(x.n)} | ${x.p50.toFixed(2)} | ${x.p95.toFixed(2)} | ${x.p99.toFixed(2)} | ${x.max.toFixed(2)} |`;
+  const p = r.presentation;
   const d = r.draws.intervalsMs;
   const lines = [
     `## Studio 3D preview, 1 M pixels: ${r.scenario} — ${r.pass ? 'PASS' : 'FAIL'}${r.software ? ' (software renderer: reported only)' : ''}`,
@@ -465,7 +537,26 @@ function markdown(r: {
     '',
     `Present: ${String(r.present.received)} frames received, ${String(r.present.drawn)} drawn, ${String(r.present.superseded)} coalesced (${String(r.present.supersededLate)} after waiting > 1.25 display periods); arrival-to-draw latency p50 / p95 / p99 / max ${r.present.latencyMs.p50.toFixed(2)} / ${r.present.latencyMs.p95.toFixed(2)} / ${r.present.latencyMs.p99.toFixed(2)} / ${r.present.latencyMs.max.toFixed(2)} ms.`,
     '',
+    'App (per frame, blocking):',
+    '',
+    '| Measure | n | p50 | p95 | p99 | max (ms) |',
+    '|---|---:|---:|---:|---:|---:|',
+    row('viewport frame work (rAF callback)', r.app.frameWorkMs),
+    row('GPU time (timer queries)', r.app.gpuFrameMs),
+    row('decode → draw (display wait excluded)', r.app.decodeToDrawMs),
+    '',
     ...r.checks.map((c) => `- ${c.pass ? 'pass' : '**FAIL**'}: ${c.name}: ${c.value} (limit ${c.limit})`),
+    '',
+    p.status === 'gated'
+      ? 'Presentation (gated: this run is on a display that can present 60 Hz):'
+      : p.status === 'skipped'
+        ? `Presentation: **environment-capped at ${p.environmentCappedHz.toFixed(1)} Hz** (idle-page baseline above). Measured and reported, gate **skipped** — it runs only on a display that can present 60 Hz (\`LUX_GPU_PERF_PRESENTATION=gate\`: a hardware runner or the reference laptop, docs/dev/PERF.md).`
+        : `Presentation: ${p.status}.`,
+    '',
+    ...p.checks.map(
+      (c) =>
+        `- ${p.status === 'gated' ? (c.pass ? 'pass' : '**FAIL**') : c.pass ? 'would pass' : 'below the gate'}: ${c.name}: ${c.value} (limit ${c.limit})`,
+    ),
     '',
   ];
   return lines.join('\n');

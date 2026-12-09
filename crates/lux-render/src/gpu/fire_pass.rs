@@ -1,5 +1,5 @@
 //! `gen.fire` on the GPU: the node's GPU lowering (`lux_graph::node::GpuLowering::Fire`,
-//! `PlanStep::GpuPass`) as one compute pass of the shared kernel
+//! `PlanStep::GpuPass`) as compute dispatches of the shared kernel
 //! [`lux_graph::nodes::fire::fire_wgsl`], so a fire graph no longer runs the simulation in the
 //! CPU partition of its instance and uploads it every tick (`I01-GPU-FALLBACK`).
 //!
@@ -383,43 +383,18 @@ impl GpuPass for FirePass {
         } else {
             self.steps
         };
-        let owner = enc.owner;
-        let FrameEncoder {
-            encoder,
-            timer,
-            instance,
-            dispatches,
-            ..
-        } = enc;
-        let timestamp_writes = timer
-            .as_deref_mut()
-            .and_then(|t| t.next_pass(*instance, owner));
+        let owner = Some(enc.owner);
         let p = &*self.pipelines;
         let (g0, io) = (&self.g0, &self.io[parity & 1]);
         let (sg, pg) = (self.strand_groups, self.pixel_groups);
-        let steps_bg = &self.steps_bg;
-        super::rt::driver(|| {
-            // One compute pass: WebGPU orders the storage writes of each dispatch before the
-            // next dispatch of the pass.
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes,
-            });
-            pass.set_bind_group(0, g0, &[]);
-            pass.set_bind_group(1, io, &[]);
-            for bg in steps_bg.iter().take(steps as usize) {
-                pass.set_bind_group(2, bg, &[]);
-                pass.set_pipeline(&p.sim);
-                pass.dispatch_workgroups(sg, 1, 1);
-                pass.set_pipeline(&p.wind);
-                pass.dispatch_workgroups(sg, 1, 1);
-            }
-            if let Some(bg) = steps_bg.first() {
-                pass.set_bind_group(2, bg, &[]);
-            }
-            pass.set_pipeline(&p.colour);
-            pass.dispatch_workgroups(pg, 1, 1);
-        });
-        *dispatches += 2 * steps + 1;
+        // Untimed dispatches share the tick's compute pass (wgpu orders the storage writes of
+        // each dispatch before the next); a timed tick gives each its own timestamped pass.
+        for bg in self.steps_bg.iter().take(steps as usize) {
+            enc.dispatch_groups(&p.sim, &[g0, io, bg], [sg, 1, 1], owner);
+            enc.dispatch_groups(&p.wind, &[g0, io, bg], [sg, 1, 1], owner);
+        }
+        if let Some(bg) = self.steps_bg.first() {
+            enc.dispatch_groups(&p.colour, &[g0, io, bg], [pg, 1, 1], owner);
+        }
     }
 }

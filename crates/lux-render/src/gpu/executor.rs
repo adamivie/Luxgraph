@@ -563,7 +563,7 @@ impl TexelCopy {
             return;
         }
         driver(|| {
-            enc.encoder.copy_buffer_to_texture(
+            enc.encoder().copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &self.buffer,
                     layout: wgpu::TexelCopyBufferLayout {
@@ -1802,7 +1802,7 @@ impl GpuRecorder for GpuGraphRuntime {
                         at += ports;
                     }
                     // The copies precede every dispatch of this program in the encoder.
-                    belt.end(&mut enc.encoder);
+                    belt.end(enc.encoder());
                 }
                 PlanStep::Upload { src, dst } => self.upload(src, dst),
                 PlanStep::Fill { src, dst } => self.fill(src, dst),
@@ -1902,26 +1902,12 @@ impl GpuRecorder for GpuGraphRuntime {
                         if groups > 0 {
                             let bg = &bgs[self.parity];
                             let pipeline = &self.sanitize_pipeline;
-                            let FrameEncoder {
-                                encoder,
-                                timer,
-                                instance,
-                                ..
-                            } = &mut *enc;
-                            let timestamp_writes = timer
-                                .as_deref_mut()
-                                .and_then(|t| t.next_pass(*instance, super::timer::UNTRACKED));
-                            driver(|| {
-                                let mut pass =
-                                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                        label: None,
-                                        timestamp_writes,
-                                    });
-                                pass.set_pipeline(pipeline);
-                                pass.set_bind_group(0, bg, &[]);
-                                pass.dispatch_workgroups(groups, 1, 1);
-                            });
-                            enc.dispatches += 1;
+                            enc.dispatch_groups(
+                                pipeline,
+                                &[bg],
+                                [groups, 1, 1],
+                                Some(super::timer::UNTRACKED),
+                            );
                         }
                     }
                 }
@@ -1935,9 +1921,9 @@ impl GpuRecorder for GpuGraphRuntime {
                         .map_or(&Target::None, |t| &t[self.parity]);
                     match t {
                         Target::Frame { rgbw, alpha, len } => {
-                            r.issue_planes(&mut enc.encoder, rgbw, alpha, *len, self.epoch);
+                            r.issue_planes(enc.encoder(), rgbw, alpha, *len, self.epoch);
                         }
-                        Target::Buffer(b) => r.issue(&mut enc.encoder, b, self.epoch),
+                        Target::Buffer(b) => r.issue(enc.encoder(), b, self.epoch),
                         _ => {}
                     }
                 }
