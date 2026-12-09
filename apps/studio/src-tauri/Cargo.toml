@@ -89,6 +89,15 @@ tauri-plugin-dialog = "2.9.0"
 # `terminate_web_process` on exit (see `exit_now`).
 webkit2gtk = { version = "3.1.0", features = ["v2_34"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The `quit` Apple Event handler (`src/macos.rs`); the versions tao already uses.
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "NSAppleEventDescriptor",
+  "NSAppleEventManager",
+] }
+
 [features]
 # Embeds the Studio build (`../dist`) and serves it on `tauri://localhost`, as `tauri build`
 # does. Without it a debug build loads `build.devUrl` (the Vite dev server of `pnpm tauri:dev`),

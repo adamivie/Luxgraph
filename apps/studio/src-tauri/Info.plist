@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Merged into the generated Info.plist of the macOS bundle by the Tauri bundler (it picks up
+  Info.plist next to tauri.conf.json; docs/dev/PACKAGING.md "macOS"). macOS 15+ asks before an
+  app reaches devices on the local network; the bundled engine sends the show to LED
+  controllers there (Art-Net, sACN, DDP), so the prompt says why.
+-->
+<plist version="1.0">
+<dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>LuxGraph Studio sends lighting data (Art-Net, sACN, DDP) to LED controllers on your local network.</string>
+</dict>
+</plist>

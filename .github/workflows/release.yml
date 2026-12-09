@@ -1,0 +1,287 @@
+# Desktop bundles (docs/dev/PACKAGING.md): installable packages of LuxGraph Studio with the
+# lux-engine sidecar inside, built and verified on Linux, macOS and Windows.
+#
+# Every run builds the bundles of its OS, then INSTALLS them the way a user's machine would
+# (apt / AppImage / dmg + drag-copy / NSIS / MSI) and launches the installed app against its
+# bundled engine (scripts/bundle-check.mjs → scripts/smoke.mjs --package), and on Linux also
+# installs the .deb / .rpm on clean distributions (scripts/distro-check.sh). The bundles are
+# uploaded as workflow artifacts. A `v*` tag (which must equal the version, see
+# `scripts/version.mjs`) additionally creates a DRAFT GitHub release with the assets.
+#
+# Triggers: tags `v*` and manual runs (release builds), pushes to main (every merge is
+# packaged and launch-checked), and pull requests that touch packaging (the paths below), so
+# normal PRs keep the CI time of ci.yml.
+#
+# Signing is optional and driven by secrets; without them the run still succeeds with
+# unsigned packages (macOS: ad-hoc signed). See PACKAGING.md "Signing" for the secrets.
+name: Desktop bundles
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'apps/studio/src-tauri/tauri.conf.json'
+      - 'apps/studio/src-tauri/Cargo.toml'
+      - 'apps/studio/src-tauri/Cargo.lock'
+      - 'apps/studio/src-tauri/build.rs'
+      - 'apps/studio/src-tauri/Info.plist'
+      - 'apps/studio/src-tauri/icons/**'
+      - 'apps/studio/src-tauri/capabilities/**'
+      - 'apps/studio/src-tauri/scripts/**'
+      - 'apps/studio/src-tauri/sidecar/src/process.rs'
+      - 'apps/studio/package.json'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+  workflow_dispatch:
+
+concurrency:
+  group: bundles-${{ github.ref }}
+  # Never cancel a tag's release build halfway.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  # The version every bundle carries: `[workspace.package] version` of the desktop workspace,
+  # checked against every other place that states it, and against the tag on tag pushes.
+  version:
+    name: version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: version
+        name: Check the version
+        shell: bash
+        run: |
+          args=(check)
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
+          version=$(node apps/studio/src-tauri/scripts/version.mjs "${args[@]}")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "LuxGraph Studio $version" >> "$GITHUB_STEP_SUMMARY"
+
+  bundle:
+    name: bundle (${{ matrix.name }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Built on the oldest supported Ubuntu: the binaries require the glibc they were
+          # linked against (22.04: 2.35; Debian 12: 2.36), and the .deb does not declare it.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            rust-targets: ''
+            bundles: deb,rpm,appimage
+          # One universal .app/.dmg (Apple silicon + Intel): both slices of the engine and of
+          # the shell are built and joined with lipo (scripts/stage-engine.mjs, tauri build).
+          - name: macos-universal
+            os: macos-15
+            target: universal-apple-darwin
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            bundles: app,dmg
+          # windows-2022: the MSI's WiX ICE validation runs VBScript custom actions, which the
+          # windows-2025 image does not install by default.
+          - name: windows-x86_64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            rust-targets: ''
+            bundles: nsis,msi
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
+        with:
+          targets: ${{ matrix.rust-targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bundle-${{ matrix.target }}
+      - name: Install WebKitGTK, packaging and verification tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev patchelf file \
+            xvfb xauth xdotool rpm rpm2cpio cpio
+      - uses: pnpm/action-setup@v4  # version from package.json "packageManager"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      # The release engine for this target, staged as the sidecar (`bundle.externalBin`):
+      # static CRT on Windows, debug info stripped on Linux, lipo'd on macOS.
+      - name: Stage the engine sidecar
+        run: node apps/studio/src-tauri/scripts/stage-engine.mjs --release --target ${{ matrix.target }}
+
+      # Windows signing (optional): WINDOWS_CERTIFICATE is a base64 .pfx, imported into the
+      # user store; its thumbprint goes to tauri.conf.json through `--config`, so the bundler
+      # signs the executables and the installers.
+      - name: Import the Windows signing certificate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          if (-not $env:WINDOWS_CERTIFICATE) {
+            Write-Host 'No WINDOWS_CERTIFICATE secret: building unsigned Windows installers.'
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $password = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          Remove-Item $pfx
+          $override = @{ bundle = @{ windows = @{
+            certificateThumbprint = $cert.Thumbprint
+            digestAlgorithm = 'sha256'
+            timestampUrl = $env:WINDOWS_TIMESTAMP_URL
+          } } } | ConvertTo-Json -Depth 5
+          $path = Join-Path $env:RUNNER_TEMP 'tauri.signing.json'
+          Set-Content -Path $path -Value $override -Encoding utf8NoBOM
+          "TAURI_CONFIG_OVERRIDE=$path" >> $env:GITHUB_ENV
+          'SIGNED=1' >> $env:GITHUB_ENV
+
+      # macOS signing (optional): the Tauri bundler imports APPLE_CERTIFICATE (base64 .p12)
+      # into a temporary keychain and signs with APPLE_SIGNING_IDENTITY; with APPLE_ID,
+      # APPLE_PASSWORD (app-specific) and APPLE_TEAM_ID it also notarizes and staples.
+      # Without them tauri.conf.json's `signingIdentity: "-"` signs ad hoc. Empty secrets
+      # are unset (the bundler treats a set-but-empty variable as configured).
+      - name: Build the bundles
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          apple=(APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID)
+          if [[ "$RUNNER_OS" != macOS || -z "$APPLE_CERTIFICATE" || -z "$APPLE_SIGNING_IDENTITY" ]]; then
+            [[ "$RUNNER_OS" == macOS ]] && echo 'No Apple signing secrets: ad-hoc signed, not notarized.'
+            unset "${apple[@]}"
+          else
+            echo 'SIGNED=1' >> "$GITHUB_ENV"
+            if [[ -n "$APPLE_ID" && -n "$APPLE_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+              echo 'NOTARIZED=1' >> "$GITHUB_ENV"
+            else
+              echo 'Signing with a Developer ID, not notarizing (APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID unset).'
+              unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            fi
+          fi
+          for v in "${apple[@]}"; do [[ -n "${!v:-}" ]] || unset "$v"; done
+          args=(--ci --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}")
+          if [[ -n "${TAURI_CONFIG_OVERRIDE:-}" ]]; then args+=(--config "$TAURI_CONFIG_OVERRIDE"); fi
+          pnpm -C apps/studio tauri build "${args[@]}"
+
+      # Install each package, check the installed layout, launch the INSTALLED app against
+      # its bundled engine and quit it the way the OS does (scripts/bundle-check.mjs): Ctrl+Q,
+      # WM_CLOSE, the macOS `quit` Apple Event. The quit is required everywhere: it must stop
+      # the engine the app spawned.
+      - name: Install and launch-check the bundles
+        shell: bash
+        run: |
+          args=(--target "${{ matrix.target }}" --install --require-quit)
+          if [[ "${SIGNED:-}" == 1 ]]; then args+=(--expect-signed); fi
+          if [[ "${NOTARIZED:-}" == 1 ]]; then args+=(--expect-notarized); fi
+          node apps/studio/src-tauri/scripts/bundle-check.mjs "${args[@]}"
+
+      # The .deb / .rpm on clean distributions: their declared dependencies must resolve
+      # every library the app and the engine load (Ubuntu 22.04 is the glibc floor).
+      - name: Install the packages on clean distributions (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bundle="$CARGO_TARGET_DIR/${{ matrix.target }}/release/bundle"
+          check=apps/studio/src-tauri/scripts/distro-check.sh
+          for image in ubuntu:22.04 ubuntu:24.04 debian:12; do
+            "$check" "$image" "$(ls "$bundle"/deb/*_"$VERSION"_*.deb)"
+          done
+          "$check" fedora:44 "$(ls "$bundle"/rpm/*-"$VERSION"-*.rpm)"
+
+      # Release assets: the installers, renamed without spaces (GitHub would turn them into
+      # dots): LuxGraph-Studio_<version>_<arch>.<ext>.
+      - name: Collect the bundles
+        shell: bash
+        run: |
+          bundle="$CARGO_TARGET_DIR/${{ matrix.target }}/release/bundle"
+          mkdir -p dist-bundles
+          find "$bundle" -maxdepth 2 -type f \
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.dmg' \
+               -o -name '*-setup.exe' -o -name '*.msi' \) -name "*$VERSION*" -print0 |
+            while IFS= read -r -d '' f; do
+              name=$(basename "$f")
+              cp "$f" "dist-bundles/${name// /-}"
+            done
+          ls -la dist-bundles
+          count=$(ls dist-bundles | wc -l)
+          expected=$(tr ',' '\n' <<< "${{ matrix.bundles }}" | grep -vc '^app$')
+          if [[ "$count" -ne "$expected" ]]; then
+            echo "expected $expected installers, collected $count" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundles-${{ matrix.name }}
+          path: dist-bundles/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # Tags only: a DRAFT release with every installer and their checksums. Publishing it stays a
+  # human decision (PACKAGING.md "Cutting a release").
+  release:
+    name: draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, bundle]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundles-*
+          path: assets
+          merge-multiple: true
+      - name: Checksums
+        working-directory: assets
+        run: |
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update the draft release
+        shell: bash
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG exists: replacing its assets."
+            gh release upload "$TAG" assets/* --clobber
+          else
+            flags=(--draft --verify-tag --generate-notes --title "LuxGraph Studio $VERSION")
+            if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$TAG" "${flags[@]}" assets/*
+          fi
