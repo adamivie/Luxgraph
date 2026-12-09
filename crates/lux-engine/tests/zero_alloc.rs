@@ -663,9 +663,12 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
         .enable_all()
         .build()
         .unwrap();
-    // Which iterations saw a tap frame, and how long each waited for its pixels frame: a
-    // failure says whether the taps stopped, or the whole engine / client was stalled.
-    let (frames, seen, pixel_waits) = rt.block_on(async {
+    // Tap frames per stream at the start and the end of 60 live edits (counted by the
+    // client whatever it was waiting for: a tap frame that arrives while it waits for a pixels
+    // frame is not lost to the count). The engine guarantees that open taps keep streaming,
+    // not when a frame lands relative to a pixels frame: a fixed window after each pixels
+    // frame measured the host's scheduling (it failed once on a loaded macOS runner).
+    let (taps, counts, pixel_waits) = rt.block_on(async {
         let mut c = Client::connect(served.addr, &served.token).await;
         c.ok(
             "stream.open",
@@ -674,8 +677,7 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
         .await;
         let taps = open_node_taps(&mut c).await;
         let first = c.pixels().await;
-        let mut frames = 0;
-        let mut seen = String::with_capacity(60);
+        let mut counts = vec![c.node_frames.clone()];
         let mut pixel_waits = Vec::with_capacity(60);
         for i in 0..60 {
             let v = f64::from(i % 10) / 10.0;
@@ -688,22 +690,25 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
             let p = c.pixels().await;
             pixel_waits.push(t.elapsed().as_millis());
             assert_eq!(p.epoch, first.epoch, "steady state: no recompile");
-            let hit = c
-                .node_frame_within(Duration::from_millis(100))
-                .await
-                .is_some_and(|f| taps.contains(&f.stream_id));
-            frames += usize::from(hit);
-            seen.push(if hit { '+' } else { '.' });
         }
-        (frames, seen, pixel_waits)
+        counts.push(c.node_frames.clone());
+        // Still streaming after them: one more frame of each tap (up to 30 s).
+        for id in taps {
+            c.node_frame_until(|f| f.stream_id == id).await;
+        }
+        (taps, counts, pixel_waits)
     });
     let report = served.stop();
     drop(cap);
-    assert!(
-        frames > 10,
-        "node_tap frames keep flowing ({frames}); per iteration {seen}; pixels waits (ms) \
-         {pixel_waits:?}; {report:?}"
-    );
+    // Every tap sent frames during the edits (and, above, after them).
+    let n = |at: usize, id: u16| counts[at].get(&id).copied().unwrap_or(0);
+    for id in taps {
+        assert!(
+            n(1, id) > n(0, id),
+            "node_tap stream {id} sent nothing during the edits: frames per stream at start / \
+             end {counts:?}; pixels waits (ms) {pixel_waits:?}; {report:?}"
+        );
+    }
     assert!(report.totals.frames > 20, "{report:?}");
     // No tap frame was lost on the way: no empty copy on Render, no drop on Preview.
     assert_eq!(report.preview.faults(), 0, "{:?}", report.preview);

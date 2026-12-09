@@ -112,6 +112,9 @@ pub(crate) struct Client {
     node_re: Reassembler,
     values_re: Reassembler,
     tele_re: Reassembler,
+    /// Complete `node_tap` frames received per stream, including those passed over while
+    /// waiting for something else.
+    pub(crate) node_frames: std::collections::BTreeMap<u16, u32>,
 }
 
 /// One decoded `node_tap` frame (LXB1 kind 3).
@@ -151,6 +154,7 @@ impl Client {
             node_re: Reassembler::new(),
             values_re: Reassembler::new(),
             tele_re: Reassembler::new(),
+            node_frames: std::collections::BTreeMap::new(),
         };
         let h = c.call("session.hello", params).await;
         (c, h)
@@ -309,6 +313,13 @@ impl Client {
     /// frames are decoded even while waiting for other kinds); a complete frame is returned.
     fn feed_pixels(&mut self, b: &[u8]) -> Option<Pixels> {
         let h = Lxb1Header::decode(b).unwrap();
+        if h.kind == StreamKind::NodeTap {
+            // Counted, then passed over (`node_frame_within` returns them).
+            if self.node_re.push(b).unwrap().is_some() {
+                *self.node_frames.entry(h.stream_id).or_default() += 1;
+            }
+            return None;
+        }
         if h.kind != StreamKind::Pixels {
             return None;
         }
@@ -376,6 +387,7 @@ impl Client {
                     let Some(f) = self.node_re.push(&b).unwrap() else {
                         continue;
                     };
+                    *self.node_frames.entry(f.header.stream_id).or_default() += 1;
                     let (image, data) = ImageHeader::split(f.payload).unwrap();
                     return Some(NodeFrame {
                         stream_id: f.header.stream_id,
