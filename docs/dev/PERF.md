@@ -153,6 +153,38 @@ plus output encode (CPU, all pixels patched) took 1.9 ms at 100 k and 18.9 ms at
 host's cores (`color_ms` p50); at 1 M pixels it alone exceeds the hardware tick budget on this
 CPU, so show scale on hardware depends on the host CPU too, not only the GPU.
 
+### GPU colour path (04 §5.10)
+
+Above `color.gpu_threshold` encoded pixels (default 200 000; `LUX_COLOR_GPU_THRESHOLD`,
+`max` disables) the colour pass, the power limiter and the per-IC byte packing run as compute
+kernels after the mixer, and Render downloads the encoded arena instead of the f16 master. The
+`colour` column then only copies the downloaded arena into the frame bus, and `consume` no
+longer unpacks the master (it is downloaded only for master preview subscribers, overlays and
+offline renders). The rigs: 100 k stays on the CPU colour pass; 250 k and 1 M use the GPU path.
+
+Local lavapipe, same container as above but under other load (absolute numbers are higher
+than the reference table), release builds of the base commit (`ed94ee6`) and of this change,
+two runs each, 20 s per scenario. p50 / p99 in ms:
+
+| Rig | Build | Tick | submit | consume | colour |
+|---|---|---|---|---|---|
+| 250 k | before (run 1 / run 2) | 132.1 / 184.1 · 106.1 / 150.5 | 108.6 / 159.7 · 82.3 / 126.6 | 2.20 / 2.79 · 2.18 / 4.01 | 5.67 / 7.93 · 5.68 / 8.80 |
+| 250 k | after (run 1 / run 2) | 91.8 / 114.1 · 105.2 / 130.6 | 76.8 / 98.5 · 88.7 / 114.9 | 0.11 / 0.21 · 0.11 / 0.20 | 0.10 / 0.19 · 0.09 / 0.27 |
+| 1 M | before (run 1 / run 2) | 491.5 / 634.8 · 379.6 / 475.4 | 398.7 / 535.1 · 286.1 / 374.2 | 8.29 / 9.40 · 9.37 / 14.82 | 22.54 / 34.88 · 22.66 / 32.39 |
+| 1 M | after (run 1 / run 2) | 335.3 / 374.1 · 319.3 / 414.3 | 266.4 / 301.1 · 252.1 / 349.1 | 0.49 / 2.91 · 0.48 / 0.76 | 0.48 / 0.89 · 0.48 / 0.92 |
+
+On a software adapter the kernels execute inside `vkQueueSubmit` on the same cores, so the
+work moves into `submit` rather than disappearing; the CPU-side colour and consume cost
+(31–47 ms p99 at 1 M) drops to about 1–4 ms. On the macOS-15 runner's paravirtual GPU
+(`engine bench (macos-15)` of PR #21) the colour section went from 23.4 / 36.8 ms to
+0.20 / 0.86 ms at 1 M and consume from 4.2 / 10.2 ms to 0.12 / 0.88 ms; that job fails on
+the base branch as well (held frames / missed deadlines on the shared virtual GPU), which this
+change does not address.
+
+Parity: `crates/lux-engine/tests/gpu_color_parity.rs` (CI `gpu` job) compares the GPU and CPU
+output bytes for every layout, depth, profile and limiter configuration; on lavapipe no code
+differs (04 §5.10 allows ±1 code on ≤ 0.1 % of channels).
+
 ## 2. Studio: `pnpm e2e:gpu-perf`
 
 ```sh

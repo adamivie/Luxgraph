@@ -102,6 +102,8 @@ jobs:
       - run: cargo test -p lux-render --locked --test gpu_alloc --test gpu_rt -- --nocapture
       # Engine-level CPU/GPU parity, device loss and the GPU edit storm (M1d integration).
       - run: cargo test -p lux-engine --locked --test gpu_e2e -- --nocapture
+      # GPU colour path (04 §5.10): exhaustive CPU/GPU output-byte parity, limiter, thresholds.
+      - run: cargo test -p lux-engine --locked --test gpu_color_parity -- --nocapture
 
   # Early warning: the pinned toolchain gates merges, but this job shows what
   # the newest stable compiler will complain about before we bump the pin.
