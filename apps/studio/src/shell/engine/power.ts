@@ -164,21 +164,18 @@ export class PowerFeed {
   constructor(client: Pick<EngineClient, 'subscribe' | 'onNotification'>, now: () => number = () => performance.now()) {
     this.client = client;
     this.now = now;
+    // Listen from the start, subscribed or not: the `meters` subscription is shared (refcounted
+    // per topic) with the Perform strips, and a message delivered before this feed subscribes
+    // (e.g. the snapshot the first subscriber got) still reaches it.
+    client.onNotification((method, params) => {
+      if (method === 'meters') this.ingest(params);
+    });
   }
 
   /** Starts the subscription on the first holder; returns the release function. */
   retain(): () => void {
     this.refs += 1;
-    if (this.refs === 1) {
-      const offNote = this.client.onNotification((method, params) => {
-        if (method === 'meters') this.ingest(params);
-      });
-      const unsubscribe = this.client.subscribe({ topic: 'meters' });
-      this.off = () => {
-        offNote();
-        unsubscribe();
-      };
-    }
+    if (this.refs === 1) this.off = this.client.subscribe({ topic: 'meters' });
     let released = false;
     return () => {
       if (released) return;
@@ -187,8 +184,6 @@ export class PowerFeed {
       if (this.refs === 0) {
         this.off?.();
         this.off = null;
-        this.history = new Map();
-        this.set([]);
       }
     };
   }
@@ -272,14 +267,18 @@ export function usePower(): PowerState {
   const stage = useStore(store, (s) => s.doc.view['stage']);
   const status = useStore(store, (s) => s.status.engine);
   const client = useEngine().connection?.client ?? null;
-  const feed = negotiated && client !== null ? powerFeedFor(client) : null;
+  const model = useMemo(() => readPowerModel(stage), [stage]);
+  // Only a document with PSUs subscribes to the meters here: the shell (top bar) is always
+  // mounted, and a project without a power model has no power meters to show.
+  const wanted = model.psus.length > 0;
+  const shared = negotiated && client !== null ? powerFeedFor(client) : null;
+  const feed = wanted ? shared : null;
   useEffect(() => (feed === null ? undefined : feed.retain()), [feed]);
   const meters = useSyncExternalStore(
     feed?.subscribe ?? noop,
     feed?.snapshot ?? (() => NO_METERS),
     feed?.snapshot ?? (() => NO_METERS),
   );
-  const model = useMemo(() => readPowerModel(stage), [stage]);
   // Issues are only current while the session is up.
   const issues = useMemo(() => (live ? powerLimitingPsus(status) : NO_PSUS), [live, status]);
   return useMemo(

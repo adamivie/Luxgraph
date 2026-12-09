@@ -105,7 +105,6 @@ describe('power meters', () => {
     expect(feed.snapshot()[0]?.minGain1s).toBe(0.8);
     release();
     expect(client.unsubscribe).toHaveBeenCalled();
-    expect(feed.snapshot()).toEqual([]);
   });
 });
 
