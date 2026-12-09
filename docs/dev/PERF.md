@@ -1,0 +1,205 @@
+# Performance evidence: engine at 60 Hz, 3D preview at 60 fps
+
+Two benchmarks produce the real-time evidence the M1 reports need:
+
+* **`lux-engine bench`**: the live engine renders projects and generated show-scale rigs on
+  the GPU backend at 60 Hz, paced exactly like `lux-engine run`, and is judged against the
+  budget of the adapter class it got.
+* **`pnpm e2e:gpu-perf`** (`apps/studio/tests/gpu-perf`): the Studio's 3D preview receives a
+  1 M-pixel stream at 60 Hz in Chromium with GPU acceleration and records its frame rate and
+  frame-time distribution.
+
+Both write JSON (the evidence) and Markdown (the summary). CI runs them on a GPU runner in
+`.github/workflows/gpu-perf.yml`; the results are in the job summary and the
+`engine-bench-*` / `studio-gpu-perf-*` artifacts (kept 90 days). Numbers taken from those runs
+are in M1d-VERIFICATION.md §C and M1c-C1-VERIFICATION.md §7.
+
+## 1. Engine: `lux-engine bench`
+
+```sh
+cargo build --release -p lux-engine
+target/release/lux-engine bench \
+  --project examples/first-light --project examples/neon-garden \
+  --rig 100000 --rig 250000 --rig 1000000 \
+  --seconds 20 --warmup 3 --json bench.json --markdown bench.md
+```
+
+Always use a release build (the report says `DEBUG build: timings not meaningful`
+otherwise). Linux needs a Vulkan driver; for a software run install lavapipe
+(`mesa-vulkan-drivers`). Options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--project DIR` | | a project to run (repeatable) |
+| `--rig PIXELS` | | a generated rig (repeatable, ≤ 4 M) |
+| `--rig-content DIR` | `examples/neon-garden` | the project whose graphs, mixer and shaders the rigs play |
+| `--seconds S` / `--warmup S` | 20 / 3 | measured window / warm-up per scenario |
+| `--hz HZ` | 60 | render rate (overrides the project) |
+| `--gpu MODE` | `require` | `require` fails without an adapter; `auto` falls back to the CPU backend |
+| `--require-adapter CLASS` | | fail unless every scenario ran on one of these classes (repeatable) |
+| `--no-node-timing` | off | measure without per-node CPU timing and GPU timestamp queries |
+| `--arm` | off | arm output (rigs: DDP to 127.0.0.1); by default every frame is colour-processed and encoded, but not sent |
+| `--keep-rigs` | off | keep the generated rig projects |
+
+**What runs.** Each scenario starts the real engine (Control, the Render thread with RT
+promotion and the absolute-grid pacer with its hybrid sleep, Output, Supervisor) with the
+transport playing, keeps every `FrameStats` Render publishes, discards the warm-up and judges
+the measured window. Node timing is on by default, as when the Studio's perf overlay is
+open: the numbers include its overhead, and GPU frame times come from timestamp queries.
+
+**The rigs.** `--rig N` copies `--rig-content` (default neon-garden: plasma, hue shift,
+a linked subgraph, `fx.trails` feedback, blur, field→texture projection, two WGSL shader
+nodes, an insert chain, a return bus with an insert, scoped tracks, and the CPU-only
+`gen.fire`) onto a generated stage: 128 × 128 matrices tagged `matrix` and 1 000-pixel lines
+tagged `roofline` (about 1/16 of the pixels), exactly N pixels, every pixel patched to DDP so
+the colour pass and output encode run for all of them. neon-garden's `gen.fire` has no GPU
+lowering: its instance runs on the CPU and is uploaded each tick (the report lists this
+`I01-GPU-FALLBACK`); it is part of the content on purpose (a real show mixes both).
+
+### Reading the report
+
+Per scenario, for the measured window (and separately for the warm-up):
+
+| Field | Meaning |
+|---|---|
+| `adapter` | what wgpu reports: name, backend, device type, vendor/device ids, driver, the whole `AdapterInfo`, timestamp support, limits |
+| `class` | `hardware`, `virtual`, `software` or `cpu_backend` (below) |
+| `show` | pixels, instances / GPU instances, output devices and bytes, GPU fallback diagnostics, compile errors |
+| `deadlines` | grid deadlines in the window: ticks + deadlines skipped by a pacer resync |
+| `missed` | `skipped` + `missed_slow_tick` (the tick took longer than a period) + `missed_late_wake` (lateness + tick > period with a tick shorter than a period: the OS woke the thread late). Frame *k* is due by the next deadline, as in the `gpu_rt` edit storm |
+| `held` | ticks that presented the previous GPU frame (`FrameFlags::GPU_HELD`): the newest master download had not completed. Render never waits for the GPU (01 §8.4), so this is how a GPU slower than 60 Hz shows up |
+| `fresh_fps` | `(ticks − held) / seconds`: the rate of new frames reaching the colour pass |
+| `tick_ms` | the whole Render tick on the CPU (swap, events, controls, GPU encoder recording + submit, colour pass, output encode, publish). `graphs_ms` and `color_ms` split out the graph/GPU and colour+encode phases |
+| `wake_late_ms` | how late the pacer woke the thread |
+| `gpu_ms` | timestamp-query span of a GPU frame (from a frame a few ticks back) |
+| `rt_violations` | allocations inside Render/Output RT sections |
+| `frame_log_dropped` | frame stats lost before the bench collected them (must be 0, or a gap would be miscounted as a skip) |
+| `checks` | every check with value, limit and verdict |
+
+### Budgets
+
+Budgets depend on the adapter class (`GpuContext::is_software` / `is_virtual`) and are never
+relaxed for hardware. `P` is the frame period (16.667 ms at 60 Hz).
+
+| Check | Hardware | Virtual (VM GPU) | Software | CPU backend |
+|---|---|---|---|---|
+| compile errors, RT allocations, node faults, frame stats lost | 0 | 0 | 0 | 0 |
+| ≥ 90 % of the window's frames measured | yes | yes | yes | yes |
+| device not lost; whole show on the GPU backend (no `W01-GPU-BUILD`) | yes | yes | yes | — |
+| missed deadlines | 0 | ≤ 2 % | reported | reported |
+| held GPU frames | 0 | ≤ 2 % | reported | — |
+| Render tick p99 | ≤ 0.5 P (8.33 ms) | ≤ 0.5 P | reported | reported |
+| Render tick max | ≤ P | ≤ P | reported | reported |
+| GPU frame p99 (when measured) | ≤ 0.75 P (12.5 ms) | ≤ 0.75 P | reported | — |
+
+Why these values:
+
+* **Hardware** must meet every deadline with every frame fresh. The tick may use at most
+  half the period at p99, leaving the rest to Output, Control and the OS, and never a whole
+  period. A GPU frame must leave a quarter period for the download and the next submit.
+* **Virtual** adapters (the "Apple Paravirtual device" of macOS VMs, virgl, VMware SVGA,
+  `VirtualGpu`) are real GPUs behind a hypervisor whose queue is shared with the host:
+  2 % of deadlines and frames may slip, the same allowance as the `gpu_rt` edit storm
+  (`SHARED_ADAPTER_STALL_FRACTION`, M1d-VERIFICATION §5 item 6). Percentiles and the worst
+  tick are held to the hardware values.
+* **Software** adapters (lavapipe, llvmpipe, SwiftShader, WARP) execute the GPU work on the
+  same CPU cores (lavapipe inside `vkQueueSubmit` on the Render thread), so their timing
+  measures the host CPU, not a GPU: reported only, as in the `gpu_rt` policy. The structural
+  checks still apply, so a software run proves the engine path works.
+* The **CPU backend** is not what this benchmark is about: reported only, and
+  `--require-adapter hardware --require-adapter virtual` (as in CI) fails it.
+
+Exit status: 0 when every check of every scenario passed (and the adapter requirement held),
+1 otherwise, 5 when a project cannot be loaded.
+
+### Local reference (software, not GPU evidence)
+
+This container (4 cores, lavapipe = llvmpipe 20.1.2 on Vulkan, Mesa 25.2.8), release build,
+20 s per scenario, 2026-12-09:
+
+| Scenario | Pixels | Deadlines | Missed | Held | Fresh fps | Tick p50 / p99 / max (ms) | GPU p50 / p99 (ms) |
+|---|---:|---:|---:|---:|---:|---|---|
+| first-light | 812 | 1200 | 0 | 0 | 60.0 | 0.18 / 0.39 / 2.34 | 1.36 / 1.91 |
+| neon-garden | 812 | 1200 | 0 | 0 | 60.0 | 0.81 / 1.20 / 1.90 | 8.92 / 10.65 |
+| rig 100 k | 100 000 | 1197 | 1197 | 103 | 23.5 | 34.4 / 44.8 / 49.0 | 30.1 / 37.9 |
+| rig 250 k | 250 000 | 1195 | 1195 | 41 | 12.6 | 65.8 / 96.0 / 96.3 | 57.1 / 82.0 |
+| rig 1 M | 1 000 000 | 1174 | 1174 | 9 | 3.6 | 258 / 285 / 285 | 228 / 256 |
+
+lavapipe holds 60 Hz on the demo projects and cannot render show scale in real time, as
+expected of a CPU rasteriser on 4 cores. In an earlier run of the same build neon-garden had
+20 held frames (GPU p99 22.6 ms): software timing varies with the host load. The colour pass
+plus output encode (CPU, all pixels patched) took 1.9 ms at 100 k and 18.9 ms at 1 M on this
+host's cores (`color_ms` p50); at 1 M pixels it alone exceeds the hardware tick budget on this
+CPU, so show scale on hardware depends on the host CPU too, not only the GPU.
+
+## 2. Studio: `pnpm e2e:gpu-perf`
+
+```sh
+pnpm install
+pnpm -C apps/studio exec playwright install chromium
+LUX_GPU_PERF_HEADED=1 pnpm -C apps/studio e2e:gpu-perf
+```
+
+The spec (`apps/studio/tests/gpu-perf/stage-1m.spec.ts`, config
+`apps/studio/playwright.gpu-perf.config.ts`) builds the Studio, serves it with
+`vite preview`, and opens `/__perf/stage` against the 1 M-pixel LXB1 fixture
+(`tests/e2e/fixtures/perfStreamServer.ts`: rgb565, delta + LZ4, 60 Hz), through the real
+net worker → decode worker → viewport worker path. Two scenarios:
+
+* `stream`: the viewport draws when a frame arrives (the operator's view);
+* `orbit` (`?orbit=1`): the camera orbits continuously, so it draws on every display frame;
+  this is the renderer's own rate at 1 M points, not the stream's delivery rate.
+
+Environment:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LUX_GPU_PERF_HEADED` | headless | `1` runs headed (composited and vsynced like a real window). Headless uses the full Chromium in new headless mode (`channel: 'chromium'`), never the SwiftShader headless shell |
+| `LUX_GPU_PERF_SECONDS` / `LUX_GPU_PERF_WARMUP` | 20 / 5 | measured window / warm-up |
+| `LUX_GPU_PERF_REQUIRE_HARDWARE` | off | `1` fails unless the WebGL renderer is a hardware GPU |
+| `LUX_GPU_PERF_OUT` | `apps/studio/test-results/gpu-perf` | where `stage-1m-{stream,orbit}.{json,md}` go |
+| `PW_CHROMIUM_PATH` | | use a preinstalled Chromium/Chrome |
+
+Chromium gets `--ignore-gpu-blocklist --enable-gpu-rasterization --enable-unsafe-webgpu`
+(and `--use-angle=metal` on macOS). Flags are not trusted: the spec reads the unmasked WebGL
+renderer string and the WebGPU adapter info and classifies the run as software when the
+renderer is SwiftShader, llvmpipe/lavapipe, softpipe, WARP, "basic render" or "software".
+
+**Report fields**: `gpu` (WebGL vendor/renderer, WebGPU adapter), `viewportBackend`
+(`webgpu` or `webgl2`), `display.hz` (main-thread rAF median), `draws` (count, fps and the
+draw-to-draw interval distribution from the viewport worker), `stream` (fixture wire rate,
+decoded frames/s, decode ms), `viewport` (CPU, GPU timer-query and upload ms of the last
+window), `mainThreadLagMs` (16 ms timer lateness over the window), `checks`.
+
+**Budgets** (hardware GPU only; software runs check only that 1 M points are drawn, frames are
+decoded and nothing fails to decode):
+
+| Check | Limit |
+|---|---|
+| display rate | ≥ 59 Hz (60 fps cannot be shown on a slower display; the run then fails rather than claims) |
+| orbit: draw rate | ≥ 57 fps (95 % of 60) |
+| orbit: draw interval p95 | ≤ 20 ms (1.2 frames) |
+| stream: draw rate | ≥ 55 fps |
+| decoded frames/s | ≥ 55 |
+| main-thread lag p95 | ≤ 12 ms (07 §23.2) |
+| decode per frame | ≤ 8 ms (07 §27.8) |
+| colour upload per frame | ≤ 4 ms |
+
+Locally in this container Chrome 158 renders with SwiftShader (correctly reported as
+software): 1 M points draw at 0.7–0.8 fps, decoded frames still arrive, nothing fails.
+
+## 3. CI (`.github/workflows/gpu-perf.yml`)
+
+Runs on `workflow_dispatch`, pushes to `main` and pull requests touching the engine,
+render, stage, output, examples or the Studio's preview path.
+
+* `engine bench (macos-15)`: release build, then the five scenarios above with
+  `--require-adapter hardware --require-adapter virtual`, so a software or CPU fallback
+  fails. The host step records `system_profiler SPDisplaysDataType` and the CPU.
+* `engine bench (windows-latest)`: probes the adapter with a 2 s first-light run and runs the
+  full bench only if the adapter is hardware or virtual; otherwise the summary records what
+  the runner exposed. Linux runners have no GPU and are not used.
+* `studio 3D preview (macos-15)`: headed Chromium, `LUX_GPU_PERF_REQUIRE_HARDWARE=1`.
+
+Artifacts: `engine-bench-<os>/` (`host.md`, `probe.json`, `bench.json`, `bench.md`) and
+`studio-gpu-perf-macos-15/` (`stage-1m-*.json`, `stage-1m-*.md`).

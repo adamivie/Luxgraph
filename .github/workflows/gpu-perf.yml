@@ -1,0 +1,203 @@
+name: GPU perf
+
+# Hardware-GPU evidence (docs/dev/PERF.md): the engine renders at a sustained 60 Hz on the GPU
+# backend at show scale (`lux-engine bench`), and the Studio's 3D preview holds 60 fps with a
+# 1 M-pixel stream in Chromium with GPU acceleration (`pnpm e2e:gpu-perf`). GitHub's macOS arm64
+# runners expose an Apple GPU through Metal inside their VM (wgpu reports what it is; the
+# report records it). Other hosted runners are probed and measured only when they report a
+# GPU that is not a software rasteriser: Linux runners have none, Windows runners usually only
+# WARP / the basic display adapter.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/lux-core/**'
+      - 'crates/lux-graph/**'
+      - 'crates/lux-render/**'
+      - 'crates/lux-mixer/**'
+      - 'crates/lux-engine/**'
+      - 'crates/lux-output/**'
+      - 'crates/lux-stage/**'
+      - 'crates/lux-show/**'
+      - 'examples/**'
+      - 'Cargo.lock'
+      - 'apps/studio/src/viewport/**'
+      - 'apps/studio/src/views/stage/**'
+      - 'apps/studio/src/preview/**'
+      - 'apps/studio/src/net/**'
+      - 'apps/studio/tests/gpu-perf/**'
+      - 'apps/studio/tests/e2e/fixtures/perfStreamServer.ts'
+      - 'apps/studio/tests/mock-engine/lxb1Encoder.ts'
+      - 'apps/studio/playwright.gpu-perf.config.ts'
+      - 'apps/studio/package.json'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/gpu-perf.yml'
+  pull_request:
+    paths:
+      - 'crates/lux-core/**'
+      - 'crates/lux-graph/**'
+      - 'crates/lux-render/**'
+      - 'crates/lux-mixer/**'
+      - 'crates/lux-engine/**'
+      - 'crates/lux-output/**'
+      - 'crates/lux-stage/**'
+      - 'crates/lux-show/**'
+      - 'examples/**'
+      - 'Cargo.lock'
+      - 'apps/studio/src/viewport/**'
+      - 'apps/studio/src/views/stage/**'
+      - 'apps/studio/src/preview/**'
+      - 'apps/studio/src/net/**'
+      - 'apps/studio/tests/gpu-perf/**'
+      - 'apps/studio/tests/e2e/fixtures/perfStreamServer.ts'
+      - 'apps/studio/tests/mock-engine/lxb1Encoder.ts'
+      - 'apps/studio/playwright.gpu-perf.config.ts'
+      - 'apps/studio/package.json'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/gpu-perf.yml'
+
+concurrency:
+  group: gpu-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  # `lux-engine bench` on the live engine: first-light and neon-garden, then neon-garden's
+  # content on generated rigs of 100 k, 250 k and 1 M pixels, 60 Hz, 20 s measured each.
+  # The bench fails (exit 1) when the budget of the adapter's class is missed.
+  engine:
+    name: engine bench (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The GPU runner: the adapter must be a GPU (hardware or a VM's virtualised GPU).
+          - os: macos-15
+            require: true
+          # Probed: measured only if a non-software adapter is reported.
+          - os: windows-latest
+            require: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gpu-perf-release
+      - name: Host
+        shell: bash
+        run: |
+          mkdir -p bench
+          {
+            echo "### Host: ${{ matrix.os }}"
+            echo
+            echo '```'
+            uname -a || true
+            if [ "$RUNNER_OS" = macOS ]; then
+              sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize || true
+              system_profiler SPDisplaysDataType || true
+            elif [ "$RUNNER_OS" = Windows ]; then
+              powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | Format-List Name,AdapterCompatibility,DriverVersion,VideoProcessor,CurrentRefreshRate" || true
+              powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors" || true
+            fi
+            echo '```'
+          } | tee bench/host.md
+      - name: Build the engine (release)
+        run: cargo build --release -p lux-engine --locked
+      - name: Probe the adapter
+        id: probe
+        shell: bash
+        run: |
+          set +e
+          ./target/release/lux-engine --log warn bench --project examples/first-light \
+            --seconds 2 --warmup 1 --gpu auto --json bench/probe.json > bench/probe.md
+          code=$?
+          set -e
+          cat bench/probe.md
+          class=$(jq -r '.scenarios[0].class' bench/probe.json)
+          name=$(jq -r '.scenarios[0].adapter.name // "none"' bench/probe.json)
+          echo "class=$class" >> "$GITHUB_OUTPUT"
+          echo "Probe: adapter \"$name\", class $class (probe exit $code)"
+          {
+            echo "### Adapter probe: ${{ matrix.os }}"
+            echo
+            echo "wgpu adapter: \`$name\`, class \`$class\`"
+            echo
+            echo '```json'
+            jq '.scenarios[0].adapter' bench/probe.json
+            echo '```'
+          } >> bench/host.md
+      - name: Bench (60 Hz, projects and 100 k / 250 k / 1 M-pixel rigs)
+        if: matrix.require || (steps.probe.outputs.class == 'hardware' || steps.probe.outputs.class == 'virtual')
+        shell: bash
+        run: |
+          ./target/release/lux-engine --log info bench \
+            --project examples/first-light --project examples/neon-garden \
+            --rig 100000 --rig 250000 --rig 1000000 \
+            --seconds 20 --warmup 3 \
+            --require-adapter hardware --require-adapter virtual \
+            --json bench/bench.json --markdown bench/bench.md
+      - name: No GPU on this runner
+        if: ${{ !matrix.require && steps.probe.outputs.class != 'hardware' && steps.probe.outputs.class != 'virtual' }}
+        shell: bash
+        run: |
+          echo "This runner reports no hardware or virtualised GPU (class: ${{ steps.probe.outputs.class }}); not measured." | tee bench/bench.md
+      - name: Job summary
+        if: always()
+        shell: bash
+        run: |
+          cat bench/host.md >> "$GITHUB_STEP_SUMMARY" || true
+          echo >> "$GITHUB_STEP_SUMMARY"
+          cat bench/bench.md >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-bench-${{ matrix.os }}
+          path: bench/
+          retention-days: 90
+
+  # The Studio's 3D preview with a 1 M-pixel stream in Chromium on the macOS runner's GPU
+  # (headed: composited and vsynced like a real window). The spec checks the WebGL renderer
+  # string and fails here unless it is a hardware GPU (LUX_GPU_PERF_REQUIRE_HARDWARE=1).
+  studio:
+    name: studio 3D preview (macos-15)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4  # version from package.json "packageManager"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Chromium for Playwright
+        run: pnpm -C apps/studio exec playwright install chromium
+      - name: 3D preview at 1 M pixels (Playwright config gpu-perf)
+        env:
+          LUX_GPU_PERF_HEADED: '1'
+          LUX_GPU_PERF_REQUIRE_HARDWARE: '1'
+          LUX_GPU_PERF_SECONDS: '20'
+          LUX_GPU_PERF_OUT: ${{ github.workspace }}/studio-gpu-perf
+        run: pnpm -C apps/studio e2e:gpu-perf
+      - name: Job summary
+        if: always()
+        run: cat studio-gpu-perf/*.md >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-gpu-perf-macos-15
+          path: |
+            studio-gpu-perf/
+            apps/studio/test-results/gpu-perf-run/
+          retention-days: 90
