@@ -194,6 +194,16 @@ jobs:
             echo
             sed -e 's/\x1b\[[0-9;]*m//g' bench/split.log | grep -o 'gpu split profile.*' | sed 's/^/- /'
           } > bench/split.md
+      # Diagnostic, never a gate: the same scenarios with Render submitting inline (no submit
+      # thread), to show what the thread changes on this adapter. Verdicts are discarded.
+      - name: Inline-submit comparison (diagnostic)
+        if: ${{ !cancelled() && runner.os == 'macOS' && (matrix.require || steps.probe.outputs.class == 'hardware' || steps.probe.outputs.class == 'virtual') }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          LUX_GPU_SUBMIT_THREAD=0 ./target/release/lux-engine --log warn bench \
+            --project examples/neon-garden --rig 100000 --seconds 20 --warmup 3 \
+            --json bench/inline-submit.json --markdown bench/inline-submit.md > /dev/null 2>&1 || true
       - name: Other macOS jobs during the measurement
         if: ${{ always() && runner.os == 'macOS' && hashFiles('bench/quiet-wait.json') != '' }}
         env:
@@ -217,6 +227,9 @@ jobs:
           cat bench/adapter-profile.md >> "$GITHUB_STEP_SUMMARY" || true
           echo >> "$GITHUB_STEP_SUMMARY"
           cat bench/split.md >> "$GITHUB_STEP_SUMMARY" || true
+          echo >> "$GITHUB_STEP_SUMMARY"
+          echo '**Inline-submit comparison** (diagnostic, LUX_GPU_SUBMIT_THREAD=0, not a gate):' >> "$GITHUB_STEP_SUMMARY"
+          grep '^| ' bench/inline-submit.md | head -4 >> "$GITHUB_STEP_SUMMARY" || true
       - name: Upload the report
         if: always()
         uses: actions/upload-artifact@v4
