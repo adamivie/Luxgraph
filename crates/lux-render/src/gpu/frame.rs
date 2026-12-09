@@ -84,11 +84,13 @@ pub fn f16_bits_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-/// WGSL `pack2x16float(vec2(a, b))`.
+/// The GPU frame pack, `lux_pack2(vec2(a, b))` of `lux_graph::wgsl::pack`: a finite value
+/// beyond the f16 range saturates to ±65504, then `pack2x16float` rounds to nearest even.
 #[inline]
 #[must_use]
-pub fn pack2x16float(a: f32, b: f32) -> u32 {
-    u32::from(f32_to_f16_bits(a)) | (u32::from(f32_to_f16_bits(b)) << 16)
+pub fn pack_f16x2(a: f32, b: f32) -> u32 {
+    use lux_graph::wgsl::pack::sat16;
+    u32::from(f32_to_f16_bits(sat16(a))) | (u32::from(f32_to_f16_bits(sat16(b))) << 16)
 }
 
 /// WGSL `unpack2x16float(v)`.
@@ -104,8 +106,8 @@ pub fn unpack2x16float(v: u32) -> (f32, f32) {
 /// Packed bytes of pixel `i` of `src` (`rgbw` word pair, little-endian).
 #[inline]
 fn rgbw_bytes(src: &FrameRef<'_>, i: usize) -> [u8; 8] {
-    let lo = pack2x16float(src.r[i], src.g[i]).to_le_bytes();
-    let hi = pack2x16float(src.b[i], src.w[i]).to_le_bytes();
+    let lo = pack_f16x2(src.r[i], src.g[i]).to_le_bytes();
+    let hi = pack_f16x2(src.b[i], src.w[i]).to_le_bytes();
     [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
 }
 
@@ -312,7 +314,10 @@ mod tests {
         assert_eq!(f32_to_f16_bits(2.0e-8), 0x0000); // below half the smallest subnormal
         assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7c00);
         assert_eq!(f32_to_f16_bits(0.1), 0x2e66);
-        assert_eq!(pack2x16float(1.0, -2.0), 0xc000_3c00);
+        assert_eq!(pack_f16x2(1.0, -2.0), 0xc000_3c00);
+        // Beyond the f16 range: saturated, never ∞ (NaN and ∞ themselves are kept).
+        assert_eq!(pack_f16x2(1.0e6, -1.0e6), 0xfbff_7bff);
+        assert_eq!(pack_f16x2(f32::INFINITY, 0.0), 0x0000_7c00);
         assert_eq!(unpack2x16float(0xc000_3c00), (1.0, -2.0));
     }
 

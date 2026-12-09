@@ -34,13 +34,16 @@ struct Frame { t: f32, dt: f32, beat: f32, frame_idx: u32, n_domain: u32, _pad: 
 
 const STORE: &str = r"
 fn store(i: u32, c: vec4<f32>, a: f32) {
-    out_rgbw[i] = vec2<u32>(pack2x16float(c.xy), pack2x16float(c.zw));
+    out_rgbw[i] = lux_pack4(c);
     out_a[i] = a;
 }
 ";
 
 fn kernel(body: &str, io: &[IoBinding], tag: &str) -> WgslKernel {
-    let source = format!("// kernel {tag}\n{HEADER}{body}");
+    let source = format!(
+        "// kernel {tag}\n{HEADER}{}{body}",
+        lux_graph::wgsl::pack::PACK_WGSL
+    );
     let lines = u32::try_from(source.lines().count()).unwrap_or(u32::MAX);
     WgslKernel {
         source,

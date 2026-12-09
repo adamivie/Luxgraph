@@ -97,6 +97,53 @@ fn golden_blends_match_on_the_gpu() {
     }
 }
 
+/// Two Add strips whose sum (8·10⁴) exceeds the f16 range: the GPU accumulator packs it
+/// through the saturating helper (`lux_graph::wgsl::pack`, 65504) and the epilogue clamps it to
+/// `FRAME_MAX`, exactly where the CPU mixer's f32 sum lands. An in-range pixel rides along.
+#[test]
+fn sums_beyond_the_f16_range_match_the_cpu() {
+    let Some(gpu) = gpu_or_skip("sums_beyond_the_f16_range_match_the_cpu") else {
+        return;
+    };
+    let mut top = content(2);
+    top.mixer.blend = BlendMode::Add;
+    let mut d = MixerDoc::default();
+    for t in [content(1), top] {
+        d.tracks.insert(t.id, t);
+    }
+    d.track_order = [tid(1), tid(2)].into_iter().collect();
+    let mut h = Harness::new(&d, 2);
+    let mut src = Sources::default();
+    let big = 40000.0f32; // exact in f16
+    src.set(
+        h.lookup.clip_instance(tid(1), 0),
+        &[[big, big, 0.25, big, 1.0], [0.5, 0.25, 0.125, 0.0, 1.0]],
+    );
+    src.set(
+        h.lookup.clip_instance(tid(2), 0),
+        &[[big, 0.5, big, big, 1.0], [0.25, 0.25, 0.25, 0.0, 1.0]],
+    );
+    let cx = MixCx::default();
+    let cpu = h.run_with(&cx, &mut src);
+    let slots = h.slots.clone();
+    let got = gpu_frame(&gpu, &h, &src, &cx, &slots);
+    assert_eq!(
+        cpu[0][0],
+        lux_graph::params::FRAME_MAX,
+        "the CPU clamps the sum"
+    );
+    for k in 0..5 {
+        assert_eq!(
+            got[0][k].to_bits(),
+            cpu[0][k].to_bits(),
+            "channel {k}: cpu {:?} gpu {:?}",
+            cpu[0],
+            got[0]
+        );
+    }
+    close(&cpu[1..], &got[1..], "in range");
+}
+
 struct Ramp(Arc<[f32]>);
 
 impl StageScopes for Ramp {

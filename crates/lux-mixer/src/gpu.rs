@@ -73,7 +73,7 @@ fn lux_load(rgbw: vec2<u32>, a: f32) -> LuxPx {
 }
 
 fn lux_pack(c: vec4<f32>) -> vec2<u32> {
-    return vec2<u32>(pack2x16float(c.xy), pack2x16float(c.zw));
+    return lux_pack4(c);
 }
 ";
 
@@ -516,7 +516,8 @@ fn pipeline(
     Option<wgpu::ComputePipeline>,
 ) {
     let source = format!(
-        "{}\n{PRELUDE}\n{}",
+        "{}\n{}\n{PRELUDE}\n{}",
+        lux_graph::wgsl::pack::PACK_WGSL,
         wgsl_library(),
         main.replace("METER_STAGE", METER_STAGE)
             .replace("EPILOGUE_PX", EPILOGUE_PX)

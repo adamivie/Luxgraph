@@ -21,6 +21,7 @@
 
 pub mod abi;
 pub mod canvas;
+pub mod pack;
 pub mod prelude;
 pub mod user;
 
@@ -71,7 +72,7 @@ fn lx_clean2(v: u32) -> u32 {
         clamp(lx_finite_or_zero(f.x), 0.0, FRAME_MAX),
         clamp(lx_finite_or_zero(f.y), 0.0, FRAME_MAX),
     );
-    return pack2x16float(c);
+    return lux_pack2(c);
 }
 ";
 
@@ -696,8 +697,8 @@ pub fn emit_program(
         ),
         Some((tw, _, TexelTarget::Attachment)) => writeln!(
             w,
-            "    out_texels[gid.y * {}u + gid.x] = vec2<u32>(pack2x16float(vec2<f32>({}, {})), \
-             pack2x16float(vec2<f32>({}, {})));\n}}",
+            "    out_texels[gid.y * {}u + gid.x] = vec2<u32>(lux_pack2(vec2<f32>({}, {})), \
+             lux_pack2(vec2<f32>({}, {})));\n}}",
             abi::texel_row_texels(tw),
             o[0],
             o[1],

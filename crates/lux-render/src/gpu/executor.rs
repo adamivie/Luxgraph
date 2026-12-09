@@ -46,7 +46,7 @@ use thiserror::Error;
 use super::arena::{GpuResource, TransientArena, create_resource};
 use super::device::GpuContext;
 use super::encoder::{FrameEncoder, GpuRecorder, workgroups};
-use super::frame::{GpuFrame, pack2x16float, upload_planes};
+use super::frame::{GpuFrame, pack_f16x2, upload_planes};
 use super::pipeline::{BindingKind, CompiledKernel};
 use super::readback::ReadbackRing;
 use super::rt::driver;
@@ -97,7 +97,7 @@ fn clean2(v: u32, hi: f32) -> u32 {
         clamp(finite_or_zero(f.x), 0.0, hi),
         clamp(finite_or_zero(f.y), 0.0, hi),
     );
-    return pack2x16float(c);
+    return lux_pack2(c);
 }
 
 // Writes only the words that change: a clean frame (the usual case) costs one read of it,
@@ -140,8 +140,8 @@ impl SystemKernels {
     /// # Errors
     /// [`GpuValidationError`].
     pub fn new(device: &wgpu::Device) -> Result<Self, GpuValidationError> {
-        let source =
-            SANITIZE_WGSL.replace("FRAME_MAX", &format!("{:.1}", lux_graph::params::FRAME_MAX));
+        let source = format!("{}{SANITIZE_WGSL}", lux_graph::wgsl::pack::PACK_WGSL)
+            .replace("FRAME_MAX", &format!("{:.1}", lux_graph::params::FRAME_MAX));
         scope::capture(device, || {
             let sanitize_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1766,8 +1766,8 @@ impl GpuGraphRuntime {
         ) else {
             return;
         };
-        let lo = pack2x16float(v[0], v[1]).to_le_bytes();
-        let hi = pack2x16float(v[2], v[3]).to_le_bytes();
+        let lo = pack_f16x2(v[0], v[1]).to_le_bytes();
+        let hi = pack_f16x2(v[2], v[3]).to_le_bytes();
         let px = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
         let one = 1.0f32.to_le_bytes();
         driver(|| {

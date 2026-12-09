@@ -672,7 +672,7 @@ pub fn fire_wgsl() -> String {
         "const D_STEP_LO: u32 = {}u;\nconst D_STEP_HI: u32 = {}u;\nconst D_SEED_LO: u32 = {}u;\n\
          const D_SEED_HI: u32 = {}u;\nconst D_COOLING: u32 = {}u;\nconst D_SPARKING: u32 = {}u;\n\
          const D_WIND: u32 = {}u;\nconst D_GAIN: u32 = {}u;\nconst D_WHITE: u32 = {}u;\n\
-         const D_ENABLED: u32 = {}u;\nconst D_COLORS: u32 = {}u;\nconst SPARK_SALT: u32 = {}u;\n{}",
+         const D_ENABLED: u32 = {}u;\nconst D_COLORS: u32 = {}u;\nconst SPARK_SALT: u32 = {}u;\n{}\n{}",
         derived::STEP_LO,
         derived::STEP_HI,
         derived::SEED_LO,
@@ -685,6 +685,7 @@ pub fn fire_wgsl() -> String {
         derived::ENABLED,
         derived::COLORS,
         SPARK_SALT,
+        crate::wgsl::pack::PACK_WGSL,
         FIRE_WGSL
     )
 }
@@ -807,7 +808,7 @@ fn colour(@builtin(global_invocation_id) gid: vec3<u32>) {
         let g = dv(D_GAIN);
         c = vec4<f32>(r.x * g, r.y * g, r.z * g, (r.w + dv(D_WHITE) * min(h, 1.0)) * g);
     }
-    out_rgbw[i] = vec2<u32>(pack2x16float(c.xy), pack2x16float(c.zw));
+    out_rgbw[i] = lux_pack4(c);
     out_a[i] = 1.0;
 }
 ";

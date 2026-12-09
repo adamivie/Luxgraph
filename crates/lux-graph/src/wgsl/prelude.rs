@@ -68,7 +68,8 @@ fn quot_perturbed(k: i32) -> String {
     )
 }
 
-const PRELUDE: &str = r"// ---- LuxGraph prelude (lux_graph::wgsl::prelude) ----
+const PRELUDE: &str = concat!(
+    r"// ---- LuxGraph prelude (lux_graph::wgsl::prelude) ----
 // Normalised coordinate (`lux_stage::norm_coord`): `(p - mn) * inv`, or 0.5 on a degenerate
 // axis. Subtraction and multiplication only, so it is bit-identical to the CPU VM.
 fn lx_norm(p: f32, mn: f32, inv: f32) -> f32 {
@@ -229,18 +230,9 @@ fn lx_atan2(a: f32, b: f32) -> f32 {
 fn lx_unpack(rgbw: vec2<u32>) -> vec4<f32> {
     return vec4<f32>(unpack2x16float(rgbw.x), unpack2x16float(rgbw.y));
 }
-// A finite magnitude above the f16 range (65504) packs to an indeterminate value in WGSL
-// (drivers return inf, 65504 or anything else, and may differ between shaders on one device):
-// it is saturated to ±65504 first, so every pack is defined. NaN and ±inf pass through (they
-// are representable). Compared as bits, so NaN never takes the saturating branch.
-fn lx_sat16(x: f32) -> f32 {
-    let m = bitcast<u32>(x) & 0x7fffffffu;
-    if (m > 0x477fe000u && m < 0x7f800000u) { return select(65504.0, -65504.0, x < 0.0); }
-    return x;
-}
+// The saturating pack of `wgsl::pack` (`lux_pack4`, written after this prelude).
 fn lx_pack(c: vec4<f32>) -> vec2<u32> {
-    let s = vec4<f32>(lx_sat16(c.x), lx_sat16(c.y), lx_sat16(c.z), lx_sat16(c.w));
-    return vec2<u32>(pack2x16float(s.xy), pack2x16float(s.zw));
+    return lux_pack4(c);
 }
 fn lx_sanitize(x: f32, hi: f32) -> f32 {
     if (x != x) { return 0.0; }
@@ -292,5 +284,7 @@ fn lx_tex_sample_level(t: texture_2d<f32>, uv: vec2<f32>, lod: f32) -> vec4<f32>
     let b = lx_tex_level(t, uv, i32(k0) + 1);
     return a + (b - a) * f;
 }
-// ---- end prelude ----
-";
+",
+    super::pack::pack_wgsl!(),
+    "// ---- end prelude ----\n"
+);

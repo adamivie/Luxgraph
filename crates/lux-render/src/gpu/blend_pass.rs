@@ -36,7 +36,8 @@ fn source() -> &'static str {
     static SRC: OnceLock<String> = OnceLock::new();
     SRC.get_or_init(|| {
         format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
+            lux_graph::wgsl::pack::PACK_WGSL,
             crate::blend_gpu::wgsl_library(),
             r"
 struct BlendCfg {
@@ -88,7 +89,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let s = LuxPx(unpack(b_rgbw[i]), b_a[i]);
         d = lux_blend(mode, d, s, o, 1.0);
     }
-    out_rgbw[i] = vec2<u32>(pack2x16float(d.c.xy), pack2x16float(d.c.zw));
+    out_rgbw[i] = lux_pack4(d.c);
     out_a[i] = d.a;
 }
 "

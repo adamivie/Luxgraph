@@ -859,6 +859,38 @@ fn fire_runs_on_the_gpu_without_fallback_like_the_cpu() {
     }
 }
 
+/// A fire whose colours exceed the f16 range (palette × intensity ≈ 8·10⁴) renders like the
+/// CPU: every GPU pack saturates such a value to 65504 (`lux_graph::wgsl::pack`) and the
+/// sanitize then clamps it to `FRAME_MAX`, where the CPU's f32 frame lands too. Without the
+/// saturation WGSL's pack is indeterminate there (lavapipe: ∞, sanitized to 0).
+#[test]
+fn fire_beyond_the_f16_range_matches_the_cpu() {
+    let Some(ctx) = gpu_or_skip("fire_beyond_the_f16_range_matches_the_cpu") else {
+        return;
+    };
+    let dir = TempDir::new("gpu-fire-hot");
+    let hot = json!([20000.0, 20000.0, 20000.0]);
+    let mut params = fire_params(0.2);
+    for k in ["color_1", "color_2", "color_3", "color_4"] {
+        params[k] = hot.clone();
+    }
+    params["intensity"] = json!(4.0);
+    let project = fire_project(dir.path(), "hot", &params, false);
+    let gpu = prepared(&project, Some(&ctx));
+    assert_fire_on_gpu("hot fire", &gpu);
+    let cpu = render(prepared(&project, None), FRAMES, |_, _| {});
+    let gpu = render(gpu, FRAMES, |_, _| {});
+    let clamped = cpu[FRAMES - 1]
+        .iter()
+        .filter(|p| p[0] >= lux_graph::params::FRAME_MAX)
+        .count();
+    assert!(
+        clamped > 0,
+        "the hot fire never reaches FRAME_MAX on the CPU"
+    );
+    assert_parity("hot fire", &cpu, &gpu);
+}
+
 /// A recompile keeps the fire burning on both backends (02 §8.5): the heat (per-pixel state)
 /// and the step clock (node state) keep their keys, so they are carried — the GPU keeps its
 /// heat buffer. An edit that leaves the node's behaviour unchanged continues the unedited run
