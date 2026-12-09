@@ -13,25 +13,42 @@
 //! encoder: no allocation in our code, nothing waits.
 //!
 //! Semantics match `gather_rows` exactly: a row with [`NO_SOURCE`] keeps its fresh value, and
-//! a row whose source lies (partly) outside the old buffer is skipped.
+//! a row whose source lies (partly) outside the old buffer is skipped. The kernel moves 32-bit
+//! **words**, never floats, so a gather is bit-exact for every payload (no NaN canonicalisation
+//! or denormal flush on any driver): `f32` kernel state and the packed `pack2x16float` words of
+//! a frame alike.
+//!
+//! **Feedback frames (02 §6.7, M1c-C1 §10.3).** A feedback pair's persistent [`GpuFrame`] is
+//! per-pixel state too: [`frame_gathers`] prepares the two gathers of one frame (the packed
+//! RGBW plane, [`RGBW_WORDS_PER_PIXEL`] words per row, and the α plane, one word per row)
+//! through the same table, so a surviving pixel keeps its history at its new index and an
+//! added pixel keeps the fresh frame's zero (transparent black, the CPU's fresh value), like
+//! the CPU's planar gather of its feedback buffer. Both run through the one gather pipeline
+//! of [`SystemKernels`], which the device warms off Render with the other system kernels.
 
 use lux_stage::{NO_SOURCE, PixelRemap};
 
 use super::device::GpuContext;
 use super::encoder::FrameEncoder;
 use super::executor::SystemKernels;
+use super::frame::{ALPHA_BYTES_PER_PIXEL, GpuFrame, RGBW_BYTES_PER_PIXEL};
 use super::scope::{self, GpuValidationError};
 
 /// Workgroup size of the gather kernel.
 pub const GATHER_WORKGROUP: u32 = 64;
+
+/// 32-bit words per pixel of a [`GpuFrame`]'s packed RGBW plane (`vec2<u32>`).
+pub const RGBW_WORDS_PER_PIXEL: u32 = (RGBW_BYTES_PER_PIXEL / 4) as u32;
+/// 32-bit words per pixel of a [`GpuFrame`]'s α plane.
+pub const ALPHA_WORDS_PER_PIXEL: u32 = (ALPHA_BYTES_PER_PIXEL / 4) as u32;
 
 /// WGSL of the gather kernel.
 pub const GATHER_WGSL: &str = r"
 struct GatherU { rows: u32, elems: u32, src_len: u32, row_stride: u32 }
 @group(0) @binding(0) var<uniform> u: GatherU;
 @group(0) @binding(1) var<storage, read> new_to_old: array<u32>;
-@group(0) @binding(2) var<storage, read> src: array<f32>;
-@group(0) @binding(3) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(2) var<storage, read> src: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dst: array<u32>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -98,7 +115,8 @@ pub(crate) fn create_pipeline(
 }
 
 /// The `new_to_old` table of a remap as a read-only storage buffer (compile side; one per
-/// remap, shared by every gather of the epoch).
+/// remap, shared by every gather of the epoch): the words of `PixelRemap::new_to_old`
+/// verbatim, [`NO_SOURCE`] included. Copyable for diagnostics and tests.
 ///
 /// # Errors
 /// [`GpuValidationError`] if the device rejects the buffer.
@@ -112,7 +130,9 @@ pub fn upload_remap_table(
         let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lux.remap.new_to_old"),
             size: (bytes.len() as u64).max(4).next_multiple_of(4),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         if !bytes.is_empty() {
@@ -135,8 +155,8 @@ pub struct StateGather {
 }
 
 impl StateGather {
-    /// Prepares the gather of `rows` rows of `elems` floats from `src` (the previous epoch's
-    /// buffer, `src_len` floats) into the fresh `dst` (compile side).
+    /// Prepares the gather of `rows` rows of `elems` 32-bit words from `src` (the previous
+    /// epoch's buffer, `src_len` words) into the fresh `dst` (compile side).
     ///
     /// # Errors
     /// [`GpuValidationError`] if the device rejects a resource.
@@ -206,4 +226,41 @@ impl StateGather {
     pub fn record(&self, enc: &mut FrameEncoder<'_>) {
         enc.dispatch_system(&self.pipeline, &self.group, self.groups);
     }
+}
+
+/// The two gathers of a feedback frame (see the module docs): `src` is the previous epoch's
+/// frame, `dst` the fresh frame of the new epoch (zeroed), `rows` the new pixel count
+/// (`new_to_old.len()`). Compile side.
+///
+/// # Errors
+/// [`GpuValidationError`] if the device rejects a resource.
+pub fn frame_gathers(
+    ctx: &GpuContext,
+    system: &SystemKernels,
+    new_to_old: &wgpu::Buffer,
+    src: &GpuFrame,
+    dst: &GpuFrame,
+    rows: u32,
+) -> Result<[StateGather; 2], GpuValidationError> {
+    let rgbw = StateGather::new(
+        ctx,
+        system,
+        new_to_old,
+        &src.rgbw,
+        &dst.rgbw,
+        rows,
+        RGBW_WORDS_PER_PIXEL,
+        src.len.saturating_mul(RGBW_WORDS_PER_PIXEL),
+    )?;
+    let alpha = StateGather::new(
+        ctx,
+        system,
+        new_to_old,
+        &src.alpha,
+        &dst.alpha,
+        rows,
+        ALPHA_WORDS_PER_PIXEL,
+        src.len.saturating_mul(ALPHA_WORDS_PER_PIXEL),
+    )?;
+    Ok([rgbw, alpha])
 }
