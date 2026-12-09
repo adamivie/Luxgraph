@@ -218,6 +218,20 @@ this the fused and standalone sanitize disagreed, and both could differ from the
 `tests/gpu_sanitize.rs` checks fused against standalone bit for bit on NaN, ±inf, values above
 `FRAME_MAX` and the f16 range, negatives, ±0 and f16 subnormals.
 
+**Scope masks folded, accumulators not cleared.** A scoped strip used to copy its playing
+instance into a strip frame (24 B/px) and mask it in place (28 B/px) before its sends, meter
+and composite read it. When nothing else reads that frame (no insert after the scope, the
+strip's tap not subscribed, the strip active) the copy and the mask are skipped and the
+readers apply the mask at load (`masked` kernel variants), through the same f16 round trip.
+An accumulator's first composite reads it as transparent black instead of clearing it and
+reading the zeros back (`fresh` variants, 24 B/px). On neon-garden's rigs that is three scoped
+strips and two accumulators, about 200 MB per tick at 1 M. Both variants keep the compiler
+from folding the round trip with an opaque zero (`u.n >> 31`): without it lavapipe kept the
+unrounded f32 and the composite differed by one f16 ulp. `gpu_parity`'s
+`kernel_variants_match_the_reference_path_bit_for_bit` compares output planes and meters
+against the reference path (`MixerGpu::set_kernel_variants(false)`) for every blend mode,
+solo, flash and inserts.
+
 At 1 M one tick moved about 1.04 GB before these changes (traced on lavapipe, 73 dispatches).
 That matches the runner's ~70 ms frame at its ~15 GB/s effective bandwidth. Removing the meter
 reads, the three Rasterize copies and five sanitize passes takes about 260 MB off.
