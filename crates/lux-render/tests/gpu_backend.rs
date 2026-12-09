@@ -428,7 +428,10 @@ fn readback_ring_reports_when_every_entry_is_in_flight() {
     // other threads poll).
     let mut enc = FrameEncoder::new(&gpu.device);
     for k in 0..READBACK_DEPTH {
-        assert!(!ring.all_pending(), "{k} of {READBACK_DEPTH} entries in flight");
+        assert!(
+            !ring.all_pending(),
+            "{k} of {READBACK_DEPTH} entries in flight"
+        );
         assert!(ring.issue_frame(&mut enc.encoder, &frame, Epoch(1)));
     }
     assert!(ring.all_pending(), "the GPU is behind by the whole ring");
