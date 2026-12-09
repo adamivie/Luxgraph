@@ -21,7 +21,7 @@ REPO_DIR="$(cd "${STUDIO_DIR}/../.." && pwd)"
 # Default: the suites that run against `vite preview` (the `real` project needs the engine
 # binary built for the host and runs outside this image, `pnpm e2e:real`).
 if [[ $# -eq 0 ]]; then
-  set -- --project=e2e --project=visual
+  set -- --project=e2e --project=visual --project=perf
 fi
 
 PW_VERSION="$(node -p "require('${STUDIO_DIR}/package.json').devDependencies['@playwright/test']")"
