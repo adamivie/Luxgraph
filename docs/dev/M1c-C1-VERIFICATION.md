@@ -138,28 +138,67 @@ There were no page errors and no console errors in any run.
 
 ## 6. Remaining issues
 
-1. **Clip tile thumbnails.** In the walkthrough (lavapipe, low FX) the playing clip tile
-   showed the text-only "Playing" state rather than a live thumbnail. The scoped-thumbnail fit
-   is covered by raster unit tests only.
-2. **Palette placement after redo.** After undo and redo of a node inside a subgraph, the next
-   palette add was placed on top of the restored card. Without the undo/redo it is placed
-   clear of it. Not root-caused; the X1 spec avoids the sequence.
-3. **Minimap over cards.** The minimap overlaps cards and their ports in a short canvas. The
-   real spec hides it ("Map") before dragging a wire.
-4. **Narrow top bar.** At 900 px the top bar overflows: "Render 40" loses its "Hz" once the
-   presence chip appears. This was there before C1.
-5. **Low-FX toast under lavapipe.** The automatic low-FX toast fires under the software
-   rasteriser. This is expected; the goldens pin full effects.
-6. **Shader templates in subgraphs.** Templates are not offered inside subgraphs
-   (`templatesOffered` needs the top level).
-7. **E0103 text.** The message names the input, not the node it belongs to.
-8. **Perf overlay.** Converter-edge costs are not drawn (a known gap).
-9. **Selection after reopen.** The canvas keeps its old selection after a project reopen (a
-   known gap).
-10. **Dev 14.** Covered by the engine test only.
-11. **Tauri GTK menu.** Not checked on a real desktop.
-12. **3D preview at 60 fps.** The reference-laptop measurement has not been taken.
-13. **GPU feedback on stage topology change.** The loop still starts black after a stage
-    topology change (pixel remap). This is documented; CPU state is remapped.
-14. **Session listing.** There is no `session.list` method, so the two-session slot budget
-    was checked through two Studios plus the probe, not by listing sessions.
+Status after the `claude/c1-followups` branch: **Fixed** items name the root cause, the fix
+and the test that fails without it.
+
+1. **Clip tile thumbnails. Fixed.** The live thumbnail worked. Neon Garden's "Strobe bars"
+   (`lux.fx.strobe`, 4 Hz, 50 % duty) was in its off phase when the poster snapshotted it, so
+   the stopped tile showed a black poster. Now the decode worker reports the lit pixel count of
+   each thumbnail. `PosterFrames` (`useClipThumbnails.ts`) keeps the latest lit frame of the
+   last second, and the poster is built from that frame. Tests: `posterFrames.test.ts`,
+   `thumbRaster.test.ts` (`lit`), and e2e `perform.spec.ts` "a strobing clip leaves a lit
+   poster" (mock `trackStrobe`).
+2. **Palette placement after redo. Partly fixed.** Enter on a focused port opened the palette at
+   a fixed offset from the node and placed the new node there, even on top of a card. Right of
+   Chase is where the restored, wired Hue shift sits in the X1 subgraph. The port path now uses
+   the free-spot search, as Tab does. Test: e2e `graph.spec.ts` "Enter on an output port adds
+   the node clear of the cards".
+   The walkthrough's exact sequence (undo/redo, then a Tab palette add) did not reproduce on
+   the real engine in several attempts. One residual case is understood but not fixed: a redo
+   still in flight when the next node is placed. Placement cannot see the node that the redo
+   will restore.
+3. **Minimap over cards. Fixed.** Fit (`fitBoundsClear`) frames the graph in the area clear of
+   the minimap's corner when that keeps the cards at the same level of detail and at ≥ 0.6× the
+   zoom. The minimap also steps aside (`data-yielded`, inert) while a card is under it. The real
+   X1 spec no longer hides it. Tests: `minimapClear.test.ts`, and e2e `graph-panels.spec.ts`
+   "the minimap never covers a card or a port".
+4. **Narrow top bar. Fixed.** The top bar is a size container and collapses by priority:
+   status values, then the mode tabs (to a menu), compact transport, LEDs only, and minimal.
+   The safety cluster never shrinks. Test: e2e `shell.spec.ts` "the top bar degrades by
+   priority at narrow widths".
+5. **Low-FX toast under lavapipe.** Expected (unchanged).
+6. **Shader templates in subgraphs. Fixed.** The engine already creates (`add_shader_node` with
+   `at`), expands, types and renders shader nodes inside inline subgraphs. New GPU test:
+   `gpu_shaders::field_shader_inside_an_inline_subgraph_matches_its_twin`. The gaps were
+   `templatesOffered` (top level only, from before graph commands took `at`) and
+   `shader.status`, which listed top-level nodes only (M1c-B3 R3).
+   - `shader.status` now walks inline subgraphs. Each entry carries its `at`.
+   - Templates are offered inside subgraphs when the engine negotiated `graph.at.v1`.
+   - The editor's build banner matches node and host chain.
+   Tests: `graph_fixes::shader_status_reports_shader_nodes_inside_inline_subgraphs`,
+   `shaderParts.test.ts`, `shaderModel.test.ts`, and e2e `shader-editor.spec.ts` "inside an
+   inline subgraph the palette offers the templates".
+7. **E0103 text. Fixed.** The message is now `required input "in" of "Blur" (Frame) is not
+   connected; node outputs black`. The node is named by its label, else its type label. Test:
+   `compiler.rs` `e0103_names_the_node_and_its_input`.
+8. **Perf overlay. Fixed.** `telemetry_frames` already timed the hidden converter nodes, and
+   their layout origins name the wire they convert. New engine test:
+   `telemetry_origins_name_converter_edges`. The Studio aggregated them per edge but never drew
+   them. A heat pill now shows beside the converter glyph (`data-perf-edge`). Tests:
+   `perf.test.tsx`, and e2e `graph-c1.spec.ts` "the perf overlay draws the cost of a wire's
+   hidden converter".
+9. **Selection after reopen. Fixed.** `doc.reset` (`project_open` and `recover`, not `lag`)
+   bumps `docGeneration`. Each graph editor follows it and clears its selection, hover,
+   interaction, palette, pins and focused instance (`resetForDocument`). Tests: `followDocument.test.ts`,
+   `sync.test.ts`, and the real `graph-editor.spec.ts` reopen step.
+10. **Dev 14.** Still covered by the engine test only.
+11. **Tauri GTK menu.** Still not checked on a real desktop.
+12. **3D preview at 60 fps.** The reference-laptop measurement has still not been taken.
+13. **GPU feedback on stage topology change.** Still open: the loop starts black after a pixel
+    remap.
+14. **Session listing.** Still open: there is no `session.list` method.
+15. **Graph view jump after a palette add. Fixed.** On the first E0103 the diagnostics gutter
+    opened, which widened it from its collapsed auto width (~159 px) to its open width
+    (~237 px). That narrowed the canvas, and the late reveal of the new node panned the view.
+    The gutter now has one constant width, open or collapsed. Test: e2e `graph-panels.spec.ts`
+    "a diagnostic that opens the gutter does not resize the canvas or move the cards".
