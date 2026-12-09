@@ -255,7 +255,8 @@ decoded frames/s, decode ms), `viewport` (CPU, GPU timer-query and upload ms of 
 window), `app` (per-frame distributions of viewport frame work, GPU time and decode → draw;
 `gpuPhasesMs`, the GPU time split into the bulbs pass, bloom, and composite + grid +
 overlays, each from its own timer query; `bulbDraws`, how many frames drew the bulbs as
-point sprites and how many as instanced quads; `bulbSplitMs`, measured after the window
+point sprites and how many as instanced quads (and how many of the sprite frames read
+position / colour as vertex attributes); `bulbSplitMs`, measured after the window
 and not gated: the bulb pass with every bulb drawn as a 1-pixel sprite, which leaves its
 vertex work and primitive setup, against the normal pass, in alternating 1.5 s legs so a
 change of host load hits both alike, which locates the pass's cost in vertices or
@@ -361,6 +362,18 @@ against the projected centre, so they render identical pixels. `bulbDraws` in th
 says which path ran. On the macOS runner's Apple Paravirtual device this took the 1 M-pixel
 stream's GPU time per frame from p95 15.2 / p99 23.2 ms (quads) to p95 10.9 / p99 13.3 ms
 (M1c-C1-VERIFICATION §7).
+
+Sprites read their inputs as vertex attributes, not texel fetches. The bulb's world position
+comes from a static buffer, uploaded once with the geometry. Its colour comes from a streamed
+buffer that holds the decoded frame's bytes as the wire carries them: 2 bytes per pixel for
+rgb565, 3 for rgb8, 4 for rgbw8. Those are the formats the engine's GPU packer produces, so
+JS never repacks them. The vertex stage decodes them through 5-, 6- and 8-bit sRGB → linear
+tables held as uniforms, and the bulb radius is one uniform. The vertex therefore fetches
+14–16 bytes and runs no pow(). The table path, with emitter, position and transform lookups,
+is kept for three cases: the quad fallback, rgb16f colour, and emitters that have a live
+transform. Positions there move per frame, so a static buffer cannot hold them. The path
+also needs a stride of at most 255 bytes (WebGL's limit), so heavy decimation falls back as
+well. `bulbDraws.attrPos` / `attrCol` count the frames that took the attribute path.
 
 Locally in this container Chrome 158 renders with SwiftShader (correctly reported as
 software): 1 M points draw at 0.7–0.8 fps, decoded frames still arrive, nothing fails.

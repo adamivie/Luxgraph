@@ -297,7 +297,7 @@ export function createViewportRuntime(
             gpuFrameMs: backend?.takeGpuSamplesMs?.() ?? [],
             decodeToDrawMs: decodeToDraw,
             gpuPhaseMs: backend?.takeGpuPhaseSamplesMs?.() ?? { bulbs: [], bloom: [], composite: [] },
-            bulbDraws: backend?.takeBulbDraws?.() ?? { points: 0, quads: 0 },
+            bulbDraws: backend?.takeBulbDraws?.() ?? { points: 0, quads: 0, attrPos: 0, attrCol: 0 },
           },
         },
         [],
