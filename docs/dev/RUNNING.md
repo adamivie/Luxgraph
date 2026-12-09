@@ -116,9 +116,12 @@ stops and says why), and connects with the engine's owner token (no pairing on t
 ```sh
 # Linux needs WebKitGTK: libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev
 pnpm -C apps/studio tauri:dev          # stage the engine sidecar, then `tauri dev` (Vite + hot reload)
-pnpm -C apps/studio tauri:build        # release engine + release app bundle (.deb/.AppImage, .app/.dmg, NSIS/MSI)
+pnpm -C apps/studio tauri:build        # release engine + release app bundle (.deb/.rpm/.AppImage, .app/.dmg, NSIS/MSI)
 pnpm -C apps/studio tauri:smoke        # headless launch checks (xvfb-run on Linux without a display)
 ```
+
+Installers, their verification, CI release builds, versions and signing:
+[`PACKAGING.md`](PACKAGING.md).
 
 Running it by hand, step by step (Linux shown; macOS and Windows are the same without the
 apt line):
@@ -179,12 +182,15 @@ stale runtime files, crash loop → failed, project locked) and the quit-flow st
 **Checked by hand only** (no automation drives native UI here): the native menu bar (each item
 runs its Studio command; macOS app menu), the native quit dialog of a hung page, single
 instance (a second launch focuses the first window; needs a D-Bus session on Linux), window
-size and position restored on the next launch, and the installers of `tauri:build`.
+size and position restored on the next launch. The installers of `tauri:build` are installed
+and launch-checked by `scripts/bundle-check.mjs` (CI workflow "Desktop bundles",
+[`PACKAGING.md`](PACKAGING.md) §3).
 
 All cargo builds share the target dir: `CARGO_TARGET_DIR=<repo>/target`.
 `tauri:stage-engine` (`src-tauri/scripts/stage-engine.mjs [--release] [--target T]`) builds
 `lux-engine` and copies it to `src-tauri/binaries/lux-engine-<target-triple>`, which
-`tauri-build` requires even for `cargo build`/`clippy` of the desktop workspace.
+`tauri-build` requires even for `cargo build`/`clippy` of the desktop workspace
+(`--target universal-apple-darwin` stages a lipo'd universal engine; PACKAGING.md §1).
 
 - **Project:** the first non-flag argument (`lux-studio ~/shows/tonight`) or
   `LUX_STUDIO_PROJECT`; else the engine's default project.

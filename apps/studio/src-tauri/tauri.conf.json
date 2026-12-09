@@ -2,7 +2,6 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "LuxGraph Studio",
   "mainBinaryName": "lux-studio",
-  "version": "0.1.0",
   "identifier": "org.luxgraph.studio",
   "build": {
     "frontendDist": "../dist",
@@ -47,6 +46,28 @@
     "category": "Entertainment",
     "shortDescription": "Real-time LED and pixel-mapping workstation",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
-    "externalBin": ["binaries/lux-engine"]
+    "externalBin": ["binaries/lux-engine"],
+    "publisher": "LuxGraph",
+    "copyright": "Copyright © LuxGraph contributors",
+    "license": "MIT OR Apache-2.0",
+    "longDescription": "LuxGraph Studio is a real-time LED and pixel-mapping workstation: design the stage, patch controllers, write effects as node graphs and WGSL shaders, and perform the show. The bundled lux-engine renders and sends the output.",
+    "linux": {
+      "deb": {
+        "section": "graphics"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "10.15",
+      "signingIdentity": "-",
+      "hardenedRuntime": true
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
   }
 }
