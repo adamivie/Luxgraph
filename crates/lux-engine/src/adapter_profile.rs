@@ -15,6 +15,9 @@
 //!   24 and 48 MB (the 1 M-pixel planes: 4 MB alpha, 8 MB packed colour, 12 MB a frame). Bytes
 //!   moved count the read and the write; the effective GB/s is the slope over sizes (fixed
 //!   cost excluded), each size's raw time is listed too.
+//! - **Backpressure.** The host time to create and record a one-dispatch command buffer with
+//!   k = 0, 1, 2, 4, 8 large (48 MB read + write) kernels submitted and in flight: whether
+//!   opening an encoder waits on the queue (the engine tick's `encoder` section).
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -27,6 +30,8 @@ use serde::Serialize;
 pub const COUNTS: [u32; 4] = [1, 8, 32, 64];
 /// Transfer sizes measured, in MB (10^6 bytes).
 pub const SIZES_MB: [u32; 4] = [3, 12, 24, 48];
+/// Large kernels in flight while an encoder is created and recorded.
+pub const BACKLOG: [u32; 5] = [0, 1, 2, 4, 8];
 /// Timed rounds per case (the median is reported).
 pub const ROUNDS: usize = 41;
 /// Untimed warm-up rounds per case.
@@ -189,6 +194,56 @@ pub fn run(ctx: &Arc<GpuContext>) -> AdapterProfile {
         quantile(&mut v, 0.5)
     };
 
+    // Host cost of opening and recording a small command buffer while k large kernels are in
+    // flight (does creating an encoder wait on queue backpressure?).
+    let big = per_size.last().map(|(_, bg, gx, gy)| (bg, *gx, *gy));
+    let backlog = {
+        let points = BACKLOG
+            .iter()
+            .map(|&k| {
+                let mut v: Vec<f64> = (0..WARMUP + ROUNDS)
+                    .map(|_| {
+                        if let Some((bg, gx, gy)) = big {
+                            for _ in 0..k {
+                                let cb = one_buffer(ctx, |e| {
+                                    let mut pass =
+                                        e.begin_compute_pass(
+                                            &wgpu::ComputePassDescriptor::default(),
+                                        );
+                                    pass.set_pipeline(&rw);
+                                    pass.set_bind_group(0, bg, &[]);
+                                    pass.dispatch_workgroups(gx, gy, 1);
+                                });
+                                ctx.queue.submit(cb);
+                            }
+                        }
+                        let t = Instant::now();
+                        let cb = one_buffer(ctx, |e| {
+                            let mut pass =
+                                e.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                            pass.set_pipeline(&empty);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        });
+                        let dt = t.elapsed().as_secs_f64() * 1e3;
+                        let _ = time_submits(ctx, cb);
+                        dt
+                    })
+                    .skip(WARMUP)
+                    .collect();
+                Timing {
+                    x: k,
+                    median_ms: quantile(&mut v, 0.5),
+                    p10_ms: quantile(&mut v, 0.1),
+                    p90_ms: quantile(&mut v, 0.9),
+                }
+            })
+            .collect();
+        fit(
+            "encoder create + record (host) with k 48 MB kernels in flight",
+            points,
+        )
+    };
+
     // Bytes moved per MB of size: one read + one write.
     let gb_s = |s: &Series| {
         if s.slope_ms > 0.0 {
@@ -210,7 +265,7 @@ pub fn run(ctx: &Arc<GpuContext>) -> AdapterProfile {
         encoder_create_us,
         series: Vec::new(),
     };
-    series.extend([dispatches, passes, submits, copy, kernel]);
+    series.extend([dispatches, passes, submits, copy, kernel, backlog]);
     AdapterProfile { series, ..profile }
 }
 

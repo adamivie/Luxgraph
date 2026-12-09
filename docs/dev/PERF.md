@@ -148,6 +148,9 @@ rounds after 5 warm-up rounds per case:
   the read and the write both counted, is the **effective GB/s** (fixed cost excluded); each
   size's time is listed too;
 * the host cost of `create_command_encoder` + `finish` with the queue idle.
+* the host time to create and record a one-dispatch command buffer with k = 0, 1, 2, 4, 8
+  large (48 MB read + write) kernels in flight: whether opening an encoder waits on queue
+  backpressure (the engine tick's `encoder` section).
 
 The GPU perf job runs it after the engine bench on the macOS and Windows runners and adds it
 to the job summary and the `engine-bench-*` artifact (`adapter-profile.{json,md}`). It never
