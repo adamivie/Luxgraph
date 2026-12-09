@@ -242,6 +242,56 @@ pub fn linear_to_srgb8(v: f32) -> u8 {
     srgb_lut()[i.min(SRGB_LUT_LEN - 1)]
 }
 
+/// [`linear_to_srgb8`] as thresholds, for encoders that cannot share its lookup table bit
+/// for bit (the GPU-packed master preview): `t[k]` (`1 ≤ k ≤ 255`) is the smallest `f32` in
+/// `[0, 1]` whose code is at least `k`; `t[0]` is 0. [`linear_to_srgb8`] is monotone in `v`
+/// (a monotone index into a non-decreasing table), so for finite `v` its code is the largest
+/// `k` with `t[k] ≤ v` (0 when `v < t[1]`), and 0 for non-finite `v`
+/// ([`srgb8_by_thresholds`]). Comparisons are exact on every device, unlike the table's
+/// `v · 4095 + 0.5`, which a GPU compiler may fuse into one rounding.
+#[must_use]
+pub fn srgb8_thresholds() -> &'static [f32; 256] {
+    static T: OnceLock<[f32; 256]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        let one = 1.0f32.to_bits();
+        for (k, slot) in t.iter_mut().enumerate().skip(1) {
+            // Non-negative floats order like their bits: bisect the bit patterns of [0, 1].
+            let (mut lo, mut hi) = (0u32, one);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if usize::from(linear_to_srgb8(f32::from_bits(mid))) >= k {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            *slot = f32::from_bits(lo);
+        }
+        t
+    })
+}
+
+/// [`linear_to_srgb8`] through [`srgb8_thresholds`]: the formulation the GPU preview packer
+/// evaluates (8 exact comparisons). Equal to [`linear_to_srgb8`] for every `f32`.
+#[must_use]
+pub fn srgb8_by_thresholds(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let t = srgb8_thresholds();
+    let mut c = 0usize;
+    let mut bit = 128usize;
+    // c + bit ≤ 128 + 64 + … + 1 = 255 at every step.
+    while bit > 0 {
+        if t[c + bit] <= v {
+            c += bit;
+        }
+        bit >>= 1;
+    }
+    u8::try_from(c).unwrap_or(u8::MAX)
+}
+
 /// IEEE 754 binary16 bits of `v` (round to nearest even; NaN stays NaN, overflow → ∞).
 #[must_use]
 pub fn f32_to_f16_bits(v: f32) -> u16 {
@@ -302,6 +352,30 @@ pub fn f16_bits_to_f32(h: u16) -> f32 {
         (e, m) => sign | ((e + 112) << 23) | (m << 13),
     };
     f32::from_bits(bits)
+}
+
+/// The sub-header [`convert`] produces for `len` input pixels, `[first_pixel, end_pixel)`,
+/// `decimate`, `format` and `tap`, without converting: the layout an encoder that packs
+/// elsewhere (the GPU-packed master preview) must produce to be interchangeable with it.
+#[must_use]
+pub fn convert_layout(
+    len: u32,
+    first_pixel: u32,
+    end_pixel: u32,
+    decimate: u16,
+    format: PixelFormat,
+    tap: PixelTap,
+) -> PixelsSubHeader {
+    let decimate = decimate.max(1);
+    let start = first_pixel.min(len);
+    let end = end_pixel.min(len).max(start);
+    PixelsSubHeader {
+        first_pixel: start,
+        count: (end - start).div_ceil(u32::from(decimate)),
+        format,
+        tap,
+        decimate,
+    }
 }
 
 /// Convert linear RGBW pixels (`[r, g, b, w]`, PixelTable order) to `format`, taking every
@@ -787,6 +861,61 @@ mod tests {
         assert_eq!(out[4], linear_to_srgb8(px[5][0]));
         let sub = convert(&px, 50, 60, 1, PixelFormat::Rgb8, PixelTap::Wire, &mut out);
         assert_eq!((sub.first_pixel, sub.count), (10, 0));
+    }
+
+    #[test]
+    fn convert_layout_matches_convert() {
+        let px = gradient(37, 3);
+        let mut out = Vec::new();
+        for (a, b) in [(0, 37), (5, 30), (30, 5), (40, 50), (0, u32::MAX), (36, 37)] {
+            for d in [0u16, 1, 2, 3, 7, 64] {
+                for f in [PixelFormat::Rgb8, PixelFormat::Rgb565] {
+                    let sub = convert(&px, a, b, d, f, PixelTap::Master, &mut out);
+                    assert_eq!(convert_layout(37, a, b, d, f, PixelTap::Master), sub);
+                    assert_eq!(out.len(), sub.data_len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn srgb_thresholds_reproduce_the_table() {
+        // The table is non-decreasing, so the code is monotone in `v`.
+        let lut = srgb_lut();
+        assert!(lut.windows(2).all(|w| w[0] <= w[1]));
+        let t = srgb8_thresholds();
+        assert_eq!(t[0], 0.0);
+        for k in 1..=255usize {
+            // t[k] is the first float with code ≥ k: it has it, its predecessor does not.
+            assert!(usize::from(linear_to_srgb8(t[k])) >= k, "t[{k}]");
+            let below = f32::from_bits(t[k].to_bits() - 1);
+            assert!(usize::from(linear_to_srgb8(below)) < k, "below t[{k}]");
+        }
+        // Spot checks over and around [0, 1], and non-finite / out-of-range values.
+        let mut v = -0.25f32;
+        while v < 1.25 {
+            assert_eq!(srgb8_by_thresholds(v), linear_to_srgb8(v), "{v}");
+            v += 1.0 / 65_537.0;
+        }
+        for &k in t.iter() {
+            for b in [k.to_bits().saturating_sub(1), k.to_bits(), k.to_bits() + 1] {
+                let x = f32::from_bits(b);
+                assert_eq!(srgb8_by_thresholds(x), linear_to_srgb8(x), "{x}");
+            }
+        }
+        for x in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            1.0,
+            2.0,
+            f32::MAX,
+            f32::MIN,
+        ] {
+            assert_eq!(srgb8_by_thresholds(x), linear_to_srgb8(x), "{x}");
+        }
     }
 
     #[test]

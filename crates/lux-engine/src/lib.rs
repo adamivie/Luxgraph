@@ -33,6 +33,7 @@ pub mod params;
 pub mod patch_service;
 pub mod preview;
 pub mod preview_bus;
+pub mod preview_pack;
 pub mod readback;
 pub mod recent;
 pub mod remap;

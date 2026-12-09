@@ -256,6 +256,24 @@ impl ReadbackRing {
         self.issue_parts(enc, &[(src, len)], epoch);
     }
 
+    /// [`issue`](Self::issue) of the first `len` bytes of `src` (a frame smaller than its
+    /// buffer). Returns `false` if skipped (ring busy).
+    pub fn issue_len(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::Buffer,
+        len: u64,
+        epoch: Epoch,
+    ) -> bool {
+        self.issue_parts(enc, &[(src, len)], epoch)
+    }
+
+    /// `true` if an entry is free, so the next issue is recorded.
+    #[must_use]
+    pub fn has_free(&self) -> bool {
+        self.free_entry().is_some()
+    }
+
     /// Records copies of two buffers packed back to back (`(buffer, bytes)` each; the
     /// timestamp readback's tags and resolved queries). Returns `false` if skipped (ring busy).
     pub fn issue_two(
