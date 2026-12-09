@@ -98,11 +98,15 @@ export interface MockEngineServerOptions {
   readonly graphs?: Record<string, unknown>;
   /** Adds clip slots (t1: Intro, Drop, empty; t2: Sweep) for the clip grid scenarios. */
   readonly clipSlots?: boolean;
+  /** With `clipSlots`: track t3 gets a filled slot playing this graph (so it has a running instance to time). */
+  readonly playGraph?: string;
   /**
    * Adds a small prop far from the truss ("Window", 12 px at the stage's corner) and scopes
    * track t1 to it, so t1's track tap lights a few pixels only (clip thumbnail framing, C1).
    */
   readonly scopedTrack?: boolean;
+  /** Track taps strobe: frame `seq` is lit only when `seq % period < on` (clip posters, C1 §6.1). */
+  readonly trackStrobe?: { readonly period: number; readonly on: number };
   /** Adds this many tracks after the demo's three (mixer overflow: edge fade, "N more" chip). */
   readonly extraTracks?: number;
   /** Gives track t1 three inserts (strips with and without inserts keep equal fader heights). */
@@ -118,14 +122,15 @@ function rec(v: unknown): Record<string, unknown> {
 }
 
 /** The demo project's tracks get clip slots (the demo has none; Content editors are M1c-B). */
-function withClipSlots(doc: Record<string, unknown>): void {
+function withClipSlots(doc: Record<string, unknown>, playGraph?: string): void {
   const tracks = rec(rec(doc['mixer'])['tracks']);
-  const slot = (name: string | null) => ({
-    clip: name === null ? null : { clip: `c-${name}`, graph: 'g1', name },
+  const slot = (name: string | null, graph = 'g1') => ({
+    clip: name === null ? null : { clip: `c-${name}`, graph, name },
     has_stop: true,
   });
   tracks['t1'] = { ...rec(tracks['t1']), clip_slots: [slot('Intro'), slot('Drop'), slot(null)] };
   tracks['t2'] = { ...rec(tracks['t2']), clip_slots: [slot('Sweep')] };
+  if (playGraph !== undefined) tracks['t3'] = { ...rec(tracks['t3']), clip_slots: [slot('Played', playGraph)] };
 }
 
 /** A 12-pixel prop at the far corner of the stage, and track t1 scoped to it. */
@@ -195,7 +200,7 @@ export async function startMockEngineServer(opts: MockEngineServerOptions = {}):
   if (opts.stage !== undefined) doc['stage'] = opts.stage;
   if (opts.graphs !== undefined)
     doc['graphs'] = { ...(doc['graphs'] as Record<string, unknown> | undefined), ...opts.graphs };
-  if (opts.clipSlots === true) withClipSlots(doc);
+  if (opts.clipSlots === true) withClipSlots(doc, opts.playGraph);
   if (opts.scopedTrack === true) withScopedTrack(doc);
   if (opts.extraTracks !== undefined) withExtraTracks(doc, opts.extraTracks);
   if (opts.inserts === true) withInserts(doc);
@@ -209,6 +214,7 @@ export async function startMockEngineServer(opts: MockEngineServerOptions = {}):
   const m1a = mod.createM1aEngine({
     valuesOnOpen: true,
     ...(custom ? { doc } : {}),
+    ...(opts.trackStrobe === undefined ? {} : { trackStrobe: opts.trackStrobe }),
     ...(opts.gestureGraceMs === undefined ? {} : { gestureGraceMs: opts.gestureGraceMs }),
     ...(opts.sessionRetentionMs === undefined ? {} : { sessionRetentionMs: opts.sessionRetentionMs }),
   });

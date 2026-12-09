@@ -751,8 +751,13 @@ serving engine with a `telemetry_frames` subscriber, both allocation-free),
 
 - §3.8 is closed by the C1 verification (`M1c-C1-VERIFICATION.md`): `GpuStatePool` keeps each
   persistent feedback frame by its `StateKey`, so a param recompile keeps the GPU loop's history
-  (`gpu_e2e::feedback_history_survives_a_param_recompile`). A stage topology change (pixel remap)
-  still starts the GPU loop black; CPU state is remapped.
+  (`gpu_e2e::feedback_history_survives_a_param_recompile`). A stage topology change (pixel
+  remap) remaps the history on both backends (F9): a surviving pixel keeps its history at its
+  new index, an added pixel starts transparent black, a removed pixel's history is dropped. The
+  CPU gathers its planar feedback buffer plane by plane at the swap (`lux-engine/src/remap.rs`);
+  the GPU gathers its feedback frame (packed RGBW and α planes) with the existing swap-time
+  gather pass and the same `new_to_old` table, on the new epoch's first tick
+  (`gpu_e2e::feedback_history_follows_*`).
 - A node tap on a specific clip instance whose track is removed is not closed: it falls back
   to the session's preview instance (by design, `TapInstance::Owner`); only removing the node
   or graph ends it.

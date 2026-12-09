@@ -994,13 +994,21 @@ impl<'g, 'c> Analysis<'g, 'c> {
                 let Some(src) = src_types.get(i).copied().flatten() else {
                     self.nodes[v].inputs[i] = None;
                     if p.required && !self.nodes[v].disabled {
+                        // Name the node too: the gutter lists diagnostics of the whole graph.
+                        let name = self
+                            .graph
+                            .nodes
+                            .get(&node_id)
+                            .and_then(|n| n.label.as_deref())
+                            .filter(|l| !l.trim().is_empty())
+                            .unwrap_or(desc.label);
                         let d = self.node_diag(
                             node_id,
                             Diagnostic::error(
                                 "E0103",
                                 format!(
-                                    "required input {:?} is not connected; node outputs black",
-                                    p.key
+                                    "required input {:?} of {name:?} ({}) is not connected; node outputs black",
+                                    p.key, desc.ty
                                 ),
                             ),
                         );
@@ -1589,7 +1597,9 @@ impl<'a> Builder<'a> {
         if let Some(&i) = self.feedback.get(&of) {
             return Some(i);
         }
-        let len = u32::try_from(u64::from(self.pixels) * 5).ok()?;
+        let len =
+            u32::try_from(u64::from(self.pixels) * u64::from(crate::feedback::FEEDBACK_PLANES))
+                .ok()?;
         let i = self.state.len() as u32;
         self.state.push(StateDecl {
             node: of,

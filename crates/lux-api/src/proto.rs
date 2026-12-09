@@ -1399,7 +1399,7 @@ pub struct ShaderEnableResult {
 /// shader code editor (07 §8.11, 02 §10.4 F3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
 pub struct ShaderStatusParams {
-    /// Graph id (its top-level shader nodes are reported).
+    /// Graph id (its shader nodes are reported, those inside its inline subgraphs included).
     pub graph: String,
 }
 
@@ -1431,6 +1431,10 @@ pub enum ShaderBuildState {
 pub struct ShaderNodeStatus {
     /// Node id.
     pub node: String,
+    /// Host chain of the inline subgraph holding the node (M1c-C1 X1, the `at` of its
+    /// graph commands); empty (omitted) for a top-level node of the graph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<String>,
     /// The node's type ref (`user.shader:<sha256>`), the `ty` of `shader.enable`.
     pub ty: String,
     /// How it runs. Precedence when several apply: `invalid`, `cpu_backend`, `suspect`,
@@ -1447,7 +1451,8 @@ pub struct ShaderNodeStatus {
 pub struct ShaderStatusResult {
     /// The installed epoch's backend.
     pub backend: RenderBackendKind,
-    /// Every top-level shader node of the graph, in node order.
+    /// Every shader node of the graph and of its inline subgraphs, in node order, depth first
+    /// (an inline host's shader nodes follow the host's place in that order).
     pub nodes: Vec<ShaderNodeStatus>,
 }
 

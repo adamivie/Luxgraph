@@ -80,6 +80,22 @@ describe('status', () => {
     });
   });
 
+  it('keeps the host chain of a node inside an inline subgraph (C1 §6.6)', () => {
+    expect(
+      parseShaderStatus({
+        backend: 'gpu',
+        nodes: [
+          { node: 'a', ty: 'user.shader:a', state: 'ok' },
+          { node: 'b', at: ['h1', 'h2'], ty: 'user.shader:b', state: 'ok' },
+          { node: 'c', at: [7], ty: 'user.shader:c', state: 'ok' },
+        ],
+      })?.nodes,
+    ).toEqual([
+      { node: 'a', ty: 'user.shader:a', state: 'ok', diagnostics: [] },
+      { node: 'b', at: ['h1', 'h2'], ty: 'user.shader:b', state: 'ok', diagnostics: [] },
+    ]);
+  });
+
   it('has a banner with glyph and text for every non-ok state', () => {
     for (const state of SHADER_BUILD_STATES) {
       const b = bannerFor({ node: 'n', ty: 't', state, diagnostics: [] });

@@ -21,6 +21,9 @@ pub const FEEDBACK_READ: &str = "lux.struct.feedback_read@1";
 pub const FEEDBACK_WRITE: &str = "lux.struct.feedback_write@1";
 /// State slot of the feedback buffer.
 pub const SLOT_FEEDBACK: u16 = 2;
+/// Planes of the CPU feedback buffer: `r, g, b, w, a`, each `pixels` floats long, one after
+/// the other (planar, not interleaved). A per-pixel remap gathers each plane separately.
+pub const FEEDBACK_PLANES: u32 = 5;
 /// Signature of the feedback buffer per pixel count (layout: 5 planes of `pixels` floats).
 #[must_use]
 pub const fn feedback_signature(pixels: u32) -> u64 {

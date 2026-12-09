@@ -83,6 +83,7 @@ function rgb565(r: number, g: number, b: number): number {
 /**
  * One frame of the track tap `params` (`{ tap: 'track', track_id, decimate, format }`): the
  * encoded LXB1 message(s), or null when the params do not name a track of the document.
+ * `dark`: the frame is all black (the off phase of a strobing track).
  */
 export function trackTapMessages(
   doc: unknown,
@@ -90,6 +91,7 @@ export function trackTapMessages(
   streamId: number,
   seq: number,
   epochLo: number,
+  dark = false,
 ): Uint8Array[] | null {
   if (!isRec(params) || params['tap'] !== 'track' || typeof params['track_id'] !== 'string') return null;
   const track = trackOf(doc, params['track_id']);
@@ -106,7 +108,7 @@ export function trackTapMessages(
     typeof params['decimate'] === 'number' && params['decimate'] >= 1 ? Math.floor(params['decimate']) : 1;
   const count = Math.ceil(len / decimate);
   const lit = new Uint8Array(len);
-  for (const p of ranges) {
+  for (const p of dark ? [] : ranges) {
     const on = scope === null ? true : selects(scope['selection'], p) !== invert;
     if (on) lit.fill(1, p.first, p.first + p.len);
   }

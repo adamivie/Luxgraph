@@ -47,9 +47,13 @@
 //! ([`lux_render::gpu::StageGpu`], passed in [`GpuBuildCx::columns`]). A geometry-only edit
 //! rewrites its header, positions and emitter ranges in place, so a geometry swap keeps this
 //! GPU half and its kernels see the new positions. A topology edit uploads a new set and
-//! rebuilds the GPU half; per-pixel kernel state then follows its pixels through the
-//! `PixelRemap` ([`GpuRemap`]): fresh buffers are gathered from the previous epoch's at the
-//! start of the new epoch's first tick ([`StateGather`]), exactly when the CPU gathers its own.
+//! rebuilds the GPU half; per-pixel kernel state and feedback history (02 §6.7) then follow
+//! their pixels through the `PixelRemap` ([`GpuRemap`]): fresh buffers and fresh feedback
+//! frames are gathered from the previous epoch's at the start of the new epoch's first tick
+//! ([`StateGather`], [`frame_gathers`]), exactly when the CPU gathers its own (a surviving pixel
+//! keeps its history at its new index, an added pixel starts transparent black, a removed
+//! pixel's history is dropped). The gathers are one dispatch each into the tick's encoder; the
+//! gather pipeline is a system kernel, warmed off Render with the others.
 //!
 //! # Real-time rules
 //!
@@ -70,6 +74,7 @@ use lux_core::Diagnostic;
 use lux_core::rt::SlotState;
 use lux_core::time::Epoch;
 use lux_graph::caps::{EngineCaps, GpuCaps};
+use lux_graph::feedback::{FEEDBACK_PLANES, SLOT_FEEDBACK};
 use lux_graph::fusion::{Domain, FusionPlan};
 use lux_graph::plan::{KernelArg, KernelOut, Lifetime, PlanInput, RenderPlan, ResourceDesc};
 use lux_graph::program::{Step, ValueRef};
@@ -90,7 +95,7 @@ use lux_render::gpu::executor::{
 };
 use lux_render::gpu::frame::{GpuFrame, unpack_frame};
 use lux_render::gpu::readback::READBACK_DEPTH;
-use lux_render::gpu::remap::{StateGather, upload_remap_table};
+use lux_render::gpu::remap::{StateGather, frame_gathers, upload_remap_table};
 use lux_render::gpu::rt::driver;
 use lux_render::gpu::texture::TexelSet;
 use lux_render::gpu::timer::UNTRACKED;
@@ -279,10 +284,21 @@ pub fn probe(
 pub struct GpuRemapJob {
     /// Key of the state in the previous epoch.
     pub old: StateKey,
-    /// Floats per pixel.
+    /// Floats per pixel (and plane) of the CPU buffer.
     pub elems: u32,
-    /// Length of the previous buffer in floats (`old pixels × elems`).
+    /// Planes of the CPU buffer (`1` for kernel state, [`FEEDBACK_PLANES`] for a feedback
+    /// buffer, whose GPU twin is a feedback frame).
+    pub planes: u32,
+    /// Length of the previous CPU buffer in floats (`old pixels × elems × planes`).
     pub old_len: u32,
+}
+
+impl GpuRemapJob {
+    /// Pixel count of the previous epoch (`old_len / (elems × planes)`).
+    #[must_use]
+    pub fn old_pixels(&self) -> u32 {
+        self.old_len / self.elems.saturating_mul(self.planes).max(1)
+    }
 }
 
 /// The GPU side of a swap's `PixelRemapSwap`: the pixel mapping and the remapped per-pixel
@@ -315,6 +331,7 @@ impl GpuRemap {
                     GpuRemapJob {
                         old,
                         elems: j.elems,
+                        planes: j.planes,
                         old_len: j.old_len,
                     },
                 ))
@@ -327,12 +344,17 @@ impl GpuRemap {
     }
 }
 
-/// A gather to prepare for one remapped state buffer.
-struct GatherSpec {
-    src: wgpu::Buffer,
-    dst: wgpu::Buffer,
-    elems: u32,
-    src_len: u32,
+/// A gather to prepare for one remapped state.
+enum GatherSpec {
+    /// A kernel state buffer: rows of `elems` words, `src_len` words in the old buffer.
+    Buffer {
+        src: wgpu::Buffer,
+        dst: wgpu::Buffer,
+        elems: u32,
+        src_len: u32,
+    },
+    /// A feedback frame (both planes, [`frame_gathers`]).
+    Frame { src: GpuFrame, dst: GpuFrame },
 }
 
 /// Per-pixel kernel state buffers by key, kept across recompiles so stateful GPU kernels
@@ -427,11 +449,35 @@ impl GpuStatePool {
             }
             std::collections::hash_map::Entry::Vacant(e) => e.insert(GpuFrame::new(device, pixels)),
         };
-        GpuFrame {
-            rgbw: frame.rgbw.clone(),
-            alpha: frame.alpha.clone(),
-            len: frame.len,
+        share_frame(frame)
+    }
+
+    /// The feedback store of pair `key` for a pair that follows its pixels through a remap
+    /// (`job`): the first request in a build allocates a **fresh** zeroed frame of `pixels`
+    /// pixels (replacing a carried one, whose rows sit at the old pixel indices) and returns
+    /// the previous epoch's frame of `job.old` as the gather source when it has the previous
+    /// pixel count (else `None`: the loop starts black, as on the CPU when lengths disagree).
+    /// A later request in the same build returns the fresh frame and no source.
+    fn feedback_remapped(
+        &mut self,
+        device: &wgpu::Device,
+        key: StateKey,
+        pixels: u32,
+        job: &GpuRemapJob,
+    ) -> (GpuFrame, Option<GpuFrame>) {
+        if self.used_frames.contains(&key) {
+            return (self.feedback(device, key, pixels, false), None);
         }
+        let src = self
+            .frames
+            .get(&job.old)
+            .filter(|f| f.len == job.old_pixels())
+            .map(share_frame);
+        let fresh = GpuFrame::new(device, pixels);
+        let dst = share_frame(&fresh);
+        self.frames.insert(key, fresh);
+        self.used_frames.push(key);
+        (dst, src)
     }
 
     /// Drops the buffers the last build did not use (call after each build).
@@ -466,6 +512,15 @@ impl GpuStatePool {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.buffers.is_empty()
+    }
+}
+
+/// A handle to the same frame buffers (wgpu handles are reference counted).
+fn share_frame(frame: &GpuFrame) -> GpuFrame {
+    GpuFrame {
+        rgbw: frame.rgbw.clone(),
+        alpha: frame.alpha.clone(),
+        len: frame.len,
     }
 }
 
@@ -522,8 +577,8 @@ pub struct GpuShow {
     /// Track preview taps (M1c A2 E7): strip outputs downloaded for `tap: "track"` streams.
     taps: TrackTaps,
     stats: GpuTickStats,
-    /// Per-pixel state gathers of a topology change, recorded once at the start of the
-    /// first tick (see the module docs).
+    /// Per-pixel state and feedback-frame gathers of a topology change, recorded once at the
+    /// start of the first tick (see the module docs).
     gathers: Box<[StateGather]>,
     gathers_pending: bool,
     /// Timestamp queries of this epoch (`None` without `TIMESTAMP_QUERY`; M1c-C1 X5).
@@ -626,7 +681,8 @@ impl GpuShow {
     }
 
     /// Per-pixel state gathers this half carries (`0` unless it was built for a topology
-    /// change with remapped GPU state), and whether they are still to be recorded.
+    /// change with remapped GPU state; a feedback frame counts two, one per plane), and
+    /// whether they are still to be recorded.
     #[must_use]
     pub fn gathers(&self) -> (usize, bool) {
         (self.gathers.len(), self.gathers_pending)
@@ -1445,19 +1501,37 @@ fn instance_kernels(
     let mut kernels = Vec::with_capacity(program.kernels.len());
     let mut buffers: Vec<wgpu::Buffer> = Vec::new();
     let mut carried: Vec<(StateKey, GpuResource)> = Vec::new();
+    let mut gathers: Vec<GatherSpec> = Vec::new();
     // Feedback stores (02 §6.7, persistent frame resources keyed by the pair's state key)
     // carry their history across recompiles like kernel state (M1c-C1 §3.8): an unchanged key
-    // (instance, node, slot, signature) at an unchanged pixel count keeps its buffer. A stage
-    // topology change (pixel remap) starts the loop black, since its rows moved.
+    // (instance, node, slot, signature) at an unchanged pixel count keeps its buffer. On a stage
+    // topology change the history follows its pixels like the CPU feedback buffer
+    // (`crate::remap`): a fresh frame gathered from the previous one through the remap table.
+    // A pair the CPU does not remap under a remap (no previous state) starts black.
     for pr in &plan.resources {
         if let (Lifetime::Persistent(key), ResourceDesc::FrameBuf { .. }) = (pr.lifetime, pr.desc)
             && !carried.iter().any(|(k, _)| *k == key)
         {
-            let frame = cx.states.feedback(device, key, pixels, cx.remap.is_some());
+            let job = cx
+                .remap
+                .and_then(|r| r.jobs.get(&key))
+                .filter(|j| key.slot == SLOT_FEEDBACK && j.planes == FEEDBACK_PLANES);
+            let frame = match job {
+                Some(job) => {
+                    let (dst, src) = cx.states.feedback_remapped(device, key, pixels, job);
+                    if let Some(src) = src {
+                        gathers.push(GatherSpec::Frame {
+                            src,
+                            dst: share_frame(&dst),
+                        });
+                    }
+                    dst
+                }
+                None => cx.states.feedback(device, key, pixels, cx.remap.is_some()),
+            };
             carried.push((key, GpuResource::Frame(frame)));
         }
     }
-    let mut gathers: Vec<GatherSpec> = Vec::new();
     // Texel tables uploaded once per texture register.
     let mut texel_sets: Vec<Option<PixelColumns>> = vec![None; program.textures.len()];
     for (ki, vm) in program.kernels.iter().enumerate() {
@@ -1529,12 +1603,12 @@ fn instance_kernels(
                         let job = cx
                             .remap
                             .and_then(|r| r.jobs.get(&key))
-                            .filter(|j| j.elems == u32::from(vm.state_elems));
+                            .filter(|j| j.planes == 1 && j.elems == u32::from(vm.state_elems));
                         let buf = match job {
                             Some(job) => {
                                 let (dst, src) = cx.states.get_remapped(device, key, bytes, job);
                                 if let Some(src) = src {
-                                    gathers.push(GatherSpec {
+                                    gathers.push(GatherSpec::Buffer {
                                         src,
                                         dst: dst.clone(),
                                         elems: job.elems,
@@ -1837,7 +1911,8 @@ pub fn build(
     let n_inst = u32::try_from(show.instances.len()).unwrap_or(u32::MAX);
     let arena = TransientArena::try_build(&cx.ctx.device, &req, n_inst, pixels)?;
 
-    // Per-pixel state that follows its pixels through the topology change (03 §9.4).
+    // Per-pixel state and feedback history that follow their pixels through the topology
+    // change (03 §9.4, 02 §6.7).
     let specs: Vec<GatherSpec> = per
         .iter_mut()
         .flatten()
@@ -1848,9 +1923,19 @@ pub fn build(
         let table = upload_remap_table(cx.ctx, &remap.remap)?;
         let rows = u32::try_from(remap.remap.new_to_old.len()).unwrap_or(u32::MAX);
         for g in &specs {
-            gathers.push(StateGather::new(
-                cx.ctx, &system, &table, &g.src, &g.dst, rows, g.elems, g.src_len,
-            )?);
+            match g {
+                GatherSpec::Buffer {
+                    src,
+                    dst,
+                    elems,
+                    src_len,
+                } => gathers.push(StateGather::new(
+                    cx.ctx, &system, &table, src, dst, rows, *elems, *src_len,
+                )?),
+                GatherSpec::Frame { src, dst } => {
+                    gathers.extend(frame_gathers(cx.ctx, &system, &table, src, dst, rows)?);
+                }
+            }
         }
     }
 
@@ -2093,5 +2178,71 @@ mod tests {
             panic!("downloads again");
         };
         assert_ne!(tag, playing);
+    }
+
+    /// The GPU side of a remap resolves each job to the keys of both epochs and keeps its
+    /// layout: a feedback job (planar, [`FEEDBACK_PLANES`] planes) is told apart from kernel
+    /// state, and its previous pixel count comes from the CPU buffer length.
+    #[test]
+    fn gpu_remap_resolves_feedback_jobs_by_key() {
+        use crate::remap::{PixelRemapJob, PixelRemapSwap};
+        use lux_graph::instance::GraphInstanceId;
+        let key = |node: u128, slot: u16, signature: u64| StateKey {
+            instance: GraphInstanceId(3),
+            node: lux_core::id::NodeId::from_u128(node),
+            slot,
+            signature,
+        };
+        let prev = [
+            key(1, lux_graph::state::SLOT_PIXELS, 10),
+            key(2, SLOT_FEEDBACK, 20),
+        ];
+        let new = [
+            key(2, SLOT_FEEDBACK, 21),
+            key(1, lux_graph::state::SLOT_PIXELS, 11),
+        ];
+        let swap = PixelRemapSwap {
+            remap: Arc::new(PixelRemap {
+                from: 1,
+                to: 2,
+                new_to_old: vec![1, 0, lux_stage::NO_SOURCE].into_boxed_slice(),
+                kept: 2,
+            }),
+            jobs: vec![
+                PixelRemapJob {
+                    old: 1,
+                    new: 0,
+                    elems: 1,
+                    planes: FEEDBACK_PLANES,
+                    old_len: 2 * FEEDBACK_PLANES,
+                },
+                PixelRemapJob {
+                    old: 0,
+                    new: 1,
+                    elems: 3,
+                    planes: 1,
+                    old_len: 6,
+                },
+                // A job whose index is outside the plans is dropped.
+                PixelRemapJob {
+                    old: 7,
+                    new: 0,
+                    elems: 1,
+                    planes: 1,
+                    old_len: 2,
+                },
+            ]
+            .into_boxed_slice(),
+        };
+        let r = GpuRemap::new(&swap, &prev, &new);
+        assert_eq!(r.jobs.len(), 2);
+        let fb = r.jobs[&new[0]];
+        assert_eq!(fb.old, prev[1]);
+        assert_eq!(fb.planes, FEEDBACK_PLANES);
+        assert_eq!(fb.old_pixels(), 2);
+        let st = r.jobs[&new[1]];
+        assert_eq!(st.old, prev[0]);
+        assert_eq!((st.elems, st.planes, st.old_pixels()), (3, 1, 2));
+        assert_eq!(&*r.remap.new_to_old, &[1, 0, lux_stage::NO_SOURCE]);
     }
 }

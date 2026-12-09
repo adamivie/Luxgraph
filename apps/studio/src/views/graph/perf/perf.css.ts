@@ -41,19 +41,38 @@ export const pill = styleVariants({
 
 export const gpuNote = style({ color: vars.color.text.muted });
 
-/** The edge (converter glyph) variant: inline after the glyph. */
-export const edgePill = style([
+/**
+ * The edge variant (C1 §6.8): a smaller pill right of a converter glyph
+ * (positioned at the glyph's curve midpoint like the glyph, shifted past it),
+ * heat on its border.
+ */
+const edgePillBase = style([
   glassFloating,
   {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    marginLeft: '16px',
+    marginTop: '-9px',
+    height: '18px',
     display: 'inline-flex',
     alignItems: 'center',
     gap: '4px',
     padding: '0 6px',
     borderRadius: vars.radius.pill,
+    borderWidth: '1px',
+    borderStyle: 'solid',
     fontFamily: vars.type.mono.family,
     fontSize: vars.type.mono.size.xs,
     color: vars.color.text.secondary,
     whiteSpace: 'nowrap',
+    pointerEvents: 'auto',
     fontVariantNumeric: 'tabular-nums',
   },
 ]);
+
+export const edgePill = styleVariants({
+  cool: [edgePillBase, { borderColor: vars.color.state.ok }],
+  warm: [edgePillBase, { borderColor: vars.color.state.warn }],
+  hot: [edgePillBase, { borderColor: vars.color.state.error }],
+});

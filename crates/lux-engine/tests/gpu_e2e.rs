@@ -111,6 +111,211 @@ fn feedback_project(dir: &Path) -> PathBuf {
     p
 }
 
+/// Id of the extra prop of [`feedback_remap_project`]: a short line inside the rig's bounds, so
+/// adding or removing it changes the pixel count without moving any normalised position.
+const EXTRA_PROP: &str = "01JFG000000000000000PR0003";
+
+/// The extra prop as a document value.
+fn extra_prop() -> lux_model::doc::stage::Prop {
+    serde_json::from_value(json!({
+        "id": EXTRA_PROP,
+        "name": "Strip",
+        "model": { "type": "Line", "nodes": 40, "length_m": 1.0 },
+        "transform": { "translation": [1.0, 2.0, 0.0] },
+        "color_model": "Rgb"
+    }))
+    .unwrap()
+}
+
+/// [`feedback_project`] with only the feedback track in the mixer (the master frame is the
+/// feedback loop through the mixer epilogue, nothing else), and with `extra` the
+/// [`extra_prop`] first in the emitter order (so every other pixel sits behind it).
+fn feedback_remap_project(dir: &Path, extra: bool) -> PathBuf {
+    let p = feedback_project(dir);
+    let mixer = json!({
+        "schema": "luxgraph/mixer@1.0.0",
+        "tracks": {
+            "01JFG000000000000000TR0001": {
+                "id": "01JFG000000000000000TR0001",
+                "name": "Feedback trails",
+                "color": [255, 140, 0],
+                "mixer": { "opacity": 1.0, "intensity": 1.0, "blend": "Add" },
+                "fixed_clip": { "clip": "01JFG000000000000000CP0001",
+                                "graph": "01JFG000000000000000GR0001" }
+            }
+        },
+        "track_order": ["01JFG000000000000000TR0001"],
+        "master": { "intensity": 1.0 }
+    });
+    std::fs::write(
+        p.join("performance/mixer.json"),
+        serde_json::to_string_pretty(&mixer).unwrap(),
+    )
+    .unwrap();
+    if extra {
+        let props_path = p.join("stage/props.json");
+        let mut props: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&props_path).unwrap()).unwrap();
+        props["props"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(extra_prop()).unwrap());
+        std::fs::write(&props_path, serde_json::to_string_pretty(&props).unwrap()).unwrap();
+        let stage_path = p.join("stage/stage.json");
+        let mut stage: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stage_path).unwrap()).unwrap();
+        stage["emitter_order"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({ "Prop": EXTRA_PROP }));
+        std::fs::write(&stage_path, serde_json::to_string_pretty(&stage).unwrap()).unwrap();
+    }
+    p
+}
+
+/// M1c-C1 §10.3 / 02 §8.5: a stage topology change (pixel remap) carries a feedback loop's
+/// history to the pixels' new indices on both backends. Renders `project` unedited on the CPU
+/// (the reference), and with `edit` applied before frame `FRAMES / 2` on the CPU and on the
+/// GPU. Every pixel that survives the edit must continue its *own* history: from the swap on
+/// it equals the reference at its old index (positions are unchanged, so its input is too).
+/// Pixels the edit added start from the initial value (transparent black) on both backends,
+/// and the GPU matches the CPU frame by frame. Returns `(survivors, new pixels)`.
+fn assert_feedback_follows_remap(
+    name: &str,
+    ctx: &Arc<lux_render::gpu::GpuContext>,
+    project: &Path,
+    edit: &dyn Fn(&mut lux_model::Document),
+) -> (usize, usize) {
+    use std::cell::RefCell;
+    let gpu = prepared(project, Some(ctx));
+    assert_eq!(
+        gpu.show().backend,
+        BackendKind::Gpu,
+        "{:?}",
+        gpu.show().diagnostics
+    );
+    let g = gpu.swap.gpu.as_ref().expect("GPU half");
+    assert_eq!(
+        g.gpu_instances(),
+        g.instances().len(),
+        "the feedback instance must run on the GPU: {:?}",
+        gpu.show().diagnostics
+    );
+    let remap: RefCell<Option<Arc<lux_stage::PixelRemap>>> = RefCell::new(None);
+    let at = FRAMES / 2;
+    let reference = render(prepared(project, None), FRAMES, |_, _| {});
+    let cpu = render_with_edit(prepared(project, None), FRAMES, at, edit, None, &|s| {
+        let r = s
+            .pixel_remap
+            .as_ref()
+            .expect("a topology change remaps the feedback history");
+        *remap.borrow_mut() = Some(Arc::clone(&r.remap));
+    });
+    let gpu = render_with_edit(gpu, FRAMES, at, edit, None, &|s| {
+        assert!(s.pixel_remap.is_some(), "a topology change remaps");
+        let g = s.gpu.as_ref().expect("GPU half");
+        let (gathers, pending) = g.gathers();
+        assert!(gathers > 0, "the GPU feedback history must be gathered");
+        assert!(pending);
+    });
+    let remap = remap.into_inner().expect("remap seen");
+    let n = remap.new_to_old.len();
+    let survivors = remap
+        .new_to_old
+        .iter()
+        .filter(|&&o| o != lux_stage::NO_SOURCE)
+        .count();
+    for k in at..FRAMES {
+        assert_eq!(cpu[k].len(), n, "{name}: frame {k} pixel count");
+        for (i, &o) in remap.new_to_old.iter().enumerate() {
+            if o == lux_stage::NO_SOURCE {
+                continue;
+            }
+            for p in 0..5 {
+                let (got, want) = (cpu[k][i][p], reference[k][o as usize][p]);
+                assert!(
+                    (got - want).abs() <= 1.0e-6,
+                    "{name}: CPU frame {k} pixel {i} (was {o}) plane {p}: {got} != {want}: \
+                     the feedback history did not follow its pixel"
+                );
+            }
+        }
+    }
+    // The history at the swap is far from a cold start (the comparison above is not vacuous).
+    let lit = |f: &[[f32; 5]]| f.iter().map(|p| p[0] + p[1] + p[2]).sum::<f32>();
+    assert!(lit(&cpu[at]) > 0.0);
+    assert_parity(name, &cpu, &gpu);
+    (survivors, n - survivors)
+}
+
+/// An emitter reorder moves every pixel (same count): the feedback history follows.
+#[test]
+fn feedback_history_follows_an_emitter_reorder() {
+    let Some(ctx) = gpu_or_skip("feedback_history_follows_an_emitter_reorder") else {
+        return;
+    };
+    let dir = TempDir::new("gpu-feedback-reorder");
+    let project = feedback_remap_project(dir.path(), false);
+    let edit = |doc: &mut lux_model::Document| {
+        let mut order = lux_stage::effective_emitter_order(&doc.stage);
+        order.reverse();
+        doc.stage.emitter_order = order.into_iter().collect();
+    };
+    let (kept, added) = assert_feedback_follows_remap("feedback reorder", &ctx, &project, &edit);
+    assert!(kept > 0);
+    assert_eq!(added, 0);
+}
+
+/// A prop added in front of the others: the pixel count grows, every surviving pixel moves
+/// back, the new pixels start black.
+#[test]
+fn feedback_history_follows_a_prop_added_in_front() {
+    use lux_model::doc::stage::EmitterId;
+    let Some(ctx) = gpu_or_skip("feedback_history_follows_a_prop_added_in_front") else {
+        return;
+    };
+    let dir = TempDir::new("gpu-feedback-add");
+    let project = feedback_remap_project(dir.path(), false);
+    let edit = |doc: &mut lux_model::Document| {
+        let prop = extra_prop();
+        let id = prop.id;
+        doc.stage.props.insert(id, prop);
+        let mut order = lux_stage::effective_emitter_order(&doc.stage);
+        order.retain(|e| *e != EmitterId::Prop(id));
+        order.insert(0, EmitterId::Prop(id));
+        doc.stage.emitter_order = order.into_iter().collect();
+    };
+    let (kept, added) = assert_feedback_follows_remap("feedback add", &ctx, &project, &edit);
+    assert!(kept > 0);
+    assert_eq!(added, 40);
+}
+
+/// The first prop removed: the pixel count shrinks and every surviving pixel moves forward.
+#[test]
+fn feedback_history_follows_a_prop_removal() {
+    use lux_model::doc::stage::EmitterId;
+    let Some(ctx) = gpu_or_skip("feedback_history_follows_a_prop_removal") else {
+        return;
+    };
+    let dir = TempDir::new("gpu-feedback-remove");
+    let project = feedback_remap_project(dir.path(), true);
+    let edit = |doc: &mut lux_model::Document| {
+        let id: lux_core::id::PropId = EXTRA_PROP.parse().unwrap();
+        doc.stage.props.remove(&id);
+        let order: Vec<EmitterId> = doc
+            .stage
+            .emitter_order
+            .iter()
+            .copied()
+            .filter(|e| *e != EmitterId::Prop(id))
+            .collect();
+        doc.stage.emitter_order = order.into_iter().collect();
+    };
+    let (kept, added) = assert_feedback_follows_remap("feedback remove", &ctx, &project, &edit);
+    assert!(kept > 0);
+    assert_eq!(added, 0);
+}
+
 /// Feedback instances run on the GPU (02-16), not through the CPU fallback, and match the CPU
 /// frame by frame (the loop accumulates over many ticks, so a one-tick slip would show).
 #[test]

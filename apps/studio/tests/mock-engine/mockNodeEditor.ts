@@ -5,7 +5,7 @@
  * the engine's wire shapes (docs/dev/M1c-C1.md).
  */
 
-import { AUTO_CONVERTERS } from '../../src/gen/compat';
+import { AUTO_CONVERTERS, type AutoConverterName } from '../../src/gen/compat';
 import { classifyDrop, parsePortType, parsePortTypeSpec } from '../../src/model/graph/types';
 import { NODE_DESCRIPTORS, type NodeDescriptor } from '../../src/gen/nodes';
 import { type Json } from '../../src/model/json';
@@ -48,29 +48,46 @@ function portKeyOf(port: unknown, side: 'In' | 'Out'): string | null {
  * the compiler's converter chain for the edge becomes nodes with the hidden
  * converters' derived ids (`{edge}.conv{i}`), wired in order; the edge goes.
  */
-export function materializeConverter(g: Rec, base: string, edgeId: string): DocSet[] {
+/**
+ * The converter chain the compiler inserts as hidden nodes on edge `edgeId`
+ * of graph JSON `g` (their ids: `{edge}.conv{i}`), or a reason it inserts none.
+ */
+function converterNodes(g: Rec, edgeId: string): { readonly chain: AutoConverterName[] } | { readonly none: string } {
   const edges = isRec(g['edges']) ? g['edges'] : {};
   const edge = edges[edgeId];
-  if (!isRec(edge) || !isRec(edge['from']) || !isRec(edge['to'])) throw new Error(`unknown edge ${edgeId}`);
+  if (!isRec(edge) || !isRec(edge['from']) || !isRec(edge['to'])) return { none: `unknown edge ${edgeId}` };
   const fromNode = String(edge['from']['node']);
   const toNode = String(edge['to']['node']);
   const fromPort = portKeyOf(edge['from']['port'], 'Out');
   const toPort = portKeyOf(edge['to']['port'], 'In');
   const nodes = isRec(g['nodes']) ? g['nodes'] : {};
   const target = nodes[toNode];
-  if (fromPort === null || toPort === null || !isRec(target)) throw new Error(`edge ${edgeId} has bad ends`);
+  if (fromPort === null || toPort === null || !isRec(target)) return { none: `edge ${edgeId} has bad ends` };
   const types = graphTypes({ graphs: { g } }, { graph: 'g' }, 0) as { ports: Rec[] };
   const out = types.ports.find((p) => p['node'] === fromNode && p['dir'] === 'out' && p['port'] === fromPort);
   const fromType = parsePortType(out?.['resolved']);
   const inDesc = DESCRIPTORS.get(String(target['ty']))?.inputs.find((p) => p.key === toPort);
   const toSpec = parsePortTypeSpec(inDesc?.type);
-  if (fromType === null || toSpec === null) throw new Error(`edge ${edgeId}: unresolved port types`);
+  if (fromType === null || toSpec === null) return { none: `edge ${edgeId}: unresolved port types` };
   const drop = classifyDrop(fromType, toSpec);
-  if (drop.kind !== 'auto') throw new Error(`edge ${edgeId} has no automatic conversion to materialize`);
+  if (drop.kind !== 'auto') return { none: `edge ${edgeId} has no automatic conversion to materialize` };
   // Like the engine's compiler pass (`lux_graph::autoconv::needs_node`): a frame input
   // rasterizes a colour field itself, so Rasterize gets no node.
   const chain = drop.chain.filter((c) => c !== 'Rasterize');
-  if (chain.length === 0) throw new Error(`edge ${edgeId}: the edge needs no converter node`);
+  if (chain.length === 0) return { none: `edge ${edgeId}: the edge needs no converter node` };
+  return { chain };
+}
+
+export function materializeConverter(g: Rec, base: string, edgeId: string): DocSet[] {
+  const planned = converterNodes(g, edgeId);
+  if ('none' in planned) throw new Error(planned.none);
+  const { chain } = planned;
+  const edges = isRec(g['edges']) ? g['edges'] : {};
+  const edge = edges[edgeId] as Rec & { from: Rec; to: Rec };
+  const fromNode = String(edge.from['node']);
+  const toNode = String(edge.to['node']);
+  const fromPort = portKeyOf(edge.from['port'], 'Out') ?? '';
+  const nodes = isRec(g['nodes']) ? g['nodes'] : {};
   const posOf = (id: string): [number, number] => {
     const n = nodes[id];
     const p = isRec(n) && Array.isArray(n['pos']) ? n['pos'] : [0, 0];
@@ -115,7 +132,7 @@ export function materializeConverter(g: Rec, base: string, edgeId: string): DocS
   const last = `${edgeId}.e${String(chain.length)}`;
   sets.push({
     path: `${base}/edges/${esc(last)}`,
-    value: { id: last, from: { node: prev.node, port: { Out: prev.port } }, to: json(edge['to']) },
+    value: { id: last, from: { node: prev.node, port: { Out: prev.port } }, to: json(edge.to) },
   });
   return sets;
 }
@@ -181,6 +198,8 @@ interface LayoutInstance {
   readonly owner: Json;
   readonly graph: string;
   readonly nodes: readonly string[];
+  /** Per node: where it comes from (empty when every node is a document node, as the engine sends it). */
+  readonly origins: readonly Json[];
 }
 
 /**
@@ -191,14 +210,28 @@ interface LayoutInstance {
 export function telemetryLayout(doc: Readonly<Rec>, epoch: number): { epoch: number; instances: Json[] } {
   const instances: LayoutInstance[] = [];
   const graphs = isRec(doc['graphs']) ? doc['graphs'] : {};
-  const nodeIds = (graph: string): string[] => {
+  // Document nodes, then the hidden converter nodes of the edges that need one (C1 §6.8),
+  // with origins naming the edge they convert (the engine's `TelemetryNodeOrigin`).
+  const nodeIds = (graph: string): { nodes: string[]; origins: Json[] } => {
     const g = graphs[graph];
-    return isRec(g) && isRec(g['nodes']) ? Object.keys(g['nodes']) : [];
+    if (!isRec(g) || !isRec(g['nodes'])) return { nodes: [], origins: [] };
+    const nodes = Object.keys(g['nodes']);
+    const origins: Json[] = nodes.map((node) => ({ at: [], node, edge: null }));
+    for (const edge of Object.keys(isRec(g['edges']) ? g['edges'] : {})) {
+      const planned = converterNodes(g, edge);
+      if ('none' in planned) continue;
+      planned.chain.forEach((_, i) => {
+        const node = `${edge}.conv${String(i)}`;
+        nodes.push(node);
+        origins.push({ at: [], node, edge });
+      });
+    }
+    return { nodes, origins: origins.length > Object.keys(g['nodes']).length ? origins : [] };
   };
   const tracks = isRec(doc['mixer']) && isRec(doc['mixer']['tracks']) ? doc['mixer']['tracks'] : {};
   const add = (owner: Json, graph: unknown): void => {
     if (typeof graph !== 'string' || !isRec(graphs[graph])) return;
-    instances.push({ idx: instances.length, owner, graph, nodes: nodeIds(graph) });
+    instances.push({ idx: instances.length, owner, graph, ...nodeIds(graph) });
   };
   for (const [track, t] of Object.entries(tracks)) {
     if (!isRec(t)) continue;
@@ -215,7 +248,14 @@ export function telemetryLayout(doc: Readonly<Rec>, epoch: number): { epoch: num
   }
   return {
     epoch,
-    instances: instances.map((i) => ({ idx: i.idx, owner: i.owner, graph: i.graph, nodes: [...i.nodes], kernels: [] })),
+    instances: instances.map((i) => ({
+      idx: i.idx,
+      owner: i.owner,
+      graph: i.graph,
+      nodes: [...i.nodes],
+      kernels: [],
+      ...(i.origins.length > 0 ? { origins: [...i.origins] } : {}),
+    })),
   };
 }
 

@@ -226,7 +226,7 @@ function ShaderEditorBody({ target, node, readOnly, applied, label, params }: Bo
   const closeRef = useRef<HTMLButtonElement | null>(null);
 
   const reflect = useShaderReflect(initial.text);
-  const { status, refresh } = useShaderStatus(inline ? null : target.root, node);
+  const { status, refresh } = useShaderStatus(inline ? null : target.root, target.chain, node);
 
   // ---------------------------------------------------------------- persistence (throttled + on unmount)
   const memoNow = useCallback(
