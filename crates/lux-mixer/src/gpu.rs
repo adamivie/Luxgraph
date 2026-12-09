@@ -42,7 +42,7 @@ use lux_render::blend_gpu::wgsl_library;
 use lux_render::gpu::scope::capture;
 use lux_render::gpu::{
     FrameEncoder, GpuContext, GpuFrame, GpuRecorder, GpuValidationError, UploadBelt, WarmGroup,
-    Warmup, rt::driver,
+    Warmup,
 };
 
 use crate::exec::MixerRt;
@@ -1491,18 +1491,7 @@ impl MixerGpu {
         if groups_x == 0 {
             return;
         }
-        driver(|| {
-            let mut pass = enc
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: None,
-                    timestamp_writes: None,
-                });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(groups_x, 1, 1);
-        });
-        enc.dispatches += 1;
+        enc.dispatch_groups(pipeline, &[group], [groups_x, 1, 1], None);
     }
 
     /// Clears `slot` before its first write this tick.
@@ -1569,7 +1558,7 @@ impl MixerGpu {
         taps: &mut dyn GpuStripTap,
     ) {
         // This tick's uniforms (staged by `prepare`) land before any mixer dispatch.
-        self.belt.end(&mut enc.encoder);
+        self.belt.end(enc.encoder());
         let pixels = self.pixels;
         let px_groups = pixels.div_ceil(WORKGROUP);
         self.empty.fill(true);

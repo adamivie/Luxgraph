@@ -34,8 +34,9 @@
 //! # Latency and determinism
 //!
 //! The master frame reaches the CPU through a [`ReadbackRing`] that never waits: in the live
-//! engine ([`Latency::Pipelined`]) the colour pass uses the newest completed download, which is
-//! normally the previous tick's master (one frame of latency, 01 §8.4); until a download of the
+//! engine ([`Latency::Pipelined`]) the colour pass uses the download submitted a fixed number of
+//! ticks earlier (1, or 2 while the GPU's completion needs it; 01 §8.4), and no GPU work is
+//! submitted while every download is still in flight (backpressure); until a download of the
 //! current epoch completes the last good frame is held (also across recompiles, see
 //! [`GpuShow::inherit_master`]). Offline renders and parity tests use [`Latency::Synchronous`]:
 //! the tick waits for its own download, so frame `k` of the GPU backend is frame `k` of the CPU
@@ -540,6 +541,14 @@ pub enum GpuInstance {
     Upload,
 }
 
+/// Master readback entries: frames `k`, `k − 1` and `k − 2` in flight at 2 frames of latency,
+/// plus one so a late frame does not stop the next submit (backpressure, 01 §8.4).
+pub const MASTER_READBACK_DEPTH: usize = 4;
+
+/// Ticks at 2 frames of latency whose 1-frame-old download was already complete before the
+/// latency drops back to 1 (10 s at 60 Hz: one late frame raises it at once).
+pub const LATENCY_RELAX_TICKS: u32 = 600;
+
 /// Counters of the GPU path (diagnostics, tests).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GpuTickStats {
@@ -554,6 +563,9 @@ pub struct GpuTickStats {
     /// Ticks whose GPU work was not submitted because every master download was still in
     /// flight (the GPU behind the grid by the readback depth; pipelined only).
     pub behind: u64,
+    /// Ticks whose due master download (submitted `latency_frames` ticks earlier) had not
+    /// completed (pipelined only); each raises the latency to 2 frames.
+    pub late: u64,
     /// Ticks that presented an output arena encoded on the GPU (04 §5.10; fresh or held,
     /// this epoch's or one inherited from the previous epoch).
     pub arena: u64,
@@ -569,6 +581,10 @@ pub struct GpuTickTiming {
     pub dispatches: u32,
     /// The GPU was behind: nothing was recorded or submitted this tick.
     pub behind: bool,
+    /// Frames of readback latency this tick presented at (0: synchronous).
+    pub latency_frames: u8,
+    /// Compute passes recorded into the tick's command buffer.
+    pub passes: u32,
 }
 
 impl GpuTickTiming {
@@ -592,6 +608,13 @@ pub struct GpuShow {
     master: Frame,
     have_master: bool,
     latency: Latency,
+    /// Pipelined: frames between the tick that submits a master and the tick that presents
+    /// it (1 or 2, adaptive; see [`GpuShow::render`]).
+    latency_frames: u64,
+    /// Issue number of the newest master download presented.
+    delivered_seq: u64,
+    /// Consecutive ticks at 2 frames whose 1-frame-old download was already complete.
+    early_streak: u32,
     needed: Box<[bool]>,
     /// `node_tap` bindings (bits, [`crate::node_tap::binding_bit`]) whose primary instance ran
     /// this tick, and those whose preview instance ran in its place (01-10; see
@@ -650,6 +673,45 @@ struct ColorPath {
     issuing: bool,
     /// An arena of the current tag was consumed (`scratch` holds it).
     ok: bool,
+    /// Issue number of the newest arena download delivered (fixed latency, see
+    /// [`deliver_at_latency`]).
+    delivered_seq: u64,
+}
+
+/// Outcome of [`deliver_at_latency`] for one ring and tick.
+#[derive(Copy, Clone, Debug, Default)]
+struct Delivery {
+    /// A download was delivered into the scratch.
+    got: bool,
+    /// The due download (issued `latency` ticks ago) had not completed.
+    late: bool,
+    /// The download issued one tick ago has already completed.
+    next_mapped: bool,
+}
+
+/// Delivers the download issued `latency` ticks ago from `ring` (or the newest completed one
+/// before it), tracking the newest delivered issue number in `delivered` (01 §8.4 fixed
+/// readback latency). Newer completed downloads wait their turn. RT-safe.
+fn deliver_at_latency(
+    ring: &mut ReadbackRing,
+    tag: Epoch,
+    dst: &mut [u8],
+    delivered: &mut u64,
+    latency: u64,
+) -> Delivery {
+    let last = ring.last_seq();
+    let target = last.saturating_sub(latency);
+    let next_mapped = ring.is_mapped(last.saturating_sub(1));
+    let got = ring.try_consume_upto(tag, target, dst);
+    let due = target > *delivered;
+    if let Some(seq) = got {
+        *delivered = seq;
+    }
+    Delivery {
+        got: got.is_some(),
+        late: due && got != Some(target),
+        next_mapped,
+    }
 }
 
 /// An output arena carried over from the previous epoch (see [`GpuShow::inherit_master`]).
@@ -863,6 +925,9 @@ impl GpuShow {
     /// no allocation): its master frame, or its GPU-encoded arena, which is then presented
     /// with the previous plan and epoch (04 §5.10, ERRATA E7). `prev` is retired afterwards.
     pub fn inherit_master(&mut self, prev: &mut Self) {
+        // The readback latency the device needed carries over (a recompile does not make the
+        // GPU faster).
+        self.latency_frames = prev.latency_frames;
         if self.have_master || self.inherited.valid {
             return;
         }
@@ -1066,15 +1131,18 @@ impl GpuShow {
         let issue_master = !color_on || ctick.want_master || self.master_wanted || !arena_ok;
         let issue_color = self.color.is_some() && (color_on || !self.have_master);
         if issue_master && !self.master_issuing {
-            // Downloads restart: the CPU master is older than what was presented meanwhile.
+            // Downloads restart: the CPU master is older than what was presented meanwhile,
+            // and downloads issued before the pause are not due (fixed latency).
             self.master_gen += 1;
             self.have_master = false;
+            self.delivered_seq = self.ring.last_seq();
         }
         self.master_issuing = issue_master;
         if let Some(c) = self.color.as_mut() {
             if issue_color && !c.issuing {
                 c.tag += 1;
                 c.ok = false;
+                c.delivered_seq = c.ring.last_seq();
                 // The CPU limiter ran meanwhile: the GPU limiter continues from its gains.
                 c.color.request_gain_upload();
             }
@@ -1089,7 +1157,7 @@ impl GpuShow {
             (issue_master && self.ring.all_pending())
                 || (issue_color && self.color.as_ref().is_some_and(|c| c.ring.all_pending()))
         };
-        let (mut dispatches, mut t_encoder, mut t_record) = (0, t_cpu, t_cpu);
+        let (mut dispatches, mut passes, mut t_encoder, mut t_record) = (0, 0, t_cpu, t_cpu);
         if behind {
             self.stats.behind += 1;
         } else {
@@ -1143,7 +1211,7 @@ impl GpuShow {
             if let Some(out) = self.mixer.output() {
                 if issue_master {
                     self.ring
-                        .issue_frame(&mut enc.encoder, out, Epoch(self.master_gen));
+                        .issue_frame(enc.encoder(), out, Epoch(self.master_gen));
                 }
                 if issue_color && let Some(c) = self.color.as_mut() {
                     // 04 §5.10: pass A, limiter, pass B after the master is final, then the
@@ -1155,20 +1223,21 @@ impl GpuShow {
                     let tag = Epoch(c.tag);
                     if c.color.limits() {
                         c.ring.issue_two(
-                            &mut enc.encoder,
+                            enc.encoder(),
                             (arena, arena.size()),
                             (gains, c.color.gains_bytes()),
                             tag,
                         );
                     } else {
-                        c.ring.issue(&mut enc.encoder, arena, tag);
+                        c.ring.issue(enc.encoder(), arena, tag);
                     }
                 }
             }
             if let (Some(ring), Some(buf)) = (self.meter_ring.as_mut(), self.mixer.meter_buffer()) {
-                ring.issue(&mut enc.encoder, buf, self.epoch);
+                ring.issue(enc.encoder(), buf, self.epoch);
             }
             dispatches = enc.dispatches;
+            passes = enc.passes;
             t_record = std::time::Instant::now();
             enc.submit(queue);
             self.stats.submitted += 1;
@@ -1182,14 +1251,69 @@ impl GpuShow {
         }
 
         let t_submit = std::time::Instant::now();
-        // Newest completed downloads → CPU master / arena (else hold). Both rings are drained
-        // every tick (older tags are discarded).
+        // Completed downloads → CPU master / arena (else hold). Pipelined, at a fixed latency of
+        // L frames: the download submitted L ticks ago (01 §8.4 `gpu.readback_latency_frames`),
+        // so frames arrive at an even cadence instead of alternating between 1 and 2 frames
+        // old with the GPU's completion jitter (a held tick, then two arrivals, one discarded).
+        // L starts at 1; a due download of the ring that feeds the presented frame (the arena
+        // while the GPU colour path encodes, else the master) that has not completed raises it
+        // to 2 at once, and it returns to 1 after LATENCY_RELAX_TICKS ticks in which that
+        // ring's 1-frame-old download was always already complete. A ring not issued this tick
+        // is drained (newest completed). Synchronous: this tick's own downloads.
         let master_tag = Epoch(self.master_gen);
-        let mut consumed = self.ring.try_consume(master_tag, &mut self.scratch);
-        let mut arena = self
-            .color
-            .as_mut()
-            .is_some_and(|c| c.ring.try_consume(Epoch(c.tag), &mut c.scratch));
+        let arena_primary = issue_color && color_on;
+        let latency = self.latency_frames;
+        let pipelined = self.latency == Latency::Pipelined;
+        let mut adapt = Delivery::default();
+        let mut consumed = if pipelined && issue_master {
+            let d = deliver_at_latency(
+                &mut self.ring,
+                master_tag,
+                &mut self.scratch,
+                &mut self.delivered_seq,
+                latency,
+            );
+            if !arena_primary {
+                adapt = d;
+            }
+            d.got
+        } else {
+            self.ring.try_consume(master_tag, &mut self.scratch)
+        };
+        let mut arena = match self.color.as_mut() {
+            Some(c) if pipelined && issue_color => {
+                let d = deliver_at_latency(
+                    &mut c.ring,
+                    Epoch(c.tag),
+                    &mut c.scratch,
+                    &mut c.delivered_seq,
+                    latency,
+                );
+                if arena_primary {
+                    adapt = d;
+                }
+                d.got
+            }
+            Some(c) => c.ring.try_consume(Epoch(c.tag), &mut c.scratch),
+            None => false,
+        };
+        if pipelined && !behind {
+            if latency == 2 {
+                if adapt.next_mapped {
+                    self.early_streak += 1;
+                } else {
+                    self.early_streak = 0;
+                }
+            }
+            if adapt.late {
+                self.stats.late += 1;
+                self.latency_frames = 2;
+                self.early_streak = 0;
+            } else if self.latency_frames == 2 && self.early_streak >= LATENCY_RELAX_TICKS {
+                self.latency_frames = 1;
+                self.early_streak = 0;
+            }
+        }
         if self.latency == Latency::Synchronous && !behind {
             // On a shared device another thread's `poll` may be running our map callback when
             // our wait returns; offline rendering may block, so wait until it has run.
@@ -1290,7 +1414,13 @@ impl GpuShow {
                 ns(t_submit, t_end),
             ],
             dispatches,
+            passes,
             behind,
+            latency_frames: if self.latency == Latency::Pipelined {
+                u8::try_from(self.latency_frames).unwrap_or(u8::MAX)
+            } else {
+                0
+            },
         };
         self.output()
     }
@@ -1641,7 +1771,7 @@ impl GpuStripTap for TapRecorder<'_> {
                 continue;
             }
             let tag = self.table.lanes.get(lane).map_or(0, |l| l.tag);
-            if ring.issue_planes(&mut enc.encoder, rgbw, alpha, len, Epoch(tag)) {
+            if ring.issue_planes(enc.encoder(), rgbw, alpha, len, Epoch(tag)) {
                 self.table.recorded(lane);
             }
         }
@@ -2122,12 +2252,13 @@ fn build_color(
         Ok(color) => {
             let bytes = color.readback_bytes();
             Some(Box::new(ColorPath {
-                ring: ReadbackRing::new(&cx.ctx.device, bytes),
+                ring: ReadbackRing::with_depth(&cx.ctx.device, bytes, MASTER_READBACK_DEPTH),
                 scratch: vec![0u8; usize::try_from(bytes).unwrap_or(0)].into_boxed_slice(),
                 color,
                 tag: 0,
                 issuing: true,
                 ok: false,
+                delivered_seq: 0,
             }))
         }
         Err(e) => {
@@ -2386,7 +2517,7 @@ pub fn build(
     let meter_ring = (meter_bytes > 0).then(|| ReadbackRing::new(&cx.ctx.device, meter_bytes));
     let meters = MeterBlock::new(show.mixer.strips.len());
     let bytes = u64::from(pixels) * lux_graph::wgsl::abi::FRAME_BYTES_PER_PIXEL;
-    let ring = ReadbackRing::new(&cx.ctx.device, bytes);
+    let ring = ReadbackRing::with_depth(&cx.ctx.device, bytes, MASTER_READBACK_DEPTH);
     let content = show
         .mixer
         .strips
@@ -2409,6 +2540,9 @@ pub fn build(
             master: Frame::new(pixels as usize),
             have_master: false,
             latency: cx.latency,
+            latency_frames: 1,
+            delivered_seq: 0,
+            early_streak: 0,
             needed: vec![false; n].into_boxed_slice(),
             tap_primary: 0,
             tap_preview: 0,

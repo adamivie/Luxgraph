@@ -18,14 +18,26 @@ pub trait GpuRecorder {
 }
 
 /// The tick's encoder.
+///
+/// Untimed dispatches are recorded into one shared compute pass, kept open across consecutive
+/// dispatches and ended by anything that needs the command encoder itself (a clear, a copy, a
+/// readback issue, a render pass — all through [`encoder`](Self::encoder)) or by the submit.
+/// wgpu tracks resource usage per dispatch inside a compute pass, so storage writes of one
+/// dispatch are visible to the next exactly as across passes; what is saved is the per-pass
+/// cost (on Metal one `MTLComputeCommandEncoder` per pass), which dominated the GPU frame on the
+/// macOS runner's paravirtual device at 61 passes per tick. A timed tick (timestamp queries
+/// armed) keeps one pass per dispatch: the timestamps are per pass.
 #[derive(Debug)]
 pub struct FrameEncoder<'a> {
     /// Device.
     pub device: &'a wgpu::Device,
-    /// Encoder.
-    pub encoder: wgpu::CommandEncoder,
+    raw: wgpu::CommandEncoder,
+    /// The open shared compute pass (untimed dispatches), if any.
+    pass: Option<wgpu::ComputePass<'static>>,
     /// Dispatches recorded so far this tick.
     pub dispatches: u32,
+    /// Compute passes begun so far this tick.
+    pub passes: u32,
     /// Timestamp queries of this tick, when armed (M1c-C1 X5): every compute pass gets a
     /// timed pair tagged `(instance, owner)`.
     pub timer: Option<&'a mut GpuTimer>,
@@ -33,15 +45,6 @@ pub struct FrameEncoder<'a> {
     pub instance: u32,
     /// Owner (node slot or `KERNEL_BIT | kernel`) of the next kernel dispatch.
     pub owner: u32,
-}
-
-/// The timestamp writes of the next pass (none when the tick is not timed).
-fn timed<'t>(
-    timer: &'t mut Option<&mut GpuTimer>,
-    instance: u32,
-    owner: u32,
-) -> Option<wgpu::ComputePassTimestampWrites<'t>> {
-    timer.as_deref_mut()?.next_pass(instance, owner)
 }
 
 /// Workgroups needed for `invocations` threads with groups of `size`.
@@ -62,25 +65,98 @@ impl<'a> FrameEncoder<'a> {
     /// [`GpuTimer::begin`]); `None` records untimed passes like [`new`](Self::new).
     #[must_use]
     pub fn timed(device: &'a wgpu::Device, timer: Option<&'a mut GpuTimer>) -> Self {
-        let encoder = driver(|| {
+        let raw = driver(|| {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("lux.frame"),
             })
         });
         Self {
             device,
-            encoder,
+            raw,
+            pass: None,
             dispatches: 0,
+            passes: 0,
             timer,
             instance: UNTRACKED,
             owner: UNTRACKED,
         }
     }
 
+    /// The command encoder, for work outside compute dispatches (copies, clears, readback
+    /// issues, render passes). Ends the shared compute pass first.
+    pub fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
+        if let Some(pass) = self.pass.take() {
+            driver(|| drop(pass));
+        }
+        &mut self.raw
+    }
+
     /// The timestamp writes for a pass of `owner` in the current instance (`None` when the
     /// tick is not timed). For passes recorded outside [`dispatch`](Self::dispatch).
     pub fn timestamp_writes(&mut self, owner: u32) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
-        timed(&mut self.timer, self.instance, owner)
+        self.timer.as_deref_mut()?.next_pass(self.instance, owner)
+    }
+
+    /// Records one dispatch of `pipeline` with `groups` bound at 0.. over `workgroups`
+    /// (`[x, y, z]`, all non-zero). `owner`: the timestamp tag in a timed tick (`None`: never
+    /// timed). Untimed dispatches share one compute pass (see the type docs).
+    pub fn dispatch_groups(
+        &mut self,
+        pipeline: &wgpu::ComputePipeline,
+        groups: &[&wgpu::BindGroup],
+        workgroups: [u32; 3],
+        owner: Option<u32>,
+    ) {
+        if workgroups.contains(&0) {
+            return;
+        }
+        let [x, y, z] = workgroups;
+        let instance = self.instance;
+        let timestamps = match (owner, self.timer.as_deref_mut()) {
+            (Some(o), Some(t)) => t.next_pass(instance, o),
+            _ => None,
+        };
+        if let Some(timestamp_writes) = timestamps {
+            // Timed: a pass of its own, so its timestamps bracket this dispatch alone.
+            if let Some(pass) = self.pass.take() {
+                driver(|| drop(pass));
+            }
+            let raw = &mut self.raw;
+            driver(|| {
+                let mut pass = raw.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: Some(timestamp_writes),
+                });
+                pass.set_pipeline(pipeline);
+                for (i, g) in groups.iter().enumerate() {
+                    pass.set_bind_group(i as u32, *g, &[]);
+                }
+                pass.dispatch_workgroups(x, y, z);
+            });
+            self.passes += 1;
+        } else {
+            if self.pass.is_none() {
+                let raw = &mut self.raw;
+                self.pass = Some(driver(|| {
+                    raw.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("lux.frame.compute"),
+                        timestamp_writes: None,
+                    })
+                    .forget_lifetime()
+                }));
+                self.passes += 1;
+            }
+            if let Some(pass) = self.pass.as_mut() {
+                driver(|| {
+                    pass.set_pipeline(pipeline);
+                    for (i, g) in groups.iter().enumerate() {
+                        pass.set_bind_group(i as u32, *g, &[]);
+                    }
+                    pass.dispatch_workgroups(x, y, z);
+                });
+            }
+        }
+        self.dispatches += 1;
     }
 
     /// Dispatch `kernel` with groups `[uniforms, pixels, io]` over `invocations` (1-D) or
@@ -94,23 +170,8 @@ impl<'a> FrameEncoder<'a> {
     ) {
         let x = workgroups(invocations[0], kernel.workgroup[0]);
         let y = workgroups(invocations[1].max(1), kernel.workgroup[1]);
-        if x == 0 || y == 0 {
-            return;
-        }
-        let timestamp_writes = timed(&mut self.timer, self.instance, self.owner);
-        let encoder = &mut self.encoder;
-        driver(|| {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes,
-            });
-            pass.set_pipeline(&kernel.pipeline);
-            for (i, g) in groups.into_iter().enumerate() {
-                pass.set_bind_group(i as u32, g, &[]);
-            }
-            pass.dispatch_workgroups(x, y, 1);
-        });
-        self.dispatches += 1;
+        let owner = self.owner;
+        self.dispatch_groups(&kernel.pipeline, &groups, [x, y, 1], Some(owner));
     }
 
     /// Dispatch a built-in pipeline with one bind group (group 0) over `groups` workgroups
@@ -121,26 +182,18 @@ impl<'a> FrameEncoder<'a> {
         group: &wgpu::BindGroup,
         groups: [u32; 2],
     ) {
-        if groups[0] == 0 || groups[1] == 0 {
-            return;
-        }
-        let timestamp_writes = timed(&mut self.timer, self.instance, UNTRACKED);
-        let encoder = &mut self.encoder;
-        driver(|| {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(groups[0], groups[1], 1);
-        });
-        self.dispatches += 1;
+        self.dispatch_groups(
+            pipeline,
+            &[group],
+            [groups[0], groups[1], 1],
+            Some(UNTRACKED),
+        );
     }
 
     /// Clears a whole buffer to zero (`PlanStep::Clear`, transparent black for frames).
     pub fn clear_buffer(&mut self, buffer: &wgpu::Buffer) {
-        driver(|| self.encoder.clear_buffer(buffer, 0, None));
+        let raw = self.encoder();
+        driver(|| raw.clear_buffer(buffer, 0, None));
     }
 
     /// Copies `bytes` from the start of `src` to the start of `dst`.
@@ -148,15 +201,19 @@ impl<'a> FrameEncoder<'a> {
         let bytes = bytes.min(src.size()).min(dst.size()) / wgpu::COPY_BUFFER_ALIGNMENT
             * wgpu::COPY_BUFFER_ALIGNMENT;
         if bytes > 0 {
-            driver(|| self.encoder.copy_buffer_to_buffer(src, 0, dst, 0, bytes));
+            let raw = self.encoder();
+            driver(|| raw.copy_buffer_to_buffer(src, 0, dst, 0, bytes));
         }
     }
 
     /// Finish and submit; pending `map_buffer_on_submit` readbacks start now; non-blocking
     /// `poll` drives callbacks of earlier ticks. Never waits.
-    pub fn submit(self, queue: &wgpu::Queue) {
+    pub fn submit(mut self, queue: &wgpu::Queue) {
         let device = self.device;
-        let mut encoder = self.encoder;
+        if let Some(pass) = self.pass.take() {
+            driver(|| drop(pass));
+        }
+        let mut encoder = self.raw;
         if let Some(t) = self.timer {
             t.finish(queue, &mut encoder);
         }

@@ -664,6 +664,8 @@ impl Renderer {
             let t = g.tick_timing();
             stats.gpu_section_ns = t.phase_ns;
             stats.gpu_dispatches = t.dispatches;
+            stats.gpu_latency_frames = t.latency_frames;
+            stats.gpu_passes = t.passes;
             if t.behind {
                 flags |= FrameFlags::GPU_BEHIND;
             }

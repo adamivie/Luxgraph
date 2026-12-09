@@ -663,7 +663,7 @@ impl GpuColor {
             }
             self.upload_gains = false;
         }
-        self.belt.end(&mut enc.encoder);
+        self.belt.end(enc.encoder());
         let [pa, pl, pb] = &self.pipes.pipes;
         if let (Some(a), Some(l)) = (&self.bg_a, &self.bg_limiter) {
             enc.clear_buffer(&self.sums);
