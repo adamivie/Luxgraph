@@ -75,6 +75,12 @@ export interface RendererBackend {
    * spec budgets their distribution (docs/dev/PERF.md).
    */
   readonly takeGpuSamplesMs?: () => number[];
+  /** The same frames split by phase (bulbs, bloom, composite + overlays), where measured. */
+  readonly takeGpuPhaseSamplesMs?: () => {
+    readonly bulbs: number[];
+    readonly bloom: number[];
+    readonly composite: number[];
+  };
   readonly dispose: () => void;
 }
 

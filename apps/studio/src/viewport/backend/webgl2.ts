@@ -205,7 +205,9 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   let lastParams: FrameParams | null = null;
   let gpuMs: number | null = null;
   let gpuSamples: number[] = [];
-  const queries: WebGLQuery[] = [];
+  /** Per timed frame: one query per phase (bulbs, bloom, composite + overlays), sequential. */
+  const queries: (readonly WebGLQuery[])[] = [];
+  let phaseSamples: number[][] = [[], [], []];
 
   const makeTarget = (w: number, h: number, hdrFormat: boolean, linear: boolean): Target => {
     const tex = newTex();
@@ -555,14 +557,18 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     if (timer === null) return;
     const disjoint = gl.getParameter(timer.GPU_DISJOINT_EXT) as boolean;
     while (queries.length > 0) {
-      const q = queries[0];
-      if (q === undefined || gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE) !== true) break;
-      const ns = gl.getQueryParameter(q, gl.QUERY_RESULT) as number;
+      const qs = queries[0];
+      if (qs === undefined) break;
+      if (!qs.every((q) => gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE) === true)) break;
+      const ms = qs.map((q) => (gl.getQueryParameter(q, gl.QUERY_RESULT) as number) / 1e6);
       if (!disjoint) {
-        gpuMs = ns / 1e6;
-        if (gpuSamples.length < 1024) gpuSamples.push(gpuMs);
+        gpuMs = ms.reduce((a, b) => a + b, 0);
+        if (gpuSamples.length < 1024) {
+          gpuSamples.push(gpuMs);
+          ms.forEach((m, i) => phaseSamples[i]?.push(m));
+        }
       }
-      gl.deleteQuery(q);
+      for (const q of qs) gl.deleteQuery(q);
       queries.shift();
     }
   };
@@ -572,8 +578,16 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     if (gl.isContextLost()) return;
     if (hdr === null) rebuildTargets();
     pollTimer();
-    const q = timer !== null && queries.length < 4 ? gl.createQuery() : null;
-    if (q !== null && timer !== null) gl.beginQuery(timer.TIME_ELAPSED_EXT, q);
+    const ext = queries.length < 4 ? timer : null;
+    const qs: WebGLQuery[] = [];
+    const phase = (): void => {
+      if (ext === null) return;
+      if (qs.length > 0) gl.endQuery(ext.TIME_ELAPSED_EXT);
+      const q = gl.createQuery();
+      qs.push(q);
+      gl.beginQuery(ext.TIME_ELAPSED_EXT, q);
+    };
+    phase();
     // 1. Bulbs → HDR.
     gl.bindFramebuffer(gl.FRAMEBUFFER, hdr?.fb ?? null);
     gl.viewport(0, 0, width, height);
@@ -584,7 +598,9 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     drawBulbs(params, false);
     gl.disable(gl.BLEND);
     // 2. Bloom.
+    phase();
     if (quality.bloom) runBloom();
+    phase();
     // 3. Composite.
     gl.useProgram(composite.prog);
     gl.activeTexture(gl.TEXTURE0);
@@ -602,9 +618,9 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     // 4. Grid + overlays (display space).
     drawGrid(params);
     drawOverlays(params);
-    if (q !== null && timer !== null) {
-      gl.endQuery(timer.TIME_ELAPSED_EXT);
-      queries.push(q);
+    if (ext !== null) {
+      gl.endQuery(ext.TIME_ELAPSED_EXT);
+      queries.push(qs);
     }
   };
 
@@ -680,13 +696,18 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       gpuSamples = [];
       return out;
     },
+    takeGpuPhaseSamplesMs: () => {
+      const out = { bulbs: phaseSamples[0] ?? [], bloom: phaseSamples[1] ?? [], composite: phaseSamples[2] ?? [] };
+      phaseSamples = [[], [], []];
+      return out;
+    },
     dispose: () => {
       dropTarget(hdr);
       bloomChain.forEach(dropTarget);
       dropTarget(pickTarget);
       for (const t of [posTex, emitTex, xformTex, colTex]) if (t !== null) gl.deleteTexture(t);
       for (const p of [bulb, ring, wire, grid, down, up, composite]) gl.deleteProgram(p.prog);
-      for (const q of queries) gl.deleteQuery(q);
+      for (const qs of queries) for (const q of qs) gl.deleteQuery(q);
       gl.deleteBuffer(quadBuf);
       gl.deleteBuffer(gridBuf);
       hdr = null;

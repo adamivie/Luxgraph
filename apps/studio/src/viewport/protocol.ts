@@ -170,6 +170,12 @@ export interface ViewportStats {
    * display's next frame) is excluded: it is in `presentLatencyMs`.
    */
   readonly decodeToDrawMs: readonly number[];
+  /** `gpuFrameMs` split by phase where the backend measures it (WebGL2), ms. */
+  readonly gpuPhaseMs: {
+    readonly bulbs: readonly number[];
+    readonly bloom: readonly number[];
+    readonly composite: readonly number[];
+  };
 }
 
 export type ViewportToMain =

@@ -81,6 +81,12 @@ interface PerfReport {
   readonly gpuFrames: readonly number[];
   /** Decode start → draw (excluding the wait for the display frame) per drawn frame, ms. */
   readonly decodeToDraw: readonly number[];
+  /** GPU time per phase (bulbs, bloom, composite + overlays), ms (newest {@link MAX_INTERVALS}). */
+  readonly gpuPhases: {
+    readonly bulbs: readonly number[];
+    readonly bloom: readonly number[];
+    readonly composite: readonly number[];
+  };
   readonly backend: string | null;
   readonly source: 'local' | 'engine';
   readonly decode: DecodeReport | null;
@@ -151,6 +157,7 @@ export default function PerfStage(): React.JSX.Element {
     frameWork: [],
     gpuFrames: [],
     decodeToDraw: [],
+    gpuPhases: { bulbs: [], bloom: [], composite: [] },
     backend: null,
     source: engine === null ? 'local' : 'engine',
     decode: null,
@@ -172,6 +179,11 @@ export default function PerfStage(): React.JSX.Element {
         frameWork: [...r.frameWork, ...stats.frameWorkMs].slice(-MAX_INTERVALS),
         gpuFrames: [...r.gpuFrames, ...stats.gpuFrameMs].slice(-MAX_INTERVALS),
         decodeToDraw: [...r.decodeToDraw, ...stats.decodeToDrawMs].slice(-MAX_INTERVALS),
+        gpuPhases: {
+          bulbs: [...r.gpuPhases.bulbs, ...stats.gpuPhaseMs.bulbs].slice(-MAX_INTERVALS),
+          bloom: [...r.gpuPhases.bloom, ...stats.gpuPhaseMs.bloom].slice(-MAX_INTERVALS),
+          composite: [...r.gpuPhases.composite, ...stats.gpuPhaseMs.composite].slice(-MAX_INTERVALS),
+        },
       }));
     } else if (msg.t === 'ready') {
       const backend = msg.backend;
