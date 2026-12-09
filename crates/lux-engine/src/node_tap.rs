@@ -633,10 +633,7 @@ impl<'a> TapPlan<'a> {
             };
             let primary = index_of(self.primary[i]);
             let preview = index_of(self.preview[i]);
-            let resolved = tap_sources(
-                (primary, value_in(primary)),
-                (preview, value_in(preview)),
-            );
+            let resolved = tap_sources((primary, value_in(primary)), (preview, value_in(preview)));
             let Some((value, primary, preview)) = resolved else {
                 diags.push(
                     Diagnostic::warning(

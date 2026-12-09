@@ -17,8 +17,8 @@
 //! [`PreviewCmd::Geometry`]) or sends scalar taps as one `RgbaF32` texel, as kind-3 LXB1
 //! keyframes.
 
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
@@ -856,7 +856,11 @@ impl NodeStream {
         self.last_sent = now;
         self.last_drop = None;
         if self.stall.take().is_some() {
-            tracing::info!(stream = self.id, client = self.client.0, "node_tap stream resumed");
+            tracing::info!(
+                stream = self.id,
+                client = self.client.0,
+                "node_tap stream resumed"
+            );
         }
     }
 
@@ -1575,7 +1579,9 @@ mod tests {
         .unwrap();
         std::thread::sleep(Duration::from_millis(20));
         write(&mut input, GEN, 4);
-        let h = wait("resumed", &|h| h.streams.first().is_some_and(|s| s.sent == 1));
+        let h = wait("resumed", &|h| {
+            h.streams.first().is_some_and(|s| s.sent == 1)
+        });
         assert_eq!(h.stalls().count(), 0);
         assert_eq!(h.faults(), 4, "3 drops + 1 empty copy: {h:?}");
         assert_eq!(rx.blocking_recv().unwrap().stream_id, 9);

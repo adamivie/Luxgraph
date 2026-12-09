@@ -1444,7 +1444,6 @@ impl Engine {
             .unwrap_or_default()
     }
 
-
     /// Connects the running Preview thread: replacement buses (show growth, Render
     /// replacement) are sent to it.
     pub fn set_preview_sender(&mut self, tx: crossbeam_channel::Sender<PreviewCmd>) {
