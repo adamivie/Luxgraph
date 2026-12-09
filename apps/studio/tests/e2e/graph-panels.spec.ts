@@ -148,7 +148,7 @@ test('07 §27.6 test 2: palette → ghost → solid; Field<Color> → Frame wire
   const gutter = page.getByRole('region', { name: 'Graph diagnostics' });
   // An error opens the gutter by itself (it stays collapsed for notes only).
   await expect(gutter.getByRole('button', { name: /Diagnostics/ })).toHaveAttribute('aria-expanded', 'true');
-  await expect(gutter.getByText(/required input "in" is not connected/)).toBeVisible();
+  await expect(gutter.getByText(/required input "in" of "Blur" \(lux\.fx\.blur@1\) is not connected/)).toBeVisible();
 
   // Wire Plasma (Field<Color>) → Blur (Frame) with the pointer: auto Rasterize, ▦ on the edge.
   const from = page.locator('[data-port="n1|out|out"]');
@@ -164,7 +164,7 @@ test('07 §27.6 test 2: palette → ghost → solid; Field<Color> → Frame wire
   const glyph = page.getByLabel(/^Converter .*Rasteri[sz]e/);
   await expect(glyph).toBeVisible();
   await expect(glyph).toContainText('▦');
-  await expect(gutter.getByText(/required input "in" is not connected/)).toHaveCount(0);
+  await expect(gutter.getByText(/required input "in" of "Blur" \(lux\.fx\.blur@1\) is not connected/)).toHaveCount(0);
 
   // The engine side: one edge into the Blur's input.
   const edges = engine.m1a.engine.getAt('/graphs/gs/edges') as Rec;
@@ -200,7 +200,7 @@ test('a diagnostic that opens the gutter does not resize the canvas or move the 
   await page.keyboard.press('Enter');
   await expect(card(page, 'Blur')).toBeVisible();
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-  await expect(gutter.getByText(/required input "in" is not connected/)).toBeVisible();
+  await expect(gutter.getByText(/required input "in" of "Blur" \(lux\.fx\.blur@1\) is not connected/)).toBeVisible();
   const plasmaThen = await box(plasma);
   // Give a late layout or reveal a few frames to show up: nothing moves any more.
   await page.waitForTimeout(300);
