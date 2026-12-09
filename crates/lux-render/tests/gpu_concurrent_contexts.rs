@@ -2,7 +2,7 @@
 //! parallel test threads, a device-loss recovery next to a running show, or two engines in one
 //! process do.
 //!
-//! Regression test for a Vulkan-loader use-after-free (see `shared_instance_adapters` in
+//! Regression test for a Vulkan-loader use-after-free (see `with_shared_instance_adapters` in
 //! `lux_render::gpu::device`): with Vulkan-Loader 1.4.341 and several Mesa drivers installed,
 //! creating a `VkInstance` per context let one thread's first `vkEnumeratePhysicalDevices`
 //! free and `dlclose` the drivers that have no device while another thread's

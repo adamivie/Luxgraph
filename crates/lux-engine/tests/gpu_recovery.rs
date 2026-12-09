@@ -458,3 +458,93 @@ async fn served_engine_returns_to_the_gpu_after_a_device_loss() {
         "RT threads allocated"
     );
 }
+
+/// [`live_project`] with `gen.fire → output` as the played graph: the fire pass's per-pixel
+/// heat lives on the device.
+fn fire_project(dir: &Path) -> PathBuf {
+    let p = live_project(dir, &solid(0.0, 0.0, 0.0));
+    let (fire, out) = ("01JSV000000000000000ND0008", "01JSV000000000000000ND0009");
+    let graph = json!({
+        "schema": "luxgraph/graph@1.0.0",
+        "id": G_PLAYED,
+        "name": "Fire",
+        "nodes": {
+            fire: { "id": fire, "ty": "lux.gen.fire@1",
+                    "params": { "sparking": 0.9, "rate": 150.0, "wind": 0.3 },
+                    "pos": [0.0, 0.0] },
+            out: { "id": out, "ty": "lux.struct.graph_output@1", "pos": [200.0, 0.0] }
+        },
+        "edges": { "01JSV000000000000000ED0001": {
+            "id": "01JSV000000000000000ED0001",
+            "from": { "node": fire, "port": { "Out": "out" } },
+            "to": { "node": out, "port": { "In": "in" } } } },
+        "settings": { "seed": 1 }
+    });
+    std::fs::write(
+        p.join(format!("content/graphs/{G_PLAYED}.json")),
+        serde_json::to_string_pretty(&graph).unwrap(),
+    )
+    .unwrap();
+    p
+}
+
+/// A played `gen.fire` graph (a node pass over per-pixel heat on the device, master readback
+/// every tick) survives repeated device losses taken while Render runs: each loss falls back to
+/// the CPU and the re-created device runs the fire on the GPU again. `simulate_loss` destroys
+/// the device from this thread while Render copies mapped readback views, so this also pins
+/// the mapped-view gate (`destroy` must never meet an open view).
+#[test]
+fn fire_show_recovers_from_repeated_device_loss() {
+    if fresh_gpu_or_skip("fire_show_recovers_from_repeated_device_loss").is_none() {
+        return;
+    }
+    let home = TempDir::new("gpu-recover-fire");
+    let project = fire_project(home.path());
+    let mut opts = EngineOptions::new(&project);
+    opts.play = true;
+    opts.threads = 2;
+    opts.gpu = GpuMode::Require;
+    opts.gpu_recovery = fast_policy();
+    let prepared = prepare(&opts).unwrap();
+    assert_eq!(prepared.show().backend, BackendKind::Gpu);
+    assert!(
+        !prepared
+            .show()
+            .diagnostics
+            .iter()
+            .any(|d| d.code.contains("GPU-FALLBACK")),
+        "fire runs on the GPU: {:?}",
+        prepared.show().diagnostics
+    );
+    let epoch = prepared.show().epoch;
+    let mut engine = Engine::start(prepared, &opts, Arc::new(SystemClock::new())).unwrap();
+    assert!(engine.wait_for_epoch(epoch, Duration::from_secs(10)));
+    let (factory, gate) = gated_factory();
+    engine.set_gpu_factory(factory);
+
+    let mut device = engine.backend().gpu().cloned().expect("GPU backend");
+    for round in 1..=3 {
+        // Let Render run (and read back) on this device for a while first.
+        std::thread::sleep(Duration::from_millis(150));
+        device.simulate_loss();
+        poll_until(&mut engine, "the CPU fallback", |e| {
+            show_backend(e) == Some(BackendKind::Cpu)
+        });
+        gate.send(true).unwrap();
+        poll_until(&mut engine, "the fire on a new device", |e| {
+            show_backend(e) == Some(BackendKind::Gpu)
+        });
+        let next = engine.backend().gpu().cloned().expect("GPU backend again");
+        assert!(!Arc::ptr_eq(&device, &next), "round {round}: a new device");
+        assert!(!next.is_lost());
+        assert_eq!(engine.recovery().recoveries(), round);
+        device = next;
+    }
+
+    let report = engine.shutdown().unwrap();
+    assert_eq!(
+        report.render_rt_violations + report.output_rt_violations,
+        0,
+        "RT threads allocated"
+    );
+}

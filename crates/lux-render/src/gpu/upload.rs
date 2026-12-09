@@ -23,6 +23,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::device::with_mapped_view;
 use super::rt::driver;
 
 /// Staging buffers per belt: frames that may be in flight before uploads fall back.
@@ -158,13 +159,16 @@ impl UploadBelt {
             && at.saturating_add(Self::footprint(len)) <= self.capacity;
         if let Some(i) = self.active.filter(|_| room) {
             let slot = &self.slots[i];
-            let written = driver(|| match slot.buffer.get_mapped_range_mut(at..at + len) {
-                Ok(mut view) => {
-                    view.copy_from_slice(bytes);
-                    true
-                }
-                Err(_) => false,
-            });
+            let written = with_mapped_view(|| {
+                driver(|| match slot.buffer.get_mapped_range_mut(at..at + len) {
+                    Ok(mut view) => {
+                        view.copy_from_slice(bytes);
+                        true
+                    }
+                    Err(_) => false,
+                })
+            })
+            .unwrap_or(false);
             if written {
                 self.pending.push(Copy {
                     dst: dst.clone(),
