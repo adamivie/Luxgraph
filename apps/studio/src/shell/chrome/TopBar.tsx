@@ -29,6 +29,7 @@ import { type WorkspaceMode } from '@/state';
 
 import { useActionCtx, useRunAction } from '../commands/useActions';
 import { hostRequest, reported } from '../engine/calls';
+import { type PowerState, psuBudgetA, usePower } from '../engine/power';
 import { useOwnClientId, usePresence } from '../engine/presence';
 import { engine } from '../engine/requests';
 import { useDocSummary } from '../engine/useDoc';
@@ -203,6 +204,64 @@ function Transport() {
   );
 }
 
+/**
+ * The power chip (07 §6.1, §17): the worst PSU's estimated load against its usable current
+ * (`rated_a · derate`), amber while a PSU limits (lit) or has sustained limiting
+ * (`power_limiting` health issue); null without PSUs.
+ */
+export function powerChip(p: PowerState): {
+  readonly state: StateColor;
+  readonly label: string;
+  readonly value: string;
+  readonly title: string;
+  readonly lit: boolean;
+} | null {
+  if (p.model.psus.length === 0 && p.meters.length === 0) return null;
+  const name = (id: string): string => p.model.psus.find((q) => q.id === id)?.name ?? id;
+  const limiting = p.meters.filter((m) => m.limiting);
+  const sustained = [...p.issues];
+  let worst: number | null = null;
+  let total = 0;
+  for (const m of p.meters) {
+    total += m.estA;
+    const psu = p.model.psus.find((q) => q.id === m.psu);
+    const budget = psu === undefined ? 0 : psuBudgetA(psu);
+    if (budget > 0) worst = Math.max(worst ?? 0, m.estA / budget);
+  }
+  const live = p.available && !p.stale && p.meters.length > 0;
+  const value = !live ? '—' : worst === null ? `${total.toFixed(1)} A` : `${String(Math.round(worst * 100))}%`;
+  const warn = sustained.length > 0 || limiting.length > 0;
+  const state: StateColor = !live && sustained.length === 0 ? 'ghost' : warn ? 'warn' : 'ok';
+  const label = sustained.length > 0 || limiting.length > 0 ? 'Power limiting' : 'Power';
+  const details = [
+    ...sustained.map((id) => `${name(id)}: sustained limiting`),
+    ...limiting.filter((m) => !p.issues.has(m.psu)).map((m) => `${name(m.psu)}: limiting`),
+  ];
+  const title = `${label} ${value}${details.length > 0 ? ` · ${details.join(' · ')}` : ''}`;
+  return { state, label, value, title, lit: limiting.length > 0 };
+}
+
+function PowerChip() {
+  const services = useServices();
+  const navigate = useNavigate();
+  const power = usePower();
+  const chip = powerChip(power);
+  if (chip === null) return null;
+  return (
+    <StatusChip
+      state={chip.state}
+      label={chip.label}
+      value={chip.value}
+      title={chip.title}
+      lit={chip.lit}
+      onClick={() => {
+        services.ui.getState().requestPanel('output:power');
+        navigate(MODES.output.path);
+      }}
+    />
+  );
+}
+
 function StatusChips() {
   const services = useServices();
   const conn = useStore(services.store, (s) => s.conn.state);
@@ -241,6 +300,7 @@ function StatusChips() {
         lit={renderState === 'ok'}
         value={renderValue}
       />
+      <PowerChip />
     </div>
   );
 }

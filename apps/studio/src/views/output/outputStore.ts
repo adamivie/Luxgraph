@@ -28,7 +28,7 @@ export interface OutputUiState {
   readonly walk: { readonly prop: string; readonly node: number } | null;
   readonly find: string;
   readonly wizard: ColorOrderWizardState | null;
-  readonly panel: 'strips' | 'universes' | 'guardrails' | 'installer';
+  readonly panel: 'strips' | 'universes' | 'guardrails' | 'installer' | 'power';
   /** The last click-to-address / find-address answer shown in the readout bar. */
   readonly readout: { readonly text: string; readonly tone: 'info' | 'warn' } | null;
   /** The Add controller sheet: blank, or pre-filled from a controller ("Add like this…"). */

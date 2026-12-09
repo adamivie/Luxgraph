@@ -59,6 +59,21 @@ export { useHasDocument } from './engine/useDoc';
 export { getActionCtx, runAction, useActionCtx } from './commands/useActions';
 export { type ShowLockNotices, showLockNotices, useShowLockNotices } from './engine/showLockNotices';
 export { useOwnClientId, usePresence } from './engine/presence';
+// Power meters and power health (04 §6.5, 07 §11.6): the top bar chip, Output mode and the preview.
+export {
+  parsePowerMeters,
+  powerFeedFor,
+  powerLimitingPsus,
+  type PowerModelDoc,
+  type PowerState,
+  psuBudgetA,
+  type PsuDoc,
+  type PsuMeterView,
+  type PsuReading,
+  readPowerModel,
+  usePower,
+  type ZoneDoc,
+} from './engine/power';
 
 // Desktop shell seam (M1c-B3, docs/dev/M1c-B3.md §4.7): implemented by `@/platform` in the Tauri webview.
 export * from './desktop';
