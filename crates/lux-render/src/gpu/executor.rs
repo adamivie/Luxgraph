@@ -1953,7 +1953,10 @@ enum Bound<'a> {
 }
 
 /// The group-2 bind group entries of `bound` (bindings expand as [`super::pipeline::io_expansion`]).
-fn io_entries<'b>(bound: &'b [Bound<'_>], sampler: &'b wgpu::Sampler) -> Vec<wgpu::BindGroupEntry<'b>> {
+fn io_entries<'b>(
+    bound: &'b [Bound<'_>],
+    sampler: &'b wgpu::Sampler,
+) -> Vec<wgpu::BindGroupEntry<'b>> {
     let mut entries: Vec<wgpu::BindGroupEntry<'b>> = Vec::with_capacity(bound.len() * 2);
     let mut binding = 0u32;
     for b in bound {

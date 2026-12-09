@@ -323,14 +323,8 @@ fn gpu_frame_fx(
             .collect(),
         recorded: Vec::new(),
     };
-    let mut mixer = MixerGpu::with_frames(
-        gpu,
-        Arc::clone(&program),
-        pixels as u32,
-        planes,
-        frames,
-    )
-    .expect("mixer gpu");
+    let mut mixer = MixerGpu::with_frames(gpu, Arc::clone(&program), pixels as u32, planes, frames)
+        .expect("mixer gpu");
     let mut control = MixerRt::new(program, pixels);
     let cx = MixCx::default();
     control.update(&cx, slots);

@@ -1904,13 +1904,7 @@ pub fn build(
         .collect();
     let is_insert: Box<[bool]> = insert_io.iter().map(Option::is_some).collect();
     drop(insert_io);
-    let mixer = MixerGpu::with_frames(
-        cx.ctx,
-        Arc::clone(&show.mixer),
-        pixels,
-        sources,
-        frames,
-    )?;
+    let mixer = MixerGpu::with_frames(cx.ctx, Arc::clone(&show.mixer), pixels, sources, frames)?;
     let meter_bytes = mixer.meter_bytes();
     let meter_ring = (meter_bytes > 0).then(|| ReadbackRing::new(&cx.ctx.device, meter_bytes));
     let meters = MeterBlock::new(show.mixer.strips.len());

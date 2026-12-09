@@ -35,7 +35,9 @@ const FRAMES: usize = 24;
 
 /// `examples/<name>` copied into `dir`, compiled for `ctx` (first epoch, playing).
 fn prepared(dir: &Path, name: &str, ctx: &Arc<GpuContext>) -> Prepared {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples").join(name);
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples")
+        .join(name);
     let project = dir.join(name);
     copy_dir(&src, &project);
     let mut opts = EngineOptions::new(&project);
@@ -46,15 +48,25 @@ fn prepared(dir: &Path, name: &str, ctx: &Arc<GpuContext>) -> Prepared {
     p.compiler
         .set_gpu(Some(Arc::clone(ctx)), Latency::Synchronous);
     p.swap = p.compiler.compile(&p.document, p.render_hz).unwrap();
-    assert_eq!(p.swap.show.backend, BackendKind::Gpu, "{name} must run on the GPU");
+    assert_eq!(
+        p.swap.show.backend,
+        BackendKind::Gpu,
+        "{name} must run on the GPU"
+    );
     p
 }
 
 #[test]
 fn first_gpu_frames_stay_within_the_render_stall_threshold() {
+    // A cold driver, as on a first start, in CI and in the Studio e2e fixture (fresh cache
+    // dirs): Mesa's on-disk shader cache would otherwise hand back code compiled by an earlier
+    // run and hide the first-use cost.
+    // SAFETY: the only test of this binary; set before any device (and driver thread) exists.
+    unsafe { std::env::set_var("MESA_SHADER_CACHE_DISABLE", "true") };
     for name in ["first-light", "neon-garden"] {
         // A device of its own per project: no pipeline was created or used on it before.
-        let Some(ctx) = fresh_gpu_or_skip("first_gpu_frames_stay_within_the_render_stall_threshold")
+        let Some(ctx) =
+            fresh_gpu_or_skip("first_gpu_frames_stay_within_the_render_stall_threshold")
         else {
             return;
         };

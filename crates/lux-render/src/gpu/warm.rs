@@ -240,9 +240,8 @@ impl<'a> Warmup<'a> {
             !lux_core::rt::alloc::in_rt_section(),
             "Warmup::run blocks; never call it on an RT thread"
         );
-        if uses > 0 {
-            ctx.note_warm(uses, true);
-            return Ok(()); // TEMP: warm-up disabled
+        if uses == 0 {
+            return Ok(());
         }
         if ctx.is_lost() {
             ctx.note_warm(uses, false);
@@ -370,9 +369,10 @@ fn scratch_resource(
             let (filter, compare) = match kind {
                 wgpu::SamplerBindingType::Filtering => (wgpu::FilterMode::Linear, None),
                 wgpu::SamplerBindingType::NonFiltering => (wgpu::FilterMode::Nearest, None),
-                wgpu::SamplerBindingType::Comparison => {
-                    (wgpu::FilterMode::Nearest, Some(wgpu::CompareFunction::LessEqual))
-                }
+                wgpu::SamplerBindingType::Comparison => (
+                    wgpu::FilterMode::Nearest,
+                    Some(wgpu::CompareFunction::LessEqual),
+                ),
             };
             Resource::Sampler(device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("lux.warmup.sampler"),

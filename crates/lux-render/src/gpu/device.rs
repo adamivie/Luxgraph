@@ -545,8 +545,7 @@ impl GpuContext {
         T: Any + Send + Sync,
     {
         let find = |sets: &[Arc<dyn Any + Send + Sync>]| {
-            sets.iter()
-                .find_map(|s| Arc::clone(s).downcast::<T>().ok())
+            sets.iter().find_map(|s| Arc::clone(s).downcast::<T>().ok())
         };
         if let Some(set) = find(&self.lock_pipelines()) {
             return Ok(set);

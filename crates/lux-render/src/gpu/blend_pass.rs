@@ -20,9 +20,9 @@ use lux_graph::plan::ResSlot;
 
 use crate::blend::BlendMode;
 
+use super::device::GpuContext;
 use super::encoder::{FrameEncoder, workgroups};
 use super::executor::{GpuBuildError, GpuPass, GpuPassBuilder, PassBuildCx};
-use super::device::GpuContext;
 use super::scope;
 use super::warm::{WarmGroup, Warmup};
 
@@ -137,10 +137,7 @@ impl BlendPipeline {
         let read = wgpu::BufferBindingType::Storage { read_only: true };
         let write = wgpu::BufferBindingType::Storage { read_only: false };
         [
-            vec![
-                buffer(0, read),
-                buffer(1, wgpu::BufferBindingType::Uniform),
-            ],
+            vec![buffer(0, read), buffer(1, wgpu::BufferBindingType::Uniform)],
             vec![
                 buffer(0, read),
                 buffer(1, read),

@@ -264,9 +264,7 @@ fn pipeline_cache_hits_misses_and_trims() {
     };
     let cache = PipelineCache::new();
     let caps = caps(&gpu);
-    let a = cache
-        .get_or_create(&gpu, &gain_kernel(), &caps)
-        .expect("a");
+    let a = cache.get_or_create(&gpu, &gain_kernel(), &caps).expect("a");
     let a2 = cache
         .get_or_create(&gpu, &gain_kernel(), &caps)
         .expect("a2");
@@ -587,4 +585,65 @@ fn executor_fill_feedback_and_state_follow_cpu_semantics() {
     assert_eq!(carried.len(), 1);
     assert_eq!(carried[0].0, key);
     carried.clear();
+}
+
+/// Every pipeline the cache creates is executed once on the build side before it is returned
+/// (`gpu::warm`, task #60); a cache hit does not run it again. Fresh device: the counters are
+/// this test's alone.
+#[test]
+fn pipeline_cache_warms_each_created_pipeline_once() {
+    let Some(gpu) = fresh_gpu_or_skip("pipeline_cache_warms_each_created_pipeline_once") else {
+        return;
+    };
+    let cache = PipelineCache::new();
+    let caps = caps(&gpu);
+    let before = gpu.warm_stats();
+    let a = cache.get_or_create(&gpu, &gain_kernel(), &caps).expect("a");
+    let after_miss = gpu.warm_stats();
+    assert_eq!(after_miss.warmed, before.warmed + 1, "{after_miss:?}");
+    assert_eq!(after_miss.failures, 0);
+    let a2 = cache
+        .get_or_create(&gpu, &gain_kernel(), &caps)
+        .expect("a2");
+    assert!(std::sync::Arc::ptr_eq(&a, &a2));
+    assert_eq!(gpu.warm_stats(), after_miss, "a hit is not warmed again");
+    // A kernel with fixed-size uniform blocks and runtime arrays warms with its reflected sizes.
+    cache
+        .get_or_create(&gpu, &plasma_kernel(7), &caps)
+        .expect("b");
+    let s = gpu.warm_stats();
+    assert_eq!((s.warmed, s.failures), (after_miss.warmed + 1, 0));
+    // The device's built-in kernels are warmed when first created (sanitize, gather, mip).
+    gpu.system_kernels().expect("system kernels");
+    let s2 = gpu.warm_stats();
+    assert_eq!((s2.warmed, s2.failures), (s.warmed + 3, 0));
+}
+
+/// A warm-up never binds a live buffer: only sampled texture views and samplers may be live
+/// (`WarmGroup::bound`), so it cannot write a running epoch's state.
+#[test]
+fn warm_up_refuses_live_buffers() {
+    let Some(gpu) = gpu_or_skip("warm_up_refuses_live_buffers") else {
+        return;
+    };
+    let cache = PipelineCache::new();
+    let k = cache
+        .get_or_create(&gpu, &gain_kernel(), &caps(&gpu))
+        .expect("kernel");
+    let live = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("live"),
+        size: 1024,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let mut w = lux_render::gpu::Warmup::new(&gpu);
+    let bound = [wgpu::BindGroupEntry {
+        binding: 0,
+        resource: live.as_entire_binding(),
+    }];
+    let err = k
+        .record_warm(&mut w, &bound)
+        .expect_err("a live buffer must be refused");
+    assert!(err.to_string().contains("live buffer"), "{err}");
+    assert!(w.is_empty());
 }
