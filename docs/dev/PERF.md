@@ -166,10 +166,13 @@ renderer string and the WebGPU adapter info and classifies the run as software w
 renderer is SwiftShader, llvmpipe/lavapipe, softpipe, WARP, "basic render" or "software".
 
 **Report fields**: `gpu` (WebGL vendor/renderer, WebGPU adapter), `viewportBackend`
-(`webgpu` or `webgl2`), `display` (main-thread rAF on an idle page: `hz` and `periodMs` from the base period —
-the mean of the intervals within 0.5–1.5 × the median, since `performance.now()` is
-coarsened to about 100 µs — and `missedFraction`, the intervals spanning two or more
-vsyncs), `loadedMainThreadRaf` (the same under the 1 M-pixel load, recorded only), `draws`
+(`webgpu` or `webgl2`), `display` (main-thread rAF on an idle page for 10 s before the harness loads: `hz` and
+`periodMs` from a vsync-count fit — each interval counted as the whole number of vsyncs it
+spans, rounded against the median, and the period taken as the total time over the total
+count, so neither the frames a hosted runner's compositor drops (which pull a mean down) nor
+the ~100 µs rounding of `performance.now()` (which makes the median read 16.7 or 17.1 ms)
+bias it; `medianHz`; `missedFraction`, the intervals spanning more than one vsync; and
+`jitterMs`, each interval's distance from its fitted vsync multiple), `loadedMainThreadRaf` (the same under the 1 M-pixel load, recorded only), `draws`
 (count, fps and the draw-to-draw interval distribution from the viewport worker), `present`
 (colour frames received by the viewport, drawn, coalesced; the arrival-to-draw latency
 distribution; frames superseded after waiting longer than 1.25 display periods), `stream` (fixture wire rate,
@@ -181,7 +184,7 @@ decoded and nothing fails to decode):
 
 | Check | Limit |
 |---|---|
-| display rate (base rAF period on an idle page, before the harness loads) | ≥ 59 Hz (60 fps cannot be shown on a slower display; the run then fails rather than claims) |
+| display refresh (vsync-count fit of idle-page rAF, 10 s, before the harness loads) | ≥ 59 Hz (60 fps cannot be shown on a slower display; the run then fails rather than claims). Missed vsyncs and jitter are reported, not judged: they describe the runner's compositor, which the orbit and stream checks then measure under load |
 | orbit: draw rate | ≥ 57 fps (95 % of 60) |
 | orbit: draw interval p95 | ≤ 20 ms (1.2 frames) |
 | stream: present latency (arrival in the viewport → the draw that uploads it) | p95 ≤ 1.25 display periods, p99 ≤ 2 display periods |

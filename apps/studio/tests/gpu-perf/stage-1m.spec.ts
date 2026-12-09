@@ -19,7 +19,7 @@
  * frames per second, main-thread lag and the viewport's own timings.
  *
  * Budgets apply on a hardware GPU (the renderer string is not SwiftShader,
- * llvmpipe, WARP or "software"): 60 fps needs a display of at least 59 Hz, a
+ * llvmpipe, WARP or "software"): 60 fps needs a display refresh of at least 59 Hz (a vsync-count fit of 10 s of idle-page rAF), a
  * mean draw rate ≥ 57 fps with draw intervals p95 ≤ 20 ms (orbit), the stream
  * decoded at ≥ 55 frames/s, every arriving frame drawn at the next display
  * frame (stream: arrival-to-draw latency p95 ≤ 1.25 and p99 ≤ 2 display
@@ -159,19 +159,30 @@ async function gpuInfo(page: Page): Promise<GpuInfo> {
 }
 
 interface DisplayRate {
-  /** 1000 / the base period: the mean of the intervals within 0.5–1.5 × the median. */
+  /**
+   * The refresh rate: 1000 / the vsync period fitted over the whole window (each interval
+   * counted as the whole number of vsyncs it spans, seeded by the median interval; the period
+   * is the total time over the total vsync count).
+   */
   readonly hz: number;
   readonly periodMs: number;
-  /** Intervals longer than 1.5 base periods (frames the page's rAF did not get). */
+  /** 1000 / the median interval (coarse: `performance.now()` is rounded to about 100 µs). */
+  readonly medianHz: number;
+  /** Intervals spanning two or more vsyncs (frames the page's rAF did not get). */
   readonly missedFraction: number;
+  /** |interval − its vsync count × period|, ms: timestamp jitter, not missed frames. */
+  readonly jitterMs: Dist;
   readonly intervals: Dist;
 }
 
 /**
- * The display (vsync) rate seen by main-thread rAF over `ms`. The base period is the mean of
- * the intervals near the median: `performance.now()` is coarsened (100 µs, jittered) so the
- * median alone reads 16.7 or 17.0 ms on a 60 Hz display, and intervals spanning two or more
- * vsyncs (a frame the page did not get) say how steady delivery is, not how fast the display is.
+ * The display refresh seen by main-thread rAF over `ms`. A mean is pulled down by the frames
+ * the page misses (a hosted runner's compositor drops some), and the median alone reads
+ * 16.7 or 17.1 ms on a 60 Hz display because `performance.now()` is coarsened and jittered.
+ * So each interval is assigned the whole number of vsyncs it spans (rounded against the
+ * median), and the period is the total time over the total count: over 10 s the rounding of
+ * individual timestamps averages out, and missed frames count as the vsyncs they spanned.
+ * Missed frames and jitter are reported separately.
  */
 async function displayHz(page: Page, ms: number): Promise<DisplayRate> {
   const intervals = await page.evaluate(
@@ -191,13 +202,16 @@ async function displayHz(page: Page, ms: number): Promise<DisplayRate> {
     ms,
   );
   const d = dist(intervals);
-  const near = intervals.filter((x) => x >= 0.5 * d.p50 && x <= 1.5 * d.p50);
-  const periodMs = near.length > 0 ? near.reduce((a, b) => a + b, 0) / near.length : 0;
-  const missed = intervals.filter((x) => periodMs > 0 && x > 1.5 * periodMs).length;
+  const vsyncs = intervals.map((x) => (d.p50 > 0 ? Math.max(1, Math.round(x / d.p50)) : 1));
+  const count = vsyncs.reduce((a, b) => a + b, 0);
+  const total = intervals.reduce((a, b) => a + b, 0);
+  const periodMs = count > 0 ? total / count : 0;
   return {
     hz: periodMs > 0 ? 1000 / periodMs : 0,
     periodMs,
-    missedFraction: intervals.length > 0 ? missed / intervals.length : 0,
+    medianHz: d.p50 > 0 ? 1000 / d.p50 : 0,
+    missedFraction: intervals.length > 0 ? vsyncs.filter((k) => k > 1).length / intervals.length : 0,
+    jitterMs: dist(intervals.map((x, i) => Math.abs(x - (vsyncs[i] ?? 1) * periodMs))),
     intervals: d,
   };
 }
@@ -247,7 +261,7 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
     // load the main thread's own rAF misses frames, which says nothing about the display. The
     // loaded main-thread rAF rate is recorded too (not judged).
     await page.setContent('<!doctype html><title>display</title>');
-    const display = await displayHz(page, 3000);
+    const display = await displayHz(page, envNumber('LUX_GPU_PERF_DISPLAY_MS', 10_000));
     const q = `engine=${encodeURIComponent(engine.url)}&token=perf${mode === 'orbit' ? '&orbit=1' : ''}`;
     await page.goto(`/__perf/stage?${q}`);
     const readout = page.getByTestId('perf-readout');
@@ -303,8 +317,8 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
       check('hardware GPU', software ? `no (${info.webglRenderer || 'no WebGL'})` : 'yes', 'yes', !software);
     if (!software) {
       check(
-        'display rate (idle page)',
-        `${display.hz.toFixed(1)} Hz`,
+        'display refresh (idle page, vsync-count fit)',
+        `${display.hz.toFixed(2)} Hz (median ${display.medianHz.toFixed(1)} Hz, ${(100 * display.missedFraction).toFixed(1)} % of intervals span > 1 vsync, jitter p95 ${display.jitterMs.p95.toFixed(2)} ms)`,
         '≥ 59 Hz (60 fps needs a 60 Hz display)',
         display.hz >= 59,
       );
@@ -369,7 +383,9 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
       display: {
         hz: display.hz,
         periodMs: display.periodMs,
+        medianHz: display.medianHz,
         missedFraction: display.missedFraction,
+        jitterMs: display.jitterMs,
         rafIntervalsMs: display.intervals,
       },
       loadedMainThreadRaf: {
@@ -418,7 +434,12 @@ function markdown(r: {
   readonly browser: { readonly version: string; readonly headed: boolean };
   readonly gpu: GpuInfo;
   readonly viewportBackend: string | null;
-  readonly display: { readonly hz: number };
+  readonly display: {
+    readonly hz: number;
+    readonly medianHz: number;
+    readonly missedFraction: number;
+    readonly jitterMs: Dist;
+  };
   readonly draws: { readonly count: number; readonly fps: number; readonly intervalsMs: Dist };
   readonly present: {
     readonly received: number;
@@ -436,7 +457,7 @@ function markdown(r: {
   const lines = [
     `## Studio 3D preview, 1 M pixels: ${r.scenario} — ${r.pass ? 'PASS' : 'FAIL'}${r.software ? ' (software renderer: reported only)' : ''}`,
     '',
-    `Chromium ${r.browser.version} (${r.browser.headed ? 'headed' : 'headless'}) on ${r.platform}; WebGL renderer **${r.gpu.webglRenderer || 'n/a'}** (${r.gpu.webglVendor || 'n/a'}); WebGPU ${r.gpu.webgpu === null ? 'not exposed' : r.gpu.webgpu.available ? `${r.gpu.webgpu.vendor} ${r.gpu.webgpu.architecture} ${r.gpu.webgpu.description}`.trim() + (r.gpu.webgpu.isFallbackAdapter ? ' (fallback adapter)' : '') : 'no adapter'}; viewport backend \`${r.viewportBackend ?? 'n/a'}\`; display ${r.display.hz.toFixed(1)} Hz`,
+    `Chromium ${r.browser.version} (${r.browser.headed ? 'headed' : 'headless'}) on ${r.platform}; WebGL renderer **${r.gpu.webglRenderer || 'n/a'}** (${r.gpu.webglVendor || 'n/a'}); WebGPU ${r.gpu.webgpu === null ? 'not exposed' : r.gpu.webgpu.available ? `${r.gpu.webgpu.vendor} ${r.gpu.webgpu.architecture} ${r.gpu.webgpu.description}`.trim() + (r.gpu.webgpu.isFallbackAdapter ? ' (fallback adapter)' : '') : 'no adapter'}; viewport backend \`${r.viewportBackend ?? 'n/a'}\`; display ${r.display.hz.toFixed(2)} Hz (idle-page rAF, vsync-count fit; median ${r.display.medianHz.toFixed(1)} Hz; ${(100 * r.display.missedFraction).toFixed(1)} % of idle intervals span more than one vsync; timestamp jitter p95 ${r.display.jitterMs.p95.toFixed(2)} ms)`,
     '',
     '| Draws | Draw fps | Interval p50 / p95 / p99 / max (ms) | Decoded/s | Wire/s | Viewport GPU ms | Upload ms | Main lag p95 (ms) |',
     '|---:|---:|---|---:|---:|---:|---:|---:|',
