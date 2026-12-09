@@ -268,6 +268,50 @@ describe('createTauriDesktopHost', () => {
     expect(quits).toEqual([true]);
   });
 
+  it('waits for the status listener before reading, and prefers an event that raced the reply', async () => {
+    let answer: (v: unknown) => void = () => undefined;
+    const f = fakeIpc();
+    f.defer();
+    const host = createTauriDesktopHost({
+      ...f.ipc,
+      invoke: (cmd, args) =>
+        cmd === 'engine_status'
+          ? new Promise((resolve) => {
+              f.invoked.push({ cmd, args });
+              answer = resolve;
+            })
+          : f.ipc.invoke(cmd, args),
+    });
+    const events: SidecarStatus[] = [];
+    host.onStatus((s) => events.push(s));
+    const read = host.status();
+    await Promise.resolve();
+    // The listener is not registered yet, so nothing is read: a transition emitted now would
+    // reach neither the reply nor a listener.
+    expect(f.invoked.filter((c) => c.cmd === 'engine_status')).toHaveLength(0);
+    f.flushListen();
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    expect(f.invoked.filter((c) => c.cmd === 'engine_status')).toHaveLength(1);
+    // The shell read `probing`, then attached and emitted the event before the reply landed.
+    const attached = {
+      state: 'attached',
+      url: 'ws://127.0.0.1:7/ws',
+      pid: 9,
+      spawned_by_us: true,
+      project: null,
+      safe_mode: false,
+    };
+    f.emit(DESKTOP_EVENTS.sidecar, { event: { type: 'attached' }, status: attached });
+    answer({ state: 'probing' });
+    expect((await read).state).toBe('attached');
+    expect(events.map((e) => e.state)).toEqual(['attached']);
+    // With no event in flight the reply is returned as is.
+    const again = host.status();
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    answer({ state: 'stopped', code: 0 });
+    expect((await again).state).toBe('stopped');
+  });
+
   it('unsubscribes even before the shell confirmed the listener', async () => {
     const f = fakeIpc();
     f.defer();
