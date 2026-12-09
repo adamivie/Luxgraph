@@ -24,6 +24,7 @@ import {
   type GroupRef,
   isCtlSlotsMsg,
   isDiagMsg,
+  isDocResetMsg,
   isDocPatch,
   isEngineStatus,
   isGesturePreemptedMsg,
@@ -226,6 +227,10 @@ export function connectEngineSync(opts: EngineSyncOptions): EngineSync {
             st.setConnError('doc.patch: malformed params');
             client.resync('gap');
           }
+          return;
+        case 'doc.reset':
+          // The resync itself is the client's; here the document generation moves on.
+          if (isDocResetMsg(params)) st.noteDocReset(params.reason);
           return;
         case 'diag':
           if (isDiagMsg(params)) st.setDiagnostics(params.epoch, params.rev, params.diagnostics);

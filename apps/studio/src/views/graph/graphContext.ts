@@ -56,10 +56,26 @@ export function graphStoreFor(services: ShellServices): GraphEditorStore {
       if (next.snap !== prev.snap) services.prefs.set(PREF_SNAP, next.snap);
       if (next.showMinimap !== prev.showMinimap) services.prefs.set(PREF_MINIMAP, next.showMinimap);
     });
+    followDocument(services.store, store);
     editorStores.set(services, store);
     s = store;
   }
   return s;
+}
+
+/**
+ * Keeps an editor store's per-document state with the document it named: when the engine
+ * replaces the document (`docGeneration`: a project open, new or recover from any client),
+ * the selection and the rest are cleared (C1 verification §6.9: the canvas kept the old
+ * selection after a reopen). Returns the unsubscribe.
+ */
+export function followDocument(
+  app: { readonly subscribe: (fn: (s: { docGeneration: number }, p: { docGeneration: number }) => void) => () => void },
+  editor: GraphEditorStore,
+): () => void {
+  return app.subscribe((next, prev) => {
+    if (next.docGeneration !== prev.docGeneration) editor.getState().resetForDocument();
+  });
 }
 
 /** Selector over this window's editor store. */

@@ -158,6 +158,13 @@ export interface GraphEditorActions {
   readonly enter: (host: EntityId) => void;
   /** Breadcrumb pop to `depth` (0 = root graph). */
   readonly exitTo: (depth: number) => void;
+  /**
+   * The engine replaced the document (a project open, new or recover, `docGeneration`):
+   * forget everything that named its entities — selection, hover, interaction, palette, pins,
+   * recent edits and the focused instance. The target and the view stay; a target that no
+   * longer exists is handled by the mode as before (C1 verification §6.9).
+   */
+  readonly resetForDocument: () => void;
   readonly setViewport: (v: Viewport, at: number) => void;
   readonly setViewportSize: (w: number, h: number) => void;
   readonly select: (
@@ -269,6 +276,15 @@ export function createGraphEditorStore(initial?: Partial<GraphEditorState>): Gra
         const d = Math.max(0, Math.min(t.chain.length, Math.floor(depth)));
         if (d === t.chain.length) return;
         set({ ...levelReset, target: { root: t.root, chain: t.chain.slice(0, d) } });
+      },
+      resetForDocument: () => {
+        set({
+          ...levelReset,
+          hoverNodeSince: 0,
+          pinned: new Set(),
+          recentlyEdited: new Map(),
+          focusedInstance: { kind: 'auto' },
+        });
       },
       setViewport: (v, at) => {
         if (!Number.isFinite(v.x) || !Number.isFinite(v.y)) return;

@@ -325,6 +325,10 @@ test('subgraph enter/edit/exit, graph preset save + recall, save, reopen and eng
   await expect(canvasOf(page)).toBeVisible();
   await expect(page.locator(`[aria-roledescription="node"][data-node="${host}"]`)).toBeVisible();
   await expect(page.getByRole('button', { name: /^Recall preset Warm/ })).toBeVisible();
+  // A reopen is another document: the canvas does not keep the old selection (C1 §6.9).
+  await expect(card(page, 'Rainbow')).toBeVisible();
+  await expect(card(page, 'Rainbow')).not.toHaveAttribute('aria-label', /, selected/);
+  await expect(page.getByRole('textbox', { name: 'Node label' })).toHaveCount(0);
 
   // Restart the engine under the open editor: it reconnects to the saved graph, and the
   // thumbnails are live again (their taps reopen on the new engine).
