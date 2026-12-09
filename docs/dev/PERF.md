@@ -68,7 +68,12 @@ Per scenario, for the measured window (and separately for the warm-up):
 | `deadlines` | grid deadlines in the window: ticks + deadlines skipped by a pacer resync |
 | `missed` | `skipped` + `missed_slow_tick` (the tick took longer than a period) + `missed_late_wake` (lateness + tick > period with a tick shorter than a period: the OS woke the thread late). Frame *k* is due by the next deadline, as in the `gpu_rt` edit storm |
 | `held` | ticks that presented the previous GPU frame (`FrameFlags::GPU_HELD`): the newest master download had not completed. Render never waits for the GPU (01 §8.4), so this is how a GPU slower than 60 Hz shows up |
+| `gpu_behind` | ticks that submitted no GPU work because every master download was still in flight (backpressure, `FrameFlags::GPU_BEHIND`). Such a tick has nothing new to present, so it is also held |
 | `fresh_fps` | `(ticks − held) / seconds`: the rate of new frames reaching the colour pass |
+| `gpu_section_ms` | host wall time of the GPU tick's sections: `controls` (control parts, CPU partitions such as `gen.fire` and CPU-fallback instances with their uploads), `encoder` (command-encoder creation), `record` (graphs, mixer, readback copies), `submit`, `consume` (download consume and unpack, meters, taps) |
+| `gpu_dispatches`, `gpu_passes` | compute dispatches and passes recorded per tick (one compute pass holds every untimed dispatch; copies, clears and render passes add the rest) |
+| `gpu_latency_2` | ticks that presented at 2 frames of readback latency (the rest at 1). The latency adapts: it rises to 2 when the frame of 1 tick ago had not completed, and relaxes to 1 after a streak of early completions |
+| `gpu_done_age` | master downloads by the number of ticks between their submit and the first poll that saw them complete: `[1, 2, 3, ≥4]`. Ages above the latency in use are frames the GPU finished too late to present, which is what `held` counts; this field says how late |
 | `tick_ms` | the whole Render tick on the CPU (swap, events, controls, GPU encoder recording + submit, colour pass, output encode, publish). `graphs_ms` and `color_ms` split out the graph/GPU and colour+encode phases |
 | `wake_late_ms` | how late the pacer woke the thread |
 | `gpu_ms` | timestamp-query span of a GPU frame (from a frame a few ticks back) |
@@ -111,6 +116,18 @@ Why these values:
 
 Exit status: 0 when every check of every scenario passed (and the adapter requirement held),
 1 otherwise, 5 when a project cannot be loaded.
+
+### What the hosted runners expose
+
+* **macOS (`macos-15`, arm64, 3 CPUs)**: the GPU is the **Apple Paravirtual device** (Metal,
+  `IntegratedGpu`, vendor/device 0, no timestamp queries), so it is classed `Virtual`. The
+  GPU frame time cannot be measured there (`gpu_ms` is n/a); `gpu_done_age` stands in for it.
+* **Windows (`windows-latest`)**: only the **Microsoft Basic Render Driver** (WARP, DX12,
+  class `Software`) behind Hyper-V video. The bench probes it and records it as not measured.
+* **Linux**: no GPU.
+
+None of these is dedicated GPU hardware, so the **hardware** column above has never been
+exercised in CI. The numbers taken so far are in M1d-VERIFICATION.md §C.
 
 ### Local reference (software, not GPU evidence)
 
@@ -166,6 +183,10 @@ Chromium gets `--ignore-gpu-blocklist --enable-gpu-rasterization --enable-unsafe
 (and `--use-angle=metal` on macOS). Flags are not trusted: the spec reads the unmasked WebGL
 renderer string and the WebGPU adapter info and classifies the run as software when the
 renderer is SwiftShader, llvmpipe/lavapipe, softpipe, WARP, "basic render" or "software".
+Any other renderer counts as a GPU; `gpuClass` says whether it is `virtual` (a paravirtual,
+virgl, virtio, VMware SVGA or Parallels renderer, as the engine's `GpuContext::is_virtual`)
+or `hardware`. `LUX_GPU_PERF_REQUIRE_HARDWARE=1` fails software renderers only, so the macOS
+runner's "Apple Paravirtual device" passes it and is reported as `virtual`.
 
 **Report fields**: `gpu` (WebGL vendor/renderer, WebGPU adapter), `viewportBackend`
 (`webgpu` or `webgl2`), `display` (main-thread rAF on an idle page for 10 s before the harness loads: `hz` and
@@ -179,7 +200,10 @@ bias it; `medianHz`; `missedFraction`, the intervals spanning more than one vsyn
 (colour frames received by the viewport, drawn, coalesced; the arrival-to-draw latency
 distribution; frames superseded after waiting longer than 1.25 display periods), `stream` (fixture wire rate,
 decoded frames/s, decode ms), `viewport` (CPU, GPU timer-query and upload ms of the last
-window), `app` (per-frame distributions of viewport frame work, GPU time and decode → draw),
+window), `app` (per-frame distributions of viewport frame work, GPU time and decode → draw;
+`gpuPhasesMs`, the GPU time split into the bulbs pass, bloom, and composite + grid +
+overlays, each from its own timer query; `bulbDraws`, how many frames drew the bulbs as
+point sprites and how many as instanced quads),
 `mainThreadLagMs` (16 ms timer lateness over the window), `checks` (blocking), `presentation`
 (`status` gated / skipped, `environmentCappedHz`, the idle baseline, its checks).
 
@@ -232,6 +256,19 @@ LUX_GPU_PERF_HEADED=1 LUX_GPU_PERF_REQUIRE_HARDWARE=1 LUX_GPU_PERF_PRESENTATION=
 ```
 
 Then attach `gpu-perf-laptop/` to the verification record.
+
+**The bulb pass (WebGL2).** At 1 M pixels the bulbs pass is most of the viewport's GPU time.
+It draws one point sprite per bulb (`drawArrays(POINTS)`, one vertex each) instead of an
+instanced 4-vertex quad, a quarter of the vertex work. The sprite path is used only when the
+largest sprite on screen fits the device's `ALIASED_POINT_SIZE_RANGE`. That bound is
+conservative: the nearest point of each emitter's bounding box, through its transform,
+gives the largest projected radius. A viewport guard band (clip xy scaled down, viewport
+grown by the sprite size) keeps sprites whose centre is off screen from being clipped.
+Otherwise the pass falls back to quads. Both paths take the sprite's UV from `gl_FragCoord`
+against the projected centre, so they render identical pixels. `bulbDraws` in the report
+says which path ran. On the macOS runner's Apple Paravirtual device this took the 1 M-pixel
+stream's GPU time per frame from p95 15.2 / p99 23.2 ms (quads) to p95 10.9 / p99 13.3 ms
+(M1c-C1-VERIFICATION §7).
 
 Locally in this container Chrome 158 renders with SwiftShader (correctly reported as
 software): 1 M points draw at 0.7–0.8 fps, decoded frames still arrive, nothing fails.

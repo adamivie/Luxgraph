@@ -97,7 +97,7 @@ There were no page errors and no console errors in any run.
 | M1c exit: §23.2 Stage and Content scenarios | PASS | `stage.spec.ts`, `graph*.spec.ts` (mock and real) |
 | M1c exit: §7.9 and VD-1…VD-10 on Chromium | PASS | the visual project (50) is green in the pinned container |
 | M1c exit: resolved types and converter glyphs from `graph.types` | PASS | `gpu-06b`, `gpu-07`; `c1-graph.spec.ts` "X2" |
-| M1c exit: 3D preview holds 60 fps with a 1 M-pixel stream on the reference laptop | PARTIAL | the perf specs pass on this 4-core VM with software GL; the reference laptop was not available |
+| M1c exit: 3D preview holds 60 fps with a 1 M-pixel stream on the reference laptop | PARTIAL | the perf specs pass on this 4-core VM with software GL; the reference laptop was not available. 2026-12-09 (§7): on the macOS CI runner's virtualised Metal GPU every per-frame app budget passes with a 1 M-pixel engine stream (GPU p95 10.9 ms, frame work p95 0.5 ms). 60 fps presentation is environment-capped there; dedicated hardware and the laptop are still unmeasured |
 | M1c exit: patch UI round trips (lookup, find, walk pixels) | PASS | `patching.spec.ts` (real) and `output` e2e |
 
 ## 4. Fixes made in this verification
@@ -201,6 +201,9 @@ and the test that fails without it.
 10. **Dev 14.** Still covered by the engine test only.
 11. **Tauri GTK menu.** Still not checked on a real desktop.
 12. **3D preview at 60 fps.** The reference-laptop measurement has still not been taken.
+    On the macOS CI runner (virtualised Metal GPU) the app budgets now pass at 1 M pixels
+    (§7). Presentation at 60 Hz needs a real display: the `studio-presentation` CI job or
+    the laptop run in docs/dev/PERF.md §2.
 13. **GPU feedback on stage topology change. Fixed (F9).** The feedback history follows its
     pixels across a remap on both backends, with CPU/GPU parity across the swap.
 14. **Session listing.** Still open: there is no `session.list` method.
@@ -209,3 +212,42 @@ and the test that fails without it.
     (~237 px). That narrowed the canvas, and the late reveal of the new node panned the view.
     The gutter now has one constant width, open or collapsed. Test: e2e `graph-panels.spec.ts`
     "a diagnostic that opens the gutter does not resize the canvas or move the cards".
+
+## 7. 3D preview performance evidence (2026-12-09)
+
+Branch `claude/gpu-60fps-evidence` (PR #20), commit `988309a`, job `studio 3D preview
+(macos-15)` of `.github/workflows/gpu-perf.yml` (run 48251292563, artifact
+`studio-gpu-perf-macos-15`). Spec `apps/studio/tests/gpu-perf/stage-1m.spec.ts`; method and
+budgets: docs/dev/PERF.md §2.
+
+**Setup.** Headed Chromium 153 on macOS. The WebGL renderer is "ANGLE Metal Renderer: Apple
+Paravirtual device", class `virtual`: a real GPU behind the hypervisor, not dedicated
+hardware. Viewport backend `webgl2`. Input is the 1 M-pixel engine stream at 60 Hz. 20 s
+are measured per scenario; the bulbs are drawn as point sprites in every frame.
+
+| Check (per frame) | Budget | stream | orbit |
+|---|---|---|---|
+| GPU time (timer queries) p95 / p99 | ≤ 12.5 / ≤ 16.7 ms | 10.89 / 13.26 | 9.17 / 10.00 |
+| … bulbs pass p95 / p99 | — | 9.56 / 11.34 | 8.25 / 9.10 |
+| viewport frame work p95 / p99 | ≤ 8.3 / ≤ 16.7 ms | 0.46 / 0.62 | 0.49 / 0.91 |
+| decode → draw p95 / p99 | ≤ 16.7 ms | 4.91 / 6.23 | 5.44 / 12.17 |
+| decoded frames/s | ≥ 55 | 58.0 | 56.0 |
+| main-thread lag p95 | ≤ 12 ms | 8.27 | 8.40 |
+| decode / colour upload per frame | ≤ 8 / ≤ 4 ms | 2.71 / 0.10 | 2.21 / 0.10 |
+| **result** | | **PASS** | **PASS** |
+
+Presentation (reported, not gated on this runner): draw rate 56.9 fps (stream) and
+59.2 fps (orbit). The idle-page display baseline is 59.7 / 60.0 Hz (vsync-count fit),
+with 33 % / 21 % of idle intervals spanning more than one vsync. The runner's virtual
+display, not the app, caps the rate.
+
+**What changed to get here.** Before the change the bulbs pass drew an instanced 4-vertex
+quad per bulb. On the same runner the stream's GPU time was p95 15.18 / p99 23.16 ms (at
+`dc7f9b1`), which fails the budget. It now draws one point sprite per bulb (docs/dev/PERF.md
+§2, "The bulb pass"), with a quad fallback when a sprite could exceed the device point size.
+Both paths render identical pixels: the gradient golden is unchanged, and a local sprite-vs-quad
+comparison differs in 0 pixels.
+
+**Not proven.** No dedicated GPU, and no reference laptop. 60 fps presentation on a real
+60 Hz display has not been run: the gated job needs a self-hosted `gpu-display` runner,
+which does not exist yet.

@@ -42,8 +42,8 @@
  *
  * Under a software renderer only the path is checked (1 M points, frames
  * decoded, no decode errors) and the numbers are reported.
- * `LUX_GPU_PERF_REQUIRE_HARDWARE=1` fails a run that did not get a hardware
- * GPU (CI on GPU runners).
+ * `LUX_GPU_PERF_REQUIRE_HARDWARE=1` fails a run whose renderer is software
+ * (CI on GPU runners); a virtualised GPU is accepted and reported as `virtual`.
  */
 
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -152,6 +152,19 @@ function dist(values: readonly number[]): Dist {
 function isSoftware(info: GpuInfo): boolean {
   const s = `${info.webglRenderer} ${info.webglVendor}`;
   return info.webglRenderer === '' || /swiftshader|llvmpipe|lavapipe|softpipe|software|warp|basic render/i.test(s);
+}
+
+/**
+ * The renderer's class, as the engine bench names adapters (`GpuContext::is_virtual`): a GPU
+ * behind a hypervisor (the macOS runner's "Apple Paravirtual device", virgl, VMware SVGA,
+ * Parallels) is a real GPU but not dedicated hardware, and the report says so.
+ */
+type GpuClass = 'software' | 'virtual' | 'hardware';
+
+function gpuClass(info: GpuInfo): GpuClass {
+  if (isSoftware(info)) return 'software';
+  const s = `${info.webglRenderer} ${info.webglVendor}`;
+  return /paravirtual|virgl|virtio|vmware|svga|parallels/i.test(s) ? 'virtual' : 'hardware';
 }
 
 async function gpuInfo(page: Page): Promise<GpuInfo> {
@@ -353,7 +366,12 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
     check('decode errors', String(decode?.decodeErrors ?? -1), '0', (decode?.decodeErrors ?? -1) === 0);
     check('frames decoded in the window', String(decodedFrames), '≥ 3', decodedFrames >= 3);
     if (requireHardware)
-      check('hardware GPU', software ? `no (${info.webglRenderer || 'no WebGL'})` : 'yes', 'yes', !software);
+      check(
+        'GPU renderer (not software)',
+        software ? `no (${info.webglRenderer || 'no WebGL'})` : `yes, ${gpuClass(info)}`,
+        'hardware or virtual',
+        !software,
+      );
     const presentation: Check[] = [];
     const show = (name: string, value: string, limit: string, pass: boolean): void => {
       presentation.push({ name, value, limit, pass });
@@ -437,6 +455,7 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
       scenario: `stage-1m-${mode}`,
       pass,
       software,
+      gpuClass: gpuClass(info),
       platform: process.platform,
       arch: process.arch,
       ci: process.env['CI'] !== undefined,
@@ -514,6 +533,7 @@ function markdown(r: {
   readonly scenario: string;
   readonly pass: boolean;
   readonly software: boolean;
+  readonly gpuClass: GpuClass;
   readonly platform: string;
   readonly browser: { readonly version: string; readonly headed: boolean };
   readonly gpu: GpuInfo;
@@ -557,7 +577,7 @@ function markdown(r: {
   const lines = [
     `## Studio 3D preview, 1 M pixels: ${r.scenario} — ${r.pass ? 'PASS' : 'FAIL'}${r.software ? ' (software renderer: reported only)' : ''}`,
     '',
-    `Chromium ${r.browser.version} (${r.browser.headed ? 'headed' : 'headless'}) on ${r.platform}; WebGL renderer **${r.gpu.webglRenderer || 'n/a'}** (${r.gpu.webglVendor || 'n/a'}); WebGPU ${r.gpu.webgpu === null ? 'not exposed' : r.gpu.webgpu.available ? `${r.gpu.webgpu.vendor} ${r.gpu.webgpu.architecture} ${r.gpu.webgpu.description}`.trim() + (r.gpu.webgpu.isFallbackAdapter ? ' (fallback adapter)' : '') : 'no adapter'}; viewport backend \`${r.viewportBackend ?? 'n/a'}\`; display ${r.display.hz.toFixed(2)} Hz (idle-page rAF, vsync-count fit; median ${r.display.medianHz.toFixed(1)} Hz; ${(100 * r.display.missedFraction).toFixed(1)} % of idle intervals span more than one vsync; timestamp jitter p95 ${r.display.jitterMs.p95.toFixed(2)} ms)`,
+    `Chromium ${r.browser.version} (${r.browser.headed ? 'headed' : 'headless'}) on ${r.platform}; WebGL renderer **${r.gpu.webglRenderer || 'n/a'}** (${r.gpu.webglVendor || 'n/a'}; class \`${r.gpuClass}\`); WebGPU ${r.gpu.webgpu === null ? 'not exposed' : r.gpu.webgpu.available ? `${r.gpu.webgpu.vendor} ${r.gpu.webgpu.architecture} ${r.gpu.webgpu.description}`.trim() + (r.gpu.webgpu.isFallbackAdapter ? ' (fallback adapter)' : '') : 'no adapter'}; viewport backend \`${r.viewportBackend ?? 'n/a'}\`; display ${r.display.hz.toFixed(2)} Hz (idle-page rAF, vsync-count fit; median ${r.display.medianHz.toFixed(1)} Hz; ${(100 * r.display.missedFraction).toFixed(1)} % of idle intervals span more than one vsync; timestamp jitter p95 ${r.display.jitterMs.p95.toFixed(2)} ms)`,
     '',
     '| Draws | Draw fps | Interval p50 / p95 / p99 / max (ms) | Decoded/s | Wire/s | Viewport GPU ms | Upload ms | Main lag p95 (ms) |',
     '|---:|---:|---|---:|---:|---:|---:|---:|',
