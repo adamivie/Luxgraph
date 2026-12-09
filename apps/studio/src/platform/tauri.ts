@@ -99,6 +99,16 @@ function subscribe(ipc: TauriIpc, event: string, handler: (payload: unknown) => 
   };
 }
 
+/** The page's one listener for sidecar status events (see `sidecarChannel`). */
+interface SidecarChannel {
+  /** Settles once the shell registered the listener. */
+  listening: Promise<void>;
+  /** Status events received so far. */
+  seq: number;
+  last: SidecarStatus | null;
+  readonly subs: Set<(s: SidecarStatus) => void>;
+}
+
 export function createTauriDesktopHost(ipc: TauriIpc = tauriIpc): DesktopHost {
   const call = async (cmd: string, args?: Record<string, unknown>): Promise<unknown> => {
     try {
@@ -109,6 +119,36 @@ export function createTauriDesktopHost(ipc: TauriIpc = tauriIpc): DesktopHost {
     }
   };
 
+  /**
+   * One listener for the sidecar status events, registered on first use and kept for the
+   * page's life. `listen` registers asynchronously: a `status()` read that the shell answers
+   * before the listener exists, followed by a transition (say `attached`) emitted in between,
+   * would lose that transition for good (the window then never connects to its engine).
+   * `status()` therefore waits for `listening`, and `seq` / `last` let it prefer an event
+   * that arrived while its read was in flight.
+   */
+  let sidecar: SidecarChannel | null = null;
+  const sidecarChannel = (): SidecarChannel => {
+    if (sidecar !== null) return sidecar;
+    const ch: SidecarChannel = { listening: Promise.resolve(), seq: 0, last: null, subs: new Set() };
+    ch.listening = ipc
+      .listen(DESKTOP_EVENTS.sidecar, (payload) => {
+        const s = parseNoticeStatus(payload);
+        if (s === null) return;
+        ch.seq += 1;
+        ch.last = s;
+        for (const cb of [...ch.subs]) cb(s);
+      })
+      .then(
+        () => undefined,
+        (err: unknown) => {
+          console.warn(`desktop shell: listening to ${DESKTOP_EVENTS.sidecar} failed`, describeShellError(err).message);
+        },
+      );
+    sidecar = ch;
+    return ch;
+  };
+
   return {
     endpoint: async (): Promise<DesktopEndpoint> => {
       const ep = parseEndpoint(await call('engine_endpoint'));
@@ -116,15 +156,22 @@ export function createTauriDesktopHost(ipc: TauriIpc = tauriIpc): DesktopHost {
       return ep;
     },
     status: async (): Promise<SidecarStatus> => {
+      // Read only once the shell delivers status events to this page: a transition after the
+      // read then arrives as an event, and one that raced the reply wins over it.
+      const ch = sidecarChannel();
+      await ch.listening;
+      const seen = ch.seq;
       const s = parseStatus(await call('engine_status'));
       if (s === null) throw new DesktopError('bad_reply', 'The desktop shell sent an invalid engine status.');
-      return s;
+      return ch.seq !== seen && ch.last !== null ? ch.last : s;
     },
-    onStatus: (cb) =>
-      subscribe(ipc, DESKTOP_EVENTS.sidecar, (payload) => {
-        const s = parseNoticeStatus(payload);
-        if (s !== null) cb(s);
-      }),
+    onStatus: (cb) => {
+      const ch = sidecarChannel();
+      ch.subs.add(cb);
+      return () => {
+        ch.subs.delete(cb);
+      };
+    },
     restart: async (safeMode) => {
       await call('engine_restart', { safeMode });
     },

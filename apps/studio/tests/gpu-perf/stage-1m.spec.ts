@@ -68,6 +68,12 @@ interface PerfWindow {
     readonly frameWork: readonly number[];
     readonly gpuFrames: readonly number[];
     readonly decodeToDraw: readonly number[];
+    readonly gpuPhases: {
+      readonly bulbs: readonly number[];
+      readonly bloom: readonly number[];
+      readonly composite: readonly number[];
+    };
+    readonly bulbDraws: { readonly points: number; readonly quads: number };
     readonly backend: string | null;
     readonly stats: {
       readonly fps: number;
@@ -323,6 +329,15 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
     const frameWork = dist(tail(before.frameWork, after.frameWork));
     const gpuFrame = dist(tail(before.gpuFrames, after.gpuFrames));
     const decodeToDraw = dist(tail(before.decodeToDraw, after.decodeToDraw));
+    const gpuPhases = {
+      bulbs: dist(tail(before.gpuPhases.bulbs, after.gpuPhases.bulbs)),
+      bloom: dist(tail(before.gpuPhases.bloom, after.gpuPhases.bloom)),
+      composite: dist(tail(before.gpuPhases.composite, after.gpuPhases.composite)),
+    };
+    const bulbDraws = {
+      points: after.bulbDraws.points - before.bulbDraws.points,
+      quads: after.bulbDraws.quads - before.bulbDraws.quads,
+    };
     const decode = after.decode;
     const decodedFrames = (decode?.framesDecoded ?? 0) - decodedBefore;
     const decodedFps = decodedFrames / elapsedS;
@@ -461,7 +476,13 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
         uploadMs: after.stats?.uploadMs ?? null,
         framesDroppedLastWindow: after.stats?.framesDropped ?? null,
       },
-      app: { frameWorkMs: frameWork, gpuFrameMs: gpuFrame, decodeToDrawMs: decodeToDraw },
+      app: {
+        frameWorkMs: frameWork,
+        gpuFrameMs: gpuFrame,
+        gpuPhasesMs: gpuPhases,
+        decodeToDrawMs: decodeToDraw,
+        bulbDraws,
+      },
       mainThreadLagMs: lag,
       checks,
       presentation: {
@@ -514,7 +535,14 @@ function markdown(r: {
   readonly stream: { readonly wireFps: number; readonly decodedFps: number };
   readonly viewport: { readonly gpuMs: number | null; readonly uploadMs: number | null };
   readonly mainThreadLagMs: Dist;
-  readonly app: { readonly frameWorkMs: Dist; readonly gpuFrameMs: Dist; readonly decodeToDrawMs: Dist };
+  readonly app: {
+    readonly frameWorkMs: Dist;
+    readonly gpuFrameMs: Dist;
+    readonly gpuPhasesMs: { readonly bulbs: Dist; readonly bloom: Dist; readonly composite: Dist };
+    /** Bulb-pass draws in the window by primitive (point sprites or the quad fallback). */
+    readonly bulbDraws: { readonly points: number; readonly quads: number };
+    readonly decodeToDrawMs: Dist;
+  };
   readonly checks: readonly Check[];
   readonly presentation: {
     readonly status: string;
@@ -543,7 +571,12 @@ function markdown(r: {
     '|---|---:|---:|---:|---:|---:|',
     row('viewport frame work (rAF callback)', r.app.frameWorkMs),
     row('GPU time (timer queries)', r.app.gpuFrameMs),
+    row('… bulbs pass', r.app.gpuPhasesMs.bulbs),
+    row('… bloom', r.app.gpuPhasesMs.bloom),
+    row('… composite + grid + overlays', r.app.gpuPhasesMs.composite),
     row('decode → draw (display wait excluded)', r.app.decodeToDrawMs),
+    '',
+    `Bulb pass primitive: ${String(r.app.bulbDraws.points)} draws as point sprites, ${String(r.app.bulbDraws.quads)} as instanced quads (fallback when a sprite could exceed the device point size).`,
     '',
     ...r.checks.map((c) => `- ${c.pass ? 'pass' : '**FAIL**'}: ${c.name}: ${c.value} (limit ${c.limit})`),
     '',

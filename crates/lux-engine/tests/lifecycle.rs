@@ -14,6 +14,7 @@ use common::{Capture, TempDir, demo_project, golden_project};
 use lux_core::SystemClock;
 use lux_core::time::Epoch;
 use lux_engine::cli::SetArg;
+use lux_engine::params::{resolve_set, set_event};
 use lux_engine::{Engine, EngineOptions, prepare};
 use lux_output::decode::{Decoded, Protocol, decode};
 use lux_recv::{Assembler, Filter};
@@ -215,4 +216,54 @@ fn republish_carries_live_values_into_the_new_epoch() {
     let report = engine.shutdown().unwrap();
     assert_eq!(report.epoch, Epoch(2));
     assert_eq!(report.totals.swaps, 2);
+}
+
+/// A2 deviation 14 hardened: a live value that Control re-sends after a swap can itself be
+/// overtaken by the next swap (two epochs back to back); it must still land.
+#[test]
+fn a_live_value_resent_after_a_swap_survives_the_next_swap() {
+    let cap = Capture::start();
+    let dir = TempDir::new("resend-swap");
+    let project = golden_project(dir.path(), cap.ports, false);
+    let mut opts = EngineOptions::new(&project);
+    opts.arm = true;
+    opts.threads = 2;
+    let prepared = prepare(&opts).unwrap();
+    let doc = prepared.document.clone();
+    let hz = prepared.render_hz;
+    let layout = (*prepared.show().layout).clone();
+    let mut engine = Engine::start(prepared, &opts, Arc::new(SystemClock::new())).unwrap();
+    assert!(engine.wait_for_epoch(Epoch(1), Duration::from_secs(5)));
+    let mut asm = Assembler::new(&layout, &Filter::default()).unwrap();
+    wait_first_pixel(&mut engine, &cap, &mut asm, [102, 51, 0]);
+
+    // Two epochs compiled up front, so they can be installed back to back.
+    let mut compiler = engine.take_compiler().unwrap();
+    let second = compiler.compile(&doc, hz).unwrap();
+    let third = compiler.compile(&doc, hz).unwrap();
+
+    // `live.set` for epoch 1 (noted, then sent) with epoch 2 installed before Control polls:
+    // Render applies the swap first and discards the event (it carries epoch 1).
+    let set = SetArg {
+        path: "/master/intensity".into(),
+        value: serde_json::json!(0.5),
+    };
+    let show1 = engine.show().unwrap();
+    let (slot, value) = resolve_set(&show1, &set).unwrap();
+    engine.record_live(&set.path, &set.value);
+    engine.send(set_event(&show1, slot, value)).unwrap();
+    let Ok(_) = engine.try_install(Box::new(second)) else {
+        panic!("swap ring full")
+    };
+    // The poll that sees Render acknowledge epoch 2 re-sends the value for epoch 2 ...
+    assert!(engine.wait_for_epoch(Epoch(2), Duration::from_secs(5)));
+    // ... and epoch 3 is installed at once, so Render applies that swap before the re-sent
+    // event, which is discarded in turn.
+    let Ok(_) = engine.try_install(Box::new(third)) else {
+        panic!("swap ring full")
+    };
+    assert!(engine.wait_for_epoch(Epoch(3), Duration::from_secs(5)));
+    wait_first_pixel(&mut engine, &cap, &mut asm, [51, 26, 0]);
+    let report = engine.shutdown().unwrap();
+    assert_eq!(report.epoch, Epoch(3));
 }

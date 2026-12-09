@@ -75,6 +75,14 @@ export interface RendererBackend {
    * spec budgets their distribution (docs/dev/PERF.md).
    */
   readonly takeGpuSamplesMs?: () => number[];
+  /** The same frames split by phase (bulbs, bloom, composite + overlays), where measured. */
+  readonly takeGpuPhaseSamplesMs?: () => {
+    readonly bulbs: number[];
+    readonly bloom: number[];
+    readonly composite: number[];
+  };
+  /** Bulb-pass draws since the last call, by primitive (point sprites or the quad fallback). */
+  readonly takeBulbDraws?: () => { readonly points: number; readonly quads: number };
   readonly dispose: () => void;
 }
 

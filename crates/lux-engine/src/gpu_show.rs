@@ -579,6 +579,9 @@ pub struct GpuTickTiming {
     pub latency_frames: u8,
     /// Compute passes recorded into the tick's command buffer.
     pub passes: u32,
+    /// Master downloads first seen complete this tick, by ticks since their submit
+    /// (`[1, 2, 3, ≥4]`; pipelined only). Observed at the tick's poll, before its submit.
+    pub done_age: [u8; 4],
 }
 
 impl GpuTickTiming {
@@ -586,6 +589,36 @@ impl GpuTickTiming {
     /// (graphs, mixer, readback copies); queue submit (plus the wait when synchronous);
     /// download consume, unpack, meters and taps.
     pub const SECTIONS: [&'static str; 5] = ["controls", "encoder", "record", "submit", "consume"];
+}
+
+/// Master downloads that completed since the last call (seen after this tick's poll), by
+/// ticks since their submit: `[1, 2, 3, ≥4]` ([`GpuTickTiming::done_age`]). Downloads complete
+/// in issue order; `observed` is the newest issue number seen complete or already consumed.
+fn observe_completions(
+    ring: &ReadbackRing,
+    observed: &mut u64,
+    delivered: u64,
+    submit_tick: &[u64; 16],
+    tick_no: u64,
+) -> [u8; 4] {
+    let mut ages = [0u8; 4];
+    while *observed < ring.last_seq() {
+        let s = *observed + 1;
+        if s > delivered && !ring.is_mapped(s) {
+            break;
+        }
+        *observed = s;
+        if s <= delivered {
+            // Consumed before an observation could see it: age unknown.
+            continue;
+        }
+        let at = submit_tick.get((s % 16) as usize).copied().unwrap_or(0);
+        let age = tick_no.saturating_sub(at).clamp(1, 4);
+        if let Some(a) = ages.get_mut(usize::try_from(age - 1).unwrap_or(3)) {
+            *a = a.saturating_add(1);
+        }
+    }
+    ages
 }
 
 /// The GPU half of one epoch (see the module docs).
@@ -609,6 +642,13 @@ pub struct GpuShow {
     delivered_seq: u64,
     /// Consecutive ticks at 2 frames whose 1-frame-old download was already complete.
     early_streak: u32,
+    /// Render ticks so far (completion ages, [`GpuTickTiming::done_age`]).
+    tick_no: u64,
+    /// Tick of each master download's submit, by issue number modulo the array length (longer
+    /// than any readback ring).
+    submit_tick: [u64; 16],
+    /// Newest issue number seen complete (or already consumed).
+    observed_seq: u64,
     needed: Box<[bool]>,
     /// `node_tap` bindings (bits, [`crate::node_tap::binding_bit`]) whose primary instance ran
     /// this tick, and those whose preview instance ran in its place (01-10; see
@@ -794,6 +834,7 @@ impl GpuShow {
     /// master frame the colour pass must use (the newest completed download, or the held
     /// frame). RT-safe: no allocation in our code.
     pub fn render(&mut self, t: GpuTick<'_, '_>) -> FrameRef<'_> {
+        self.tick_no += 1;
         if self.ctx.is_lost() {
             // Hold the last good frame; Control recompiles for the CPU (01 §8.4).
             self.stats.lost += 1;
@@ -916,6 +957,17 @@ impl GpuShow {
             });
             self.ring.all_pending()
         };
+        let done_age = if self.latency == Latency::Pipelined {
+            observe_completions(
+                &self.ring,
+                &mut self.observed_seq,
+                self.delivered_seq,
+                &self.submit_tick,
+                self.tick_no,
+            )
+        } else {
+            [0; 4]
+        };
         let (mut dispatches, mut passes, mut t_encoder, mut t_record) = (0, 0, t_cpu, t_cpu);
         if behind {
             self.stats.behind += 1;
@@ -969,6 +1021,10 @@ impl GpuShow {
             );
             if let Some(out) = self.mixer.output() {
                 self.ring.issue_frame(enc.encoder(), out, self.epoch);
+                let seq = self.ring.last_seq();
+                if let Some(slot) = self.submit_tick.get_mut((seq % 16) as usize) {
+                    *slot = self.tick_no;
+                }
             }
             if let (Some(ring), Some(buf)) = (self.meter_ring.as_mut(), self.mixer.meter_buffer()) {
                 ring.issue(enc.encoder(), buf, self.epoch);
@@ -1074,6 +1130,7 @@ impl GpuShow {
             dispatches,
             passes,
             behind,
+            done_age,
             latency_frames: if self.latency == Latency::Pipelined {
                 u8::try_from(self.latency_frames).unwrap_or(u8::MAX)
             } else {
@@ -2224,6 +2281,9 @@ pub fn build(
             latency_frames: 1,
             delivered_seq: 0,
             early_streak: 0,
+            tick_no: 0,
+            submit_tick: [0; 16],
+            observed_seq: 0,
             needed: vec![false; n].into_boxed_slice(),
             tap_primary: 0,
             tap_preview: 0,
