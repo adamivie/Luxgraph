@@ -119,6 +119,8 @@ export interface ThumbView {
   /** False until the first frame (which snaps instead of easing). */
   placed: boolean;
   lastMs: number;
+  /** Lit pixels (any channel above {@link LIT_THRESHOLD}) of the last rasterized frame. */
+  lastLit: number;
   /** Ring of `[t, u0, v0, u1, v1]` lit bounds (u0 = NaN: nothing lit). */
   readonly history: Float64Array;
   head: number;
@@ -141,6 +143,7 @@ export function createThumbView(): ThumbView {
     hh: 0,
     placed: false,
     lastMs: 0,
+    lastLit: 0,
     history: new Float64Array(HISTORY * 5).fill(Number.NaN),
     head: 0,
   };
@@ -149,6 +152,7 @@ export function createThumbView(): ThumbView {
 /** Forgets the framing (a stream that reopened or switched tracks starts from its first frame). */
 export function resetThumbView(view: ThumbView): void {
   view.placed = false;
+  view.lastLit = 0;
   view.history.fill(Number.NaN);
   view.head = 0;
 }
@@ -264,6 +268,7 @@ export function rasterThumb(
 
   // 1. Decode, and the bounds of the lit pixels of this frame.
   let n = 0;
+  let lit = 0;
   let lu0 = Infinity;
   let lv0 = Infinity;
   let lu1 = -Infinity;
@@ -275,6 +280,7 @@ export function rasterThumb(
     const g = rgb[k * 3 + 1] ?? 0;
     const b = rgb[k * 3 + 2] ?? 0;
     if (r <= LIT_THRESHOLD && g <= LIT_THRESHOLD && b <= LIT_THRESHOLD) continue;
+    lit += 1;
     const idx = first + k * d;
     const u = uv[idx * 2] ?? Number.NaN;
     const v = uv[idx * 2 + 1] ?? Number.NaN;
@@ -284,6 +290,8 @@ export function rasterThumb(
     if (v < lv0) lv0 = v;
     if (v > lv1) lv1 = v;
   }
+
+  view.lastLit = lit;
 
   // 2. Lit bounds over the last 500 ms → target window, eased.
   const h = view.history;

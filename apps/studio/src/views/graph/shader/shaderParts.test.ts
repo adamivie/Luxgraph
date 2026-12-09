@@ -13,7 +13,14 @@ import { minimalChange } from './ShaderCodeEditor';
 import { shaderCompletionSource } from './shaderCompletions';
 import { toCmDiagnostics } from './shaderLint';
 import { problemCount } from './ShaderProblems';
-import { searchShaderTemplates, templateDescriptorJson, templateFlavour, templateType } from './templateHits';
+import {
+  searchShaderTemplates,
+  templateDescriptorJson,
+  templateFlavour,
+  templatesOffered,
+  templateType,
+} from './templateHits';
+import { isStatusOf } from './useShaderStatus';
 import { type WgslState, wgslStartState, wgslToken } from './wgslLanguage';
 
 function tokens(lines: readonly string[]): [string, string | null][][] {
@@ -166,6 +173,28 @@ describe('editor helpers', () => {
 });
 
 describe('palette templates', () => {
+  it('are offered inside inline subgraphs when the engine addresses them with `at` (C1 §6.6)', () => {
+    const top = { root: 'g', chain: [] };
+    const inner = { root: 'g', chain: ['h1'] };
+    expect(templatesOffered(top, 'Content', false)).toBe(true);
+    expect(templatesOffered(inner, 'Content', true)).toBe(true);
+    expect(templatesOffered(inner, 'Library', true)).toBe(true);
+    // An engine without `graph.at.v1` cannot create a shader node there.
+    expect(templatesOffered(inner, 'Content', false)).toBe(false);
+    expect(templatesOffered(top, 'Control', true)).toBe(false);
+    expect(templatesOffered(null, 'Content', true)).toBe(false);
+  });
+
+  it('match a build state by node and host chain', () => {
+    const st = { node: 'n', ty: 't', state: 'ok' as const, diagnostics: [] };
+    expect(isStatusOf(st, [], 'n')).toBe(true);
+    expect(isStatusOf(st, ['h'], 'n')).toBe(false);
+    expect(isStatusOf({ ...st, at: ['h'] }, ['h'], 'n')).toBe(true);
+    expect(isStatusOf({ ...st, at: ['h'] }, [], 'n')).toBe(false);
+    expect(isStatusOf({ ...st, at: ['h', 'k'] }, ['h', 'j'], 'n')).toBe(false);
+    expect(isStatusOf(st, [], 'm')).toBe(false);
+  });
+
   it('finds the templates by shader words and keeps flavour order for an empty query', () => {
     const none = new Map();
     expect(searchShaderTemplates('', none).map((h) => h.template.flavour)).toEqual(['field', 'pixel', 'image']);

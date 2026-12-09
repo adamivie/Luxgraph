@@ -148,7 +148,7 @@ test('07 §27.6 test 2: palette → ghost → solid; Field<Color> → Frame wire
   const gutter = page.getByRole('region', { name: 'Graph diagnostics' });
   // An error opens the gutter by itself (it stays collapsed for notes only).
   await expect(gutter.getByRole('button', { name: /Diagnostics/ })).toHaveAttribute('aria-expanded', 'true');
-  await expect(gutter.getByText(/required input "in" is not connected/)).toBeVisible();
+  await expect(gutter.getByText(/required input "in" of "Blur" \(lux\.fx\.blur@1\) is not connected/)).toBeVisible();
 
   // Wire Plasma (Field<Color>) → Blur (Frame) with the pointer: auto Rasterize, ▦ on the edge.
   const from = page.locator('[data-port="n1|out|out"]');
@@ -164,11 +164,115 @@ test('07 §27.6 test 2: palette → ghost → solid; Field<Color> → Frame wire
   const glyph = page.getByLabel(/^Converter .*Rasteri[sz]e/);
   await expect(glyph).toBeVisible();
   await expect(glyph).toContainText('▦');
-  await expect(gutter.getByText(/required input "in" is not connected/)).toHaveCount(0);
+  await expect(gutter.getByText(/required input "in" of "Blur" \(lux\.fx\.blur@1\) is not connected/)).toHaveCount(0);
 
   // The engine side: one edge into the Blur's input.
   const edges = engine.m1a.engine.getAt('/graphs/gs/edges') as Rec;
   expect(Object.values(edges).some((e) => ((e as Rec)['from'] as Rec)['node'] === 'n1')).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test('a diagnostic that opens the gutter does not resize the canvas or move the cards (C1)', async ({
+  page,
+  engine,
+}) => {
+  const errors = trackErrors(page);
+  await connect(page, engine);
+  const canvas = await openGraph(page, 'Source');
+  const gutter = page.getByRole('region', { name: 'Graph diagnostics' });
+  const toggle = gutter.getByRole('button', { name: /Diagnostics/ });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  const plasma = card(page, 'Plasma');
+  await expect(plasma).toBeVisible();
+  const box = async (l: Locator): Promise<{ x: number; y: number; width: number; height: number }> => {
+    const b = await l.boundingBox();
+    if (b === null) throw new Error('no layout box');
+    return b;
+  };
+  const before = await box(canvas);
+
+  // An unwired Blur: its required input is reported (E0103) and the gutter opens by itself.
+  await canvas.focus();
+  await page.keyboard.press('Tab');
+  const palette = page.getByRole('dialog', { name: 'Add node' });
+  await palette.getByRole('combobox', { name: 'Search nodes' }).fill('blur');
+  await expect(page.locator('[data-ghost="lux.fx.blur@1"]')).toBeVisible();
+  await page.keyboard.press('Enter');
+  await expect(card(page, 'Blur')).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(gutter.getByText(/required input "in" of "Blur" \(lux\.fx\.blur@1\) is not connected/)).toBeVisible();
+  const plasmaThen = await box(plasma);
+  // Give a late layout or reveal a few frames to show up: nothing moves any more.
+  await page.waitForTimeout(300);
+  const after = await box(canvas);
+  expect(after.width).toBe(before.width);
+  expect(after.x).toBe(before.x);
+  const plasmaLater = await box(plasma);
+  expect(plasmaLater.x).toBe(plasmaThen.x);
+  expect(plasmaLater.y).toBe(plasmaThen.y);
+  // Wired, the error clears and the gutter collapses: still the same canvas.
+  const from = page.locator('[data-port="n1|out|out"]');
+  const to = card(page, 'Blur').locator('[data-port$="|in|in"]');
+  const a = await box(from);
+  const b = await box(to);
+  await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+  await page.mouse.down();
+  for (let i = 1; i <= 10; i += 1)
+    await page.mouse.move(a.x + ((b.x - a.x) * i) / 10 + a.width / 2, a.y + ((b.y - a.y) * i) / 10 + a.height / 2);
+  await page.mouse.up();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  expect((await box(canvas)).width).toBe(before.width);
+  expect(errors).toEqual([]);
+});
+
+test('the minimap never covers a card or a port: Fit keeps clear of it, a card under it moves it aside (C1)', async ({
+  page,
+  engine,
+}) => {
+  const errors = trackErrors(page);
+  await connect(page, engine);
+  const canvas = await openGraph(page, 'Twelve');
+  // Every port on screen is the topmost element at its own centre (nothing floats over it).
+  const covered = (): Promise<string[]> =>
+    page.evaluate(() => {
+      const c = document.querySelector('[role="application"]')?.getBoundingClientRect();
+      if (c === undefined) return ['no canvas'];
+      return [...document.querySelectorAll<HTMLElement>('[data-port]')]
+        .filter((el) => {
+          const r = el.getBoundingClientRect();
+          const x = r.x + r.width / 2;
+          const y = r.y + r.height / 2;
+          // Off the canvas (panned away) or under its toolbar row: not on screen.
+          if (x < c.x || x > c.right || y < c.y + 48 || y > c.bottom) return false;
+          const top = document.elementFromPoint(x, y);
+          return (
+            top !== null &&
+            !el.contains(top) &&
+            !top.contains(el) &&
+            top.closest('[aria-roledescription="node"]') === null
+          );
+        })
+        .map((el) => el.dataset['port'] ?? '');
+    });
+  await canvas.getByRole('toolbar', { name: 'Canvas view' }).getByRole('button', { name: 'Fit', exact: true }).click();
+  await page.waitForTimeout(400);
+  expect(await covered()).toEqual([]);
+  // Fitted clear of its corner, the minimap is shown and usable.
+  await expect(page.getByRole('img', { name: /^Minimap/ })).toBeVisible();
+
+  // Pan a card into the bottom-right corner: the minimap steps aside, the card's ports stay reachable.
+  const box = await canvas.boundingBox();
+  const t01 = await page.locator('[aria-roledescription="node"][data-node="t01"]').boundingBox();
+  if (box === null || t01 === null) throw new Error('no layout box');
+  await canvas.focus();
+  await page.keyboard.down('Space');
+  await page.mouse.move(t01.x + 10, t01.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width - 120, box.y + box.height - 60, { steps: 8 });
+  await page.mouse.up();
+  await page.keyboard.up('Space');
+  await expect(page.getByRole('img', { name: /^Minimap/ })).toBeHidden();
+  expect(await covered()).toEqual([]);
   expect(errors).toEqual([]);
 });
 

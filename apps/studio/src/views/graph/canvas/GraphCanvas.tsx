@@ -70,10 +70,10 @@ import { useNodeTaps } from '../thumbnails/useNodeTaps';
 import * as css from './canvas.css';
 import { ConverterGlyphOverlay, type WorldGlyph } from './ConverterGlyphs';
 import { type CanvasEvent, type Effect, type HitTarget, step, type StepContext } from './interaction';
-import { Minimap } from './Minimap';
+import { Minimap, MINIMAP_CORNER, minimapCovers } from './Minimap';
 import { anchorWorld, findAnchor, type NodeGeometry } from './nodeGeometry';
 import { NodeLayer } from './NodeLayer';
-import { EMPTY_PERF_VIEW, perfBadges } from '../perf/perfModel';
+import { EMPTY_PERF_VIEW, perfBadges, perfEdgeBadges } from '../perf/perfModel';
 import { usePerfTelemetry } from '../perf/perfStore';
 import { portId, shownType } from './NodeCard';
 import { globalFrameSource } from './frameCoalescer';
@@ -83,7 +83,7 @@ import { buildScene, type Scene } from './scene';
 import { freeSpot, NEW_NODE_SIZE } from './placement';
 import { SpatialIndex } from './spatialIndex';
 import {
-  fitBounds,
+  fitBoundsClear,
   intersects,
   nodeLayerTransform,
   type Rect,
@@ -362,6 +362,8 @@ export function GraphCanvas({
   const perfState = usePerfTelemetry(target);
   const perfView = perfState.enabled ? perfState.view : EMPTY_PERF_VIEW;
   const perf = useMemo(() => perfBadges(perfView, diagnostics.byNode), [perfView, diagnostics.byNode]);
+  // Hidden converter nodes add up on the wire they convert, drawn by its glyph (C1 §6.8).
+  const edgePerf = useMemo(() => perfEdgeBadges(perfView), [perfView]);
 
   // Wires.
   const anchor = useCallback(
@@ -651,14 +653,27 @@ export function GraphCanvas({
     };
   });
 
+  // Framing keeps the graph clear of the minimap's corner when it is shown (Minimap.tsx).
   const frameRect = useCallback(
     (rect: Rect | null): void => {
       const { size: sz } = latest.current;
       if (rect === null || sz.w === 0) return;
-      store.getState().setViewport(fitBounds(rect, sz.w, sz.h), performance.now());
+      const st = store.getState();
+      st.setViewport(fitBoundsClear(rect, sz.w, sz.h, st.showMinimap ? MINIMAP_CORNER : null), performance.now());
     },
     [store],
   );
+
+  // The minimap steps aside while a card is under it (re-checked on pan/zoom, resize and edits).
+  const [minimapYields, setMinimapYields] = useState(false);
+  useEffect(() => {
+    if (!showMinimap || !hasSize) return;
+    const check = (v: Viewport): void => {
+      setMinimapYields(minimapCovers(v, size, (r) => indexed.index.query(r)));
+    };
+    check(viewportSource.get());
+    return viewportSource.subscribe(check);
+  }, [showMinimap, hasSize, size, indexed, viewportSource]);
 
   // Initial view per target: the stored `Graph.ui` viewport, else fit everything.
   const fitted = useRef<string | null>(null);
@@ -1154,7 +1169,8 @@ export function GraphCanvas({
         if (n === undefined || g === undefined) return;
         const at: readonly [number, number] =
           d === 'out' ? [n.pos[0] + g.w + 80, n.pos[1]] : [n.pos[0] - 300, n.pos[1]];
-        st.openPalette(at, { node, port: { dir: d, key: k } });
+        // Like Tab: the nearest free spot to that point, never on top of a card (C1 §6.2).
+        openPaletteFree(at, { node, port: { dir: d, key: k } });
         return;
       }
       if (focused !== null && targetEl.getAttribute('data-node') === focused) {
@@ -1318,6 +1334,7 @@ export function GraphCanvas({
         preview={previewGlyph}
         onOpen={setInspecting}
         menu={glyphMenu}
+        perf={edgePerf}
       />
       <div className={css.overlay} aria-hidden="true">
         {marquee !== null && (
@@ -1461,6 +1478,7 @@ export function GraphCanvas({
           }}
         >
           <Minimap
+            yielded={minimapYields}
             blocks={blocks}
             bounds={index.bounds()}
             viewport={viewportSource}

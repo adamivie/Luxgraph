@@ -6,16 +6,20 @@
  * (conversion details + "Materialize"); the context menu (right click,
  * Shift+F10) offers "Materialize converter" directly (M1c-C1 X2). Buttons,
  * so they are keyboard reachable: "Converter {labels} on wire {from} → {to}".
+ * With the perf overlay on, the cost of the hidden converter nodes of a wire
+ * shows as a heat pill right of its glyph (C1 §6.8).
  *
  * Owner: nodeeditor agent (M1c-C1; canvas agent in B2).
  */
 
-import { memo, type ReactElement, useCallback, useSyncExternalStore } from 'react';
+import { Fragment, memo, type ReactElement, useCallback, useSyncExternalStore } from 'react';
 
 import { type AutoConverterName, chainGlyph, type EntityId } from '@/model';
 import { type MenuItem, useContextMenu } from '@/shell';
 
 import { type Viewport } from '../graphEditorStore';
+import * as perfCss from '../perf/perf.css';
+import { type PerfBadgeModel } from '../perf/perfModel';
 import * as css from './canvas.css';
 import { intersects, type Rect, type ViewportSource, visibleWorld, worldToScreen } from './viewportMath';
 
@@ -29,8 +33,15 @@ export interface ConverterGlyph {
   readonly description: string;
 }
 
+/** Converter-edge cost pills by edge id (perf overlay on; C1 §6.8). */
+export type EdgePerf = ReadonlyMap<EntityId, PerfBadgeModel>;
+
+const NO_EDGE_PERF: EdgePerf = new Map();
+
 export interface ConverterGlyphsProps {
   readonly glyphs: readonly ConverterGlyph[];
+  /** Cost of each wire's hidden converter nodes (empty: overlay off). */
+  readonly perf?: EdgePerf | undefined;
   readonly onOpen: (edge: EntityId) => void;
   /** Context menu items of a glyph (Open wire, Materialize converter); none: no menu. */
   readonly menu?: ((edge: EntityId) => readonly MenuItem[]) | undefined;
@@ -72,12 +83,41 @@ function GlyphButton({
   );
 }
 
-function ConverterGlyphsImpl({ glyphs, onOpen, menu, preview = null }: ConverterGlyphsProps): ReactElement {
+/** The cost pill of a wire's hidden converters, right of its glyph. */
+function EdgeCost({ g, model }: { readonly g: ConverterGlyph; readonly model: PerfBadgeModel }): ReactElement {
+  return (
+    <span
+      className={perfCss.edgePill[model.heat]}
+      role="img"
+      data-perf-edge={g.edge}
+      data-perf-badge={model.heat}
+      style={{ transform: `translate(${String(g.x)}px, ${String(g.y)}px)` }}
+      aria-label={`Converter ${g.description} cost ${model.text}: ${model.detail}`}
+      title={model.detail}
+    >
+      {model.text}
+    </span>
+  );
+}
+
+function ConverterGlyphsImpl({
+  glyphs,
+  perf = NO_EDGE_PERF,
+  onOpen,
+  menu,
+  preview = null,
+}: ConverterGlyphsProps): ReactElement {
   return (
     <div className={css.glyphLayer}>
-      {glyphs.map((g) => (
-        <GlyphButton key={g.edge} g={g} onOpen={onOpen} menu={menu} />
-      ))}
+      {glyphs.map((g) => {
+        const cost = perf.get(g.edge);
+        return (
+          <Fragment key={g.edge}>
+            <GlyphButton g={g} onOpen={onOpen} menu={menu} />
+            {cost !== undefined && <EdgeCost g={g} model={cost} />}
+          </Fragment>
+        );
+      })}
       {preview !== null && (
         <span
           className={css.glyph}
@@ -124,6 +164,7 @@ export interface ConverterGlyphOverlayProps {
   readonly onOpen: (edge: EntityId) => void;
   readonly menu?: ConverterGlyphsProps['menu'];
   readonly preview?: ConverterGlyphsProps['preview'];
+  readonly perf?: EdgePerf | undefined;
 }
 
 /**
@@ -137,6 +178,7 @@ export function ConverterGlyphOverlay({
   onOpen,
   menu,
   preview = null,
+  perf,
 }: ConverterGlyphOverlayProps): ReactElement {
   const subscribe = useCallback(
     (fn: () => void) =>
@@ -149,7 +191,7 @@ export function ConverterGlyphOverlay({
   const snapshot = useCallback(() => (empty ? null : viewport.get()), [empty, viewport]);
   const v = useSyncExternalStore(subscribe, snapshot, snapshot);
   const placed = v === null || size.w === 0 ? NO_GLYPHS : placeGlyphs(glyphs, v, size);
-  return <ConverterGlyphs glyphs={placed} preview={preview} onOpen={onOpen} menu={menu} />;
+  return <ConverterGlyphs glyphs={placed} perf={perf} preview={preview} onOpen={onOpen} menu={menu} />;
 }
 
 const NO_GLYPHS: readonly ConverterGlyph[] = [];

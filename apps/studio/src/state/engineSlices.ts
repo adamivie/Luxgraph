@@ -51,6 +51,14 @@ export interface ConnSlice {
 
 export interface DocSlice {
   readonly doc: DocState;
+  /**
+   * Bumped whenever the engine replaces the document with another one (`doc.reset` for a
+   * project open, new or recover, from any client; not a `lag` resync of the same document).
+   * Per-document UI state (canvas selection, pins) follows it (C1 verification §6.9).
+   */
+  readonly docGeneration: number;
+  /** A `doc.reset` arrived with `reason`. */
+  readonly noteDocReset: (reason: string) => void;
   /** Applies one frame's batch of patches in ONE commit (07 §4.4). */
   readonly applyServerPatches: (msgs: readonly DocPatch[], opts: ApplyOptions) => PatchOutcome;
   readonly resetFromSnapshot: (rev: DocRev, doc: unknown) => void;
@@ -104,6 +112,10 @@ export const createEngineSlices: StateCreator<EngineSlices, [], [], EngineSlices
   },
 
   doc: initialDocState,
+  docGeneration: 0,
+  noteDocReset(reason) {
+    if (reason !== 'lag') set((s) => ({ docGeneration: s.docGeneration + 1 }));
+  },
   applyServerPatches(msgs, opts) {
     const { state, outcome } = applyPatchMessages(get().doc, msgs, opts);
     if (state !== get().doc) set({ doc: state });

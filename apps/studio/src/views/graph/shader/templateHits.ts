@@ -28,6 +28,7 @@ import {
 } from '@/model';
 import { type ShellServices, useServices } from '@/shell';
 
+import { GRAPH_FEATURES, useGraphFeature } from '../graphFeatures';
 import { reflectRequest } from './useShaderReflect';
 
 /** Type ref prefix of a template hit (palette only; never reaches the engine). */
@@ -150,9 +151,14 @@ export function useShaderTemplateDescriptors(): ReadonlyMap<ShaderFlavour, NodeD
   return new Map([...reflected].map(([f, r]) => [f, r.descriptor]));
 }
 
-/** Templates are offered where a shader node can be created: a document graph that is not a Control graph. */
-export function templatesOffered(target: GraphTarget | null, context: GraphKind): boolean {
-  return target !== null && target.chain.length === 0 && context !== 'Control';
+/**
+ * Templates are offered where a shader node can be created: any graph that is
+ * not a Control graph, inside an inline subgraph too when the engine addresses
+ * graph commands with `at` (`graph.at.v1`, M1c-C1 X1 / §6.6: the shader node
+ * is then created, edited and reported there like at the top level).
+ */
+export function templatesOffered(target: GraphTarget | null, context: GraphKind, nativeAt: boolean): boolean {
+  return target !== null && context !== 'Control' && (target.chain.length === 0 || nativeAt);
 }
 
 /**
@@ -165,7 +171,8 @@ export function useCatalogueWithTemplates(
   context: GraphKind,
 ): NodeCatalogue {
   const reflected = useReflectedTemplates();
-  if (!templatesOffered(target, context) || reflected.size === 0) return catalogue;
+  const nativeAt = useGraphFeature(GRAPH_FEATURES.at);
+  if (!templatesOffered(target, context, nativeAt) || reflected.size === 0) return catalogue;
   return withTemplates(catalogue, reflected);
 }
 
