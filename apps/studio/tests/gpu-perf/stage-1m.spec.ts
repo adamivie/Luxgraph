@@ -21,7 +21,8 @@
  * Budgets apply on a hardware GPU (the renderer string is not SwiftShader,
  * llvmpipe, WARP or "software"): 60 fps needs a display of at least 59 Hz, a
  * mean draw rate ≥ 57 fps with draw intervals p95 ≤ 20 ms (orbit), the stream
- * decoded at ≥ 55 frames/s and drawn at ≥ 55 fps (stream), main-thread lag
+ * decoded at ≥ 55 frames/s and drawn at ≥ 95 % of min(60, decoded rate)
+ * (stream: the fixture's delivery bounds what can be drawn), main-thread lag
  * p95 ≤ 12 ms (07 §23.2), decode ≤ 8 ms and colour upload ≤ 4 ms per frame.
  * Under a software renderer only the path is checked (1 M points, frames
  * decoded, no decode errors) and the numbers are reported.
@@ -215,6 +216,11 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
   const requireHardware = process.env['LUX_GPU_PERF_REQUIRE_HARDWARE'] === '1';
   const engine: PerfStreamServer = await startPerfStreamServer(PIXELS);
   try {
+    // The display rate, measured on an idle page before the harness loads: under the 1 M-pixel
+    // load the main thread's own rAF misses frames, which says nothing about the display. The
+    // loaded main-thread rAF rate is recorded too (not judged).
+    await page.setContent('<!doctype html><title>display</title>');
+    const display = await displayHz(page, 3000);
     const q = `engine=${encodeURIComponent(engine.url)}&token=perf${mode === 'orbit' ? '&orbit=1' : ''}`;
     await page.goto(`/__perf/stage?${q}`);
     const readout = page.getByTestId('perf-readout');
@@ -226,7 +232,7 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
       .poll(async () => (await report(page)).samples.length, { timeout: 120_000 })
       .toBeGreaterThan(software ? 0 : 4);
     await page.waitForTimeout(warmupS * 1000);
-    const display = await displayHz(page, 2000);
+    const loadedRaf = await displayHz(page, 2000);
 
     const before = await report(page);
     const wireBefore = engine.framesSent();
@@ -261,7 +267,12 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
     if (requireHardware)
       check('hardware GPU', software ? `no (${info.webglRenderer || 'no WebGL'})` : 'yes', 'yes', !software);
     if (!software) {
-      check('display rate', `${display.hz.toFixed(1)} Hz`, '≥ 59 Hz (60 fps needs a 60 Hz display)', display.hz >= 59);
+      check(
+        'display rate (idle page)',
+        `${display.hz.toFixed(1)} Hz`,
+        '≥ 59 Hz (60 fps needs a 60 Hz display)',
+        display.hz >= 59,
+      );
       if (mode === 'orbit') {
         check(
           'draw rate',
@@ -271,7 +282,16 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
         );
         check('draw interval p95', `${draws.p95.toFixed(2)} ms`, '≤ 20 ms', draws.p95 <= 20);
       } else {
-        check('draw rate', `${drawFps.toFixed(2)} fps`, '≥ 55 fps', drawFps >= 55);
+        // The viewport draws each arriving frame at the next display frame; two frames landing in
+        // one display frame are coalesced (only the newest is drawn). Drawn frames must keep up
+        // with the decoded stream, whose own rate is the fixture's delivery (checked below).
+        const want = 0.95 * Math.min(TARGET_FPS, decodedFps);
+        check(
+          'draw rate vs decoded stream',
+          `${drawFps.toFixed(2)} fps drawn, ${decodedFps.toFixed(2)} decoded/s`,
+          `≥ 95 % of min(60, decoded) = ${want.toFixed(2)} fps`,
+          drawFps >= want,
+        );
       }
       check('decoded frames/s', decodedFps.toFixed(2), '≥ 55', decodedFps >= 55);
       check('main-thread lag p95', `${lag.p95.toFixed(2)} ms`, '≤ 12 ms', lag.p95 <= 12);
@@ -299,6 +319,7 @@ async function scenario(page: Page, browserVersion: string, mode: 'stream' | 'or
       warmupS,
       measuredS: elapsedS,
       display: { hz: display.hz, rafIntervalsMs: display.intervals },
+      loadedMainThreadRaf: { hz: loadedRaf.hz, intervalsMs: loadedRaf.intervals },
       draws: { count: intervals.length, fps: drawFps, intervalsMs: draws },
       statsWindowsFps: windows,
       stream: { wireFps, decodedFps, decodeMs: decode?.decodeMs ?? null, keyframeRequests: decode?.keyframeRequests },

@@ -166,7 +166,7 @@ renderer string and the WebGPU adapter info and classifies the run as software w
 renderer is SwiftShader, llvmpipe/lavapipe, softpipe, WARP, "basic render" or "software".
 
 **Report fields**: `gpu` (WebGL vendor/renderer, WebGPU adapter), `viewportBackend`
-(`webgpu` or `webgl2`), `display.hz` (main-thread rAF median), `draws` (count, fps and the
+(`webgpu` or `webgl2`), `display.hz` (main-thread rAF median on an idle page), `loadedMainThreadRaf` (the same under the 1 M-pixel load, recorded only), `draws` (count, fps and the
 draw-to-draw interval distribution from the viewport worker), `stream` (fixture wire rate,
 decoded frames/s, decode ms), `viewport` (CPU, GPU timer-query and upload ms of the last
 window), `mainThreadLagMs` (16 ms timer lateness over the window), `checks`.
@@ -176,10 +176,10 @@ decoded and nothing fails to decode):
 
 | Check | Limit |
 |---|---|
-| display rate | ≥ 59 Hz (60 fps cannot be shown on a slower display; the run then fails rather than claims) |
+| display rate (main-thread rAF on an idle page, before the harness loads) | ≥ 59 Hz (60 fps cannot be shown on a slower display; the run then fails rather than claims) |
 | orbit: draw rate | ≥ 57 fps (95 % of 60) |
 | orbit: draw interval p95 | ≤ 20 ms (1.2 frames) |
-| stream: draw rate | ≥ 55 fps |
+| stream: draw rate | ≥ 95 % of min(60, decoded frames/s): each arriving frame is drawn at the next display frame, two frames in one display frame are coalesced, so the fixture's delivery rate bounds the draw rate |
 | decoded frames/s | ≥ 55 |
 | main-thread lag p95 | ≤ 12 ms (07 §23.2) |
 | decode per frame | ≤ 8 ms (07 §27.8) |
