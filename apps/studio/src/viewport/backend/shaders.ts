@@ -74,18 +74,24 @@ uniform float u_bulbScale;
 uniform float u_exposure;
 uniform vec3 u_unlit;
 uniform int u_pick;
+/** 1: one point sprite per bulb (drawArrays POINTS), else a 4-corner instanced quad. */
+uniform int u_points;
+/** Sprites: clip x/y scale of the guard-band viewport (bulbSprites.ts). */
+uniform vec2 u_guard;
 layout(location = 0) in vec2 a_corner;
-out vec2 v_uv;
 out vec3 v_col;
 flat out int v_pixel;
+/** The bulb's centre in framebuffer pixels and the half-size of its square (quad or sprite). */
+flat out vec3 v_sprite;
 
 vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
 
 void main() {
-  int k = gl_InstanceID * u_step;
+  int k = (u_points == 1 ? gl_VertexID : gl_InstanceID) * u_step;
   int p = u_first + k * u_decimate;
   v_pixel = p;
-  v_uv = a_corner;
+  gl_PointSize = 1.0;
+  v_sprite = vec3(0.0, 0.0, 1.0);
   if (p >= u_len) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); v_col = vec3(0.0); return; }
   uint e;
   vec3 pos = worldPos(p, e);
@@ -106,18 +112,29 @@ void main() {
   col *= max(0.2, min(1.0, (trueR * trueR) / (r * r)) );
   float quad = u_pick == 1 ? r : r * 2.6;
   v_col = col;
+  v_sprite = vec3((clip.xy / clip.w * 0.5 + 0.5) * u_viewport, quad);
+  if (u_points == 1) {
+    // The same square as the quad: centre at the projected bulb, side 2 × quad pixels.
+    gl_PointSize = quad * 2.0;
+    gl_Position = vec4(clip.xy * u_guard, clip.zw);
+    return;
+  }
   gl_Position = clip + vec4(a_corner * quad * 2.0 / u_viewport * (u_ortho == 1 ? 1.0 : clip.w), 0.0, 0.0);
 }
 `;
 
 export const BULB_FS = `${HEADER}
-in vec2 v_uv;
 in vec3 v_col;
 flat in int v_pixel;
+flat in vec3 v_sprite;
 uniform int u_pick;
 out vec4 o;
 void main() {
-  float r = length(v_uv);
+  // UV of the fragment centre in the bulb's square, from its projected centre: the same for a
+  // quad and a sprite (bit for bit), free of the quad's UV interpolation rounding and of
+  // gl_PointCoord's driver-dependent precision.
+  vec2 uv = (gl_FragCoord.xy - v_sprite.xy) / v_sprite.z;
+  float r = length(uv);
   if (u_pick == 1) {
     if (r > 1.0) discard;
     uint id = uint(v_pixel + 1);

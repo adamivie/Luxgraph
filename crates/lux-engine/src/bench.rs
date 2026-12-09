@@ -294,6 +294,9 @@ pub struct Window {
     pub gpu_passes: Dist,
     /// GPU backend: ticks presenting at 2 frames of readback latency (the rest at 1).
     pub gpu_latency_2: u64,
+    /// GPU backend, pipelined: master downloads by the ticks between their submit and the
+    /// first poll that saw them complete (`[1, 2, 3, ≥4]`): how far behind the GPU runs.
+    pub gpu_done_age: [u64; 4],
     /// Seconds covered (deadlines × period).
     pub seconds: f64,
 }
@@ -795,6 +798,9 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
         if s.gpu_latency_frames >= 2 {
             w.gpu_latency_2 += 1;
         }
+        for (acc, n) in w.gpu_done_age.iter_mut().zip(s.gpu_done_age) {
+            *acc += u64::from(n);
+        }
         if s.flags.contains(FrameFlags::DEGRADED) {
             w.degraded += 1;
         }
@@ -974,14 +980,16 @@ pub fn markdown(r: &BenchReport) -> String {
             "Where the tick goes (p50 / p99 ms; host wall time of the GPU tick's sections, then \
              the colour pass):\n"
         );
-        let mut head = String::from("| Scenario | Dispatches | Passes | 2-frame latency ticks |");
+        let mut head = String::from(
+            "| Scenario | Dispatches | Passes | 2-frame latency ticks | Done after 1 / 2 / 3 / ≥4 ticks |",
+        );
         for n in names {
             let _ = write!(head, " {n} |");
         }
         let _ = writeln!(s, "{head} colour |");
         let _ = writeln!(
             s,
-            "|---|---:|---:|---:|{}---:|",
+            "|---|---:|---:|---:|---|{}---:|",
             "---:|".repeat(names.len())
         );
         for sc in &r.scenarios {
@@ -989,9 +997,17 @@ pub fn markdown(r: &BenchReport) -> String {
             if m.gpu_dispatches.n == 0 {
                 continue;
             }
+            let a = m.gpu_done_age;
             let mut row = format!(
-                "| {} | {:.0} | {:.0} | {} |",
-                sc.name, m.gpu_dispatches.p50, m.gpu_passes.p50, m.gpu_latency_2
+                "| {} | {:.0} | {:.0} | {} | {} / {} / {} / {} |",
+                sc.name,
+                m.gpu_dispatches.p50,
+                m.gpu_passes.p50,
+                m.gpu_latency_2,
+                a[0],
+                a[1],
+                a[2],
+                a[3]
             );
             for n in names {
                 if let Some(d) = m.gpu_section_ms.get(n) {
