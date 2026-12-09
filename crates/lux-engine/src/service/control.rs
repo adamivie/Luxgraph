@@ -811,6 +811,7 @@ impl ControlService {
             overlays: Vec::new(),
             show_lock: None,
             node_tap_stalls: Vec::new(),
+            health_issues: Vec::new(),
         })
     }
 

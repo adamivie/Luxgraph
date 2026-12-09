@@ -1,8 +1,9 @@
 //! The GPU colour/output path (04 §5.10, Q-04-9 resolved for M3): pass A (current estimate →
-//! zone sums), the single-workgroup power limiter and pass B (per-IC byte packing with
-//! `atomicOr` into the zero-template output arena), recorded after the mixer into the tick's
-//! encoder. The arena (and the limiter's gains) come back through a readback ring in place of
-//! the master frame, so the CPU neither unpacks the f16 master nor runs the colour pass.
+//! zone and port fuse sums), the single-workgroup power limiter and pass B (per-IC byte
+//! packing with `atomicOr` into the zero-template output arena), recorded after the mixer
+//! into the tick's encoder. The arena (and the limiter's gains and sums, from which the CPU
+//! computes the power meters, 04 §6.5) come back through a readback ring in place of the
+//! master frame, so the CPU neither unpacks the f16 master nor runs the colour pass.
 //!
 //! The kernels (`lux_color::gpu::COLOR_WGSL`) mirror the CPU reference
 //! ([`lux_output::run_color_pass_with`]) operation for operation; `tests/gpu_color_parity.rs`
@@ -20,10 +21,10 @@ use std::sync::Arc;
 
 use lux_color::LimiterState;
 use lux_color::gpu::{
-    COLOR_WGSL, COLOR_WORKGROUP, ColorParams, NO_ZONE, PARAMS_WORDS, PROGRAM_WORDS, SegmentGpu,
-    power_words, program_words,
+    COLOR_WGSL, COLOR_WORKGROUP, ColorParams, PARAMS_WORDS, PROGRAM_WORDS, SegmentGpu, power_words,
+    program_words,
 };
-use lux_color::power::LIMIT_CLASSES;
+use lux_color::power::{LIMIT_CLASSES, SrcCells};
 use lux_core::rt::SlotState;
 use lux_output::OutputPlan;
 use lux_output::color_pass::{resolve_brightness, resolve_white, segment_bytes, segment_writes};
@@ -125,7 +126,8 @@ fn entries_a() -> Vec<wgpu::BindGroupLayoutEntry> {
     ]
 }
 
-/// Bindings of `limiter`: params, sums, gains, zones, PSUs, PSU zone list, scratch.
+/// Bindings of `limiter`: params, sums, gain state, zones and fuses, PSUs, index lists,
+/// scratch.
 fn entries_limiter() -> Vec<wgpu::BindGroupLayoutEntry> {
     vec![
         uniform(0),
@@ -138,8 +140,8 @@ fn entries_limiter() -> Vec<wgpu::BindGroupLayoutEntry> {
     ]
 }
 
-/// Bindings of `pass_b`: params, master, segments, workgroup index, programs, live, gains,
-/// arena.
+/// Bindings of `pass_b`: params, master, segments, workgroup index, programs, live, gain
+/// state, arena.
 fn entries_b() -> Vec<wgpu::BindGroupLayoutEntry> {
     vec![
         uniform(0),
@@ -246,6 +248,8 @@ pub struct GpuColor {
     live_bytes: Box<[u8]>,
     gains_bytes: Box<[u8]>,
     upload_gains: bool,
+    /// Cells of the plan's limiter (0 when it does not estimate).
+    cells: usize,
     /// Padded arena size (multiple of 4).
     arena_buf: u64,
     written: Box<[bool]>,
@@ -302,6 +306,7 @@ impl GpuColor {
         }
 
         // Segments in plan order: what the CPU writes, flattened.
+        let estimate = plan.power.estimates();
         let limit = plan.power.limits();
         let zones = plan.power.zones.len();
         let arena_bytes = plan.arena_bytes as usize;
@@ -329,9 +334,9 @@ impl GpuColor {
             }
             footprints.push((range.start, range.end));
             let src = plan.power_src.get(usize::from(seg.power));
-            let zone = match src {
-                Some(s) if limit && (s.zone as usize) < zones => s.zone,
-                _ => NO_ZONE,
+            let cells = match src {
+                Some(s) if estimate => plan.power.src_cells(s.zone, s.class, s.fuse),
+                _ => SrcCells::NONE,
             };
             let live = if usize::from(seg.bright) < plan.brightness.len() {
                 u32::from(seg.bright)
@@ -347,8 +352,7 @@ impl GpuColor {
                 prog: u32::from(seg.color),
                 live,
                 flat,
-                zone,
-                class: src.map_or(0, |s| u32::from(s.class) % LIMIT_CLASSES as u32),
+                cells,
                 ma: src.map_or(0.0, |s| s.ma),
             });
             flat = match flat.checked_add(seg.count) {
@@ -398,26 +402,28 @@ impl GpuColor {
 
         let seg_words: Vec<u32> = segs.iter().flat_map(SegmentGpu::words).collect();
         let (zone_words, psu_words, list_words) = power_words(&plan.power);
-        let cells = if limit { zones * LIMIT_CLASSES } else { 0 };
+        let fuses = plan.power.fuses.len();
+        let cells = if estimate { plan.power.cells() } else { 0 };
         let n_live = plan.brightness.len() + 1;
+        let count = |n: usize| {
+            if estimate {
+                u32::try_from(n).unwrap_or(0)
+            } else {
+                0
+            }
+        };
         let base = ColorParams {
             n_flat: flat,
             n_pixels: master.len,
             n_segs: u32::try_from(segs.len()).unwrap_or(u32::MAX),
-            n_zones: if limit {
-                u32::try_from(zones).unwrap_or(0)
-            } else {
-                0
-            },
-            n_psus: if limit {
-                u32::try_from(plan.power.psus.len()).unwrap_or(0)
-            } else {
-                0
-            },
+            n_zones: count(zones),
+            n_psus: count(plan.power.psus.len()),
+            n_fuses: count(fuses),
             groups_x,
             limit,
             cap_ma: plan.power.global_cap_ma,
             dt: 0.0,
+            attack_s: plan.power.attack_s,
             release_s: plan.power.release_s,
         };
 
@@ -444,10 +450,11 @@ impl GpuColor {
                 U::UNIFORM | U::COPY_DST,
             );
             let live = buffer(device, "lux.color.live", n_live as u64 * 16, st);
+            // Gains, then the sums copy (two words per cell) the limiter leaves for readback.
             let gains = buffer(
                 device,
                 "lux.color.gains",
-                cells as u64 * 4,
+                cells as u64 * 12,
                 st | U::COPY_SRC,
             );
             if cells > 0 {
@@ -458,7 +465,9 @@ impl GpuColor {
             let scratch = buffer(
                 device,
                 "lux.color.scratch",
-                (cells + plan.power.psus.len() * (LIMIT_CLASSES + 2)) as u64 * 4,
+                (2 * zones * LIMIT_CLASSES + fuses + plan.power.psus.len() * (LIMIT_CLASSES + 2))
+                    as u64
+                    * 4,
                 U::STORAGE,
             );
             let arena = buffer(device, "lux.color.arena", arena_buf, st | U::COPY_SRC);
@@ -492,12 +501,12 @@ impl GpuColor {
                 (4, &progs_b),
                 (5, &live),
             ];
-            let bg_a = limit.then(|| {
+            let bg_a = estimate.then(|| {
                 let mut e = common.to_vec();
                 e.push((6, &sums));
                 group("lux.color.pass_a", &pipes.layouts[0], &e)
             });
-            let bg_limiter = limit.then(|| {
+            let bg_limiter = estimate.then(|| {
                 group(
                     "lux.color.limiter",
                     &pipes.layouts[1],
@@ -553,7 +562,8 @@ impl GpuColor {
             params_bytes: vec![0u8; PARAMS_WORDS * 4].into_boxed_slice(),
             live_bytes: vec![0u8; n_live * 16].into_boxed_slice(),
             gains_bytes: vec![0u8; gains_len].into_boxed_slice(),
-            upload_gains: limit,
+            upload_gains: estimate,
+            cells,
             arena_buf,
             written,
         })
@@ -571,23 +581,31 @@ impl GpuColor {
         &self.written
     }
 
-    /// True if the plan limits power (the readback carries the gains after the arena).
+    /// True if the plan estimates power (the limiter runs; the readback carries its state
+    /// after the arena).
     #[must_use]
-    pub fn limits(&self) -> bool {
-        self.base.limit
+    pub fn estimates(&self) -> bool {
+        self.cells > 0
     }
 
-    /// Bytes of one readback: the arena buffer, then the gains (`zones · 8` f32) when the plan
-    /// limits power.
+    /// Bytes of one readback: the arena buffer, then the limiter state (gains, then sums,
+    /// [`Self::power_bytes`]) when the plan estimates power.
     #[must_use]
     pub fn readback_bytes(&self) -> u64 {
-        self.arena.size() + self.gains_bytes()
+        self.arena.size() + self.power_bytes()
     }
 
-    /// Bytes of the gains part of a readback (0 unless the plan limits power).
+    /// Bytes of the gains (`cells` f32, 0 unless the plan estimates power).
     #[must_use]
     pub fn gains_bytes(&self) -> u64 {
         self.gains_bytes.len() as u64
+    }
+
+    /// Bytes of the limiter state in a readback: the gains (`cells` f32), then the sums
+    /// (`cells` × two little-endian u32 words, low first). 0 unless the plan estimates.
+    #[must_use]
+    pub fn power_bytes(&self) -> u64 {
+        self.cells as u64 * 12
     }
 
     /// Bytes of the arena buffer at the start of a readback (`plan.arena_bytes` padded).
@@ -602,7 +620,8 @@ impl GpuColor {
         std::mem::swap(&mut self.written, other);
     }
 
-    /// The arena and gains buffers (readback sources).
+    /// The arena and limiter state buffers (readback sources; read [`Self::power_bytes`] of
+    /// the latter).
     #[must_use]
     pub fn readback_sources(&self) -> (&wgpu::Buffer, &wgpu::Buffer) {
         (&self.arena, &self.gains)
@@ -611,7 +630,7 @@ impl GpuColor {
     /// Uploads the CPU limiter's gains with the next recorded frame (the GPU path takes over
     /// from the CPU pass, or starts an epoch, mid-release).
     pub fn request_gain_upload(&mut self) {
-        self.upload_gains = self.base.limit;
+        self.upload_gains = self.estimates();
     }
 
     /// Records the colour pass of this tick into `enc` (after the master frame is final):
@@ -683,11 +702,17 @@ fn write_floats(dst: &mut [u8; 16], v: [f32; 4]) {
     }
 }
 
-/// Copies the gains part of a readback (`bytes` after the padded arena) into `limiter`, which
-/// must follow the readback's plan. RT-safe.
-pub fn adopt_gains(bytes: &[u8], limiter: &mut LimiterState) {
-    let g = limiter.gains_mut();
-    for (dst, src) in g.iter_mut().zip(bytes.as_chunks::<4>().0) {
+/// Copies the limiter state of a readback (`bytes` after the padded arena: gains, then sums)
+/// into `limiter`, which must follow the readback's plan. RT-safe.
+pub fn adopt_power(bytes: &[u8], limiter: &mut LimiterState) {
+    let n = limiter.cells();
+    let (gains, sums) = bytes.split_at(bytes.len().min(n * 4));
+    for (dst, src) in limiter.gains_mut().iter_mut().zip(gains.as_chunks::<4>().0) {
         *dst = f32::from_le_bytes(*src);
+    }
+    for (dst, src) in limiter.sums_mut().iter_mut().zip(sums.as_chunks::<8>().0) {
+        let lo = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+        let hi = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
+        *dst = (u64::from(hi) << 32) | u64::from(lo);
     }
 }

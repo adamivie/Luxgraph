@@ -480,15 +480,18 @@ pub struct Segment {
     pub power: u16,
 }
 
-/// Power inputs of a segment (04 §6.2): its injection zone and priority class, and the IC's
-/// current model.
+/// Power inputs of a segment (04 §6.2): its injection zone, priority class and port fuse, and
+/// the IC's current model.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct PowerSrc {
-    /// Zone index in `OutputPlan::power.zones` ([`lux_color::power::NO_INDEX`]: no zone,
-    /// neither estimated nor limited).
+    /// Zone index in `OutputPlan::power.zones` ([`lux_color::power::NO_INDEX`]: no zone; with
+    /// no fuse either, neither estimated nor limited).
     pub zone: u32,
     /// Priority class `0..8` (class 0 is reduced first).
     pub class: u8,
+    /// Port fuse index in `OutputPlan::power.fuses` ([`lux_color::power::NO_INDEX`]: the
+    /// port has no fuse current, `PortOutput.max_current_a`).
+    pub fuse: u32,
     /// Current per colour channel at duty 1, in mA (IC or port override).
     pub ma: f32,
     /// Quiescent current per pixel, in mA.
@@ -588,6 +591,8 @@ struct LocalBright {
 struct LocalPower {
     zone: Option<lux_model::doc::output::InjectionZoneId>,
     class: u8,
+    /// Port number and fuse current (`PortOutput.max_current_a`), when set.
+    fuse: Option<(u16, f32)>,
     ma: f32,
     quiescent_ma: f32,
 }
@@ -1406,26 +1411,16 @@ impl UnitBuilder<'_, '_> {
             self.error("E0400", "too many brightness entries".into(), target);
             return None;
         };
-        // Power (04 §6.2): zone, class and the IC's current model; ids resolve at assembly.
-        if pp.params.output.max_current_a.is_some() {
-            self.warn(
-                "W0425",
-                format!(
-                    "controller {:?} port {}: the port fuse current is not enforced yet; limit \
-                     the port's injection zone instead",
-                    c.name,
-                    one_based(pp.index)
-                ),
-                target.clone(),
-            );
-        }
+        // Power (04 §6.2): zone, class, port fuse and the IC's current model; ids resolve at
+        // assembly.
         let colour_slots = layout
             .emitters
             .iter()
             .filter(|e| !matches!(e, Emitter::Fixed(_)))
             .count();
         let full_units = ic.ma_per_channel * colour_slots as f32 * lux_color::power::MA_FIXED_SCALE;
-        if pp.params.output.zone.is_some() && full_units > lux_color::power::MAX_PIXEL_UNITS as f32
+        if (pp.params.output.zone.is_some() || pp.params.output.max_current_a.is_some())
+            && full_units > lux_color::power::MAX_PIXEL_UNITS as f32
         {
             self.warn(
                 "W0435",
@@ -1443,6 +1438,7 @@ impl UnitBuilder<'_, '_> {
         let lp = LocalPower {
             zone: pp.params.output.zone,
             class: pp.params.output.priority_class,
+            fuse: pp.params.output.max_current_a.map(|a| (pp.index, a)),
             ma: ic.ma_per_channel,
             quiescent_ma: ic.quiescent_ma,
         };
@@ -1575,9 +1571,20 @@ impl Assembler<'_, '_> {
         let mut power_map: Vec<u16> = Vec::with_capacity(unit.powers.len());
         for lp in &unit.powers {
             let zone = self.power.zone_of(lp.zone, &target);
+            let class = lp.class.min(7);
+            let fuse = lp.fuse.map_or(lux_color::power::NO_INDEX, |(port, a)| {
+                self.power.fuse_of(
+                    unit.plan.id,
+                    port,
+                    Some(a),
+                    (zone, class),
+                    &port_target(unit.plan.id, port),
+                )
+            });
             let src = PowerSrc {
                 zone,
-                class: lp.class.min(7),
+                class,
+                fuse,
                 ma: lp.ma,
                 quiescent_ma: lp.quiescent_ma,
             };
@@ -1649,7 +1656,7 @@ impl Assembler<'_, '_> {
         self.segments.sort_by_key(|s| (s.device, s.dst));
         let power = self.power.finish(
             &self.segments,
-            &self.power_src,
+            &mut self.power_src,
             &self.layouts,
             &mut self.diags,
         );

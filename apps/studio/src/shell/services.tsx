@@ -56,6 +56,11 @@ export interface ShellUiState {
   readonly connectionOpen: boolean;
   readonly selection: SelRef | null;
   readonly layout: LayoutState;
+  /**
+   * A panel a mode should open when it shows (`output:power`: the top bar's power chip opens
+   * Output mode's power panel); the mode takes it and clears it.
+   */
+  readonly panelRequest: string | null;
 }
 
 export interface ShellUiActions {
@@ -67,6 +72,7 @@ export interface ShellUiActions {
   readonly select: (sel: SelRef | null) => void;
   readonly updateLayout: (fn: (s: LayoutState) => LayoutState) => void;
   readonly setLayout: (layout: LayoutState) => void;
+  readonly requestPanel: (panel: string | null) => void;
 }
 
 export type ShellUi = ShellUiState & ShellUiActions;
@@ -80,6 +86,7 @@ export function createShellUiStore(initial: Partial<ShellUiState> = {}): ShellUi
     connectionOpen: false,
     selection: null,
     layout: defaultLayout(),
+    panelRequest: null,
     ...initial,
     openPalette: (seed = '') => {
       set({ paletteOpen: true, paletteSeed: seed });
@@ -107,6 +114,9 @@ export function createShellUiStore(initial: Partial<ShellUiState> = {}): ShellUi
     },
     setLayout: (layout) => {
       set({ layout });
+    },
+    requestPanel: (panelRequest) => {
+      set({ panelRequest });
     },
   }));
 }

@@ -471,6 +471,8 @@ export type EngineStatus = {
 	 *  absent when every node preview is flowing.
 	 */
 	node_tap_stalls?: NodeTapStall[],
+	/**  Active health issues (01 §17.3), warnings included; absent when there are none. */
+	health_issues?: HealthIssue[],
 };
 
 /**  Mirror of `lux_commands::GestureBegin` (`gesture.begin` params). */
@@ -629,7 +631,28 @@ export type Health = {
 	status: HealthStatus,
 	/**  Seconds since the API started. */
 	uptime_s: number,
+	/**
+	 *  Active health issues (warnings such as [`HealthIssue::PowerLimiting`] do not change
+	 *  `status`); absent when there are none.
+	 */
+	issues?: HealthIssue[],
 };
+
+/**
+ *  A health issue (01 §17.3 `HealthIssue`) in `engine.status` and `health`, raised and cleared
+ *  by the engine.
+ */
+export type HealthIssue = 
+/**
+ *  A PSU sustained limiting (gain below 0.7 for more than 5 s; for an estimate-only PSU,
+ *  the gain the limiter would apply) (04 §6.5). A warning: the designer should fix the
+ *  content or add supplies. Clears once the gain has stayed at or above 0.8 for 2 s.
+ */
+{ kind: "power_limiting"; 
+/**  PSU id (`/stage/power` `psus[].id`). */
+psu: string; 
+/**  When the sustained limiting began, in milliseconds since the Unix epoch. */
+since_ms: number };
 
 /**  Health summary. */
 export type HealthStatus = 
@@ -948,6 +971,11 @@ export type MetersMsg = {
 	master_pre: MeterLevels,
 	/**  Master after the epilogue (what the outputs receive; no limiter). */
 	master_post: MeterLevels,
+	/**
+	 *  Power meters, one per PSU of the output plan in document order (04 §6.5
+	 *  `MeterBlock.power`); absent without PSUs.
+	 */
+	power?: PsuMeterMsg[],
 };
 
 /**  `node_tap` stream params (07 R14). */
@@ -1501,6 +1529,27 @@ export type ProtocolVersion = {
 	major: number,
 	/**  Minor. */
 	minor: number,
+};
+
+/**
+ *  One PSU's power meter (04 §6.5 `PsuMeter`) in the `meters` notification.
+ * 
+ *  For an estimate-only PSU (`Psu.enabled == false`) nothing is limited: `out_a == est_a`,
+ *  `limiting` is false and `gain_min` is the gain the limiter would apply.
+ */
+export type PsuMeterMsg = {
+	/**  PSU id (`/stage/power` `psus[].id`). */
+	psu: string,
+	/**  Estimated current before limiting (A). */
+	est_a: number | null,
+	/**  Estimated current after limiting, as sent (A). */
+	out_a: number | null,
+	/**  Smallest gain over the PSU's zones, classes and port fuses, in `[0, 1]`. */
+	gain_min: number | null,
+	/**  The limiter is reducing this PSU's output. */
+	limiting: boolean,
+	/**  Estimated power before limiting (W). */
+	est_w: number | null,
 };
 
 /**  `doc.query` (01 §10.6). */

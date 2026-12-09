@@ -362,6 +362,8 @@ export class MockEngine {
   transport: TransportSnap = { playing: false, bpm: 120, beat: 0, at_ns: 0 };
   /** The last `devices` payload (published by the engine's device monitor; tests set it). */
   devices: Json = null;
+  /** Power meters published instead of the derived ones (`setPowerMeters`), or null. */
+  powerMeters: Json[] | null = null;
   /** Patch mode: R18 queries, guardrails, test-pattern / identify overlays (patch agent). */
   readonly patch = new MockPatchService();
   /** `project.list_recent`, newest first (`recent.rs`: opened, created or saved under a new name). */
@@ -467,6 +469,7 @@ export class MockEngine {
     for (const op of ops) this.applyOp(op);
     const patch = this.commitPatch(ops, origin, null);
     this.setStatus({ dirty: true });
+    if (ops.some((op) => op.path.startsWith('/stage/power'))) this.publishMeters();
     return patch;
   }
 
@@ -642,6 +645,15 @@ export class MockEngine {
   setDevices(payload: Json): void {
     this.devices = payload;
     this.publish('devices', payload);
+  }
+
+  /**
+   * Publishes these power meters (`MetersMsg.power`, 04 §6.5) instead of the ones derived from
+   * `/stage/power` (null: derived again), e.g. a PSU that limits.
+   */
+  setPowerMeters(power: Json[] | null): void {
+    this.powerMeters = power;
+    this.publishMeters();
   }
 
   /** Changes the transport and publishes `live.state`. */
@@ -1210,7 +1222,14 @@ export class MockEngine {
 
   /** Re-publishes the derived meters after a document change (design agent). */
   private publishMeters(): void {
-    this.notifyTopic('meters', metersOf(this.doc, this.epoch));
+    this.notifyTopic('meters', this.meters());
+  }
+
+  /** The current `meters` payload (derived, with the power meters of `setPowerMeters`). */
+  private meters(): Json {
+    const m = metersOf(this.doc, this.epoch) as Record<string, Json>;
+    if (this.powerMeters !== null) m['power'] = this.powerMeters;
+    return m;
   }
 
   private subAdd(p: Record<string, unknown>, c: Conn): SubRef {
@@ -1221,7 +1240,7 @@ export class MockEngine {
     // M1d / B10 emulation topics (design agent): their current value, then on change.
     const extra: string = topic;
     if (extra === 'meters') {
-      this.send(c, { jsonrpc: '2.0', method: extra, params: metersOf(this.doc, this.epoch) });
+      this.send(c, { jsonrpc: '2.0', method: extra, params: this.meters() });
       return { sub: id };
     }
     // `hub.rs` `send_current`: state-like topics deliver their cached value at once.
@@ -1273,7 +1292,8 @@ export class MockEngine {
         : this.status.render_stalled
           ? 'degraded'
           : 'ok';
-    return { status, uptime_s: Math.floor(this.now() / 1000) };
+    const issues = this.status.health_issues ?? [];
+    return { status, uptime_s: Math.floor(this.now() / 1000), ...(issues.length > 0 ? { issues } : {}) };
   }
 
   /** `presence` snapshot: every connected session, in client-id order. */
@@ -1467,7 +1487,7 @@ export class MockEngine {
       this.publish('history.changed', this.historyChanged());
     }
     this.setStatus({ dirty: true });
-    if (forward.some((op) => op.path.startsWith('/mixer/'))) this.publishMeters();
+    if (forward.some((op) => op.path.startsWith('/mixer/') || op.path.startsWith('/stage/power'))) this.publishMeters();
     if (forward.some((op) => op.path.startsWith('/graphs/'))) this.closeRemovedTaps();
     return { patch, entry };
   }

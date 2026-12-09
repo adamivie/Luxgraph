@@ -2,12 +2,14 @@
 //! every plan segment into the frame's encoded arena. RT-safe: no allocation, no locks, no
 //! panics.
 //!
-//! When the plan limits power ([`lux_color::PowerPlan::limits`]) the pass runs in two halves:
-//! **pass A** computes every limited pixel's duties (stages 1–7) and adds its fixed-point
-//! current to its zone and class; the **limiter** turns the sums into gains (04 §6.3); **pass
-//! B** recomputes the duties (deterministic, so identical to pass A's), applies the gain of the
-//! segment's zone and class (stage 9) and encodes. Without limiting it is the single encode
-//! pass. This is the reference of the GPU colour path (`lux-engine::gpu_color`).
+//! When the plan estimates power ([`lux_color::PowerPlan::estimates`]: it has injection zones
+//! or port fuses) the pass runs in two halves: **pass A** computes every estimated pixel's
+//! duties (stages 1–7) and adds its fixed-point current to its sum cell (zone and class, or
+//! port fuse); the **limiter** turns the sums into gains (04 §6.3) and the meters read both
+//! (04 §6.5); **pass B** recomputes the duties (deterministic, so identical to pass A's),
+//! applies the segment's applied gains (stage 9, when the plan limits) and encodes. Without
+//! zones or fuses it is the single encode pass. This is the reference of the GPU colour path
+//! (`lux-engine::gpu_color`).
 
 use lux_color::power::pixel_units;
 use lux_color::{LimiterState, LinearPlanes, SegmentLive, encode_segment_live, pixel_duties_live};
@@ -98,14 +100,14 @@ impl ColorState {
 
 /// Encodes the master frame into `out` for `plan` (see [`run_color_pass_with`]) with a
 /// throw-away limiter state: power limiting attacks instantly but cannot release smoothly.
-/// Allocates the state when the plan limits power; RT code uses [`run_color_pass_with`].
+/// Allocates the state when the plan estimates power; RT code uses [`run_color_pass_with`].
 pub fn run_color_pass(
     plan: &OutputPlan,
     planes: LinearPlanes<'_>,
     slots: &[SlotState],
     out: &mut EncodedBuffers,
 ) {
-    if plan.power.limits() {
+    if plan.power.estimates() {
         let mut state = ColorState::new();
         run_color_pass_with(plan, planes, slots, &mut state, 0.0, out);
     } else {
@@ -114,9 +116,9 @@ pub fn run_color_pass(
 }
 
 /// Encodes the master frame into `out` for `plan`. Brightness per segment is
-/// `fixed · slots[controller].resolved · slots[port].resolved`; when the plan limits power,
+/// `fixed · slots[controller].resolved · slots[port].resolved`; when the plan estimates power,
 /// pass A and the limiter (smoothing over `dt` seconds) run first and pass B applies the
-/// gains. Gaps keep the black template written when the arena was installed. Marks devices
+/// gains of the limits that apply. Gaps keep the black template written when the arena was installed. Marks devices
 /// written and stamps `out.plan_epoch = plan.epoch`.
 ///
 /// If the arena is smaller than `plan.arena_bytes` (replacement buffers not installed yet),
@@ -129,30 +131,31 @@ pub fn run_color_pass_with(
     dt: f32,
     out: &mut EncodedBuffers,
 ) {
-    if plan.power.limits() {
+    if plan.power.estimates() {
         state.limiter.adopt(&plan.power);
         estimate(plan, planes, slots, &mut state.limiter);
         state.limiter.update(&plan.power, dt);
-        encode_all(plan, planes, slots, Some(&state.limiter), out);
+        let gains = plan.power.limits().then_some(&state.limiter);
+        encode_all(plan, planes, slots, gains, out);
     } else {
         encode_all(plan, planes, slots, None, out);
     }
 }
 
-/// Pass A: fixed-point current of every zoned segment pixel into the limiter's sums.
+/// Pass A: fixed-point current of every estimated segment pixel into its sum cell.
 fn estimate(
     plan: &OutputPlan,
     planes: LinearPlanes<'_>,
     slots: &[SlotState],
     st: &mut LimiterState,
 ) {
-    let zones = plan.power.zones.len();
     let sums = st.begin_sums();
     for seg in plan.segments.iter() {
         let Some(src) = plan.power_src.get(usize::from(seg.power)) else {
             continue;
         };
-        if src.zone as usize >= zones {
+        let cell = plan.power.src_cells(src.zone, src.class, src.fuse).sum;
+        if cell == lux_color::power::NO_INDEX {
             continue;
         }
         let Some(prog) = plan.color_programs.get(usize::from(seg.color)) else {
@@ -165,8 +168,6 @@ fn estimate(
             continue;
         }
         let live = segment_live(plan, seg, slots);
-        let cell = src.zone as usize * lux_color::power::LIMIT_CLASSES
-            + usize::from(src.class) % lux_color::power::LIMIT_CLASSES;
         let mut acc = 0u64;
         let mut pix = i64::from(seg.pix_start);
         let step = i64::from(seg.pix_step);
@@ -175,7 +176,7 @@ fn estimate(
             acc += u64::from(pixel_units(pixel_duties_live(prog, rgbw, live), src.ma));
             pix += step;
         }
-        if let Some(s) = sums.get_mut(cell) {
+        if let Some(s) = sums.get_mut(cell as usize) {
             *s += acc;
         }
     }
@@ -199,7 +200,7 @@ fn encode_all(
         };
         let mut live = segment_live(plan, seg, slots);
         if let (Some(st), Some(src)) = (limiter, plan.power_src.get(usize::from(seg.power))) {
-            live.gain = st.gain(src.zone, src.class);
+            live.gain = st.pixel_gain(plan.power.src_cells(src.zone, src.class, src.fuse));
         }
         let Some(range) = segment_bytes(seg, prog.layout.bytes_per_px) else {
             continue;

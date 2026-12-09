@@ -521,10 +521,11 @@ The mode is 03's `Port.grouping: Grouping` (type defined in `output_doc`, §3); 
 | W0424 | warn | Socket send buffer smaller than the largest burst (§11.3) |
 | W0430 | warn | Pixels with no power zone while power limiting is enabled |
 | W0431 | warn | PSU rated current < estimated full-white current × 0.5 (limiter will be very active) |
-| E0432 | error | Invalid power-model value (non-finite or negative rating, derate, zone limit, global cap, policy floor): that PSU is estimate-only, that zone limit / cap is ignored *(local refinement, M3 power limiter)* |
+| E0432 | error | Invalid power-model value (non-finite or negative rating, derate, zone limit, port fuse `max_current_a`, global cap, policy floor, attack / release time): that PSU is estimate-only, that zone limit / fuse / cap is ignored, that time is 0 *(local refinement, M3 power limiter)* |
 | E0433 | error | A zone names an unknown PSU (only the zone's own limit applies), or a port an unknown zone (its pixels are not limited) *(local refinement)* |
-| W0434 | warn | More zones (> 4096) or PSUs (> 1024) than the limiter holds: the excess is estimated but not limited *(local refinement)* |
+| W0434 | warn | More zones (> 4096), PSUs (> 1024) or port fuses (> 4096) than the limiter holds: the excess is estimated but not limited *(local refinement)* |
 | W0435 | warn | An IC's current model exceeds the per-pixel fixed-point range (§6.3 notes): the estimate is clamped *(local refinement)* |
+| W0436 | warn | `attack_ms > 0` while the plan limits something: limiting gains attack instantly (Invariant P1); the attack only smooths the advisory gains of estimate-only PSUs (§6.3 notes) *(local refinement)* |
 | I0440 | info | Unused pixels in the PixelTable not mapped to any output |
 
 ### 4.8 Incremental behaviour
@@ -880,10 +881,12 @@ Smoothing prevents "pumping" on strobing content: release is linear over `releas
 
 *Implementation notes (M3, CPU and GPU limiter):*
 
-* Release is `g = min(t, g + dt / release_s)` (a full release from 0 to 1 takes `release_ms`); `attack_ms` is ignored (estimate-only PSUs need no smoothing). `solve` returns 1 when there is no variable current.
-* Zone stage first (zone limit `max_a`, the zone's PSU policy), then the PSU stage over the zone-limited currents of the PSU's zones, then the global cap as a uniform scale over the enabled PSUs (summed in PSU order). A zone of a disabled PSU is estimate-only; a zone naming an unknown PSU gets its own limit only (E0433); an invalid PSU value makes that PSU estimate-only (E0432). Classes are `PortOutput.priority_class` clamped to 0..7.
-* Limiter state is carried across epochs by zone id (zones are sorted by id; a zone that disappears drops its gains, a new one starts at 1), not through the `StateStore` objects of §5.11 (local refinement of Q-04-16: the state is Render-owned and preallocated for 4096 zones).
-* Port `max_current_a` is not enforced yet (W0425); meters (`MeterBlock.power`, §6.5) and `HealthIssue::PowerLimiting` are not implemented yet.
+* Release is `g = min(t, g + dt / release_s)` (a full release from 0 to 1 takes `release_ms`). `solve` returns 1 when there is no variable current.
+* **Hierarchy:** port fuse → zone → PSU → global cap. A port with `PortOutput.max_current_a` is a *fuse*: its pixels are summed on their own (current `I_f`, quiescent `Iq_f`) and the fuse stage scales them proportionally to `max_current_a` (`t_f = solve(Proportional, I_f, Iq_f, L_f)`; a port carries one priority class, so the zone's policy has nothing to choose between). The zone stage then sees the fuse-limited currents (`I'_zc = U_zc + Σ_f t_f · I_f`, `U` the unfused pixels of the zone), applies the zone limit `max_a` with the zone's PSU policy, then the PSU stage runs over the zone-limited currents of the PSU's zones, then the global cap as a uniform scale over the enabled PSUs (summed in PSU order). A pixel's gain is its zone-class gain times its fuse gain. A fused port without a zone is limited by its fuse (and nothing else: it is not part of a PSU). Fuses are keyed by `(controller, port)` and carry their gains across epochs like zones; an invalid fuse current is E0432 (ignored), more than 4096 fuses W0434. P1 holds per fuse: `Iq_f + t_f · I_f ≤ max_current_a` whenever the quiescent current alone fits.
+* A zone of a disabled PSU is estimate-only; a zone naming an unknown PSU gets its own limit only (E0433); an invalid PSU value makes that PSU estimate-only (E0432). Classes are `PortOutput.priority_class` clamped to 0..7.
+* **Estimate-only PSUs and `attack_ms` (interpretation of "attack is offered only for estimate-only PSUs, where it is not a safety function" next to "estimate only, no limiting").** The zones of an estimate-only PSU, and the fuses under them, get *advisory* gains: the same fuse → zone → PSU computation (they do not count towards the global cap), smoothed with a linear attack `g = max(t, g − dt / attack_s)` (instant when `attack_ms = 0`) and the usual release. Advisory gains are **never applied** to the output (no limiting, §6.1); they feed the meters (`gain_min`) and the `PowerLimiting` health check, so a designer sees what the PSU would do without the flicker of an instant attack. Every applied gain (enabled PSUs, their zones and fuses, unzoned fuses) attacks instantly whatever `attack_ms` says, so P1 is unaffected; when `attack_ms > 0` and the plan limits anything, the compiler reports **W0436** (the attack is ignored there). P2 holds for advisory gains too (they are in `[0, 1]`).
+* Limiter state is carried across epochs by zone id and fuse key (zones are sorted by id, fuses by key; one that disappears drops its gains, a new one starts at 1), not through the `StateStore` objects of §5.11 (local refinement of Q-04-16: the state is Render-owned and preallocated for 4096 zones and 4096 fuses).
+* The GPU limiter keeps the same cells (`zone · 8 + class`, then the fuses) and copies the frame's sums after the gains in its state buffer; both are read back with the arena through the fixed-latency readback ring (no blocking map), and the CPU limiter state adopts them while that arena is presented, so the meters (§6.5) are computed from the same sums and gains on both paths.
 
 ### 6.4 Where in the frame
 
@@ -892,6 +895,12 @@ The limiter scale multiplies duty **before** the encode curve (stage 9). If the 
 ### 6.5 Meters and readback
 
 `MeterBlock.power: [PsuMeter; N]` (01 Readback): `{ psu, est_a, out_a, gain_min, limiting: bool, est_w }` at 30 Hz. Metric `lux_power_estimate_amps{psu}`. A sustained limiting state (> 5 s at gain < 0.7) raises a `HealthIssue::PowerLimiting{psu}` warning so the designer can fix content or add supplies.
+
+*Implementation notes (M3):*
+
+* One `PsuMeter` per plan PSU in document order, filled by Render into the readback buffer every frame from the limiter's sums and gains (no allocation; preallocated for 1024 PSUs) and published at the readback rate (≤ 30 Hz) as `MetersMsg.power` on the `meters` topic. `est_a` sums the PSU's zones' quiescent and variable currents (fused ports included) before limiting, `out_a` after the applied gains, `est_w = est_a · voltage_v`, `gain_min` is the smallest zone-class or fuse gain of the PSU, `limiting = enabled ∧ gain_min < 1`. For an estimate-only PSU, `out_a = est_a`, `limiting` is false and `gain_min` is the advisory gain (§6.3 notes). Unzoned fused ports belong to no PSU and are not metered.
+* `lux_power_estimate_amps{psu="<id>"}` is a gauge of `est_a` from the newest readback on `/metrics`.
+* **Hysteresis (local refinement):** Control raises `PowerLimiting{psu, since_ms}` when a PSU's `gain_min` stays below 0.7 for more than 5 s (estimate-only PSUs too: the advisory gain), and clears it once `gain_min` has stayed at or above 0.8 for 2 s; between 0.7 and 0.8 the state holds. The issue is a warning: it is listed in `engine.status.health_issues` and `health.issues` and does not change `HealthStatus`.
 
 ### 6.6 Safety caps (stage 7)
 

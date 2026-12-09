@@ -184,6 +184,8 @@ struct Core {
     registry: Arc<NodeRegistry>,
     /// Patch mode: address maps, guardrail fixes, test-pattern / identify overlays (M1e).
     patch: PatchService,
+    /// Sustained power limiting per PSU (`HealthIssue::PowerLimiting`, 04 §6.5).
+    power_health: crate::power_health::PowerHealth,
 }
 
 /// Recently used projects: the file of [`BackendOptions::recent`], else this run only.
@@ -361,6 +363,9 @@ impl Core {
             && self.readback.offer(rb, now)
             && let Some(snap) = self.readback.latest()
         {
+            let power = snap.meters.as_ref().map_or(&[][..], |m| m.power.as_slice());
+            self.power_health
+                .observe(power, now, crate::watchdog::unix_ms_now());
             self.link.publish_readback(snap);
         }
         let (plan, health) = self.engine.output_health().clone();
@@ -622,6 +627,7 @@ impl Core {
         base.overlays = self.patch.active();
         // A frozen node preview is never silent (01-10).
         base.node_tap_stalls = self.engine.preview_health().stalls().cloned().collect();
+        base.health_issues = self.power_health.issues();
         base
     }
 
@@ -1782,6 +1788,7 @@ impl Backend {
             taps_changed_at: None,
             registry: Arc::clone(&catalog.0),
             patch: PatchService::new(),
+            power_health: crate::power_health::PowerHealth::default(),
         };
         if let Some(loc) = &core.location {
             let name = core.doc.project.name.clone();

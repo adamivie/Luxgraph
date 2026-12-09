@@ -73,18 +73,20 @@ fn slot(show: &lux_engine::CompiledShow, path: &str) -> SlotId {
 /// Runs the Render tick and the Output scheduler on this thread and returns the allocation
 /// count of the measured frames.
 fn steady_state(project: &Path) -> u64 {
-    steady_state_on(project, None, Vec::new())
+    steady_state_on(project, None, Vec::new(), false)
 }
 
 /// [`steady_state`] with the show compiled for `gpu` (pipelined downloads, like the live
 /// engine) when given; graph instance 0 must then run on the GPU (kernels, texture passes,
 /// blend passes, shader passes, CPU partition), never through the CPU fallback, and the show
 /// must be error-free. `taps` are compile-only `node_tap`s (01-10) on every instance: their
-/// values are read back from the device each tick on the GPU.
+/// values are read back from the device each tick on the GPU. With `power`, the document gets
+/// the power model of [`with_power`] (limiter and power meters).
 fn steady_state_on(
     project: &Path,
     gpu: Option<&Arc<lux_render::gpu::GpuContext>>,
     taps: Vec<(lux_core::id::GraphId, lux_core::id::NodeId, String)>,
+    power: bool,
 ) -> u64 {
     assert!(lux_core::rt::alloc::guard_is_installed());
     let mut opts = EngineOptions::new(project);
@@ -92,9 +94,16 @@ fn steady_state_on(
     opts.arm = true;
     let mut prepared = prepare(&opts).unwrap();
     if gpu.is_none() {
-        assert_eq!(prepared.counts().0, 0, "project has errors");
+        let errors: Vec<_> = prepared
+            .diagnostics()
+            .filter(|d| d.severity == lux_core::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "project has errors: {errors:?}");
     }
-    if !taps.is_empty() {
+    if power {
+        with_power(&mut prepared.document);
+    }
+    if !taps.is_empty() || power {
         prepared.compiler.set_taps(taps);
         prepared.swap = prepared
             .compiler
@@ -257,7 +266,7 @@ fn gpu_texture_blend_and_fire_pass_steady_state_is_allocation_free() {
         // controllers source Art-Net from 127.0.0.2, which only Linux has on loopback.
         common::retarget(&project, cap.ports);
         assert_eq!(
-            steady_state_on(&project, Some(&ctx), Vec::new()),
+            steady_state_on(&project, Some(&ctx), Vec::new(), tag == "fire"),
             0,
             "{chain:?}"
         );
@@ -358,7 +367,72 @@ fn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {
         (g, id(4).parse().unwrap(), "out".to_owned()),
         (g, id(5).parse().unwrap(), "out".to_owned()),
     ];
-    assert_eq!(steady_state_on(&project, Some(&ctx), taps), 0);
+    assert_eq!(steady_state_on(&project, Some(&ctx), taps, false), 0);
+}
+
+/// Adds a power model to `doc` (04 §6; the M0 project loader does not read
+/// `stage/power.json`): an enabled PSU that limits, an estimate-only PSU (advisory gains with
+/// a linear attack), a zone on each, port fuses under the zones and on unzoned ports, and the
+/// global cap. Every pixel port gets a zone or a fuse (or both), so the limiter, its smoothing
+/// and the power meters run every frame.
+fn with_power(doc: &mut lux_model::Document) {
+    use lux_core::id::Id;
+    use lux_model::doc::output::{InjectionZone, PowerModel, Psu};
+    let psu = |n: u128, voltage_v: f32, rated_a: f32, enabled: bool| Psu {
+        id: Id::from_u128(5_000 + n),
+        name: format!("psu{n}"),
+        voltage_v,
+        rated_a,
+        derate: 0.8,
+        policy: None,
+        enabled,
+    };
+    let zone = |n: u128, max_a: Option<f32>| InjectionZone {
+        id: Id::from_u128(6_000 + n),
+        name: format!("zone{n}"),
+        psu: Id::from_u128(5_000 + n),
+        max_a,
+    };
+    doc.stage.power = PowerModel {
+        psus: vec![psu(1, 5.0, 0.6, true), psu(2, 12.0, 0.5, false)],
+        zones: vec![zone(1, Some(0.4)), zone(2, None)],
+        global_cap_a: Some(2.0),
+        attack_ms: 150.0,
+        release_ms: 200.0,
+        ..PowerModel::default()
+    };
+    let mut n = 0u8;
+    let ids: Vec<_> = doc.stage.controllers.keys().copied().collect();
+    for id in ids {
+        let Some(c) = doc.stage.controllers.get_mut(&id) else {
+            continue;
+        };
+        for p in &mut c.ports {
+            if p.ic.is_none() {
+                continue;
+            }
+            p.output.zone = match n % 3 {
+                0 => Some(Id::from_u128(6_001)),
+                1 => Some(Id::from_u128(6_002)),
+                _ => None,
+            };
+            if n.is_multiple_of(2) || n % 3 == 2 {
+                p.output.max_current_a = Some(0.2);
+            }
+            p.output.priority_class = n % 8;
+            n = n.wrapping_add(1);
+        }
+    }
+    assert!(n > 0, "no pixel port to power");
+}
+
+#[test]
+fn powered_project_steady_state_is_allocation_free() {
+    // Port fuses, zones, PSUs (one estimate-only, with attack), the global cap and the meters.
+    let cap = Capture::start();
+    let dir = TempDir::new("za-power");
+    let project = golden_project(dir.path(), cap.ports, true);
+    assert_eq!(steady_state_on(&project, None, Vec::new(), true), 0);
 }
 
 #[test]
@@ -391,7 +465,14 @@ fn live_engine_threads_are_allocation_free() {
         path: "/master/intensity".into(),
         value: serde_json::json!(0.8),
     }];
-    let prepared = prepare(&opts).unwrap();
+    let mut prepared = prepare(&opts).unwrap();
+    // With a power model: the limiter and the power meters (filled into the readback by
+    // Render every frame) are covered on the live threads too.
+    with_power(&mut prepared.document);
+    prepared.swap = prepared
+        .compiler
+        .compile(&prepared.document, prepared.render_hz)
+        .unwrap();
     let epoch = prepared.show().epoch;
     let mut engine = Engine::start(prepared, &opts, Arc::new(SystemClock::new())).unwrap();
     assert!(engine.wait_for_epoch(epoch, Duration::from_secs(5)));
@@ -407,6 +488,10 @@ fn live_engine_threads_are_allocation_free() {
         engine.poll();
         std::thread::sleep(Duration::from_millis(20));
     }
+    let rb = engine.latest_readback().expect("readback");
+    let power = rb.meters.power();
+    assert_eq!(power.len(), 2, "power meters of both PSUs: {power:?}");
+    assert!(power.iter().any(|m| m.est_a > 0.0), "{power:?}");
     let report = engine.shutdown().unwrap();
     drop(cap);
     assert!(report.totals.frames > 20, "{report:?}");

@@ -842,14 +842,74 @@ fn power_model_diagnostics() {
     );
     assert!(!disabled.plan.power.limits());
 
-    // W0425: port fuse current is not enforced in this milestone.
+    // A port fuse (`max_current_a`) is enforced like a zone: no W0425, the plan limits, and
+    // the fuse is an applied limit on its own (no zone).
     let mut fused = port(0, 1, "ws2811", PortAddressing::Sequential);
     fused.output.max_current_a = Some(3.0);
     let fuse = compile(
         vec![line(1, 10)],
         vec![controller(1, artnet(), vec![fused])],
     );
-    assert!(has_code(&fuse.plan, "W0425"), "{:?}", fuse.plan.diagnostics);
+    assert!(
+        !has_code(&fuse.plan, "W0425"),
+        "{:?}",
+        fuse.plan.diagnostics
+    );
+    assert!(fuse.plan.power.limits());
+    assert_eq!(fuse.plan.power.fuses.len(), 1);
+    assert!(fuse.plan.power.fuses[0].applied);
+    assert!((fuse.plan.power.fuses[0].limit_ma - 3000.0).abs() < 1e-3);
+    assert!(
+        fuse.plan
+            .power_src
+            .iter()
+            .all(|s| s.fuse == 0 && s.zone == lux_color::power::NO_INDEX)
+    );
+
+    // A fuse under an estimate-only zone is advisory: estimated, never applied.
+    let mut fused = zoned(port(0, 1, "ws2811", PortAddressing::Sequential), 1, 0);
+    fused.output.max_current_a = Some(3.0);
+    let advisory = compile_with(
+        vec![line(1, 10)],
+        vec![controller(1, artnet(), vec![fused])],
+        |stage| {
+            stage.power.psus = vec![psu(1, 1.0, false)];
+            stage.power.zones = vec![zone(1, 1, Some(0.5))];
+            stage.power.attack_ms = 200.0;
+        },
+    );
+    assert!(!advisory.plan.power.fuses[0].applied);
+    assert!(!advisory.plan.power.limits());
+    assert!(advisory.plan.power.estimates());
+    // The attack is honoured there: no W0436.
+    assert!(
+        !has_code(&advisory.plan, "W0436"),
+        "{:?}",
+        advisory.plan.diagnostics
+    );
+    assert!((advisory.plan.power.attack_s - 0.2).abs() < 1e-6);
+
+    // An invalid fuse current: E0432, the fuse is ignored.
+    let mut bad = port(0, 1, "ws2811", PortAddressing::Sequential);
+    bad.output.max_current_a = Some(-1.0);
+    let bad = compile(vec![line(1, 10)], vec![controller(1, artnet(), vec![bad])]);
+    assert!(has_code(&bad.plan, "E0432"), "{:?}", bad.plan.diagnostics);
+    assert!(bad.plan.power.fuses.is_empty());
+    assert!(!bad.plan.power.limits());
+
+    // attack_ms > 0 while something limits: W0436, the limiter attacks instantly.
+    let mut fused = port(0, 1, "ws2811", PortAddressing::Sequential);
+    fused.output.max_current_a = Some(3.0);
+    let attack = compile_with(
+        vec![line(1, 10)],
+        vec![controller(1, artnet(), vec![fused])],
+        |stage| stage.power.attack_ms = 100.0,
+    );
+    assert!(
+        has_code(&attack.plan, "W0436"),
+        "{:?}",
+        attack.plan.diagnostics
+    );
 }
 
 #[test]
@@ -886,7 +946,9 @@ fn the_limiter_scales_bright_frames_on_the_cpu() {
     let mut out = EncodedBuffers::new(plan.arena_bytes as usize, plan.devices.len());
     install_black(plan, &mut out);
     lux_output::run_color_pass_with(plan, planes, &slots, &mut state, 1.0 / 40.0, &mut out);
-    let g = state.limiter.gain(0, 0);
+    let g = state
+        .limiter
+        .pixel_gain(plan.power.src_cells(0, 0, lux_color::power::NO_INDEX));
     // generic_rgb8: 20 mA per channel, no quiescent current: 6 A variable on a 2 A limit.
     assert!((g - 1.0 / 3.0).abs() < 1e-3, "gain {g}");
     let at = plan.segments[0].dst as usize;

@@ -3,7 +3,8 @@
 //! layout the planner emits (RGB orders, RGBW with extraction, fixed slots, 16-bit, Art-Net /
 //! sACN universes with and without split pixels, DDP), colour profiles (calibration gains,
 //! look gamma, receiver gamma, clip / preserve gamut), live brightness and white amount, and
-//! the power limiter (proportional, priority, PSU and global caps, release over frames).
+//! the power limiter (proportional, priority, port fuses, zone, PSU and global caps, release
+//! over frames, the attack of estimate-only PSUs) and the per-PSU power meters.
 //!
 //! Tolerance (04 §5.10): ±1 code on at most 0.1 % of the channels; every byte outside the
 //! encoded pixels (headers, gaps, black templates) and the devices written must match exactly.
@@ -20,11 +21,12 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use lux_color::LinearPlanes;
-use lux_color::power::LIMIT_CLASSES;
+use lux_color::power::{LIMIT_CLASSES, LimiterState, PowerPlan};
 use lux_core::id::{ControllerId, Id, PropId};
+use lux_core::rt::PsuMeter;
 use lux_core::rt::slot::SlotState;
 use lux_core::time::Epoch;
-use lux_engine::gpu_color::GpuColor;
+use lux_engine::gpu_color::{GpuColor, adopt_power};
 use lux_ic::{BitDepth, ColorOrder, Emitter, IcDb};
 use lux_model::ParamTableBuilder;
 use lux_model::doc::output::{
@@ -253,6 +255,49 @@ struct Run {
     arena: Vec<u8>,
     written: Vec<bool>,
     gains: Vec<f32>,
+    meters: Vec<PsuMeter>,
+}
+
+/// The per-PSU meters (04 §6.5) of a limiter state.
+fn meters_of(limiter: &LimiterState, power: &PowerPlan) -> Vec<PsuMeter> {
+    let mut out = vec![PsuMeter::default(); power.psus.len()];
+    let n = limiter.meters(power, &mut out);
+    out.truncate(n);
+    out
+}
+
+/// The CPU side of a run: the arena, the devices written and the limiter state.
+fn cpu_run(plan: &OutputPlan, out: &EncodedBuffers, limiter: &LimiterState) -> Run {
+    Run {
+        arena: out.arena[..plan.arena_bytes as usize].to_vec(),
+        written: out.written.to_vec(),
+        gains: limiter.gains().to_vec(),
+        meters: meters_of(limiter, &plan.power),
+    }
+}
+
+/// The GPU side of a run: the arena and the limiter state (gains and sums) read back like the
+/// engine reads them (`adopt_power`), the meters computed from them.
+fn gpu_run(ctx: &GpuContext, plan: &OutputPlan, color: &GpuColor) -> Run {
+    let (arena_buf, power_buf) = color.readback_sources();
+    let arena = read_buffer(ctx, arena_buf, arena_buf.size());
+    let mut limiter = LimiterState::new();
+    let (gains, meters) = if color.estimates() {
+        limiter.adopt(&plan.power);
+        adopt_power(
+            &read_buffer(ctx, power_buf, color.power_bytes()),
+            &mut limiter,
+        );
+        (limiter.gains().to_vec(), meters_of(&limiter, &plan.power))
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    Run {
+        arena: arena[..plan.arena_bytes as usize].to_vec(),
+        written: color.written().to_vec(),
+        gains,
+        meters,
+    }
 }
 
 /// The CPU reference: `frames` consecutive colour passes over the same master.
@@ -271,11 +316,7 @@ fn cpu_runs(fx: &Fixture, frame: &Frame, slots: &[SlotState], dt: f32, frames: u
     (0..frames)
         .map(|_| {
             run_color_pass_with(plan, planes, slots, &mut state, dt, &mut out);
-            Run {
-                arena: out.arena[..plan.arena_bytes as usize].to_vec(),
-                written: out.written.to_vec(),
-                gains: state.limiter.gains().to_vec(),
-            }
+            cpu_run(plan, &out, &state.limiter)
         })
         .collect()
 }
@@ -309,31 +350,14 @@ fn gpu_runs(
     let gpu_frame = GpuFrame::new(&ctx.device, u32::try_from(fx.pixels).unwrap());
     gpu_frame.upload(&ctx.queue, frame);
     let mut color = GpuColor::build(ctx, plan, &gpu_frame).expect("GPU colour build");
-    let mut limiter = lux_color::LimiterState::new();
+    let mut limiter = LimiterState::new();
     limiter.adopt(&plan.power);
     (0..frames)
         .map(|_| {
             let mut enc = FrameEncoder::new(&ctx.device);
             color.record(&mut enc, &ctx.queue, slots, dt, &limiter);
             enc.submit(&ctx.queue);
-            let (arena_buf, gains_buf) = color.readback_sources();
-            let arena = read_buffer(ctx, arena_buf, arena_buf.size());
-            let gains = if color.limits() {
-                let g = read_buffer(ctx, gains_buf, color.gains_bytes());
-                g.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .take(color.gains_bytes() as usize / 4)
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            Run {
-                arena: arena[..plan.arena_bytes as usize].to_vec(),
-                written: color.written().to_vec(),
-                gains,
-            }
+            gpu_run(ctx, plan, &color)
         })
         .collect()
 }
@@ -404,6 +428,25 @@ fn compare(name: &str, plan: &OutputPlan, cpu: &Run, gpu: &Run, tally: &mut Tall
             "{name}: gain of zone {} class {}: cpu {c} gpu {g}",
             i / LIMIT_CLASSES,
             i % LIMIT_CLASSES
+        );
+    }
+    // The meters follow from the gains and the sums: the same PSUs, the same currents (the
+    // sums are fixed-point, so only the gains' last bits differ).
+    assert_eq!(cpu.meters.len(), gpu.meters.len(), "{name}: PSU meters");
+    let close = |c: f32, g: f32| (c - g).abs() <= 1.0e-4 * c.abs().max(1.0);
+    for (c, g) in cpu.meters.iter().zip(&gpu.meters) {
+        assert_eq!(c.psu, g.psu, "{name}: meter order");
+        assert!(
+            close(c.est_a, g.est_a) && close(c.out_a, g.out_a) && close(c.est_w, g.est_w),
+            "{name}: meter currents: cpu {c:?} gpu {g:?}"
+        );
+        assert!(
+            (c.gain_min - g.gain_min).abs() <= 1.0e-5,
+            "{name}: meter gain: cpu {c:?} gpu {g:?}"
+        );
+        assert_eq!(
+            c.limiting, g.limiting,
+            "{name}: meter limiting: cpu {c:?} gpu {g:?}"
         );
     }
 }
@@ -670,7 +713,14 @@ fn power_model(
 }
 
 fn power_fixture(model: PowerModel) -> Fixture {
-    let props: Vec<_> = (1..=6).map(|n| line(n, 60 + 7 * n as u32)).collect();
+    power_fixture_with(model, true)
+}
+
+/// Six zoned ports, two of them fused (port fuses under a zone), and an unzoned port; with
+/// `zoneless_fuse`, one more port limited by its fuse alone (always applied: the plan limits
+/// even when every PSU is estimate-only).
+fn power_fixture_with(model: PowerModel, zoneless_fuse: bool) -> Fixture {
+    let props: Vec<_> = (1..=9).map(|n| line(n, 60 + 7 * n as u32)).collect();
     let zone = |n: u128| Some(Id::from_u128(6_000 + n));
     let ports = vec![
         port(0, 1, "ws2811", |p| {
@@ -699,7 +749,25 @@ fn power_fixture(model: PowerModel) -> Fixture {
         }),
         // Unzoned: neither estimated nor limited (W0430).
         port(5, 6, "ws2811", |_| {}),
+        // Port fuses under zones: the fuse limits its port before the zone does.
+        port(6, 7, "ws2811", |p| {
+            p.output.zone = zone(3);
+            p.output.priority_class = 2;
+            p.output.max_current_a = Some(0.4);
+        }),
+        port(7, 8, "sk6812_rgbw", |p| {
+            p.output.zone = zone(1);
+            p.output.priority_class = 5;
+            p.output.max_current_a = Some(0.3);
+        }),
     ];
+    let mut ports = ports;
+    if zoneless_fuse {
+        // A fuse without a zone: limited by the fuse (and the global cap) only.
+        ports.push(port(8, 9, "ws2812b", |p| {
+            p.output.max_current_a = Some(0.5);
+        }));
+    }
     compile(
         props,
         vec![controller(
@@ -768,6 +836,105 @@ fn power_limiter_matches_the_cpu() {
 }
 
 #[test]
+fn estimate_only_psus_attack_and_meter_like_the_cpu() {
+    let Some(ctx) = gpu_or_skip("estimate_only_psus_attack_and_meter_like_the_cpu") else {
+        return;
+    };
+    // Every PSU estimate-only (disabled): the plan estimates (meters, advisory gains with the
+    // linear attack) but limits nothing, unless a zoneless port fuse limits on its own.
+    let mut tally = Tally::default();
+    let dt = 1.0 / 40.0;
+    for zoneless_fuse in [false, true] {
+        let mut model = power_model(LimitPolicy::Proportional, Some(1.0), [false, false]);
+        model.attack_ms = 100.0;
+        let fx = power_fixture_with(model, zoneless_fuse);
+        let power = &fx.plan.power;
+        assert!(power.estimates());
+        assert_eq!(power.limits(), zoneless_fuse);
+        for seed in 1..=2u64 {
+            let frame = master(fx.pixels, seed * 7_727);
+            let slots = slots(fx.slots, seed);
+            let cpu = cpu_runs(&fx, &frame, &slots, dt, 6);
+            let gpu = gpu_runs(&ctx, &fx, &frame, &slots, dt, 6);
+            // The advisory gains attack linearly (dt / attack = 0.25 per frame), never in one
+            // frame; the meters report them while the output is untouched.
+            let zone_cells = power.zones.len() * LIMIT_CLASSES;
+            let first = cpu[0].gains[..zone_cells]
+                .iter()
+                .fold(1.0f32, |m, g| m.min(*g));
+            let last = cpu[5].gains[..zone_cells]
+                .iter()
+                .fold(1.0f32, |m, g| m.min(*g));
+            assert!(first >= 0.75 - 1.0e-6, "the attack was instant: {first}");
+            assert!(last < first, "the advisory gains never engaged");
+            assert!(
+                cpu[5].meters.iter().all(|m| !m.limiting),
+                "estimate-only PSUs never limit"
+            );
+            assert!(
+                cpu[5]
+                    .meters
+                    .iter()
+                    .all(|m| m.est_a > 0.0 && m.out_a == m.est_a),
+                "{:?}",
+                cpu[5].meters
+            );
+            for (f, (c, g)) in cpu.iter().zip(&gpu).enumerate() {
+                compare(
+                    &format!("estimate-only fuse {zoneless_fuse} seed {seed} frame {f}"),
+                    &fx.plan,
+                    c,
+                    g,
+                    &mut tally,
+                );
+            }
+        }
+    }
+    assert_tolerance("estimate-only power", &tally);
+}
+
+#[test]
+fn port_fuses_limit_their_ports_like_the_cpu() {
+    let Some(ctx) = gpu_or_skip("port_fuses_limit_their_ports_like_the_cpu") else {
+        return;
+    };
+    // Full white: every fuse limits its port (the zones and PSUs are generous), on both paths.
+    let mut model = power_model(LimitPolicy::Proportional, None, [true, true]);
+    for p in &mut model.psus {
+        p.rated_a = 100.0;
+    }
+    for z in &mut model.zones {
+        z.max_a = None;
+    }
+    let fx = power_fixture(model);
+    let power = &fx.plan.power;
+    assert_eq!(power.fuses.len(), 3);
+    assert!(power.fuses.iter().all(|f| f.applied));
+    let mut white = Frame::new(fx.pixels);
+    {
+        let v = white.view_mut();
+        for p in [&mut *v.r, &mut *v.g, &mut *v.b, &mut *v.w, &mut *v.a] {
+            p.fill(1.0);
+        }
+    }
+    let slots = vec![SlotState::with_doc([1.0; 4]); fx.slots];
+    let dt = 1.0 / 40.0;
+    let cpu = cpu_runs(&fx, &white, &slots, dt, 2);
+    let gpu = gpu_runs(&ctx, &fx, &white, &slots, dt, 2);
+    let fuse_cells = power.zones.len() * LIMIT_CLASSES;
+    assert!(
+        cpu[0].gains[fuse_cells..].iter().all(|g| *g < 0.999),
+        "every fuse limits: {:?}",
+        &cpu[0].gains[fuse_cells..]
+    );
+    let mut tally = Tally::default();
+    for (f, (c, g)) in cpu.iter().zip(&gpu).enumerate() {
+        compare(&format!("fuses frame {f}"), &fx.plan, c, g, &mut tally);
+    }
+    assert_tolerance("port fuses", &tally);
+}
+
+#[test]
 fn limiter_release_follows_a_darker_frame() {
     let Some(ctx) = gpu_or_skip("limiter_release_follows_a_darker_frame") else {
         return;
@@ -789,7 +956,7 @@ fn limiter_release_follows_a_darker_frame() {
     let dt = 1.0 / 40.0;
     let gpu_frame = GpuFrame::new(&ctx.device, u32::try_from(fx.pixels).unwrap());
     let mut color = GpuColor::build(&ctx, plan, &gpu_frame).unwrap();
-    let mut limiter = lux_color::LimiterState::new();
+    let mut limiter = LimiterState::new();
     limiter.adopt(&plan.power);
     let mut state = ColorState::new();
     let mut out = EncodedBuffers::new(plan.arena_bytes as usize, plan.devices.len());
@@ -810,23 +977,8 @@ fn limiter_release_follows_a_darker_frame() {
         let mut enc = FrameEncoder::new(&ctx.device);
         color.record(&mut enc, &ctx.queue, &slots, dt, &limiter);
         enc.submit(&ctx.queue);
-        let (a, g) = color.readback_sources();
-        let gains: Vec<f32> = read_buffer(&ctx, g, color.gains_bytes())
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
-        let cpu = Run {
-            arena: out.arena[..plan.arena_bytes as usize].to_vec(),
-            written: out.written.to_vec(),
-            gains: state.limiter.gains().to_vec(),
-        };
-        let gpu = Run {
-            arena: read_buffer(&ctx, a, a.size())[..plan.arena_bytes as usize].to_vec(),
-            written: color.written().to_vec(),
-            gains: gains[..cpu.gains.len()].to_vec(),
-        };
+        let cpu = cpu_run(plan, &out, &state.limiter);
+        let gpu = gpu_run(&ctx, plan, &color);
         if f > 3 && cpu.gains.iter().any(|g| *g < 0.999) {
             released = true;
         }
@@ -896,23 +1048,8 @@ fn gains_uploaded_from_the_cpu_limiter_continue_its_release() {
         let mut enc = FrameEncoder::new(&ctx.device);
         color.record(&mut enc, &ctx.queue, &slots, dt, &handed);
         enc.submit(&ctx.queue);
-        let (a, gb) = color.readback_sources();
-        let gains: Vec<f32> = read_buffer(&ctx, gb, color.gains_bytes())
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
-        let cpu = Run {
-            arena: out.arena[..plan.arena_bytes as usize].to_vec(),
-            written: out.written.to_vec(),
-            gains: state.limiter.gains().to_vec(),
-        };
-        let gpu = Run {
-            arena: read_buffer(&ctx, a, a.size())[..plan.arena_bytes as usize].to_vec(),
-            written: color.written().to_vec(),
-            gains: gains[..cpu.gains.len()].to_vec(),
-        };
+        let cpu = cpu_run(plan, &out, &state.limiter);
+        let gpu = gpu_run(&ctx, plan, &color);
         compare(
             &format!("hand-over frame {f}"),
             plan,

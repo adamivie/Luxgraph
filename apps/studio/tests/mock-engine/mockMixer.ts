@@ -193,5 +193,29 @@ export function metersOf(doc: Readonly<Record<string, unknown>>, epoch: number):
   }
   const master = isRec(m['master']) ? m['master'] : {};
   const mi = typeof master['intensity'] === 'number' ? master['intensity'] : 1;
-  return { epoch, strips, master_pre: levels(sum, [1, 1, 1]), master_post: levels(sum * mi, [1, 1, 1]) };
+  const msg: Record<string, Json> = {
+    epoch,
+    strips,
+    master_pre: levels(sum, [1, 1, 1]),
+    master_post: levels(sum * mi, [1, 1, 1]),
+  };
+  const power = powerMetersOf(doc, mi);
+  if (power.length > 0) msg['power'] = power;
+  return msg;
+}
+
+/**
+ * Deterministic power meters (04 §6.5 `PsuMeter`, `MetersMsg.power`) of the document's PSUs
+ * (`/stage/power`): each draws half its rating times the master intensity, never limited.
+ */
+export function powerMetersOf(doc: Readonly<Record<string, unknown>>, level: number): Json[] {
+  const stage = isRec(doc['stage']) ? doc['stage'] : {};
+  const power = isRec(stage['power']) ? stage['power'] : {};
+  return list(power['psus']).flatMap((p) => {
+    if (!isRec(p) || typeof p['id'] !== 'string') return [];
+    const rated = typeof p['rated_a'] === 'number' ? p['rated_a'] : 0;
+    const volts = typeof p['voltage_v'] === 'number' ? p['voltage_v'] : 5;
+    const est = Math.round(rated * 0.5 * Math.max(0, level) * 1000) / 1000;
+    return [{ psu: p['id'], est_a: est, out_a: est, gain_min: 1, limiting: false, est_w: est * volts }];
+  });
 }

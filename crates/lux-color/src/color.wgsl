@@ -1,6 +1,6 @@
-// GPU colour path (04 §5.10): pass A (current estimate → zone sums), the single-workgroup
-// limiter (04 §6.3) and pass B (duties → per-IC bytes, packed with atomicOr into the
-// zero-template output arena).
+// GPU colour path (04 §5.10): pass A (current estimate → zone / port fuse sums), the
+// single-workgroup limiter (04 §6.3) and pass B (duties → per-IC bytes, packed with atomicOr
+// into the zero-template output arena).
 //
 // Every function mirrors its CPU reference in `lux-color` (kernel.rs, power.rs) operation for
 // operation; keep them in step (the parity suite compares the bytes). Record layouts are
@@ -14,6 +14,8 @@ const PROG_WORDS: u32 = 36u;
 const SEG_WORDS: u32 = 12u;
 const ZONE_WORDS: u32 = 8u;
 const PSU_WORDS: u32 = 8u;
+const FUSE_WORDS: u32 = 8u;
+const F32_MAX: f32 = 3.40282347e38;
 
 struct Params {
     n_flat: u32,      // flattened segment pixels
@@ -22,12 +24,16 @@ struct Params {
     n_zones: u32,
     n_psus: u32,
     groups_x: u32,    // workgroups per row of the 2-D pass dispatch
-    limit: u32,       // 1: the plan limits power (pass A ran, pass B applies gains)
+    limit: u32,       // 1: the plan limits power (pass B applies gains)
     has_cap: u32,
     dt: f32,
     release_s: f32,
     cap: f32,
-    _pad: u32,
+    n_fuses: u32,
+    attack_s: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -215,10 +221,11 @@ fn pass_a(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     var units = 0u;
     if (i < P.n_flat && P.n_segs > 0u) {
         let l = locate(i, w);
-        let zone = segs[l.seg * SEG_WORDS + 8u];
-        if (zone != NONE) {
+        // Segment word 8: the sum cell (zone · 8 + class, or zones · 8 + fuse).
+        let cell = segs[l.seg * SEG_WORDS + 8u];
+        if (cell != NONE) {
             units = pixel_units(seg_duties(l), segf(l.seg, 10u));
-            key = zone * CLASSES + (segs[l.seg * SEG_WORDS + 9u] % CLASSES);
+            key = cell;
         }
     }
     if (key != NONE) { atomicMin(&wg_key, key); }
@@ -238,12 +245,19 @@ fn pass_a(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
 }
 
 // ---- limiter (one workgroup) ----------------------------------------------------------------
-@group(0) @binding(7) var<storage, read_write> gains: array<f32>;
+// Gains of every cell (f32 bit patterns), then a copy of the sums (2 words per cell) for the
+// readback (the CPU computes the meters from both, 04 §6.5).
+@group(0) @binding(7) var<storage, read_write> gstate: array<u32>;
+// Zone records, then port fuse records.
 @group(0) @binding(8) var<storage, read> zones: array<u32>;
 @group(0) @binding(9) var<storage, read> psus: array<u32>;
-@group(0) @binding(10) var<storage, read> psu_zones: array<u32>;
-// t[zone · 8 + class], then psu_u[psu · 8 + class], psu_q[psu], psu_v[psu], then the global s.
+// PSU zone lists, then zone fuse lists.
+@group(0) @binding(10) var<storage, read> lists: array<u32>;
+// t[zone · 8 + class], iz[zone · 8 + class] (fuse-limited zone currents), tf[fuse], then
+// psu_u[psu · 8 + class], psu_q[psu], psu_v[psu].
 @group(0) @binding(11) var<storage, read_write> scratch: array<f32>;
+
+fn gain(k: u32) -> f32 { return bitcast<f32>(gstate[k]); }
 
 var<workgroup> g_scale: f32;
 
@@ -332,52 +346,101 @@ fn zone_currents(z: u32) -> Solve {
 
 fn zonef(z: u32, k: u32) -> f32 { return bitcast<f32>(zones[z * ZONE_WORDS + k]); }
 fn psuf(p: u32, k: u32) -> f32 { return bitcast<f32>(psus[p * PSU_WORDS + k]); }
+fn fuseu(f: u32, k: u32) -> u32 { return zones[P.n_zones * ZONE_WORDS + f * FUSE_WORDS + k]; }
+fn fusef(f: u32, k: u32) -> f32 { return bitcast<f32>(fuseu(f, k)); }
+
+// `solve_fuse`: one port's proportional scale.
+fn solve_fuse(i: f32, iq: f32, l: f32) -> f32 {
+    if (iq + i <= l || i <= 0.0) { return 1.0; }
+    return max((l - iq) / i, 0.0);
+}
+
+// `i[c] += v` without a dynamic index: `v` goes to the component whose class matches, the
+// others add +0 (exact: currents are never −0).
+fn add_class(i: Solve, c: u32, v: f32) -> Solve {
+    let lo = vec4<u32>(0u, 1u, 2u, 3u);
+    let hi = vec4<u32>(4u, 5u, 6u, 7u);
+    let cc = vec4<u32>(c);
+    return Solve(
+        i.t0 + select(vec4<f32>(0.0), vec4<f32>(v), lo == cc),
+        i.t1 + select(vec4<f32>(0.0), vec4<f32>(v), hi == cc),
+    );
+}
+
+// Smoothing rate per frame (`rate`): dt / time, or instant.
+fn rate(time_s: f32) -> f32 {
+    if (time_s > 0.0) { return max(P.dt, 0.0) / time_s; }
+    return F32_MAX;
+}
+
+// `smooth` (a reserved word in WGSL, hence the name): linear attack by `att` (F32_MAX:
+// instant), linear release by `rel`.
+fn smooth_gain(g: f32, t: f32, att: f32, rel: f32) -> f32 {
+    if (t < g) { return max(t, g - att); }
+    return min(t, g + rel);
+}
 
 @compute @workgroup_size(256)
 fn limiter(@builtin(local_invocation_index) lid: u32) {
     let nz = P.n_zones;
+    let nf = P.n_fuses;
     let np = P.n_psus;
-    let u_base = nz * CLASSES;
+    let fbase = nz * CLASSES;          // first fuse cell
+    let iz_base = nz * CLASSES;
+    let tf_base = 2u * nz * CLASSES;
+    let u_base = tf_base + nf;
     let q_base = u_base + np * CLASSES;
     let v_base = q_base + np;
-    // Zone stage. Zone record: psu, limit, quiescent, mode (0 estimate, 1 zone-only, 2 full),
-    // policy, floor.
-    for (var z = lid; z < nz; z = z + WG) {
-        var t = splat8(1.0);
-        if (zones[z * ZONE_WORDS + 3u] != 0u) {
-            t = solve(zones[z * ZONE_WORDS + 4u], zonef(z, 5u), zone_currents(z),
-                      zonef(z, 2u), zonef(z, 1u));
-        }
-        store8(z * CLASSES, t);
+    // Port fuse stage. Fuse record: zone, class, limit, quiescent, applied.
+    for (var f = lid; f < nf; f = f + WG) {
+        scratch[tf_base + f] = solve_fuse(sum_ma(fbase + f), fusef(f, 3u), fusef(f, 2u));
     }
     storageBarrier();
     workgroupBarrier();
-    // PSU stage. PSU record: first, count, limit, policy, floor, enabled.
+    // Zone stage over the fuse-limited currents. Zone record: psu, limit, quiescent, mode
+    // (0 estimate, 1 zone-only, 2 full), policy, floor, first fuse list entry, fuse count.
+    for (var z = lid; z < nz; z = z + WG) {
+        var i = zone_currents(z);
+        let first = zones[z * ZONE_WORDS + 6u];
+        let count = zones[z * ZONE_WORDS + 7u];
+        for (var k = first; k < first + count; k = k + 1u) {
+            if (k >= arrayLength(&lists)) { break; }
+            let f = lists[k];
+            if (f >= nf) { continue; }
+            i = add_class(i, fuseu(f, 1u) % CLASSES, scratch[tf_base + f] * sum_ma(fbase + f));
+        }
+        store8(iz_base + z * CLASSES, i);
+        store8(z * CLASSES, solve(zones[z * ZONE_WORDS + 4u], zonef(z, 5u), i,
+                                  zonef(z, 2u), zonef(z, 1u)));
+    }
+    storageBarrier();
+    workgroupBarrier();
+    // PSU stage (estimate-only PSUs too, for their advisory gains; only limiting PSUs count
+    // towards the global cap). PSU record: first, count, limit, policy, floor, enabled.
     for (var p = lid; p < np; p = p + WG) {
         var ip = splat8(0.0);
         var iq = 0.0;
         var u = splat8(1.0);
-        if (psus[p * PSU_WORDS + 5u] != 0u) {
-            let first = psus[p * PSU_WORDS + 0u];
-            let count = psus[p * PSU_WORDS + 1u];
-            for (var k = first; k < first + count; k = k + 1u) {
-                if (k >= arrayLength(&psu_zones)) { break; }
-                let z = psu_zones[k];
-                if (z >= nz) { continue; }
-                let tz = mul8(load8(z * CLASSES), zone_currents(z));
-                ip = Solve(ip.t0 + tz.t0, ip.t1 + tz.t1);
-                iq = iq + zonef(z, 2u);
-            }
-            let tot = sum8_from(iq, ip);
-            let lim = psuf(p, 2u);
-            if (tot > lim) {
-                u = solve(psus[p * PSU_WORDS + 3u], psuf(p, 4u), ip, iq, lim);
-            }
+        let first = psus[p * PSU_WORDS + 0u];
+        let count = psus[p * PSU_WORDS + 1u];
+        for (var k = first; k < first + count; k = k + 1u) {
+            if (k >= arrayLength(&lists)) { break; }
+            let z = lists[k];
+            if (z >= nz) { continue; }
+            let tz = mul8(load8(z * CLASSES), load8(iz_base + z * CLASSES));
+            ip = Solve(ip.t0 + tz.t0, ip.t1 + tz.t1);
+            iq = iq + zonef(z, 2u);
+        }
+        let tot = sum8_from(iq, ip);
+        let lim = psuf(p, 2u);
+        if (tot > lim) {
+            u = solve(psus[p * PSU_WORDS + 3u], psuf(p, 4u), ip, iq, lim);
         }
         let v = sum8_from(0.0, mul8(u, ip));
         store8(u_base + p * CLASSES, u);
-        scratch[q_base + p] = iq;
-        scratch[v_base + p] = v;
+        let enabled = psus[p * PSU_WORDS + 5u] != 0u;
+        scratch[q_base + p] = select(0.0, iq, enabled);
+        scratch[v_base + p] = select(0.0, v, enabled);
     }
     storageBarrier();
     workgroupBarrier();
@@ -397,21 +460,36 @@ fn limiter(@builtin(local_invocation_index) lid: u32) {
     }
     workgroupBarrier();
     let s = g_scale;
-    var rel = 3.40282347e38;
-    if (P.release_s > 0.0) { rel = max(P.dt, 0.0) / P.release_s; }
+    let rel = rate(P.release_s);
+    let att = rate(P.attack_s);
     for (var z = lid; z < nz; z = z + WG) {
         let p = zones[z * ZONE_WORDS + 0u];
-        let full = zones[z * ZONE_WORDS + 3u] == 2u && p < np;
+        let mode = zones[z * ZONE_WORDS + 3u];
+        let in_psu = p < np;
+        let full = mode == 2u && in_psu;
+        let advisory = mode == 0u;
+        let a = select(F32_MAX, att, advisory);
         for (var c = 0u; c < CLASSES; c = c + 1u) {
             let k = z * CLASSES + c;
             var t = scratch[k];
-            if (full) {
+            if ((full || advisory) && in_psu) {
                 t = t * scratch[u_base + p * CLASSES + c];
+            }
+            if (full) {
                 t = t * s;
             }
-            let g = gains[k];
-            if (t < g) { gains[k] = t; } else { gains[k] = min(t, g + rel); }
+            gstate[k] = bitcast<u32>(smooth_gain(gain(k), t, a, rel));
         }
+    }
+    for (var f = lid; f < nf; f = f + WG) {
+        let a = select(att, F32_MAX, fuseu(f, 4u) != 0u);
+        let k = fbase + f;
+        gstate[k] = bitcast<u32>(smooth_gain(gain(k), scratch[tf_base + f], a, rel));
+    }
+    // The sums go back to the CPU with the gains (meters).
+    let cells = fbase + nf;
+    for (var k = lid; k < 2u * cells; k = k + WG) {
+        gstate[cells + k] = atomicLoad(&sums[k]);
     }
 }
 
@@ -451,10 +529,14 @@ fn pass_b(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     let s = l.seg;
     let p = segs[s * SEG_WORDS + 5u];
     var d = seg_duties(l);
-    let zone = segs[s * SEG_WORDS + 8u];
-    if (P.limit != 0u && zone != NONE) {
-        let cell = zone * CLASSES + (segs[s * SEG_WORDS + 9u] % CLASSES);
-        let g = gains[cell];
+    if (P.limit != 0u) {
+        // `LimiterState::pixel_gain`: the (zone, class) gain times the fuse gain, each
+        // where applied (segment words 9 and 11).
+        let zg = segs[s * SEG_WORDS + 9u];
+        let fg = segs[s * SEG_WORDS + 11u];
+        var g = 1.0;
+        if (zg != NONE) { g = gain(zg); }
+        if (fg != NONE) { g = g * gain(fg); }
         if (g != 1.0) { d = vec4<f32>(d.x * g, d.y * g, d.z * g, d.w * g); }
     }
     let depth = progu(p, 18u);

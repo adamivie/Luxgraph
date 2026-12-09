@@ -27,6 +27,7 @@ import { applyPatch, outputStoreFor, useOutputStoreApi, useOutputUi } from './ou
 import * as css from './output.css';
 import { type OutputUiState } from './outputStore';
 import { PortStrips } from './PortStrips';
+import { PowerPanel } from './PowerPanel';
 import { TestPatternMenu } from './TestPatternMenu';
 import { FloatingPreview } from '../stage/PreviewPip';
 import { UniverseMap } from './UniverseMap';
@@ -107,6 +108,7 @@ const PANELS: readonly { readonly id: OutputUiState['panel']; readonly label: st
   { id: 'universes', label: 'Universes' },
   { id: 'guardrails', label: 'Guardrails' },
   { id: 'installer', label: 'Installer sheet' },
+  { id: 'power', label: 'Power' },
 ];
 
 function LayoutToggles({ c }: { readonly c: Controller }) {
@@ -198,7 +200,14 @@ export function OutputMode(): ReactNode {
   const selected = useOutputUi((s) => s.controller);
   const panel = useOutputUi((s) => s.panel);
   const shellSel = useShellUi((s) => s.selection);
+  const panelRequest = useShellUi((s) => s.panelRequest);
   useOutputActions();
+  // The top bar's power chip opens the power panel (a shell request, taken once).
+  useEffect(() => {
+    if (panelRequest !== 'output:power') return;
+    output.getState().setPanel('power');
+    services.ui.getState().requestPanel(null);
+  }, [panelRequest, output, services]);
   if (!hasDoc)
     return (
       <EmptyState title="Output" next="Connect to an engine to see its controllers and their health.">
@@ -284,6 +293,7 @@ export function OutputMode(): ReactNode {
                 {shown === 'universes' && <UniverseMap controller={current.id} />}
                 {shown === 'guardrails' && <GuardrailsPanel />}
                 {shown === 'installer' && <InstallerSheet controller={current.id} />}
+                {shown === 'power' && <PowerPanel />}
               </div>
             </div>
           </>
