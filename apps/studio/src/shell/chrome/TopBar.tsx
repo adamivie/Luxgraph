@@ -4,7 +4,7 @@
  * Blackout, Panic) which stays above every popover and modal.
  */
 
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useStore } from 'zustand';
 
 import {
@@ -37,6 +37,7 @@ import { MenuButton } from '../menus/Menu';
 import { MODES, TAB_MODES } from '../modes/modes';
 import { useEngine, useServices } from '../services';
 import * as css from './chrome.css';
+import { useFitLevel } from './useFitLevel';
 import { useBeatReadout, useTransportView } from './useTransport';
 
 function connChip(s: ConnState): { readonly state: StateColor; readonly label: string; readonly value?: string } {
@@ -324,7 +325,7 @@ function PresenceStack() {
           <span className={css.presenceMore}>+{String(others.length - shown.length)}</span>
         )}
       </span>
-      {/* A narrow bar shows a count instead (chrome.css.ts level 3). */}
+      {/* A narrow bar shows a count instead (chrome.css.ts, `compactTransport`). */}
       <span className={css.presenceCount} aria-hidden="true">
         +{String(others.length)}
       </span>
@@ -332,7 +333,7 @@ function PresenceStack() {
   );
 }
 
-/** The mode tabs as one menu button, for a narrow bar (chrome.css.ts level 2). */
+/** The mode tabs as one menu button, for a narrow bar (chrome.css.ts, `modeMenu`). */
 function ModeMenu({ mode, reason }: { mode: WorkspaceMode; reason: string | undefined }) {
   return (
     <MenuButton
@@ -356,8 +357,12 @@ export function TopBar({ mode }: { mode: WorkspaceMode }) {
   const run = useRunAction();
   const lock = useShowLockState();
   const reason = lock.lockedOut ? `Show locked by ${lock.by ?? 'an admin'}` : undefined;
+  // Gives things up in priority order, measured (chrome.css.ts): nothing is clipped and the
+  // safety cluster always stays on screen.
+  const bar = useRef<HTMLElement>(null);
+  useFitLevel(bar, css.TOP_BAR_LEVELS);
   return (
-    <header className={css.topBar}>
+    <header ref={bar} className={css.topBar}>
       <span className={css.brand}>LuxGraph</span>
       <ProjectMenu />
       <nav aria-label="Workspace modes">

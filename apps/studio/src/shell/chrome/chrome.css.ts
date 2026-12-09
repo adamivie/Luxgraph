@@ -14,19 +14,13 @@ import { glassPanel, vars, well } from '@/design';
  *    the accessible name and the tooltip);
  * 5. TAP goes (the T shortcut stays) and the project name truncates harder.
  *
- * Each width is the bar's content width below which the level before it no longer fits
- * (measured at 1440 → 760 px with a second client connected; there is some slack for longer
- * chip labels and more avatars).
+ * The bar is measured, not given fixed breakpoints (its natural width depends on fonts, the
+ * project name, chip values, presence and language): `useFitLevel` (TopBar.tsx) lists the
+ * levels in effect in the bar's `data-collapse` attribute, the fewest that make it fit, and
+ * each rule below keys off one entry.
  */
-export const TOP_BAR_LEVELS = {
-  values: 1400,
-  modeMenu: 1340,
-  compactTransport: 1000,
-  ledOnly: 930,
-  minimal: 810,
-} as const;
-
-const below = (px: number): string => `topbar (max-width: ${String(px)}px)`;
+export const TOP_BAR_LEVELS = ['values', 'modeMenu', 'compactTransport', 'ledOnly', 'minimal'] as const;
+export type TopBarLevel = (typeof TOP_BAR_LEVELS)[number];
 
 /** Visually hidden (still the accessible name): the part's text leaves the layout. */
 const hiddenText = {
@@ -51,23 +45,26 @@ export const topBar = style([
     minWidth: 0,
     padding: '6px 10px',
     zIndex: vars.z.safety,
-    containerType: 'inline-size',
-    containerName: 'topbar',
   },
 ]);
 
+/** Selector for an element inside the bar while `level` is in effect. */
+const when = (level: TopBarLevel): string => `${topBar}[data-collapse~="${level}"] &`;
+/** Selector prefix for global rules while `level` is in effect. */
+const whenG = (level: TopBarLevel): string => `${topBar}[data-collapse~="${level}"]`;
+
 /** The full mode tabs (level 2 swaps them for {@link modeMenu}). */
 export const modeTabs = style({
-  '@container': { [below(TOP_BAR_LEVELS.modeMenu)]: { display: 'none' } },
+  selectors: { [when('modeMenu')]: { display: 'none' } },
 });
 
 export const modeMenu = style({
   display: 'none',
-  '@container': { [below(TOP_BAR_LEVELS.modeMenu)]: { display: 'inline-flex' } },
+  selectors: { [when('modeMenu')]: { display: 'inline-flex' } },
 });
 
 export const tap = style({
-  '@container': { [below(TOP_BAR_LEVELS.minimal)]: { display: 'none' } },
+  selectors: { [when('minimal')]: { display: 'none' } },
 });
 
 export const brand = style({
@@ -83,7 +80,7 @@ export const projectButton = style({
   maxWidth: '220px',
   minWidth: 0,
   flexShrink: 0,
-  '@container': { [below(TOP_BAR_LEVELS.minimal)]: { maxWidth: '120px', flexShrink: 1 } },
+  selectors: { [when('minimal')]: { maxWidth: '120px', flexShrink: 1 } },
 });
 
 export const projectName = style({ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
@@ -109,7 +106,7 @@ export const transport = style([
 ]);
 
 export const beat = style({
-  '@container': { [below(TOP_BAR_LEVELS.compactTransport)]: { display: 'none' } },
+  selectors: { [when('compactTransport')]: { display: 'none' } },
   minWidth: '56px',
   fontFamily: vars.type.mono.family,
   fontFeatureSettings: vars.type.mono.features,
@@ -130,13 +127,12 @@ export const safety = style({
 });
 
 // Level 1: chip values leave the layout (they stay in the tooltip and the accessible name).
-globalStyle(`${cluster} [data-part="value"]`, {
-  '@container': { [below(TOP_BAR_LEVELS.values)]: hiddenText },
-});
+globalStyle(`${whenG('values')} ${cluster} [data-part="value"]`, hiddenText);
 // Level 4: the status chips and the Safe/Armed chip keep their LED and glyph.
-globalStyle(`${cluster} [data-part="label"], ${safety} [data-part="label"]`, {
-  '@container': { [below(TOP_BAR_LEVELS.ledOnly)]: hiddenText },
-});
+globalStyle(
+  `${whenG('ledOnly')} ${cluster} [data-part="label"], ${whenG('ledOnly')} ${safety} [data-part="label"]`,
+  hiddenText,
+);
 
 export const spacer = style({ flex: '1 1 0', minWidth: 0 });
 
@@ -175,7 +171,7 @@ export const presence = style({ display: 'flex', alignItems: 'center', gap: '2px
 
 export const presenceAvatars = style({
   display: 'contents',
-  '@container': { [below(TOP_BAR_LEVELS.compactTransport)]: { display: 'none' } },
+  selectors: { [when('compactTransport')]: { display: 'none' } },
 });
 
 export const presenceMore = style({ fontSize: vars.type.ui.size.xs, color: vars.color.text.muted, marginLeft: '4px' });
@@ -186,5 +182,5 @@ export const presenceCount = style({
   fontSize: vars.type.ui.size.xs,
   color: vars.color.text.secondary,
   whiteSpace: 'nowrap',
-  '@container': { [below(TOP_BAR_LEVELS.compactTransport)]: { display: 'inline' } },
+  selectors: { [when('compactTransport')]: { display: 'inline' } },
 });

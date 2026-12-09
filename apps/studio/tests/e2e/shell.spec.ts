@@ -180,16 +180,19 @@ test('the top bar degrades by priority at narrow widths: nothing clipped, safety
   const bar = page.locator('header').first();
   for (const width of [1440, 1280, 1024, 900, 800]) {
     await page.setViewportSize({ width, height: 800 });
-    // Nothing overflows the bar or any of its groups (2 px: the hold button's ring).
-    const overflow = await bar.evaluate((h) =>
-      [h, ...h.children]
-        .filter((el) => el.scrollWidth > el.clientWidth + 2 && getComputedStyle(el).display !== 'none')
-        .map(
-          (el) =>
-            `${el.tagName} ${el.getAttribute('aria-label') ?? ''} ${String(el.scrollWidth)}>${String(el.clientWidth)}`,
-        ),
-    );
-    expect(overflow, `at ${String(width)} px`).toEqual([]);
+    // Nothing overflows the bar or any of its groups (2 px: the hold button's ring). The bar
+    // measures itself (useFitLevel), so the check runs once a frame has rendered at the new size.
+    const overflow = () =>
+      bar.evaluate(async (h) => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return [h, ...h.children]
+          .filter((el) => el.scrollWidth > el.clientWidth + 2 && getComputedStyle(el).display !== 'none')
+          .map(
+            (el) =>
+              `${el.tagName} ${el.getAttribute('aria-label') ?? ''} ${String(el.scrollWidth)}>${String(el.clientWidth)}`,
+          );
+      });
+    expect(await overflow(), `at ${String(width)} px`).toEqual([]);
     // The safety cluster is fully on screen.
     for (const name of [/^(Arm|Disarm) outputs$/, /^BLACKOUT$/, /^Panic \(hold\)$/]) {
       const b = await page.getByRole('button', { name }).boundingBox();
