@@ -419,6 +419,7 @@ pub fn prepare_document(
     let mut compiler = ShowCompiler::new(NodeRegistry::builtin(), IcDb::builtin()?);
     let backend = select_backend(opts.gpu, opts.threads)?;
     compiler.set_gpu(backend.gpu().cloned(), Latency::Pipelined);
+    compiler.set_color_gpu_threshold(crate::gpu_color::threshold_from_env());
     let swap = compiler.compile(&document, render_hz)?;
     let render_hz = swap.show.render_hz;
 

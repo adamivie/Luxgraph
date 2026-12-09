@@ -77,9 +77,11 @@ impl Offline {
             boot_events,
             ..
         } = prepared;
-        // Offline renders are frame-exact: each tick waits for its own GPU download.
+        // Offline renders are frame-exact: each tick waits for its own GPU download, and the
+        // master stays readable (`master()`) when the GPU colour path encodes the output.
         if let Some(g) = swap.gpu.as_mut() {
             g.set_latency(Latency::Synchronous);
+            g.set_master_wanted(true);
         }
         let show = Arc::clone(&swap.show);
         let grid = FrameGrid::new(clock.now(), f64::from(render_hz))
@@ -227,6 +229,7 @@ impl Offline {
     pub fn send_swap(&mut self, mut swap: ShowSwap) -> Result<(), EngineError> {
         if let Some(g) = swap.gpu.as_mut() {
             g.set_latency(Latency::Synchronous);
+            g.set_master_wanted(true);
         }
         self.swaps
             .push(Box::new(swap))

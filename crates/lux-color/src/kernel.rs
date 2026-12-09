@@ -1,12 +1,16 @@
-//! CPU colour kernels (04 §5.10), M0 stage order (04 §5.1, errata E16):
+//! CPU colour kernels (04 §5.10), stage order of 04 §5.1 (errata E16):
 //!
 //! brightness (`output · port · prop`, errata E8) → look curve (`c^g`, M1) → calibration
-//! matrix → gamut / over-range map → explicit-W merge + greedy W extraction → encode curve →
-//! 8-bit quantize → pack in wire order (04 §5.1 stages 1–5 and 10–12).
+//! matrix → gamut / over-range map → explicit-W merge + greedy W extraction → power-limit
+//! gain (stage 9, [`crate::power`]) → encode curve → 8- or 16-bit quantize → pack in wire
+//! order, 16-bit MSB first (04 §5.1 stages 1–5 and 9–12, §5.9).
+//!
+//! These functions are the reference of the GPU colour path ([`crate::gpu`]): the WGSL
+//! mirrors them operation for operation.
 //!
 //! RT code: no allocation, no locks, no panics. Non-finite inputs encode as black.
 
-use lux_ic::Emitter;
+use lux_ic::{BitDepth, Emitter};
 use lux_model::doc::output::GamutMode;
 
 use crate::program::{ColorProgram, EncodeRt, ExtractPlan, mat_mul};
@@ -103,15 +107,19 @@ pub struct SegmentLive {
     /// program's compiled amount for greedy (RGBW) programs; `None` keeps the compiled one.
     /// Ignored by RGB programs.
     pub white_amount: Option<f32>,
+    /// Stage 9 power-limit gain of the segment's zone and class (04 §6.3), in `[0, 1]`; 1
+    /// when the segment is not limited.
+    pub gain: f32,
 }
 
 impl SegmentLive {
-    /// Brightness only (the compiled extraction amount).
+    /// Brightness only (the compiled extraction amount, no limiting).
     #[must_use]
     pub const fn brightness(brightness: f32) -> Self {
         Self {
             brightness,
             white_amount: None,
+            gain: 1.0,
         }
     }
 }
@@ -186,10 +194,10 @@ pub fn pixel_duties_live(prog: &ColorProgram, rgbw: [f32; 4], live: SegmentLive)
     }
 }
 
-/// Stages 10–11: encode curve and 8-bit quantization (round to nearest).
+/// Stage 10: the encode curve, `duty → code` in `[0, 1]`.
 #[inline]
 #[must_use]
-pub fn encode_code8(encode: &EncodeRt, duty: f32) -> u8 {
+pub fn encode_unit(encode: &EncodeRt, duty: f32) -> f32 {
     let d = finite_or_zero(duty).clamp(0.0, 1.0);
     let code = match encode {
         EncodeRt::Identity => d,
@@ -201,8 +209,73 @@ pub fn encode_code8(encode: &EncodeRt, duty: f32) -> u8 {
             }
         }
     };
-    // `code` is in [0, 1], so the cast cannot truncate beyond the intended rounding.
-    (code.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    code.clamp(0.0, 1.0)
+}
+
+/// Stages 10–11: encode curve and 8-bit quantization (round to nearest).
+#[inline]
+#[must_use]
+pub fn encode_code8(encode: &EncodeRt, duty: f32) -> u8 {
+    // The code is in [0, 1], so the cast cannot truncate beyond the intended rounding.
+    (encode_unit(encode, duty) * 255.0 + 0.5) as u8
+}
+
+/// Stages 10–11 for 16-bit outputs (04 §5.9): round to nearest of `code · 65535`.
+#[inline]
+#[must_use]
+pub fn encode_code16(encode: &EncodeRt, duty: f32) -> u16 {
+    (encode_unit(encode, duty) * 65535.0 + 0.5) as u16
+}
+
+/// Stages 10–12 for one pixel's emitter duties `[r, g, b, w]`: encode, quantize to the
+/// layout's depth and pack in wire order (16-bit MSB first; a `Fixed(v)` slot is `v`, or
+/// `v · 257` = `[v, v]` on 16-bit layouts). `out` shorter than the layout leaves the excess
+/// slots unwritten.
+#[inline]
+pub fn pack_duties(prog: &ColorProgram, d: [f32; 4], out: &mut [u8]) {
+    match prog.layout.depth {
+        BitDepth::B8 => {
+            let codes = d.map(|x| encode_code8(&prog.encode, x));
+            for (slot, e) in out.iter_mut().zip(prog.layout.emitters.iter()) {
+                *slot = match e {
+                    Emitter::R => codes[0],
+                    Emitter::G => codes[1],
+                    Emitter::B => codes[2],
+                    Emitter::W => codes[3],
+                    Emitter::Fixed(v) => *v,
+                    // Rejected at compile time.
+                    Emitter::Ww | Emitter::Cw | Emitter::A | Emitter::Uv | Emitter::Lime => 0,
+                };
+            }
+        }
+        BitDepth::B16 => {
+            let codes = d.map(|x| encode_code16(&prog.encode, x));
+            for (slot, e) in out
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(prog.layout.emitters.iter())
+            {
+                let v = match e {
+                    Emitter::R => codes[0],
+                    Emitter::G => codes[1],
+                    Emitter::B => codes[2],
+                    Emitter::W => codes[3],
+                    Emitter::Fixed(v) => u16::from(*v) * 257,
+                    Emitter::Ww | Emitter::Cw | Emitter::A | Emitter::Uv | Emitter::Lime => 0,
+                };
+                *slot = v.to_be_bytes();
+            }
+        }
+    }
+}
+
+/// Stage 9: the power-limit gain (pixel-uniform, hue-preserving, 04 §6.3 P2). A gain of 1
+/// leaves the duties untouched.
+#[inline]
+#[must_use]
+pub fn limit_duties(d: [f32; 4], gain: f32) -> [f32; 4] {
+    if gain == 1.0 { d } else { d.map(|x| x * gain) }
 }
 
 /// Encodes one pixel into `out` (`prog.layout.bytes_per_px` bytes, wire order). `out` shorter
@@ -215,24 +288,8 @@ pub fn encode_pixel(prog: &ColorProgram, rgbw: [f32; 4], brightness: f32, out: &
 /// [`encode_pixel`] with live parameters.
 #[inline]
 pub fn encode_pixel_live(prog: &ColorProgram, rgbw: [f32; 4], live: SegmentLive, out: &mut [u8]) {
-    let d = pixel_duties_live(prog, rgbw, live);
-    let codes = [
-        encode_code8(&prog.encode, d[0]),
-        encode_code8(&prog.encode, d[1]),
-        encode_code8(&prog.encode, d[2]),
-        encode_code8(&prog.encode, d[3]),
-    ];
-    for (slot, e) in out.iter_mut().zip(prog.layout.emitters.iter()) {
-        *slot = match e {
-            Emitter::R => codes[0],
-            Emitter::G => codes[1],
-            Emitter::B => codes[2],
-            Emitter::W => codes[3],
-            Emitter::Fixed(v) => *v,
-            // Rejected at compile time in M0.
-            Emitter::Ww | Emitter::Cw | Emitter::A | Emitter::Uv | Emitter::Lime => 0,
-        };
-    }
+    let d = limit_duties(pixel_duties_live(prog, rgbw, live), live.gain);
+    pack_duties(prog, d, out);
 }
 
 /// Encodes `count` pixels starting at pixel `pix_start` (stepping `pix_step`, ±1) into `out`,
@@ -325,6 +382,7 @@ mod tests {
                 SegmentLive {
                     brightness: 1.0,
                     white_amount: a,
+                    gain: 1.0,
                 },
             )
         };
@@ -346,6 +404,7 @@ mod tests {
         let live = SegmentLive {
             brightness: 1.0,
             white_amount: Some(0.0),
+            gain: 1.0,
         };
         assert_eq!(pixel_duties_live(&rgb, c, live), pixel_duties(&rgb, c, 1.0));
         // Encoded through the segment kernel.
@@ -369,6 +428,7 @@ mod tests {
             SegmentLive {
                 brightness: 1.0,
                 white_amount: Some(0.5),
+                gain: 1.0,
             },
             &mut out,
             4,
@@ -496,6 +556,45 @@ mod tests {
         );
         let p = ColorProgram::default_for(&layout).unwrap();
         assert_eq!(px(&p, [1.0, 0.0, 0.0, 0.0], 1.0), [255, 255, 0, 0]);
+    }
+
+    #[test]
+    fn sixteen_bit_msb_first_and_fixed() {
+        let db = IcDb::builtin().unwrap();
+        let spec = db.get("sk6812_rgbw").unwrap();
+        let l = spec.layout(None, Some(BitDepth::B16)).unwrap();
+        let p = compile_color_program(&ColorProfile::default(), spec, &l).unwrap();
+        assert_eq!(p.layout.bytes_per_px, 8);
+        // GRBW: pink keeps r = 1 - 0.4, g = 0, b = 0.2, w = 0.4.
+        let out = px(&p, [1.0, 0.4, 0.6, 0.0], 1.0);
+        let code = |x: f32| ((x * 65535.0 + 0.5) as u16).to_be_bytes();
+        let mut want = Vec::new();
+        for x in [0.0, 0.6, 0.2, 0.4] {
+            want.extend(code(x));
+        }
+        assert_eq!(out, want);
+        assert_eq!(encode_code16(&EncodeRt::Identity, 1.0), 65535);
+        assert_eq!(encode_code16(&EncodeRt::Identity, 0.5 / 65535.0 + 1e-9), 1);
+        let fixed = ChannelLayout::new(smallvec![Emitter::Fixed(0x12), Emitter::R], BitDepth::B16);
+        let p = ColorProgram::default_for(&fixed).unwrap();
+        assert_eq!(px(&p, [1.0, 0.0, 0.0, 0.0], 1.0), [0x12, 0x12, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn limit_gain_scales_duties_before_the_encode_curve() {
+        let prof = ColorProfile {
+            encode: EncodeCurve::ReceiverGamma(2.0),
+            ..ColorProfile::default()
+        };
+        let p = prog("generic_rgb8", None, &prof);
+        let mut out = [0u8; 3];
+        let live = SegmentLive {
+            gain: 0.25,
+            ..SegmentLive::brightness(1.0)
+        };
+        encode_pixel_live(&p, [1.0, 0.0, 0.0, 0.0], live, &mut out);
+        // duty 0.25 → code 0.25^(1/2) = 0.5 → 128.
+        assert_eq!(out, [128, 0, 0]);
     }
 
     #[test]

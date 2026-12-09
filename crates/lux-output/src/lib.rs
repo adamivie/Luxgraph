@@ -13,7 +13,8 @@
 //! * [`color_order`]: the 09 C.4 colour-order wizard check.
 //! * [`render_overlay`]: Render-side identify / test-pattern overlays (E13).
 //! * [`color_pass`]: runs `lux-color` over the plan's segments into [`EncodedBuffers`]
-//!   (Render thread).
+//!   (Render thread): pass A (current estimate), the power limiter, pass B (encode).
+//! * [`power`]: compiles the stage's power model into the plan (04 §6).
 //! * [`frame`]: [`FrameOut`] and the triple-buffer frame bus (Render → Output).
 //! * [`encode`]: Art-Net ArtDmx + ArtSync, sACN data + sync + stream-terminated, DDP with push.
 //! * [`decode`]: decoders shared with `tools/lux-recv`.
@@ -34,15 +35,16 @@ pub mod guardrails;
 pub mod net;
 pub mod overlay;
 pub mod plan;
+pub mod power;
 pub mod render_overlay;
 pub mod scheduler;
 pub mod test_pattern;
 
-pub use color_pass::{install_black, run_color_pass};
+pub use color_pass::{ColorState, install_black, run_color_pass, run_color_pass_with};
 pub use frame::{EncodedBuffers, FrameBusReader, FrameBusWriter, FrameOut, frame_bus};
 pub use overlay::{AdaptiveOffset, OffsetEstimator, OutputCmd, OutputCmdReturn};
 pub use plan::{
-    DevicePlan, OutputPlan, OutputPlanner, PacketPlan, PlanCx, PlannerStats, Segment,
+    DevicePlan, OutputPlan, OutputPlanner, PacketPlan, PlanCx, PlannerStats, PowerSrc, Segment,
     compile_output_plan, resolve_layout,
 };
 pub use scheduler::{DeviceHealth, OutputCounters, OutputRtPackage, OutputScheduler};

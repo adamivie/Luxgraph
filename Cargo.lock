@@ -1140,6 +1140,7 @@ dependencies = [
  "lux-core",
  "lux-ic",
  "lux-model",
+ "naga",
  "proptest",
  "smallvec",
  "thiserror",
