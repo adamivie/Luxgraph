@@ -48,6 +48,8 @@ struct Entry {
     seq: u64,
     /// `polls` when issued (stall detection).
     issued_at: u64,
+    /// [`super::submit::mono_ns`] when the map callback ran (0: not yet; diagnostics).
+    mapped_ns: Arc<AtomicU64>,
 }
 
 /// Counters of one ring (diagnostics; `stale_readbacks` of 02 §6.12).
@@ -111,6 +113,7 @@ impl ReadbackRing {
                 epoch: Epoch::BOOT,
                 seq: 0,
                 issued_at: 0,
+                mapped_ns: Arc::new(AtomicU64::new(0)),
             })
             .collect();
         Self {
@@ -194,6 +197,17 @@ impl ReadbackRing {
             .any(|e| e.seq == seq && e.state.load(Ordering::Acquire) & STATE_MASK == MAPPED)
     }
 
+    /// When the map callback of the copy issued as `seq` ran ([`super::submit::mono_ns`];
+    /// `None` if it has not, or the entry was recycled). Diagnostics.
+    #[must_use]
+    pub fn mapped_ns(&self, seq: u64) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|e| e.seq == seq)
+            .map(|e| e.mapped_ns.load(Ordering::Acquire))
+            .filter(|&t| t != 0)
+    }
+
     fn free_entry(&self) -> Option<usize> {
         self.entries
             .iter()
@@ -224,6 +238,8 @@ impl ReadbackRing {
             .state
             .store(tag(generation, PENDING), Ordering::Release);
         let state = Arc::clone(&entry.state);
+        entry.mapped_ns.store(0, Ordering::Release);
+        let mapped_ns = Arc::clone(&entry.mapped_ns);
         driver(|| {
             let mut offset = 0u64;
             for (src, len) in parts {
@@ -236,6 +252,7 @@ impl ReadbackRing {
                 offset += len;
             }
             enc.map_buffer_on_submit(&entry.buffer, wgpu::MapMode::Read, .., move |r| {
+                mapped_ns.store(super::submit::mono_ns(), Ordering::Release);
                 let to = if r.is_ok() { MAPPED } else { FAILED };
                 let _ = state.compare_exchange(
                     tag(generation, PENDING),

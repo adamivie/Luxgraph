@@ -63,7 +63,7 @@ pub use readback::ReadbackRing;
 pub use remap::StateGather;
 pub use scope::GpuValidationError;
 pub use stage::{StageBuffers, StageGpu, StageGpuStats};
-pub use submit::{SubmitStats, Submitter};
+pub use submit::{DoneStamp, SubmitStats, Submitter, mono_ns};
 pub use timer::{GpuPassTime, GpuTimer};
 pub use upload::{UploadBelt, UploadStats};
 pub use warm::{WarmGroup, Warmup};

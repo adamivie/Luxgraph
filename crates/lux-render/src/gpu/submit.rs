@@ -28,6 +28,24 @@ use std::time::{Duration, Instant};
 
 use super::rt::driver;
 
+/// Monotonic nanoseconds since the first call in this process (completion-timeline
+/// diagnostics: submit, GPU done, map callback, observed). Never 0.
+#[must_use]
+pub fn mono_ns() -> u64 {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(Instant::now);
+    u64::try_from(base.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Where the submit thread stamps [`mono_ns`] when a handed-over command buffer's work is
+/// done (`on_submitted_work_done`): slot `.1` of `.0`.
+pub type DoneStamp = (Arc<[AtomicU64]>, usize);
+
+/// A handed-over command buffer and where to stamp its completion.
+type Job = (wgpu::CommandBuffer, Option<DoneStamp>);
+
 /// Command buffers that may wait for the thread (more than any readback ring is deep: the
 /// backpressure check bounds the frames in flight before this does).
 pub const SUBMIT_QUEUE: usize = 8;
@@ -65,7 +83,7 @@ struct Shared {
 /// [`super::GpuContext::submitter`]; stopped and joined when dropped.
 #[derive(Debug)]
 pub struct Submitter {
-    tx: Option<SyncSender<wgpu::CommandBuffer>>,
+    tx: Option<SyncSender<Job>>,
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -101,14 +119,18 @@ impl Submitter {
     ///
     /// # Errors
     /// See above.
-    pub fn submit(&self, cb: wgpu::CommandBuffer) -> Result<(), wgpu::CommandBuffer> {
+    pub fn submit(
+        &self,
+        cb: wgpu::CommandBuffer,
+        done: Option<DoneStamp>,
+    ) -> Result<(), wgpu::CommandBuffer> {
         let Some(tx) = self.tx.as_ref() else {
             return Err(cb);
         };
         self.shared.queued.fetch_add(1, Ordering::AcqRel);
-        match tx.try_send(cb) {
+        match tx.try_send((cb, done)) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(cb) | TrySendError::Disconnected(cb)) => {
+            Err(TrySendError::Full((cb, _)) | TrySendError::Disconnected((cb, _))) => {
                 self.shared.queued.fetch_sub(1, Ordering::AcqRel);
                 Err(cb)
             }
@@ -142,7 +164,7 @@ fn elapsed_ns(t: Instant) -> u64 {
     u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn run(device: &wgpu::Device, queue: &wgpu::Queue, rx: &Receiver<wgpu::CommandBuffer>, s: &Shared) {
+fn run(device: &wgpu::Device, queue: &wgpu::Queue, rx: &Receiver<Job>, s: &Shared) {
     let poll = || {
         let t = Instant::now();
         // Runs map callbacks; errors mean the device is lost (its callback reports that).
@@ -156,13 +178,18 @@ fn run(device: &wgpu::Device, queue: &wgpu::Queue, rx: &Receiver<wgpu::CommandBu
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match got {
-            Ok(cb) => {
+            Ok((cb, done)) => {
                 let t = Instant::now();
                 s.in_flight.fetch_add(1, Ordering::AcqRel);
                 let in_flight = Arc::clone(&s.in_flight);
                 driver(|| {
                     queue.submit(Some(cb));
                     queue.on_submitted_work_done(move || {
+                        if let Some((slots, i)) = &done
+                            && let Some(slot) = slots.get(*i)
+                        {
+                            slot.store(mono_ns(), Ordering::Release);
+                        }
                         in_flight.fetch_sub(1, Ordering::AcqRel);
                     });
                 });
