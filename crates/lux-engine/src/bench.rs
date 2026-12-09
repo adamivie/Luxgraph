@@ -267,6 +267,9 @@ pub struct Window {
     pub held: u64,
     /// `held / ticks`.
     pub held_fraction: f64,
+    /// Ticks whose GPU work was not submitted because the GPU was behind
+    /// ([`FrameFlags::GPU_BEHIND`]: every download still in flight).
+    pub gpu_behind: u64,
     /// Ticks flagged degraded (a quarantined node, an unencoded frame).
     pub degraded: u64,
     /// Effective rate of fresh frames: `(ticks − held) / seconds`.
@@ -781,6 +784,9 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
         if s.flags.contains(FrameFlags::GPU_HELD) {
             w.held += 1;
         }
+        if s.flags.contains(FrameFlags::GPU_BEHIND) {
+            w.gpu_behind += 1;
+        }
         if s.flags.contains(FrameFlags::DEGRADED) {
             w.degraded += 1;
         }
@@ -791,7 +797,7 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
         }
         graphs.push(f64::from(s.phase_ns[lux_core::rt::stats::Phase::Graphs as usize]) / 1.0e6);
         color.push(f64::from(s.phase_ns[lux_core::rt::stats::Phase::Color as usize]) / 1.0e6);
-        if s.gpu_dispatches > 0 {
+        if s.gpu_dispatches > 0 && !s.flags.contains(FrameFlags::GPU_BEHIND) {
             for (v, ns) in sections.iter_mut().zip(s.gpu_section_ns) {
                 v.push(f64::from(ns) / 1.0e6);
             }
@@ -905,9 +911,12 @@ pub fn markdown(r: &BenchReport) -> String {
     }
     let _ = writeln!(
         s,
-        "| Scenario | Pixels | GPU inst. | Class | Deadlines | Missed | Held | Fresh fps | Tick p50 / p95 / p99 / max (ms) | GPU p50 / p99 / max (ms) | Result |"
+        "| Scenario | Pixels | GPU inst. | Class | Deadlines | Missed | Held | GPU behind | Fresh fps | Tick p50 / p95 / p99 / max (ms) | GPU p50 / p99 / max (ms) | Result |"
     );
-    let _ = writeln!(s, "|---|---:|---:|---|---:|---:|---:|---:|---|---|---|");
+    let _ = writeln!(
+        s,
+        "|---|---:|---:|---|---:|---:|---:|---:|---:|---|---|---|"
+    );
     for sc in &r.scenarios {
         let m = &sc.measured;
         let gpu = if m.gpu_ms.n > 0 {
@@ -920,7 +929,7 @@ pub fn markdown(r: &BenchReport) -> String {
         };
         let _ = writeln!(
             s,
-            "| {} | {} | {}/{} | {:?}{} | {} | {} | {} | {:.1} | {:.2} / {:.2} / {:.2} / {:.2} | {} | {} |",
+            "| {} | {} | {}/{} | {:?}{} | {} | {} | {} | {} | {:.1} | {:.2} / {:.2} / {:.2} / {:.2} | {} | {} |",
             sc.name,
             sc.show.pixels,
             sc.show.gpu_instances,
@@ -934,6 +943,7 @@ pub fn markdown(r: &BenchReport) -> String {
             m.deadlines,
             m.missed,
             m.held,
+            m.gpu_behind,
             m.fresh_fps,
             m.tick_ms.p50,
             m.tick_ms.p95,
@@ -996,7 +1006,8 @@ pub fn markdown(r: &BenchReport) -> String {
         s,
         "Missed = deadlines skipped by a pacer resync + ticks finishing after the next deadline \
          (slow tick or late wake-up). Held = ticks presenting the previous GPU frame because no \
-         newer download had completed. Tick = whole Render tick on the CPU (incl. GPU encode + \
+         newer download had completed. GPU behind = ticks that submitted no GPU work because every \
+         download was still in flight (backpressure). Tick = whole Render tick on the CPU (incl. GPU encode + \
          submit, colour pass, output encode). GPU = timestamp-query span of a GPU frame. \
          Budgets: docs/dev/PERF.md."
     );

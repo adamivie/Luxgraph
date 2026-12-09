@@ -140,6 +140,15 @@ impl ReadbackRing {
             .count()
     }
 
+    /// Every entry is in flight: the GPU has not finished any of the last
+    /// [`READBACK_DEPTH`] issued copies. A pipelined renderer that submitted another frame now
+    /// would only lengthen the GPU queue (and its latency) without a ring entry to download it
+    /// into; it holds instead (01 §8.4). Never waits.
+    #[must_use]
+    pub fn all_pending(&self) -> bool {
+        self.pending() == READBACK_DEPTH
+    }
+
     fn free_entry(&self) -> Option<usize> {
         self.entries
             .iter()

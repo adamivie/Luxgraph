@@ -545,6 +545,9 @@ pub struct GpuTickStats {
     pub held: u64,
     /// Ticks skipped because the device is lost.
     pub lost: u64,
+    /// Ticks whose GPU work was not submitted because every master download was still in
+    /// flight (the GPU behind the grid by the readback depth; pipelined only).
+    pub behind: u64,
 }
 
 /// Host-side wall time of the last [`GpuShow::render`] call, split by section
@@ -555,6 +558,8 @@ pub struct GpuTickTiming {
     pub phase_ns: [u32; 5],
     /// Compute dispatches recorded into the tick's command buffer.
     pub dispatches: u32,
+    /// The GPU was behind: nothing was recorded or submitted this tick.
+    pub behind: bool,
 }
 
 impl GpuTickTiming {
@@ -866,70 +871,90 @@ impl GpuShow {
             }
         }
 
-        // One encoder: state gathers (first tick only), graphs, mixer (with its inserts) +
-        // epilogue, downloads (D7).
+        // Backpressure (01 §8.4): when the GPU has not finished any of the frames in flight
+        // (every master readback entry pending), submitting another would only queue it behind
+        // them — the queue would grow until the driver blocks `submit` (seen on the macOS
+        // runner's paravirtual GPU: a 16 ms median submit, and 4 fresh frames/s because each
+        // download waited behind the whole queue). Nothing is recorded
+        // this tick: the CPU side above has advanced, the GPU-side state advances on the next
+        // submitted tick, and the newest completed download (or the held frame) is presented.
         let t_cpu = std::time::Instant::now();
-        let timer = match (timed, self.timer.as_mut()) {
-            (Some(frame), Some(t)) => {
-                t.poll();
-                t.begin(frame);
-                Some(t)
-            }
-            _ => None,
+        let behind = self.latency == Latency::Pipelined && !self.gathers_pending && {
+            let device = &self.ctx.device;
+            driver(|| {
+                // Runs the map callbacks of finished frames; errors mean the device is lost.
+                let _ = device.poll(wgpu::PollType::Poll);
+            });
+            self.ring.all_pending()
         };
-        let mut enc = FrameEncoder::timed(&self.ctx.device, timer);
-        let t_encoder = std::time::Instant::now();
-        if self.gathers_pending {
-            for g in &self.gathers {
-                g.record(&mut enc);
+        let (mut dispatches, mut t_encoder, mut t_record) = (0, t_cpu, t_cpu);
+        if behind {
+            self.stats.behind += 1;
+        } else {
+            // One encoder: state gathers (first tick only), graphs, mixer (with its inserts) +
+            // epilogue, downloads (D7).
+            let timer = match (timed, self.timer.as_mut()) {
+                (Some(frame), Some(t)) => {
+                    t.poll();
+                    t.begin(frame);
+                    Some(t)
+                }
+                _ => None,
+            };
+            let mut enc = FrameEncoder::timed(&self.ctx.device, timer);
+            t_encoder = std::time::Instant::now();
+            if self.gathers_pending {
+                for g in &self.gathers {
+                    g.record(&mut enc);
+                }
+                self.gathers_pending = false;
             }
-            self.gathers_pending = false;
-        }
-        for (i, inst) in self.instances.iter_mut().enumerate() {
-            if self.is_insert.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            let needed = self.needed.get(i).copied().unwrap_or(false);
-            enc.instance = u32::try_from(i).unwrap_or(UNTRACKED);
-            match inst {
-                GpuInstance::Kernels(g) if needed => g.record(&mut enc),
-                GpuInstance::Upload if needed => {}
-                _ => {
-                    if let Some(f) = self.arena.exported.get(i) {
-                        enc.clear_buffer(&f.rgbw);
-                        enc.clear_buffer(&f.alpha);
+            for (i, inst) in self.instances.iter_mut().enumerate() {
+                if self.is_insert.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let needed = self.needed.get(i).copied().unwrap_or(false);
+                enc.instance = u32::try_from(i).unwrap_or(UNTRACKED);
+                match inst {
+                    GpuInstance::Kernels(g) if needed => g.record(&mut enc),
+                    GpuInstance::Upload if needed => {}
+                    _ => {
+                        if let Some(f) = self.arena.exported.get(i) {
+                            enc.clear_buffer(&f.rgbw);
+                            enc.clear_buffer(&f.alpha);
+                        }
                     }
                 }
             }
-        }
-        enc.instance = UNTRACKED;
-        if let Some(w) = track_taps.as_deref() {
-            self.taps.assign(w, fx.time.dt);
-        }
-        self.mixer.record_tapped(
-            &mut enc,
-            &mut InsertKernels {
-                instances: &mut self.instances,
-                needed: &self.needed,
-            },
-            &mut self.taps.recorder(),
-        );
-        if let Some(out) = self.mixer.output() {
-            self.ring.issue_frame(&mut enc.encoder, out, self.epoch);
-        }
-        if let (Some(ring), Some(buf)) = (self.meter_ring.as_mut(), self.mixer.meter_buffer()) {
-            ring.issue(&mut enc.encoder, buf, self.epoch);
-        }
-        let dispatches = enc.dispatches;
-        let t_record = std::time::Instant::now();
-        enc.submit(queue);
-        self.stats.submitted += 1;
-        if self.latency == Latency::Synchronous {
-            let device = &self.ctx.device;
-            driver(|| {
-                // A loss surfaces through the lost callback; the frame is then held.
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            });
+            enc.instance = UNTRACKED;
+            if let Some(w) = track_taps.as_deref() {
+                self.taps.assign(w, fx.time.dt);
+            }
+            self.mixer.record_tapped(
+                &mut enc,
+                &mut InsertKernels {
+                    instances: &mut self.instances,
+                    needed: &self.needed,
+                },
+                &mut self.taps.recorder(),
+            );
+            if let Some(out) = self.mixer.output() {
+                self.ring.issue_frame(&mut enc.encoder, out, self.epoch);
+            }
+            if let (Some(ring), Some(buf)) = (self.meter_ring.as_mut(), self.mixer.meter_buffer()) {
+                ring.issue(&mut enc.encoder, buf, self.epoch);
+            }
+            dispatches = enc.dispatches;
+            t_record = std::time::Instant::now();
+            enc.submit(queue);
+            self.stats.submitted += 1;
+            if self.latency == Latency::Synchronous {
+                let device = &self.ctx.device;
+                driver(|| {
+                    // A loss surfaces through the lost callback; the frame is then held.
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                });
+            }
         }
 
         let t_submit = std::time::Instant::now();
@@ -967,7 +992,7 @@ impl GpuShow {
                 .decode_meters(&self.meter_scratch, &mut self.meters);
             self.have_meters = true;
         }
-        if let Some(w) = track_taps {
+        if !behind && let Some(w) = track_taps {
             self.taps.publish(w, mixer);
         }
         let t_end = std::time::Instant::now();
@@ -983,6 +1008,7 @@ impl GpuShow {
                 ns(t_submit, t_end),
             ],
             dispatches,
+            behind,
         };
         self.master.view()
     }

@@ -1101,7 +1101,7 @@ pub struct FrameOut {
     pub show: Option<Arc<CompiledShow>>, // clone of that epoch's show (refcount bump only; no alloc) — Output uses it for plan lookups only
     pub encoded: EncodedBuffers,  // 04-defined: per output, post-colour-pipeline wire bytes (u8/u16), preallocated to plan max
     pub surfaces: SurfaceFrames,  // GPU texture handles for video outputs (03/04)
-    pub flags: FrameFlags,        // LATE, DEGRADED, BLACK, FROZEN, GPU_HELD
+    pub flags: FrameFlags,        // LATE, DEGRADED, BLACK, FROZEN, GPU_HELD, GPU_BEHIND
 }
 ```
 
@@ -1136,6 +1136,7 @@ loop:
 
 * The Render thread owns the `wgpu::Queue` submission for frame work. `queue.submit` and `device.poll(Maintain::Poll)` are non-blocking. VERIFY: wgpu `submit` may take internal locks shared with resource creation on the Compiler thread; contention is expected to be short but must be measured (telemetry `gpu_submit_ns`). If problematic, Compiler resource creation is batched and fenced to avoid overlapping Render's submit window.
 * GPU→CPU readback (FrameOut encoded bytes for network outputs, GPU colour path, 04 M3+): ring of N=3 staging buffers, each tagged with its producing epoch and `Arc<CompiledShow>` (§8.2); `map_async` at tick k, consumed at tick k+1 or k+2 (adds ≤ 2 frames latency on GPU backend; configurable `gpu.readback_latency_frames`; stated in SC-11, §4.5). If not mapped in time → Output keeps the previously published FrameOut (flag `LATE`); a frame is never published with bytes from another epoch.
+* **Backpressure:** when every readback entry is still in flight (the GPU has not finished any of the last N submitted frames), Render records and submits **no GPU work** that tick (flag `GPU_BEHIND`; counter `GpuTickStats::behind`): the CPU side of the tick (mixer, modulation, CPU-evaluated instances) still advances, GPU-side state advances on the next submitted tick, and the newest completed download or the held frame (`GPU_HELD`) is used. Without it a GPU slower than the grid lets the queue grow until the driver blocks `submit` on Render, and each download waits behind the whole queue (measured on a paravirtual Metal device: 16 ms median submit, 4 fresh frames/s from the 3-entry ring).
 * **Device lost:** wgpu device-lost callback sets `gpu_lost` atomic. Render switches to "hold" (publishes last FrameOut with `DEGRADED`); Supervisor asks Control to recompile with `RenderBackendKind::Cpu` (if pixel count within CPU budget) or re-create the device; state that lived on the GPU is lost (fresh), live slot values and playing clips are carried.
 
 ---

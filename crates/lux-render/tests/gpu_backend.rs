@@ -415,6 +415,28 @@ fn readback_ring_never_waits_and_drops_stale_epochs() {
     assert_eq!(f.view().r[0], 7.0);
 }
 
+#[test]
+fn readback_ring_reports_when_every_entry_is_in_flight() {
+    let Some(gpu) = gpu_or_skip("readback_ring_reports_when_every_entry_is_in_flight") else {
+        return;
+    };
+    let n = 16u32;
+    let frame = GpuFrame::new(&gpu.device, n);
+    let mut ring = ReadbackRing::new(&gpu.device, u64::from(n) * 12);
+    assert!(!ring.all_pending());
+    // Issued but not yet submitted: the maps cannot have completed (deterministic, whatever
+    // other threads poll).
+    let mut enc = FrameEncoder::new(&gpu.device);
+    for k in 0..READBACK_DEPTH {
+        assert!(!ring.all_pending(), "{k} of {READBACK_DEPTH} entries in flight");
+        assert!(ring.issue_frame(&mut enc.encoder, &frame, Epoch(1)));
+    }
+    assert!(ring.all_pending(), "the GPU is behind by the whole ring");
+    enc.submit(&gpu.queue);
+    settle(&gpu, &ring);
+    assert!(!ring.all_pending(), "finished frames free the ring");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Executor parity (CPU reference = oracle)
 
