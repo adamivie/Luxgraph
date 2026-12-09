@@ -295,7 +295,8 @@ pub struct Window {
     /// Colour pass and output encode, ms.
     pub color_ms: Dist,
     /// GPU backend: host wall time of each section of the GPU tick, ms, keyed by section
-    /// (`controls`, `encoder`, `record`, `submit`, `consume`; empty on the CPU backend).
+    /// (`controls`, `encoder`, `record`, `submit`, `consume`, and consume's parts
+    /// `consume.copy`, `consume.unmap`, `consume.unpack`; empty on the CPU backend).
     pub gpu_section_ms: std::collections::BTreeMap<String, Dist>,
     /// GPU backend: compute dispatches per tick.
     pub gpu_dispatches: Dist,
@@ -308,6 +309,35 @@ pub struct Window {
     pub gpu_done_age: [u64; 4],
     /// Seconds covered (deadlines × period).
     pub seconds: f64,
+    /// The window's slowest ticks (by tick time, slowest first, at most
+    /// [`SLOWEST_TICKS`]), each with where its time went: whether a stall sits in one
+    /// section (a wait) or spreads over every section of the tick (the thread descheduled).
+    pub slowest: Vec<SlowTick>,
+}
+
+/// Ticks kept in [`Window::slowest`].
+pub const SLOWEST_TICKS: usize = 5;
+
+/// One slow tick of a window, broken down.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SlowTick {
+    /// Frame index.
+    pub frame: u64,
+    /// Render tick time, ms.
+    pub tick_ms: f64,
+    /// Wake lateness (positive part) before this tick, ms.
+    pub wake_late_ms: f64,
+    /// Graph phase, ms.
+    pub graphs_ms: f64,
+    /// Colour pass and output encode, ms.
+    pub color_ms: f64,
+    /// GPU backend: host wall time of each section of the GPU tick, ms (empty on the CPU
+    /// backend).
+    pub gpu_section_ms: std::collections::BTreeMap<String, f64>,
+    /// The tick presented a held frame.
+    pub held: bool,
+    /// The GPU was behind: nothing recorded or submitted.
+    pub behind: bool,
 }
 
 /// One budget check.
@@ -1057,7 +1087,7 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
     let period_ns = period_ms * 1.0e6;
     let (mut tick, mut late, mut gpu, mut graphs, mut color) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut sections: [Vec<f64>; 5] = Default::default();
+    let mut sections: [Vec<f64>; 8] = Default::default();
     let mut dispatches = Vec::new();
     let mut passes = Vec::new();
     let mut prev: Option<u64> = None;
@@ -1135,7 +1165,41 @@ fn window(frames: &[FrameStats], period_ms: f64) -> Window {
     }
     w.gpu_dispatches = Dist::of(dispatches);
     w.gpu_passes = Dist::of(passes);
+    w.slowest = slowest(frames);
     w
+}
+
+/// The [`SLOWEST_TICKS`] slowest of `frames`, slowest first.
+fn slowest(frames: &[FrameStats]) -> Vec<SlowTick> {
+    let mut idx: Vec<usize> = (0..frames.len()).collect();
+    idx.sort_by_key(|&i| std::cmp::Reverse(frames[i].cpu_render_ns));
+    idx.truncate(SLOWEST_TICKS);
+    let ms = |ns: u32| f64::from(ns) / 1.0e6;
+    idx.into_iter()
+        .map(|i| {
+            let s = &frames[i];
+            let gpu_section_ms = if s.gpu_dispatches > 0 || s.gpu_section_ns.iter().any(|&n| n > 0)
+            {
+                crate::gpu_show::GpuTickTiming::SECTIONS
+                    .iter()
+                    .zip(s.gpu_section_ns)
+                    .map(|(n, ns)| ((*n).to_owned(), ms(ns)))
+                    .collect()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            SlowTick {
+                frame: s.frame.0,
+                tick_ms: ms(s.cpu_render_ns),
+                wake_late_ms: f64::from(s.wake_lateness_ns.max(0)) / 1.0e6,
+                graphs_ms: ms(s.phase_ns[lux_core::rt::stats::Phase::Graphs as usize]),
+                color_ms: ms(s.phase_ns[lux_core::rt::stats::Phase::Color as usize]),
+                gpu_section_ms,
+                held: s.flags.contains(FrameFlags::GPU_HELD),
+                behind: s.flags.contains(FrameFlags::GPU_BEHIND),
+            }
+        })
+        .collect()
 }
 
 fn one_line(r: &ScenarioReport) -> String {
@@ -1308,6 +1372,52 @@ pub fn markdown(r: &BenchReport) -> String {
             let _ = writeln!(s, "{row} {:.2} / {:.2} |", m.color_ms.p50, m.color_ms.p99);
         }
         let _ = writeln!(s);
+        let over: Vec<&ScenarioReport> = r
+            .scenarios
+            .iter()
+            .filter(|sc| sc.measured.gpu_dispatches.n > 0 && sc.measured.tick_ms.max > sc.period_ms)
+            .collect();
+        if !over.is_empty() {
+            let _ = writeln!(
+                s,
+                "Slowest ticks of scenarios whose tick exceeded the period (ms; held / behind \
+                 flags):\n"
+            );
+            let mut head =
+                String::from("| Scenario | Frame | Tick | Wake late | Graphs | Colour |");
+            for n in names {
+                let _ = write!(head, " {n} |");
+            }
+            let _ = writeln!(s, "{head} Flags |");
+            let _ = writeln!(
+                s,
+                "|---|---:|---:|---:|---:|---:|{}---|",
+                "---:|".repeat(names.len())
+            );
+            for sc in over {
+                for t in &sc.measured.slowest {
+                    let mut row = format!(
+                        "| {} | {} | {:.2} | {:.2} | {:.2} | {:.2} |",
+                        sc.name, t.frame, t.tick_ms, t.wake_late_ms, t.graphs_ms, t.color_ms
+                    );
+                    for n in names {
+                        let _ = write!(
+                            row,
+                            " {:.2} |",
+                            t.gpu_section_ms.get(n).copied().unwrap_or(0.0)
+                        );
+                    }
+                    let flags = match (t.held, t.behind) {
+                        (true, true) => "held, behind",
+                        (true, false) => "held",
+                        (false, true) => "behind",
+                        (false, false) => "",
+                    };
+                    let _ = writeln!(s, "{row} {flags} |");
+                }
+            }
+            let _ = writeln!(s);
+        }
     }
     for sc in &r.scenarios {
         let failed: Vec<&Check> = sc.checks.iter().filter(|c| !c.pass).collect();

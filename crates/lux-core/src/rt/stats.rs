@@ -88,8 +88,9 @@ pub struct FrameStats {
     /// Flags.
     pub flags: FrameFlags,
     /// GPU backend: host wall time of the GPU tick's sections (controls, encoder, record,
-    /// submit, consume; diagnostics, not on the telemetry wire). Zero on the CPU backend.
-    pub gpu_section_ns: [u32; 5],
+    /// submit, consume, then consume's copy, unmap and unpack; diagnostics, not on the
+    /// telemetry wire). Zero on the CPU backend.
+    pub gpu_section_ns: [u32; 8],
     /// GPU backend: compute dispatches recorded this tick (0 on the CPU backend).
     pub gpu_dispatches: u32,
     /// GPU backend: frames of readback latency the presented master had (1 or 2 live; 0 on
@@ -125,7 +126,7 @@ impl FrameStats {
             }; MAX_NODE_TIMINGS],
             other_nodes_ns: 0,
             flags: FrameFlags::empty(),
-            gpu_section_ns: [0; 5],
+            gpu_section_ns: [0; 8],
             gpu_dispatches: 0,
             gpu_latency_frames: 0,
             gpu_passes: 0,
