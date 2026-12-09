@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lux_core::Epoch;
 
+use super::device::with_mapped_view;
 use super::frame::{ALPHA_BYTES_PER_PIXEL, GpuFrame, RGBW_BYTES_PER_PIXEL};
 use super::rt::driver;
 
-/// Ring depth.
+/// Ring depth (default; [`ReadbackRing::with_depth`] for others).
 pub const READBACK_DEPTH: usize = 3;
 
 /// `try_consume` calls after which a still-pending entry is cancelled and recycled (a submit
@@ -72,11 +73,18 @@ pub struct ReadbackStats {
 #[derive(Debug)]
 pub struct ReadbackRing {
     bytes: u64,
-    entries: [Entry; READBACK_DEPTH],
+    entries: Box<[Entry]>,
     next_generation: u64,
     seq: u64,
     polls: u64,
     stats: ReadbackStats,
+    /// Host wall time of the last [`try_consume_upto`](Self::try_consume_upto)'s delivery:
+    /// `[copy out of the mapped range, unmap]` ns (zero when it delivered nothing).
+    last_consume_ns: [u32; 2],
+}
+
+fn elapsed_ns(a: std::time::Instant, b: std::time::Instant) -> u32 {
+    u32::try_from(b.saturating_duration_since(a).as_nanos()).unwrap_or(u32::MAX)
 }
 
 impl ReadbackRing {
@@ -84,19 +92,27 @@ impl ReadbackRing {
     /// rounded up to the copy alignment (4).
     #[must_use]
     pub fn new(device: &wgpu::Device, bytes: u64) -> Self {
+        Self::with_depth(device, bytes, READBACK_DEPTH)
+    }
+
+    /// [`new`](Self::new) with `depth` entries (at least 1).
+    #[must_use]
+    pub fn with_depth(device: &wgpu::Device, bytes: u64, depth: usize) -> Self {
         let bytes = bytes.max(4).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
-        let entries = std::array::from_fn(|_| Entry {
-            buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("lux.readback"),
-                size: bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            state: Arc::new(AtomicU64::new(FREE)),
-            epoch: Epoch::BOOT,
-            seq: 0,
-            issued_at: 0,
-        });
+        let entries = (0..depth.max(1))
+            .map(|_| Entry {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lux.readback"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                state: Arc::new(AtomicU64::new(FREE)),
+                epoch: Epoch::BOOT,
+                seq: 0,
+                issued_at: 0,
+            })
+            .collect();
         Self {
             bytes,
             entries,
@@ -104,6 +120,7 @@ impl ReadbackRing {
             seq: 0,
             polls: 0,
             stats: ReadbackStats::default(),
+            last_consume_ns: [0; 2],
         }
     }
 
@@ -119,6 +136,13 @@ impl ReadbackRing {
         self.stats
     }
 
+    /// Host wall time of the last consume call's delivery, `[copy, unmap]` ns: the copy out of
+    /// the mapped staging buffer and its unmap (diagnostics; zero when nothing was delivered).
+    #[must_use]
+    pub fn last_consume_ns(&self) -> [u32; 2] {
+        self.last_consume_ns
+    }
+
     /// Entries currently in flight (pending or mapped, not yet consumed).
     #[must_use]
     pub fn in_flight(&self) -> usize {
@@ -126,6 +150,48 @@ impl ReadbackRing {
             .iter()
             .filter(|e| e.state.load(Ordering::Acquire) & STATE_MASK != FREE)
             .count()
+    }
+
+    /// Entries whose map has not completed yet (issued, callback not yet run). On a device
+    /// shared between threads, another thread's `poll` may still be running a map callback
+    /// when this thread's `poll(Wait)` returns; tests wait for this to reach 0 before
+    /// asserting on what [`try_consume`](Self::try_consume) delivers. Never waits.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.state.load(Ordering::Acquire) & STATE_MASK == PENDING)
+            .count()
+    }
+
+    /// Every entry is in flight: the GPU has not finished any of the last
+    /// [`READBACK_DEPTH`] issued copies. A pipelined renderer that submitted another frame now
+    /// would only lengthen the GPU queue (and its latency) without a ring entry to download it
+    /// into; it holds instead (01 §8.4). Never waits.
+    #[must_use]
+    pub fn all_pending(&self) -> bool {
+        self.pending() == self.entries.len()
+    }
+
+    /// Entries.
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Issue number of the newest issued copy (`0` before the first; increases by one per
+    /// issue, skipped issues excluded).
+    #[must_use]
+    pub fn last_seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Whether the copy issued as `seq` has completed and is waiting to be consumed.
+    #[must_use]
+    pub fn is_mapped(&self, seq: u64) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.seq == seq && e.state.load(Ordering::Acquire) & STATE_MASK == MAPPED)
     }
 
     fn free_entry(&self) -> Option<usize> {
@@ -191,6 +257,24 @@ impl ReadbackRing {
         self.issue_parts(enc, &[(src, len)], epoch);
     }
 
+    /// [`issue`](Self::issue) of the first `len` bytes of `src` (a frame smaller than its
+    /// buffer). Returns `false` if skipped (ring busy).
+    pub fn issue_len(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::Buffer,
+        len: u64,
+        epoch: Epoch,
+    ) -> bool {
+        self.issue_parts(enc, &[(src, len)], epoch)
+    }
+
+    /// `true` if an entry is free, so the next issue is recorded.
+    #[must_use]
+    pub fn has_free(&self) -> bool {
+        self.free_entry().is_some()
+    }
+
     /// Records copies of two buffers packed back to back (`(buffer, bytes)` each; the
     /// timestamp readback's tags and resolved queries). Returns `false` if skipped (ring busy).
     pub fn issue_two(
@@ -246,9 +330,18 @@ impl ReadbackRing {
     /// Never waits: completion is driven by the non-blocking poll in
     /// [`super::FrameEncoder::submit`]. Older-epoch entries are discarded.
     pub fn try_consume(&mut self, epoch: Epoch, dst: &mut [u8]) -> bool {
+        self.try_consume_upto(epoch, u64::MAX, dst).is_some()
+    }
+
+    /// [`try_consume`](Self::try_consume) limited to copies issued as `max_seq` or earlier
+    /// (fixed-latency delivery, 01 §8.4 `gpu.readback_latency_frames`): the newest such mapped
+    /// entry is delivered and older ones are discarded; mapped entries issued after `max_seq`
+    /// are kept for a later call. Returns the issue number delivered. Never waits.
+    pub fn try_consume_upto(&mut self, epoch: Epoch, max_seq: u64, dst: &mut [u8]) -> Option<u64> {
         self.polls += 1;
+        self.last_consume_ns = [0; 2];
         let mut best: Option<usize> = None;
-        for i in 0..READBACK_DEPTH {
+        for i in 0..self.entries.len() {
             let entry = &self.entries[i];
             let st = entry.state.load(Ordering::Acquire);
             match st & STATE_MASK {
@@ -256,7 +349,7 @@ impl ReadbackRing {
                     Self::release(entry, true);
                     self.stats.discarded += 1;
                 }
-                MAPPED => {
+                MAPPED if entry.seq <= max_seq => {
                     if best.is_none_or(|b| self.entries[b].seq < entry.seq) {
                         best = Some(i);
                     }
@@ -277,31 +370,43 @@ impl ReadbackRing {
         }
         let Some(b) = best else {
             self.stats.not_ready += 1;
-            return false;
+            return None;
         };
-        // Older mapped entries of the same epoch are superseded.
-        for i in 0..READBACK_DEPTH {
+        // Older mapped entries of the same epoch are superseded (newer ones wait their turn).
+        let best_seq = self.entries[b].seq;
+        for i in 0..self.entries.len() {
             let entry = &self.entries[i];
-            if i != b && entry.state.load(Ordering::Acquire) & STATE_MASK == MAPPED {
+            if i != b
+                && entry.seq < best_seq
+                && entry.state.load(Ordering::Acquire) & STATE_MASK == MAPPED
+            {
                 Self::release(entry, true);
                 self.stats.discarded += 1;
             }
         }
         let entry = &self.entries[b];
         let n = dst.len().min(self.bytes as usize);
-        let ok = driver(|| match entry.buffer.get_mapped_range(..) {
-            Ok(view) => {
-                dst[..n].copy_from_slice(&view[..n]);
-                true
-            }
-            Err(_) => false,
-        });
+        let t_copy = std::time::Instant::now();
+        let ok = with_mapped_view(|| {
+            driver(|| match entry.buffer.get_mapped_range(..) {
+                Ok(view) => {
+                    dst[..n].copy_from_slice(&view[..n]);
+                    true
+                }
+                Err(_) => false,
+            })
+        })
+        .unwrap_or(false);
+        let t_unmap = std::time::Instant::now();
         Self::release(entry, true);
+        let t_done = std::time::Instant::now();
+        self.last_consume_ns = [elapsed_ns(t_copy, t_unmap), elapsed_ns(t_unmap, t_done)];
         if ok {
             self.stats.consumed += 1;
+            Some(best_seq)
         } else {
             self.stats.failed += 1;
+            None
         }
-        ok
     }
 }

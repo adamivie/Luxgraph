@@ -17,16 +17,17 @@
 //! [`PreviewCmd::Geometry`]) or sends scalar taps as one `RgbaF32` texel, as kind-3 LXB1
 //! keyframes.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use lux_api::StreamFrame;
 use lux_api::control::StreamSink;
-use lux_api::proto::PixelsStreamParams;
+use lux_api::proto::{NodeTapStall, NodeTapStallCause, PixelsStreamParams};
 use lux_api::stream::pixels::{
-    PixelEncoder, PixelEncoderConfig, PixelTap, PixelsSubHeader, convert,
+    PixelEncoder, PixelEncoderConfig, PixelFormat, PixelTap, PixelsSubHeader, convert,
+    convert_layout,
 };
 use lux_commands::ClientId;
 use lux_core::id::TrackId;
@@ -110,7 +111,148 @@ impl PreviewTap {
 #[derive(Debug, Default)]
 pub struct PreviewTaps {
     mask: AtomicU64,
+    /// Fastest rate of the `Master` pixel streams, mHz (0: none). Render copies the master
+    /// into the bus only as often as the fastest stream sends ([`PreviewTaps::master_due`]).
+    master_mhz: AtomicU32,
+    /// What the `Master` streams want packed on the GPU ([`PackRequest`]; Preview thread
+    /// writes, Render reads).
+    pack: PackCell,
     tracks: [TrackCell; TRACK_SLOTS as usize],
+    /// Per node slot: frames Render copied with no value ([`PreviewInput::note_empty`]).
+    node_empty: [AtomicU64; NODE_SLOTS as usize],
+    /// Per `node_tap` stream: what it sent and why it did not (Preview thread writes, Control
+    /// reads; Render never takes this lock).
+    node_health: Mutex<Vec<NodeStreamHealth>>,
+    /// `Master` frames the Preview thread sent as packed on the GPU, forwarded as is.
+    master_packed: AtomicU64,
+    /// `Master` frames the Preview thread converted from the f32 master itself.
+    master_converted: AtomicU64,
+}
+
+/// How long a `node_tap` stream may send nothing before it is reported as stalled.
+pub const NODE_STALL: Duration = Duration::from_secs(1);
+
+/// Frames a `node_tap` stream did not send, by cause (01-10). Each is a fault: a stream whose
+/// frames are all dropped is a frozen preview.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeTapDrops {
+    /// The slot held frames of another binding generation.
+    pub generation: u64,
+    /// Render copied no value (`len` 0).
+    pub empty: u64,
+    /// No thumbnail geometry with the frame's pixel count.
+    pub no_geometry: u64,
+    /// The value did not fit the view or did not encode.
+    pub encode: u64,
+}
+
+impl NodeTapDrops {
+    /// Sum of every cause.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.generation + self.empty + self.no_geometry + self.encode
+    }
+
+    fn add(&mut self, cause: NodeTapStallCause) {
+        match cause {
+            NodeTapStallCause::Generation => self.generation += 1,
+            NodeTapStallCause::Empty => self.empty += 1,
+            NodeTapStallCause::NoGeometry => self.no_geometry += 1,
+            NodeTapStallCause::Encode => self.encode += 1,
+            NodeTapStallCause::Stale => {}
+        }
+    }
+}
+
+/// One `node_tap` stream as the Preview thread served it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeStreamHealth {
+    /// Client.
+    pub client: ClientId,
+    /// Stream id.
+    pub stream_id: u16,
+    /// Preview slot.
+    pub slot: u16,
+    /// Frames sent.
+    pub sent: u64,
+    /// Frames not sent, by cause.
+    pub drops: NodeTapDrops,
+    /// Sending nothing for [`NODE_STALL`] or longer: why, and since when.
+    pub stall: Option<NodeTapStall>,
+}
+
+/// The `node_tap` side of the preview bus ([`PreviewTaps::health`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewHealth {
+    /// Open `node_tap` streams.
+    pub streams: Vec<NodeStreamHealth>,
+    /// Per node slot, frames Render copied with no value.
+    pub empty_writes: Vec<u64>,
+    /// `Master` pixels frames sent as packed on the GPU (forwarded as is).
+    pub master_packed: u64,
+    /// `Master` pixels frames the Preview thread converted from the f32 master.
+    pub master_converted: u64,
+}
+
+impl PreviewHealth {
+    /// Frames lost to any cause: Render's empty copies and every stream's drops.
+    #[must_use]
+    pub fn faults(&self) -> u64 {
+        self.empty_writes.iter().sum::<u64>()
+            + self.streams.iter().map(|s| s.drops.total()).sum::<u64>()
+    }
+
+    /// The streams stalled right now.
+    pub fn stalls(&self) -> impl Iterator<Item = &NodeTapStall> {
+        self.streams.iter().filter_map(|s| s.stall.as_ref())
+    }
+}
+
+/// The wire layout every `Master` pixels stream asks for, when they all ask for the same one
+/// in a format the GPU packs (`rgb8` / `rgb565`): Render then packs the master on the GPU in
+/// that layout ([`crate::preview_pack`]) instead of copying the f32 master into the bus.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PackRequest {
+    /// Format (`Rgb8` or `Rgb565`).
+    pub format: PixelFormat,
+    /// `[first, end)` PixelTable window as the stream asked (`[0, u32::MAX)`: all).
+    pub range: [u32; 2],
+    /// Every `decimate`-th pixel.
+    pub decimate: u16,
+}
+
+impl PackRequest {
+    /// The sub-header of a master of `pixels` pixels packed as requested (what the CPU
+    /// encoder's [`convert`] produces for the same stream).
+    #[must_use]
+    pub fn layout(&self, pixels: u32) -> PixelsSubHeader {
+        let [first, end] = window(pixels, Some(self.range));
+        convert_layout(
+            pixels,
+            first,
+            end,
+            self.decimate,
+            self.format,
+            PixelTap::Master,
+        )
+    }
+}
+
+/// A stream's `[first, end)` window of `n` pixels (`range` clamped as the Preview thread
+/// always has).
+fn window(n: u32, range: Option<[u32; 2]>) -> [u32; 2] {
+    range.map_or([0, n], |[a, b]| [a.min(n), b.min(n).max(a.min(n))])
+}
+
+/// Seqlock over a [`PackRequest`] (single writer: the Preview thread).
+#[derive(Debug, Default)]
+struct PackCell {
+    seq: AtomicU32,
+    /// 0: none; else the format byte.
+    format: AtomicU32,
+    first: AtomicU32,
+    end: AtomicU32,
+    decimate: AtomicU32,
 }
 
 /// One `Track(i)` binding: a seqlock over the track id (ULID halves) and the binding
@@ -188,6 +330,118 @@ impl PreviewTaps {
     pub fn wants(&self, tap: PreviewTap) -> bool {
         self.load() & tap.bit() != 0
     }
+
+    /// What the `node_tap` streams sent and why they did not (Control, run reports). Not for
+    /// Render (takes a lock).
+    #[must_use]
+    pub fn health(&self) -> PreviewHealth {
+        let streams = self
+            .node_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        PreviewHealth {
+            streams,
+            empty_writes: self
+                .node_empty
+                .iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .collect(),
+            master_packed: self.master_packed.load(Ordering::Relaxed),
+            master_converted: self.master_converted.load(Ordering::Relaxed),
+        }
+    }
+
+    fn set_node_health(&self, streams: Vec<NodeStreamHealth>) {
+        *self
+            .node_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = streams;
+    }
+
+    /// Records what the `Master` streams want packed (Preview thread only: single writer).
+    pub fn store_pack(&self, req: Option<PackRequest>) {
+        let c = &self.pack;
+        let s = c.seq.load(Ordering::Relaxed);
+        c.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        match req {
+            Some(r) => {
+                c.format.store(u32::from(r.format as u8), Ordering::Relaxed);
+                c.first.store(r.range[0], Ordering::Relaxed);
+                c.end.store(r.range[1], Ordering::Relaxed);
+                c.decimate.store(u32::from(r.decimate), Ordering::Relaxed);
+            }
+            None => c.format.store(0, Ordering::Relaxed),
+        }
+        c.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// What the `Master` streams want packed (`None`: nothing, or being rewritten right now).
+    /// Real-time safe: a few atomic loads.
+    #[must_use]
+    pub fn pack(&self) -> Option<PackRequest> {
+        let c = &self.pack;
+        let s1 = c.seq.load(Ordering::Acquire);
+        if s1 % 2 == 1 {
+            return None;
+        }
+        let format = c.format.load(Ordering::Relaxed);
+        let first = c.first.load(Ordering::Relaxed);
+        let end = c.end.load(Ordering::Relaxed);
+        let decimate = c.decimate.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        if c.seq.load(Ordering::Relaxed) != s1 {
+            return None;
+        }
+        let format = PixelFormat::from_u8(u8::try_from(format).ok()?)?;
+        Some(PackRequest {
+            format,
+            range: [first, end],
+            decimate: u16::try_from(decimate).unwrap_or(u16::MAX).max(1),
+        })
+    }
+
+    /// Records the fastest `Master` stream rate (Preview thread; 0 or less: none).
+    pub fn store_master_rate(&self, hz: f32) {
+        let mhz = if hz.is_finite() && hz > 0.0 {
+            // Bounded by the stream rate limit (240 Hz); the cast cannot truncate.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let v = (f64::from(hz) * 1000.0).round().min(f64::from(u32::MAX)) as u32;
+            v
+        } else {
+            0
+        };
+        self.master_mhz.store(mhz, Ordering::Relaxed);
+    }
+
+    /// Render ticks per `Master` preview frame at `render_hz`: the largest whole number of
+    /// ticks that is no longer than the fastest stream's period (never fewer frames than a
+    /// stream sends; 1 when no rate is known). Real-time safe.
+    #[must_use]
+    pub fn master_every(&self, render_hz: f32) -> u64 {
+        let mhz = self.master_mhz.load(Ordering::Relaxed);
+        if mhz == 0 || !(render_hz.is_finite() && render_hz > 0.0) {
+            return 1;
+        }
+        let ratio = f64::from(render_hz) * 1000.0 / f64::from(mhz);
+        // Within 1 % of a whole number counts as it (59.94 Hz render, 30 Hz stream: 2).
+        let ticks = (ratio * 1.01).floor();
+        // `ticks` is a small positive whole number (≤ 240 Hz / 0.1 Hz).
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let every = ticks.clamp(1.0, 4096.0) as u64;
+        every
+    }
+
+    /// `true` if the master has subscribers and frame `frame` is one whose master the
+    /// fastest `Master` stream can send at `render_hz` (every [`master_every`] ticks): Render
+    /// copies (and, on the GPU colour path, downloads) the master only then. Real-time safe.
+    ///
+    /// [`master_every`]: Self::master_every
+    #[must_use]
+    pub fn master_due(&self, frame: FrameIndex, render_hz: f32) -> bool {
+        self.wants(PreviewTap::Master) && frame.0.is_multiple_of(self.master_every(render_hz))
+    }
 }
 
 /// One preview frame, preallocated at max pixel count for the epoch.
@@ -213,6 +467,14 @@ pub struct PreviewFrame {
     pub node_scalar: bool,
     /// Linear RGBW per pixel (PixelTable order).
     pub rgba: Box<[[f32; 4]]>,
+    /// `Master` on the GPU backend: wire bytes packed on the GPU ([`crate::preview_pack`]),
+    /// described by this sub-header (`None`: `rgba` holds the frame). The Preview thread
+    /// forwards them to the streams whose layout they match, without converting.
+    pub packed_sub: Option<PixelsSubHeader>,
+    /// Pixel count of the master that `packed` was packed from.
+    pub packed_of: u32,
+    /// Packed bytes (`packed_sub.data_len()` valid); preallocated for the `Master` tap only.
+    pub packed: Box<[u8]>,
 }
 
 impl PreviewFrame {
@@ -229,7 +491,23 @@ impl PreviewFrame {
             node_generation: 0,
             node_scalar: false,
             rgba: vec![[0.0; 4]; capacity].into_boxed_slice(),
+            packed_sub: None,
+            packed_of: 0,
+            // rgb8, the widest packed format.
+            packed: if tap == PreviewTap::Master {
+                vec![0u8; capacity.saturating_mul(3)].into_boxed_slice()
+            } else {
+                Box::default()
+            },
         }
+    }
+
+    /// The packed bytes (empty when `rgba` holds the frame).
+    #[must_use]
+    pub fn packed_bytes(&self) -> &[u8] {
+        self.packed_sub.map_or(&[][..], |s| {
+            &self.packed[..s.data_len().min(self.packed.len())]
+        })
     }
 
     /// The valid pixels.
@@ -267,6 +545,65 @@ impl PreviewInput {
         self.taps.wants(tap)
     }
 
+    /// [`PreviewTaps::master_due`]: the master preview is copied on frame `frame` at
+    /// `render_hz`. Real-time safe.
+    #[must_use]
+    pub fn master_due(&self, frame: FrameIndex, render_hz: f32) -> bool {
+        self.taps.master_due(frame, render_hz)
+    }
+
+    /// [`PreviewTaps::pack`]. Real-time safe.
+    #[must_use]
+    pub fn pack_request(&self) -> Option<PackRequest> {
+        self.taps.pack()
+    }
+
+    /// Publishes a `Master` frame packed on the GPU (`sub` describes `bytes`, packed from a
+    /// master of `pixels` pixels) if the master has subscribers. Real-time safe: a bounded
+    /// copy into the preallocated frame. Returns `false` when skipped (no subscriber, or
+    /// larger than the frame's capacity).
+    pub fn write_packed(
+        &mut self,
+        stamp: (Epoch, FrameIndex, MonoNs),
+        pixels: u32,
+        sub: PixelsSubHeader,
+        bytes: &[u8],
+    ) -> bool {
+        let n = sub.data_len();
+        if bytes.len() < n {
+            return false;
+        }
+        let mut fits = true;
+        let wrote = self.write(PreviewTap::Master, |f| {
+            let (epoch, frame, frame_time) = stamp;
+            f.epoch = epoch;
+            f.frame = frame;
+            f.frame_time = frame_time;
+            f.frozen = false;
+            f.len = 0;
+            match f.packed.get_mut(..n) {
+                Some(dst) => {
+                    dst.copy_from_slice(&bytes[..n]);
+                    f.packed_sub = Some(sub);
+                    f.packed_of = pixels;
+                }
+                None => {
+                    fits = false;
+                    f.packed_sub = None;
+                }
+            }
+        });
+        wrote && fits
+    }
+
+    /// Counts a frame of node slot `slot` that Render copied with no value (the source
+    /// instance had none for the tapped port). Real-time safe: one atomic add.
+    pub fn note_empty(&self, slot: u16) {
+        if let Some(c) = self.taps.node_empty.get(usize::from(slot)) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// The track bound to track slot `slot` ([`PreviewTaps::track`]). Real-time safe.
     #[must_use]
     pub fn track_binding(&self, slot: u16) -> Option<TrackBinding> {
@@ -284,6 +621,8 @@ impl PreviewInput {
             return false;
         };
         let f = input.input_buffer_mut();
+        // A frame written through `fill` holds `rgba` unless `fill` packs it.
+        f.packed_sub = None;
         fill(f);
         f.tap = tap;
         f.len = f.len.min(u32::try_from(f.rgba.len()).unwrap_or(u32::MAX));
@@ -502,11 +841,75 @@ struct NodeStream {
     seq: u32,
     last: Option<(Epoch, FrameIndex)>,
     thumbs: Thumbnailer,
+    /// Frames sent / dropped, the last send (or the open) and the stall being reported.
+    sent: u64,
+    drops: NodeTapDrops,
+    last_sent: Instant,
+    last_drop: Option<NodeTapStallCause>,
+    stall: Option<NodeTapStall>,
 }
 
 impl NodeStream {
     const fn tap(&self) -> PreviewTap {
         PreviewTap::Node(self.slot)
+    }
+
+    /// A frame was not sent for `cause`.
+    fn dropped(&mut self, cause: NodeTapStallCause) {
+        self.drops.add(cause);
+        self.last_drop = Some(cause);
+    }
+
+    /// A frame was sent: any stall is over.
+    fn served(&mut self, now: Instant) {
+        self.sent += 1;
+        self.last_sent = now;
+        self.last_drop = None;
+        if self.stall.take().is_some() {
+            tracing::info!(
+                stream = self.id,
+                client = self.client.0,
+                "node_tap stream resumed"
+            );
+        }
+    }
+
+    /// Reports the stream as stalled once it has sent nothing for [`NODE_STALL`]: the cause of
+    /// its last dropped frame, else `Stale` (Render published nothing new for its slot).
+    fn check_stall(&mut self, now: Instant) {
+        if self.stall.is_some() || now.saturating_duration_since(self.last_sent) < NODE_STALL {
+            return;
+        }
+        let cause = self.last_drop.unwrap_or(NodeTapStallCause::Stale);
+        let since = std::time::SystemTime::now()
+            .checked_sub(now.saturating_duration_since(self.last_sent))
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        tracing::warn!(
+            stream = self.id,
+            client = self.client.0,
+            slot = self.slot,
+            ?cause,
+            "node_tap stream has sent nothing for {} ms",
+            now.saturating_duration_since(self.last_sent).as_millis()
+        );
+        self.stall = Some(NodeTapStall {
+            client: self.client.0,
+            stream_id: self.id,
+            cause,
+            since_ms: since,
+        });
+    }
+
+    fn health(&self) -> NodeStreamHealth {
+        NodeStreamHealth {
+            client: self.client,
+            stream_id: self.id,
+            slot: self.slot,
+            sent: self.sent,
+            drops: self.drops,
+            stall: self.stall.clone(),
+        }
     }
 }
 
@@ -527,6 +930,8 @@ struct Streams {
     pixels: Vec<Stream>,
     nodes: Vec<NodeStream>,
     geometries: Vec<Arc<ThumbGeometry>>,
+    /// The node stream set changed (opened, retargeted, closed): republish its health.
+    node_health_stale: bool,
 }
 
 impl Streams {
@@ -539,19 +944,76 @@ impl Streams {
         self.pixels.is_empty() && self.nodes.is_empty()
     }
 
+    /// Fastest `Master` stream rate, Hz (0: none).
+    fn master_hz(&self) -> f32 {
+        self.pixels
+            .iter()
+            .filter(|s| s.tap == PreviewTap::Master)
+            .map(|s| s.period.as_secs_f32())
+            .filter(|p| *p > 0.0)
+            .map(|p| 1.0 / p)
+            .fold(0.0, f32::max)
+    }
+
+    /// The layout every `Master` stream wants, if they agree and the GPU packs its format.
+    fn pack_request(&self) -> Option<PackRequest> {
+        let mut req = None;
+        for s in self.pixels.iter().filter(|s| s.tap == PreviewTap::Master) {
+            let p = &s.params;
+            if !matches!(p.format, PixelFormat::Rgb8 | PixelFormat::Rgb565) {
+                return None;
+            }
+            let r = PackRequest {
+                format: p.format,
+                range: p.range.unwrap_or([0, u32::MAX]),
+                decimate: p.decimate.max(1),
+            };
+            match req {
+                None => req = Some(r),
+                Some(q) if q == r => {}
+                Some(_) => return None,
+            }
+        }
+        req
+    }
+
+    /// Publishes the subscriber mask, the master rate and the pack request to Render.
+    fn publish(&self, taps: &PreviewTaps) {
+        // Rate and layout first: a new master subscriber is never paced by a stale (slower)
+        // rate, nor served a stale layout (the Preview thread converts `rgba` meanwhile).
+        taps.store_master_rate(self.master_hz());
+        taps.store_pack(self.pack_request());
+        taps.store(self.mask());
+    }
+
     fn next_due(&self) -> Option<Instant> {
         let px = self.pixels.iter().map(|s| s.due);
         px.chain(self.nodes.iter().map(|s| s.due)).min()
     }
 }
 
-/// Encode the latest frame of a node tap and push it. Returns `false` if the sink is gone.
+/// What became of one node tap frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NodeServed {
+    /// Handed to the connection (a full connection drops it there, like any stream frame).
+    Sent,
+    /// Not sent, for this cause.
+    Dropped(NodeTapStallCause),
+    /// The connection is gone.
+    Gone,
+}
+
+/// Encode the latest frame of a node tap and push it.
 fn serve_node(
     stream: &mut NodeStream,
     frame: &PreviewFrame,
     geometries: &[Arc<ThumbGeometry>],
     scratch: &mut Scratch,
-) -> bool {
+) -> NodeServed {
+    if frame.pixels().is_empty() {
+        // Render had no value to copy (counted there too, `PreviewInput::note_empty`).
+        return NodeServed::Dropped(NodeTapStallCause::Empty);
+    }
     let geom = geometry_for(geometries, frame.epoch, frame.pixels().len());
     if !encode_node_payload(
         stream.view,
@@ -560,7 +1022,12 @@ fn serve_node(
         &mut stream.thumbs,
         &mut scratch.pixels,
     ) {
-        return true;
+        let thumb_of_frame = matches!(stream.view, NodeTapView::Thumb { .. }) && !frame.node_scalar;
+        return NodeServed::Dropped(if thumb_of_frame && geom.is_none() {
+            NodeTapStallCause::NoGeometry
+        } else {
+            NodeTapStallCause::Encode
+        });
     }
     scratch.msgs.clear();
     if let Err(e) = encode_node_frame(
@@ -571,7 +1038,7 @@ fn serve_node(
         &mut scratch.msgs,
     ) {
         tracing::warn!(stream = stream.id, error = %e, "node_tap frame not encoded");
-        return true;
+        return NodeServed::Dropped(NodeTapStallCause::Encode);
     }
     stream.seq = stream.seq.wrapping_add(1);
     for m in scratch.msgs.drain(..) {
@@ -581,34 +1048,59 @@ fn serve_node(
         }) {
             Ok(()) => {}
             // Slow connection: drop the rest of this frame (every node frame is a keyframe).
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return true,
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return NodeServed::Sent,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return NodeServed::Gone,
         }
     }
-    true
+    NodeServed::Sent
 }
 
-/// Encode the latest frame for one stream and push it. Returns `false` if the sink is gone.
-fn serve(stream: &mut Stream, frame: &PreviewFrame, scratch: &mut Scratch) -> bool {
+/// Encode the latest frame for one stream and push it (counting `Master` frames by path in
+/// `taps`). Returns `false` if the sink is gone.
+fn serve(
+    stream: &mut Stream,
+    frame: &PreviewFrame,
+    scratch: &mut Scratch,
+    taps: &PreviewTaps,
+) -> bool {
     let px = frame.pixels();
-    let n = u32::try_from(px.len()).unwrap_or(u32::MAX);
-    let (first, end) = stream
-        .params
-        .range
-        .map_or((0, n), |[a, b]| (a.min(n), b.min(n).max(a.min(n))));
-    let sub: PixelsSubHeader = convert(
-        px,
-        first,
-        end,
-        stream.params.decimate,
-        stream.params.format,
-        stream.tap.wire_tap(),
-        &mut scratch.pixels,
-    );
+    let tap = stream.tap.wire_tap();
+    let (sub, data): (PixelsSubHeader, &[u8]) = if let Some(packed) = frame.packed_sub {
+        // Packed on the GPU: forwarded as is when it is exactly what `convert` would have
+        // produced for this stream; otherwise this frame has nothing for it (the request
+        // follows the streams, so only a stream that just opened or changed sees this).
+        let n = frame.packed_of;
+        let [first, end] = window(n, stream.params.range);
+        let want = convert_layout(
+            n,
+            first,
+            end,
+            stream.params.decimate,
+            stream.params.format,
+            tap,
+        );
+        if want != packed {
+            return true;
+        }
+        (packed, frame.packed_bytes())
+    } else {
+        let n = u32::try_from(px.len()).unwrap_or(u32::MAX);
+        let [first, end] = window(n, stream.params.range);
+        let sub = convert(
+            px,
+            first,
+            end,
+            stream.params.decimate,
+            stream.params.format,
+            tap,
+            &mut scratch.pixels,
+        );
+        (sub, &scratch.pixels[..])
+    };
     scratch.msgs.clear();
     if let Err(e) = stream.encoder.encode(
         &sub,
-        &scratch.pixels,
+        data,
         frame.epoch.0,
         frame.frame_time.0,
         frame.frozen,
@@ -616,6 +1108,14 @@ fn serve(stream: &mut Stream, frame: &PreviewFrame, scratch: &mut Scratch) -> bo
     ) {
         tracing::warn!(stream = stream.id, error = %e, "preview frame not encoded");
         return true;
+    }
+    if stream.tap == PreviewTap::Master {
+        let by = if frame.packed_sub.is_some() {
+            &taps.master_packed
+        } else {
+            &taps.master_converted
+        };
+        by.fetch_add(1, Ordering::Relaxed);
     }
     for m in scratch.msgs.drain(..) {
         match stream.sink.try_send(StreamFrame {
@@ -693,7 +1193,7 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
                         return;
                     }
                 }
-                taps.store(streams.mask());
+                streams.publish(taps);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -714,10 +1214,15 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
             }
             let key = (frame.epoch, frame.frame);
             if s.last == Some(key) {
+                // No newer frame yet (Render publishes the master only as often as the
+                // fastest stream sends, `PreviewTaps::master_due`, so a send can fall just
+                // before a publish): retry shortly rather than wait a whole period, which also
+                // settles the stream's phase just after Render's publishes.
+                s.due = now + s.period / 8;
                 continue;
             }
             s.last = Some(key);
-            if !serve(s, frame, &mut scratch) {
+            if !serve(s, frame, &mut scratch, taps) {
                 gone.push(i);
             }
         }
@@ -727,31 +1232,47 @@ fn run(mut outputs: PreviewOutputs, taps: &PreviewTaps, rx: &Receiver<PreviewCmd
         let Streams {
             nodes, geometries, ..
         } = &mut streams;
+        let mut health_changed = false;
         for (i, s) in nodes.iter_mut().enumerate() {
             if s.due > now {
                 continue;
             }
             s.due = (s.due + s.period).max(now);
-            let Some(frame) = outputs.latest(s.tap()) else {
-                continue;
-            };
-            // A reused slot: frames of the previous binding until the recompile lands.
-            if frame.node_generation != s.generation {
-                continue;
+            let before = (s.sent, s.drops, s.stall.is_some());
+            match outputs.latest(s.tap()) {
+                None => {}
+                // A reused slot: frames of the previous binding until the recompile lands.
+                Some(frame) if frame.node_generation != s.generation => {
+                    let key = (frame.epoch, frame.frame);
+                    if s.last != Some(key) {
+                        s.last = Some(key);
+                        s.dropped(NodeTapStallCause::Generation);
+                    }
+                }
+                Some(frame) => {
+                    let key = (frame.epoch, frame.frame);
+                    if s.last != Some(key) {
+                        s.last = Some(key);
+                        match serve_node(s, frame, geometries, &mut scratch) {
+                            NodeServed::Sent => s.served(now),
+                            NodeServed::Dropped(cause) => s.dropped(cause),
+                            NodeServed::Gone => gone.push(i),
+                        }
+                    }
+                }
             }
-            let key = (frame.epoch, frame.frame);
-            if s.last == Some(key) {
-                continue;
-            }
-            s.last = Some(key);
-            if !serve_node(s, frame, geometries, &mut scratch) {
-                gone.push(i);
-            }
+            s.check_stall(now);
+            health_changed |= before != (s.sent, s.drops, s.stall.is_some());
         }
+        let closed = !gone.is_empty();
         for i in gone.into_iter().rev() {
             streams.nodes.swap_remove(i);
         }
-        taps.store(streams.mask());
+        if health_changed || closed || streams.node_health_stale {
+            streams.node_health_stale = false;
+            taps.set_node_health(streams.nodes.iter().map(NodeStream::health).collect());
+        }
+        streams.publish(taps);
         if streams.is_empty() {
             taps.store(0);
         }
@@ -802,7 +1323,13 @@ fn apply(
                 seq: 0,
                 last: None,
                 thumbs: Thumbnailer::default(),
+                sent: 0,
+                drops: NodeTapDrops::default(),
+                last_sent: Instant::now(),
+                last_drop: None,
+                stall: None,
             });
+            streams.node_health_stale = true;
         }
         PreviewCmd::RetargetNodeTap {
             client,
@@ -820,7 +1347,12 @@ fn apply(
                 s.generation = generation;
                 s.view = view;
                 s.last = None;
+                // The new target gets its own second before it counts as stalled.
+                s.last_sent = Instant::now();
+                s.last_drop = None;
+                s.stall = None;
             }
+            streams.node_health_stale = true;
         }
         PreviewCmd::Geometry(g) => {
             streams.geometries.push(g);
@@ -866,10 +1398,14 @@ fn apply(
                 }
             }
         }
-        PreviewCmd::Close { client, stream_id } => close_stream(streams, client, stream_id),
+        PreviewCmd::Close { client, stream_id } => {
+            close_stream(streams, client, stream_id);
+            streams.node_health_stale = true;
+        }
         PreviewCmd::CloseClient { client } => {
             streams.pixels.retain(|s| s.client != client);
             streams.nodes.retain(|s| s.client != client);
+            streams.node_health_stale = true;
         }
         PreviewCmd::ReplaceOutputs(new) => {
             // The old outputs are dropped here, on the Preview thread (non-RT).
@@ -904,6 +1440,177 @@ mod tests {
     use lux_api::stream::pixels::PixelDecoder;
 
     use super::*;
+
+    #[test]
+    fn master_preview_is_paced_to_the_fastest_master_stream() {
+        let taps = PreviewTaps::default();
+        // No rate known: every tick.
+        assert_eq!(taps.master_every(60.0), 1);
+        taps.store_master_rate(30.0);
+        assert_eq!(taps.master_every(60.0), 2);
+        assert_eq!(taps.master_every(59.94), 2);
+        assert_eq!(taps.master_every(120.0), 4);
+        // Never fewer masters than the stream sends.
+        assert_eq!(taps.master_every(50.0), 1);
+        assert_eq!(taps.master_every(30.0), 1);
+        taps.store_master_rate(15.0);
+        assert_eq!(taps.master_every(60.0), 4);
+        taps.store_master_rate(60.0);
+        assert_eq!(taps.master_every(60.0), 1);
+        taps.store_master_rate(0.0);
+        assert_eq!(taps.master_every(60.0), 1);
+        // Due only with subscribers, on every `master_every`-th frame.
+        taps.store_master_rate(30.0);
+        assert!(!taps.master_due(FrameIndex(4), 60.0));
+        taps.store(PreviewTap::Master.bit());
+        assert!(taps.master_due(FrameIndex(4), 60.0));
+        assert!(!taps.master_due(FrameIndex(5), 60.0));
+    }
+
+    #[test]
+    fn gpu_packed_master_frames_are_forwarded_as_the_cpu_encoder_would_send_them() {
+        let (mut input, outputs, taps) = preview_bus(64);
+        let preview = PreviewThread::spawn(outputs, taps.clone()).unwrap();
+        let (sink, mut rx) = tokio::sync::mpsc::channel(64);
+        let params = PixelsStreamParams {
+            format: PixelFormat::Rgb565,
+            range: Some([3, 50]),
+            decimate: 4,
+            encoding: lux_api::stream::pixels::PixelEncoding::Raw,
+            ..PixelsStreamParams::default()
+        };
+        preview
+            .sender()
+            .send(PreviewCmd::Open {
+                client: ClientId(5),
+                stream_id: 9,
+                params,
+                rate_hz: 30.0,
+                sink,
+            })
+            .unwrap();
+        let t0 = Instant::now();
+        while !taps.wants(PreviewTap::Master) {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        // The request follows the stream, and Render paces the master to its rate.
+        let req = input.pack_request().unwrap();
+        assert_eq!(
+            req,
+            PackRequest {
+                format: PixelFormat::Rgb565,
+                range: [3, 50],
+                decimate: 4
+            }
+        );
+        assert_eq!(taps.master_every(60.0), 2);
+        // A 40-pixel master: [3, 40) every 4th pixel = 10 pixels, 20 bytes.
+        let sub = req.layout(40);
+        assert_eq!((sub.first_pixel, sub.count, sub.decimate), (3, 10, 4));
+        let bytes: Vec<u8> = (0..20u8).map(|b| b.wrapping_mul(37)).collect();
+        assert!(input.write_packed((Epoch(1), FrameIndex(2), MonoNs(5)), 40, sub, &bytes));
+        let mut re = Reassembler::new();
+        let mut dec = PixelDecoder::new();
+        let msg = rx.blocking_recv().unwrap();
+        let a = re.push(&msg.bytes).unwrap().unwrap();
+        let h = a.header;
+        let payload = a.payload.to_vec();
+        let got = dec.decode(&h, &payload).unwrap();
+        assert_eq!(got.data, &bytes[..]);
+        // A layout the stream did not ask for is not sent to it.
+        let other = PackRequest { decimate: 2, ..req }.layout(40);
+        assert!(input.write_packed((Epoch(1), FrameIndex(4), MonoNs(9)), 40, other, &[0; 64]));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(rx.try_recv().is_err());
+        preview.shutdown();
+    }
+
+    /// 01-10: a `node_tap` stream never freezes silently. Every frame it cannot send is
+    /// counted by cause (Render's empty copies on its side too), and a stream that sends
+    /// nothing for `NODE_STALL` is reported with the cause until a frame goes out again.
+    #[test]
+    fn node_tap_frames_that_cannot_be_sent_are_counted_and_a_stall_is_reported() {
+        const SLOT: u16 = 2;
+        const GEN: u32 = 7;
+        let (mut input, outputs, taps) = preview_bus(16);
+        let preview = PreviewThread::spawn(outputs, taps.clone()).unwrap();
+        let (sink, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = preview.sender();
+        tx.send(PreviewCmd::OpenNodeTap {
+            client: ClientId(4),
+            stream_id: 9,
+            slot: SLOT,
+            generation: GEN,
+            view: NodeTapView::Thumb { w: 4, h: 2 },
+            rate_hz: 200.0,
+            sink,
+        })
+        .unwrap();
+        let wait = |what: &str, ok: &dyn Fn(&PreviewHealth) -> bool| {
+            let t0 = Instant::now();
+            loop {
+                let h = taps.health();
+                if ok(&h) {
+                    return h;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(10), "{what}: {h:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait("subscribed", &|_| taps.wants(PreviewTap::Node(SLOT)));
+        let mut frame_no = 0u64;
+        let mut write = |input: &mut PreviewInput, generation: u32, len: u32| {
+            frame_no += 1;
+            assert!(input.write(PreviewTap::Node(SLOT), |f| {
+                f.epoch = Epoch(3);
+                f.frame = FrameIndex(frame_no);
+                f.node_generation = generation;
+                f.node_scalar = false;
+                f.len = len;
+                for p in f.rgba.iter_mut().take(len as usize) {
+                    *p = [0.5, 0.25, 0.0, 0.0];
+                }
+            }));
+            if len == 0 {
+                input.note_empty(SLOT);
+            }
+        };
+        let drops = |h: &PreviewHealth| h.streams.first().map(|s| s.drops).unwrap_or_default();
+        // Render copied nothing.
+        write(&mut input, GEN, 0);
+        let h = wait("empty", &|h| drops(h).empty == 1);
+        assert_eq!(h.empty_writes[usize::from(SLOT)], 1);
+        // A frame of 4 pixels, but no stage geometry of 4 pixels yet.
+        write(&mut input, GEN, 4);
+        wait("no geometry", &|h| drops(h).no_geometry == 1);
+        // A frame of another binding (a slot reused before the recompile landed).
+        write(&mut input, GEN + 1, 4);
+        wait("generation", &|h| drops(h).generation == 1);
+        // Nothing has gone out for a second: stalled, with the last cause.
+        let h = wait("stall", &|h| h.stalls().count() == 1);
+        let stall = h.stalls().next().unwrap();
+        assert_eq!((stall.client, stall.stream_id), (4, 9));
+        assert_eq!(stall.cause, NodeTapStallCause::Generation);
+        assert!(rx.try_recv().is_err(), "nothing was sent");
+        // The geometry arrives and a good frame goes out: the stall is over.
+        tx.send(PreviewCmd::Geometry(Arc::new(ThumbGeometry {
+            epoch: Epoch(3),
+            xy: vec![[0.0, 0.0], [1.0, 0.0], [2.0, 1.0], [3.0, 1.0]].into(),
+            min: [0.0, 0.0],
+            max: [3.0, 1.0],
+        })))
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        write(&mut input, GEN, 4);
+        let h = wait("resumed", &|h| {
+            h.streams.first().is_some_and(|s| s.sent == 1)
+        });
+        assert_eq!(h.stalls().count(), 0);
+        assert_eq!(h.faults(), 4, "3 drops + 1 empty copy: {h:?}");
+        assert_eq!(rx.blocking_recv().unwrap().stream_id, 9);
+        preview.shutdown();
+    }
 
     #[test]
     fn render_publishes_only_wanted_taps_and_preview_streams_them() {

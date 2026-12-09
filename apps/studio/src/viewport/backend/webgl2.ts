@@ -31,6 +31,7 @@ import {
   WIRE_VS,
   XFORM_W,
 } from './shaders';
+import { emitterBoxes, minClipW, spriteFrame, type SpriteLimits, unionBox } from './bulbSprites';
 import {
   type BackendFactory,
   type ColourFrame,
@@ -89,6 +90,9 @@ function compile(gl: GL, vs: string, fs: string): Program {
 }
 
 /** Estimated bulb size from the geometry: emitter `bulb_m`, else the mean spacing of the bounding area. */
+/** Bytes per pixel of each colour format on the wire (and in the decoded frame). */
+const BYTES_PER_PIXEL = { rgb8: 3, rgb565: 2, rgbw8: 4, rgb16f: 6 } as const;
+
 export function estimateBulbM(g: PixelGeometry): number {
   const sized = g.emitters.filter((e) => e.bulbM > 0 && e.len > 0);
   if (sized.length > 0) return sized.reduce((s, e) => s + e.bulbM * e.len, 0) / sized.reduce((s, e) => s + e.len, 0);
@@ -170,7 +174,15 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
   const gridVertexCount = gridLines.length / 3;
   const emptyVao = gl.createVertexArray();
+  // Bulb sprites from vertex attributes (the fast path, `drawBulbs`): the static world
+  // positions, and rgbw8 colours as the wire carries them.
+  const attrVao = gl.createVertexArray();
+  const posBuf = gl.createBuffer();
+  const colBuf = gl.createBuffer();
   gl.bindVertexArray(null);
+  // The colour attribute is integer: while its array is disabled (the table path) the generic
+  // value must be integer too, or WebGL rejects the draw (a type mismatch).
+  gl.vertexAttribI4ui(3, 0, 0, 0, 0);
 
   const newTex = (): WebGLTexture => {
     const t = gl.createTexture();
@@ -183,6 +195,8 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   };
 
   let theme: ViewportTheme | null = null;
+  /** Diagnostics probe (`setProbe`): 1 = bulbs as 1-pixel sprites. */
+  let probe = 0;
   let quality: ViewportQuality = { bloom: true, bloomScale: 0.5, bloomLevels: 5, msaa: 0, maxPoints: 1_000_000 };
   let geometry: PixelGeometry | null = null;
   let bulbM = DEFAULT_BULB_M;
@@ -192,9 +206,36 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   let xformCount = 0;
   let xformActive = 0;
   const xformSet = new Set<number>();
+  /** CPU copies of the active emitter transforms (sprite bound, bulbSprites.ts). */
+  const xformMats = new Map<number, Float32Array>();
+  /** Per-emitter local bounds and their union (sprite bound). */
+  let emitBoxes: Float32Array = new Float32Array(0);
+  let sceneBox: Float32Array = new Float32Array(0);
+  const pointSize = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE) as Float32Array | null;
+  const viewportDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array | null;
+  const spriteLimits: SpriteLimits = {
+    maxPointSize: pointSize?.[1] ?? 1,
+    maxViewport: [viewportDims?.[0] ?? 0, viewportDims?.[1] ?? 0],
+  };
+  /** Bulb draws per primitive since the last stats read (sprites vs the quad fallback). */
+  const bulbDraws = { points: 0, quads: 0, attrPos: 0, attrCol: 0 };
+  /**
+   * The colour table: one texture, rewritten in place by every upload. A ping-pong pair
+   * (d7388fa) made the macOS runner's streamed frames slower (GPU p95 21.8 ms against 13.3 ms,
+   * spikes in every pass, orbit unaffected): ANGLE's Metal backend handles a write to a texture
+   * the GPU may still read itself, and alternating two of them cost more than it saved.
+   */
   let colTex: WebGLTexture | null = null;
   let colKey = '';
-  let colFrame: { first: number; count: number; decimate: number; srgb: boolean; white: boolean } | null = null;
+  /** The newest colour frame; `bits`: of each sRGB code (5: rgb565, 8: rgb8 / rgbw8), 0: linear. */
+  let colFrame: { first: number; count: number; decimate: number; bits: 0 | 5 | 8; white: boolean } | null = null;
+  /** Bytes per pixel of the colours in `colBuf` (0: none there: only rgbw8 goes there). */
+  let colAttrBytes = 0;
+  let colBufBytes = 0;
+  /** The newest frame not yet in `colTex` (uploaded there only when a draw needs the table). */
+  let pendingTex: ColourFrame | null = null;
+  /** The world positions are in `posBuf` (len × 3 floats). */
+  let posAttr = false;
   const overlays = new Map<OverlayLayer, Overlay>();
   let width = 1;
   let height = 1;
@@ -204,7 +245,10 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
   let pickTarget: Target | null = null;
   let lastParams: FrameParams | null = null;
   let gpuMs: number | null = null;
-  const queries: WebGLQuery[] = [];
+  let gpuSamples: number[] = [];
+  /** Per timed frame: one query per phase (bulbs, bloom, composite + overlays), sequential. */
+  const queries: (readonly WebGLQuery[])[] = [];
+  let phaseSamples: number[][] = [[], [], []];
 
   const makeTarget = (w: number, h: number, hdrFormat: boolean, linear: boolean): Target => {
     const tex = newTex();
@@ -288,6 +332,10 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     const n = Math.max(1, g.len);
     const pos = g.pos ?? new Float32Array(n * 3).fill(Number.NaN);
     uploadTable(posTex, gl.RGB32F, gl.RGB, gl.FLOAT, pos, g.len, 3, true);
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, pos.subarray(0, g.len * 3), gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    posAttr = g.len > 0;
     const emit = g.emitter ?? new Uint32Array(n);
     uploadTable(emitTex, gl.R32UI, gl.RED_INTEGER, gl.UNSIGNED_INT, emit, g.len, 1, true);
     // Per-emitter transforms: identity everywhere, rows updated on demand.
@@ -304,14 +352,22 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, XFORM_W, rows);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, XFORM_W, rows, gl.RGBA, gl.FLOAT, init);
     xformSet.clear();
+    xformMats.clear();
     xformActive = 0;
+    emitBoxes = emitterBoxes(g.pos, g.emitter, g.len, g.emitters.length);
+    sceneBox = unionBox(emitBoxes);
   };
 
   const setEmitterTransform = (emitter: number, mat4: Float32Array | null): void => {
     if (xformTex === null || emitter < 0 || emitter >= xformCount) return;
     const m = mat4 ?? new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-    if (mat4 === null) xformSet.delete(emitter);
-    else xformSet.add(emitter);
+    if (mat4 === null) {
+      xformSet.delete(emitter);
+      xformMats.delete(emitter);
+    } else {
+      xformSet.add(emitter);
+      xformMats.set(emitter, Float32Array.from(m));
+    }
     xformActive = xformSet.size;
     gl.bindTexture(gl.TEXTURE_2D, xformTex);
     const t = emitter * 4;
@@ -319,7 +375,8 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     gl.texSubImage2D(gl.TEXTURE_2D, 0, t % XFORM_W, Math.floor(t / XFORM_W), 4, 1, gl.RGBA, gl.FLOAT, m);
   };
 
-  const uploadColours = (frame: ColourFrame): void => {
+  /** Uploads `frame` into the colour table (the texelFetch path). */
+  const uploadColourTable = (frame: ColourFrame): void => {
     const count = Math.max(0, frame.count);
     const rows = Math.max(1, Math.ceil(count / TABLE_W));
     const key = `${frame.format}:${String(rows)}`;
@@ -343,22 +400,54 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       data = new Uint16Array(frame.data.buffer, frame.data.byteOffset, Math.floor(frame.data.byteLength / 2));
     }
     const usable = Math.min(count, Math.floor(data.length / comps));
-    const allocate = colTex === null || key !== colKey;
-    if (allocate) {
+    if (colTex === null || key !== colKey) {
       if (colTex !== null) gl.deleteTexture(colTex);
       colTex = newTex();
       colKey = key;
       gl.bindTexture(gl.TEXTURE_2D, colTex);
       gl.texStorage2D(gl.TEXTURE_2D, 1, internal, TABLE_W, rows);
     }
-    if (colTex !== null) uploadTable(colTex, internal, format, type, data, usable, comps, false);
+    uploadTable(colTex, internal, format, type, data, usable, comps, false);
+  };
+
+  /**
+   * A new colour frame. rgbw8 bytes go as decoded (no repacking) into `colBuf` for the
+   * attribute path: 4 bytes per pixel, a stride Metal reads natively. ANGLE's Metal backend
+   * converts a vertex buffer whose stride is not a multiple of 4 on every upload, so rgb565
+   * (2 bytes) and rgb8 (3) stay in their native textures. The table texture is filled only
+   * when a draw needs it (`flushColourTable`).
+   */
+  const uploadColours = (frame: ColourFrame): void => {
+    const bytes = BYTES_PER_PIXEL[frame.format];
+    const usable = Math.min(Math.max(0, frame.count), Math.floor(frame.data.byteLength / bytes));
+    colAttrBytes = 0;
+    if (frame.format === 'rgbw8' && usable > 0) {
+      const n = usable * bytes;
+      gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+      if (n > colBufBytes) {
+        gl.bufferData(gl.ARRAY_BUFFER, frame.data.subarray(0, n), gl.STREAM_DRAW);
+        colBufBytes = n;
+      } else {
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, frame.data.subarray(0, n));
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      colAttrBytes = bytes;
+    }
+    pendingTex = frame;
     colFrame = {
       first: frame.first,
       count: usable,
       decimate: Math.max(1, frame.decimate),
-      srgb: frame.format !== 'rgb16f',
+      bits: frame.format === 'rgb16f' ? 0 : frame.format === 'rgb565' ? 5 : 8,
       white: frame.format === 'rgbw8',
     };
+  };
+
+  /** Brings the colour table up to date with the newest frame (the texelFetch path). */
+  const flushColourTable = (): void => {
+    if (pendingTex === null) return;
+    uploadColourTable(pendingTex);
+    pendingTex = null;
   };
 
   const bindTables = (p: Program, params: FrameParams): void => {
@@ -397,9 +486,45 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     return { n: Math.ceil(total / step), step, first, d, cols: f?.count ?? 0 };
   };
 
+  /** Lower bound of every bulb's clip w this frame (bulbSprites.ts). */
+  const bulbMinW = (viewProj: ArrayLike<number>): number => {
+    if (xformSet.size === 0) return minClipW(viewProj, sceneBox, 0, null);
+    let w = Infinity;
+    for (let b = 0; b + 6 <= emitBoxes.length; b += 6)
+      w = Math.min(w, minClipW(viewProj, emitBoxes, b, xformMats.get(b / 6) ?? null));
+    return w;
+  };
+
   const drawBulbs = (params: FrameParams, pick: boolean): number => {
     const { n, step, first, d, cols } = bulbInstances();
     if (n === 0 || posTex === null) return 0;
+    const cam = params.camera;
+    const bulbR = bulbM * 0.5 * params.bulbScale * Math.sqrt(d * step);
+    const ortho = (cam.proj[15] ?? 0) === 1;
+    const sprite = spriteFrame(
+      spriteLimits,
+      width,
+      height,
+      cam.proj[5] ?? 1,
+      ortho,
+      bulbR,
+      pick ? 1 : 2.6,
+      1.1,
+      ortho ? Infinity : bulbMinW(cam.viewProj),
+    );
+    // Sprites read the bulb's static world position as a vertex attribute, and an rgbw8
+    // colour as the wire carries it (strided by decimation × step; WebGL caps a stride at
+    // 255 bytes). Transformed emitters and the quad fallback read positions from the tables;
+    // rgb565, rgb8 and rgb16f colours come from their native textures (texelFetch).
+    const len = geometry?.len ?? 0;
+    const posStride = d * step * 12;
+    const attrPos = sprite !== null && posAttr && xformActive === 0 && posStride <= 255 && first < len;
+    const colStride = step * colAttrBytes;
+    const attrCol = attrPos && colAttrBytes > 0 && cols > 0 && colStride <= 255;
+    let count = n;
+    if (attrPos) count = Math.min(count, Math.floor((len - 1 - first) / (d * step)) + 1);
+    if (attrCol) count = Math.min(count, Math.ceil(cols / step));
+    else flushColourTable();
     gl.useProgram(bulb.prog);
     bindTables(bulb, params);
     gl.activeTexture(gl.TEXTURE3);
@@ -408,8 +533,11 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     gl.uniform1i(bulb.u('u_first'), first);
     gl.uniform1i(bulb.u('u_decimate'), d);
     gl.uniform1i(bulb.u('u_step'), step);
-    gl.uniform1i(bulb.u('u_colCount'), colTex === null ? 0 : cols);
-    gl.uniform1i(bulb.u('u_srgb'), colFrame?.srgb === false ? 0 : 1);
+    gl.uniform1i(bulb.u('u_colCount'), attrCol ? cols : colTex === null ? 0 : cols);
+    gl.uniform1i(bulb.u('u_attrPos'), attrPos ? 1 : 0);
+    gl.uniform1i(bulb.u('u_colSrc'), attrCol ? 1 : 0);
+    gl.uniform1f(bulb.u('u_bulbR'), bulbR);
+    gl.uniform1i(bulb.u('u_srgb'), colFrame?.bits === 0 ? 0 : 1);
     gl.uniform1i(bulb.u('u_white'), colFrame?.white === true ? 1 : 0);
     gl.uniform1i(bulb.u('u_mode'), params.colour === 'wire' ? 2 : params.colour === 'output' ? 1 : 0);
     gl.uniform1f(bulb.u('u_bulbM'), bulbM);
@@ -419,9 +547,36 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     const k = 0.035;
     gl.uniform3f(bulb.u('u_unlit'), unlit[0] * k, unlit[1] * k, unlit[2] * k);
     gl.uniform1i(bulb.u('u_pick'), pick ? 1 : 0);
-    gl.bindVertexArray(quadVao);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
-    return n;
+    gl.uniform1i(bulb.u('u_probe'), pick ? 0 : probe);
+    gl.uniform1i(bulb.u('u_points'), sprite === null ? 0 : 1);
+    if (sprite === null) {
+      bulbDraws.quads += 1;
+      gl.bindVertexArray(quadVao);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+      return n;
+    }
+    bulbDraws.points += 1;
+    gl.uniform2f(bulb.u('u_guard'), sprite.scaleX, sprite.scaleY);
+    gl.viewport(-sprite.guard, -sprite.guard, width + 2 * sprite.guard, height + 2 * sprite.guard);
+    if (attrPos) {
+      bulbDraws.attrPos += 1;
+      gl.bindVertexArray(attrVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, posStride, first * 12);
+      gl.disableVertexAttribArray(3);
+      if (attrCol) {
+        bulbDraws.attrCol += 1;
+        gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+        gl.enableVertexAttribArray(3);
+        gl.vertexAttribIPointer(3, 4, gl.UNSIGNED_BYTE, colStride, 0);
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    } else gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.POINTS, 0, count);
+    gl.bindVertexArray(null);
+    gl.viewport(0, 0, width, height);
+    return count;
   };
 
   const fullscreen = (p: Program, target: Target | null, w: number, h: number): void => {
@@ -554,11 +709,18 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     if (timer === null) return;
     const disjoint = gl.getParameter(timer.GPU_DISJOINT_EXT) as boolean;
     while (queries.length > 0) {
-      const q = queries[0];
-      if (q === undefined || gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE) !== true) break;
-      const ns = gl.getQueryParameter(q, gl.QUERY_RESULT) as number;
-      if (!disjoint) gpuMs = ns / 1e6;
-      gl.deleteQuery(q);
+      const qs = queries[0];
+      if (qs === undefined) break;
+      if (!qs.every((q) => gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE) === true)) break;
+      const ms = qs.map((q) => (gl.getQueryParameter(q, gl.QUERY_RESULT) as number) / 1e6);
+      if (!disjoint) {
+        gpuMs = ms.reduce((a, b) => a + b, 0);
+        if (gpuSamples.length < 1024) {
+          gpuSamples.push(gpuMs);
+          ms.forEach((m, i) => phaseSamples[i]?.push(m));
+        }
+      }
+      for (const q of qs) gl.deleteQuery(q);
       queries.shift();
     }
   };
@@ -568,8 +730,16 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     if (gl.isContextLost()) return;
     if (hdr === null) rebuildTargets();
     pollTimer();
-    const q = timer !== null && queries.length < 4 ? gl.createQuery() : null;
-    if (q !== null && timer !== null) gl.beginQuery(timer.TIME_ELAPSED_EXT, q);
+    const ext = queries.length < 4 ? timer : null;
+    const qs: WebGLQuery[] = [];
+    const phase = (): void => {
+      if (ext === null) return;
+      if (qs.length > 0) gl.endQuery(ext.TIME_ELAPSED_EXT);
+      const q = gl.createQuery();
+      qs.push(q);
+      gl.beginQuery(ext.TIME_ELAPSED_EXT, q);
+    };
+    phase();
     // 1. Bulbs → HDR.
     gl.bindFramebuffer(gl.FRAMEBUFFER, hdr?.fb ?? null);
     gl.viewport(0, 0, width, height);
@@ -580,7 +750,9 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     drawBulbs(params, false);
     gl.disable(gl.BLEND);
     // 2. Bloom.
+    phase();
     if (quality.bloom) runBloom();
+    phase();
     // 3. Composite.
     gl.useProgram(composite.prog);
     gl.activeTexture(gl.TEXTURE0);
@@ -598,9 +770,9 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
     // 4. Grid + overlays (display space).
     drawGrid(params);
     drawOverlays(params);
-    if (q !== null && timer !== null) {
-      gl.endQuery(timer.TIME_ELAPSED_EXT);
-      queries.push(q);
+    if (ext !== null) {
+      gl.endQuery(ext.TIME_ELAPSED_EXT);
+      queries.push(qs);
     }
   };
 
@@ -653,6 +825,9 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       quality = q;
       if (changed && hdr !== null) rebuildTargets();
     },
+    setProbe: (p) => {
+      probe = p === 'vertex' ? 1 : 0;
+    },
     setGeometry,
     uploadColours,
     setEmitterTransform,
@@ -671,13 +846,31 @@ function build(gl: GL, canvas: OffscreenCanvas | HTMLCanvasElement): RendererBac
       if (hdr !== null) rebuildTargets();
     },
     gpuTimeMs: () => gpuMs,
+    takeGpuSamplesMs: () => {
+      const out = gpuSamples;
+      gpuSamples = [];
+      return out;
+    },
+    takeBulbDraws: () => {
+      const out = { ...bulbDraws };
+      bulbDraws.points = 0;
+      bulbDraws.quads = 0;
+      bulbDraws.attrPos = 0;
+      bulbDraws.attrCol = 0;
+      return out;
+    },
+    takeGpuPhaseSamplesMs: () => {
+      const out = { bulbs: phaseSamples[0] ?? [], bloom: phaseSamples[1] ?? [], composite: phaseSamples[2] ?? [] };
+      phaseSamples = [[], [], []];
+      return out;
+    },
     dispose: () => {
       dropTarget(hdr);
       bloomChain.forEach(dropTarget);
       dropTarget(pickTarget);
       for (const t of [posTex, emitTex, xformTex, colTex]) if (t !== null) gl.deleteTexture(t);
       for (const p of [bulb, ring, wire, grid, down, up, composite]) gl.deleteProgram(p.prog);
-      for (const q of queries) gl.deleteQuery(q);
+      for (const qs of queries) for (const q of qs) gl.deleteQuery(q);
       gl.deleteBuffer(quadBuf);
       gl.deleteBuffer(gridBuf);
       hdr = null;

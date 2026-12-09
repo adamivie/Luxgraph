@@ -1,5 +1,5 @@
 //! Command line (01 §18.3): `studio`, `run`, `render-frames`, `validate`, `check`, `ctl`,
-//! `pair`, `doctor`, `token` and `project {check|fmt}`.
+//! `pair`, `doctor`, `token`, `project {check|fmt}` and `bench`.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -48,6 +48,81 @@ pub enum Command {
     /// Load and compile a project and write every pixel with its position and address as CSV
     /// (03 §20 `csv_points`): `lux-engine export-points show -o points.csv`.
     ExportPoints(ExportPointsArgs),
+    /// Measure sustained real-time rendering on the live engine (docs/dev/PERF.md): projects
+    /// and generated show-scale rigs at 60 Hz, adapter info, frame-time distributions, missed
+    /// deadlines and held GPU frames, judged per adapter class (exit 1 when a budget is
+    /// missed): `lux-engine bench --project examples/first-light --rig 1000000`.
+    Bench(BenchArgs),
+}
+
+/// `bench` options.
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// A project to run (repeatable).
+    #[arg(long, value_name = "DIR")]
+    pub project: Vec<PathBuf>,
+    /// A generated show-scale rig of this many pixels (repeatable), e.g. `--rig 100000 --rig
+    /// 1000000`: `--rig-content`'s graphs and mixer on matrices and rooflines, all patched.
+    #[arg(long, value_name = "PIXELS", value_parser = clap::value_parser!(u32).range(1..=4_000_000))]
+    pub rig: Vec<u32>,
+    /// Project whose content (graphs, mixer, shaders) the rigs play.
+    #[arg(long, value_name = "DIR", default_value = "examples/neon-garden")]
+    pub rig_content: PathBuf,
+    /// Measured seconds per scenario (after the warm-up).
+    #[arg(long, default_value_t = 20.0)]
+    pub seconds: f64,
+    /// Warm-up seconds per scenario (reported, not judged).
+    #[arg(long, default_value_t = 3.0)]
+    pub warmup: f64,
+    /// Render rate in Hz.
+    #[arg(long, default_value_t = 60.0)]
+    pub hz: f32,
+    /// Render backend (default `require`: fail without a GPU).
+    #[arg(long, value_enum, default_value_t = GpuMode::Require)]
+    pub gpu: GpuMode,
+    /// Fail unless every scenario ran on an adapter of one of these classes (repeatable):
+    /// `hardware`, `virtual`, `software`, `cpu-backend`.
+    #[arg(long, value_enum)]
+    pub require_adapter: Vec<crate::bench::AdapterClass>,
+    /// Measure without per-node CPU timing and GPU timestamp queries (no GPU frame times).
+    #[arg(long)]
+    pub no_node_timing: bool,
+    /// Arm output (DDP to loopback for rigs); by default every frame is encoded but not sent.
+    #[arg(long)]
+    pub arm: bool,
+    /// Render pool worker threads (0 = available parallelism − 2, at least 1).
+    #[arg(long, default_value_t = 0)]
+    pub threads: usize,
+    /// Write the JSON report here.
+    #[arg(long, value_name = "FILE")]
+    pub json: Option<PathBuf>,
+    /// Write the Markdown summary here (it is also printed on stdout).
+    #[arg(long, value_name = "FILE")]
+    pub markdown: Option<PathBuf>,
+    /// Keep the generated rig projects (their paths are logged).
+    #[arg(long)]
+    pub keep_rigs: bool,
+    /// Instead of scenarios, profile the GPU adapter: fixed cost per dispatch, per compute
+    /// pass and per submit, and effective copy / kernel bandwidth (diagnostic, never fails on
+    /// the numbers; `--json` / `--markdown` take its report).
+    #[arg(long, conflicts_with_all = ["project", "rig", "serve"])]
+    pub adapter_profile: bool,
+    /// Serve the engine (API and Studio build, loopback) while the one scenario runs, and
+    /// measure it with the Studio's 3D preview attached, as the app runs (docs/dev/PERF.md
+    /// §4). Prints `LUX-BENCH {json}` lines on stdout: `serving` (URL and a viewer token),
+    /// `measuring` (the window starts), `done`. The warm-up starts once a client streams the
+    /// master `pixels` tap.
+    #[arg(long)]
+    pub serve: bool,
+    /// `--serve`: loopback port (0 = any free port).
+    #[arg(long, default_value_t = 0, requires = "serve")]
+    pub port: u16,
+    /// `--serve`: the Studio build to serve (default: found like `lux-engine studio` does).
+    #[arg(long, value_name = "DIR", requires = "serve")]
+    pub studio_dir: Option<PathBuf>,
+    /// `--serve`: seconds to wait for the preview stream before the scenario fails.
+    #[arg(long, default_value_t = 180.0, requires = "serve")]
+    pub viewer_timeout: f64,
 }
 
 /// `export-points` options.

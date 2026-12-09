@@ -132,6 +132,8 @@ pub struct ShowCompiler {
     probe_memo: ProbeMemo,
     /// Track scope resolution (05-9; [`DefaultScopes`] unless replaced by the stage, M1e).
     scopes: Arc<dyn StageScopesProvider>,
+    /// `color.gpu_threshold` of GPU epochs (04 §5.10).
+    color_threshold: u32,
 }
 
 /// Name of the structural node param that asks the stage for extra buffer coordinates (02
@@ -224,7 +226,21 @@ impl ShowCompiler {
             shader_last_good: ShaderLastGood::default(),
             probe_memo: ProbeMemo::default(),
             scopes: Arc::new(DefaultScopes),
+            color_threshold: crate::gpu_color::DEFAULT_GPU_THRESHOLD,
         }
+    }
+
+    /// Sets `color.gpu_threshold` (04 §5.10) for subsequent compiles: GPU epochs whose output
+    /// plan encodes more pixels than `pixels` encode on the GPU; the others, and every CPU
+    /// epoch, run the CPU colour pass. `u32::MAX` keeps the CPU colour pass everywhere.
+    pub fn set_color_gpu_threshold(&mut self, pixels: u32) {
+        self.color_threshold = pixels;
+    }
+
+    /// The current `color.gpu_threshold`.
+    #[must_use]
+    pub fn color_gpu_threshold(&self) -> u32 {
+        self.color_threshold
     }
 
     /// Replaces the track-scope resolver of subsequent compiles (05-9: stage canvases plug in
@@ -350,6 +366,7 @@ impl ShowCompiler {
             latency: g.latency,
             columns,
             remap,
+            color_threshold: self.color_threshold,
         };
         let warm_before = g.ctx.warm_stats();
         let built = crate::gpu_show::build(&mut cx, show);

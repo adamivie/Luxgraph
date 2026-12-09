@@ -78,6 +78,10 @@ pub enum Step {
         frame_out: Option<u16>,
         /// Control output registers (in control-output order).
         controls_out: SmallVec<[u16; 2]>,
+        /// The node's GPU lowering ([`crate::node::CpuNode::gpu_lowering`]): on the GPU
+        /// backend the step is a node-encoded GPU pass (its control part, `prepare`, runs on
+        /// the CPU), not a CPU-partition step plus upload.
+        gpu: Option<Arc<crate::node::GpuLowering>>,
     },
     /// Built-in operation (`comp.blend`).
     Builtin {
@@ -89,14 +93,6 @@ pub enum Step {
         inputs: SmallVec<[Option<u16>; 2]>,
         /// Output frame register.
         output: u16,
-    },
-    /// Auto-inserted `Rasterize` converter: materialised Field/PixelSignal → Frame over the
-    /// graph domain (M0: all pixels, so a plane copy).
-    Rasterize {
-        /// Source frame register.
-        src: u16,
-        /// Destination frame register.
-        dst: u16,
     },
     /// Broadcast a control colour into a frame register (Color/Scalar promoted to a field for
     /// a non-kernel consumer).

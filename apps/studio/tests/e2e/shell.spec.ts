@@ -216,3 +216,61 @@ test('the top bar degrades by priority at narrow widths: nothing clipped, safety
   await other.context().close();
   expect(errors).toEqual([]);
 });
+
+test('the safety cluster is anchored: no RTT and no fit level moves PANIC/BLACKOUT', async ({ page, engine }) => {
+  await connect(page, engine);
+  const bar = page.locator('header').first();
+  const rtt = page.getByRole('status', { name: 'Engine status' }).locator('[title^="Engine "]');
+  const panic = page.getByRole('button', { name: /^Panic \(hold\)$/ });
+  const blackout = page.getByRole('button', { name: /^BLACKOUT$/ });
+  /** Right edges' distance from the viewport's right edge, and the Engine chip's width. */
+  const geometry = async (width: number) => {
+    const p = await panic.boundingBox();
+    const b = await blackout.boundingBox();
+    return {
+      panic: width - (p?.x ?? 0) - (p?.width ?? 0),
+      blackout: width - (b?.x ?? 0) - (b?.width ?? 0),
+      chip: (await rtt.boundingBox())?.width ?? -1,
+    };
+  };
+  const settle = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  // RTT 1 ms (the in-process mock), ~90 ms and ~950 ms (sys.ping replies held; a ping every 2 s).
+  const rtts = [
+    { delay: 0, title: /^Engine \d ms$/ },
+    { delay: 90, title: /^Engine 9\d ms$/ },
+    { delay: 940, title: /^Engine 9\d\d ms$/ },
+  ];
+  let anchor: { panic: number; blackout: number } | null = null;
+  for (const width of [1440, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    let seen: Awaited<ReturnType<typeof geometry>> | null = null;
+    for (const { delay, title } of rtts) {
+      engine.m1a.engine.pingDelayMs = delay;
+      await expect(rtt).toHaveAttribute('title', title, { timeout: 10_000 });
+      await settle();
+      const g = await geometry(width);
+      seen ??= g;
+      // The same PANIC/BLACKOUT x at every RTT, and the same chip width while the chip stays
+      // `ok` (at >= 100 ms it turns warn: another state glyph, the value still 5 characters).
+      expect(g, `${String(width)} px, ${String(delay)} ms`).toEqual(delay < 100 ? seen : { ...seen, chip: g.chip });
+    }
+    anchor ??= { panic: seen?.panic ?? -1, blackout: seen?.blackout ?? -1 };
+    expect({ panic: seen?.panic, blackout: seen?.blackout }, `${String(width)} px`).toEqual(anchor);
+    engine.m1a.engine.pingDelayMs = 0;
+    await expect(rtt).toHaveAttribute('title', /^Engine \d ms$/, { timeout: 10_000 });
+  }
+  // The RTT is shown (not folded into the tooltip) at 1440 px.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await settle();
+  await expect(bar).toHaveAttribute('data-collapse', '');
+  // Across every fit level the cluster keeps its distance from the right edge.
+  const levels = new Set<string>();
+  for (const width of [1440, 1200, 1100, 1000, 900, 800, 700]) {
+    await page.setViewportSize({ width, height: 900 });
+    await settle();
+    levels.add((await bar.getAttribute('data-collapse')) ?? '');
+    const g = await geometry(width);
+    expect({ panic: g.panic, blackout: g.blackout }, `${String(width)} px`).toEqual(anchor);
+  }
+  expect(levels.size, `fit levels seen: ${[...levels].join(' | ')}`).toBeGreaterThan(2);
+});

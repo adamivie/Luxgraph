@@ -58,3 +58,32 @@ fn macro_section() {
     });
     assert_eq!(n, 1);
 }
+
+/// Under the Trace policy a violation names its thread and its call site.
+#[test]
+fn trace_policy_keeps_where_a_section_allocated() {
+    use lux_core::rt::alloc::{ViolationPolicy, set_violation_policy, take_violation_traces};
+    #[inline(never)]
+    fn allocates_in_a_section() -> usize {
+        let s = RtSection::enter();
+        let v = std::hint::black_box(vec![7u8; 48]);
+        let n = v.len();
+        drop(v);
+        assert_eq!(s.violations(), 2, "the capture itself is not counted");
+        n
+    }
+    set_violation_policy(ViolationPolicy::Trace);
+    let n = std::thread::Builder::new()
+        .name("traced-rt".into())
+        .spawn(allocates_in_a_section)
+        .unwrap()
+        .join()
+        .unwrap();
+    set_violation_policy(ViolationPolicy::Count);
+    assert_eq!(n, 48);
+    let traces = take_violation_traces();
+    let mine: Vec<_> = traces.iter().filter(|t| t.thread == "traced-rt").collect();
+    assert_eq!(mine.len(), 2, "{traces:?}");
+    let text = mine[0].backtrace.to_string();
+    assert!(text.contains("allocates_in_a_section"), "{text}");
+}

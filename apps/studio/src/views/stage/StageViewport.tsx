@@ -20,8 +20,9 @@ import {
   type Transform3,
   uniqueName,
   type Vec3,
+  propsOfPsus,
 } from '@/model';
-import { useOwnClientId, usePresence, useServices } from '@/shell';
+import { useOwnClientId, usePower, usePresence, useServices } from '@/shell';
 import {
   type CameraState,
   cameraMatrices,
@@ -118,6 +119,7 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
   const walk = useStageUi((s) => s.walk);
   const bookmarks = useStageUi((s) => s.bookmarks);
   const showWiring = useStageUi((s) => s.showWiring);
+  const power = usePower();
   const showLabels = useStageUi((s) => s.showLabels);
   const presence = usePresence();
   const ownClient = useOwnClientId();
@@ -552,6 +554,27 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
             : [{ prop: p, px, points: px.map((q) => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(' ') }];
         })
       : [];
+  // Power-limited props (07 §25.3, §17 `PowerLimiting`): in the output-faithful preview, an amber
+  // outline around the props whose PSU limits now or has sustained limiting.
+  const limitingPsus = new Set([...power.issues, ...power.meters.filter((m) => m.limiting).map((m) => m.psu)]);
+  const powerOutlines =
+    colour === 'output' && geom !== null && limitingPsus.size > 0
+      ? [...propsOfPsus(doc, power.model.zones, limitingPsus)].flatMap((p) => {
+          const e = busState.emitterOfProp.get(p);
+          const r = e === undefined ? undefined : busState.ranges[e];
+          if (r === undefined) return [];
+          const px = wirePath(geom, r)
+            .map(toScreen)
+            .filter((q): q is readonly [number, number] => q !== null);
+          if (px.length === 0) return [];
+          const xs = px.map((q) => q[0]);
+          const ys = px.map((q) => q[1]);
+          const pad = 8;
+          const x = Math.min(...xs) - pad;
+          const y = Math.min(...ys) - pad;
+          return [{ prop: p, x, y, w: Math.max(...xs) + pad - x, h: Math.max(...ys) + pad - y }];
+        })
+      : [];
   // Prop-name labels (07 §10.6, N): anchored at the centroid of each prop's pixels.
   const labels =
     showLabels && geom !== null
@@ -676,6 +699,23 @@ export function StageViewport({ label, pane = 0, placeModel = 'Line' }: StageVie
               </g>
             );
           })}
+          {powerOutlines.map((o) => (
+            <rect
+              key={o.prop}
+              data-testid="power-outline"
+              data-prop={o.prop}
+              aria-hidden
+              x={o.x}
+              y={o.y}
+              width={o.w}
+              height={o.h}
+              rx={6}
+              fill="none"
+              stroke={tokens.color.state.warn}
+              strokeWidth={2}
+              strokeDasharray="6 3"
+            />
+          ))}
           {others.map((o) => (
             <g key={o.key} data-testid="presence-outline" aria-hidden>
               <circle cx={o.q[0]} cy={o.q[1]} r={14} fill="none" stroke={clientColor(o.client)} strokeWidth={2} />

@@ -112,6 +112,11 @@ pub(crate) struct Client {
     node_re: Reassembler,
     values_re: Reassembler,
     tele_re: Reassembler,
+    /// Complete `node_tap` frames received per stream, including those passed over while
+    /// waiting for something else.
+    pub(crate) node_frames: std::collections::BTreeMap<u16, u32>,
+    /// Decode only this `pixels` stream (`None`: every one; a test with one stream open).
+    pub(crate) pixels_stream: Option<u16>,
 }
 
 /// One decoded `node_tap` frame (LXB1 kind 3).
@@ -151,6 +156,8 @@ impl Client {
             node_re: Reassembler::new(),
             values_re: Reassembler::new(),
             tele_re: Reassembler::new(),
+            node_frames: std::collections::BTreeMap::new(),
+            pixels_stream: None,
         };
         let h = c.call("session.hello", params).await;
         (c, h)
@@ -286,11 +293,37 @@ impl Client {
         }
     }
 
+    /// The next pixels frame, or `None` once the connection closed (the engine stopped).
+    pub(crate) async fn pixels_or_closed(&mut self) -> Option<Pixels> {
+        loop {
+            match self.next(Duration::from_secs(30)).await {
+                Some(Message::Binary(b)) => {
+                    if let Some(p) = self.feed_pixels(&b) {
+                        return Some(p);
+                    }
+                }
+                Some(Message::Text(t)) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    self.notes.push(v);
+                }
+                Some(Message::Close(_)) | None => return None,
+                Some(_) => {}
+            }
+        }
+    }
+
     /// Feeds one binary message to the pixels decoder (which keeps delta state, so pixels
     /// frames are decoded even while waiting for other kinds); a complete frame is returned.
     fn feed_pixels(&mut self, b: &[u8]) -> Option<Pixels> {
         let h = Lxb1Header::decode(b).unwrap();
-        if h.kind != StreamKind::Pixels {
+        if h.kind == StreamKind::NodeTap {
+            // Counted, then passed over (`node_frame_within` returns them).
+            if self.node_re.push(b).unwrap().is_some() {
+                *self.node_frames.entry(h.stream_id).or_default() += 1;
+            }
+            return None;
+        }
+        if h.kind != StreamKind::Pixels || self.pixels_stream.is_some_and(|id| id != h.stream_id) {
             return None;
         }
         let f = self.re.push(b).unwrap()?;
@@ -357,6 +390,7 @@ impl Client {
                     let Some(f) = self.node_re.push(&b).unwrap() else {
                         continue;
                     };
+                    *self.node_frames.entry(f.header.stream_id).or_default() += 1;
                     let (image, data) = ImageHeader::split(f.payload).unwrap();
                     return Some(NodeFrame {
                         stream_id: f.header.stream_id,
@@ -428,12 +462,36 @@ impl Client {
     ) -> NodeFrame {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut last = None;
+        // What did arrive meanwhile, per (stream, epoch): a failure then says whether a stream
+        // went silent, or kept sending frames of an older epoch.
+        let mut seen = std::collections::BTreeMap::<(u16, u32), u32>::new();
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             match self.node_frame_within(left).await {
                 Some(f) if want(&f) => return f,
-                Some(f) => last = Some(f),
-                None => panic!("node_tap frames never matched; last {last:?}"),
+                Some(f) => {
+                    *seen.entry((f.stream_id, f.epoch)).or_default() += 1;
+                    last = Some(f);
+                }
+                None => {
+                    // Stream ends and the engine's own account of the taps and the GPU.
+                    let notes: Vec<String> = self
+                        .notes
+                        .iter()
+                        .map(ToString::to_string)
+                        .filter(|n| {
+                            ["stream.closed", "NODE-TAP", "GPU", "lost", "panic"]
+                                .iter()
+                                .any(|k| n.contains(k))
+                        })
+                        .map(|n| n.chars().take(600).collect())
+                        .collect();
+                    let last = last.map(|f| (f.stream_id, f.epoch, f.image));
+                    panic!(
+                        "node_tap frames never matched; frames seen per (stream, epoch) {seen:?}; \
+                         last {last:?}; notes {notes:#?}"
+                    )
+                }
             }
         }
     }

@@ -265,12 +265,15 @@ fn valid_graph_compiles_cleanly() {
             .iter()
             .any(|s| matches!(s, Step::FusedKernel { members, .. } if members.len() == 2))
     );
-    // Field → Frame at the graph output is the only auto-converter.
+    // The fused kernel writes the graph output itself: a materialized Field is already a
+    // frame, so no copy converts it (02 §6.11, "1 kernel").
+    let out = ci.program.output;
+    assert!(out.is_some());
     assert!(
         ci.program
             .steps
             .iter()
-            .any(|s| matches!(s, Step::Rasterize { .. }))
+            .any(|s| matches!(s, Step::FusedKernel { output, .. } if Some(*output) == out))
     );
     // Live params got slots under the clip prefix.
     assert!(ci.program.params.slot_ids.iter().any(Option::is_some));
@@ -586,10 +589,6 @@ fn check_program(ci: &CompiledInstance) {
             Step::Builtin { inputs, output, .. } => {
                 inputs.iter().flatten().for_each(|f| fr(*f));
                 fr(*output);
-            }
-            Step::Rasterize { src, dst } => {
-                fr(*src);
-                fr(*dst);
             }
             Step::Fill { src, dst } => {
                 vr(src);

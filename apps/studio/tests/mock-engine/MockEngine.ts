@@ -58,6 +58,7 @@ import {
   type TransportSnap,
   type UndoResult,
 } from '@/net';
+import { type NodeTapStall, type NodeTapStallCause } from '@/gen/proto';
 
 import { convertLive, type DocBinding, docBindingOf, demoDocument, emptyDocument, liveSlotsOf } from './demoProject';
 import { encodeMessage, encodeValuesPayload, KIND, type ValuesEntry } from './lxb1Encoder';
@@ -342,6 +343,8 @@ export class MockEngine {
   readonly overrides = new Map<string, MethodHandler>();
   /** Methods whose responses are held until {@link releaseHeld}. */
   readonly hold = new Set<string>();
+  /** `sys.ping` replies are sent this many ms late (0: at once), so a test can set the RTT. */
+  pingDelayMs = 0;
   refuseConnections = false;
   token: string | null;
   /** Live overrides by parameter path. */
@@ -361,6 +364,8 @@ export class MockEngine {
   transport: TransportSnap = { playing: false, bpm: 120, beat: 0, at_ns: 0 };
   /** The last `devices` payload (published by the engine's device monitor; tests set it). */
   devices: Json = null;
+  /** Power meters published instead of the derived ones (`setPowerMeters`), or null. */
+  powerMeters: Json[] | null = null;
   /** Patch mode: R18 queries, guardrails, test-pattern / identify overlays (patch agent). */
   readonly patch = new MockPatchService();
   /** `project.list_recent`, newest first (`recent.rs`: opened, created or saved under a new name). */
@@ -466,6 +471,7 @@ export class MockEngine {
     for (const op of ops) this.applyOp(op);
     const patch = this.commitPatch(ops, origin, null);
     this.setStatus({ dirty: true });
+    if (ops.some((op) => op.path.startsWith('/stage/power'))) this.publishMeters();
     return patch;
   }
 
@@ -513,6 +519,30 @@ export class MockEngine {
     let n = 0;
     for (const s of this.sessions.values()) for (const st of s.streams.values()) if (st.kind === 'node_tap') n += 1;
     return n;
+  }
+
+  /**
+   * Reports every open `node_tap` stream of `node` as stalled for `cause` in `engine.status.node_tap_stalls`
+   * (what the engine publishes after a second without a sent frame; 01-10), or clears them (`null`).
+   */
+  stallNodeTap(node: string, cause: NodeTapStallCause | null): void {
+    const others = (this.status.node_tap_stalls ?? []).filter((s) => !this.isTapOf(s, node));
+    const mine: NodeTapStall[] = [];
+    if (cause !== null)
+      for (const s of this.sessions.values())
+        for (const [id, st] of s.streams)
+          if (st.kind === 'node_tap' && (st.params as { node?: unknown } | null)?.node === node)
+            mine.push({ client: s.clientId, stream_id: id, cause, since_ms: this.wall() });
+    this.setStatus({ node_tap_stalls: [...others, ...mine] });
+  }
+
+  private isTapOf(stall: NodeTapStall, node: string): boolean {
+    for (const s of this.sessions.values())
+      if (s.clientId === stall.client) {
+        const st = s.streams.get(stall.stream_id);
+        return st?.kind === 'node_tap' && (st.params as { node?: unknown } | null)?.node === node;
+      }
+    return false;
   }
 
   /** Emits frame `seq` on every open `telemetry_frames` stream (or only `only`): synthetic per-node costs (X5). */
@@ -617,6 +647,15 @@ export class MockEngine {
   setDevices(payload: Json): void {
     this.devices = payload;
     this.publish('devices', payload);
+  }
+
+  /**
+   * Publishes these power meters (`MetersMsg.power`, 04 §6.5) instead of the ones derived from
+   * `/stage/power` (null: derived again), e.g. a PSU that limits.
+   */
+  setPowerMeters(power: Json[] | null): void {
+    this.powerMeters = power;
+    this.publishMeters();
   }
 
   /** Changes the transport and publishes `live.state`. */
@@ -732,6 +771,10 @@ export class MockEngine {
       this.held.push(() => {
         this.reply(c, id, run);
       });
+    else if (method === 'sys.ping' && this.pingDelayMs > 0)
+      setTimeout(() => {
+        this.reply(c, id, run);
+      }, this.pingDelayMs);
     else this.reply(c, id, run);
   }
 
@@ -1185,7 +1228,14 @@ export class MockEngine {
 
   /** Re-publishes the derived meters after a document change (design agent). */
   private publishMeters(): void {
-    this.notifyTopic('meters', metersOf(this.doc, this.epoch));
+    this.notifyTopic('meters', this.meters());
+  }
+
+  /** The current `meters` payload (derived, with the power meters of `setPowerMeters`). */
+  private meters(): Json {
+    const m = metersOf(this.doc, this.epoch) as Record<string, Json>;
+    if (this.powerMeters !== null) m['power'] = this.powerMeters;
+    return m;
   }
 
   private subAdd(p: Record<string, unknown>, c: Conn): SubRef {
@@ -1196,7 +1246,7 @@ export class MockEngine {
     // M1d / B10 emulation topics (design agent): their current value, then on change.
     const extra: string = topic;
     if (extra === 'meters') {
-      this.send(c, { jsonrpc: '2.0', method: extra, params: metersOf(this.doc, this.epoch) });
+      this.send(c, { jsonrpc: '2.0', method: extra, params: this.meters() });
       return { sub: id };
     }
     // `hub.rs` `send_current`: state-like topics deliver their cached value at once.
@@ -1248,7 +1298,8 @@ export class MockEngine {
         : this.status.render_stalled
           ? 'degraded'
           : 'ok';
-    return { status, uptime_s: Math.floor(this.now() / 1000) };
+    const issues = this.status.health_issues ?? [];
+    return { status, uptime_s: Math.floor(this.now() / 1000), ...(issues.length > 0 ? { issues } : {}) };
   }
 
   /** `presence` snapshot: every connected session, in client-id order. */
@@ -1442,7 +1493,7 @@ export class MockEngine {
       this.publish('history.changed', this.historyChanged());
     }
     this.setStatus({ dirty: true });
-    if (forward.some((op) => op.path.startsWith('/mixer/'))) this.publishMeters();
+    if (forward.some((op) => op.path.startsWith('/mixer/') || op.path.startsWith('/stage/power'))) this.publishMeters();
     if (forward.some((op) => op.path.startsWith('/graphs/'))) this.closeRemovedTaps();
     return { patch, entry };
   }

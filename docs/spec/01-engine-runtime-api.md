@@ -1101,7 +1101,7 @@ pub struct FrameOut {
     pub show: Option<Arc<CompiledShow>>, // clone of that epoch's show (refcount bump only; no alloc) — Output uses it for plan lookups only
     pub encoded: EncodedBuffers,  // 04-defined: per output, post-colour-pipeline wire bytes (u8/u16), preallocated to plan max
     pub surfaces: SurfaceFrames,  // GPU texture handles for video outputs (03/04)
-    pub flags: FrameFlags,        // LATE, DEGRADED, BLACK, FROZEN
+    pub flags: FrameFlags,        // LATE, DEGRADED, BLACK, FROZEN, GPU_HELD, GPU_BEHIND
 }
 ```
 
@@ -1136,6 +1136,8 @@ loop:
 
 * The Render thread owns the `wgpu::Queue` submission for frame work. `queue.submit` and `device.poll(Maintain::Poll)` are non-blocking. VERIFY: wgpu `submit` may take internal locks shared with resource creation on the Compiler thread; contention is expected to be short but must be measured (telemetry `gpu_submit_ns`). If problematic, Compiler resource creation is batched and fenced to avoid overlapping Render's submit window.
 * GPU→CPU readback (FrameOut encoded bytes for network outputs, GPU colour path, 04 M3+): ring of N=3 staging buffers, each tagged with its producing epoch and `Arc<CompiledShow>` (§8.2); `map_async` at tick k, consumed at tick k+1 or k+2 (adds ≤ 2 frames latency on GPU backend; configurable `gpu.readback_latency_frames`; stated in SC-11, §4.5). If not mapped in time → Output keeps the previously published FrameOut (flag `LATE`); a frame is never published with bytes from another epoch.
+* **Fixed-latency delivery (master ring, N = 4):** the tick presents the download submitted exactly L ticks earlier (`gpu.readback_latency_frames`, adaptive L ∈ {1, 2}), not the newest completed one: with the newest-wins rule a GPU whose completion time hovers around one period alternates between 1 and 2 frames old, giving a held tick followed by two arrivals of which one is discarded. L starts at 1; a due download that has not completed raises it to 2 at once (counter `GpuTickStats::late`), and it returns to 1 after 600 ticks in which the 1-frame-old download was always complete. Completed downloads newer than the due one stay mapped for their turn. L carries over a recompile. Synchronous (offline) rendering presents its own tick's download.
+* **Backpressure:** when every readback entry is still in flight (the GPU has not finished any of the last N submitted frames), Render records and submits **no GPU work** that tick (flag `GPU_BEHIND`; counter `GpuTickStats::behind`): the CPU side of the tick (mixer, modulation, CPU-evaluated instances) still advances, GPU-side state advances on the next submitted tick, and the newest completed download or the held frame (`GPU_HELD`) is used. Without it a GPU slower than the grid lets the queue grow until the driver blocks `submit` on Render, and each download waits behind the whole queue (measured on a paravirtual Metal device: 16 ms median submit, 4 fresh frames/s from the 3-entry ring). A pipelined Render hands the tick's finished command buffer to a per-device submit thread, which calls `queue.submit` and polls the device (map callbacks), so Render never waits in the driver; a tick that starts while the previous handoff has not reached the driver yet writes nothing to the queue and records nothing (same flag and counter: its queue writes would otherwise execute before that command buffer).
 * **Device lost:** wgpu device-lost callback sets `gpu_lost` atomic. Render switches to "hold" (publishes last FrameOut with `DEGRADED`); Supervisor asks Control to recompile with `RenderBackendKind::Cpu` (if pixel count within CPU budget) or re-create the device; state that lived on the GPU is lost (fresh), live slot values and playing clips are carried.
 
 ---
@@ -1887,8 +1889,11 @@ pub enum HealthIssue {
     GpuLost, CompileSlow { ms: u32 }, AutosaveFailing, ClockUnlocked { source: String },
     PromotionDegraded { thread: &'static str }, MemoryHigh { rss_mb: u32 },
     EventsDropped { ring: &'static str, count: u64 },
+    PowerLimiting { psu: PsuId },          // 04 §6.5: sustained power limiting (warning)
 }
 ```
+
+*Implementation note (M3, power):* `PowerLimiting{psu}` is the first issue the engine reports. It is a warning: the API lists it in `engine.status.health_issues` and `health.issues` as `{ "kind": "power_limiting", "psu": "<id>", "since_ms": <unix ms> }` without changing `HealthStatus`; raise and clear hysteresis in 04 §6.5 notes.
 
 ### 17.4 Metrics (Prometheus names)
 

@@ -20,7 +20,7 @@
 //! | `Control`, `Cpu`, `CpuKernel` | run by the CPU runtime before `record`; nothing to encode |
 //! | `ComposeParams` | upload of the staged uniform block ([`uniforms_mut`](GpuGraphRuntime::uniforms_mut)) and [`FrameUniform`] |
 //! | `Upload` | staged CPU frame/field ([`staging_mut`](GpuGraphRuntime::staging_mut)) → GPU resource |
-//! | `GpuPass` | the node's [`GpuPass`] recorder |
+//! | `GpuPass` | the node's [`GpuPass`] recorder ([`GpuPass::stage`] sees this tick's derived values first) |
 //! | `GpuKernel` | one dispatch with prebuilt bind groups |
 //! | `Clear` | whole-resource clear (the plan orders it before every write of the resource, so clearing the domain complement and clearing everything give the same frame) |
 //! | `Fill` | control register ([`controls_mut`](GpuGraphRuntime::controls_mut)) broadcast into a frame, α = 1 (CPU `fill`) |
@@ -46,7 +46,7 @@ use thiserror::Error;
 use super::arena::{GpuResource, TransientArena, create_resource};
 use super::device::GpuContext;
 use super::encoder::{FrameEncoder, GpuRecorder, workgroups};
-use super::frame::{GpuFrame, pack2x16float, upload_planes};
+use super::frame::{GpuFrame, pack_f16x2, upload_planes};
 use super::pipeline::{BindingKind, CompiledKernel};
 use super::readback::ReadbackRing;
 use super::rt::driver;
@@ -97,16 +97,25 @@ fn clean2(v: u32, hi: f32) -> u32 {
         clamp(finite_or_zero(f.x), 0.0, hi),
         clamp(finite_or_zero(f.y), 0.0, hi),
     );
-    return pack2x16float(c);
+    return lux_pack2(c);
 }
 
+// Writes only the words that change: a clean frame (the usual case) costs one read of it,
+// not a read and a write of every pixel.
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= arrayLength(&alpha)) { return; }
     let p = rgbw[i];
-    rgbw[i] = vec2<u32>(clean2(p.x, FRAME_MAX), clean2(p.y, FRAME_MAX));
-    alpha[i] = clamp(finite_or_zero(alpha[i]), 0.0, 1.0);
+    let c = vec2<u32>(clean2(p.x, FRAME_MAX), clean2(p.y, FRAME_MAX));
+    if (any(c != p)) {
+        rgbw[i] = c;
+    }
+    let a = alpha[i];
+    let ca = clamp(finite_or_zero(a), 0.0, 1.0);
+    if (bitcast<u32>(ca) != bitcast<u32>(a)) {
+        alpha[i] = ca;
+    }
 }
 ";
 
@@ -131,8 +140,8 @@ impl SystemKernels {
     /// # Errors
     /// [`GpuValidationError`].
     pub fn new(device: &wgpu::Device) -> Result<Self, GpuValidationError> {
-        let source =
-            SANITIZE_WGSL.replace("FRAME_MAX", &format!("{:.1}", lux_graph::params::FRAME_MAX));
+        let source = format!("{}{SANITIZE_WGSL}", lux_graph::wgsl::pack::PACK_WGSL)
+            .replace("FRAME_MAX", &format!("{:.1}", lux_graph::params::FRAME_MAX));
         scope::capture(device, || {
             let sanitize_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -254,6 +263,14 @@ pub trait GpuPass: Send + std::fmt::Debug {
         let _ = parity;
         self.record(enc);
     }
+
+    /// Called right before this frame's [`record_with`](Self::record_with) with the
+    /// instance's staged derived values (what the nodes' CPU control parts wrote this tick),
+    /// for passes whose recorded work depends on them (e.g. how many simulation steps
+    /// `gen.fire` dispatches). RT: must not allocate. Default: nothing.
+    fn stage(&mut self, derived: &[f32]) {
+        let _ = derived;
+    }
 }
 
 /// What a [`GpuPassBuilder`] may bind: the instance's uniform buffers and its resolved plan
@@ -373,6 +390,9 @@ pub struct KernelBinding {
     /// Bind group 1 override (Texels-domain kernels bind their texel table's
     /// [`super::texture::TexelSet`] instead of the stage columns).
     pub columns: Option<PixelColumns>,
+    /// The kernel stores its output already sanitized (`WgslKernel::sanitizes_output`). Only
+    /// valid when the graph runs over every pixel (no `GpuGraphDesc::domain`).
+    pub sanitizes_output: bool,
 }
 
 /// CPU-side data staged for a `PlanStep::Upload`.
@@ -555,7 +575,7 @@ impl TexelCopy {
             return;
         }
         driver(|| {
-            enc.encoder.copy_buffer_to_texture(
+            enc.encoder().copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &self.buffer,
                     layout: wgpu::TexelCopyBufferLayout {
@@ -743,6 +763,8 @@ pub struct GpuGraphRuntime {
     /// Sanitize bind groups per resource slot and parity (frames used by `Sanitize`).
     sanitize: Box<[Option<[wgpu::BindGroup; 2]>]>,
     sanitize_pipeline: wgpu::ComputePipeline,
+    /// Per plan step: a `Sanitize` its kernel already applied (recorded as nothing).
+    sanitized: Box<[bool]>,
     staging: Box<[Option<CpuStaging>]>,
     rings: Box<[Option<ReadbackRing>]>,
     readback_scratch: Box<[u8]>,
@@ -1146,14 +1168,26 @@ impl GpuGraphRuntime {
             }
         }
 
+        // Sanitize steps the kernel right before them already applied when storing (02 §3.8;
+        // only over every pixel: a partial domain leaves the rest of the frame to the pass).
+        let sanitized: Box<[bool]> = (0..plan.steps.len())
+            .map(|i| {
+                domain.is_none()
+                    && plan
+                        .sanitize_writer(i)
+                        .and_then(|k| kernels.get(usize::try_from(k).ok()?))
+                        .is_some_and(|k| k.sanitizes_output)
+            })
+            .collect();
+
         // Sanitize bind groups.
         let mut sanitize = Vec::with_capacity(plan.resources.len());
         for (i, t) in targets.iter().enumerate() {
             let slot = ResSlot::try_from(i).unwrap_or(ResSlot::MAX);
-            let wanted = plan
-                .steps
-                .iter()
-                .any(|s| matches!(*s, PlanStep::Sanitize { res } if res == slot));
+            let wanted = plan.steps.iter().enumerate().any(|(si, s)| {
+                matches!(*s, PlanStep::Sanitize { res } if res == slot)
+                    && !sanitized.get(si).copied().unwrap_or(false)
+            });
             if !wanted {
                 sanitize.push(None);
                 continue;
@@ -1406,6 +1440,7 @@ impl GpuGraphRuntime {
             targets: targets.into_boxed_slice(),
             sanitize: sanitize.into_boxed_slice(),
             sanitize_pipeline: system.sanitize.clone(),
+            sanitized,
             staging: staging.into_boxed_slice(),
             rings,
             readback_scratch: vec![0u8; scratch as usize].into_boxed_slice(),
@@ -1731,8 +1766,8 @@ impl GpuGraphRuntime {
         ) else {
             return;
         };
-        let lo = pack2x16float(v[0], v[1]).to_le_bytes();
-        let hi = pack2x16float(v[2], v[3]).to_le_bytes();
+        let lo = pack_f16x2(v[0], v[1]).to_le_bytes();
+        let hi = pack_f16x2(v[2], v[3]).to_le_bytes();
         let px = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
         let one = 1.0f32.to_le_bytes();
         driver(|| {
@@ -1753,7 +1788,7 @@ impl GpuRecorder for GpuGraphRuntime {
     fn record(&mut self, enc: &mut FrameEncoder<'_>) {
         let plan = Arc::clone(&self.plan);
         let mut swapped = false;
-        for step in &plan.steps {
+        for (si, step) in plan.steps.iter().enumerate() {
             match *step {
                 PlanStep::ReadbackConsume { ring, dst } => {
                     let Some(Some(r)) = self.rings.get_mut(usize::from(ring)) else {
@@ -1794,7 +1829,7 @@ impl GpuRecorder for GpuGraphRuntime {
                         at += ports;
                     }
                     // The copies precede every dispatch of this program in the encoder.
-                    belt.end(&mut enc.encoder);
+                    belt.end(enc.encoder());
                 }
                 PlanStep::Upload { src, dst } => self.upload(src, dst),
                 PlanStep::Fill { src, dst } => self.fill(src, dst),
@@ -1802,6 +1837,7 @@ impl GpuRecorder for GpuGraphRuntime {
                     enc.owner = node;
                     let parity = self.parity;
                     if let Some((_, pass)) = self.passes.iter_mut().find(|(n, _)| *n == node) {
+                        pass.stage(&self.derived);
                         pass.record_with(enc, parity);
                     }
                 }
@@ -1885,6 +1921,7 @@ impl GpuRecorder for GpuGraphRuntime {
                         copy_frame(enc, input, self.target(dst));
                     }
                 }
+                PlanStep::Sanitize { .. } if self.sanitized.get(si).copied().unwrap_or(false) => {}
                 PlanStep::Sanitize { res } => {
                     if let (Some(Some(bgs)), Target::Frame { len, .. }) =
                         (self.sanitize.get(res as usize), self.target(res))
@@ -1893,26 +1930,12 @@ impl GpuRecorder for GpuGraphRuntime {
                         if groups > 0 {
                             let bg = &bgs[self.parity];
                             let pipeline = &self.sanitize_pipeline;
-                            let FrameEncoder {
-                                encoder,
-                                timer,
-                                instance,
-                                ..
-                            } = &mut *enc;
-                            let timestamp_writes = timer
-                                .as_deref_mut()
-                                .and_then(|t| t.next_pass(*instance, super::timer::UNTRACKED));
-                            driver(|| {
-                                let mut pass =
-                                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                        label: None,
-                                        timestamp_writes,
-                                    });
-                                pass.set_pipeline(pipeline);
-                                pass.set_bind_group(0, bg, &[]);
-                                pass.dispatch_workgroups(groups, 1, 1);
-                            });
-                            enc.dispatches += 1;
+                            enc.dispatch_groups(
+                                pipeline,
+                                &[bg],
+                                [groups, 1, 1],
+                                Some(super::timer::UNTRACKED),
+                            );
                         }
                     }
                 }
@@ -1926,9 +1949,9 @@ impl GpuRecorder for GpuGraphRuntime {
                         .map_or(&Target::None, |t| &t[self.parity]);
                     match t {
                         Target::Frame { rgbw, alpha, len } => {
-                            r.issue_planes(&mut enc.encoder, rgbw, alpha, *len, self.epoch);
+                            r.issue_planes(enc.encoder(), rgbw, alpha, *len, self.epoch);
                         }
-                        Target::Buffer(b) => r.issue(&mut enc.encoder, b, self.epoch),
+                        Target::Buffer(b) => r.issue(enc.encoder(), b, self.epoch),
                         _ => {}
                     }
                 }

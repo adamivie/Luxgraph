@@ -224,6 +224,74 @@ describe('Output mode', () => {
     expect(screen.getByRole('button', { name: 'Output blackout' })).toHaveAttribute('aria-pressed', 'false');
   });
 
+  it('opens the power panel from the top bar chip and shows PSU meters and limiting', async () => {
+    const h = renderShell({ path: '/perform' });
+    await h.connect();
+    // No PSUs: no power chip.
+    expect(screen.queryByRole('button', { name: /^Power/ })).toBeNull();
+    act(() => {
+      h.m1a.engine.injectPatch([
+        {
+          op: 'add',
+          path: '/stage/power',
+          value: {
+            psus: [
+              { id: 'psu1', name: 'Roof PSU', voltage_v: 5, rated_a: 10, derate: 0.8, enabled: true },
+              { id: 'psu2', name: 'Bench PSU', voltage_v: 12, rated_a: 5, derate: 1, enabled: false },
+            ],
+            zones: [{ id: 'z1', name: 'Roof', psu: 'psu1', max_a: null }],
+            global_cap_a: null,
+            policy_default: 'Proportional',
+            attack_ms: 0,
+            release_ms: 500,
+          },
+        },
+      ]);
+    });
+    // The mock draws half of each rating at full master: 5 A of 8 A usable is 63 %.
+    const chip = await screen.findByRole('button', { name: /^Power\s*63%/ });
+    expect(chip).toHaveAttribute('data-state', 'ok');
+    fireEvent.click(chip);
+    await waitFor(() => {
+      expect(h.history.getPath()).toBe('/output');
+    });
+    const table = await screen.findByRole('table', { name: 'Power supplies' });
+    expect(screen.getByRole('tab', { name: 'Power' })).toHaveAttribute('aria-selected', 'true');
+    const roof = within(table).getByText('Roof PSU').closest('tr');
+    expect(roof).not.toBeNull();
+    expect(roof).toHaveTextContent('5.0 A');
+    expect(roof).toHaveTextContent('25 W');
+    expect(within(roof as HTMLElement).getByRole('meter', { name: 'Roof PSU load' })).toHaveAttribute(
+      'aria-valuetext',
+      '5.0 of 10.0 A',
+    );
+    expect(within(table).getByText('Bench PSU').closest('tr')).toHaveTextContent('Estimate only');
+
+    // The limiter engages on the roof PSU, then the engine reports sustained limiting.
+    act(() => {
+      h.m1a.engine.setPowerMeters([
+        { psu: 'psu1', est_a: 12, out_a: 8, gain_min: 0.6, limiting: true, est_w: 60 },
+        { psu: 'psu2', est_a: 1, out_a: 1, gain_min: 1, limiting: false, est_w: 12 },
+      ]);
+    });
+    await waitFor(() => {
+      expect(within(table).getByText('Roof PSU').closest('tr')).toHaveTextContent('12.0 → 8.0 A');
+    });
+    expect(within(table).getByText('Roof PSU').closest('tr')).toHaveTextContent('60%');
+    const limiting = screen.getByRole('button', { name: /^Power limiting/ });
+    expect(limiting).toHaveAttribute('data-state', 'warn');
+    act(() => {
+      h.m1a.engine.setStatus({ health_issues: [{ kind: 'power_limiting', psu: 'psu1', since_ms: 1 }] });
+    });
+    await waitFor(() => {
+      expect(within(table).getByText('Roof PSU').closest('tr')).toHaveTextContent('Sustained limiting');
+    });
+    expect(screen.getByRole('button', { name: /^Power limiting/ })).toHaveAttribute(
+      'title',
+      expect.stringContaining('Roof PSU: sustained limiting') as string,
+    );
+  });
+
   it('downloads the installer sheet as CSV', async () => {
     const h = renderShell({ path: '/output' });
     await h.connect();

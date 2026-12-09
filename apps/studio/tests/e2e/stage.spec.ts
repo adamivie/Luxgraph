@@ -49,6 +49,31 @@ function propCount(engine: MockEngineServer): number {
   return typeof v === 'object' && v !== null ? Object.keys(v).length : 0;
 }
 
+/** A power model on the demo stage: the Truss port (c1 port 1) on a zone of an enabled PSU. */
+function addPower(engine: MockEngineServer): void {
+  engine.m1a.engine.injectPatch([
+    {
+      op: 'add',
+      path: '/stage/power',
+      value: {
+        psus: [{ id: 'psu1', name: 'Roof PSU', voltage_v: 5, rated_a: 10, derate: 0.8, enabled: true }],
+        zones: [{ id: 'z1', name: 'Roof', psu: 'psu1', max_a: null }],
+        global_cap_a: null,
+        policy_default: 'Proportional',
+        attack_ms: 0,
+        release_ms: 500,
+      },
+    },
+    { op: 'add', path: '/stage/controllers/c1/ports/0/output', value: { zone: 'z1' } },
+  ]);
+}
+
+/** The roof PSU limits, then sustains it (`PowerLimiting{psu}` health issue). */
+function limitPower(engine: MockEngineServer): void {
+  engine.m1a.engine.setPowerMeters([{ psu: 'psu1', est_a: 12, out_a: 8, gain_min: 0.6, limiting: true, est_w: 60 }]);
+  engine.m1a.engine.setStatus({ health_issues: [{ kind: 'power_limiting', psu: 'psu1', since_ms: 1 }] });
+}
+
 test('selects a prop, edits its transform as one undo entry and undoes it', async ({ page, engine }) => {
   const errors = trackErrors(page);
   await openStage(page, engine);
@@ -237,4 +262,24 @@ test('presence: other clients show in the top bar and their selection outlines t
   await expect(vp.getByTestId('presence-outline')).toHaveCount(1, { timeout: 20_000 });
   await other.context().close();
   await expect(page.getByRole('group', { name: /Also connected/ })).toHaveCount(0);
+});
+
+test('the output-faithful preview outlines the props of a limiting PSU', async ({ page, engine }) => {
+  const errors = trackErrors(page);
+  await openStage(page, engine);
+  const vp = page.getByRole('application', { name: 'Stage viewport' });
+  addPower(engine);
+  await expect(
+    page.getByRole('status', { name: 'Engine status' }).getByRole('button', { name: /^Power/ }),
+  ).toBeVisible();
+  await expect(vp.getByTestId('power-outline')).toHaveCount(0);
+  limitPower(engine);
+  // The Truss is on the roof PSU's zone (c1 port 1).
+  await expect(vp.getByTestId('power-outline')).toHaveCount(1, { timeout: 20_000 });
+  await expect(vp.getByTestId('power-outline')).toHaveAttribute('data-prop', 'p1');
+  // Recovered: the issue clears and the limiter lets go.
+  engine.m1a.engine.setStatus({ health_issues: [] });
+  engine.m1a.engine.setPowerMeters(null);
+  await expect(vp.getByTestId('power-outline')).toHaveCount(0);
+  expect(errors).toEqual([]);
 });

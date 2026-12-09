@@ -60,7 +60,7 @@ use crate::engine::{
 use crate::node_tap::{NodeTapRequest, ParsedTap, TAP_DEBOUNCE};
 use crate::params::resolve_value;
 use crate::patch_service::PatchService;
-use crate::preview_bus::PreviewThread;
+use crate::preview_bus::{PreviewTaps, PreviewThread};
 use crate::readback::ReadbackPublisher;
 use crate::recent::RecentProjects;
 use crate::serve::{ServeOptions, Served};
@@ -184,6 +184,8 @@ struct Core {
     registry: Arc<NodeRegistry>,
     /// Patch mode: address maps, guardrail fixes, test-pattern / identify overlays (M1e).
     patch: PatchService,
+    /// Sustained power limiting per PSU (`HealthIssue::PowerLimiting`, 04 §6.5).
+    power_health: crate::power_health::PowerHealth,
 }
 
 /// Recently used projects: the file of [`BackendOptions::recent`], else this run only.
@@ -361,6 +363,9 @@ impl Core {
             && self.readback.offer(rb, now)
             && let Some(snap) = self.readback.latest()
         {
+            let power = snap.meters.as_ref().map_or(&[][..], |m| m.power.as_slice());
+            self.power_health
+                .observe(power, now, crate::watchdog::unix_ms_now());
             self.link.publish_readback(snap);
         }
         let (plan, health) = self.engine.output_health().clone();
@@ -620,6 +625,9 @@ impl Core {
             self.engine.show().as_deref(),
         ));
         base.overlays = self.patch.active();
+        // A frozen node preview is never silent (01-10).
+        base.node_tap_stalls = self.engine.preview_health().stalls().cloned().collect();
+        base.health_issues = self.power_health.issues();
         base
     }
 
@@ -1553,6 +1561,8 @@ pub struct Backend {
     service: Option<ControlService>,
     served: Option<Served>,
     preview: Option<PreviewThread>,
+    /// Which preview taps have subscribers (written by the Preview thread).
+    preview_taps: Option<Arc<PreviewTaps>>,
     graveyard: Option<JoinHandle<()>>,
 }
 
@@ -1701,11 +1711,15 @@ impl Backend {
         let compiler = CompilerThread::spawn(compiler, graveyard.clone())
             .map_err(|e| EngineError::io("spawning the compiler thread", e))?;
         engine.set_graveyard(graveyard.clone());
+        let mut preview_taps = None;
         let preview = match engine.take_preview() {
-            Some((outputs, taps)) => Some(
-                PreviewThread::spawn(outputs, taps)
-                    .map_err(|e| EngineError::io("spawning the preview thread", e))?,
-            ),
+            Some((outputs, taps)) => {
+                preview_taps = Some(Arc::clone(&taps));
+                Some(
+                    PreviewThread::spawn(outputs, taps)
+                        .map_err(|e| EngineError::io("spawning the preview thread", e))?,
+                )
+            }
             None => None,
         };
         if let Some(p) = &preview {
@@ -1774,6 +1788,7 @@ impl Backend {
             taps_changed_at: None,
             registry: Arc::clone(&catalog.0),
             patch: PatchService::new(),
+            power_health: crate::power_health::PowerHealth::default(),
         };
         if let Some(loc) = &core.location {
             let name = core.doc.project.name.clone();
@@ -1799,6 +1814,7 @@ impl Backend {
             service: Some(service),
             served: Some(served),
             preview,
+            preview_taps,
             graveyard: Some(graveyard_join),
         })
     }
@@ -1867,9 +1883,27 @@ impl Backend {
         Arc::clone(self.core().engine.overrides())
     }
 
+    /// The preview taps with subscribers (written by the Preview thread): `wants(Master)`
+    /// while a client streams the master `pixels` tap, as the Studio's 3D preview does.
+    #[must_use]
+    pub fn preview_taps(&self) -> Option<Arc<PreviewTaps>> {
+        self.preview_taps.clone()
+    }
+
+    /// Runs `f` on the engine (Control's lock held), e.g. to read its frame stats.
+    pub fn with_engine<R>(&self, f: impl FnOnce(&mut Engine) -> R) -> R {
+        f(&mut self.core().engine)
+    }
+
     /// Runs the Control loop until the stop flag is set, `sys.shutdown`, `duration`
     /// elapses, or the engine asks for a restart.
     pub fn run(&mut self, duration: Option<Duration>) {
+        self.run_with(duration, |_| {});
+    }
+
+    /// [`run`](Self::run), calling `each` on the engine after every Control poll (`lux-engine
+    /// bench --serve` drains the frame stats there).
+    pub fn run_with(&mut self, duration: Option<Duration>, mut each: impl FnMut(&mut Engine)) {
         let stop = self.stop_flag();
         let started = Instant::now();
         let Some(service) = self.service.as_mut() else {
@@ -1889,6 +1923,13 @@ impl Backend {
             {
                 break;
             }
+            each(
+                &mut self
+                    .core
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .engine,
+            );
             if duration.is_some_and(|d| started.elapsed() >= d) {
                 break;
             }

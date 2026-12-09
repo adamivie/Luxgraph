@@ -328,6 +328,33 @@ fn frame_upload_download_roundtrip() {
 // ---------------------------------------------------------------------------------------------
 // Readback ring
 
+/// Waits until the GPU has finished every submission **and** every map callback of `ring` has
+/// run. The device is shared by the tests of this binary, which run in parallel: when this
+/// thread's `poll(Wait)` returns, another thread's `poll` may still be running our map
+/// callback (wgpu fires callbacks outside its lock), so the entry still reads pending for a
+/// moment. Bounded: a callback that never runs is a failure, not a hang.
+#[allow(
+    clippy::expect_used,
+    reason = "test helper: a failed poll fails the test"
+)]
+fn settle(gpu: &lux_render::gpu::GpuContext, ring: &ReadbackRing) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        if ring.pending() == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} readback map callback(s) never ran",
+            ring.pending()
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn readback_ring_never_waits_and_drops_stale_epochs() {
     let Some(gpu) = gpu_or_skip("readback_ring_never_waits_and_drops_stale_epochs") else {
@@ -344,7 +371,7 @@ fn readback_ring_never_waits_and_drops_stale_epochs() {
         src.view_mut().a.fill(1.0);
         frame.upload(&gpu.queue, &src);
         let mut enc = FrameEncoder::new(&gpu.device);
-        let issued = ring.issue_frame(&mut enc.encoder, &frame, epoch);
+        let issued = ring.issue_frame(enc.encoder(), &frame, epoch);
         enc.submit(&gpu.queue);
         issued
     };
@@ -362,9 +389,7 @@ fn readback_ring_never_waits_and_drops_stale_epochs() {
     for v in [2.0, 3.0] {
         tick(v, Epoch(1), &mut ring);
     }
-    gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll");
+    settle(&gpu, &ring);
     assert!(ring.try_consume(Epoch(1), &mut out));
     let mut f = Frame::new(n as usize);
     unpack_frame(&out, n as usize, &mut f.view_mut());
@@ -373,9 +398,7 @@ fn readback_ring_never_waits_and_drops_stale_epochs() {
 
     // An entry of an older epoch is discarded, never delivered.
     tick(5.0, Epoch(1), &mut ring);
-    gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll");
+    settle(&gpu, &ring);
     assert!(!ring.try_consume(Epoch(2), &mut out));
     assert!(ring.stats().discarded >= 1);
     assert_eq!(ring.in_flight(), 0);
@@ -386,12 +409,75 @@ fn readback_ring_never_waits_and_drops_stale_epochs() {
     }
     assert!(!tick(8.0, Epoch(3), &mut ring));
     assert_eq!(ring.stats().skipped_busy, 1);
-    gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll");
+    settle(&gpu, &ring);
     assert!(ring.try_consume(Epoch(3), &mut out));
     unpack_frame(&out, n as usize, &mut f.view_mut());
     assert_eq!(f.view().r[0], 7.0);
+}
+
+#[test]
+fn readback_ring_reports_when_every_entry_is_in_flight() {
+    let Some(gpu) = gpu_or_skip("readback_ring_reports_when_every_entry_is_in_flight") else {
+        return;
+    };
+    let n = 16u32;
+    let frame = GpuFrame::new(&gpu.device, n);
+    let mut ring = ReadbackRing::new(&gpu.device, u64::from(n) * 12);
+    assert!(!ring.all_pending());
+    // Issued but not yet submitted: the maps cannot have completed (deterministic, whatever
+    // other threads poll).
+    let mut enc = FrameEncoder::new(&gpu.device);
+    for k in 0..READBACK_DEPTH {
+        assert!(
+            !ring.all_pending(),
+            "{k} of {READBACK_DEPTH} entries in flight"
+        );
+        assert!(ring.issue_frame(enc.encoder(), &frame, Epoch(1)));
+    }
+    assert!(ring.all_pending(), "the GPU is behind by the whole ring");
+    enc.submit(&gpu.queue);
+    settle(&gpu, &ring);
+    assert!(!ring.all_pending(), "finished frames free the ring");
+}
+
+#[test]
+fn readback_ring_delivers_at_a_fixed_latency() {
+    let Some(gpu) = gpu_or_skip("readback_ring_delivers_at_a_fixed_latency") else {
+        return;
+    };
+    let n = 16u32;
+    let frame = GpuFrame::new(&gpu.device, n);
+    let mut ring = ReadbackRing::with_depth(&gpu.device, u64::from(n) * 12, 4);
+    assert_eq!(ring.depth(), 4);
+    let mut out = vec![0u8; ring.bytes() as usize];
+    let mut src = Frame::new(n as usize);
+    for v in [1.0f32, 2.0, 3.0] {
+        src.view_mut().r.fill(v);
+        src.view_mut().a.fill(1.0);
+        frame.upload(&gpu.queue, &src);
+        let mut enc = FrameEncoder::new(&gpu.device);
+        assert!(ring.issue_frame(enc.encoder(), &frame, Epoch(1)));
+        enc.submit(&gpu.queue);
+    }
+    assert_eq!(ring.last_seq(), 3);
+    settle(&gpu, &ring);
+    assert!(ring.is_mapped(2) && ring.is_mapped(3));
+    // Up to issue 1: issue 1 is delivered, the newer completed ones wait their turn.
+    assert_eq!(ring.try_consume_upto(Epoch(1), 1, &mut out), Some(1));
+    let mut f = Frame::new(n as usize);
+    unpack_frame(&out, n as usize, &mut f.view_mut());
+    assert_eq!(f.view().r[0], 1.0);
+    assert!(ring.is_mapped(2) && ring.is_mapped(3), "newer entries kept");
+    assert_eq!(
+        ring.try_consume_upto(Epoch(1), 1, &mut out),
+        None,
+        "nothing new is due"
+    );
+    // Up to issue 3: the newest due wins, the older one is discarded.
+    assert_eq!(ring.try_consume_upto(Epoch(1), 3, &mut out), Some(3));
+    unpack_frame(&out, n as usize, &mut f.view_mut());
+    assert_eq!(f.view().r[0], 3.0);
+    assert_eq!(ring.in_flight(), 0);
 }
 
 // ---------------------------------------------------------------------------------------------

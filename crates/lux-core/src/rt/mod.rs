@@ -14,6 +14,7 @@
 //! | [`event`]: [`SourceTag`], [`ControlEvent`], [`TransportEvent`], [`RtEvent`] | 01 §5.3, §9; errata E1/E11 |
 //! | [`overrides`]: [`OutputOverrides`], [`FrameFlags`] | 01 §6 |
 //! | [`heartbeat`]: [`Heartbeat`] | 01 §3.2 (Supervisor) |
+//! | [`power`]: [`PsuMeter`] | 04 §6.5 |
 //! | [`stats`]: [`FrameStats`] | 01 §16.1 |
 
 pub mod alloc;
@@ -22,6 +23,7 @@ pub mod heartbeat;
 pub mod log;
 pub mod os;
 pub mod overrides;
+pub mod power;
 pub mod ring;
 pub mod slot;
 pub mod stats;
@@ -32,6 +34,7 @@ pub use event::{ClientKind, ControlEvent, RtEvent, SourceTag, TransportEvent, Tr
 pub use heartbeat::Heartbeat;
 pub use os::{ProcessRtReport, process_rt_setup};
 pub use overrides::{FrameFlags, OutputOverrides, StallPolicyRt};
+pub use power::PsuMeter;
 pub use ring::FixedRing;
 pub use slot::{SlotId, SlotState, SlotTable, Smoothing};
 pub use stats::{FrameStats, GPU_NONE, NodeTiming};

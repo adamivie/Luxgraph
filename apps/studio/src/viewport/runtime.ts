@@ -120,7 +120,13 @@ export function createViewportRuntime(
    * viewport draws are coalesced: only the latest is uploaded, once per drawn
    * frame, and superseded buffers go straight back to the decode pool.
    */
-  let pending: { readonly frame: ColourFrame; readonly buffer: ArrayBuffer } | null = null;
+  let pending: {
+    readonly frame: ColourFrame;
+    readonly buffer: ArrayBuffer;
+    readonly at: number;
+    /** Decode start → arrival here, ms (null without `decodeStartedAt`). */
+    readonly handoff: number | null;
+  } | null = null;
   let mode: { colour: ColourMode; exposure: number; showUnlit: boolean; bulbScale: number; showScenery: boolean } = {
     colour: 'design',
     exposure: 1,
@@ -148,6 +154,12 @@ export function createViewportRuntime(
   let statsStart = now();
   let lastFrameAt = 0;
   let dropped = 0;
+  let intervals: number[] = [];
+  let received = 0;
+  let latencies: number[] = [];
+  let supersededAges: number[] = [];
+  let frameWork: number[] = [];
+  let decodeToDraw: number[] = [];
   let points = 0;
 
   const releaseHeld = (): void => {
@@ -228,12 +240,15 @@ export function createViewportRuntime(
       cameraDirty = false;
       post({ t: 'camera', cam: camera }, []);
     }
+    let drawnHandoff: number | null = null;
     if (dirty && backend !== null) {
       dirty = false;
       if (pending !== null) {
+        drawnHandoff = pending.handoff;
         const upStart = now();
         backend.uploadColours(pending.frame);
         uploadAcc += now() - upStart;
+        latencies.push(t - pending.at);
         releaseHeld();
         lastColours = pending.frame;
         heldBuffer = pending.buffer;
@@ -253,10 +268,14 @@ export function createViewportRuntime(
       const cpu = now() - start;
       cpuAcc += cpu;
       frames += 1;
+      if (lastFrameAt > 0) intervals.push(t - lastFrameAt);
       if (lastFrameAt > 0 && t - lastFrameAt > 1000 / 60 + 8)
         dropped += Math.floor((t - lastFrameAt) / (1000 / 60)) - 1;
       lastFrameAt = t;
       maybeGlassCopy(t);
+      const work = now() - t;
+      frameWork.push(work);
+      if (drawnHandoff !== null) decodeToDraw.push(drawnHandoff + work);
     }
     if (t - statsStart >= STATS_MS) {
       const secs = (t - statsStart) / 1000;
@@ -270,10 +289,25 @@ export function createViewportRuntime(
             uploadMs: frames > 0 ? uploadAcc / frames : 0,
             points,
             framesDropped: dropped,
+            frameIntervalsMs: intervals,
+            framesReceived: received,
+            presentLatencyMs: latencies,
+            supersededAgesMs: supersededAges,
+            frameWorkMs: frameWork,
+            gpuFrameMs: backend?.takeGpuSamplesMs?.() ?? [],
+            decodeToDrawMs: decodeToDraw,
+            gpuPhaseMs: backend?.takeGpuPhaseSamplesMs?.() ?? { bulbs: [], bloom: [], composite: [] },
+            bulbDraws: backend?.takeBulbDraws?.() ?? { points: 0, quads: 0, attrPos: 0, attrCol: 0 },
           },
         },
         [],
       );
+      intervals = [];
+      received = 0;
+      latencies = [];
+      supersededAges = [];
+      frameWork = [];
+      decodeToDraw = [];
       frames = 0;
       cpuAcc = 0;
       uploadAcc = 0;
@@ -427,8 +461,15 @@ export function createViewportRuntime(
         setGeometryBlob(msg.lxpg);
         return;
       case 'pixels': {
-        if (pending !== null) post({ t: 'pixelsDone', data: pending.buffer }, [pending.buffer]);
+        const at = now();
+        received += 1;
+        if (pending !== null) {
+          supersededAges.push(at - pending.at);
+          post({ t: 'pixelsDone', data: pending.buffer }, [pending.buffer]);
+        }
         pending = {
+          at,
+          handoff: msg.decodeStartedAt === undefined ? null : performance.timeOrigin + at - msg.decodeStartedAt,
           frame: {
             format: msg.format,
             first: msg.first,
@@ -489,6 +530,10 @@ export function createViewportRuntime(
       case 'quality':
         quality = msg.quality;
         backend?.setQuality(msg.quality);
+        request();
+        return;
+      case 'probe':
+        backend?.setProbe?.(msg.probe);
         request();
         return;
       case 'resize':

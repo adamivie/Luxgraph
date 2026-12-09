@@ -197,8 +197,8 @@ fn edit_mixer(project: &Path, f: impl FnOnce(&mut Value)) {
 /// instance per played graph (two fixed clips,
 /// two clip slots, two inserts), and renders identically on both backends: the plasma clip,
 /// the strobe clip and both insert effects run as GPU kernels, and so do the texture graph
-/// (texel kernel, mip chain, sampling, blend pass) and the fire graph (its CPU node in the CPU
-/// partition, uploaded in the same tick and reported per node; M1c-B1 §4).
+/// (texel kernel, mip chain, sampling, blend pass) and the fire graph (`gen.fire`'s GPU pass:
+/// no `I01-GPU-FALLBACK` at all).
 #[test]
 fn showcase_renders_identically_on_cpu_and_gpu() {
     let dir = TempDir::new("showcase-offline");
@@ -254,11 +254,12 @@ fn showcase_renders_identically_on_cpu_and_gpu() {
         show.diagnostics
     );
     assert!(
-        show.diagnostics.iter().any(|d| d.code == "I01-GPU-FALLBACK"
-            && d.target
-                .as_deref()
-                .is_some_and(|t| t.starts_with(&*format!("/graphs/{G_FIRE}/nodes/")))),
-        "the CPU node of {G_FIRE} is reported: {:?}",
+        !show
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "I01-GPU-FALLBACK"),
+        "nothing falls back to the CPU, not even a node ({G_FIRE}'s `gen.fire` is a GPU \
+         pass): {:?}",
         show.diagnostics
     );
     let gpu_frames = render(gpu, FRAMES, launch_strobe);
@@ -266,8 +267,8 @@ fn showcase_renders_identically_on_cpu_and_gpu() {
 }
 
 /// Prepares `project` (playing) on `ctx` with frame-exact downloads: error-free, no graph
-/// falls back to the CPU (node-level `I01-GPU-FALLBACK` of CPU nodes such as `gen.fire` are
-/// per-step partitions of a GPU instance), every instance on the GPU.
+/// falls back to the CPU (node-level `I01-GPU-FALLBACK` of CPU-only nodes would be per-step
+/// partitions of a GPU instance), every instance on the GPU.
 fn gpu_prepared(
     tag: &str,
     project: &Path,

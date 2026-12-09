@@ -120,6 +120,7 @@ fn every_catalogue_kernel_validates() {
         domain: lux_graph::wgsl::EmitDomain::Pixels,
         caps: &caps(),
         canvas: None,
+        sanitize_out: false,
     };
     let mut kernels = 0;
     let pixel = |t: &PortTypeSpec| {
@@ -182,6 +183,7 @@ fn fused_kernel_snapshot() {
             domain: lux_graph::wgsl::EmitDomain::Pixels,
             caps: &caps(),
             canvas: None,
+            sanitize_out: false,
         },
     )
     .unwrap();
@@ -217,6 +219,7 @@ fn division_perturbation_hook_emits_valid_wgsl() {
                 domain: lux_graph::wgsl::EmitDomain::Pixels,
                 caps: &caps(),
                 canvas: None,
+                sanitize_out: false,
             },
         )
         .unwrap()
@@ -325,6 +328,7 @@ fn texture_kernels_emit_in_their_domain_and_validate() {
                     domain,
                     caps: &caps,
                     canvas: None,
+                    sanitize_out: false,
                 };
                 let w = emit_program(k, &[], &cx)
                     .unwrap_or_else(|e| panic!("{ch:?} kernel {ki} {domain:?}: {e:?}"));

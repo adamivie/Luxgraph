@@ -97,6 +97,53 @@ fn golden_blends_match_on_the_gpu() {
     }
 }
 
+/// Two Add strips whose sum (8·10⁴) exceeds the f16 range: the GPU accumulator packs it
+/// through the saturating helper (`lux_graph::wgsl::pack`, 65504) and the epilogue clamps it to
+/// `FRAME_MAX`, exactly where the CPU mixer's f32 sum lands. An in-range pixel rides along.
+#[test]
+fn sums_beyond_the_f16_range_match_the_cpu() {
+    let Some(gpu) = gpu_or_skip("sums_beyond_the_f16_range_match_the_cpu") else {
+        return;
+    };
+    let mut top = content(2);
+    top.mixer.blend = BlendMode::Add;
+    let mut d = MixerDoc::default();
+    for t in [content(1), top] {
+        d.tracks.insert(t.id, t);
+    }
+    d.track_order = [tid(1), tid(2)].into_iter().collect();
+    let mut h = Harness::new(&d, 2);
+    let mut src = Sources::default();
+    let big = 40000.0f32; // exact in f16
+    src.set(
+        h.lookup.clip_instance(tid(1), 0),
+        &[[big, big, 0.25, big, 1.0], [0.5, 0.25, 0.125, 0.0, 1.0]],
+    );
+    src.set(
+        h.lookup.clip_instance(tid(2), 0),
+        &[[big, 0.5, big, big, 1.0], [0.25, 0.25, 0.25, 0.0, 1.0]],
+    );
+    let cx = MixCx::default();
+    let cpu = h.run_with(&cx, &mut src);
+    let slots = h.slots.clone();
+    let got = gpu_frame(&gpu, &h, &src, &cx, &slots);
+    assert_eq!(
+        cpu[0][0].to_bits(),
+        lux_graph::params::FRAME_MAX.to_bits(),
+        "the CPU clamps the sum"
+    );
+    for k in 0..5 {
+        assert_eq!(
+            got[0][k].to_bits(),
+            cpu[0][k].to_bits(),
+            "channel {k}: cpu {:?} gpu {:?}",
+            cpu[0],
+            got[0]
+        );
+    }
+    close(&cpu[1..], &got[1..], "in range");
+}
+
 struct Ramp(Arc<[f32]>);
 
 impl StageScopes for Ramp {
@@ -434,4 +481,130 @@ fn inserts_and_meters_match_the_cpu_mixer() {
         close_meter(&want.master_pre, &meters.master_pre, "master pre");
         close_meter(&want.master_post, &meters.master_post, "master post");
     }
+}
+
+/// One GPU frame's raw output planes and meter buffer, recorded with the kernel variants
+/// (folded scope masks, fresh accumulators) on or off.
+fn gpu_raw(
+    gpu: &GpuContext,
+    h: &Harness,
+    src: &Sources,
+    fx: &[(u32, TestFx)],
+    slots: &[SlotState],
+    variants: bool,
+) -> [Vec<u8>; 3] {
+    let program = Arc::clone(h.rt.program());
+    let pixels = h.rt.pixels();
+    let n_inst = src
+        .frames
+        .keys()
+        .chain(fx.iter().map(|(i, _)| i))
+        .max()
+        .map_or(0, |m| *m as usize + 1);
+    let keep: Vec<GpuFrame> = (0..n_inst)
+        .map(|i| {
+            let g = GpuFrame::new(&gpu.device, pixels as u32);
+            if let Some(f) = src.frames.get(&(i as u32)) {
+                g.upload(&gpu.queue, f);
+            }
+            g
+        })
+        .collect();
+    let planes: Vec<Option<SourcePlanes>> =
+        keep.iter().map(|g| Some(SourcePlanes::from(g))).collect();
+    let frames = MixerFrames::new(&gpu.device, &program, pixels as u32);
+    let mut rec = TestInserts {
+        fx: fx
+            .iter()
+            .map(|&(i, f)| {
+                let io = program.insert_io(i).expect("insert io");
+                let input = SourcePlanes::from(frames.get(io).expect("io frame"));
+                (i, (f, planes[i as usize].clone().expect("plane"), input))
+            })
+            .collect(),
+        recorded: Vec::new(),
+    };
+    let mut mixer = MixerGpu::with_frames(gpu, Arc::clone(&program), pixels as u32, planes, frames)
+        .expect("mixer gpu");
+    mixer.set_kernel_variants(variants);
+    let mut control = MixerRt::new(program, pixels);
+    control.update(&MixCx::default(), slots);
+    mixer.prepare(&gpu.queue, &control, slots);
+    let mut enc = FrameEncoder::new(&gpu.device);
+    mixer.record_with(&mut enc, &mut rec);
+    enc.submit(&gpu.queue);
+    let out = mixer.output().expect("output");
+    [
+        read_buffer(gpu, &out.rgbw),
+        read_buffer(gpu, &out.alpha),
+        mixer
+            .meter_buffer()
+            .map(|b| read_buffer(gpu, b))
+            .unwrap_or_default(),
+    ]
+}
+
+/// The folded scope masks (the strip frame's copy and mask pass replaced by masked reads) and
+/// the fresh accumulators (no clear, read as transparent black) produce the reference path's
+/// output and meters bit for bit.
+#[test]
+fn kernel_variants_match_the_reference_path_bit_for_bit() {
+    let Some(gpu) = gpu_or_skip("kernel_variants_match_the_reference_path_bit_for_bit") else {
+        return;
+    };
+    let weights: Arc<[f32]> = (0..PIXELS).map(|i| (i % 7) as f32 / 6.0 * 1.37).collect();
+    let ramp = Ramp(weights);
+    let same = |h: &Harness, src: &Sources, fx: &[(u32, TestFx)], ctx: &str| {
+        let slots = h.slots.clone();
+        let want = gpu_raw(&gpu, h, src, fx, &slots, false);
+        let got = gpu_raw(&gpu, h, src, fx, &slots, true);
+        for (k, name) in ["rgbw", "alpha", "meters"].iter().enumerate() {
+            assert!(
+                want[k] == got[k],
+                "{ctx}: {name} differs from the reference path"
+            );
+        }
+    };
+    for mode in BlendMode::ALL {
+        let d = routed_doc(mode);
+        let mut h = Harness::with_scopes(&d, PIXELS, Some(&ramp));
+        let mut src = routed_sources(&h);
+        h.run_with(&MixCx::default(), &mut src);
+        same(&h, &src, &[], &format!("{mode:?}"));
+    }
+    let d = routed_doc(BlendMode::Overlay);
+    let mut h = Harness::with_scopes(&d, PIXELS, Some(&ramp));
+    let mut src = routed_sources(&h);
+    for path in [
+        format!("/tracks/{}/mixer/solo", tid(2)),
+        format!("/tracks/{}/flash", tid(3)),
+        "/master/flash".to_owned(),
+    ] {
+        h.set(&path, 1.0);
+        h.run_with(&MixCx::default(), &mut src);
+        same(&h, &src, &[], &path);
+    }
+    // Inserts: a scope before them is not folded, the rest of the show still is.
+    let mut d = routed_doc(BlendMode::Screen);
+    d.tracks
+        .get_mut(&tid(3))
+        .expect("t3")
+        .inserts
+        .push_back(fx_insert(1, 0.5));
+    d.tracks
+        .get_mut(&tid(1))
+        .expect("t1")
+        .inserts
+        .push_back(fx_insert(2, 0.25));
+    let mut h = Harness::with_scopes(&d, PIXELS, Some(&ramp));
+    let fx: Vec<(u32, TestFx)> = [(1, TestFx::Dry), (2, TestFx::Black)]
+        .into_iter()
+        .map(|(n, f)| (h.lookup.inserts[&InsertId::from_u128(0x1_0000 + n)], f))
+        .collect();
+    let mut src = routed_sources(&h);
+    for (i, f) in &fx {
+        src.effects.insert(*i, f.cpu());
+    }
+    h.run_with(&MixCx::default(), &mut src);
+    same(&h, &src, &fx, "inserts");
 }

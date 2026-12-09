@@ -96,13 +96,16 @@ async function openWithShader(page: Page, engine: MockEngineServer): Promise<Loc
   return panel;
 }
 
-/** Node thumbnails (on the cards and in the inspector) and the editor caret animate; masked. */
+/** Node thumbnails (on the cards and in the inspector), the editor caret and the live engine readouts change; masked. */
 const masks = (page: Page): Locator[] => [
   page.locator('[aria-roledescription="node"] canvas'),
   page.getByRole('region', { name: 'Right panels' }).locator('canvas'),
   // Docked, the inspector's live preview sits beside the editor (two columns): it animates.
   page.getByRole('region', { name: 'Bottom panels' }).locator('canvas'),
   page.locator('.cm-cursorLayer'),
+  // Live engine data (as in output.spec.ts): the measured RTT and the mock engine's port.
+  page.getByRole('status', { name: 'Engine status' }),
+  page.getByTitle('Engine endpoint'),
 ];
 
 test('shader inspector at 420 px: params above a one-line problems summary', async ({ page, engine }) => {

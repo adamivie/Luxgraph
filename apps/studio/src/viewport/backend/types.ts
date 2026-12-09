@@ -54,6 +54,8 @@ export interface RendererBackend {
   readonly kind: RendererBackendKind;
   readonly setTheme: (theme: ViewportTheme) => void;
   readonly setQuality: (quality: ViewportQuality) => void;
+  /** Diagnostics probe (protocol `probe`); backends without it ignore the message. */
+  readonly setProbe?: (probe: 'vertex' | null) => void;
   /** Uploads geometry once per (topo, geom); keeps a CPU copy for context-loss restore. */
   readonly setGeometry: (geometry: PixelGeometry) => void;
   readonly uploadColours: (frame: ColourFrame) => void;
@@ -69,6 +71,25 @@ export interface RendererBackend {
   readonly resize: (width: number, height: number, dpr: number) => void;
   /** Last measured GPU time in ms (timestamp queries / `EXT_disjoint_timer_query_webgl2`), if available. */
   readonly gpuTimeMs: () => number | null;
+  /**
+   * GPU times of the frames measured since the last call, ms, oldest first (empty without
+   * timer queries; not every frame is measured while results are outstanding). The GPU perf
+   * spec budgets their distribution (docs/dev/PERF.md).
+   */
+  readonly takeGpuSamplesMs?: () => number[];
+  /** The same frames split by phase (bulbs, bloom, composite + overlays), where measured. */
+  readonly takeGpuPhaseSamplesMs?: () => {
+    readonly bulbs: number[];
+    readonly bloom: number[];
+    readonly composite: number[];
+  };
+  /** Bulb-pass draws since the last call, by primitive (point sprites or the quad fallback). */
+  readonly takeBulbDraws?: () => {
+    readonly points: number;
+    readonly quads: number;
+    readonly attrPos: number;
+    readonly attrCol: number;
+  };
   readonly dispose: () => void;
 }
 

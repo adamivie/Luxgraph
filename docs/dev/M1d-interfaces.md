@@ -721,7 +721,9 @@ whole show on the CPU" clause of V20.
     (`filter`: bilinear | mip, `lod`) and `lux.field.tex_as_field`.
   * `fire`: `lux.gen.fire`, a CPU node implementing Fire2012 per strand. It is preallocated at
     build and runs at most 8 steps per frame. Wind couples neighbouring strands, and the
-    palette is `color_1..4` with stops.
+    palette is `color_1..4` with stops. (Later: it has a GPU lowering, `GpuLowering::Fire`,
+    `lux-render/src/gpu/fire_pass.rs`; both arms use a counter-based hash RNG keyed by seed,
+    step counter and the strand's emitter, and its heat is per-pixel state.)
 * **`registry::Category`** gains `Field`, `Conversion` and `Debug`.
 * **Ramp defaults.** `fx.posterize` `smoothness` and `fx.threshold` `softness` now default
   to 0.2 instead of 0.05. The ramp slope is 1.5 / width, and it multiplies a one-ULP f16
@@ -779,8 +781,9 @@ whole show on the CPU" clause of V20.
 * **Frame `mirror` and `kaleidoscope`** are line-based or coordinate-based.
 * **List strands:** pixels on strands stored as index lists are unchanged by line effects.
 * **`fx.strobe` trigger input** flashes for the trigger frame only.
-* **Stateful nodes reset on recompile:** `gen.fire` state, and the `single_strand` step
-  counter (which wraps at 2²⁰).
+* **Stateful nodes reset on recompile:** ~~`gen.fire` state~~ (fixed: its heat is per-pixel
+  state carried across recompiles and remapped with its pixels, on the CPU and the GPU), and
+  the `single_strand` step counter (which wraps at 2²⁰).
 * **Control-rate only:** `ctl.color_compose`, `color_split` and `palette`.
 
 ## Completion (graph: 02-7, 02-12, 02-15, 02-16, 02-18, 02-19, 02-20, 02-21, 02-22)
@@ -1081,7 +1084,8 @@ integration section's "Texture and fire graphs fall back to the CPU" no longer h
   CPU arm's edge rules (NaN/negative mode → `Normal`, ≥ `BlendMode::ALL.len()` →
   `BlendMode::default()`, opacity NaN → 0, clamped).
 * **Per-step CPU/GPU mixing (§4.6):** `RenderPlan.cpu_steps` marks program steps that run on
-  the CPU (the GPU backend: `Step::Cpu`, e.g. `gen.fire`). `gpu_show::partition_instance` runs
+  the CPU (the GPU backend: `Step::Cpu` without a GPU lowering; `gen.fire` has one since and
+  is a node pass). `gpu_show::partition_instance` runs
   `GraphRuntime::eval_partition` (control parts + those steps) and stages each `Upload` source;
   the upload lands in the same tick (no latency). Upload destinations are pinned (queue writes
   land before the tick's commands, so they must not alias). Each CPU node is reported with a
@@ -1111,9 +1115,11 @@ integration section's "Texture and fire graphs fall back to the CPU" no longer h
   modes and opacities), `tex_tol_stages_follow_the_contract`.
 * `lux-engine/tests/gpu_texture_e2e.rs`: `project` bilinear and mip at LOD 0 / 1.5 / 3 / 12,
   unfused and fused, on both texel targets; `tex_as_field` fused == unfused == CPU;
-  `gen.fire` → kernel without latency (node-level I01, no W0502).
+  `gen.fire` → kernel without latency (node-level I01, no W0502). (Later:
+  `fire_node_is_a_gpu_pass_without_fallback`; `gen.fire` is a GPU node pass, no I01.)
 * `gpu_e2e.rs`: the catalogue sweep runs its texture nodes on the GPU; the demo's blend graph
-  is required on the GPU. `zero_alloc.rs::gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free`.
+  is required on the GPU. `zero_alloc.rs::gpu_texture_blend_and_fire_pass_steady_state_is_allocation_free` (formerly
+  `…_cpu_partition_…`).
 
 ### Known gaps (texture)
 

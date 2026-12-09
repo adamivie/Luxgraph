@@ -26,6 +26,7 @@ export {
   type TransformTarget,
 } from './stage/commands';
 export { namesOf, uniqueName } from './stage/names';
+export { type PowerZoneRef, propsOfPsus } from './stage/power';
 export { classifyStagePath, type StageEditClass, stagePaths } from './stage/paths';
 export {
   effectiveEmitterOrder,

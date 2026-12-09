@@ -22,6 +22,14 @@ bitflags! {
         const BLACK = 1 << 2;
         /// Output is frozen on this frame.
         const FROZEN = 1 << 3;
+        /// GPU backend: no newer master download had completed, so the tick presented the
+        /// held (previous) frame (01 §8.4; device lost, or the GPU behind the 60 Hz grid).
+        const GPU_HELD = 1 << 4;
+        /// GPU backend: the GPU had not finished any of the frames still in flight (all
+        /// readback entries pending), so this tick's GPU work was not submitted (backpressure:
+        /// the queue never grows beyond the readback depth; 01 §8.4). Implies `GPU_HELD` unless
+        /// an older download completed meanwhile.
+        const GPU_BEHIND = 1 << 5;
     }
 }
 

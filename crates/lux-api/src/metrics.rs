@@ -109,6 +109,29 @@ impl Metrics {
     }
 }
 
+/// Appends one labelled gauge family (`name{label="value"} v` per row) to a Prometheus text
+/// exposition. Label values are escaped (`\\`, `\"`, newline). Nothing is written without
+/// rows.
+pub fn render_gauge_family(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    label: &str,
+    rows: &[(String, f64)],
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
+    for (value, v) in rows {
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        let _ = writeln!(out, "{name}{{{label}=\"{escaped}\"}} {v}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +142,21 @@ mod tests {
         m.rpc_calls.fetch_add(3, Ordering::Relaxed);
         let t = m.render(&[("lux_engine_doc_rev", "Document revision", 7.0)]);
         assert!(t.contains("# TYPE lux_api_rpc_calls_total counter\nlux_api_rpc_calls_total 3\n"));
+        let mut out = String::new();
+        render_gauge_family(&mut out, "lux_x", "X", "psu", &[]);
+        assert!(out.is_empty());
+        render_gauge_family(
+            &mut out,
+            "lux_power_estimate_amps",
+            "Estimated PSU current",
+            "psu",
+            &[("A\"b".to_owned(), 1.5)],
+        );
+        assert_eq!(
+            out,
+            "# HELP lux_power_estimate_amps Estimated PSU current\n# TYPE lux_power_estimate_amps \
+             gauge\nlux_power_estimate_amps{psu=\"A\\\"b\"} 1.5\n"
+        );
         assert!(t.contains("lux_engine_doc_rev 7\n"));
         assert!(
             t.lines()

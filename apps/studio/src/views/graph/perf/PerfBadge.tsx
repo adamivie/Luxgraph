@@ -9,6 +9,11 @@ import { type ReactElement } from 'react';
 
 import { GlowChip, tokens } from '@/design';
 
+import { type NodeTapStallCause } from '@/gen/proto';
+
+import { type EntityId } from '@/model';
+
+import { stallDetail, stallText, useTapStall } from '../thumbnails/tapStall';
 import { type PerfBadgeModel } from './perfModel';
 import * as css from './perf.css';
 
@@ -24,15 +29,33 @@ const HEAT_GLOW = {
   hot: tokens.glow.level.alert,
 } as const;
 
-export function PerfBadge(props: { readonly model: PerfBadgeModel; readonly nodeLabel: string }): ReactElement {
+/** A node card's perf badge, carrying the node's preview stall when the engine reports one. */
+export function NodePerfBadge(props: {
+  readonly node: EntityId;
+  readonly model: PerfBadgeModel;
+  readonly nodeLabel: string;
+}): ReactElement {
+  const stall = useTapStall(props.node);
+  return <PerfBadge model={props.model} nodeLabel={props.nodeLabel} stall={stall} />;
+}
+
+export function PerfBadge(props: {
+  readonly model: PerfBadgeModel;
+  readonly nodeLabel: string;
+  /** The node's preview stream is stalled (01-10): why. */
+  readonly stall?: NodeTapStallCause | null;
+}): ReactElement {
   const { model } = props;
   const gpu = model.gpu;
+  const stall = props.stall ?? null;
   return (
     <span
       className={css.pill[model.heat]}
       role="img"
       data-perf-badge={model.heat}
-      aria-label={`${props.nodeLabel} cost ${model.text} (${HEAT_WORD[model.heat]}): ${model.detail}`}
+      aria-label={`${props.nodeLabel} cost ${model.text} (${HEAT_WORD[model.heat]}): ${model.detail}${
+        stall === null ? '' : `; ${stallDetail(stall)}`
+      }`}
       title={model.detail}
     >
       <GlowChip color={HEAT_COLOR[model.heat]} intensity={HEAT_GLOW[model.heat]} size={8} />
@@ -40,6 +63,11 @@ export function PerfBadge(props: { readonly model: PerfBadgeModel; readonly node
       {gpu.kind === 'unavailable' && (
         <span className={css.gpuNote} aria-hidden="true" title={gpu.reason}>
           GPU —
+        </span>
+      )}
+      {stall !== null && (
+        <span className={css.stallNote} data-perf-stall={stall} title={stallDetail(stall)}>
+          {stallText(stall)}
         </span>
       )}
     </span>

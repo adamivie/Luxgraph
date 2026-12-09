@@ -28,6 +28,8 @@ export interface ReceivedMessage {
 export interface EngineControls {
   socketFactory(url: string): BridgedSocket;
   refuseConnections: boolean;
+  /** `sys.ping` replies are sent this many ms late (sets the RTT the top bar shows). */
+  pingDelayMs: number;
   dropAll(code?: number): void;
   allReceived(method?: string): ReceivedMessage[];
   getAt(pointer: string): unknown;
@@ -35,10 +37,16 @@ export interface EngineControls {
   setDevices(payload: unknown): void;
   /** Patches `engine.status` (Perform/Show goldens: show lock, armed, blackout). */
   setStatus(patch: Record<string, unknown>): void;
+  /** Applies patch ops as another client's edit and broadcasts them (e.g. a power model). */
+  injectPatch(ops: readonly { readonly op: string; readonly path: string; readonly value?: unknown }[]): unknown;
+  /** Publishes these power meters (`MetersMsg.power`) instead of the derived ones (null: derived). */
+  setPowerMeters(power: readonly unknown[] | null): void;
   /** Scripts a shader node's build state (`shader.status`; M1c B3 editor e2e). */
   setShaderState(node: string, state: string, diagnostics?: readonly unknown[]): void;
   /** Open `node_tap` streams across every session (node editor e2e, test 8). */
   openNodeTaps(): number;
+  /** Reports `node`'s open `node_tap` streams as stalled for `cause` (`engine.status.node_tap_stalls`), or clears them. */
+  stallNodeTap(node: string, cause: string | null): void;
   /** The engine's live override on a doc path (Show mode controls), else undefined. */
   liveValueOf(path: string): unknown;
   /** The document revision. */

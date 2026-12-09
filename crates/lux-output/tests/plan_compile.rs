@@ -105,6 +105,14 @@ struct Compiled {
 }
 
 fn compile(props: Vec<Prop>, controllers: Vec<Controller>) -> Compiled {
+    compile_with(props, controllers, |_| {})
+}
+
+fn compile_with(
+    props: Vec<Prop>,
+    controllers: Vec<Controller>,
+    edit: impl FnOnce(&mut Stage),
+) -> Compiled {
     let mut stage = Stage::default();
     for p in props {
         stage.emitter_order.push_back(EmitterId::Prop(p.id));
@@ -124,6 +132,7 @@ fn compile(props: Vec<Prop>, controllers: Vec<Controller>) -> Compiled {
             )
         })
         .collect();
+    edit(&mut stage);
     let (pixels, _) = compile_pixel_table(&stage, &geometry);
     let (patch, _) = compile_patch(&stage, &pixels, None);
     let ics = IcDb::builtin().expect("builtin ic db");
@@ -524,4 +533,425 @@ fn white_amount_is_a_live_slot_of_rgbw_ports() {
     assert_eq!(encode(&slots), [102, 153, 51, 0]);
     slots[slot.index()].resolved = [0.5; 4];
     assert_eq!(encode(&slots), [77, 128, 26, 26]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 16-bit output (04 §5.9) and the power model (§6)
+
+fn ddp() -> serde_json::Value {
+    serde_json::json!({ "type": "Ddp" })
+}
+
+fn sixteen_bit(mut p: Port) -> Port {
+    p.output.bit_depth = lux_model::doc::output::BitDepthSel::B16;
+    p
+}
+
+fn ddp_type(plan: &OutputPlan) -> u8 {
+    match &plan.devices[0].protocol {
+        lux_output::encode::EncoderKind::Ddp(d) => Some(d.data_type),
+        _ => None,
+    }
+    .expect("a DDP device")
+}
+
+#[test]
+fn sixteen_bit_ports_encode_msb_first_and_set_the_ddp_element_size() {
+    use lux_output::encode::ddp::{PixelType, data_type};
+    let c = compile(
+        vec![line(1, 4)],
+        vec![controller(
+            1,
+            ddp(),
+            vec![sixteen_bit(port(
+                0,
+                1,
+                "ws2811",
+                PortAddressing::Sequential,
+            ))],
+        )],
+    );
+    let plan = &c.plan;
+    assert!(plan.diagnostics.is_empty(), "{:?}", plan.diagnostics);
+    let prog = &plan.color_programs[usize::from(plan.segments[0].color)];
+    assert_eq!(prog.layout.depth, lux_ic::BitDepth::B16);
+    assert_eq!(prog.layout.bytes_per_px, 6);
+    assert_eq!(ddp_type(plan), data_type(PixelType::Rgb, 16).unwrap());
+
+    // Full red, half green (linear), black blue: 0xFFFF, round(0.5 · 65535) = 0x8000, 0.
+    let r = vec![1.0f32; c.pixels];
+    let g = vec![0.5f32; c.pixels];
+    let z = vec![0.0f32; c.pixels];
+    let planes = LinearPlanes {
+        r: &r,
+        g: &g,
+        b: &z,
+        w: &z,
+    };
+    let slots = vec![SlotState::with_doc([1.0; 4]); 64];
+    let mut out = EncodedBuffers::new(plan.arena_bytes as usize, plan.devices.len());
+    install_black(plan, &mut out);
+    run_color_pass(plan, planes, &slots, &mut out);
+    let at = plan.segments[0].dst as usize;
+    assert_eq!(
+        &out.arena[at..at + 6],
+        &[0xFF, 0xFF, 0x80, 0x00, 0x00, 0x00]
+    );
+
+    // Mixed depths: the element size falls back to 8 bits and the pixel type is undefined
+    // (the stream is neither RGB8 nor RGB16).
+    let mixed = compile(
+        vec![line(1, 4), line(2, 4)],
+        vec![controller(
+            1,
+            ddp(),
+            vec![
+                sixteen_bit(port(0, 1, "ws2811", PortAddressing::Sequential)),
+                port(1, 2, "ws2811", PortAddressing::Sequential),
+            ],
+        )],
+    );
+    assert_eq!(
+        ddp_type(&mixed.plan),
+        data_type(PixelType::Undefined, 8).unwrap()
+    );
+}
+
+#[test]
+fn a_profile_bit_depth_applies_below_the_port_override() {
+    use lux_model::doc::output::{BitDepthSel, ColorProfile, ColorProfileRef};
+    let profile = |depth: BitDepthSel| {
+        Some(ColorProfileRef::Inline(Box::new(ColorProfile {
+            bit_depth: depth,
+            ..ColorProfile::default()
+        })))
+    };
+    let mut a = port(0, 1, "ws2811", PortAddressing::Sequential);
+    a.output.color = profile(BitDepthSel::B16);
+    let mut b = port(1, 2, "ws2811", PortAddressing::Sequential);
+    b.output.color = profile(BitDepthSel::B16);
+    b.output.bit_depth = BitDepthSel::B8;
+    let c = compile(
+        vec![line(1, 4), line(2, 4)],
+        vec![controller(1, artnet(), vec![a, b])],
+    );
+    // Sequential ports: port 0's pixels come first in the arena.
+    let mut segs: Vec<_> = c.plan.segments.iter().collect();
+    segs.sort_by_key(|s| s.dst);
+    assert_eq!(segs.len(), 2, "{:?}", c.plan.diagnostics);
+    let depth = |port: usize| {
+        c.plan.color_programs[usize::from(segs[port].color)]
+            .layout
+            .depth
+    };
+    assert_eq!(depth(0), lux_ic::BitDepth::B16, "{:?}", c.plan.diagnostics);
+    assert_eq!(depth(1), lux_ic::BitDepth::B8);
+}
+
+fn psu(n: u128, rated_a: f32, enabled: bool) -> lux_model::doc::output::Psu {
+    lux_model::doc::output::Psu {
+        id: Id::from_u128(5_000 + n),
+        name: format!("psu{n}"),
+        voltage_v: 5.0,
+        rated_a,
+        derate: 1.0,
+        policy: None,
+        enabled,
+    }
+}
+
+fn zone(n: u128, psu: u128, max_a: Option<f32>) -> lux_model::doc::output::InjectionZone {
+    lux_model::doc::output::InjectionZone {
+        id: Id::from_u128(6_000 + n),
+        name: format!("zone{n}"),
+        psu: Id::from_u128(5_000 + psu),
+        max_a,
+    }
+}
+
+fn zoned(mut p: Port, z: u128, class: u8) -> Port {
+    p.output.zone = Some(Id::from_u128(6_000 + z));
+    p.output.priority_class = class;
+    p
+}
+
+#[test]
+fn power_model_compiles_zones_psus_and_pixel_currents() {
+    let c = compile_with(
+        vec![line(1, 50), line(2, 50)],
+        vec![controller(
+            1,
+            artnet(),
+            vec![
+                zoned(port(0, 1, "ws2811", PortAddressing::Sequential), 2, 3),
+                zoned(port(1, 2, "sk6812_rgbw", PortAddressing::Sequential), 1, 9),
+            ],
+        )],
+        |stage| {
+            stage.power.psus = vec![psu(1, 10.0, true)];
+            // Declared out of id order: the plan sorts zones by id.
+            stage.power.zones = vec![zone(2, 1, Some(2.0)), zone(1, 1, None)];
+            stage.power.global_cap_a = Some(8.0);
+            stage.power.release_ms = 250.0;
+        },
+    );
+    let plan = &c.plan;
+    let power = &plan.power;
+    assert!(power.limits(), "{:?}", plan.diagnostics);
+    assert_eq!(power.zones.len(), 2);
+    assert!(power.zones[0].id < power.zones[1].id);
+    assert_eq!(power.zones[1].limit_ma, 2000.0);
+    assert!(power.zones[0].limit_ma.is_infinite());
+    assert_eq!(power.psus.len(), 1);
+    assert_eq!(power.psus[0].limit_ma, 10_000.0);
+    assert_eq!(power.global_cap_ma, Some(8_000.0));
+    assert!((power.release_s - 0.25).abs() < 1e-6);
+    // Every segment carries its zone, class (clamped to 7) and the IC's current model.
+    for seg in plan.segments.iter() {
+        let src = plan.power_src[usize::from(seg.power)];
+        let prog = &plan.color_programs[usize::from(seg.color)];
+        if prog.layout.emitters.len() == 4 {
+            assert_eq!((src.zone, src.class, src.ma), (0, 7, 16.0));
+        } else {
+            assert_eq!((src.zone, src.class, src.ma), (1, 3, 18.5));
+        }
+    }
+    assert!(!has_code(plan, "W0430"));
+    assert!(!has_code(plan, "W0431"));
+}
+
+#[test]
+fn power_model_diagnostics() {
+    // W0430: a port without a zone while a PSU limits.
+    let unzoned = compile_with(
+        vec![line(1, 10), line(2, 10)],
+        vec![controller(
+            1,
+            artnet(),
+            vec![
+                zoned(port(0, 1, "ws2811", PortAddressing::Sequential), 1, 0),
+                port(1, 2, "ws2811", PortAddressing::Sequential),
+            ],
+        )],
+        |stage| {
+            stage.power.psus = vec![psu(1, 10.0, true)];
+            stage.power.zones = vec![zone(1, 1, None)];
+        },
+    );
+    assert!(
+        has_code(&unzoned.plan, "W0430"),
+        "{:?}",
+        unzoned.plan.diagnostics
+    );
+
+    // W0431: 300 RGB pixels at 18.5 mA per channel ≈ 16.7 A full white on a 2 A PSU.
+    let small = compile_with(
+        vec![line(1, 300)],
+        vec![controller(
+            1,
+            artnet(),
+            vec![zoned(
+                port(0, 1, "ws2811", PortAddressing::Sequential),
+                1,
+                0,
+            )],
+        )],
+        |stage| {
+            stage.power.psus = vec![psu(1, 2.0, true)];
+            stage.power.zones = vec![zone(1, 1, None)];
+        },
+    );
+    assert!(
+        has_code(&small.plan, "W0431"),
+        "{:?}",
+        small.plan.diagnostics
+    );
+    assert!(small.plan.power.limits());
+
+    // E0433: a zone naming an unknown PSU (zone limit only) and a port naming an unknown zone
+    // (not limited).
+    let unknown = compile_with(
+        vec![line(1, 10), line(2, 10)],
+        vec![controller(
+            1,
+            artnet(),
+            vec![
+                zoned(port(0, 1, "ws2811", PortAddressing::Sequential), 1, 0),
+                zoned(port(1, 2, "ws2811", PortAddressing::Sequential), 9, 0),
+            ],
+        )],
+        |stage| {
+            stage.power.psus = vec![psu(1, 10.0, true)];
+            stage.power.zones = vec![zone(1, 7, Some(1.0))];
+        },
+    );
+    assert!(
+        has_code(&unknown.plan, "E0433"),
+        "{:?}",
+        unknown.plan.diagnostics
+    );
+    assert_eq!(
+        unknown.plan.power.zones[0].mode,
+        lux_color::power::ZoneMode::ZoneOnly
+    );
+
+    // E0432: an invalid rating makes that PSU estimate-only.
+    let invalid = compile_with(
+        vec![line(1, 10)],
+        vec![controller(
+            1,
+            artnet(),
+            vec![zoned(
+                port(0, 1, "ws2811", PortAddressing::Sequential),
+                1,
+                0,
+            )],
+        )],
+        |stage| {
+            stage.power.psus = vec![psu(1, -3.0, true)];
+            stage.power.zones = vec![zone(1, 1, None)];
+        },
+    );
+    assert!(
+        has_code(&invalid.plan, "E0432"),
+        "{:?}",
+        invalid.plan.diagnostics
+    );
+    assert!(!invalid.plan.power.limits());
+
+    // A disabled PSU: its zones are estimated, never limited.
+    let disabled = compile_with(
+        vec![line(1, 10)],
+        vec![controller(
+            1,
+            artnet(),
+            vec![zoned(
+                port(0, 1, "ws2811", PortAddressing::Sequential),
+                1,
+                0,
+            )],
+        )],
+        |stage| {
+            stage.power.psus = vec![psu(1, 1.0, false)];
+            stage.power.zones = vec![zone(1, 1, Some(0.5))];
+        },
+    );
+    assert_eq!(
+        disabled.plan.power.zones[0].mode,
+        lux_color::power::ZoneMode::EstimateOnly
+    );
+    assert!(!disabled.plan.power.limits());
+
+    // A port fuse (`max_current_a`) is enforced like a zone: no W0425, the plan limits, and
+    // the fuse is an applied limit on its own (no zone).
+    let mut fused = port(0, 1, "ws2811", PortAddressing::Sequential);
+    fused.output.max_current_a = Some(3.0);
+    let fuse = compile(
+        vec![line(1, 10)],
+        vec![controller(1, artnet(), vec![fused])],
+    );
+    assert!(
+        !has_code(&fuse.plan, "W0425"),
+        "{:?}",
+        fuse.plan.diagnostics
+    );
+    assert!(fuse.plan.power.limits());
+    assert_eq!(fuse.plan.power.fuses.len(), 1);
+    assert!(fuse.plan.power.fuses[0].applied);
+    assert!((fuse.plan.power.fuses[0].limit_ma - 3000.0).abs() < 1e-3);
+    assert!(
+        fuse.plan
+            .power_src
+            .iter()
+            .all(|s| s.fuse == 0 && s.zone == lux_color::power::NO_INDEX)
+    );
+
+    // A fuse under an estimate-only zone is advisory: estimated, never applied.
+    let mut fused = zoned(port(0, 1, "ws2811", PortAddressing::Sequential), 1, 0);
+    fused.output.max_current_a = Some(3.0);
+    let advisory = compile_with(
+        vec![line(1, 10)],
+        vec![controller(1, artnet(), vec![fused])],
+        |stage| {
+            stage.power.psus = vec![psu(1, 1.0, false)];
+            stage.power.zones = vec![zone(1, 1, Some(0.5))];
+            stage.power.attack_ms = 200.0;
+        },
+    );
+    assert!(!advisory.plan.power.fuses[0].applied);
+    assert!(!advisory.plan.power.limits());
+    assert!(advisory.plan.power.estimates());
+    // The attack is honoured there: no W0436.
+    assert!(
+        !has_code(&advisory.plan, "W0436"),
+        "{:?}",
+        advisory.plan.diagnostics
+    );
+    assert!((advisory.plan.power.attack_s - 0.2).abs() < 1e-6);
+
+    // An invalid fuse current: E0432, the fuse is ignored.
+    let mut bad = port(0, 1, "ws2811", PortAddressing::Sequential);
+    bad.output.max_current_a = Some(-1.0);
+    let bad = compile(vec![line(1, 10)], vec![controller(1, artnet(), vec![bad])]);
+    assert!(has_code(&bad.plan, "E0432"), "{:?}", bad.plan.diagnostics);
+    assert!(bad.plan.power.fuses.is_empty());
+    assert!(!bad.plan.power.limits());
+
+    // attack_ms > 0 while something limits: W0436, the limiter attacks instantly.
+    let mut fused = port(0, 1, "ws2811", PortAddressing::Sequential);
+    fused.output.max_current_a = Some(3.0);
+    let attack = compile_with(
+        vec![line(1, 10)],
+        vec![controller(1, artnet(), vec![fused])],
+        |stage| stage.power.attack_ms = 100.0,
+    );
+    assert!(
+        has_code(&attack.plan, "W0436"),
+        "{:?}",
+        attack.plan.diagnostics
+    );
+}
+
+#[test]
+fn the_limiter_scales_bright_frames_on_the_cpu() {
+    // 100 RGB pixels at full white: 100 · 3 · 18.5 mA = 5.55 A (+ 0.1 A quiescent) on a 2 A
+    // zone: the proportional gain brings the variable current to the limit.
+    let c = compile_with(
+        vec![line(1, 100)],
+        vec![controller(
+            1,
+            artnet(),
+            vec![zoned(
+                port(0, 1, "generic_rgb8", PortAddressing::Sequential),
+                1,
+                0,
+            )],
+        )],
+        |stage| {
+            stage.power.psus = vec![psu(1, 50.0, true)];
+            stage.power.zones = vec![zone(1, 1, Some(2.0))];
+        },
+    );
+    let plan = &c.plan;
+    let one = vec![1.0f32; c.pixels];
+    let zero = vec![0.0f32; c.pixels];
+    let planes = LinearPlanes {
+        r: &one,
+        g: &one,
+        b: &one,
+        w: &zero,
+    };
+    let slots = vec![SlotState::with_doc([1.0; 4]); 64];
+    let mut state = lux_output::ColorState::new();
+    let mut out = EncodedBuffers::new(plan.arena_bytes as usize, plan.devices.len());
+    install_black(plan, &mut out);
+    lux_output::run_color_pass_with(plan, planes, &slots, &mut state, 1.0 / 40.0, &mut out);
+    let g = state
+        .limiter
+        .pixel_gain(plan.power.src_cells(0, 0, lux_color::power::NO_INDEX));
+    // generic_rgb8: 20 mA per channel, no quiescent current: 6 A variable on a 2 A limit.
+    assert!((g - 1.0 / 3.0).abs() < 1e-3, "gain {g}");
+    let at = plan.segments[0].dst as usize;
+    // Linear encode: round(255 / 3) = 85.
+    assert_eq!(&out.arena[at..at + 3], &[85, 85, 85]);
 }

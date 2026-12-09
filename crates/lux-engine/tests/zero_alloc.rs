@@ -39,6 +39,31 @@ const WARMUP: usize = 32;
 /// Measured frames.
 const FRAMES: usize = 600;
 
+/// Keeps a backtrace of every Render / Output allocation (the Trace policy, process-wide), so
+/// a rare one names its call site in the failure instead of only a count.
+fn trace_rt() {
+    lux_core::rt::alloc::set_violation_policy(lux_core::rt::alloc::ViolationPolicy::Trace);
+}
+
+/// Render and Output did not allocate inside their RT sections. Otherwise the message carries
+/// where they did (engine threads only: other tests of this binary run alongside).
+fn assert_rt_clean(report: &lux_engine::RunReport) {
+    if report.render_rt_violations + report.output_rt_violations == 0 {
+        return;
+    }
+    let traces: Vec<String> = lux_core::rt::alloc::take_violation_traces()
+        .into_iter()
+        .filter(|t| t.thread.starts_with("lux-"))
+        .map(|t| format!("--- on {}:\n{}", t.thread, t.backtrace))
+        .collect();
+    panic!(
+        "render thread allocated {} times, output thread {} times; where:\n{}",
+        report.render_rt_violations,
+        report.output_rt_violations,
+        traces.join("\n")
+    );
+}
+
 fn slot(show: &lux_engine::CompiledShow, path: &str) -> SlotId {
     show.params
         .slot(&ParamPath::new(path).unwrap())
@@ -48,18 +73,20 @@ fn slot(show: &lux_engine::CompiledShow, path: &str) -> SlotId {
 /// Runs the Render tick and the Output scheduler on this thread and returns the allocation
 /// count of the measured frames.
 fn steady_state(project: &Path) -> u64 {
-    steady_state_on(project, None, Vec::new())
+    steady_state_on(project, None, Vec::new(), false)
 }
 
 /// [`steady_state`] with the show compiled for `gpu` (pipelined downloads, like the live
 /// engine) when given; graph instance 0 must then run on the GPU (kernels, texture passes,
 /// blend passes, shader passes, CPU partition), never through the CPU fallback, and the show
 /// must be error-free. `taps` are compile-only `node_tap`s (01-10) on every instance: their
-/// values are read back from the device each tick on the GPU.
+/// values are read back from the device each tick on the GPU. With `power`, the document gets
+/// the power model of [`with_power`] (limiter and power meters).
 fn steady_state_on(
     project: &Path,
     gpu: Option<&Arc<lux_render::gpu::GpuContext>>,
     taps: Vec<(lux_core::id::GraphId, lux_core::id::NodeId, String)>,
+    power: bool,
 ) -> u64 {
     assert!(lux_core::rt::alloc::guard_is_installed());
     let mut opts = EngineOptions::new(project);
@@ -67,9 +94,16 @@ fn steady_state_on(
     opts.arm = true;
     let mut prepared = prepare(&opts).unwrap();
     if gpu.is_none() {
-        assert_eq!(prepared.counts().0, 0, "project has errors");
+        let errors: Vec<_> = prepared
+            .diagnostics()
+            .filter(|d| d.severity == lux_core::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "project has errors: {errors:?}");
     }
-    if !taps.is_empty() {
+    if power {
+        with_power(&mut prepared.document);
+    }
+    if !taps.is_empty() || power {
         prepared.compiler.set_taps(taps);
         prepared.swap = prepared
             .compiler
@@ -197,12 +231,12 @@ fn steady_state_on(
 
 /// M1c-B1: steady state with GPU texture steps installed — a texel kernel, its GPU mip chain,
 /// trilinear sampling and a `comp.blend` `BlendPass` (`gradient → field_to_tex → project(mip)
-/// → blend`) — and with a CPU node in a GPU instance (`gen.fire → brightness`: CPU partition,
-/// same-tick upload) is allocation free on Render and Output.
+/// → blend`) — and with `gen.fire` in a GPU instance (`gen.fire → brightness`: the fire pass,
+/// its control part on the CPU) is allocation free on Render and Output.
 #[test]
-fn gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free() {
+fn gpu_texture_blend_and_fire_pass_steady_state_is_allocation_free() {
     let Some(ctx) = lux_render::gpu::testenv::gpu_or_skip(
-        "gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free",
+        "gpu_texture_blend_and_fire_pass_steady_state_is_allocation_free",
     ) else {
         return;
     };
@@ -232,7 +266,7 @@ fn gpu_texture_blend_and_cpu_partition_steady_state_is_allocation_free() {
         // controllers source Art-Net from 127.0.0.2, which only Linux has on loopback.
         common::retarget(&project, cap.ports);
         assert_eq!(
-            steady_state_on(&project, Some(&ctx), Vec::new()),
+            steady_state_on(&project, Some(&ctx), Vec::new(), tag == "fire"),
             0,
             "{chain:?}"
         );
@@ -333,7 +367,72 @@ fn pixel(ctx: LuxCtx, i: u32) -> vec4<f32> {
         (g, id(4).parse().unwrap(), "out".to_owned()),
         (g, id(5).parse().unwrap(), "out".to_owned()),
     ];
-    assert_eq!(steady_state_on(&project, Some(&ctx), taps), 0);
+    assert_eq!(steady_state_on(&project, Some(&ctx), taps, false), 0);
+}
+
+/// Adds a power model to `doc` (04 §6; the M0 project loader does not read
+/// `stage/power.json`): an enabled PSU that limits, an estimate-only PSU (advisory gains with
+/// a linear attack), a zone on each, port fuses under the zones and on unzoned ports, and the
+/// global cap. Every pixel port gets a zone or a fuse (or both), so the limiter, its smoothing
+/// and the power meters run every frame.
+fn with_power(doc: &mut lux_model::Document) {
+    use lux_core::id::Id;
+    use lux_model::doc::output::{InjectionZone, PowerModel, Psu};
+    let psu = |n: u128, voltage_v: f32, rated_a: f32, enabled: bool| Psu {
+        id: Id::from_u128(5_000 + n),
+        name: format!("psu{n}"),
+        voltage_v,
+        rated_a,
+        derate: 0.8,
+        policy: None,
+        enabled,
+    };
+    let zone = |n: u128, max_a: Option<f32>| InjectionZone {
+        id: Id::from_u128(6_000 + n),
+        name: format!("zone{n}"),
+        psu: Id::from_u128(5_000 + n),
+        max_a,
+    };
+    doc.stage.power = PowerModel {
+        psus: vec![psu(1, 5.0, 0.6, true), psu(2, 12.0, 0.5, false)],
+        zones: vec![zone(1, Some(0.4)), zone(2, None)],
+        global_cap_a: Some(2.0),
+        attack_ms: 150.0,
+        release_ms: 200.0,
+        ..PowerModel::default()
+    };
+    let mut n = 0u8;
+    let ids: Vec<_> = doc.stage.controllers.keys().copied().collect();
+    for id in ids {
+        let Some(c) = doc.stage.controllers.get_mut(&id) else {
+            continue;
+        };
+        for p in &mut c.ports {
+            if p.ic.is_none() {
+                continue;
+            }
+            p.output.zone = match n % 3 {
+                0 => Some(Id::from_u128(6_001)),
+                1 => Some(Id::from_u128(6_002)),
+                _ => None,
+            };
+            if n.is_multiple_of(2) || n % 3 == 2 {
+                p.output.max_current_a = Some(0.2);
+            }
+            p.output.priority_class = n % 8;
+            n = n.wrapping_add(1);
+        }
+    }
+    assert!(n > 0, "no pixel port to power");
+}
+
+#[test]
+fn powered_project_steady_state_is_allocation_free() {
+    // Port fuses, zones, PSUs (one estimate-only, with attack), the global cap and the meters.
+    let cap = Capture::start();
+    let dir = TempDir::new("za-power");
+    let project = golden_project(dir.path(), cap.ports, true);
+    assert_eq!(steady_state_on(&project, None, Vec::new(), true), 0);
 }
 
 #[test]
@@ -354,6 +453,7 @@ fn golden_rgbw_gamma_steady_state_is_allocation_free() {
 
 #[test]
 fn live_engine_threads_are_allocation_free() {
+    trace_rt();
     let cap = Capture::start();
     let dir = TempDir::new("za-live");
     let project = demo_project(dir.path(), cap.ports);
@@ -365,7 +465,14 @@ fn live_engine_threads_are_allocation_free() {
         path: "/master/intensity".into(),
         value: serde_json::json!(0.8),
     }];
-    let prepared = prepare(&opts).unwrap();
+    let mut prepared = prepare(&opts).unwrap();
+    // With a power model: the limiter and the power meters (filled into the readback by
+    // Render every frame) are covered on the live threads too.
+    with_power(&mut prepared.document);
+    prepared.swap = prepared
+        .compiler
+        .compile(&prepared.document, prepared.render_hz)
+        .unwrap();
     let epoch = prepared.show().epoch;
     let mut engine = Engine::start(prepared, &opts, Arc::new(SystemClock::new())).unwrap();
     assert!(engine.wait_for_epoch(epoch, Duration::from_secs(5)));
@@ -381,12 +488,15 @@ fn live_engine_threads_are_allocation_free() {
         engine.poll();
         std::thread::sleep(Duration::from_millis(20));
     }
+    let rb = engine.latest_readback().expect("readback");
+    let power = rb.meters.power();
+    assert_eq!(power.len(), 2, "power meters of both PSUs: {power:?}");
+    assert!(power.iter().any(|m| m.est_a > 0.0), "{power:?}");
     let report = engine.shutdown().unwrap();
     drop(cap);
     assert!(report.totals.frames > 20, "{report:?}");
     assert!(report.output.packets > 0, "{report:?}");
-    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
-    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+    assert_rt_clean(&report);
 }
 
 /// The measurement is not vacuous: an allocation inside a section is counted.
@@ -406,6 +516,7 @@ fn guard_counts_allocations_in_sections() {
 /// Output must still not allocate.
 #[test]
 fn serving_engine_with_api_client_and_pixels_stream_is_allocation_free() {
+    trace_rt();
     use common::ws::{Client, Served, backend_options};
     let cap = Capture::start();
     let home = TempDir::new("za-serve");
@@ -447,8 +558,65 @@ fn serving_engine_with_api_client_and_pixels_stream_is_allocation_free() {
     drop(cap);
     assert!(report.totals.frames > 20, "{report:?}");
     assert!(report.output.packets > 0, "{report:?}");
-    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
-    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+    assert_rt_clean(&report);
+}
+
+/// The master preview packed on the GPU (`preview_pack`): Render records the pack pass on
+/// due ticks, takes the completed download and copies its wire bytes into the bus; the
+/// Preview thread forwards them as is. Render and Output stay allocation free, and the
+/// stream is served by the packer only (never converted from an f32 master).
+#[test]
+fn serving_engine_with_a_gpu_packed_preview_is_allocation_free() {
+    if lux_render::gpu::testenv::gpu_or_skip(
+        "serving_engine_with_a_gpu_packed_preview_is_allocation_free",
+    )
+    .is_none()
+    {
+        return;
+    }
+    trace_rt();
+    use common::ws::{Client, Served, backend_options};
+    let cap = Capture::start();
+    let home = TempDir::new("za-pack");
+    let project = golden_project(home.path(), cap.ports, true);
+    let mut opts = backend_options(&project, home.path());
+    opts.engine.gpu = lux_engine::GpuMode::Require;
+    opts.engine.arm = true;
+    opts.engine.play = true;
+    opts.engine.threads = 2;
+    let served = Served::start(opts);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut c = Client::connect(served.addr, &served.token).await;
+        c.ok(
+            "stream.open",
+            serde_json::json!({"kind": "pixels", "rate_hz": 60, "params": {"format": "rgb8"}}),
+        )
+        .await;
+        let first = c.pixels().await;
+        assert_eq!(first.rgb.len(), 18);
+        for i in 0..60 {
+            let v = f64::from(i % 10) / 10.0;
+            c.ok(
+                "live.set",
+                serde_json::json!({"path": "/master/intensity", "value": v}),
+            )
+            .await;
+            let p = c.pixels().await;
+            assert_eq!(p.epoch, first.epoch, "steady state: no recompile");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let report = served.stop();
+    drop(cap);
+    assert!(report.totals.frames > 20, "{report:?}");
+    assert!(report.preview.master_packed > 20, "{:?}", report.preview);
+    assert_eq!(report.preview.master_converted, 0, "{:?}", report.preview);
+    assert_rt_clean(&report);
 }
 
 /// M1c-C1 X5: a `telemetry_frames` subscriber turns per-node timing on (graph steps on the
@@ -456,6 +624,7 @@ fn serving_engine_with_api_client_and_pixels_stream_is_allocation_free() {
 /// and Output still do not allocate, and the records carry node timings.
 #[test]
 fn serving_engine_with_telemetry_frames_is_allocation_free() {
+    trace_rt();
     use common::ws::{Client, Served, backend_options};
     use lux_api::stream::telemetry::decode;
     let cap = Capture::start();
@@ -505,8 +674,7 @@ fn serving_engine_with_telemetry_frames_is_allocation_free() {
     let report = served.stop();
     drop(cap);
     assert!(report.totals.frames > 20, "{report:?}");
-    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
-    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+    assert_rt_clean(&report);
 }
 
 /// M1d edit storm: while the API serves a `pixels` stream, a client interleaves **structural**
@@ -517,6 +685,7 @@ fn serving_engine_with_telemetry_frames_is_allocation_free() {
 /// calls are excluded by `DriverScope`; our code around them is measured).
 #[test]
 fn edit_storm_structural_and_value_edits_are_allocation_free() {
+    trace_rt();
     use common::ws::{Client, Served, backend_options};
     const G1: &str = "01JGD0000000000000000GR001";
     const G2: &str = "01JGD0000000000000000GR002";
@@ -589,8 +758,7 @@ fn edit_storm_structural_and_value_edits_are_allocation_free() {
         report.output.leaked_retirements, 0,
         "retired output packages must reach the Graveyard, never leak: {report:?}"
     );
-    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
-    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+    assert_rt_clean(&report);
 }
 
 /// Opens `node_tap` thumbnails on the mask of graph 2 and the solid of graph 1 and waits for
@@ -623,6 +791,7 @@ async fn open_node_taps(c: &mut common::ws::Client) -> [u16; 2] {
 /// Output is still allocation free.
 #[test]
 fn serving_engine_with_node_taps_open_is_allocation_free() {
+    trace_rt();
     use common::ws::{Client, Served, backend_options};
     let cap = Capture::start();
     let home = TempDir::new("za-taps");
@@ -637,7 +806,12 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(async {
+    // Tap frames per stream at the start and the end of 60 live edits (counted by the
+    // client whatever it was waiting for: a tap frame that arrives while it waits for a pixels
+    // frame is not lost to the count). The engine guarantees that open taps keep streaming,
+    // not when a frame lands relative to a pixels frame: a fixed window after each pixels
+    // frame measured the host's scheduling (it failed once on a loaded macOS runner).
+    let (taps, counts, pixel_waits) = rt.block_on(async {
         let mut c = Client::connect(served.addr, &served.token).await;
         c.ok(
             "stream.open",
@@ -646,7 +820,8 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
         .await;
         let taps = open_node_taps(&mut c).await;
         let first = c.pixels().await;
-        let mut frames = 0;
+        let mut counts = vec![c.node_frames.clone()];
+        let mut pixel_waits = Vec::with_capacity(60);
         for i in 0..60 {
             let v = f64::from(i % 10) / 10.0;
             c.ok(
@@ -654,22 +829,33 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
                 serde_json::json!({"path": "/master/intensity", "value": v}),
             )
             .await;
+            let t = std::time::Instant::now();
             let p = c.pixels().await;
+            pixel_waits.push(t.elapsed().as_millis());
             assert_eq!(p.epoch, first.epoch, "steady state: no recompile");
-            if c.node_frame_within(Duration::from_millis(100))
-                .await
-                .is_some_and(|f| taps.contains(&f.stream_id))
-            {
-                frames += 1;
-            }
         }
-        assert!(frames > 10, "node_tap frames keep flowing ({frames})");
+        counts.push(c.node_frames.clone());
+        // Still streaming after them: one more frame of each tap (up to 30 s).
+        for id in taps {
+            c.node_frame_until(|f| f.stream_id == id).await;
+        }
+        (taps, counts, pixel_waits)
     });
     let report = served.stop();
     drop(cap);
+    // Every tap sent frames during the edits (and, above, after them).
+    let n = |at: usize, id: u16| counts[at].get(&id).copied().unwrap_or(0);
+    for id in taps {
+        assert!(
+            n(1, id) > n(0, id),
+            "node_tap stream {id} sent nothing during the edits: frames per stream at start / \
+             end {counts:?}; pixels waits (ms) {pixel_waits:?}; {report:?}"
+        );
+    }
     assert!(report.totals.frames > 20, "{report:?}");
-    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
-    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+    // No tap frame was lost on the way: no empty copy on Render, no drop on Preview.
+    assert_eq!(report.preview.faults(), 0, "{:?}", report.preview);
+    assert_rt_clean(&report);
 }
 
 /// 01-10 edit storm: structural and value edits of the tapped graphs while two `node_tap`
@@ -679,6 +865,7 @@ fn serving_engine_with_node_taps_open_is_allocation_free() {
 /// the GPU).
 #[test]
 fn edit_storm_with_node_taps_open_is_allocation_free() {
+    trace_rt();
     use common::ws::{Client, Served, backend_options};
     const G1: &str = "01JGD0000000000000000GR001";
     const G2: &str = "01JGD0000000000000000GR002";
@@ -732,9 +919,17 @@ fn edit_storm_with_node_taps_open_is_allocation_free() {
         for _ in 0..5 {
             last = c.pixels().await;
         }
-        // Both taps survived every swap.
+        // Both taps survived every swap: each sends frames of the newest epoch the pixels
+        // stream showed, or of a later one. `last` is read from frames queued on the socket
+        // while the client slept, so the engine may already have installed the next epoch:
+        // waiting for exactly `last.epoch` then never matches although both taps are live
+        // (seen locally: pixels at 21, both taps sending 22). (Printed for a failure's report.)
+        println!(
+            "tap streams {taps:?}, pixels epochs first {} last {}",
+            first.epoch, last.epoch
+        );
         for id in taps {
-            c.node_frame_until(|f| f.stream_id == id && f.epoch == last.epoch)
+            c.node_frame_until(|f| f.stream_id == id && f.epoch >= last.epoch)
                 .await;
         }
         (first.epoch, last.epoch)
@@ -747,8 +942,9 @@ fn edit_storm_with_node_taps_open_is_allocation_free() {
     );
     assert!(report.totals.frames > 20, "{report:?}");
     assert_eq!(report.output.leaked_retirements, 0, "{report:?}");
-    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
-    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+    // No tap frame was lost on the way through any swap (01-10).
+    assert_eq!(report.preview.faults(), 0, "{:?}", report.preview);
+    assert_rt_clean(&report);
 }
 
 /// M1e stage edit storm on the serving engine: geometry nudges (geometry swaps: same epoch,
@@ -757,6 +953,7 @@ fn edit_storm_with_node_taps_open_is_allocation_free() {
 /// output is armed. Render and Output must still not allocate.
 #[test]
 fn serving_engine_stage_edit_storm_is_allocation_free() {
+    trace_rt();
     use common::ids::{C_SACN, LINE, MATRIX};
     use common::ws::{Client, Served, backend_options};
     use serde_json::json;
@@ -848,8 +1045,7 @@ fn serving_engine_stage_edit_storm_is_allocation_free() {
         report.output.leaked_retirements, 0,
         "retired output packages must reach the Graveyard, never leak: {report:?}"
     );
-    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
-    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+    assert_rt_clean(&report);
 }
 
 /// M1c A2 (E5, E7): `examples/neon-garden` playing, a track preview tap open on the projector
@@ -858,6 +1054,7 @@ fn serving_engine_stage_edit_storm_is_allocation_free() {
 /// not allocate.
 #[test]
 fn clip_launches_with_a_track_tap_open_are_allocation_free() {
+    trace_rt();
     use common::ws::{Client, Served, backend_options};
     use serde_json::json;
     const PROJECTOR: &str = "01JNG000000000000000TR0002";
@@ -906,6 +1103,5 @@ fn clip_launches_with_a_track_tap_open_are_allocation_free() {
     let report = served.stop();
     drop(cap);
     assert!(report.totals.frames > 20, "{report:?}");
-    assert_eq!(report.render_rt_violations, 0, "render thread allocated");
-    assert_eq!(report.output_rt_violations, 0, "output thread allocated");
+    assert_rt_clean(&report);
 }

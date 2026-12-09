@@ -308,6 +308,64 @@ pub struct EngineStatus {
     /// Show lock (01 §14.4, 07 §14), set by the API from `sys.config.set`; absent when off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_lock: Option<ShowLockInfo>,
+    /// `node_tap` streams that have sent nothing for a second or more, and why (01-10);
+    /// absent when every node preview is flowing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_tap_stalls: Vec<NodeTapStall>,
+    /// Active health issues (01 §17.3), warnings included; absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health_issues: Vec<HealthIssue>,
+}
+
+/// A health issue (01 §17.3 `HealthIssue`) in `engine.status` and `health`, raised and cleared
+/// by the engine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HealthIssue {
+    /// A PSU sustained limiting (gain below 0.7 for more than 5 s; for an estimate-only PSU,
+    /// the gain the limiter would apply) (04 §6.5). A warning: the designer should fix the
+    /// content or add supplies. Clears once the gain has stayed at or above 0.8 for 2 s.
+    PowerLimiting {
+        /// PSU id (`/stage/power` `psus[].id`).
+        psu: String,
+        /// When the sustained limiting began, in milliseconds since the Unix epoch.
+        #[specta(type = Number)]
+        since_ms: u64,
+    },
+}
+
+/// Why a `node_tap` stream sends nothing (01-10).
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeTapStallCause {
+    /// The slot holds frames of another binding (a reopened or retargeted stream whose
+    /// recompile has not landed).
+    Generation,
+    /// Render copied no value: the instance it read has none for the tapped port.
+    Empty,
+    /// No thumbnail geometry with the frame's pixel count.
+    NoGeometry,
+    /// The value does not fit the view (a frame previewed as a scalar) or did not encode.
+    Encode,
+    /// Render published no new frame for the stream's slot (the tap is not bound in the
+    /// running epoch, or Render is not running).
+    Stale,
+}
+
+/// A `node_tap` stream that has sent nothing since `since_ms` (`engine.status`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct NodeTapStall {
+    /// Client owning the stream.
+    pub client: u32,
+    /// Stream id on that connection.
+    pub stream_id: u16,
+    /// Why its frames are not sent.
+    pub cause: NodeTapStallCause,
+    /// Last frame sent (or the stream opened), in milliseconds since the Unix epoch.
+    #[specta(type = Number)]
+    pub since_ms: u64,
 }
 
 /// An engaged show lock: document edits are refused (`ShowLocked`) for clients without the
@@ -406,6 +464,10 @@ pub struct Health {
     /// Seconds since the API started.
     #[specta(type = Number)]
     pub uptime_s: u64,
+    /// Active health issues (warnings such as [`HealthIssue::PowerLimiting`] do not change
+    /// `status`); absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<HealthIssue>,
 }
 
 /// Health summary.
@@ -1126,6 +1188,30 @@ pub struct MetersMsg {
     pub master_pre: MeterLevels,
     /// Master after the epilogue (what the outputs receive; no limiter).
     pub master_post: MeterLevels,
+    /// Power meters, one per PSU of the output plan in document order (04 §6.5
+    /// `MeterBlock.power`); absent without PSUs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub power: Vec<PsuMeterMsg>,
+}
+
+/// One PSU's power meter (04 §6.5 `PsuMeter`) in the `meters` notification.
+///
+/// For an estimate-only PSU (`Psu.enabled == false`) nothing is limited: `out_a == est_a`,
+/// `limiting` is false and `gain_min` is the gain the limiter would apply.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, specta::Type, JsonSchema)]
+pub struct PsuMeterMsg {
+    /// PSU id (`/stage/power` `psus[].id`).
+    pub psu: String,
+    /// Estimated current before limiting (A).
+    pub est_a: f32,
+    /// Estimated current after limiting, as sent (A).
+    pub out_a: f32,
+    /// Smallest gain over the PSU's zones, classes and port fuses, in `[0, 1]`.
+    pub gain_min: f32,
+    /// The limiter is reducing this PSU's output.
+    pub limiting: bool,
+    /// Estimated power before limiting (W).
+    pub est_w: f32,
 }
 
 // ---------------------------------------------------------------------------------------------

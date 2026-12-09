@@ -29,6 +29,7 @@ import { type WorkspaceMode } from '@/state';
 
 import { useActionCtx, useRunAction } from '../commands/useActions';
 import { hostRequest, reported } from '../engine/calls';
+import { type PowerState, psuBudgetA, usePower } from '../engine/power';
 import { useOwnClientId, usePresence } from '../engine/presence';
 import { engine } from '../engine/requests';
 import { useDocSummary } from '../engine/useDoc';
@@ -40,10 +41,36 @@ import * as css from './chrome.css';
 import { useFitLevel } from './useFitLevel';
 import { useBeatReadout, useTransportView } from './useTransport';
 
-function connChip(s: ConnState): { readonly state: StateColor; readonly label: string; readonly value?: string } {
+/** RTT at or above this reads as "99+ms" (exact in the tooltip) and turns the chip to warn. */
+export const RTT_WARN_MS = 100;
+
+/**
+ * The live Engine chip: the RTT in a fixed 5-character slot (chrome.css.ts `rttChip`), so the
+ * chip's width never depends on the measured value; ≥ {@link RTT_WARN_MS} it is shown as
+ * "99+ms" in the warn state, the exact value in the tooltip.
+ */
+export function rttChip(rttMs: number): {
+  readonly state: StateColor;
+  readonly label: string;
+  readonly value: string;
+  readonly title: string;
+} {
+  const ms = Math.round(rttMs);
+  const exact = `Engine ${String(ms)} ms`;
+  return ms >= RTT_WARN_MS
+    ? { state: 'warn', label: 'Engine', value: '99+ms', title: exact }
+    : { state: 'ok', label: 'Engine', value: `${String(ms)} ms`, title: exact };
+}
+
+function connChip(s: ConnState): {
+  readonly state: StateColor;
+  readonly label: string;
+  readonly value?: string;
+  readonly title?: string;
+} {
   switch (s.kind) {
     case 'live':
-      return { state: 'ok', label: 'Engine', value: `${String(Math.round(s.rttMs))} ms` };
+      return rttChip(s.rttMs);
     case 'syncing':
     case 'resyncing':
       return { state: 'info', label: 'Syncing' };
@@ -203,6 +230,64 @@ function Transport() {
   );
 }
 
+/**
+ * The power chip (07 §6.1, §17): the worst PSU's estimated load against its usable current
+ * (`rated_a · derate`), amber while a PSU limits (lit) or has sustained limiting
+ * (`power_limiting` health issue); null without PSUs.
+ */
+export function powerChip(p: PowerState): {
+  readonly state: StateColor;
+  readonly label: string;
+  readonly value: string;
+  readonly title: string;
+  readonly lit: boolean;
+} | null {
+  if (p.model.psus.length === 0 && p.meters.length === 0) return null;
+  const name = (id: string): string => p.model.psus.find((q) => q.id === id)?.name ?? id;
+  const limiting = p.meters.filter((m) => m.limiting);
+  const sustained = [...p.issues];
+  let worst: number | null = null;
+  let total = 0;
+  for (const m of p.meters) {
+    total += m.estA;
+    const psu = p.model.psus.find((q) => q.id === m.psu);
+    const budget = psu === undefined ? 0 : psuBudgetA(psu);
+    if (budget > 0) worst = Math.max(worst ?? 0, m.estA / budget);
+  }
+  const live = p.available && !p.stale && p.meters.length > 0;
+  const value = !live ? '—' : worst === null ? `${total.toFixed(1)} A` : `${String(Math.round(worst * 100))}%`;
+  const warn = sustained.length > 0 || limiting.length > 0;
+  const state: StateColor = !live && sustained.length === 0 ? 'ghost' : warn ? 'warn' : 'ok';
+  const label = sustained.length > 0 || limiting.length > 0 ? 'Power limiting' : 'Power';
+  const details = [
+    ...sustained.map((id) => `${name(id)}: sustained limiting`),
+    ...limiting.filter((m) => !p.issues.has(m.psu)).map((m) => `${name(m.psu)}: limiting`),
+  ];
+  const title = `${label} ${value}${details.length > 0 ? ` · ${details.join(' · ')}` : ''}`;
+  return { state, label, value, title, lit: limiting.length > 0 };
+}
+
+function PowerChip() {
+  const services = useServices();
+  const navigate = useNavigate();
+  const power = usePower();
+  const chip = powerChip(power);
+  if (chip === null) return null;
+  return (
+    <StatusChip
+      state={chip.state}
+      label={chip.label}
+      value={chip.value}
+      title={chip.title}
+      lit={chip.lit}
+      onClick={() => {
+        services.ui.getState().requestPanel('output:power');
+        navigate(MODES.output.path);
+      }}
+    />
+  );
+}
+
 function StatusChips() {
   const services = useServices();
   const conn = useStore(services.store, (s) => s.conn.state);
@@ -226,9 +311,10 @@ function StatusChips() {
       <StatusChip
         state={chip.state}
         label={chip.label}
-        title={chip.value === undefined ? chip.label : `${chip.label} ${chip.value}`}
+        title={chip.title ?? (chip.value === undefined ? chip.label : `${chip.label} ${chip.value}`)}
         lit={live}
         source={live ? engineGlow : null}
+        className={css.rttChip}
         {...(chip.value === undefined ? {} : { value: chip.value })}
         onClick={() => {
           services.ui.getState().setConnectionOpen(true);
@@ -241,6 +327,7 @@ function StatusChips() {
         lit={renderState === 'ok'}
         value={renderValue}
       />
+      <PowerChip />
     </div>
   );
 }
@@ -360,33 +447,38 @@ export function TopBar({ mode }: { mode: WorkspaceMode }) {
   // Gives things up in priority order, measured (chrome.css.ts): nothing is clipped and the
   // safety cluster always stays on screen.
   const bar = useRef<HTMLElement>(null);
-  useFitLevel(bar, css.TOP_BAR_LEVELS);
+  // The flexible part: everything but the safety cluster, which is anchored to the bar's right
+  // edge outside it, so its position depends on the viewport width alone.
+  const row = useRef<HTMLDivElement>(null);
+  useFitLevel(bar, css.TOP_BAR_LEVELS, {}, row);
   return (
     <header ref={bar} className={css.topBar}>
-      <span className={css.brand}>LuxGraph</span>
-      <ProjectMenu />
-      <nav aria-label="Workspace modes">
-        <ModeMenu mode={mode} reason={reason} />
-        <Tabs
-          className={css.modeTabs}
-          label="Workspace modes"
-          idPrefix="mode"
-          items={TAB_MODES.map((m) => ({
-            id: m,
-            label: MODES[m].label,
-            ...(reason !== undefined && m !== 'show' ? { disabled: true, reason } : {}),
-          }))}
-          value={mode}
-          panelId={() => 'workspace-main'}
-          onChange={(m) => {
-            run(`mode.${m}`);
-          }}
-        />
-      </nav>
-      <Transport />
-      <span className={css.spacer} />
-      <PresenceStack />
-      <StatusChips />
+      <div ref={row} className={css.topRow}>
+        <span className={css.brand}>LuxGraph</span>
+        <ProjectMenu />
+        <nav aria-label="Workspace modes">
+          <ModeMenu mode={mode} reason={reason} />
+          <Tabs
+            className={css.modeTabs}
+            label="Workspace modes"
+            idPrefix="mode"
+            items={TAB_MODES.map((m) => ({
+              id: m,
+              label: MODES[m].label,
+              ...(reason !== undefined && m !== 'show' ? { disabled: true, reason } : {}),
+            }))}
+            value={mode}
+            panelId={() => 'workspace-main'}
+            onChange={(m) => {
+              run(`mode.${m}`);
+            }}
+          />
+        </nav>
+        <Transport />
+        <span className={css.spacer} />
+        <PresenceStack />
+        <StatusChips />
+      </div>
       <SafetyCluster />
     </header>
   );

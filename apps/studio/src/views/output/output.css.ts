@@ -683,3 +683,32 @@ globalStyle(`body[data-lux-print="installer"] ${printSheet} th, body[data-lux-pr
 globalStyle(`body[data-lux-print="installer"] ${printSheet} [data-print="hide"]`, {
   '@media': { print: { display: 'none' } },
 });
+
+// ------------------------------------------------------------------ power panel (07 §11.6)
+
+/** Estimated load against the PSU's rating: the track is the rating, the derate line the usable current. */
+export const powerBar = style([
+  well,
+  {
+    position: 'relative',
+    height: '10px',
+    minWidth: '160px',
+    borderRadius: vars.radius.pill,
+    overflow: 'hidden',
+  },
+]);
+
+export const powerFill = styleVariants({
+  ok: { position: 'absolute', inset: '0 auto 0 0', background: vars.color.state.ok },
+  warn: { position: 'absolute', inset: '0 auto 0 0', background: vars.color.state.warn },
+  idle: { position: 'absolute', inset: '0 auto 0 0', background: vars.color.text.muted },
+});
+
+export const powerDerate = style({
+  position: 'absolute',
+  top: 0,
+  bottom: 0,
+  width: '2px',
+  background: vars.color.text.primary,
+  opacity: 0.8,
+});

@@ -33,11 +33,13 @@ uniform int u_ortho;
 
 ivec2 tc(int i) { return ivec2(i & ${String(TABLE_W - 1)}, i >> ${String(TABLE_SHIFT)}); }
 
-vec3 worldPos(int p, out uint e) {
+uint emitterOf(int p) { return texelFetch(u_emit, tc(p), 0).r; }
+
+/** World position of pixel p: its stage position under its emitter's transform, if any. */
+vec3 worldPos(int p) {
   vec3 pos = texelFetch(u_pos, tc(p), 0).xyz;
-  e = texelFetch(u_emit, tc(p), 0).r;
   if (u_hasXform == 1) {
-    int b = int(e) * 4;
+    int b = int(emitterOf(p)) * 4;
     mat4 m = mat4(
       texelFetch(u_xform, ivec2(b & ${String(XFORM_W - 1)}, b >> 10), 0),
       texelFetch(u_xform, ivec2((b + 1) & ${String(XFORM_W - 1)}, (b + 1) >> 10), 0),
@@ -66,7 +68,6 @@ uniform int u_first;
 uniform int u_decimate;
 uniform int u_step;
 uniform int u_colCount;
-uniform int u_srgb;
 uniform int u_white;
 uniform int u_mode;
 uniform float u_bulbM;
@@ -74,50 +75,91 @@ uniform float u_bulbScale;
 uniform float u_exposure;
 uniform vec3 u_unlit;
 uniform int u_pick;
+/** 1: one point sprite per bulb (drawArrays POINTS), else a 4-corner instanced quad. */
+uniform int u_points;
+/** Sprites: clip x/y scale of the guard-band viewport (bulbSprites.ts). */
+uniform vec2 u_guard;
+/** Diagnostics: 1 draws every bulb as a 1-pixel sprite (vertex work without fragments). */
+uniform int u_probe;
+/** 1: the bulb's world position is the a_pos attribute (static, no emitter transform). */
+uniform int u_attrPos;
+/**
+ * Where the colour comes from: 0 the u_col table (texelFetch); 1 the a_c8 attribute (the
+ * wire's rgbw8 bytes: a 4-byte stride, which Metal reads natively; ANGLE converts 2- and
+ * 3-byte strides on every upload, so rgb565 and rgb8 stay in their native textures).
+ */
+uniform int u_colSrc;
+/** 1: the colours are sRGB codes (rgb565, rgb8, rgbw8); 0: linear (rgb16f). */
+uniform int u_srgb;
+/** Pixel size in world units of this draw (u_bulbM · ½ · bulbScale · √(decimate · step)). */
+uniform float u_bulbR;
 layout(location = 0) in vec2 a_corner;
-out vec2 v_uv;
+layout(location = 1) in vec3 a_pos;
+layout(location = 3) in uvec4 a_c8;
 out vec3 v_col;
 flat out int v_pixel;
+/** The bulb's centre in framebuffer pixels and the half-size of its square (quad or sprite). */
+flat out vec3 v_sprite;
 
+// sRGB → linear by pow, not a lookup table: a table indexed per vertex reads constant memory
+// at divergent addresses, which Apple GPUs serialize (the split's vertex leg grew with it).
 vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
 
 void main() {
-  int k = gl_InstanceID * u_step;
+  int k = (u_points == 1 ? gl_VertexID : gl_InstanceID) * u_step;
   int p = u_first + k * u_decimate;
   v_pixel = p;
-  v_uv = a_corner;
+  gl_PointSize = 1.0;
+  v_sprite = vec3(0.0, 0.0, 1.0);
   if (p >= u_len) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); v_col = vec3(0.0); return; }
-  uint e;
-  vec3 pos = worldPos(p, e);
+  vec3 pos = u_attrPos == 1 ? a_pos : worldPos(p);
   if (any(isnan(pos))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); v_col = vec3(0.0); return; }
   vec4 clip = u_viewProj * vec4(pos, 1.0);
   vec3 col = vec3(0.0);
   if (k < u_colCount) {
-    vec4 c = texelFetch(u_col, tc(k), 0);
-    col = c.rgb;
-    if (u_srgb == 1) col = toLinear(col);
-    if (u_white == 1) col += vec3(c.a);
+    if (u_colSrc == 1) {
+      vec4 c = vec4(a_c8) / 255.0;
+      col = toLinear(c.rgb);
+      if (u_white == 1) col += vec3(c.a);
+    } else {
+      vec4 c = texelFetch(u_col, tc(k), 0);
+      col = c.rgb;
+      if (u_srgb == 1) col = toLinear(col);
+      if (u_white == 1) col += vec3(c.a);
+    }
   }
-  if (u_mode == 2) col = hue(fract(float(e) * 0.618034)) * 0.8;
+  if (u_mode == 2) col = hue(fract(float(emitterOf(p)) * 0.618034)) * 0.8;
   col = col * u_exposure + u_unlit;
-  float trueR = pxRadius(u_bulbM * 0.5 * u_bulbScale * sqrt(float(u_decimate * u_step)), clip.w);
+  float trueR = pxRadius(u_bulbR, clip.w);
   float r = max(trueR, 1.1);
   // Keep the energy of sub-pixel bulbs roughly constant when clamped up.
   col *= max(0.2, min(1.0, (trueR * trueR) / (r * r)) );
   float quad = u_pick == 1 ? r : r * 2.6;
+  if (u_probe == 1) quad = 0.5;
   v_col = col;
+  v_sprite = vec3((clip.xy / clip.w * 0.5 + 0.5) * u_viewport, quad);
+  if (u_points == 1) {
+    // The same square as the quad: centre at the projected bulb, side 2 × quad pixels.
+    gl_PointSize = quad * 2.0;
+    gl_Position = vec4(clip.xy * u_guard, clip.zw);
+    return;
+  }
   gl_Position = clip + vec4(a_corner * quad * 2.0 / u_viewport * (u_ortho == 1 ? 1.0 : clip.w), 0.0, 0.0);
 }
 `;
 
 export const BULB_FS = `${HEADER}
-in vec2 v_uv;
 in vec3 v_col;
 flat in int v_pixel;
+flat in vec3 v_sprite;
 uniform int u_pick;
 out vec4 o;
 void main() {
-  float r = length(v_uv);
+  // UV of the fragment centre in the bulb's square, from its projected centre: the same for a
+  // quad and a sprite (bit for bit), free of the quad's UV interpolation rounding and of
+  // gl_PointCoord's driver-dependent precision.
+  vec2 uv = (gl_FragCoord.xy - v_sprite.xy) / v_sprite.z;
+  float r = length(uv);
   if (u_pick == 1) {
     if (r > 1.0) discard;
     uint id = uint(v_pixel + 1);
@@ -146,8 +188,7 @@ void main() {
   int p = u_first + gl_InstanceID * u_step;
   v_uv = a_corner;
   if (p >= u_end || p >= u_len) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-  uint e;
-  vec3 pos = worldPos(p, e);
+  vec3 pos = worldPos(p);
   vec4 clip = u_viewProj * vec4(pos, 1.0);
   float r = max(pxRadius(u_bulbM * 0.5 * u_bulbScale * sqrt(float(u_step)), clip.w), u_minPx) + 2.0;
   gl_Position = clip + vec4(a_corner * r * 2.0 / u_viewport * (u_ortho == 1 ? 1.0 : clip.w), 0.0, 0.0);
@@ -177,8 +218,7 @@ uniform vec3 u_to;
 out vec3 v_col;
 void main() {
   int p = min(u_first + gl_VertexID * u_step, u_end - 1);
-  uint e;
-  vec3 pos = worldPos(p, e);
+  vec3 pos = worldPos(p);
   float t = float(p - u_first) / max(1.0, float(u_end - 1 - u_first));
   v_col = mix(u_from, u_to, t);
   gl_Position = u_viewProj * vec4(pos, 1.0);

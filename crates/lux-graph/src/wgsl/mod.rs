@@ -21,6 +21,7 @@
 
 pub mod abi;
 pub mod canvas;
+pub mod pack;
 pub mod prelude;
 pub mod user;
 
@@ -50,7 +51,30 @@ pub struct WgslKernel {
     /// without a port: masks, state, outputs). Same length as `io`. User shader textures and
     /// opaque shader frames are extra entries whose port may repeat a port already bound.
     pub io_ports: Box<[u16]>,
+    /// The kernel stores its output already sanitized ([`EmitCx::sanitize_out`] on a Pixels
+    /// kernel): the executor drops the `PlanStep::Sanitize` of that output that follows it.
+    pub sanitizes_output: bool,
 }
+
+/// The sanitize of the program output (02 §3.8) as the standalone GPU pass applies it, on the
+/// packed words and the alpha value: non-finite → 0, colour clamped to `[0, FRAME_MAX]`, alpha
+/// to `[0, 1]`. Applied after `lx_pack` (not before), it rounds exactly as the pass does, which
+/// unpacks the stored words, cleans them and packs them again. `FRAME_MAX` is substituted.
+pub const SANITIZE_STORE: &str = "
+fn lx_finite_or_zero(x: f32) -> f32 {
+    let b = bitcast<u32>(x);
+    if ((b & 0x7f800000u) == 0x7f800000u) { return 0.0; }
+    return x;
+}
+fn lx_clean2(v: u32) -> u32 {
+    let f = unpack2x16float(v);
+    let c = vec2<f32>(
+        clamp(lx_finite_or_zero(f.x), 0.0, FRAME_MAX),
+        clamp(lx_finite_or_zero(f.y), 0.0, FRAME_MAX),
+    );
+    return lux_pack2(c);
+}
+";
 
 impl WgslKernel {
     /// Pipeline-cache key input: `blake3(source ‖ layout ‖ caps fingerprint)` (02 §6.14).
@@ -163,6 +187,10 @@ pub struct EmitCx<'a> {
     pub canvas: Option<&'a dyn CanvasEmitter>,
     /// Domain (pixels or texels).
     pub domain: EmitDomain,
+    /// Apply the program output sanitize (02 §3.8) to what the kernel stores, so the
+    /// separate `PlanStep::Sanitize` pass over its output is not needed. Pixels domain only;
+    /// the epilogue is [`SANITIZE_STORE`]'s, op for op the standalone pass's.
+    pub sanitize_out: bool,
 }
 
 impl std::fmt::Debug for EmitCx<'_> {
@@ -171,6 +199,7 @@ impl std::fmt::Debug for EmitCx<'_> {
             .field("caps", self.caps)
             .field("canvas", &self.canvas.is_some())
             .field("domain", &self.domain)
+            .field("sanitize_out", &self.sanitize_out)
             .finish()
     }
 }
@@ -460,8 +489,14 @@ pub fn emit_program(
     if needed > max {
         return Err(CodegenError::TooManyBuffers { needed, max });
     }
+    let sanitize = cx.sanitize_out && texels.is_none();
     let mut w = String::with_capacity(16 * 1024);
     prelude::write_source(&mut w);
+    if sanitize {
+        w.push_str(
+            &SANITIZE_STORE.replace("FRAME_MAX", &format!("{:.1}", crate::params::FRAME_MAX)),
+        );
+    }
     let g0 = abi::GROUP_UNIFORMS;
     let g2 = abi::GROUP_IO;
     let _ = write!(
@@ -643,6 +678,13 @@ pub fn emit_program(
     let o = prog.outputs.map(src);
     // Textures keep premultiplied RGBA (no W plane, `CpuImage`).
     let _ = match texels {
+        None if sanitize => writeln!(
+            w,
+            "    let lx_px = lx_pack(vec4<f32>({}, {}, {}, {}));\n    \
+             out_rgbw[i] = vec2<u32>(lx_clean2(lx_px.x), lx_clean2(lx_px.y));\n    \
+             out_a[i] = clamp(lx_finite_or_zero({}), 0.0, 1.0);\n}}",
+            o[0], o[1], o[2], o[3], o[4]
+        ),
         None => writeln!(
             w,
             "    out_rgbw[i] = lx_pack(vec4<f32>({}, {}, {}, {}));\n    out_a[i] = {};\n}}",
@@ -655,8 +697,8 @@ pub fn emit_program(
         ),
         Some((tw, _, TexelTarget::Attachment)) => writeln!(
             w,
-            "    out_texels[gid.y * {}u + gid.x] = vec2<u32>(pack2x16float(vec2<f32>({}, {})), \
-             pack2x16float(vec2<f32>({}, {})));\n}}",
+            "    out_texels[gid.y * {}u + gid.x] = vec2<u32>(lux_pack2(vec2<f32>({}, {})), \
+             lux_pack2(vec2<f32>({}, {})));\n}}",
             abi::texel_row_texels(tw),
             o[0],
             o[1],
@@ -685,6 +727,7 @@ pub fn emit_program(
             .map(|n| vec![(body_start..body_end, *n)])
             .unwrap_or_default()
             .into_boxed_slice(),
+        sanitizes_output: sanitize,
     })
 }
 

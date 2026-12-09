@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwapOption;
 use lux_api::ReadbackSnapshot;
 use lux_api::control::TransportView;
-use lux_api::proto::{MeterLevels, MetersMsg, StripMeterMsg, TrackSessionMsg};
+use lux_api::proto::{MeterLevels, MetersMsg, PsuMeterMsg, StripMeterMsg, TrackSessionMsg};
+use lux_color::LimiterState;
+use lux_color::power::{MAX_PSUS, PowerPlan};
 use lux_core::rt::SlotState;
 use lux_core::{Epoch, FrameIndex, MonoNs};
 use lux_mixer::program::{MixerProgram, StripKind};
@@ -96,7 +98,10 @@ impl Readback {
             arr_mask: vec![0; words].into_boxed_slice(),
             bta_needed: false,
             transport: None,
-            meters: MeterBlock::default(),
+            meters: MeterBlock {
+                power: vec![lux_core::rt::PsuMeter::default(); MAX_PSUS].into_boxed_slice(),
+                ..MeterBlock::default()
+            },
             have_meters: false,
             strip_paths: Arc::from([]),
             play: Box::default(),
@@ -110,16 +115,14 @@ impl Readback {
     #[must_use]
     pub fn for_show(slots: usize, layout: &StripLayout) -> Self {
         let strips = layout.paths.len();
-        Self {
-            meters: MeterBlock {
-                strips: vec![StripMeter::default(); strips].into_boxed_slice(),
-                ..MeterBlock::default()
-            },
+        let mut rb = Self {
             strip_paths: Arc::clone(&layout.paths),
             play: vec![PlayState::default(); strips].into_boxed_slice(),
             session: Arc::clone(&layout.session),
             ..Self::with_capacity(slots)
-        }
+        };
+        rb.meters.strips = vec![StripMeter::default(); strips].into_boxed_slice();
+        rb
     }
 
     /// Copies the mixer's clip launch state (Render, tick end). RT-safe: bounded copy, no
@@ -160,8 +163,16 @@ impl Readback {
             .collect()
     }
 
-    /// Copies this frame's meters (Render, tick end). RT-safe: bounded copy, no allocation;
-    /// a block of another strip count (an epoch this buffer was not sized for) is ignored.
+    /// The power meters (04 §6.5) of the frame the colour pass just encoded for `plan`: the
+    /// limiter's sums and gains (CPU pass, or the GPU readback it adopted). RT-safe: bounded,
+    /// no allocation.
+    pub fn fill_power(&mut self, limiter: &LimiterState, plan: &PowerPlan) {
+        self.meters.power_len = limiter.meters(plan, &mut self.meters.power);
+    }
+
+    /// Copies this frame's strip meters (Render, tick end; the power meters are filled by
+    /// [`Self::fill_power`]). RT-safe: bounded copy, no allocation; a block of another strip
+    /// count (an epoch this buffer was not sized for) is ignored.
     pub fn fill_meters(&mut self, meters: Option<&MeterBlock>) {
         match meters {
             Some(m) if m.strips.len() == self.meters.strips.len() => {
@@ -236,12 +247,24 @@ impl Readback {
             peak: m.peak,
             color: m.color_avg,
         };
-        let meters =
-            (self.have_meters && self.strip_paths.len() == self.meters.strips.len()).then(|| {
-                Arc::new(MetersMsg {
-                    epoch: self.epoch.0,
-                    strips: self
-                        .strip_paths
+        let strips_ok = self.have_meters && self.strip_paths.len() == self.meters.strips.len();
+        let power: Vec<PsuMeterMsg> = self
+            .meters
+            .power()
+            .iter()
+            .map(|m| PsuMeterMsg {
+                psu: lux_model::doc::output::PsuId::from_u128(m.psu).to_string(),
+                est_a: m.est_a,
+                out_a: m.out_a,
+                gain_min: m.gain_min,
+                limiting: m.limiting,
+                est_w: m.est_w,
+            })
+            .collect();
+        let meters = (strips_ok || !power.is_empty()).then(|| {
+            let (strips, master_pre, master_post) = if strips_ok {
+                (
+                    self.strip_paths
                         .iter()
                         .zip(self.meters.strips.iter())
                         // Unnamed strips (the master, metered as `master_pre` /
@@ -252,10 +275,21 @@ impl Readback {
                             levels: levels(m),
                         })
                         .collect(),
-                    master_pre: levels(&self.meters.master_pre),
-                    master_post: levels(&self.meters.master_post),
-                })
-            });
+                    levels(&self.meters.master_pre),
+                    levels(&self.meters.master_post),
+                )
+            } else {
+                let zero = levels(&StripMeter::default());
+                (Vec::new(), zero, zero)
+            };
+            Arc::new(MetersMsg {
+                epoch: self.epoch.0,
+                strips,
+                master_pre,
+                master_post,
+                power,
+            })
+        });
         ReadbackSnapshot {
             meters,
             session: self.session_msgs().into(),
@@ -435,6 +469,7 @@ mod tests {
             strips: vec![m(0.25), m(0.0)].into_boxed_slice(),
             master_pre: m(0.5),
             master_post: m(0.75),
+            ..MeterBlock::default()
         };
         rb.fill_meters(Some(&block));
         let snap = rb.to_snapshot();
@@ -449,6 +484,66 @@ mod tests {
         assert_eq!(got.master_post.mean, 0.75);
         // Another epoch's strip count is ignored, never partially copied.
         rb.fill_meters(Some(&MeterBlock::default()));
+        assert!(rb.to_snapshot().meters.is_none());
+    }
+
+    #[test]
+    fn power_meters_are_filled_and_named_by_psu_id() {
+        use lux_color::power::{PolicyRt, PsuRt, ZoneMode, ZoneRt};
+        let psu = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdefu128;
+        let plan = PowerPlan {
+            zones: vec![ZoneRt {
+                id: 7,
+                psu: 0,
+                limit_ma: f32::INFINITY,
+                quiescent_ma: 0.0,
+                policy: PolicyRt::Proportional,
+                mode: ZoneMode::Full,
+                fuses: 0..0,
+            }]
+            .into(),
+            psus: vec![PsuRt {
+                id: psu,
+                voltage_v: 5.0,
+                limit_ma: 1000.0,
+                policy: PolicyRt::Proportional,
+                enabled: true,
+                zones: 0..1,
+            }]
+            .into(),
+            psu_zones: vec![0].into(),
+            release_s: 0.5,
+            ..PowerPlan::default()
+        };
+        let mut limiter = LimiterState::new();
+        limiter.adopt(&plan);
+        // 2 A on a 1 A PSU: the limiter halves it.
+        limiter.begin_sums()[0] = 2000 * 16;
+        limiter.update(&plan, 1.0 / 60.0);
+        let layout = StripLayout {
+            paths: Arc::from(Vec::<String>::new()),
+            session: Arc::from([]),
+        };
+        let mut rb = Readback::for_show(1, &layout);
+        rb.fill_power(&limiter, &plan);
+        let snap = rb.to_snapshot();
+        let got = snap.meters.expect("meters with power");
+        assert_eq!(got.power.len(), 1);
+        let m = &got.power[0];
+        assert_eq!(
+            m.psu,
+            lux_model::doc::output::PsuId::from_u128(psu).to_string()
+        );
+        assert!(
+            (m.est_a - 2.0).abs() < 1e-4 && (m.out_a - 1.0).abs() < 1e-3,
+            "{m:?}"
+        );
+        assert!(
+            (m.est_w - 10.0).abs() < 1e-3 && m.limiting && m.gain_min < 0.51,
+            "{m:?}"
+        );
+        // A plan without PSUs publishes no power meters.
+        rb.fill_power(&limiter, &PowerPlan::default());
         assert!(rb.to_snapshot().meters.is_none());
     }
 

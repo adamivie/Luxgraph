@@ -175,6 +175,7 @@ function build(
   let bloom: GPUTexture[] = [];
   let lastParams: FrameParams | null = null;
   let gpuMs: number | null = null;
+  let gpuSamples: number[] = [];
   const querySet = timestamps ? device.createQuerySet({ type: 'timestamp', count: 2 }) : null;
   const queryBuf = timestamps
     ? device.createBuffer({ size: 16, usage: BufferUsage.QUERY_RESOLVE | BufferUsage.COPY_SRC })
@@ -443,7 +444,10 @@ function build(
         () => {
           const t = new BigUint64Array(readBuf.getMappedRange());
           const dt = Number((t[1] ?? 0n) - (t[0] ?? 0n));
-          if (dt > 0) gpuMs = dt / 1e6;
+          if (dt > 0) {
+            gpuMs = dt / 1e6;
+            if (gpuSamples.length < 1024) gpuSamples.push(gpuMs);
+          }
           readBuf.unmap();
           timerBusy = false;
         },
@@ -587,6 +591,11 @@ function build(
       if (hdr !== null) rebuildTargets();
     },
     gpuTimeMs: () => gpuMs,
+    takeGpuSamplesMs: () => {
+      const out = gpuSamples;
+      gpuSamples = [];
+      return out;
+    },
     dispose: () => {
       hdr?.destroy();
       bloom.forEach((t) => {

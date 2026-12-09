@@ -9,7 +9,9 @@
 //! [`ShowSwap`], [`RtState`](render::RtState). [`Engine`] is the library form of
 //! `lux-engine run`; [`Offline`] drives the same Render tick from the calling thread.
 
+pub mod adapter_profile;
 pub mod backend;
+pub mod bench;
 pub mod cli;
 pub mod compile;
 pub mod compiler;
@@ -19,6 +21,7 @@ pub mod devices;
 pub mod doctor;
 pub mod engine;
 pub mod gpu_backend;
+pub mod gpu_color;
 pub mod gpu_recovery;
 pub mod gpu_shader;
 pub mod gpu_show;
@@ -30,8 +33,10 @@ pub mod origins;
 pub mod output_thread;
 pub mod params;
 pub mod patch_service;
+pub mod power_health;
 pub mod preview;
 pub mod preview_bus;
+pub mod preview_pack;
 pub mod readback;
 pub mod recent;
 pub mod remap;

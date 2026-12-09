@@ -113,6 +113,8 @@ macro_rules! for_each_type {
         $m!(crate::proto::MeterLevels);
         $m!(crate::proto::StripMeterMsg);
         $m!(crate::proto::MetersMsg);
+        $m!(crate::proto::PsuMeterMsg);
+        $m!(crate::proto::HealthIssue);
         $m!(crate::proto::RenderBackendKind);
         $m!(crate::proto::RenderBackendInfo);
         $m!(crate::proto::SlotInfo);

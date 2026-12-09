@@ -5,6 +5,7 @@
 //!
 //! **Owner:** mixer agent.
 
+use lux_core::rt::PsuMeter;
 use lux_graph::FrameRef;
 use lux_render::blend::luma;
 
@@ -77,6 +78,12 @@ pub struct MeterBlock {
     pub master_pre: StripMeter,
     /// Master after the epilogue (grand master, fade, flash, sanitize).
     pub master_post: StripMeter,
+    /// Power meters (04 §6.5), filled by the colour pass, not the mixer: one per PSU of the
+    /// output plan in `power[..power_len]` (the readback preallocates the capacity; the
+    /// mixer's own block has none).
+    pub power: Box<[PsuMeter]>,
+    /// Valid entries of `power`.
+    pub power_len: usize,
 }
 
 impl MeterBlock {
@@ -94,6 +101,13 @@ impl MeterBlock {
         self.strips.fill(StripMeter::default());
         self.master_pre = StripMeter::default();
         self.master_post = StripMeter::default();
+        self.power_len = 0;
+    }
+
+    /// The valid power meters.
+    #[must_use]
+    pub fn power(&self) -> &[PsuMeter] {
+        &self.power[..self.power_len.min(self.power.len())]
     }
 
     /// Copy `other` into `self` without allocating when the strip counts match (otherwise

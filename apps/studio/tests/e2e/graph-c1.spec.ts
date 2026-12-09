@@ -113,6 +113,36 @@ test('P and the Perf chip toggle per-node cost badges from telemetry_frames', as
   await expect(page.locator('[data-perf-badge]')).toHaveCount(0);
 });
 
+test('a stalled node preview says so on its thumbnail and its perf badge (01-10)', async ({ page, engine }) => {
+  await connect(page, engine);
+  const canvas = await openGraph(page, 'Chain');
+  const tapped = (): boolean =>
+    engine.m1a.engine.allReceived('stream.open').some((m) => {
+      const p = (m.params ?? {}) as Rec;
+      return p['kind'] === 'node_tap' && ((p['params'] ?? {}) as Rec)['node'] === 'c1';
+    });
+  await expect.poll(tapped).toBe(true);
+  await canvas.focus();
+  await page.keyboard.press('p');
+  const plasma = card(page, 'Plasma');
+  await expect(plasma.locator('[data-perf-badge]')).toBeVisible();
+  await expect(plasma.locator('[data-thumb-stall]')).toHaveCount(0);
+
+  engine.m1a.engine.stallNodeTap('c1', 'no_geometry');
+  const thumb = plasma.locator('[data-thumb-stall="no_geometry"]');
+  await expect(thumb).toBeVisible();
+  await expect(thumb).toHaveAccessibleName(/Node preview stalled: no stage layout for the thumbnail/);
+  await expect(thumb.getByText('preview stalled: no geometry')).toBeVisible();
+  await expect(plasma.locator('[data-perf-stall="no_geometry"]')).toHaveText('preview stalled: no geometry');
+  await expect(plasma.locator('[data-perf-badge]')).toHaveAttribute('aria-label', /; Node preview stalled: /);
+  // Only the stalled node says so.
+  await expect(page.locator('[data-thumb-stall]')).toHaveCount(1);
+
+  engine.m1a.engine.stallNodeTap('c1', null);
+  await expect(plasma.locator('[data-thumb-stall]')).toHaveCount(0);
+  await expect(plasma.locator('[data-perf-stall]')).toHaveCount(0);
+});
+
 test("the perf overlay draws the cost of a wire's hidden converter by its glyph (C1 §6.8)", async ({
   page,
   engine,

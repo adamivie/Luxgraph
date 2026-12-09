@@ -12,7 +12,8 @@
 //! | Texel kernels, mip chains, texture sampling (M1c-B1 §4) | GPU: kernels in the plan's Texels domain into `rgba16float` textures (or packed texels + copy), `GenerateMips` passes |
 //! | `comp.blend` | GPU `BlendPass` |
 //! | WGSL shader nodes (02 §10) | GPU: Field / Pixel shaders inside the fused kernels, Image shaders as `ImagePass`es ([`crate::gpu_shader`]) |
-//! | CPU-only nodes (`gen.fire`) | CPU partition of the instance ([`GraphRuntime::eval_partition`]), uploaded in the same tick (no latency); a GPU frame such a node reads is read back with one frame of latency (`W0502`) |
+//! | GPU-lowered CPU nodes (`gen.fire`) | GPU: a node pass ([`lux_render::gpu::fire_pass`]) over the node's per-pixel state (carried and remapped like kernel state); the control part (`CpuNode::prepare`) runs with the other control parts |
+//! | CPU-only nodes (none built in) | CPU partition of the instance ([`GraphRuntime::eval_partition`]), uploaded in the same tick (no latency); a GPU frame such a node reads is read back with one frame of latency (`W0502`) |
 //! | `node_tap` values (01-10) | read back from the device (pinned registers; one frame of latency), so a tap never moves an instance off the GPU; a tap whose primary instance does not play runs its preview instance in the same encoder |
 //! | Programs with no GPU lowering (no output, an effect input outside an insert chain, a failed build) | CPU ([`GraphRuntime::eval`]), output uploaded into the instance's exported frame |
 //! | Mixer control (solo, launches, fade) | CPU ([`MixerRt::update`]) |
@@ -34,8 +35,9 @@
 //! # Latency and determinism
 //!
 //! The master frame reaches the CPU through a [`ReadbackRing`] that never waits: in the live
-//! engine ([`Latency::Pipelined`]) the colour pass uses the newest completed download, which is
-//! normally the previous tick's master (one frame of latency, 01 §8.4); until a download of the
+//! engine ([`Latency::Pipelined`]) the colour pass uses the download submitted a fixed number of
+//! ticks earlier (1, or 2 while the GPU's completion needs it; 01 §8.4), and no GPU work is
+//! submitted while every download is still in flight (backpressure); until a download of the
 //! current epoch completes the last good frame is held (also across recompiles, see
 //! [`GpuShow::inherit_master`]). Offline renders and parity tests use [`Latency::Synchronous`]:
 //! the tick waits for its own download, so frame `k` of the GPU backend is frame `k` of the CPU
@@ -70,13 +72,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use lux_color::LimiterState;
 use lux_core::Diagnostic;
 use lux_core::rt::SlotState;
-use lux_core::time::Epoch;
+use lux_core::time::{Epoch, FrameIndex, MonoNs};
 use lux_graph::caps::{EngineCaps, GpuCaps};
 use lux_graph::feedback::{FEEDBACK_PLANES, SLOT_FEEDBACK};
 use lux_graph::fusion::{Domain, FusionPlan};
-use lux_graph::plan::{KernelArg, KernelOut, Lifetime, PlanInput, RenderPlan, ResourceDesc};
+use lux_graph::node::GpuLowering;
+use lux_graph::plan::{
+    KernelArg, KernelId, KernelOut, Lifetime, PlanInput, RenderPlan, ResourceDesc,
+};
 use lux_graph::program::{Step, ValueRef};
 use lux_graph::registry::BuiltinOp;
 use lux_graph::state::StateKey;
@@ -87,12 +93,14 @@ use lux_graph::{FrameCtx, FrameRef, GraphOwner, GraphProgram};
 use lux_mixer::gpu::{GpuStripTap, InsertRecorder, MixerFrames, MixerGpu, SourcePlanes};
 use lux_mixer::{MeterBlock, MixCx, MixerRt};
 use lux_model::doc::graph::SHADER_TYPE_PREFIX;
+use lux_output::OutputPlan;
 use lux_render::blend::Frame;
 use lux_render::gpu::arena::merge_requirements;
 use lux_render::gpu::blend_pass::{self, BlendPass, BlendPassDesc};
 use lux_render::gpu::executor::{
     FrameUniform, GpuGraphDesc, GpuGraphRuntime, IoRef, KernelBinding, PixelColumns,
 };
+use lux_render::gpu::fire_pass::FirePassDesc;
 use lux_render::gpu::frame::{GpuFrame, unpack_frame};
 use lux_render::gpu::readback::READBACK_DEPTH;
 use lux_render::gpu::remap::{StateGather, frame_gathers, upload_remap_table};
@@ -106,8 +114,10 @@ use lux_render::gpu::{
 use lux_render::{GraphRuntime, StateStore};
 use lux_stage::PixelRemap;
 
+use crate::gpu_color::{GpuColor, adopt_power, encoded_pixels};
 use crate::node_tap::NodeTapBinding;
 use crate::preview_bus::TRACK_SLOTS;
+use crate::preview_pack::{PackLayout, Packed, PreviewPack};
 use crate::show::CompiledShow;
 use crate::track_tap::TrackTapWriter;
 
@@ -205,6 +215,9 @@ pub struct GpuBuildCx<'a> {
     pub columns: PixelColumns,
     /// Per-pixel state remap of a topology change (`None` otherwise).
     pub remap: Option<&'a GpuRemap>,
+    /// `color.gpu_threshold` (04 §5.10): the colour pass runs on the GPU when the output plan
+    /// encodes more pixels than this ([`crate::gpu_color::DEFAULT_GPU_THRESHOLD`]).
+    pub color_threshold: u32,
 }
 
 /// What [`instance_kernels`] needs of [`GpuBuildCx`] (also used by [`probe`] with a scratch
@@ -534,6 +547,14 @@ pub enum GpuInstance {
     Upload,
 }
 
+/// Master readback entries: frames `k`, `k − 1` and `k − 2` in flight at 2 frames of latency,
+/// plus one so a late frame does not stop the next submit (backpressure, 01 §8.4).
+pub const MASTER_READBACK_DEPTH: usize = 4;
+
+/// Ticks at 2 frames of latency whose 1-frame-old download was already complete before the
+/// latency drops back to 1 (10 s at 60 Hz: one late frame raises it at once).
+pub const LATENCY_RELAX_TICKS: u32 = 600;
+
 /// Counters of the GPU path (diagnostics, tests).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GpuTickStats {
@@ -545,6 +566,178 @@ pub struct GpuTickStats {
     pub held: u64,
     /// Ticks skipped because the device is lost.
     pub lost: u64,
+    /// Ticks whose GPU work was not submitted because every master download was still in
+    /// flight (the GPU behind the grid by the readback depth; pipelined only).
+    pub behind: u64,
+    /// Ticks whose due master download (submitted `latency_frames` ticks earlier) had not
+    /// completed (pipelined only); each raises the latency to 2 frames.
+    pub late: u64,
+    /// Ticks that presented an output arena encoded on the GPU (04 §5.10; fresh or held,
+    /// this epoch's or one inherited from the previous epoch).
+    pub arena: u64,
+}
+
+/// Host-side wall time of the last [`GpuShow::render`] call, split by section
+/// (diagnostics; the bench reports it to locate where a slow tick spends its time).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuTickTiming {
+    /// ns per section, in [`GpuTickTiming::SECTIONS`] order.
+    pub phase_ns: [u32; lux_core::rt::stats::GPU_SECTIONS],
+    /// Compute dispatches recorded into the tick's command buffer.
+    pub dispatches: u32,
+    /// The GPU was behind: nothing was recorded or submitted this tick.
+    pub behind: bool,
+    /// Frames of readback latency this tick presented at (0: synchronous).
+    pub latency_frames: u8,
+    /// Compute passes recorded into the tick's command buffer.
+    pub passes: u32,
+    /// Downloads of the presented frame's ring (the arena while the GPU colour path encodes,
+    /// else the master) first seen complete this tick, by ticks since their submit
+    /// (`[1, 2, 3, ≥4]`; pipelined only). Observed at the tick's poll, before its submit.
+    pub done_age: [u8; 4],
+}
+
+impl GpuTickTiming {
+    /// Section names: CPU controls and instance setup; the non-blocking device poll (map
+    /// callbacks, completed submissions retired) with the backpressure and completion
+    /// checks; command-encoder creation; recording
+    /// (graphs, mixer, readback copies); queue submit (plus the wait when synchronous);
+    /// download consume, unpack, meters and taps. Then three parts of `consume`: the copies
+    /// out of the mapped staging buffers (the master, the GPU colour path's arena and the
+    /// GPU-packed master preview, whichever were delivered), their unmaps, and the master's
+    /// unpack into the CPU master (zero on a tick that delivered no master).
+    pub const SECTIONS: [&'static str; lux_core::rt::stats::GPU_SECTIONS] = [
+        "controls",
+        "poll",
+        "encoder",
+        "record",
+        "submit",
+        "consume",
+        "consume.copy",
+        "consume.unmap",
+        "consume.unpack",
+    ];
+}
+
+/// `LUX_GPU_SPLIT_PROFILE=1` (diagnostics, never a measured run): where a tick's GPU time
+/// goes on an adapter without timestamp queries. Each tick submits an empty command buffer
+/// (the round-trip floor), then every graph instance, the mixer (with its inserts and the
+/// master epilogue) and the GPU colour path as separate command buffers, waiting for each;
+/// the host times from submit to completion are logged every [`SplitProfile::EVERY`] ticks
+/// as median / p90 per segment, with its dispatches. Subtract the empty round trip.
+#[derive(Debug)]
+struct SplitProfile {
+    /// Segment names: `empty`, `instance <i>`…, `mixer`, `colour`.
+    names: Vec<String>,
+    /// Per segment: (ms, dispatches) samples since the last log.
+    samples: Vec<Vec<(f64, u32)>>,
+    ticks: u32,
+}
+
+impl SplitProfile {
+    const EVERY: u32 = 240;
+
+    fn from_env(instances: usize) -> Option<Self> {
+        if std::env::var("LUX_GPU_SPLIT_PROFILE").ok().as_deref() != Some("1") {
+            return None;
+        }
+        let mut names = vec!["empty".to_owned()];
+        names.extend((0..instances).map(|i| format!("instance {i}")));
+        names.push("mixer".to_owned());
+        names.push("colour".to_owned());
+        let samples = vec![Vec::new(); names.len()];
+        tracing::warn!(
+            "LUX_GPU_SPLIT_PROFILE=1: every GPU tick is split and waited on (diagnostics)"
+        );
+        Some(Self {
+            names,
+            samples,
+            ticks: 0,
+        })
+    }
+
+    fn add(&mut self, segment: usize, t: Option<std::time::Duration>, dispatches: u32) {
+        if let (Some(t), Some(v)) = (t, self.samples.get_mut(segment)) {
+            v.push((t.as_secs_f64() * 1e3, dispatches));
+        }
+    }
+
+    fn tick(&mut self, pixels: u32) {
+        self.ticks += 1;
+        if !self.ticks.is_multiple_of(Self::EVERY) {
+            return;
+        }
+        let mut line = format!("gpu split profile ({pixels} px, {} ticks):", Self::EVERY);
+        for (name, v) in self.names.iter().zip(&mut self.samples) {
+            if v.is_empty() {
+                continue;
+            }
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize].0;
+            let d = v[v.len() / 2].1;
+            line.push_str(&format!(
+                " | {name}: {:.3} / {:.3} ms, {d} disp",
+                q(0.5),
+                q(0.9)
+            ));
+            v.clear();
+        }
+        tracing::info!("{line}");
+    }
+}
+
+/// The device's submit thread for a pipelined show (`LUX_GPU_SUBMIT_THREAD=0`: inline submits,
+/// diagnostics; never with `LUX_GPU_SPLIT_PROFILE=1`, whose ticks wait for each segment).
+fn submit_thread(
+    ctx: &Arc<GpuContext>,
+    latency: Latency,
+) -> Option<Arc<lux_render::gpu::Submitter>> {
+    let env = |k: &str| std::env::var(k).ok();
+    if latency != Latency::Pipelined
+        || env("LUX_GPU_SUBMIT_THREAD").as_deref() == Some("0")
+        || env("LUX_GPU_SPLIT_PROFILE").as_deref() == Some("1")
+    {
+        return None;
+    }
+    let s = ctx.submitter();
+    if s.is_none() {
+        tracing::warn!("GPU submit thread could not be started; submitting on Render");
+    }
+    s
+}
+
+/// Master downloads that completed since the last call (seen after this tick's poll), by
+/// ticks since their submit: `[1, 2, 3, ≥4]` ([`GpuTickTiming::done_age`]). Downloads complete
+/// in issue order; `observed` is the newest issue number seen complete or already consumed.
+fn observe_completions(
+    ring: &ReadbackRing,
+    observed: &mut u64,
+    delivered: u64,
+    submit_tick: &[u64; 16],
+    tick_no: u64,
+) -> [u8; 4] {
+    let mut ages = [0u8; 4];
+    while *observed < ring.last_seq() {
+        let s = *observed + 1;
+        if s > delivered && !ring.is_mapped(s) {
+            break;
+        }
+        *observed = s;
+        if s <= delivered {
+            // Consumed before an observation could see it: age unknown.
+            continue;
+        }
+        let at = submit_tick.get((s % 16) as usize).copied().unwrap_or(0);
+        let age = tick_no.saturating_sub(at).clamp(1, 4);
+        if let Some(a) = ages.get_mut(usize::try_from(age - 1).unwrap_or(3)) {
+            *a = a.saturating_add(1);
+        }
+    }
+    ages
+}
+
+fn ns_since(t: std::time::Instant) -> u32 {
+    u32::try_from(t.elapsed().as_nanos()).unwrap_or(u32::MAX)
 }
 
 /// The GPU half of one epoch (see the module docs).
@@ -561,7 +754,25 @@ pub struct GpuShow {
     master: Frame,
     have_master: bool,
     latency: Latency,
+    /// Pipelined: frames between the tick that submits a master and the tick that presents
+    /// it (1 or 2, adaptive; see [`GpuShow::render`]).
+    latency_frames: u64,
+    /// Issue number of the newest master download presented.
+    delivered_seq: u64,
+    /// Consecutive ticks at 2 frames whose 1-frame-old download was already complete.
+    early_streak: u32,
+    /// Render ticks so far (completion ages, [`GpuTickTiming::done_age`]).
+    tick_no: u64,
+    /// Tick of each master download's submit, by issue number modulo the array length (longer
+    /// than any readback ring).
+    submit_tick: [u64; 16],
+    /// Newest issue number seen complete (or already consumed).
+    observed_seq: u64,
     needed: Box<[bool]>,
+    /// Instances whose exported frame is transparent black and has not been written since:
+    /// an instance that does not run is cleared once, not every tick (a 1 M-pixel frame is
+    /// 12 MB of writes).
+    blank: Box<[bool]>,
     /// `node_tap` bindings (bits, [`crate::node_tap::binding_bit`]) whose primary instance ran
     /// this tick, and those whose preview instance ran in its place (01-10; see
     /// [`GpuShow::tap_marks`]).
@@ -577,15 +788,164 @@ pub struct GpuShow {
     /// Track preview taps (M1c A2 E7): strip outputs downloaded for `tap: "track"` streams.
     taps: TrackTaps,
     stats: GpuTickStats,
+    tick_timing: GpuTickTiming,
     /// Per-pixel state and feedback-frame gathers of a topology change, recorded once at the
     /// start of the first tick (see the module docs).
     gathers: Box<[StateGather]>,
     gathers_pending: bool,
     /// Timestamp queries of this epoch (`None` without `TIMESTAMP_QUERY`; M1c-C1 X5).
     timer: Option<GpuTimer>,
+    /// The tick's storage-buffer clears and copies as dispatches in its shared compute pass,
+    /// not blit encoders (`None` when the device rejected the kernels: blit commands).
+    buffer_ops: Option<lux_render::gpu::buffer_ops::BufferOps>,
+    /// Diagnostics only (`LUX_GPU_SPLIT_PROFILE=1`): every tick is split into one blocking
+    /// submit per segment, timed (see [`SplitProfile`]). Never set by a measured run.
+    split: Option<SplitProfile>,
+    /// Pipelined: the device's submit thread, which submits the tick's command buffer and
+    /// polls the device (Render never waits in `submit` or `poll`; `None`: inline).
+    submitter: Option<Arc<lux_render::gpu::Submitter>>,
+    /// The GPU colour path (04 §5.10; `None` below `color.gpu_threshold` or when the plan
+    /// keeps the CPU colour pass).
+    color: Option<Box<ColorPath>>,
+    /// The GPU-packed master preview (`None` when the device rejected it: the f32 master
+    /// then feeds the preview).
+    pack: Option<PreviewPack>,
+    /// Master readback tag: bumped whenever master downloads restart after a pause, so a
+    /// download older than the arenas presented meanwhile is never presented.
+    master_gen: u64,
+    /// Master downloads were issued last tick.
+    master_issuing: bool,
+    /// Download the master every tick even while the arena is presented (offline renders,
+    /// whose callers read [`GpuShow::master`]).
+    master_wanted: bool,
+    /// The previous epoch's newest arena, presented with its own plan and epoch until this
+    /// epoch's first download (no black flash across a swap; 04 §5.10 ERRATA E7).
+    inherited: InheritedArena,
+    /// What the last tick presented.
+    source: Source,
     /// Kept alive with the bind groups that reference them.
     _columns: PixelColumns,
     _masks: Box<[wgpu::Buffer]>,
+}
+
+/// The GPU colour path of one epoch: the kernels, the arena readback ring and its generation
+/// bookkeeping.
+#[derive(Debug)]
+struct ColorPath {
+    color: GpuColor,
+    ring: ReadbackRing,
+    /// The newest consumed readback: the arena, then the limiter's gains.
+    scratch: Box<[u8]>,
+    /// Readback tag, bumped whenever arena downloads restart after a pause.
+    tag: u64,
+    /// Arena downloads were issued last tick.
+    issuing: bool,
+    /// An arena of the current tag was consumed (`scratch` holds it).
+    ok: bool,
+    /// Issue number of the newest arena download delivered (fixed latency, see
+    /// [`deliver_at_latency`]).
+    delivered_seq: u64,
+    /// Tick of each arena download's submit, by issue number modulo the array length
+    /// ([`GpuTickTiming::done_age`]).
+    submit_tick: [u64; 16],
+    /// Newest arena issue number seen complete (or already consumed).
+    observed_seq: u64,
+}
+
+/// Outcome of [`deliver_at_latency`] for one ring and tick.
+#[derive(Copy, Clone, Debug, Default)]
+struct Delivery {
+    /// A download was delivered into the scratch.
+    got: bool,
+    /// The due download (issued `latency` ticks ago) had not completed.
+    late: bool,
+    /// The download issued one tick ago has already completed.
+    next_mapped: bool,
+}
+
+/// Delivers the download issued `latency` ticks ago from `ring` (or the newest completed one
+/// before it), tracking the newest delivered issue number in `delivered` (01 §8.4 fixed
+/// readback latency). Newer completed downloads wait their turn. RT-safe.
+fn deliver_at_latency(
+    ring: &mut ReadbackRing,
+    tag: Epoch,
+    dst: &mut [u8],
+    delivered: &mut u64,
+    latency: u64,
+) -> Delivery {
+    let last = ring.last_seq();
+    let target = last.saturating_sub(latency);
+    let next_mapped = ring.is_mapped(last.saturating_sub(1));
+    let got = ring.try_consume_upto(tag, target, dst);
+    let due = target > *delivered;
+    if let Some(seq) = got {
+        *delivered = seq;
+    }
+    Delivery {
+        got: got.is_some(),
+        late: due && got != Some(target),
+        next_mapped,
+    }
+}
+
+/// An output arena carried over from the previous epoch (see [`GpuShow::inherit_master`]).
+#[derive(Debug, Default)]
+struct InheritedArena {
+    bytes: Box<[u8]>,
+    written: Box<[bool]>,
+    plan: Option<Arc<OutputPlan>>,
+    epoch: Epoch,
+    valid: bool,
+}
+
+/// The source of the frame a tick presents.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum Source {
+    /// The CPU master frame (encoded by the CPU colour pass).
+    #[default]
+    Master,
+    /// This epoch's GPU-encoded arena.
+    Arena,
+    /// The previous epoch's arena.
+    Inherited,
+}
+
+/// The GPU colour path inputs of one tick (see [`GpuTick::color`]).
+#[derive(Debug)]
+pub struct ColorTick<'a> {
+    /// Encode on the GPU when the epoch has a colour path. `false` while something the CPU
+    /// colour pass applies to the master planes is active (test-pattern / identify overlays):
+    /// the master is then downloaded and encoded on the CPU.
+    pub on: bool,
+    /// The CPU master frame is wanted this tick (master preview subscribers).
+    pub want_master: bool,
+    /// The power limiter (04 §6.3), shared with the CPU colour pass: its gains are uploaded
+    /// when the GPU path takes over and read back while the GPU arena is presented.
+    pub limiter: &'a mut LimiterState,
+    /// Frame time step in seconds (limiter release).
+    pub dt: f32,
+}
+
+/// An output arena encoded on the GPU, with the plan and epoch it was encoded for.
+#[derive(Copy, Clone, Debug)]
+pub struct ArenaOut<'a> {
+    /// `plan.arena_bytes` bytes.
+    pub bytes: &'a [u8],
+    /// Devices written (as the CPU colour pass would mark them).
+    pub written: &'a [bool],
+    /// The plan the arena was encoded for.
+    pub plan: &'a Arc<OutputPlan>,
+    /// Its epoch (the previous epoch's for an inherited arena, ERRATA E7).
+    pub epoch: Epoch,
+}
+
+/// What [`GpuShow::render`] presents.
+#[derive(Copy, Clone, Debug)]
+pub enum GpuOut<'a> {
+    /// The master frame: the CPU colour pass encodes it.
+    Master(FrameRef<'a>),
+    /// An arena the GPU colour path encoded: published as is.
+    Arena(ArenaOut<'a>),
 }
 
 /// Per-tick inputs of [`GpuShow::render`] (split borrows of the Render state).
@@ -614,6 +974,12 @@ pub struct GpuTick<'a, 'f> {
     /// Time this tick's kernels with timestamp queries (a `telemetry_frames` subscriber wants
     /// node timings; M1c-C1 X5): the frame index to tag the timing with.
     pub timed: Option<u64>,
+    /// The GPU colour path inputs (04 §5.10).
+    pub color: ColorTick<'a>,
+    /// The master preview packed on the GPU this tick ([`crate::preview_pack`]): the layout
+    /// the master `pixels` streams want, and the frame and time to tag it with. `None`: not
+    /// due, or no stream the packer serves.
+    pub preview_pack: Option<(PackLayout, FrameIndex, MonoNs)>,
 }
 
 impl std::fmt::Debug for GpuTick<'_, '_> {
@@ -680,6 +1046,12 @@ impl GpuShow {
         self.stats
     }
 
+    /// Host-side section timing of the last tick.
+    #[must_use]
+    pub fn tick_timing(&self) -> GpuTickTiming {
+        self.tick_timing
+    }
+
     /// Per-pixel state gathers this half carries (`0` unless it was built for a topology
     /// change with remapped GPU state; a feedback frame counts two, one per plane), and
     /// whether they are still to be recorded.
@@ -713,11 +1085,53 @@ impl GpuShow {
         self.master.view()
     }
 
-    /// Adopts the master frame of the previous epoch until this epoch's first download
-    /// completes, so a recompile never flashes black (Render, tick step 0; bounded copy, no
-    /// allocation).
-    pub fn inherit_master(&mut self, prev: &Self) {
-        if !prev.have_master || self.have_master {
+    /// True if this epoch encodes its output on the GPU when nothing forces the CPU colour
+    /// pass (04 §5.10).
+    #[must_use]
+    pub fn has_gpu_color(&self) -> bool {
+        self.color.is_some()
+    }
+
+    /// Downloads the master every tick even while the GPU arena is presented (offline renders,
+    /// whose callers read [`GpuShow::master`]).
+    pub fn set_master_wanted(&mut self, wanted: bool) {
+        self.master_wanted = wanted;
+    }
+
+    /// Adopts what the previous epoch presented until this epoch's first download completes,
+    /// so a recompile never flashes black (Render, tick step 0; bounded copy or buffer swap,
+    /// no allocation): its master frame, or its GPU-encoded arena, which is then presented
+    /// with the previous plan and epoch (04 §5.10, ERRATA E7). `prev` is retired afterwards.
+    pub fn inherit_master(&mut self, prev: &mut Self) {
+        // The readback latency the device needed carries over (a recompile does not make the
+        // GPU faster).
+        self.latency_frames = prev.latency_frames;
+        if self.have_master || self.inherited.valid {
+            return;
+        }
+        match prev.source {
+            Source::Arena => {
+                if let Some(c) = prev.color.as_mut().filter(|c| c.ok) {
+                    std::mem::swap(&mut self.inherited.bytes, &mut c.scratch);
+                    c.color.swap_written(&mut self.inherited.written);
+                    // Refcount bump (`prev`'s plan stays referenced by `prev`, retired to
+                    // Control; a fresh epoch holds no inherited plan to release here).
+                    self.inherited.plan = Some(Arc::clone(c.color.plan()));
+                    self.inherited.epoch = prev.epoch;
+                    self.inherited.valid = true;
+                    self.source = Source::Inherited;
+                    c.ok = false;
+                    return;
+                }
+            }
+            Source::Inherited if prev.inherited.valid => {
+                std::mem::swap(&mut self.inherited, &mut prev.inherited);
+                self.source = Source::Inherited;
+                return;
+            }
+            _ => {}
+        }
+        if !prev.have_master {
             return;
         }
         let src = prev.master.view();
@@ -731,17 +1145,55 @@ impl GpuShow {
         self.have_master = true;
     }
 
+    /// What the last tick presented (see [`GpuOut`]).
+    #[must_use]
+    pub fn output(&self) -> GpuOut<'_> {
+        match self.source {
+            Source::Arena => {
+                if let Some(c) = self.color.as_ref() {
+                    let plan = c.color.plan();
+                    if let Some(bytes) = c.scratch.get(..plan.arena_bytes as usize) {
+                        return GpuOut::Arena(ArenaOut {
+                            bytes,
+                            written: c.color.written(),
+                            plan,
+                            epoch: self.epoch,
+                        });
+                    }
+                }
+            }
+            Source::Inherited => {
+                if let Some(plan) = self.inherited.plan.as_ref()
+                    && let Some(bytes) = self.inherited.bytes.get(..plan.arena_bytes as usize)
+                {
+                    return GpuOut::Arena(ArenaOut {
+                        bytes,
+                        written: &self.inherited.written,
+                        plan,
+                        epoch: self.inherited.epoch,
+                    });
+                }
+            }
+            Source::Master => {}
+        }
+        GpuOut::Master(self.master.view())
+    }
+
     /// One Render tick on the GPU (tick steps 4–6): control parts on the CPU, kernels, mixer
     /// and epilogue recorded into one encoder, one submit, master download. Returns the
-    /// master frame the colour pass must use (the newest completed download, or the held
-    /// frame). RT-safe: no allocation in our code.
-    pub fn render(&mut self, t: GpuTick<'_, '_>) -> FrameRef<'_> {
+    /// frame to present: the master frame the CPU colour pass must encode, or an output arena
+    /// the GPU colour path encoded (the newest completed download, or the held one; see
+    /// [`GpuOut`]). RT-safe: no allocation in our code.
+    pub fn render(&mut self, t: GpuTick<'_, '_>) -> GpuOut<'_> {
+        self.tick_no += 1;
         if self.ctx.is_lost() {
             // Hold the last good frame; Control recompiles for the CPU (01 §8.4).
             self.stats.lost += 1;
             self.stats.held += 1;
-            return self.master.view();
+            self.tick_timing = GpuTickTiming::default();
+            return self.output();
         }
+        let t_start = std::time::Instant::now();
         let GpuTick {
             runtimes,
             store,
@@ -754,12 +1206,20 @@ impl GpuShow {
             taps,
             taps_wanted,
             timed,
+            color: ctick,
+            preview_pack,
         } = t;
 
         // Mixer control step: which instances play this tick, and the mixer uniforms.
         mixer.update(mix, slots);
         let queue = &self.ctx.queue;
-        self.mixer.prepare(queue, mixer, slots);
+        // The previous tick's command buffer has not reached the driver yet (the submit
+        // thread is stuck in `submit`): this tick writes nothing to the queue (its writes
+        // would execute before that command buffer) and records nothing (`behind` below).
+        let handoff_busy = self.submitter.as_ref().is_some_and(|s| s.busy());
+        if !handoff_busy {
+            self.mixer.prepare(queue, mixer, slots);
+        }
         self.needed.fill(false);
         for i in self.mixer.running_inserts() {
             if let Some(n) = self.needed.get_mut(i as usize) {
@@ -827,6 +1287,8 @@ impl GpuShow {
                 GpuInstance::Upload => {
                     if let Some(exported) = self.arena.exported.get(i) {
                         match rt.eval(fx, store, pool) {
+                            // Not uploaded: this tick records nothing (behind).
+                            Some(_) if handoff_busy => {}
                             Some(f) => exported.upload_view(queue, f),
                             None => {
                                 // No output: transparent black (cleared in the encoder below).
@@ -840,94 +1302,383 @@ impl GpuShow {
             }
         }
 
-        // One encoder: state gathers (first tick only), graphs, mixer (with its inserts) +
-        // epilogue, downloads (D7).
-        let timer = match (timed, self.timer.as_mut()) {
-            (Some(frame), Some(t)) => {
-                t.poll();
-                t.begin(frame);
-                Some(t)
-            }
-            _ => None,
-        };
-        let mut enc = FrameEncoder::timed(&self.ctx.device, timer);
-        if self.gathers_pending {
-            for g in &self.gathers {
-                g.record(&mut enc);
-            }
-            self.gathers_pending = false;
+        // Backpressure (01 §8.4): when the GPU has not finished any of the frames in flight
+        // (every master readback entry pending), submitting another would only queue it behind
+        // them — the queue would grow until the driver blocks `submit` (seen on the macOS
+        // runner's paravirtual GPU: a 16 ms median submit, and 4 fresh frames/s because each
+        // download waited behind the whole queue). Nothing is recorded
+        // this tick: the CPU side above has advanced, the GPU-side state advances on the next
+        // submitted tick, and the newest completed download (or the held frame) is presented.
+        let t_cpu = std::time::Instant::now();
+        // Which downloads this tick needs (04 §5.10). The GPU arena replaces the master
+        // download unless the CPU colour pass must run (`ctick.on == false`), the master is
+        // wanted, or no arena has arrived yet; arena downloads continue until a master
+        // arrives, so switching either way presents the other source meanwhile.
+        let color_on = ctick.on && self.color.is_some();
+        let arena_ok = self.color.as_ref().is_some_and(|c| c.ok);
+        let issue_master = !color_on || ctick.want_master || self.master_wanted || !arena_ok;
+        let issue_color = self.color.is_some() && (color_on || !self.have_master);
+        if issue_master && !self.master_issuing {
+            // Downloads restart: the CPU master is older than what was presented meanwhile,
+            // and downloads issued before the pause are not due (fixed latency).
+            self.master_gen += 1;
+            self.have_master = false;
+            self.delivered_seq = self.ring.last_seq();
         }
-        for (i, inst) in self.instances.iter_mut().enumerate() {
-            if self.is_insert.get(i).copied().unwrap_or(false) {
-                continue;
+        self.master_issuing = issue_master;
+        if let Some(c) = self.color.as_mut() {
+            if issue_color && !c.issuing {
+                c.tag += 1;
+                c.ok = false;
+                c.delivered_seq = c.ring.last_seq();
+                // The CPU limiter ran meanwhile: the GPU limiter continues from its gains.
+                c.color.request_gain_upload();
             }
-            let needed = self.needed.get(i).copied().unwrap_or(false);
-            enc.instance = u32::try_from(i).unwrap_or(UNTRACKED);
-            match inst {
-                GpuInstance::Kernels(g) if needed => g.record(&mut enc),
-                GpuInstance::Upload if needed => {}
-                _ => {
-                    if let Some(f) = self.arena.exported.get(i) {
-                        enc.clear_buffer(&f.rgbw);
-                        enc.clear_buffer(&f.alpha);
+            c.issuing = issue_color;
+        }
+        let behind = handoff_busy
+            || self.latency == Latency::Pipelined && !self.gathers_pending && {
+                if self.submitter.is_none() {
+                    let device = &self.ctx.device;
+                    driver(|| {
+                        // Runs the map callbacks of finished frames; errors mean the device is
+                        // lost. With a submit thread, that thread polls.
+                        let _ = device.poll(wgpu::PollType::Poll);
+                    });
+                }
+                (issue_master && self.ring.all_pending())
+                    || (issue_color && self.color.as_ref().is_some_and(|c| c.ring.all_pending()))
+            };
+        let done_age = if self.latency == Latency::Pipelined {
+            let master = observe_completions(
+                &self.ring,
+                &mut self.observed_seq,
+                self.delivered_seq,
+                &self.submit_tick,
+                self.tick_no,
+            );
+            let arena = self.color.as_mut().map(|c| {
+                observe_completions(
+                    &c.ring,
+                    &mut c.observed_seq,
+                    c.delivered_seq,
+                    &c.submit_tick,
+                    self.tick_no,
+                )
+            });
+            match arena {
+                // The ring that feeds the presented frame (as for the readback latency).
+                Some(a) if issue_color && color_on => a,
+                _ => master,
+            }
+        } else {
+            [0; 4]
+        };
+        let t_polled = std::time::Instant::now();
+        let (mut dispatches, mut passes, mut t_encoder, mut t_record) = (0, 0, t_polled, t_polled);
+        if behind {
+            self.stats.behind += 1;
+        } else {
+            // One encoder: state gathers (first tick only), graphs, mixer (with its inserts) +
+            // epilogue, downloads (D7).
+            let timer = match (timed, self.timer.as_mut()) {
+                // A split tick is never timed (its timestamps would span command buffers).
+                (Some(frame), Some(t)) if self.split.is_none() => {
+                    t.poll();
+                    t.begin(frame);
+                    Some(t)
+                }
+                _ => None,
+            };
+            let mut enc = FrameEncoder::timed(&self.ctx.device, timer);
+            if let Some(ops) = self.buffer_ops.as_mut() {
+                enc = enc.with_buffer_ops(ops);
+            }
+            if let Some(sp) = self.split.as_mut() {
+                sp.add(0, enc.split(queue), 0);
+            }
+            t_encoder = std::time::Instant::now();
+            if self.gathers_pending {
+                for g in &self.gathers {
+                    g.record(&mut enc);
+                }
+                self.gathers_pending = false;
+            }
+            for (i, inst) in self.instances.iter_mut().enumerate() {
+                if self.is_insert.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let needed = self.needed.get(i).copied().unwrap_or(false);
+                let Some(blank) = self.blank.get_mut(i) else {
+                    continue;
+                };
+                enc.instance = u32::try_from(i).unwrap_or(UNTRACKED);
+                match inst {
+                    GpuInstance::Kernels(g) if needed => {
+                        let d0 = enc.dispatches;
+                        g.record(&mut enc);
+                        *blank = false;
+                        if let Some(sp) = self.split.as_mut() {
+                            let d = enc.dispatches - d0;
+                            sp.add(1 + i, enc.split(queue), d);
+                        }
+                    }
+                    GpuInstance::Upload if needed => *blank = false,
+                    _ if *blank => {}
+                    _ => {
+                        if let Some(f) = self.arena.exported.get(i) {
+                            enc.clear_buffer(&f.rgbw);
+                            enc.clear_buffer(&f.alpha);
+                        }
+                        *blank = true;
                     }
                 }
             }
-        }
-        enc.instance = UNTRACKED;
-        if let Some(w) = track_taps.as_deref() {
-            self.taps.assign(w, fx.time.dt);
-        }
-        self.mixer.record_tapped(
-            &mut enc,
-            &mut InsertKernels {
-                instances: &mut self.instances,
-                needed: &self.needed,
-            },
-            &mut self.taps.recorder(),
-        );
-        if let Some(out) = self.mixer.output() {
-            self.ring.issue_frame(&mut enc.encoder, out, self.epoch);
-        }
-        if let (Some(ring), Some(buf)) = (self.meter_ring.as_mut(), self.mixer.meter_buffer()) {
-            ring.issue(&mut enc.encoder, buf, self.epoch);
-        }
-        enc.submit(queue);
-        self.stats.submitted += 1;
-        if self.latency == Latency::Synchronous {
-            let device = &self.ctx.device;
-            driver(|| {
-                // A loss surfaces through the lost callback; the frame is then held.
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            });
+            enc.instance = UNTRACKED;
+            if let Some(w) = track_taps.as_deref() {
+                self.taps.assign(w, fx.time.dt);
+            }
+            let d0 = enc.dispatches;
+            self.mixer.record_tapped(
+                &mut enc,
+                &mut InsertKernels {
+                    instances: &mut self.instances,
+                    needed: &self.needed,
+                },
+                &mut self.taps.recorder(),
+            );
+            if let Some(sp) = self.split.as_mut() {
+                let d = enc.dispatches - d0;
+                sp.add(1 + self.instances.len(), enc.split(queue), d);
+            }
+            if let Some(out) = self.mixer.output() {
+                if issue_master {
+                    self.ring
+                        .issue_frame(enc.encoder(), out, Epoch(self.master_gen));
+                    let seq = self.ring.last_seq();
+                    if let Some(slot) = self.submit_tick.get_mut((seq % 16) as usize) {
+                        *slot = self.tick_no;
+                    }
+                }
+                if issue_color && let Some(c) = self.color.as_mut() {
+                    // 04 §5.10: pass A, limiter, pass B after the master is final, then the
+                    // arena (and the limiter state) download.
+                    ctick.limiter.adopt(&c.color.plan().power);
+                    let d0 = enc.dispatches;
+                    c.color
+                        .record(&mut enc, queue, slots, ctick.dt, ctick.limiter);
+                    if let Some(sp) = self.split.as_mut() {
+                        let d = enc.dispatches - d0;
+                        sp.add(2 + self.instances.len(), enc.split(queue), d);
+                    }
+                    let (arena, gains) = c.color.readback_sources();
+                    let tag = Epoch(c.tag);
+                    if c.color.estimates() {
+                        c.ring.issue_two(
+                            enc.encoder(),
+                            (arena, arena.size()),
+                            (gains, c.color.power_bytes()),
+                            tag,
+                        );
+                    } else {
+                        c.ring.issue(enc.encoder(), arena, tag);
+                    }
+                    let seq = c.ring.last_seq();
+                    if let Some(slot) = c.submit_tick.get_mut((seq % 16) as usize) {
+                        *slot = self.tick_no;
+                    }
+                }
+                if let (Some((layout, frame, time)), Some(p)) = (preview_pack, self.pack.as_mut()) {
+                    // The master preview in its wire format, from the final master.
+                    p.record(&mut enc, queue, layout, frame, time);
+                }
+            }
+            if let (Some(ring), Some(buf)) = (self.meter_ring.as_mut(), self.mixer.meter_buffer()) {
+                ring.issue(enc.encoder(), buf, self.epoch);
+            }
+            dispatches = enc.dispatches;
+            passes = enc.passes;
+            if let Some(sp) = self.split.as_mut() {
+                sp.tick(self.pixels);
+            }
+            t_record = std::time::Instant::now();
+            match self.submitter.as_ref() {
+                Some(s) => {
+                    if let Err(cb) = s.submit(enc.finish(queue)) {
+                        // The thread cannot take it: submit here.
+                        driver(|| queue.submit(Some(cb)));
+                    }
+                }
+                None => enc.submit(queue),
+            }
+            self.stats.submitted += 1;
+            if self.latency == Latency::Synchronous {
+                let device = &self.ctx.device;
+                driver(|| {
+                    // A loss surfaces through the lost callback; the frame is then held.
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                });
+            }
         }
 
-        // Newest completed download → CPU master (else hold).
-        let mut consumed = self.ring.try_consume(self.epoch, &mut self.scratch);
-        if self.latency == Latency::Synchronous {
+        let t_submit = std::time::Instant::now();
+        // Completed downloads → CPU master / arena (else hold). Pipelined, at a fixed latency of
+        // L frames: the download submitted L ticks ago (01 §8.4 `gpu.readback_latency_frames`),
+        // so frames arrive at an even cadence instead of alternating between 1 and 2 frames
+        // old with the GPU's completion jitter (a held tick, then two arrivals, one discarded).
+        // L starts at 1; a due download of the ring that feeds the presented frame (the arena
+        // while the GPU colour path encodes, else the master) that has not completed raises it
+        // to 2 at once, and it returns to 1 after LATENCY_RELAX_TICKS ticks in which that
+        // ring's 1-frame-old download was always already complete. A ring not issued this tick
+        // is drained (newest completed). Synchronous: this tick's own downloads.
+        let master_tag = Epoch(self.master_gen);
+        let arena_primary = issue_color && color_on;
+        let latency = self.latency_frames;
+        let pipelined = self.latency == Latency::Pipelined;
+        let mut adapt = Delivery::default();
+        let mut consumed = if pipelined && issue_master {
+            let d = deliver_at_latency(
+                &mut self.ring,
+                master_tag,
+                &mut self.scratch,
+                &mut self.delivered_seq,
+                latency,
+            );
+            if !arena_primary {
+                adapt = d;
+            }
+            d.got
+        } else {
+            self.ring.try_consume(master_tag, &mut self.scratch)
+        };
+        let mut arena = match self.color.as_mut() {
+            Some(c) if pipelined && issue_color => {
+                let d = deliver_at_latency(
+                    &mut c.ring,
+                    Epoch(c.tag),
+                    &mut c.scratch,
+                    &mut c.delivered_seq,
+                    latency,
+                );
+                if arena_primary {
+                    adapt = d;
+                }
+                d.got
+            }
+            Some(c) => c.ring.try_consume(Epoch(c.tag), &mut c.scratch),
+            None => false,
+        };
+        if pipelined && !behind {
+            if latency == 2 {
+                if adapt.next_mapped {
+                    self.early_streak += 1;
+                } else {
+                    self.early_streak = 0;
+                }
+            }
+            if adapt.late {
+                self.stats.late += 1;
+                self.latency_frames = 2;
+                self.early_streak = 0;
+            } else if self.latency_frames == 2 && self.early_streak >= LATENCY_RELAX_TICKS {
+                self.latency_frames = 1;
+                self.early_streak = 0;
+            }
+        }
+        if self.latency == Latency::Synchronous && !behind {
             // On a shared device another thread's `poll` may be running our map callback when
             // our wait returns; offline rendering may block, so wait until it has run.
             let device = &self.ctx.device;
             let mut tries = 0u32;
-            while !consumed && tries < SYNC_CONSUME_TRIES && !self.ctx.is_lost() {
+            while ((issue_master && !consumed) || (issue_color && !arena))
+                && tries < SYNC_CONSUME_TRIES
+                && !self.ctx.is_lost()
+            {
                 std::thread::yield_now();
                 driver(|| {
                     let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 });
-                consumed = self.ring.try_consume(self.epoch, &mut self.scratch);
+                if !consumed {
+                    consumed = self.ring.try_consume(master_tag, &mut self.scratch);
+                }
+                if !arena {
+                    arena = self
+                        .color
+                        .as_mut()
+                        .is_some_and(|c| c.ring.try_consume(Epoch(c.tag), &mut c.scratch));
+                }
                 tries += 1;
             }
         }
+        // Host time of this tick's deliveries out of the mapped staging buffers, `[copy,
+        // unmap]`: the master and, on the GPU colour path, the arena (which needs no unpack).
+        // Both rings are consumed every tick, so neither reports a stale delivery.
+        let mut copy_unmap = self.ring.last_consume_ns();
+        if let Some(c) = self.color.as_ref() {
+            let [copy, unmap] = c.ring.last_consume_ns();
+            copy_unmap[0] = copy_unmap[0].saturating_add(copy);
+            copy_unmap[1] = copy_unmap[1].saturating_add(unmap);
+        }
+        // The packed master preview (taken by Render after the tick, `take_packed`).
+        if let Some(p) = self.pack.as_mut() {
+            let [copy, unmap] = p.poll();
+            copy_unmap[0] = copy_unmap[0].saturating_add(copy);
+            copy_unmap[1] = copy_unmap[1].saturating_add(unmap);
+        }
+        let t_unpack = std::time::Instant::now();
+        let mut unpack_ns = 0;
         if consumed {
             unpack_frame(
                 &self.scratch,
                 self.pixels as usize,
                 &mut self.master.view_mut(),
             );
+            unpack_ns = ns_since(t_unpack);
             self.have_master = true;
+        }
+        if arena && let Some(c) = self.color.as_mut() {
+            c.ok = true;
+        }
+        let arena_ok = self.color.as_ref().is_some_and(|c| c.ok);
+        let source = if color_on && arena_ok {
+            Source::Arena
+        } else if self.have_master {
+            Source::Master
+        } else if arena_ok {
+            Source::Arena
+        } else if self.inherited.valid {
+            Source::Inherited
+        } else {
+            Source::Master
+        };
+        if source != Source::Inherited {
+            self.inherited.valid = false;
+        }
+        self.source = source;
+        let fresh = match source {
+            Source::Master => consumed,
+            Source::Arena => arena,
+            Source::Inherited => false,
+        };
+        if fresh {
             self.stats.downloaded += 1;
         } else {
             self.stats.held += 1;
+        }
+        if source != Source::Master {
+            self.stats.arena += 1;
+        }
+        if source == Source::Arena
+            && arena
+            && let Some(c) = self.color.as_ref()
+            && c.color.estimates()
+        {
+            // The presented frame's limiter state (gains and sums) becomes the CPU's: the
+            // meters read it, and the CPU colour pass continues from it when it takes over.
+            ctick.limiter.adopt(&c.color.plan().power);
+            if let Some(g) = c.scratch.get(c.color.arena_readback_bytes() as usize..) {
+                adopt_power(g, ctick.limiter);
+            }
         }
         if let Some(ring) = self.meter_ring.as_mut()
             && ring.try_consume(self.epoch, &mut self.meter_scratch)
@@ -936,10 +1687,54 @@ impl GpuShow {
                 .decode_meters(&self.meter_scratch, &mut self.meters);
             self.have_meters = true;
         }
-        if let Some(w) = track_taps {
+        if !behind && let Some(w) = track_taps {
             self.taps.publish(w, mixer);
         }
-        self.master.view()
+        let t_end = std::time::Instant::now();
+        let ns = |a: std::time::Instant, b: std::time::Instant| {
+            u32::try_from(b.saturating_duration_since(a).as_nanos()).unwrap_or(u32::MAX)
+        };
+        self.tick_timing = GpuTickTiming {
+            phase_ns: [
+                ns(t_start, t_cpu),
+                ns(t_cpu, t_polled),
+                ns(t_polled, t_encoder),
+                ns(t_encoder, t_record),
+                ns(t_record, t_submit),
+                ns(t_submit, t_end),
+                copy_unmap[0],
+                copy_unmap[1],
+                unpack_ns,
+            ],
+            dispatches,
+            passes,
+            behind,
+            done_age,
+            latency_frames: if self.latency == Latency::Pipelined {
+                u8::try_from(self.latency_frames).unwrap_or(u8::MAX)
+            } else {
+                0
+            },
+        };
+        self.output()
+    }
+
+    /// The newest master preview packed on the GPU that completed since the last call
+    /// ([`crate::preview_pack`]). Never waits. RT-safe.
+    pub fn take_packed(&mut self) -> Option<Packed<'_>> {
+        self.pack.as_mut()?.take()
+    }
+
+    /// `true` when the GPU packs the master preview (else the f32 master feeds it).
+    #[must_use]
+    pub fn packs_preview(&self) -> bool {
+        self.pack.is_some()
+    }
+
+    /// Pixels of the epoch's master frame.
+    #[must_use]
+    pub const fn pixels(&self) -> u32 {
+        self.pixels
     }
 
     /// The GPU times of the newest completed timed frame (once per completed frame): each
@@ -1288,7 +2083,7 @@ impl GpuStripTap for TapRecorder<'_> {
                 continue;
             }
             let tag = self.table.lanes.get(lane).map_or(0, |l| l.tag);
-            if ring.issue_planes(&mut enc.encoder, rgbw, alpha, len, Epoch(tag)) {
+            if ring.issue_planes(enc.encoder(), rgbw, alpha, len, Epoch(tag)) {
                 self.table.recorded(lane);
             }
         }
@@ -1410,7 +2205,6 @@ fn gpu_ineligible(program: &GraphProgram, effect_inputs: bool) -> Option<String>
             | Step::Kernel { .. }
             | Step::FusedKernel { .. }
             | Step::Fill { .. }
-            | Step::Rasterize { .. }
             | Step::Clear { .. }
             | Step::Sanitize { .. }
             // Feedback pairs are frame copies into / out of the executor's persistent stores
@@ -1419,7 +2213,8 @@ fn gpu_ineligible(program: &GraphProgram, effect_inputs: bool) -> Option<String>
             | Step::FeedbackWrite { .. }
             // Textures (M1c-B1 §4): texel kernels into rgba16float textures + mip chains.
             | Step::TexelKernel { .. }
-            // CPU nodes run in the CPU partition, uploaded in the same tick (§4.6).
+            // GPU-lowered CPU nodes (`gen.fire`) are node passes; other CPU nodes run in the
+            // CPU partition, uploaded in the same tick (§4.6).
             | Step::Cpu { .. }
             // `comp.blend` is a GPU `BlendPass`.
             | Step::Builtin { .. }
@@ -1534,6 +2329,9 @@ fn instance_kernels(
     }
     // Texel tables uploaded once per texture register.
     let mut texel_sets: Vec<Option<PixelColumns>> = vec![None; program.textures.len()];
+    // The engine runs every graph over all pixels (no partial domain), so the kernel that
+    // writes the program output right before its sanitize stores it sanitized instead.
+    let sanitizing: Vec<KernelId> = plan.sanitizing_kernels().collect();
     for (ki, vm) in program.kernels.iter().enumerate() {
         let io = plan
             .kernel_io
@@ -1543,6 +2341,9 @@ fn instance_kernels(
             domain: emit_domain(io.domain, gpu_caps).map_err(|e| format!("kernel {ki}: {e}"))?,
             caps: gpu_caps,
             canvas,
+            sanitize_out: sanitizing
+                .iter()
+                .any(|&k| usize::try_from(k).ok() == Some(ki)),
         };
         let wk = emit_program(vm, &[], &emit).map_err(|e| format!("kernel {ki}: {e}"))?;
         let compiled = cx
@@ -1598,29 +2399,9 @@ fn instance_kernels(
                         .and_then(|s| state_keys.get(s as usize))
                         .copied()
                         .ok_or_else(|| format!("kernel {ki}: state node has no pixel state"))?;
-                    let bytes = u64::from(pixels) * u64::from(vm.state_elems) * 4;
-                    if !carried.iter().any(|(k, _)| *k == key) {
-                        let job = cx
-                            .remap
-                            .and_then(|r| r.jobs.get(&key))
-                            .filter(|j| j.planes == 1 && j.elems == u32::from(vm.state_elems));
-                        let buf = match job {
-                            Some(job) => {
-                                let (dst, src) = cx.states.get_remapped(device, key, bytes, job);
-                                if let Some(src) = src {
-                                    gathers.push(GatherSpec::Buffer {
-                                        src,
-                                        dst: dst.clone(),
-                                        elems: job.elems,
-                                        src_len: job.old_len,
-                                    });
-                                }
-                                dst
-                            }
-                            None => cx.states.get(device, key, bytes),
-                        };
-                        carried.push((key, GpuResource::Buffer(buf)));
-                    }
+                    let elems = u32::from(vm.state_elems);
+                    let bytes = u64::from(pixels) * u64::from(elems) * 4;
+                    let _ = pixel_state_buffer(cx, &mut carried, &mut gathers, key, elems, pixels);
                     IoRef::State { key, bytes }
                 }
                 IoBinding::FrameOut => match io.out {
@@ -1667,6 +2448,7 @@ fn instance_kernels(
             io: wk.io.clone(),
             refs: refs.into_boxed_slice(),
             columns,
+            sanitizes_output: wk.sanitizes_output,
         });
     }
 
@@ -1710,6 +2492,48 @@ fn instance_kernels(
                     }),
                 ));
             }
+            // A GPU-lowered CPU node (`gen.fire`): its pass over the node's per-pixel state
+            // (carried by key and gathered through a remap like kernel state).
+            Step::Cpu {
+                node,
+                frame_out,
+                gpu: Some(lowering),
+                ..
+            } => {
+                let spec = program
+                    .nodes
+                    .get(usize::from(*node))
+                    .ok_or_else(|| format!("CPU node #{node} out of range"))?;
+                let out = frame_out
+                    .and_then(fres)
+                    .ok_or_else(|| format!("node #{node}: no frame output"))?;
+                let key = spec
+                    .pixel_state
+                    .and_then(|s| state_keys.get(s as usize))
+                    .copied()
+                    .ok_or_else(|| format!("node #{node}: no per-pixel state"))?;
+                let heat = pixel_state_buffer(
+                    cx,
+                    &mut carried,
+                    &mut gathers,
+                    key,
+                    spec.pixel_state_elems,
+                    pixels,
+                );
+                match &**lowering {
+                    GpuLowering::Fire(fire) => pass_builders.push((
+                        u32::from(*node),
+                        FirePassDesc {
+                            fire: fire.clone(),
+                            heat,
+                            out,
+                            derived_offset: spec.derived.0,
+                        }
+                        .builder(),
+                    )),
+                    _ => return Err(format!("node #{node}: GPU lowering not supported")),
+                }
+            }
             Step::Cpu { node, .. } => cpu_nodes.push(*node),
             _ => {}
         }
@@ -1736,6 +2560,47 @@ fn instance_kernels(
     })
 }
 
+/// The per-pixel state buffer of `key` (`elems` floats per pixel) for this build (kernel
+/// state, GPU-lowered CPU nodes): the carried buffer of an unchanged key, or — on a stage
+/// topology change whose remap has a job for `key` — a fresh buffer that a gather fills from
+/// the previous epoch's through the remap table before the first tick (02 §8.5). Requested
+/// once per key and build; later requests return the same buffer.
+fn pixel_state_buffer(
+    cx: &mut KernelCx<'_>,
+    carried: &mut Vec<(StateKey, GpuResource)>,
+    gathers: &mut Vec<GatherSpec>,
+    key: StateKey,
+    elems: u32,
+    pixels: u32,
+) -> wgpu::Buffer {
+    if let Some((_, GpuResource::Buffer(b))) = carried.iter().find(|(k, _)| *k == key) {
+        return b.clone();
+    }
+    let device = &cx.ctx.device;
+    let bytes = u64::from(pixels) * u64::from(elems) * 4;
+    let job = cx
+        .remap
+        .and_then(|r| r.jobs.get(&key))
+        .filter(|j| j.planes == 1 && j.elems == elems);
+    let buf = match job {
+        Some(job) => {
+            let (dst, src) = cx.states.get_remapped(device, key, bytes, job);
+            if let Some(src) = src {
+                gathers.push(GatherSpec::Buffer {
+                    src,
+                    dst: dst.clone(),
+                    elems: job.elems,
+                    src_len: job.old_len,
+                });
+            }
+            dst
+        }
+        None => cx.states.get(device, key, bytes),
+    };
+    carried.push((key, GpuResource::Buffer(buf.clone())));
+    buf
+}
+
 /// A read-only storage buffer holding `data` (compile side).
 fn upload_floats(ctx: &GpuContext, label: &str, data: &[f32]) -> wgpu::Buffer {
     let bytes: &[u8] = bytemuck::cast_slice(data);
@@ -1749,6 +2614,48 @@ fn upload_floats(ctx: &GpuContext, label: &str, data: &[f32]) -> wgpu::Buffer {
         ctx.queue.write_buffer(&buf, 0, bytes);
     }
     buf
+}
+
+/// The GPU colour path of `show` when its output plan encodes more than
+/// `color.gpu_threshold` pixels (04 §5.10); `None` (with an info diagnostic when the plan
+/// needs something the kernels lack) keeps the CPU colour pass.
+fn build_color(
+    cx: &GpuBuildCx<'_>,
+    show: &CompiledShow,
+    mixer: &MixerGpu,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<Box<ColorPath>> {
+    let plan = &show.output_plan;
+    if encoded_pixels(plan) <= u64::from(cx.color_threshold) {
+        return None;
+    }
+    let master = mixer.output()?;
+    match GpuColor::build(cx.ctx, plan, master) {
+        Ok(color) => {
+            let bytes = color.readback_bytes();
+            Some(Box::new(ColorPath {
+                ring: ReadbackRing::with_depth(&cx.ctx.device, bytes, MASTER_READBACK_DEPTH),
+                scratch: vec![0u8; usize::try_from(bytes).unwrap_or(0)].into_boxed_slice(),
+                color,
+                tag: 0,
+                issuing: true,
+                ok: false,
+                delivered_seq: 0,
+                submit_tick: [0; 16],
+                observed_seq: 0,
+            }))
+        }
+        Err(e) => {
+            diags.push(
+                Diagnostic::info(
+                    codes::GPU_FALLBACK,
+                    format!("the colour pass runs on the CPU: {e}"),
+                )
+                .with_epoch(show.epoch),
+            );
+            None
+        }
+    }
 }
 
 /// Builds the GPU half of `show` (Compiler thread; blocking). Instances that cannot run their
@@ -1994,7 +2901,7 @@ pub fn build(
     let meter_ring = (meter_bytes > 0).then(|| ReadbackRing::new(&cx.ctx.device, meter_bytes));
     let meters = MeterBlock::new(show.mixer.strips.len());
     let bytes = u64::from(pixels) * lux_graph::wgsl::abi::FRAME_BYTES_PER_PIXEL;
-    let ring = ReadbackRing::new(&cx.ctx.device, bytes);
+    let ring = ReadbackRing::with_depth(&cx.ctx.device, bytes, MASTER_READBACK_DEPTH);
     let content = show
         .mixer
         .strips
@@ -2002,6 +2909,16 @@ pub fn build(
         .filter(|s| s.track.is_some() && s.play.is_some())
         .count();
     let taps = TrackTaps::new(&cx.ctx.device, pixels, content);
+    let color = build_color(cx, show, &mixer, &mut diags);
+    let pack = mixer
+        .output()
+        .and_then(|out| match PreviewPack::new(cx.ctx, out, pixels) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!(error = %e, "GPU preview packer unavailable; the f32 master feeds the preview");
+                None
+            }
+        });
     let n = instances.len();
     Ok((
         GpuShow {
@@ -2016,7 +2933,14 @@ pub fn build(
             master: Frame::new(pixels as usize),
             have_master: false,
             latency: cx.latency,
+            latency_frames: 1,
+            delivered_seq: 0,
+            early_streak: 0,
+            tick_no: 0,
+            submit_tick: [0; 16],
+            observed_seq: 0,
             needed: vec![false; n].into_boxed_slice(),
+            blank: vec![false; n].into_boxed_slice(),
             tap_primary: 0,
             tap_preview: 0,
             is_insert,
@@ -2026,9 +2950,26 @@ pub fn build(
             have_meters: false,
             taps,
             stats: GpuTickStats::default(),
+            tick_timing: GpuTickTiming::default(),
             gathers_pending: !gathers.is_empty(),
             gathers: gathers.into_boxed_slice(),
             timer: GpuTimer::new(&cx.ctx.device, &cx.ctx.queue, show.epoch),
+            buffer_ops: match lux_render::gpu::buffer_ops::BufferPipelines::shared(cx.ctx) {
+                Ok(pipes) => Some(lux_render::gpu::buffer_ops::BufferOps::new(pipes)),
+                Err(e) => {
+                    tracing::warn!("GPU buffer clear/copy kernels rejected ({e}); blit commands");
+                    None
+                }
+            },
+            split: SplitProfile::from_env(n),
+            submitter: submit_thread(cx.ctx, cx.latency),
+            color,
+            pack,
+            master_gen: 0,
+            master_issuing: true,
+            master_wanted: false,
+            inherited: InheritedArena::default(),
+            source: Source::Master,
             _columns: columns,
             _masks: masks.into_boxed_slice(),
         },

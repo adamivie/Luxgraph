@@ -91,8 +91,12 @@ describe('fitLevel (measured top bar degradation, C1 §6.4)', () => {
     el.box = 1095;
     n = fitLevel(el, LEVELS, n);
     expect(n).toBe(4);
-    // Enough room for level 3 with 12 px to spare.
-    el.box = 1104;
+    // Level 3 would fit with 18 px to spare: less than the 24 px slack, so level 4 stays.
+    el.box = 1110;
+    n = fitLevel(el, LEVELS, n);
+    expect(n).toBe(4);
+    // Enough room for level 3 with 24 px to spare.
+    el.box = 1116;
     n = fitLevel(el, LEVELS, n);
     expect(n).toBe(3);
     // A value one digit wider (8 px) does not flap the row back.
@@ -103,6 +107,16 @@ describe('fitLevel (measured top bar degradation, C1 §6.4)', () => {
     el.natural = 1432;
     expect(fitLevel(el, LEVELS, 3)).toBe(0);
     expect(el.getAttribute('data-collapse')).toBe('');
+  });
+
+  it('writes the level to a separate target while measuring the row', () => {
+    const el = row(1000, 1432);
+    const bar = document.createElement('header');
+    // The levels go to the bar; this modelled row only shrinks with its own attribute, so it
+    // keeps overflowing and every level is taken.
+    expect(fitLevel(el, LEVELS, 0, {}, bar)).toBe(LEVELS.length);
+    expect(bar.getAttribute('data-collapse')).toBe(collapseValue(LEVELS, LEVELS.length));
+    expect(el.getAttribute('data-collapse')).toBeNull();
   });
 
   it('a row without a spacer gives levels back as soon as it fits', () => {

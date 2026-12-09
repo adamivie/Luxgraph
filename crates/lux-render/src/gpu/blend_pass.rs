@@ -36,7 +36,8 @@ fn source() -> &'static str {
     static SRC: OnceLock<String> = OnceLock::new();
     SRC.get_or_init(|| {
         format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
+            lux_graph::wgsl::pack::PACK_WGSL,
             crate::blend_gpu::wgsl_library(),
             r"
 struct BlendCfg {
@@ -88,7 +89,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let s = LuxPx(unpack(b_rgbw[i]), b_a[i]);
         d = lux_blend(mode, d, s, o, 1.0);
     }
-    out_rgbw[i] = vec2<u32>(pack2x16float(d.c.xy), pack2x16float(d.c.zw));
+    out_rgbw[i] = lux_pack4(d.c);
     out_a[i] = d.a;
 }
 "
@@ -336,25 +337,6 @@ impl GpuPass for BlendPass {
         let io = &self.io[parity & 1];
         let (pipeline, g0, groups) = (&self.pipeline, &self.g0, self.groups);
         let owner = enc.owner;
-        let FrameEncoder {
-            encoder,
-            timer,
-            instance,
-            ..
-        } = enc;
-        let timestamp_writes = timer
-            .as_deref_mut()
-            .and_then(|t| t.next_pass(*instance, owner));
-        super::rt::driver(|| {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes,
-            });
-            pass.set_pipeline(&pipeline.pipeline);
-            pass.set_bind_group(0, g0, &[]);
-            pass.set_bind_group(1, io, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
-        });
-        enc.dispatches += 1;
+        enc.dispatch_groups(&pipeline.pipeline, &[g0, io], [groups, 1, 1], Some(owner));
     }
 }

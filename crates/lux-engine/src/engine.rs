@@ -192,6 +192,14 @@ pub enum EngineError {
     /// Persistence failed at startup (project open, autosave setup).
     #[error(transparent)]
     Persist(#[from] lux_persist::LoadError),
+    /// `lux-engine bench`: a budget was missed (or the adapter was not of a required class).
+    #[error("benchmark failed: {failed} of {total} scenario(s) missed a budget (see the report)")]
+    BenchBudget {
+        /// Scenarios that failed.
+        failed: usize,
+        /// Scenarios run.
+        total: usize,
+    },
 }
 
 /// Process exit codes (01 §18.3).
@@ -411,6 +419,7 @@ pub fn prepare_document(
     let mut compiler = ShowCompiler::new(NodeRegistry::builtin(), IcDb::builtin()?);
     let backend = select_backend(opts.gpu, opts.threads)?;
     compiler.set_gpu(backend.gpu().cloned(), Latency::Pipelined);
+    compiler.set_color_gpu_threshold(crate::gpu_color::threshold_from_env());
     let swap = compiler.compile(&document, render_hz)?;
     let render_hz = swap.show.render_hz;
 
@@ -524,7 +533,7 @@ struct Grave {
 }
 
 /// Summary of a finished run.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunReport {
     /// Telemetry totals.
     pub totals: Totals,
@@ -536,6 +545,9 @@ pub struct RunReport {
     pub output_rt_violations: u64,
     /// Epoch active at the end.
     pub epoch: Epoch,
+    /// `node_tap` streams: what they sent and every frame lost, by cause (empty without a
+    /// preview bus).
+    pub preview: crate::preview_bus::PreviewHealth,
 }
 
 /// One incarnation of the Render thread (a restart creates a new one, 01 §16.4).
@@ -595,13 +607,17 @@ struct LiveRestore {
     /// resolved for (A2 deviation 14): Render discards an event of another epoch, so a value
     /// sent around a swap can be lost; these are re-resolved and re-sent once Render runs the
     /// new epoch.
-    unconfirmed: Vec<(String, Epoch)>,
+    /// `None`: a re-send that did not fit the event ring (retried every Control poll).
+    /// An entry leaves only once Render is known to have applied it (see
+    /// [`Engine::resend_raced_live`]); a re-sent value stays here, since another swap may
+    /// overtake it too.
+    unconfirmed: Vec<(String, Option<Epoch>)>,
     /// The acknowledged epoch `unconfirmed` is relative to.
     acked: Epoch,
 }
 
 impl LiveRestore {
-    fn note_sent(&mut self, path: &str, epoch: Epoch) {
+    fn note_sent(&mut self, path: &str, epoch: Option<Epoch>) {
         if let Some(e) = self.unconfirmed.iter_mut().find(|(p, _)| p == path) {
             e.1 = epoch;
         } else {
@@ -782,6 +798,8 @@ pub struct Engine {
     /// Frame stats kept for `telemetry_frames` streams while any is open (bounded to
     /// [`FRAME_LOG`]; the oldest are dropped first).
     frame_log: Option<VecDeque<FrameStats>>,
+    /// Frame stats dropped from a full [`Self::frame_log`] (not drained in time).
+    frame_log_dropped: u64,
 }
 
 /// Frame stats [`Engine::drain_frame_stats`] keeps between drains (≈ 2 s at 120 Hz).
@@ -801,12 +819,27 @@ impl Engine {
     /// X5): Render times every graph step (and GPU kernels with timestamp queries) and Control
     /// keeps the frame stats until [`drain_frame_stats`](Self::drain_frame_stats).
     pub fn set_frame_telemetry(&mut self, on: bool) {
-        self.node_timing.store(on, Ordering::Relaxed);
+        self.set_frame_log(on, on);
+    }
+
+    /// Keeps frame stats for [`drain_frame_stats`](Self::drain_frame_stats) while `on`, with
+    /// per-node CPU timing and GPU timestamp queries only when `node_timing` (`lux-engine
+    /// bench --no-node-timing` measures the tick without them).
+    pub fn set_frame_log(&mut self, on: bool, node_timing: bool) {
+        self.node_timing.store(on && node_timing, Ordering::Relaxed);
         match (on, self.frame_log.is_some()) {
             (true, false) => self.frame_log = Some(VecDeque::with_capacity(FRAME_LOG)),
             (false, true) => self.frame_log = None,
             _ => {}
         }
+    }
+
+    /// Frame stats dropped from the frame log because it was not drained in time (a gap in
+    /// [`drain_frame_stats`](Self::drain_frame_stats)'s frame indices is then not a skipped
+    /// deadline).
+    #[must_use]
+    pub fn frame_log_dropped(&self) -> u64 {
+        self.frame_log_dropped
     }
 
     /// Moves the frame stats kept since the last call into `out` (oldest first). Nothing
@@ -1085,6 +1118,7 @@ impl Engine {
             fresh_requests: Vec::new(),
             node_timing,
             frame_log: None,
+            frame_log_dropped: 0,
         })
     }
 
@@ -1264,7 +1298,7 @@ impl Engine {
             value: value.clone(),
         });
         if let Some(show) = self.current.load().as_ref() {
-            self.live.note_sent(path, show.epoch);
+            self.live.note_sent(path, Some(show.epoch));
         }
     }
 
@@ -1280,9 +1314,17 @@ impl Engine {
     /// with its epoch. A value that arrived in time is applied twice, which is idempotent. A
     /// path the new show no longer has is dropped with a log line naming it. While a newer
     /// show is still on its way to Render the values wait for its acknowledgement.
+    ///
+    /// A re-sent value can itself be overtaken by a further swap (two epochs in quick
+    /// succession), so it stays unconfirmed under the epoch it was re-sent for. A value leaves
+    /// the list only once Render is known to have applied it: sent with the epoch Render had
+    /// already acknowledged, the event ring then seen drained, and the acknowledgement read
+    /// unchanged after that. Render applies a tick's swaps before its events and epochs only
+    /// grow, so the event was popped under that epoch and applied.
     fn resend_raced_live(&mut self) {
         let acked = self.acked_epoch();
         if acked == self.live.acked {
+            self.confirm_live(acked);
             return;
         }
         let Some(show) = self.show() else { return };
@@ -1290,20 +1332,61 @@ impl Engine {
             return;
         }
         self.live.acked = acked;
-        for (path, _) in std::mem::take(&mut self.live.unconfirmed) {
-            let Some(set) = self.live.sets.iter().find(|s| s.path == path).cloned() else {
-                continue;
+        self.push_unconfirmed(&show, |_| true);
+    }
+
+    /// Pushes the unconfirmed values `which` selects, resolved against `show` (its epoch
+    /// acknowledged), and keeps them unconfirmed under that epoch (`None` when the ring is
+    /// full: retried next poll).
+    fn push_unconfirmed(
+        &mut self,
+        show: &Arc<CompiledShow>,
+        which: impl Fn(Option<Epoch>) -> bool,
+    ) {
+        let mut entries = std::mem::take(&mut self.live.unconfirmed);
+        entries.retain_mut(|(path, sent)| {
+            if !which(*sent) {
+                return true;
+            }
+            let Some(set) = self.live.sets.iter().find(|s| s.path == *path) else {
+                return false;
             };
-            match resolve_set(&show, &set) {
+            match resolve_set(show, set) {
                 Ok((slot, value)) => {
-                    if self.events.push(set_event(&show, slot, value)).is_err() {
-                        tracing::warn!(path = %path, "live value not re-sent: the event ring is full");
+                    if self.events.push(set_event(show, slot, value)).is_ok() {
+                        *sent = Some(show.epoch);
+                    } else {
+                        tracing::warn!(path = %path, "live value not re-sent yet: the event ring is full");
+                        *sent = None;
                     }
+                    true
                 }
                 Err(e) => {
                     tracing::info!(path = %path, error = %e, "live value dropped: the recompiled show has no such parameter");
+                    false
                 }
             }
+        });
+        // Values noted meanwhile cannot exist (Control thread), but keep any defensively.
+        entries.append(&mut self.live.unconfirmed);
+        self.live.unconfirmed = entries;
+    }
+
+    /// No new epoch since the last poll: retries re-sends that did not fit the ring, and
+    /// confirms values sent for `acked` once the event ring has drained under it.
+    fn confirm_live(&mut self, acked: Epoch) {
+        if self.live.unconfirmed.is_empty() {
+            return;
+        }
+        if self.live.unconfirmed.iter().any(|(_, e)| e.is_none())
+            && let Some(show) = self.show()
+            && show.epoch == acked
+        {
+            self.push_unconfirmed(&show, |e| e.is_none());
+        }
+        let drained = self.events.slots() == self.events.buffer().capacity();
+        if drained && self.acked_epoch() == acked {
+            self.live.unconfirmed.retain(|(_, e)| *e != Some(acked));
         }
     }
 
@@ -1350,6 +1433,16 @@ impl Engine {
         let p = self.preview.as_mut()?;
         let outputs = p.outputs.take()?;
         Some((outputs, Arc::clone(&p.taps)))
+    }
+
+    /// The `node_tap` streams as the Preview thread served them, and Render's empty copies
+    /// (default without a preview bus).
+    #[must_use]
+    pub fn preview_health(&self) -> crate::preview_bus::PreviewHealth {
+        self.preview
+            .as_ref()
+            .map(|p| p.taps.health())
+            .unwrap_or_default()
     }
 
     /// Connects the running Preview thread: replacement buses (show growth, Render
@@ -1560,6 +1653,7 @@ impl Engine {
             if let Some(log) = self.frame_log.as_mut() {
                 if log.len() >= FRAME_LOG {
                     log.pop_front();
+                    self.frame_log_dropped += 1;
                 }
                 log.push_back(s);
             }
@@ -2094,6 +2188,7 @@ impl Engine {
             render_rt_violations: self.render_violations.load(Ordering::Relaxed),
             output_rt_violations: self.output_violations.load(Ordering::Relaxed),
             epoch: self.acked_epoch(),
+            preview: self.preview_health(),
         };
         if let Some(req) = self.restart_request.take() {
             return Err(EngineError::RestartRequested(req));

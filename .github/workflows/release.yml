@@ -49,6 +49,8 @@ env:
 
 permissions:
   contents: read
+  # macos_quiet.py yield reads the Actions API.
+  actions: read
 
 jobs:
   # The version every bundle carries: `[workspace.package] version` of the desktop workspace,
@@ -107,6 +109,13 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      # Self-contention (docs/dev/PERF.md): wait while a gpu-perf job of this repository is
+      # measuring on the shared macOS host (at most 30 min).
+      - name: Yield to GPU measurements
+        if: runner.os == 'macOS'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/macos_quiet.py yield --label "${{ github.job }} (${{ runner.os }})" --out "$RUNNER_TEMP/yield.json" --markdown "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.97.0  # keep in sync with rust-toolchain.toml
         with:
           targets: ${{ matrix.rust-targets }}

@@ -597,6 +597,7 @@ fn emit(gpu: &GpuContext, slots: &CanvasSlots, k: u32, dir: ProjectionDir) -> Wg
         domain: lux_graph::wgsl::EmitDomain::Pixels,
         caps: &gpu.caps,
         canvas: Some(slots),
+        sanitize_out: false,
     };
     let kernel = emit_projection_kernel(&cx, k, dir).unwrap();
     // The M1d pipeline ABI (naga reflection) accepts the canvas uniform and the io group.
@@ -695,6 +696,7 @@ fn canvas_unproject_gpu_matches_cpu_within_precision_contract() {
                 domain: lux_graph::wgsl::EmitDomain::Pixels,
                 caps: &gpu.caps,
                 canvas: Some(&slots),
+                sanitize_out: false,
             };
             assert!(emit_projection_kernel(&cx, k32, ProjectionDir::Unproject).is_err());
             assert!(unproject_cpu(p, [0.5, 0.5]).is_none());
