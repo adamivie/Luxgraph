@@ -686,6 +686,26 @@ impl SplitProfile {
     }
 }
 
+/// The device's submit thread for a pipelined show (`LUX_GPU_SUBMIT_THREAD=0`: inline submits,
+/// diagnostics; never with `LUX_GPU_SPLIT_PROFILE=1`, whose ticks wait for each segment).
+fn submit_thread(
+    ctx: &Arc<GpuContext>,
+    latency: Latency,
+) -> Option<Arc<lux_render::gpu::Submitter>> {
+    let env = |k: &str| std::env::var(k).ok();
+    if latency != Latency::Pipelined
+        || env("LUX_GPU_SUBMIT_THREAD").as_deref() == Some("0")
+        || env("LUX_GPU_SPLIT_PROFILE").as_deref() == Some("1")
+    {
+        return None;
+    }
+    let s = ctx.submitter();
+    if s.is_none() {
+        tracing::warn!("GPU submit thread could not be started; submitting on Render");
+    }
+    s
+}
+
 /// Master downloads that completed since the last call (seen after this tick's poll), by
 /// ticks since their submit: `[1, 2, 3, ≥4]` ([`GpuTickTiming::done_age`]). Downloads complete
 /// in issue order; `observed` is the newest issue number seen complete or already consumed.
@@ -781,6 +801,9 @@ pub struct GpuShow {
     /// Diagnostics only (`LUX_GPU_SPLIT_PROFILE=1`): every tick is split into one blocking
     /// submit per segment, timed (see [`SplitProfile`]). Never set by a measured run.
     split: Option<SplitProfile>,
+    /// Pipelined: the device's submit thread, which submits the tick's command buffer and
+    /// polls the device (Render never waits in `submit` or `poll`; `None`: inline).
+    submitter: Option<Arc<lux_render::gpu::Submitter>>,
     /// The GPU colour path (04 §5.10; `None` below `color.gpu_threshold` or when the plan
     /// keeps the CPU colour pass).
     color: Option<Box<ColorPath>>,
@@ -1190,7 +1213,13 @@ impl GpuShow {
         // Mixer control step: which instances play this tick, and the mixer uniforms.
         mixer.update(mix, slots);
         let queue = &self.ctx.queue;
-        self.mixer.prepare(queue, mixer, slots);
+        // The previous tick's command buffer has not reached the driver yet (the submit
+        // thread is stuck in `submit`): this tick writes nothing to the queue (its writes
+        // would execute before that command buffer) and records nothing (`behind` below).
+        let handoff_busy = self.submitter.as_ref().is_some_and(|s| s.busy());
+        if !handoff_busy {
+            self.mixer.prepare(queue, mixer, slots);
+        }
         self.needed.fill(false);
         for i in self.mixer.running_inserts() {
             if let Some(n) = self.needed.get_mut(i as usize) {
@@ -1258,6 +1287,8 @@ impl GpuShow {
                 GpuInstance::Upload => {
                     if let Some(exported) = self.arena.exported.get(i) {
                         match rt.eval(fx, store, pool) {
+                            // Not uploaded: this tick records nothing (behind).
+                            Some(_) if handoff_busy => {}
                             Some(f) => exported.upload_view(queue, f),
                             None => {
                                 // No output: transparent black (cleared in the encoder below).
@@ -1305,15 +1336,19 @@ impl GpuShow {
             }
             c.issuing = issue_color;
         }
-        let behind = self.latency == Latency::Pipelined && !self.gathers_pending && {
-            let device = &self.ctx.device;
-            driver(|| {
-                // Runs the map callbacks of finished frames; errors mean the device is lost.
-                let _ = device.poll(wgpu::PollType::Poll);
-            });
-            (issue_master && self.ring.all_pending())
-                || (issue_color && self.color.as_ref().is_some_and(|c| c.ring.all_pending()))
-        };
+        let behind = handoff_busy
+            || self.latency == Latency::Pipelined && !self.gathers_pending && {
+                if self.submitter.is_none() {
+                    let device = &self.ctx.device;
+                    driver(|| {
+                        // Runs the map callbacks of finished frames; errors mean the device is
+                        // lost. With a submit thread, that thread polls.
+                        let _ = device.poll(wgpu::PollType::Poll);
+                    });
+                }
+                (issue_master && self.ring.all_pending())
+                    || (issue_color && self.color.as_ref().is_some_and(|c| c.ring.all_pending()))
+            };
         let done_age = if self.latency == Latency::Pipelined {
             let master = observe_completions(
                 &self.ring,
@@ -1467,7 +1502,15 @@ impl GpuShow {
                 sp.tick(self.pixels);
             }
             t_record = std::time::Instant::now();
-            enc.submit(queue);
+            match self.submitter.as_ref() {
+                Some(s) => {
+                    if let Err(cb) = s.submit(enc.finish(queue)) {
+                        // The thread cannot take it: submit here.
+                        driver(|| queue.submit(Some(cb)));
+                    }
+                }
+                None => enc.submit(queue),
+            }
             self.stats.submitted += 1;
             if self.latency == Latency::Synchronous {
                 let device = &self.ctx.device;
@@ -2919,6 +2962,7 @@ pub fn build(
                 }
             },
             split: SplitProfile::from_env(n),
+            submitter: submit_thread(cx.ctx, cx.latency),
             color,
             pack,
             master_gen: 0,

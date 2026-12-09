@@ -277,8 +277,20 @@ impl<'a> FrameEncoder<'a> {
 
     /// Finish and submit; pending `map_buffer_on_submit` readbacks start now; non-blocking
     /// `poll` drives callbacks of earlier ticks. Never waits.
-    pub fn submit(mut self, queue: &wgpu::Queue) {
+    pub fn submit(self, queue: &wgpu::Queue) {
         let device = self.device;
+        let cb = self.finish(queue);
+        driver(|| {
+            queue.submit(Some(cb));
+            // Errors here mean the device is lost; the lost callback reports that.
+            let _ = device.poll(wgpu::PollType::Poll);
+        });
+    }
+
+    /// Ends the open pass and the timer's queries and finishes the command buffer without
+    /// submitting it (a [`super::Submitter`] submits it).
+    #[must_use]
+    pub fn finish(mut self, queue: &wgpu::Queue) -> wgpu::CommandBuffer {
         if let Some(pass) = self.pass.take() {
             driver(|| drop(pass));
         }
@@ -286,11 +298,7 @@ impl<'a> FrameEncoder<'a> {
         if let Some(t) = self.timer {
             t.finish(queue, &mut encoder);
         }
-        driver(|| {
-            queue.submit(Some(encoder.finish()));
-            // Errors here mean the device is lost; the lost callback reports that.
-            let _ = device.poll(wgpu::PollType::Poll);
-        });
+        driver(|| encoder.finish())
     }
 }
 

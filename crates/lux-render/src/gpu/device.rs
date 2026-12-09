@@ -625,6 +625,14 @@ impl GpuContext {
         Ok(made)
     }
 
+    /// The device's submit thread ([`super::submit`]), spawned on first use (compile side;
+    /// `None` if the thread cannot be spawned).
+    #[must_use]
+    pub fn submitter(&self) -> Option<Arc<super::Submitter>> {
+        self.pipelines(|ctx| super::Submitter::spawn(ctx.device.clone(), ctx.queue.clone()))
+            .ok()
+    }
+
     fn lock_pipelines(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn Any + Send + Sync>>> {
         // Pushes only: a panic while holding the lock leaves the list consistent.
         self.pipelines
