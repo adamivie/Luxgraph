@@ -197,13 +197,13 @@ jobs:
           pnpm -C apps/studio tauri build "${args[@]}"
 
       # Install each package, check the installed layout, launch the INSTALLED app against
-      # its bundled engine and quit it (scripts/bundle-check.mjs). macOS may refuse Apple
-      # Events from the runner, so the quit request is required on Linux and Windows only.
+      # its bundled engine and quit it the way the OS does (scripts/bundle-check.mjs): Ctrl+Q,
+      # WM_CLOSE, the macOS `quit` Apple Event. The quit is required everywhere: it must stop
+      # the engine the app spawned.
       - name: Install and launch-check the bundles
         shell: bash
         run: |
-          args=(--target "${{ matrix.target }}" --install)
-          if [[ "$RUNNER_OS" != macOS ]]; then args+=(--require-quit); fi
+          args=(--target "${{ matrix.target }}" --install --require-quit)
           if [[ "${SIGNED:-}" == 1 ]]; then args+=(--expect-signed); fi
           if [[ "${NOTARIZED:-}" == 1 ]]; then args+=(--expect-notarized); fi
           node apps/studio/src-tauri/scripts/bundle-check.mjs "${args[@]}"

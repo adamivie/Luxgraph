@@ -443,6 +443,24 @@ any ──"Connect to remote engine…"──► External{url}
 4. No answer and no `asking` within 5 s (hung page): a native dialog (tauri-plugin-dialog) with the same
    choices; "Stop engine" then terminates the spawned engine, since the page cannot send
    `sys.shutdown`.
+5. System quits (macOS). Dock → Quit, the App Switcher, scripts (`quit app …`) and loginwindow
+   send the `quit` Apple Event; AppKit's handler for it calls `terminate:`, which tao (no
+   `applicationShouldTerminate:`) turns into an exit without `ExitRequested`: the flow above
+   would be skipped and the spawned engine orphaned. `src-tauri/src/macos.rs` replaces that
+   handler (`NSAppleEventManager`), suspends the event and calls `quit::system_quit`:
+   * an ordinary quit runs steps 1–4 exactly like Cmd+Q; the sender's reply is sent when the
+     app exits, or `userCanceledErr` (-128) when the user cancels;
+   * logout / restart / shutdown (`keyAEQuitReason` = `logo` `rlgo` `rrst` `rest` `rsdn`
+     `shut`): no dialog (the user may be gone, and nothing outlives the session: the OS ends
+     the engine anyway), even over an open one: the spawned engine is terminated at once
+     (SIGTERM, clean shutdown, bounded by the terminate grace), then the app exits and replies;
+     an engine that is not ours is left alone. A session end never waits on the 5 s timeout or
+     the user, and loginwindow sees the app quit as with `NSTerminateLater`.
+
+   The flow's own exit (`AppHandle::exit`) stops the event loop without `terminate:`, so it is
+   never intercepted again. An exit that bypasses the flow logs a warning (`RunEvent::Exit`
+   without a decision). Windows and Linux have no separate system quit: the OS closes the
+   window (`CloseRequested`) or ends the process.
 
 ### 4.6 Packaging the engine
 

@@ -33,8 +33,9 @@
 //              load from the bundled assets and connect (the engine's `lux_api_clients`
 //              gauge counts its WebSocket); the app must stay up while connected. Then a
 //              real quit request: Ctrl+Q through XTEST under Xvfb (Linux, needs xdotool),
-//              WM_CLOSE to the main window (Windows), the Apple Event `quit` (macOS):
-//              with nothing live the app stops its engine and exits 0. Where the request
+//              WM_CLOSE to the main window (Windows), the Apple Event `quit` (macOS, as the
+//              Dock and loginwindow send it; the app must answer it, which it does when it
+//              exits): with nothing live the app stops its engine and exits 0. Where the request
 //              cannot be delivered or is not acted on within 30 s (no xdotool; macOS
 //              refusing Apple Events to this runner) the app and engine are terminated
 //              instead and the run says so, unless `--require-quit` makes that a failure. On Linux without a display it starts
@@ -464,9 +465,10 @@ async function engineClients(rt) {
  * request was delivered, else with why it could not be.
  * @param {number} pid
  * @param {NodeJS.ProcessEnv} env
- * @returns {string | null}
+ * @returns {Promise<string | null>}
  */
-function requestQuit(pid, env) {
+async function requestQuit(pid, env) {
+  if (process.platform === 'darwin') return requestQuitMac();
   try {
     if (process.platform === 'linux') {
       // The native menu's Quit accelerator (CmdOrCtrl+Q), typed through XTEST into the focused
@@ -492,19 +494,46 @@ function requestQuit(pid, env) {
       });
       return null;
     }
-    // macOS: the Apple Event `quit` (as the Dock / Cmd+Q / a logout send it) to the bundle.
-    const bundle = resolve(app, '..', '..', '..');
-    if (!bundle.endsWith('.app')) return `${app} is not inside an .app bundle`;
-    execFileSync('osascript', ['-l', 'JavaScript', '-e', `Application(${JSON.stringify(bundle)}).quit()`], {
-      stdio: ['ignore', 'inherit', 'pipe'],
-      timeout: 30_000,
-    });
-    return null;
+    return `no quit request for ${process.platform}`;
   } catch (err) {
     const e = /** @type {Error & { stderr?: Buffer | string }} */ (err);
     const detail = e.stderr === undefined ? '' : String(e.stderr).trim();
     return `${e.message}${detail === '' ? '' : `: ${detail}`}`;
   }
+}
+
+/**
+ * macOS: sends the bundle the `quit` Apple Event (what the Dock's Quit, a script and
+ * loginwindow send; AppKit would terminate the app on it without the quit flow, so the app
+ * installs its own handler). The app answers once it decided: at its exit, or
+ * `userCanceledErr` if the user cancels, so this resolves when the app is about to exit.
+ * Asynchronous: the app's output pipes keep draining while it quits.
+ * @returns {Promise<string | null>}
+ */
+function requestQuitMac() {
+  const bundle = resolve(app, '..', '..', '..');
+  if (!bundle.endsWith('.app')) return Promise.resolve(`${app} is not inside an .app bundle`);
+  const script = `Application(${JSON.stringify(bundle)}).quit()`;
+  return new Promise((done) => {
+    const p = spawn('osascript', ['-l', 'JavaScript', '-e', script], { stdio: ['ignore', 'inherit', 'pipe'] });
+    let stderr = '';
+    p.stderr.on('data', (/** @type {Buffer} */ c) => {
+      stderr += c.toString('utf8');
+    });
+    const timer = setTimeout(() => {
+      p.kill('SIGKILL');
+      done('osascript got no answer to `quit` within 30 s');
+    }, 30_000);
+    p.on('error', (e) => {
+      clearTimeout(timer);
+      done(`osascript: ${e.message}`);
+    });
+    p.on('exit', (code, signal) => {
+      clearTimeout(timer);
+      const detail = stderr.trim() === '' ? '' : `: ${stderr.trim()}`;
+      done(code === 0 ? null : `osascript exited with ${String(code ?? signal)}${detail}`);
+    });
+  });
 }
 
 /**
@@ -637,7 +666,7 @@ async function runPackage() {
       await exit;
       await stopEngine(rt.pid);
     };
-    const refused = requestQuit(appPid, env);
+    const refused = await requestQuit(appPid, env);
     if (refused !== null) {
       const note = `quit request not delivered (${refused})`;
       if (requireQuit) return note;

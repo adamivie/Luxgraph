@@ -29,9 +29,16 @@
 //             (as a user drags it) and checked like `app`, then launched from there.
 //             `--expect-notarized`: also Gatekeeper (`spctl`) and the stapled ticket.
 //   nsis      silent per-user install (`/S /D=<dir>`), checked there, silent uninstall (the
-//             files must go).
+//             files must go). The uninstaller keeps the install location in the registry
+//             (below); when it was not there before, it is removed again.
 //   msi       `--install`: `msiexec /i /qn` (per machine) then `msiexec /x`; else an
-//             administrative image (`msiexec /a`), which unpacks the same files.
+//             administrative image (`msiexec /a`), which unpacks the same files. The install
+//             directory is read from the install log (`INSTALLDIR`) and must be where the
+//             Tauri WiX template puts it: `%ProgramFiles%\<productName>` (ProgramFiles64Folder),
+//             unless HKCU\Software\<publisher>\<productName> holds a previous install's
+//             location (its `InstallDir`, else the NSIS installer's default value), which the
+//             template reuses. The registry's `InstallDir` must name it after the install and
+//             be gone after the uninstall. The log's tail is printed when either step fails.
 //
 // `--expect-signed`: macOS, the .app is signed with a Developer ID (else an ad-hoc signature
 // is enough); Windows, the installers and both installed executables carry a valid
@@ -51,6 +58,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -58,6 +66,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { decodeMsiLog, msiExpectedInstallDir, msiInstallDir } from './msi.mjs';
 import { inspect } from './version.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -115,8 +124,13 @@ const bundleDir = resolve(
 
 /** @type {unknown} */
 const confRaw = JSON.parse(readFileSync(join(tauriDir, 'tauri.conf.json'), 'utf8'));
-const conf = /** @type {{ productName: string; mainBinaryName: string }} */ (confRaw);
+const conf =
+  /** @type {{ productName: string; mainBinaryName: string; identifier: string; bundle?: { publisher?: string } }} */ (
+    confRaw
+  );
 const product = conf.productName;
+/** The Windows installers' manufacturer: `bundle.publisher`, else the identifier's second part (tauri-bundler). */
+const publisher = conf.bundle?.publisher ?? conf.identifier.split('.')[1] ?? product;
 const exe = platform === 'win32' ? '.exe' : '';
 const appBin = `${conf.mainBinaryName}${exe}`;
 const engineBin = `lux-engine${exe}`;
@@ -355,6 +369,81 @@ function stopRunning(file) {
   if (ids !== '') process.stdout.write(`  stopped ${file} started by the installer (pid ${ids})\n`);
 }
 
+/**
+ * Windows: where the Tauri installers keep the install location, HKCU\Software\<publisher>\
+ * <productName> (NSIS: the default value; MSI: `InstallDir`). The MSI's INSTALLDIR starts from it.
+ */
+const INSTALL_KEY = `HKCU:\\Software\\${publisher}\\${product}`;
+
+/** @param {string} script */
+const powershell = (script) => out('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]).trim();
+
+/** @param {string} s */
+const psQuote = (s) => `'${s.replaceAll("'", "''")}'`;
+
+/** Windows: whether the install-location key exists. */
+const installKeyExists = () => powershell(`Test-Path -LiteralPath ${psQuote(INSTALL_KEY)}`) === 'True';
+
+/**
+ * Windows: a value of the install-location key ('' = its default value), or undefined.
+ * @param {string} name
+ */
+function installKeyValue(name) {
+  const v = powershell(
+    `$k = Get-Item -LiteralPath ${psQuote(INSTALL_KEY)} -ErrorAction SilentlyContinue; if ($k) { $k.GetValue(${psQuote(name)}) }`,
+  );
+  return v === '' ? undefined : v;
+}
+
+/** Windows: removes the install-location key (and the publisher key when that is left empty). */
+function removeInstallKey() {
+  const parent = INSTALL_KEY.slice(0, INSTALL_KEY.lastIndexOf('\\'));
+  powershell(
+    `Remove-Item -LiteralPath ${psQuote(INSTALL_KEY)} -Recurse -Force; ` +
+      `$p = Get-Item -LiteralPath ${psQuote(parent)} -ErrorAction SilentlyContinue; ` +
+      `if ($p -and $p.SubKeyCount -eq 0 -and $p.ValueCount -eq 0) { Remove-Item -LiteralPath ${psQuote(parent)} }`,
+  );
+}
+
+/**
+ * Windows: the same directory (case, separators, a trailing backslash, 8.3 short names)?
+ * @param {string} a
+ * @param {string} b
+ */
+function sameDir(a, b) {
+  const norm = (/** @type {string} */ p) => {
+    let full = resolve(p);
+    try {
+      full = realpathSync.native(full);
+    } catch {
+      // Not there (any more): compare as written.
+    }
+    return full.replace(/[\\/]+$/, '').toLowerCase();
+  };
+  return norm(a) === norm(b);
+}
+
+/**
+ * Reads an msiexec log ('' when there is none).
+ * @param {string} file
+ */
+const readMsiLog = (file) => (existsSync(file) ? decodeMsiLog(readFileSync(file)) : '');
+
+/**
+ * Prints the end of an msiexec log (on failure).
+ * @param {string} log
+ * @param {number} [lines]
+ */
+function printMsiLogTail(log, lines = 80) {
+  const text = readMsiLog(log);
+  if (text === '') {
+    process.stdout.write(`  (no msiexec log at ${log})\n`);
+    return;
+  }
+  const tail = text.split(/\r?\n/).slice(-lines).join('\n');
+  process.stdout.write(`  ---- last ${String(lines)} lines of ${log}\n${tail}\n  ----\n`);
+}
+
 /** @param {number} ms */
 const sleepSync = (ms) => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -514,9 +603,16 @@ const CHECKS = {
     const setup = artifact('nsis', '-setup.exe');
     if (expectSigned) authenticode(setup);
     const dir = join(scratch('nsis'), 'LuxGraphStudio');
+    const keyBefore = installKeyExists();
     try {
       // /D must come last and unquoted (the scratch path has no spaces).
       run(setup, ['/S', `/D=${dir}`]);
+      const recorded = installKeyValue('');
+      check(
+        `NSIS recorded the install location (${INSTALL_KEY})`,
+        recorded !== undefined && sameDir(recorded, dir),
+        `${String(recorded)}, expected ${dir}`,
+      );
       const app = join(dir, appBin);
       const engine = join(dir, engineBin);
       check('NSIS installed the app', existsSync(app), `no ${app}`);
@@ -532,6 +628,13 @@ const CHECKS = {
       check('NSIS uninstalled the app', !existsSync(app) && !existsSync(engine), `files left in ${dir}`);
     } finally {
       rmSync(dirname(dir), { recursive: true, force: true });
+      // A silent uninstall keeps the location (Tauri's NSIS template removes it only with
+      // "delete app data"), and the MSI would install into that deleted directory: restore
+      // the machine's state when this check created the key.
+      if (!keyBefore && installKeyExists()) {
+        process.stdout.write(`  the uninstall kept ${INSTALL_KEY}; removing it (it did not exist before)\n`);
+        removeInstallKey();
+      }
     }
   },
 
@@ -542,18 +645,71 @@ const CHECKS = {
     try {
       if (install) {
         const log = join(work, 'install.log');
-        run('msiexec', ['/i', msi, '/qn', '/norestart', '/l*v', log], { ok: [0, 3010] });
-        const dir = join(process.env['ProgramFiles'] ?? 'C:\\Program Files', product);
+        const uninstallLog = join(work, 'uninstall.log');
+        // Where the WiX template installs (see the header): a previous install's location from
+        // HKCU (InstallDir wins over the NSIS default value), else Program Files.
+        const keyBefore = installKeyExists();
+        const installDirBefore = installKeyValue('InstallDir');
+        const nsisDefault = installKeyValue('');
+        const previous = installDirBefore ?? nsisDefault;
+        const expected = msiExpectedInstallDir({
+          installDir: installDirBefore,
+          nsisDefault,
+          programFiles: process.env['ProgramW6432'] ?? process.env['ProgramFiles'] ?? 'C:\\Program Files',
+          product,
+        });
+        process.stdout.write(
+          `  expected install directory: ${expected}${previous === undefined ? '' : ` (previous install, ${INSTALL_KEY})`}\n`,
+        );
+        /** @type {string | undefined} */
+        let dir;
+        /** @type {Error | undefined} */
+        let failure;
         try {
-          const app = join(dir, appBin);
+          // spawnSync waits for msiexec itself (CreateProcess + wait: a GUI-subsystem program
+          // returns at once only when started through cmd.exe without `start /wait`), so the
+          // exit code is the install's result; 3010 = success, restart required.
+          run('msiexec', ['/i', msi, '/qn', '/norestart', '/l*v', log], { ok: [0, 3010] });
+          dir = msiInstallDir(readMsiLog(log));
+          check(`MSI install log names INSTALLDIR (${String(dir)})`, dir !== undefined, `no INSTALLDIR in ${log}`);
+          const installed = /** @type {string} */ (dir);
+          check(`MSI installed into ${expected}`, sameDir(installed, expected), `INSTALLDIR is ${installed}`);
+          const recorded = installKeyValue('InstallDir');
+          check(
+            `MSI recorded the install location (${INSTALL_KEY} InstallDir)`,
+            recorded !== undefined && sameDir(recorded, installed),
+            String(recorded),
+          );
+          const app = join(installed, appBin);
           check('MSI installed the app', existsSync(app), `no ${app}`);
           stopRunning(app);
-          checkLayout(app, join(dir, engineBin));
-          smoke(app, join(dir, engineBin));
-        } finally {
-          run('msiexec', ['/x', msi, '/qn', '/norestart', '/l*v', join(work, 'uninstall.log')], { ok: [0, 3010] });
+          checkLayout(app, join(installed, engineBin));
+          smoke(app, join(installed, engineBin));
+        } catch (err) {
+          printMsiLogTail(log);
+          failure = err instanceof Error ? err : new Error(String(err));
         }
-        check('MSI uninstalled the app', !existsSync(join(dir, appBin)), `files left in ${dir}`);
+        // Uninstall whatever happened; the first failure is the one reported.
+        try {
+          run('msiexec', ['/x', msi, '/qn', '/norestart', '/l*v', uninstallLog], { ok: [0, 3010] });
+        } catch (err) {
+          printMsiLogTail(uninstallLog);
+          const e = err instanceof Error ? err : new Error(String(err));
+          if (failure === undefined) failure = e;
+          else process.stdout.write(`  uninstall failed too: ${e.message}\n`);
+        }
+        if (failure !== undefined) throw failure;
+        const installed = /** @type {string} */ (dir);
+        const left = [appBin, engineBin].filter((f) => existsSync(join(installed, f)));
+        if (left.length > 0) printMsiLogTail(uninstallLog);
+        check('MSI uninstalled the app', left.length === 0, `${left.join(', ')} left in ${installed}`);
+        const recordedAfter = installKeyValue('InstallDir');
+        check(
+          'MSI removed its InstallDir value',
+          recordedAfter === undefined || recordedAfter === installDirBefore,
+          `${INSTALL_KEY} InstallDir is still ${recordedAfter}`,
+        );
+        if (!keyBefore && installKeyExists()) removeInstallKey();
       } else {
         const image = join(work, 'image');
         run('msiexec', ['/a', msi, '/qn', `TARGETDIR=${image}`, '/l*v', join(work, 'admin.log')]);

@@ -107,7 +107,14 @@ first (`build.beforeBuildCommand`), so the embedded Studio build is always fresh
    `--install` (else `dpkg-deb -x`), the .rpm unpacked with rpm2archive / rpm2cpio, the
    AppImage `--appimage-extract`ed and run through its `AppRun`, the dmg attached and the .app
    copied out of it, the NSIS installer run silently into a scratch dir (`/S /D=…`), the MSI
-   installed per machine with `--install` (else unpacked as an administrative image);
+   installed per machine with `--install` (else unpacked as an administrative image). The
+   MSI's install directory is taken from its verbose log (`INSTALLDIR`) and must be where
+   Tauri's WiX template puts it: `%ProgramFiles%\<productName>`, unless
+   `HKCU\Software\<publisher>\<productName>` holds a previous install's location (its
+   `InstallDir`, else the NSIS installer's default value), which the template reuses. NSIS's
+   silent uninstall keeps that value, so the check removes the key again when it created it
+   (otherwise the MSI would follow it into the deleted NSIS directory); the log tail is printed
+   when the install or uninstall fails;
 3. checks the installed layout: app and sidecar side by side, `lux-engine --version` prints
    the release version, no Visual C++ runtime imports (Windows), Authenticode / Developer ID
    signatures with `--expect-signed`, Gatekeeper and the stapled ticket with
@@ -129,10 +136,11 @@ observed from outside, in a throwaway home/data/runtime directory and without
 - a real quit request — Ctrl+Q via XTEST under Xvfb (Linux; the script starts its own Xvfb
   without a display), `CloseMainWindow` (WM_CLOSE to the main window, Windows), the Apple Event
   `quit` (macOS) — makes the app stop its engine (nothing is live) and exit 0, leaving no
-  runtime file and no WebKit processes. With `--require-quit` a quit that cannot be delivered or
+  runtime file and no WebKit processes. On macOS the event goes through the app's own `quit`
+  handler (M1c-B3 §4.5 step 5), which answers it when the app exits, so `osascript` returning
+  successfully is part of the check. With `--require-quit` a quit that cannot be delivered or
   is not acted on within 30 s fails the check; without it the app and engine are terminated
-  and the run prints a warning (CI requires it on Linux and Windows; on macOS the runner may
-  refuse Apple Events to other apps).
+  and the run prints a warning (CI requires it on every OS).
 
 The full scenario set (attach, restart after a kill, quit with the show running) stays with
 the debug `smoke` build (`smoke.mjs` without `--package`, CI job `desktop`); the package check
@@ -164,7 +172,7 @@ on all three OSes. Jobs:
 - **version** — `scripts/version.mjs check [--tag $GITHUB_REF_NAME]`.
 - **bundle** (matrix `linux-x86_64` / `macos-universal` / `windows-x86_64`) — stage the release
   engine for the target, `tauri build --ci --target <triple> --bundles <formats>`,
-  `bundle-check.mjs --install` (`--require-quit` on Linux/Windows; `--expect-signed` /
+  `bundle-check.mjs --install --require-quit` (`--expect-signed` /
   `--expect-notarized` when the secrets are present), `distro-check.sh` (Linux), then upload
   the installers as the artifact `bundles-<name>` (14 days).
 - **release** (tags only) — downloads every artifact, writes `SHA256SUMS.txt`, and creates a
